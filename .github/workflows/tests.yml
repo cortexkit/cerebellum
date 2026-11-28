@@ -71,9 +71,11 @@ jobs:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
     # A wedged test must surface as a fast red run rather than burning the
-    # runner for the 6-hour Actions default. Healthy runs finish well under
-    # this; the workspace test phase is the long pole at roughly 4 minutes cold.
-    timeout-minutes: 25
+    # runner for the 6-hour Actions default. Every step below also carries its
+    # own limit. A healthy run now takes about 27 minutes (28 Nov 2026: about
+    # 17 for the test gate, 6.5 for nextest, then the native Linux desktop
+    # steps), so 40 leaves room without hiding a hang.
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: cerebellum
