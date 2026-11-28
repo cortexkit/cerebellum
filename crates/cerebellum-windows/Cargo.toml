@@ -12,6 +12,15 @@ path = "src/lib.rs"
 
 [features]
 bridge-test-identities = []
+spawn-test-fixtures = []
+
+[[bin]]
+name = "ckdev-windows-spawn-child"
+path = "tests/support/spawn_child.rs"
+required-features = ["spawn-test-fixtures"]
+test = false
+bench = false
+doc = false
 
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.

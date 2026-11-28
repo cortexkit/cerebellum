@@ -86,7 +86,7 @@ jobs:
 
       - name: Key bound workspace tests
         run: |
-          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum/windows-browser-release') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
+          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum/windows-browser-release,cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check executed Windows browser cases
@@ -143,7 +143,7 @@ jobs:
       - name: Key bound workspace clippy
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-spawn-clippy
-        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features cerebellum/windows-browser-release -- -D clippy::disallowed_methods
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum/windows-browser-release,cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
 
       - name: Reject a direct spawn in the Clippy fixture
         env:

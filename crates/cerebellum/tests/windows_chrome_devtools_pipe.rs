@@ -5,7 +5,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -65,11 +65,21 @@ fn windows_chrome_devtools_pipe_lifecycle() {
     // reading possible so closing the response pipe cannot cause this exit.
     // https://github.com/chromium/chromium/blob/main/chrome/browser/devtools/remote_debugging_server.cc#L325-L328
     drop(command);
+    let exit = closed
+        .process
+        .wait(EXIT_TIMEOUT_MS)
+        .expect("wait for Chrome on EOF");
+    if exit != Some(0) {
+        eprintln!(
+            "Chrome exit after the DevTools handshake and command EOF: {:08x?}; \
+             active processes in the job: {:?}\n{}",
+            exit,
+            closed.process.active_processes(),
+            chrome_log_tail(&closed_profile.0),
+        );
+    }
     assert_eq!(
-        closed
-            .process
-            .wait(EXIT_TIMEOUT_MS)
-            .expect("wait for Chrome on EOF"),
+        exit,
         Some(0),
         "Chrome should exit cleanly when only its command writer is closed"
     );
@@ -160,6 +170,8 @@ impl Drop for Child {
 fn start_chrome(chrome: &Path, profile: &Path) -> (Child, WindowsCdpPipe) {
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(profile);
+    let mut log_arg = OsString::from("--log-file=");
+    log_arg.push(profile.join("chrome-debug.log"));
     let prepared_pipe = PreparedDevToolsPipe::new().expect("prepare disposable Chrome pipes");
     let arguments = [
         OsString::from("--remote-debugging-pipe"),
@@ -168,6 +180,8 @@ fn start_chrome(chrome: &Path, profile: &Path) -> (Child, WindowsCdpPipe) {
         OsString::from("--no-first-run"),
         OsString::from("--no-default-browser-check"),
         OsString::from("--disable-background-networking"),
+        OsString::from("--enable-logging"),
+        log_arg,
         profile_arg,
         OsString::from("about:blank"),
     ];
@@ -202,6 +216,18 @@ fn start_chrome(chrome: &Path, profile: &Path) -> (Child, WindowsCdpPipe) {
         released_at: Instant::now(),
     };
     (child, WindowsCdpPipe::new(command, response))
+}
+
+fn chrome_log_tail(profile: &Path) -> String {
+    const LIMIT: u64 = 16 * 1024;
+    let read = || -> io::Result<String> {
+        let mut log = fs::File::open(profile.join("chrome-debug.log"))?;
+        log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(LIMIT)))?;
+        let mut bytes = Vec::new();
+        log.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    read().unwrap_or_else(|error| format!("Could not read the isolated Chrome log: {error}"))
 }
 
 fn get_version(case: &str, child: &Child, pipe: &mut WindowsCdpPipe) {

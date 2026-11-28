@@ -798,17 +798,13 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        DuplicateHandle, LocalFree, SetHandleInformation, DUPLICATE_SAME_ACCESS,
-        HANDLE_FLAG_INHERIT,
+        CompareObjectHandles, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS,
     };
-    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
-    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_NEW_PROCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, CREATE_NO_WINDOW};
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     const WAIT_MS: u32 = 20_000;
-    const FIXTURE: &str = "spawn::tests::windows_spawn_child_fixture";
-    const CHILD: &str = "s6a-child-marker";
+    const FIXTURE: &str = "spawn::tests::windows_spawn_wrapped_child_fixture";
     const SECRET: &str = "CK_SPAWN_TEST_SECRET";
 
     #[test]
@@ -925,29 +921,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "subprocess entry point"]
-    fn windows_spawn_child_fixture() {
-        use std::io::Write;
-        let args: Vec<_> = std::env::args_os().collect();
-        if args.contains(&OsString::from("inspect-child")) {
-            let directory = std::env::current_dir().unwrap();
-            assert_eq!(directory.file_name().unwrap(), CHILD);
-            assert!(std::env::var_os(SECRET).is_none());
-            assert!(std::env::var_os("CK_UNLISTED_TEST_VARIABLE").is_none());
-            let response = args
-                .iter()
-                .filter_map(|arg| arg.to_str())
-                .find_map(|arg| arg.strip_prefix("--remote-debugging-io-pipes="))
-                .unwrap();
-            let (_, output) = response.split_once(',').unwrap();
-            let output = output.parse::<u32>().unwrap() as usize as HANDLE;
-            // SAFETY: The command line carries the fixture's inherited pipe.
-            let mut response = unsafe { File::from_raw_handle(output) };
-            response.write_all(CHILD.as_bytes()).unwrap();
-        } else {
-            // Ignore all I/O: parent-death containment is independent of pipe EOF.
-            thread::sleep(Duration::from_secs(60));
-        }
+    #[ignore = "subprocess entry point for the std command with configured stdio"]
+    fn windows_spawn_wrapped_child_fixture() {
+        thread::sleep(Duration::from_secs(60));
     }
 
     struct Fixture {
@@ -961,36 +937,21 @@ mod tests {
             let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let root = std::env::temp_dir().join(format!("ck-spawn-{}-{seq}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
-            std::fs::create_dir(root.join(CHILD)).unwrap();
             let image = root.join("test child.exe");
             std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
             Self { root, image }
         }
 
-        fn prepared(
-            &self,
-            extra: impl IntoIterator<Item = OsString>,
-        ) -> (PreparedSpawn, PreparedDevToolsPipe) {
+        // These tests never resume the process created without stdio. The
+        // console test executable runs only through the configured std command.
+        fn prepared(&self) -> (PreparedSpawn, PreparedDevToolsPipe) {
             let pipe = PreparedDevToolsPipe::new().unwrap();
             let args = [
-                "--ignored",
-                "--exact",
-                FIXTURE,
-                "--",
-                "--remote-debugging-pipe",
-            ]
-            .map(OsString::from)
-            .into_iter()
-            .chain([pipe.handle_argument()])
-            .chain(extra)
-            .collect::<Vec<_>>();
-            let environment = LaunchEnvironment::from_source(std::env::vars_os().chain([
-                (SECRET.into(), "secret".into()),
-                ("CK_UNLISTED_TEST_VARIABLE".into(), "parent".into()),
-            ]))
-            .unwrap();
-            let spawn = PreparedSpawn::new(&self.image, &args, &self.root.join(CHILD), environment)
-                .unwrap();
+                OsString::from("--remote-debugging-pipe"),
+                pipe.handle_argument(),
+            ];
+            let environment = LaunchEnvironment::from_source(std::env::vars_os()).unwrap();
+            let spawn = PreparedSpawn::new(&self.image, &args, &self.root, environment).unwrap();
             (spawn, pipe)
         }
 
@@ -1039,83 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_spawn_job_is_attached_before_resume_and_selects_two_handles() {
-        let f = Fixture::new();
-        let (spawn, pipe) = f.prepared(["inspect-child".into()]);
-        let ends = pipe_handle_numbers(&pipe);
-        let sentinel = File::open(&f.image).unwrap();
-        // SAFETY: The fixture owns this previously non-inheritable handle.
-        // Synchronize its short inheritable interval with the other spawn tests.
-        let attempt = NonZeroUsize::new(57).unwrap();
-        struct ClearInherit<'a>(&'a File);
-        impl Drop for ClearInherit<'_> {
-            fn drop(&mut self) {
-                // SAFETY: The guard borrows the live sentinel.
-                unsafe { SetHandleInformation(self.0.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
-            }
-        }
-        let (mut child, _, mut response) = spawn
-            .spawn_inner(pipe, attempt, Job::new, || {
-                let reset = ClearInherit(&sentinel);
-                unsafe {
-                    bool_result(SetHandleInformation(
-                        sentinel.as_raw_handle(),
-                        HANDLE_FLAG_INHERIT,
-                        HANDLE_FLAG_INHERIT,
-                    ))
-                    .unwrap();
-                }
-                reset
-            })
-            .unwrap();
-        // SAFETY: Both handles are live and member is writable.
-        let mut member = 0;
-        unsafe {
-            bool_result(IsProcessInJob(
-                child.process.raw_handle(),
-                child.job.handle.as_raw_handle(),
-                &mut member,
-            ))
-            .unwrap();
-        }
-        if member == 0 {
-            // SAFETY: This handle belongs to the test-owned process. Reap the
-            // fixture even if a regression left it outside the containing job.
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(
-                    child.process.raw_handle(),
-                    1,
-                )
-            };
-            let _ = child.wait(WAIT_MS);
-        }
-        assert_eq!(member, 1, "child is not in this attempt's job at creation");
-        assert_eq!(child.active_processes().unwrap(), 1);
-        assert_eq!(
-            child.next_job_message(WAIT_MS).unwrap(),
-            Some(JOB_OBJECT_MSG_NEW_PROCESS)
-        );
-        for end in ends {
-            assert!(duplicate(child.process.raw_handle(), end as HANDLE).is_ok());
-        }
-        assert!(
-            duplicate(child.process.raw_handle(), sentinel.as_raw_handle()).is_err(),
-            "unrelated inheritable sentinel reached the child"
-        );
-        // The initial thread is barred, not just slow to write the response.
-        assert_eq!(child.wait(0).unwrap(), None);
-        assert_eq!(
-            response.try_read(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        child.resume().unwrap();
-        assert_eq!(child.wait(WAIT_MS).unwrap(), Some(0));
-        let mut marker = [0; CHILD.len()];
-        assert_eq!(response.try_read(&mut marker).unwrap(), marker.len());
-        assert_eq!(marker, CHILD.as_bytes());
-    }
-
-    #[test]
     fn windows_spawn_wrapper_excludes_the_inheritance_window_without_waiting_for_exit() {
         use std::sync::mpsc;
         use std::sync::mpsc::RecvTimeoutError;
@@ -1127,8 +1011,26 @@ mod tests {
             }
         }
         let f = Fixture::new();
-        let (spawn, pipe) = f.prepared([]);
+        let (spawn, pipe) = f.prepared();
         let ends = pipe_handle_numbers(&pipe);
+        // SAFETY: The pseudo-handle identifies the parent process that still
+        // owns the prepared pipe ends. Keep non-inheritable witnesses.
+        let parent = unsafe { GetCurrentProcess() };
+        let originals = ends.map(|end| duplicate(parent, end as HANDLE).unwrap());
+        let inherited = |child: &Child| {
+            std::array::from_fn::<_, 2, _>(|index| {
+                duplicate(child.as_raw_handle(), ends[index] as HANDLE).is_ok_and(|observed| {
+                    // SAFETY: Both handles are live owned references. A handle
+                    // number can name an unrelated object in the new process.
+                    unsafe {
+                        CompareObjectHandles(
+                            observed.as_raw_handle(),
+                            originals[index].as_raw_handle(),
+                        ) != 0
+                    }
+                })
+            })
+        };
         let (enter_tx, enter_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (wrapped_tx, wrapped_rx) = mpsc::channel();
@@ -1155,17 +1057,14 @@ mod tests {
             let first = spawning.join().unwrap().unwrap();
             let mut wrapped = match early {
                 Ok(child) => {
-                    let leaks =
-                        ends.map(|end| duplicate(child.0.as_raw_handle(), end as HANDLE).is_ok());
+                    let leaks = inherited(&child.0);
                     panic!("wrapped child started inside the inheritable window (leaked ends: {leaks:?})");
                 }
                 Err(RecvTimeoutError::Timeout) => wrapped_rx.recv_timeout(budget).unwrap(),
                 Err(error) => panic!("wrapped child spawn failed: {error}"),
             };
-            for end in ends {
-                assert!(duplicate(wrapped.0.as_raw_handle(), end as HANDLE).is_err());
-            }
-            let (next, pipe) = f.prepared([]);
+            assert_eq!(inherited(&wrapped.0), [false, false]);
+            let (next, pipe) = f.prepared();
             let second = next.spawn(pipe, NonZeroUsize::new(2).unwrap()).unwrap();
             assert!(
                 wrapped.0.try_wait().unwrap().is_none(),
@@ -1178,7 +1077,7 @@ mod tests {
     #[test]
     fn windows_spawn_refuses_when_job_creation_is_unavailable() {
         let f = Fixture::new();
-        let (spawn, pipe) = f.prepared([]);
+        let (spawn, pipe) = f.prepared();
         let result = spawn.spawn_inner(
             pipe,
             NonZeroUsize::MIN,
@@ -1186,32 +1085,5 @@ mod tests {
             || panic!("creation must not run without a job"),
         );
         assert!(matches!(result, Err(SpawnError::JobUnavailable(_))));
-    }
-
-    #[test]
-    fn windows_spawn_last_job_handle_kills_a_member_that_ignores_eof() {
-        let f = Fixture::new();
-        let (spawn, pipe) = f.prepared([]);
-        let (mut child, command, response) = spawn.spawn(pipe, NonZeroUsize::MIN).unwrap();
-        child.resume().unwrap();
-        // SAFETY: The pseudo-handle identifies this process. Duplicate only the
-        // test-owned root process handle, never the job handle.
-        let witness =
-            duplicate(unsafe { GetCurrentProcess() }, child.process.raw_handle()).unwrap();
-        drop((command, response));
-        assert_eq!(child.wait(100).unwrap(), None, "child exited on pipe EOF");
-        drop(child);
-        // SAFETY: The witness is still live and no job handle remains.
-        let status = unsafe { WaitForSingleObject(witness.as_raw_handle(), WAIT_MS) };
-        if status != WAIT_OBJECT_0 {
-            // SAFETY: Only the test fixture can be reached through this handle.
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(witness.as_raw_handle(), 1)
-            };
-        }
-        assert_eq!(
-            status, WAIT_OBJECT_0,
-            "the fixture outlived the last job handle"
-        );
     }
 }
