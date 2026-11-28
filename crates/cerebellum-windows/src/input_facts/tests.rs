@@ -109,7 +109,7 @@ const PROBE_BOUND: Duration = Duration::from_millis(30);
 enum Echo {
     ZeroMove,
     KeyboardMarker,
-    NonzeroMove,
+    AbsoluteMove((i32, i32)),
 }
 
 fn echo(event: RawInputEvent) -> Option<Echo> {
@@ -117,15 +117,16 @@ fn echo(event: RawInputEvent) -> Option<Echo> {
         RawInputEvent::Mouse {
             tag: TAG,
             message: WM_MOUSEMOVE,
+            point,
             injected: true,
             ..
-        } => Some(Echo::ZeroMove),
+        } => Some(Echo::AbsoluteMove(point)),
         RawInputEvent::Mouse {
             tag: MOUSE_CONTROL_TAG,
             message: WM_MOUSEMOVE,
             injected: true,
             ..
-        } => Some(Echo::NonzeroMove),
+        } => Some(Echo::ZeroMove),
         RawInputEvent::Keyboard {
             tag: TAG,
             key: 0xE8,
@@ -190,56 +191,12 @@ fn wait_for_echoes(
     }
 }
 
-fn nonzero_mouse_control(window: &Receiver, events: &mpsc::Receiver<Observation>) {
-    let original = cursor_position();
-    use std::io::Write;
-    // Windows can apply up to four times the requested relative delta.
-    // Require even the longest possible move to stay wholly in this client.
-    let dx = [1, -1].into_iter().find(|direction| {
-        (0..=4).all(|distance| {
-            window.contains_client_point(POINT {
-                x: original.x.saturating_add(direction * distance),
-                y: original.y,
-            })
-        })
-    });
-    let dx = dx
-        .filter(|_| {
-            let now = cursor_position();
-            (now.x, now.y) == (original.x, original.y)
-                && foreground_window_number() == Some(window.0 as usize as u32)
-        })
-        .expect("the pointer and full mouse control move must be in the owned foreground client");
-    let restore = RestorePointer(original);
-    let started = Instant::now();
-    let accepted = post_input(
-        MOUSE_CONTROL_TAG,
-        &[RawInputPost::RelativeMouseMove { x: dx, y: 0 }],
-    );
-    let observed = wait_for_echoes(events, started + WAIT, |echoes| {
-        echoes.iter().any(|(echo, _)| *echo == Echo::NonzeroMove)
-    });
-    drop(restore);
-    let now = cursor_position();
-    assert_eq!(
-        (now.x, now.y),
-        (original.x, original.y),
-        "hosted pointer was not restored"
-    );
-    writeln!(
-        std::io::stdout().lock(),
-        "S9 one-pixel mouse control dx={dx} accepted={accepted} echoes={observed:?}"
-    )
-    .unwrap();
-    assert_eq!(accepted, 1, "SendInput accepted the nonzero fixture move");
-    assert!(
-        observed.iter().any(|(echo, _)| *echo == Echo::NonzeroMove),
-        "the nonzero move did not reach the mouse hook"
-    );
-}
-
 #[test]
-fn github_hosted_zero_move_has_no_echo_but_nonzero_move_reaches_hook() {
+#[cfg_attr(
+    target_arch = "aarch64",
+    ignore = "GitHub-hosted Windows Arm64 cannot acquire foreground for the owned fixture"
+)]
+fn github_hosted_absolute_mouse_probe_echoes_but_relative_zero_move_does_not() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
         || std::env::var("RUNNER_ARCH").as_deref() != Ok("X64")
@@ -271,16 +228,21 @@ fn github_hosted_zero_move_has_no_echo_but_nonzero_move_reaches_hook() {
     .expect("pump ready with keyboard, mouse and WinEvent hooks installed");
     writeln!(
         std::io::stdout().lock(),
-        "S9 pump ready; starting dual probe"
+        "Windows hooks ready; starting absolute mouse and keyboard probes"
     )
     .unwrap();
     assert_eq!(foreground_window_number(), Some(hwnd));
+    let original = cursor_position();
+    assert!(window.contains_client_point(original));
+    let point = (original.x, original.y);
     let start = Instant::now();
+    let mouse =
+        absolute_mouse_probe(point, crate::virtual_screen()).expect("cursor on virtual desktop");
     assert_eq!(
         post_input(
             TAG,
             &[
-                RawInputPost::RelativeMouseMove { x: 0, y: 0 },
+                mouse,
                 RawInputPost::VirtualKey {
                     key: 0xE8,
                     up: true,
@@ -292,26 +254,48 @@ fn github_hosted_zero_move_has_no_echo_but_nonzero_move_reaches_hook() {
         "SendInput accepted the fixture probe batch"
     );
     let probe_cutoff = start + PROBE_BOUND;
-    let keyboard_cutoff = start + WAIT;
-    let probes = wait_for_echoes(&events, keyboard_cutoff, |echoes| {
-        Instant::now() >= probe_cutoff
+    let probes = wait_for_echoes(&events, probe_cutoff, |echoes| {
+        echoes
+            .iter()
+            .any(|(echo, _)| *echo == Echo::AbsoluteMove(point))
             && echoes.iter().any(|(echo, _)| *echo == Echo::KeyboardMarker)
     });
-    assert!(
-        !overflow.load(Ordering::Acquire),
-        "hook diagnostic queue overflowed"
+    let after = cursor_position();
+    assert_eq!(
+        (after.x, after.y),
+        point,
+        "the probe must leave the pointer still"
     );
-    // GitHub Actions run 46120211536 saw both the keyboard marker and the
-    // nonzero control, but no callback for the original zero-distance move.
+    assert!(
+        probes.iter().any(|(echo, at)| *echo == Echo::AbsoluteMove(point) && *at <= probe_cutoff),
+        "the absolute mouse probe did not echo at the original point within {PROBE_BOUND:?}: {probes:?}"
+    );
     assert!(
         probes
             .iter()
-            .any(|(echo, at)| *echo == Echo::KeyboardMarker && *at <= keyboard_cutoff),
-        "the keyboard probe did not echo: {probes:?}"
+            .any(|(echo, at)| *echo == Echo::KeyboardMarker && *at <= probe_cutoff),
+        "the keyboard probe did not echo within {PROBE_BOUND:?}: {probes:?}"
     );
-    assert!(!probes.iter().any(|(echo, at)| *echo == Echo::ZeroMove && *at <= probe_cutoff),
-        "the Windows zero-distance move now echoes within {PROBE_BOUND:?}; review the production probe: {probes:?}");
-    nonzero_mouse_control(&window, &events);
+
+    // GitHub Actions run 46120211536 saw no callback for the original
+    // zero-distance probe. Keep it as a separately tagged control so a future
+    // Windows image delivering it within 30 ms is noticed.
+    let control_cutoff = Instant::now() + PROBE_BOUND;
+    assert_eq!(
+        post_input(
+            MOUSE_CONTROL_TAG,
+            &[RawInputPost::RelativeMouseMove { x: 0, y: 0 }]
+        ),
+        1
+    );
+    let control = wait_for_echoes(&events, control_cutoff, |_| false);
+    writeln!(
+        std::io::stdout().lock(),
+        "Relative zero-distance control echoes: {control:?}"
+    )
+    .unwrap();
+    assert!(!control.iter().any(|(echo, at)| *echo == Echo::ZeroMove && *at <= control_cutoff),
+        "the Windows zero-distance move now echoes within {PROBE_BOUND:?}; review the production probe: {control:?}");
     assert!(
         !overflow.load(Ordering::Acquire),
         "hook diagnostic queue overflowed"

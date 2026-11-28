@@ -215,8 +215,29 @@ pub enum RawInputPost {
     Unicode { unit: u16, up: bool },
     RelativeMouseMove { x: i32, y: i32 },
     AbsoluteMouseMove { x: u16, y: u16 },
+    AbsoluteMouseProbe { x: u16, y: u16 },
     LeftMouseButton { up: bool },
     MouseWheel { delta: i32, horizontal: bool },
+}
+
+/// Build a move to the sampled cursor pixel on the virtual desktop.
+pub fn absolute_mouse_probe(
+    (x, y): (i32, i32),
+    [left, top, width, height]: [i32; 4],
+) -> Option<RawInputPost> {
+    let axis = |pixel, origin, extent| {
+        let offset = i64::from(pixel) - i64::from(origin);
+        let extent = i64::from(extent);
+        if !(0..extent).contains(&offset) {
+            return None;
+        }
+        // Aim at the center of the pixel's interval in the 65536-value grid.
+        u16::try_from((offset * 65_536 + 32_768) / extent).ok()
+    };
+    Some(RawInputPost::AbsoluteMouseProbe {
+        x: axis(x, left, width)?,
+        y: axis(y, top, height)?,
+    })
 }
 
 pub fn post_input(tag: usize, events: &[RawInputPost]) -> usize {
@@ -267,6 +288,12 @@ pub fn post_input(tag: usize, events: &[RawInputPost]) -> usize {
                         | MOUSEEVENTF_ABSOLUTE
                         | MOUSEEVENTF_VIRTUALDESK
                         | MOUSEEVENTF_MOVE_NOCOALESCE,
+                ),
+                RawInputPost::AbsoluteMouseProbe { x, y } => mouse(
+                    i32::from(x),
+                    i32::from(y),
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ),
                 RawInputPost::LeftMouseButton { up } => mouse(
                     0,

@@ -187,7 +187,7 @@ fn takeover_refuses_the_keyboard_only_probe_before_any_payload() {
         &[Step::Move(START)],
         Duration::from_millis(50),
     ) else {
-        panic!("takeover must fail closed when the zero-distance probe has no mouse echo");
+        panic!("takeover must fail closed when the probe has no mouse echo");
     };
     assert_eq!(abort.reason, AbortReason::ObserverUnavailable);
     assert_eq!(abort.queued_posts_cancelled, 1);

@@ -105,7 +105,8 @@ pub use image_file_facts::{
 };
 #[cfg(windows)]
 pub use input_facts::{
-    async_key_down, input_tick, post_input, InputHooks, RawInputEvent, RawInputPost,
+    absolute_mouse_probe, async_key_down, input_tick, post_input, InputHooks, RawInputEvent,
+    RawInputPost,
 };
 #[cfg(windows)]
 pub use launch_facts::{
