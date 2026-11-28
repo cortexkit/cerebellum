@@ -299,28 +299,65 @@ impl Drop for Browser {
 fn start_chrome(scratch: &Scratch) -> Browser {
     let image = env_path("CK_IMAGE_TEST_WINDOWS_CHROME");
     let profile = scratch.join("profile");
-    let mut browser = Browser(Running(
-        Command::new(image)
-            .args([
-                "--headless",
-                "--no-sandbox",
-                "--no-first-run",
-                "--disable-background-networking",
-                "--remote-debugging-port=0",
-            ])
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("about:blank")
-            .spawn()
-            .unwrap(),
-    ));
-    wait_for("Chrome's disposable profile", || {
-        assert!(
-            browser.0 .0.try_wait().unwrap().is_none(),
-            "Chrome exited before the predicate fixture"
-        );
-        profile.join("DevToolsActivePort").exists().then_some(())
+    let marker = profile.join("DevToolsActivePort");
+    let stderr = scratch.join("chrome-stderr");
+    let mut command = Command::new(&image);
+    command
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--remote-debugging-port=0",
+            "--enable-logging=stderr",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .stderr(fs::File::create(&stderr).unwrap());
+    let child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("could not spawn {command:?}: {error}"));
+    let mut browser = Browser(Running(child));
+    let ready = poll_until_ready(|| match browser.0 .0.try_wait() {
+        Ok(None) => marker.exists().then_some(Ok(())),
+        Ok(Some(status)) => Some(Err(format!("Chrome exited before readiness: {status}"))),
+        Err(error) => Some(Err(format!("could not query Chrome process: {error}"))),
     });
-    browser
+    let reason = match ready {
+        Some(Ok(())) => return browser,
+        Some(Err(reason)) => reason,
+        None => format!(
+            "timed out after {READY_LIMIT:?} waiting for Chrome's disposable profile; process status: {:?}",
+            browser.0 .0.try_wait()
+        ),
+    };
+    panic!(
+        "{reason} (pid {})\nlaunch command: {command:?}\n\
+         TEMP={:?}; TMP={:?}; temp_dir={:?}; LOCALAPPDATA={:?}\n\
+         expected marker {marker:?}: {:?}\n{}\n{}\n{}\n\
+         Chrome stderr ({stderr:?}):\n{}",
+        browser.0 .0.id(),
+        std::env::var_os("TEMP"),
+        std::env::var_os("TMP"),
+        std::env::temp_dir(),
+        std::env::var_os("LOCALAPPDATA"),
+        fs::metadata(&marker).map(|data| (data.is_file(), data.len())),
+        directory_diagnostic(&scratch.0),
+        directory_diagnostic(&profile),
+        directory_diagnostic(&profile.join("Default")),
+        diagnostic(&stderr),
+    );
+}
+
+fn directory_diagnostic(path: &Path) -> String {
+    let resolved = fs::canonicalize(path);
+    let entries = fs::read_dir(path).map(|entries| {
+        entries
+            .take(40)
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Vec<_>>()
+    });
+    format!("directory {path:?} resolves to {resolved:?}; first 40 entries: {entries:?}")
 }
 
 struct Suspended {

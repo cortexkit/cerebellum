@@ -32,6 +32,8 @@ try {
     } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (!$chrome) { throw 'Chrome Stable must be installed machine-wide.' }
     $env:CK_IMAGE_TEST_WINDOWS_CHROME = $chrome
+    $version = (Get-Item -LiteralPath $chrome).VersionInfo
+    Write-Host "Chrome Stable: $chrome (product version $($version.ProductVersion), file version $($version.FileVersion))"
 
     cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
         --test real_browser_ci windows:: -- --ignored --skip windows::fixture_entry --nocapture --test-threads=1
