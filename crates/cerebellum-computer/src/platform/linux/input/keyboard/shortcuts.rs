@@ -53,7 +53,7 @@ pub fn read_shortcuts(environment: &Environment, identity: Option<&IdentityReade
 
 fn read_gnome(environment: &Environment, identity: &IdentityReader) -> Option<Vec<Binding>> {
     const PROGRAM: &str = "/usr/bin/gsettings";
-    cerebellum_linux::desktop_entry::verify_system_helper(identity, Path::new(PROGRAM)).ok()?;
+    cerebellum_linux::desktop_entry::read_system_helper(identity, Path::new(PROGRAM)).ok()?;
     let bus = environment.get("DBUS_SESSION_BUS_ADDRESS")?;
     let mut bindings = Vec::new();
     for (property, reason) in [("screensaver", super::LOCK_REASON), ("logout", "logout")] {

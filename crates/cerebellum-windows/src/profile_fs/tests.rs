@@ -154,7 +154,18 @@ fn windows_profile_adopts_modify_only_inheritance_and_sets_owner() {
             .is_err());
     }
     let profile = root.open_profile(Path::new("inherited")).unwrap();
-    profile.protect(&root, profile.identity()).unwrap();
+    let expected = profile.identity();
+    assert_eq!(profile.read_identity().unwrap(), expected);
+    assert_eq!(
+        path_order(
+            profile.path().to_str().unwrap(),
+            &profile.read_final_path().unwrap()
+        ),
+        Some(std::cmp::Ordering::Equal)
+    );
+    let owner = profile.apply_private_dacl(&root).unwrap();
+    assert_eq!(owner.read_identity().unwrap(), expected);
+    owner.set_private_owner().unwrap();
     assert_private(&path);
 }
 
@@ -186,12 +197,20 @@ fn windows_profile_handoff_does_not_dispose_a_replacement() {
     let path = profile.path().to_owned();
     let original = scratch.0.join("original");
     assert!(fs::rename(&path, &original).is_err());
+    let expected = profile.identity();
+    assert_eq!(profile.read_identity().unwrap(), expected);
     let result = profile.remove_tree_with_hooks(
         &root,
         || {},
         || {
             fs::rename(&path, &original).unwrap();
             fs::create_dir(&path).unwrap();
+        },
+        |observed| {
+            if observed != expected {
+                return Err(OpenError::Unstable);
+            }
+            Ok(())
         },
     );
     assert!(matches!(result, Err(OpenError::Unstable)));
@@ -214,6 +233,8 @@ fn windows_profile_cleanup_unlinks_a_junction_without_following_it() {
     fs::write(path.join("nested").join("ordinary"), b"inside").unwrap();
     let link = path.join("link");
     fs::create_dir(&link).unwrap();
+    let expected = profile.identity();
+    assert_eq!(profile.read_identity().unwrap(), expected);
     profile
         .remove_tree_with_hooks(
             &root,
@@ -223,6 +244,10 @@ fn windows_profile_cleanup_unlinks_a_junction_without_following_it() {
                 set_junction(&link, &outside);
             },
             || {},
+            |observed| {
+                assert_eq!(observed, expected);
+                Ok(())
+            },
         )
         .unwrap();
     assert!(!path.exists());
