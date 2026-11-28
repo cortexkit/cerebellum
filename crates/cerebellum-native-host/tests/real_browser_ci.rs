@@ -70,13 +70,22 @@ impl Drop for Running {
     }
 }
 
-fn wait_for<T>(context: &str, mut try_read: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + READY_LIMIT;
+fn wait_for<T>(context: &str, try_read: impl FnMut() -> Option<T>) -> T {
+    poll_until_ready(try_read).unwrap_or_else(|| panic!("timed out waiting for {context}"))
+}
+
+fn poll_until_ready<T>(try_read: impl FnMut() -> Option<T>) -> Option<T> {
+    poll_until(Instant::now() + READY_LIMIT, try_read)
+}
+
+fn poll_until<T>(deadline: Instant, mut try_read: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
         if let Some(value) = try_read() {
-            return value;
+            return Some(value);
         }
-        assert!(Instant::now() < deadline, "timed out waiting for {context}");
+        if Instant::now() >= deadline {
+            return None;
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }

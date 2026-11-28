@@ -264,3 +264,8 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ReleaseTests
+      - name: Windows Chrome startup diagnostics
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: pwsh
+        continue-on-error: true
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -StartupDiagnostics

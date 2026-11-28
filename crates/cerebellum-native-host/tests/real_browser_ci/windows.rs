@@ -2,7 +2,8 @@ use super::*;
 use cerebellum_bridge_protocol::{windows, HostParentAttestation, PlatformParentAttestation};
 use cerebellum_windows::{
     create_test_pipe_instance_default_security, measure_image_check, open_named_pipe_client,
-    system_time_100ns, trace_image_checks, ImageCheckTrace, OverlappedPipe,
+    process_parents, retain_process_handle_for_image, system_time_100ns, trace_image_checks,
+    ImageCheckTrace, OverlappedPipe,
 };
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -11,6 +12,7 @@ use std::process::Stdio;
 
 const CHILD: &str = "windows::fixture_entry";
 const FIRST_PROBE: &str = "first-probe";
+const CHROME_TIMEOUT_OBSERVATION: Duration = Duration::from_secs(45);
 
 // A cold Windows catalog and trust cache can delay the first parent check.
 // Run 46108328089 measured 53.7 ms for the cmd catalog hash, 271.2 ms for
@@ -297,30 +299,235 @@ impl Drop for Browser {
 }
 
 fn start_chrome(scratch: &Scratch) -> Browser {
+    try_start_chrome(scratch, TimeoutFollowUp::Observe)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics}"))
+        .0
+}
+
+enum TimeoutFollowUp {
+    Observe,
+    ReportOnly,
+}
+
+fn try_start_chrome(
+    scratch: &Scratch,
+    follow_up: TimeoutFollowUp,
+) -> Result<(Browser, Duration), String> {
     let image = env_path("CK_IMAGE_TEST_WINDOWS_CHROME");
     let profile = scratch.join("profile");
-    let mut browser = Browser(Running(
-        Command::new(image)
-            .args([
-                "--headless",
-                "--no-sandbox",
-                "--no-first-run",
-                "--disable-background-networking",
-                "--remote-debugging-port=0",
-            ])
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("about:blank")
-            .spawn()
-            .unwrap(),
-    ));
-    wait_for("Chrome's disposable profile", || {
-        assert!(
-            browser.0 .0.try_wait().unwrap().is_none(),
-            "Chrome exited before the predicate fixture"
-        );
-        profile.join("DevToolsActivePort").exists().then_some(())
+    let marker = profile.join("DevToolsActivePort");
+    let stderr = scratch.join("chrome-stderr");
+    let profile_state = || chrome_profile_diagnostic(scratch, &profile, &marker, &stderr);
+    let mut command = Command::new(&image);
+    command
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--remote-debugging-port=0",
+            "--enable-logging=stderr",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank");
+    let stderr_file = fs::File::create(&stderr).map_err(|error| {
+        format!(
+            "could not capture stderr for {command:?}: {error}\n{}",
+            profile_state()
+        )
+    })?;
+    command.stderr(stderr_file);
+    let started = Instant::now();
+    let child = command.spawn().map_err(|error| {
+        format!(
+            "could not spawn {command:?} after {:?}: {error}\n{}",
+            started.elapsed(),
+            profile_state()
+        )
+    })?;
+    let mut browser = Browser(Running(child));
+    let pid = browser.0 .0.id();
+    let ready = poll_until_ready(|| match browser.0 .0.try_wait() {
+        Ok(None) => marker.exists().then_some(Ok(())),
+        Ok(Some(status)) => Some(Err(format!("Chrome exited before readiness: {status}"))),
+        Err(error) => Some(Err(format!("could not query Chrome process: {error}"))),
     });
-    browser
+    let readiness_checked_at = Instant::now();
+    let elapsed = readiness_checked_at.duration_since(started);
+    let timed_out = ready.is_none();
+    let reason = match ready {
+        Some(Ok(())) => {
+            println!(
+                "Chrome pid {pid} ready in {elapsed:?}: {marker:?}; {}",
+                chrome_startup_environment()
+            );
+            return Ok((browser, elapsed));
+        }
+        Some(Err(reason)) => reason,
+        None => format!(
+            "timed out waiting for Chrome's disposable profile (limit {READY_LIMIT:?}); Chrome is {}",
+            chrome_process_status(browser.0 .0.try_wait())
+        ),
+    };
+    let failure = format!("{reason} (pid {pid}, elapsed {elapsed:?})");
+    if timed_out && matches!(follow_up, TimeoutFollowUp::Observe) {
+        println!(
+            "{failure}\nlaunch command: {command:?}\nChrome children at the readiness deadline: {}\n{}",
+            chrome_children(pid),
+            profile_state()
+        );
+        observe_timed_out_chrome(
+            &mut browser.0 .0,
+            started,
+            readiness_checked_at + CHROME_TIMEOUT_OBSERVATION,
+            &marker,
+            profile_state,
+        );
+        // Late readiness helps diagnose the timeout but cannot pass the test.
+        return Err(failure);
+    }
+    Err(format!(
+        "{failure}\nlaunch command: {command:?}\n{}",
+        profile_state()
+    ))
+}
+
+fn observe_timed_out_chrome(
+    chrome: &mut Child,
+    started: Instant,
+    deadline: Instant,
+    marker: &Path,
+    profile_state: impl FnOnce() -> String,
+) {
+    let pid = chrome.id();
+    let observed = poll_until(deadline, || {
+        let status = chrome.try_wait();
+        let marker_present = marker.exists();
+        (marker_present || !matches!(status, Ok(None))).then_some((
+            started.elapsed(),
+            marker_present,
+            status,
+        ))
+    });
+    let (elapsed, marker_present, status) =
+        observed.unwrap_or_else(|| (started.elapsed(), marker.exists(), chrome.try_wait()));
+    let marker_state = if marker_present {
+        "DevToolsActivePort first observed"
+    } else {
+        "DevToolsActivePort not observed"
+    };
+    println!(
+        "Chrome timeout follow-up for pid {pid} at {elapsed:?} from launch: {marker_state}; Chrome is {}\n\
+         Chrome children at the end of observation: {}\n{}",
+        chrome_process_status(status),
+        chrome_children(pid),
+        profile_state()
+    );
+}
+
+fn chrome_process_status(status: std::io::Result<Option<ExitStatus>>) -> String {
+    match status {
+        Ok(None) => "still running".into(),
+        Ok(Some(status)) => format!("exited with {status}"),
+        Err(error) => format!("in an unknown state (process query failed: {error})"),
+    }
+}
+
+fn chrome_children(pid: u32) -> String {
+    match process_parents() {
+        Ok(parents) => {
+            let mut children = parents
+                .into_iter()
+                .filter_map(|(child, parent)| (parent == pid).then_some(child))
+                .collect::<Vec<_>>();
+            children.sort_unstable();
+            let readings = children
+                .into_iter()
+                .map(|child| {
+                    let image = retain_process_handle_for_image(child)
+                        .map_err(|error| format!("{error:?}"))
+                        .and_then(|process| {
+                            process.image_path().map_err(|error| error.to_string())
+                        });
+                    (child, image)
+                })
+                .collect::<Vec<_>>();
+            format!("child PID and image path: {readings:?}")
+        }
+        Err(error) => format!("could not list child processes: {error}"),
+    }
+}
+
+fn chrome_startup_environment() -> String {
+    format!(
+        "Chrome version={:?}; TEMP={:?}; TMP={:?}; temp_dir={:?}; LOCALAPPDATA={:?}",
+        std::env::var_os("CK_IMAGE_TEST_WINDOWS_CHROME_VERSION"),
+        std::env::var_os("TEMP"),
+        std::env::var_os("TMP"),
+        std::env::temp_dir(),
+        std::env::var_os("LOCALAPPDATA"),
+    )
+}
+
+fn chrome_profile_diagnostic(
+    scratch: &Scratch,
+    profile: &Path,
+    marker: &Path,
+    stderr: &Path,
+) -> String {
+    format!(
+        "{}\nexpected marker {marker:?}: {:?}\n{}\n{}\n{}\nChrome stderr ({stderr:?}):\n{}",
+        chrome_startup_environment(),
+        fs::metadata(marker).map(|data| (data.is_file(), data.len())),
+        directory_diagnostic(&scratch.0),
+        directory_diagnostic(profile),
+        directory_diagnostic(&profile.join("Default")),
+        diagnostic(stderr),
+    )
+}
+
+fn directory_diagnostic(path: &Path) -> String {
+    let resolved = fs::canonicalize(path);
+    let entries = fs::read_dir(path).map(|entries| {
+        entries
+            .take(40)
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Vec<_>>()
+    });
+    format!("directory {path:?} resolves to {resolved:?}; first 40 entries: {entries:?}")
+}
+
+#[test]
+#[ignore = "diagnostic only; run by the Windows Chrome startup diagnostics step"]
+fn chrome_startup_diagnostics() {
+    const ATTEMPTS: usize = 20;
+    let mut ready_times = Vec::with_capacity(ATTEMPTS);
+    for attempt in 1..=ATTEMPTS {
+        println!("Chrome startup sample {attempt}/{ATTEMPTS}:");
+        let scratch = Scratch::new();
+        match try_start_chrome(&scratch, TimeoutFollowUp::ReportOnly) {
+            Ok((_browser, elapsed)) => ready_times.push(elapsed),
+            Err(diagnostics) => println!("Chrome startup sample {attempt} failed: {diagnostics}"),
+        }
+    }
+
+    ready_times.sort_unstable();
+    let count = ready_times.len();
+    println!(
+        "Chrome startup summary: {count}/{ATTEMPTS} ready, {} failed",
+        ATTEMPTS - count
+    );
+    if count == 0 {
+        println!("Chrome readiness times: min, median, p95 and max unavailable (no ready samples)");
+        return;
+    }
+    let median = (ready_times[(count - 1) / 2] + ready_times[count / 2]) / 2;
+    let p95 = ready_times[(95 * count).div_ceil(100) - 1];
+    println!(
+        "Chrome readiness times (successful starts): min={:?}; median={median:?}; p95={p95:?}; max={:?}",
+        ready_times[0],
+        ready_times[count - 1]
+    );
 }
 
 struct Suspended {
