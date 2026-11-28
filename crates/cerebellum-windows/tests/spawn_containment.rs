@@ -240,6 +240,10 @@ fn windows_spawn_browser_token_can_open_itself_for_sandboxing() {
             child.token_integrity_and_administrators().unwrap(),
             (0x2000, false)
         );
+        assert_eq!(
+            child.process().token_user_sid().unwrap(),
+            cerebellum_windows::current_process_token_user_sid().unwrap()
+        );
     }
     child.resume().unwrap();
     assert_eq!(child.wait(WAIT_MS).unwrap(), Some(0));
