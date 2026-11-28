@@ -14,17 +14,14 @@ fn main() {
     use std::time::Duration;
 
     let args: Vec<_> = std::env::args_os().collect();
-    if !args.contains(&OsString::from("inspect-child")) {
+    let inspect = args.contains(&OsString::from("inspect-child"));
+    let probe_token = args.contains(&OsString::from("probe-broker-token"));
+    if !inspect && !probe_token {
         // Stay alive without depending on the parent or either pipe.
         std::thread::sleep(Duration::from_secs(60));
         return;
     }
 
-    let directory = std::env::current_dir().unwrap();
-    let expected = "s6a-child-marker";
-    assert_eq!(directory.file_name().unwrap(), expected);
-    assert!(std::env::var_os("CK_SPAWN_TEST_SECRET").is_none());
-    assert!(std::env::var_os("CK_UNLISTED_TEST_VARIABLE").is_none());
     let response = args
         .iter()
         .filter_map(|arg| arg.to_str())
@@ -35,5 +32,34 @@ fn main() {
     // SAFETY: The test creates and transfers the unique writable pipe handle
     // whose value is in the child command line.
     let mut response = unsafe { File::from_raw_handle(output) };
+    if probe_token {
+        response.write_all(probe_broker_token().as_bytes()).unwrap();
+        return;
+    }
+    let directory = std::env::current_dir().unwrap();
+    let expected = "s6a-child-marker";
+    assert_eq!(directory.file_name().unwrap(), expected);
+    assert!(std::env::var_os("CK_SPAWN_TEST_SECRET").is_none());
+    assert!(std::env::var_os("CK_UNLISTED_TEST_VARIABLE").is_none());
     response.write_all(expected.as_bytes()).unwrap();
+}
+
+#[cfg(windows)]
+fn probe_broker_token() -> String {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::TOKEN_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut handle = null_mut();
+    // SAFETY: The pseudo-handle identifies this process and the output is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut handle) } == 0 {
+        return format!(
+            "OpenProcessToken(TOKEN_ALL_ACCESS): {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: The successful call transferred ownership of the non-null handle.
+    let _token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    "OpenProcessToken(TOKEN_ALL_ACCESS): ok".into()
 }

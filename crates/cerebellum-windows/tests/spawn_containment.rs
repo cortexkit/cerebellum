@@ -50,14 +50,14 @@ impl Fixture {
         fixture
     }
 
-    fn prepared(&self, inspect: bool) -> (PreparedSpawn, PreparedDevToolsPipe) {
+    fn prepared(&self, probe: Option<&str>) -> (PreparedSpawn, PreparedDevToolsPipe) {
         let pipe = PreparedDevToolsPipe::new().unwrap();
         let mut args = vec![
             OsString::from("--remote-debugging-pipe"),
             pipe.handle_argument(),
         ];
-        if inspect {
-            args.push("inspect-child".into());
+        if let Some(probe) = probe {
+            args.push(probe.into());
         }
         let environment = LaunchEnvironment::from_source(std::env::vars_os().chain([
             ("CK_SPAWN_TEST_SECRET".into(), "secret".into()),
@@ -130,7 +130,7 @@ fn reap_failed_fixture(process: &OwnedHandle) {
 fn windows_spawn_job_is_attached_before_resume_and_selects_two_handles() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new();
-    let (spawn, pipe) = f.prepared(true);
+    let (spawn, pipe) = f.prepared(Some("inspect-child"));
     let pair = pipe.handle_argument();
     let (_, numbers) = pair.to_str().unwrap().split_once('=').unwrap();
     let (input, output) = numbers.split_once(',').unwrap();
@@ -205,7 +205,7 @@ fn windows_spawn_job_is_attached_before_resume_and_selects_two_handles() {
 fn windows_spawn_last_job_handle_kills_a_member_that_ignores_eof() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new();
-    let (spawn, pipe) = f.prepared(false);
+    let (spawn, pipe) = f.prepared(None);
     let (mut child, command, response) = spawn.spawn(pipe, NonZeroUsize::MIN).unwrap();
     child.resume().unwrap();
     // Hold a process handle for the observation, never a job handle.
@@ -221,5 +221,34 @@ fn windows_spawn_last_job_handle_kills_a_member_that_ignores_eof() {
     assert_eq!(
         status, WAIT_OBJECT_0,
         "the fixture outlived the last job handle"
+    );
+}
+
+#[test]
+fn windows_spawn_browser_token_can_open_itself_for_sandboxing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let f = Fixture::new();
+    let (spawn, pipe) = f.prepared(Some("probe-broker-token"));
+    let (mut child, _command, mut response) = spawn.spawn(pipe, NonZeroUsize::MIN).unwrap();
+    if std::env::var_os("CK_WINDOWS_BROWSER_CHROME").is_some() {
+        assert!(
+            cerebellum_windows::current_process_token_facts()
+                .unwrap()
+                .elevated
+        );
+        assert_eq!(
+            child.token_integrity_and_administrators().unwrap(),
+            (0x2000, false)
+        );
+    }
+    child.resume().unwrap();
+    assert_eq!(child.wait(WAIT_MS).unwrap(), Some(0));
+    let mut bytes = [0; 128];
+    let len = response
+        .try_read(&mut bytes)
+        .expect("read the broker token probe result");
+    assert_eq!(
+        std::str::from_utf8(&bytes[..len]).unwrap(),
+        "OpenProcessToken(TOKEN_ALL_ACCESS): ok"
     );
 }
