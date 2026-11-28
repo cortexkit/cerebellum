@@ -675,6 +675,45 @@ impl From<windows_fs::OpenError> for RootError {
     }
 }
 
+#[cfg(windows)]
+fn require_windows_profile_identity(
+    expected: windows_fs::DirectoryIdentity,
+    observed: windows_fs::DirectoryIdentity,
+) -> Result<(), windows_fs::OpenError> {
+    if expected != observed {
+        return Err(windows_fs::OpenError::Unstable);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn revalidate_windows_profile(
+    profile: &windows_fs::HeldProfile,
+) -> Result<(), windows_fs::OpenError> {
+    require_windows_profile_identity(profile.identity(), profile.read_identity()?)?;
+    let expected = profile
+        .path()
+        .to_str()
+        .ok_or(windows_fs::OpenError::Unstable)?;
+    if windows_fs::path_order(expected, &profile.read_final_path()?)
+        != Some(std::cmp::Ordering::Equal)
+    {
+        return Err(windows_fs::OpenError::Unstable);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn protect_windows_profile(
+    profile: &windows_fs::HeldProfile,
+    root: &windows_fs::HeldRoot,
+) -> Result<(), windows_fs::OpenError> {
+    revalidate_windows_profile(profile)?;
+    let owner = profile.apply_private_dacl(root)?;
+    require_windows_profile_identity(profile.identity(), owner.read_identity()?)?;
+    owner.set_private_owner()
+}
+
 /// A held managed-root directory handle.  The canonical string is only used to
 /// revalidate containment; target access always revalidates against this handle.
 #[derive(Debug)]
@@ -721,7 +760,7 @@ impl HeldManagedRoot {
     #[cfg(windows)]
     pub(crate) fn open_windows(path: &Path, create_missing: bool) -> Result<Self, RootError> {
         let native = windows_fs::HeldRoot::open(path, create_missing)?;
-        let identity = cerebellum_windows::file_identity(native.file())?;
+        let identity = native.read_identity()?;
         Ok(Self {
             path: native.path().to_owned(),
             native,
@@ -764,7 +803,15 @@ impl HeldManagedRoot {
 
     fn revalidate(&self) -> Result<(), RootError> {
         #[cfg(windows)]
-        return Ok(self.native.verify(self.identity)?);
+        {
+            let fresh = windows_fs::HeldRoot::open(self.native.path(), false)?;
+            if self.native.read_identity()? != self.identity
+                || fresh.read_identity()? != self.identity
+            {
+                return Err(windows_fs::OpenError::Unstable.into());
+            }
+            Ok(())
+        }
         #[cfg(not(windows))]
         {
             let current_path = fs::canonicalize(&self.path).map_err(RootError::Io)?;
@@ -903,7 +950,7 @@ impl TargetHandle {
     }
 
     pub fn revalidate(&self) -> Result<(), RootError> {
-        Ok(self.native.verify()?)
+        Ok(revalidate_windows_profile(&self.native)?)
     }
 }
 
@@ -1632,7 +1679,7 @@ impl WindowsDirectoryPin {
         if self.creation_time != observed.creation_time {
             return Err(UntrustworthyRegistryReason::ManagedRootBirthTimeChanged);
         }
-        if !windows_fs::same_path(&self.path, &observed.path) {
+        if windows_fs::path_order(&self.path, &observed.path) != Some(std::cmp::Ordering::Equal) {
             return Err(UntrustworthyRegistryReason::ManagedRootPathChanged);
         }
         Ok(())
@@ -2445,8 +2492,7 @@ impl ProfileRegistry {
         .map_err(RootError::from)?;
         self.check_profile_pin(record, &held)?;
         if adopt {
-            held.protect(&self.root.native, held.identity())
-                .map_err(RootError::from)?;
+            protect_windows_profile(&held, &self.root.native).map_err(RootError::from)?;
         }
         Ok(held)
     }
@@ -3633,7 +3679,7 @@ impl ProfileLifecycle {
                 .get(&record.profile_uuid)
                 .ok_or(RootError::Unstable)?;
             self.registry.check_profile_pin(record, held)?;
-            held.verify().map_err(RootError::from)?;
+            revalidate_windows_profile(held).map_err(RootError::from)?;
             Ok(held.path().to_owned())
         }
     }
@@ -4511,8 +4557,12 @@ impl ProfileLifecycle {
                 None => self.registry.open_pinned_profile(record, true)?,
             };
             self.registry.check_profile_pin(record, &held)?;
-            held.remove_tree(&self.registry.root.native)
-                .map_err(RootError::from)?;
+            revalidate_windows_profile(&held).map_err(RootError::from)?;
+            let expected = held.identity();
+            held.remove_tree(&self.registry.root.native, |observed| {
+                require_windows_profile_identity(expected, observed)
+            })
+            .map_err(RootError::from)?;
             self.registry.remove_record_locked(&record.transaction_id)
         };
         if remove().is_err() {

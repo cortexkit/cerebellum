@@ -64,7 +64,7 @@ impl Entry {
     }
 }
 
-struct Program {
+pub struct Program {
     path: PathBuf,
     _file: File,
     key: ImageKey,
@@ -380,10 +380,10 @@ fn snapshot(
     })
 }
 
-/// Apply the same ownership and package checksum proof to a fixed system helper.
-pub fn verify_system_helper(reader: &IdentityReader, path: &Path) -> Result<(), LaunchRefusal> {
+/// Read the helper's program identity at the supplied path under the system root.
+pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> Result<Program, LaunchRefusal> {
     let root = open_path(Path::new("/")).map_err(|_| LaunchRefusal::Unsupported)?;
-    program_at(reader, &root, path).map(|_| ())
+    program_at(reader, &root, path)
 }
 
 fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {

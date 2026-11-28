@@ -2,6 +2,7 @@
 
 use crate::identity::checked_path_forms;
 use crate::{current_process_token_user_sid, file_identity, FileIdentity};
+use std::cmp::Ordering;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
 use std::io::{self, Write};
@@ -24,7 +25,7 @@ use windows_sys::Win32::{
         LocalFree, RtlNtStatusToDosError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
         OBJ_CASE_INSENSITIVE, UNICODE_STRING,
     },
-    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
     Security::{
         Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
@@ -152,12 +153,8 @@ impl HeldRoot {
         self.chain.last().expect("drive root is held")
     }
 
-    pub fn verify(&self, expected: FileIdentity) -> Result<(), OpenError> {
-        let fresh = Self::open(&self.path, false)?;
-        if file_identity(self.file())? != expected || file_identity(fresh.file())? != expected {
-            return Err(OpenError::Unstable);
-        }
-        Ok(())
+    pub fn read_identity(&self) -> Result<FileIdentity, OpenError> {
+        Ok(file_identity(self.file())?)
     }
 
     fn profile_parent<'a>(
@@ -254,28 +251,25 @@ impl HeldProfile {
         self.identity
     }
 
-    pub fn verify(&self) -> Result<(), OpenError> {
-        if directory_identity(&self.file)? != self.identity
-            || !same_path(
-                self.path.to_str().ok_or(OpenError::Unstable)?,
-                &final_path(&self.file)?,
-            )
-        {
-            return Err(OpenError::Unstable);
-        }
-        Ok(())
+    pub fn read_identity(&self) -> Result<DirectoryIdentity, OpenError> {
+        directory_identity(&self.file)
     }
 
-    pub fn protect(&self, root: &HeldRoot, expected: DirectoryIdentity) -> Result<(), OpenError> {
-        self.verify()?;
-        if self.identity != expected {
-            return Err(OpenError::Unstable);
-        }
+    pub fn read_final_path(&self) -> Result<String, OpenError> {
+        Ok(final_path(&self.file)?)
+    }
+
+    /// Apply a private access-control list to the held directory, then open a
+    /// handle that can set its owner.
+    pub fn apply_private_dacl<'a>(
+        &'a self,
+        root: &'a HeldRoot,
+    ) -> Result<ProfileOwner<'a>, OpenError> {
         let security = private_descriptor()?;
         security.apply_dacl(&self.file)?;
         // The original handle keeps the name pinned while the new DACL makes
         // WRITE_OWNER available. An owner's implicit rights don't include it.
-        let owner = open_relative(
+        let file = open_relative(
             self.parents.last().unwrap_or_else(|| root.file()),
             &self.name,
             WRITE_OWNER | READ_CONTROL | FILE_READ_ATTRIBUTES,
@@ -284,15 +278,20 @@ impl HeldProfile {
             FILE_DIRECTORY_FILE,
             None,
         )?;
-        if directory_identity(&owner)? != expected {
-            return Err(OpenError::Unstable);
-        }
-        security.apply_owner(&owner)?;
-        Ok(())
+        Ok(ProfileOwner {
+            _profile: self,
+            file,
+            security,
+        })
     }
 
-    pub fn remove_tree(self, root: &HeldRoot) -> Result<(), OpenError> {
-        self.remove_tree_with_hooks(root, || {}, || {})
+    /// Pass the reopened directory's identity to the caller while keeping its handle pinned.
+    pub fn remove_tree(
+        self,
+        root: &HeldRoot,
+        on_reopened_identity: impl FnOnce(DirectoryIdentity) -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        self.remove_tree_with_hooks(root, || {}, || {}, on_reopened_identity)
     }
 
     fn remove_tree_with_hooks(
@@ -300,14 +299,13 @@ impl HeldProfile {
         root: &HeldRoot,
         after_listing: impl FnOnce(),
         handoff: impl FnOnce(),
+        on_reopened_identity: impl FnOnce(DirectoryIdentity) -> Result<(), OpenError>,
     ) -> Result<(), OpenError> {
-        self.verify()?;
         remove_children(&self.file, after_listing)?;
         let Self {
             file,
             parents,
             name,
-            identity,
             ..
         } = self;
         drop(file);
@@ -322,21 +320,44 @@ impl HeldProfile {
             None,
         )?;
         ordinary_directory(&target)?;
-        if directory_identity(&target)? != identity {
-            return Err(OpenError::Unstable);
-        }
+        on_reopened_identity(directory_identity(&target)?)?;
         dispose(&target)?;
         Ok(())
     }
 }
 
-pub fn same_path(a: &str, b: &str) -> bool {
+/// A WRITE_OWNER handle borrowed from the original held directory and its root.
+pub struct ProfileOwner<'a> {
+    _profile: &'a HeldProfile,
+    file: File,
+    security: Descriptor,
+}
+
+impl ProfileOwner<'_> {
+    pub fn read_identity(&self) -> Result<DirectoryIdentity, OpenError> {
+        directory_identity(&self.file)
+    }
+
+    pub fn set_private_owner(self) -> Result<(), OpenError> {
+        Ok(self.security.apply_owner(&self.file)?)
+    }
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    path_order(a, b) == Some(Ordering::Equal)
+}
+
+/// Read Windows' case-insensitive ordinal ordering for two paths.
+pub fn path_order(a: &str, b: &str) -> Option<Ordering> {
     let a: Vec<_> = a.encode_utf16().collect();
     let b: Vec<_> = b.encode_utf16().collect();
     // Both buffers are read only for their supplied lengths.
-    unsafe {
-        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
-            == CSTR_EQUAL
+    match unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) }
+    {
+        CSTR_LESS_THAN => Some(Ordering::Less),
+        CSTR_EQUAL => Some(Ordering::Equal),
+        CSTR_GREATER_THAN => Some(Ordering::Greater),
+        _ => None,
     }
 }
 
