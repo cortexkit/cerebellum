@@ -1101,9 +1101,11 @@ impl ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLivene
 #[cfg(windows)]
 fn open_windows_custody_root(path: &Path) -> io::Result<cerebellum_windows::profile_fs::HeldRoot> {
     use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
-    HeldRoot::open(path, true).map_err(|error| match error {
-        OpenError::Io(error) => error,
-        other => io::Error::other(format!("custody root refused: {other:?}")),
+    HeldRoot::open(path, true, crate::profile::require_windows_root_path).map_err(|error| {
+        match error {
+            OpenError::Io(error) => error,
+            other => io::Error::other(format!("custody root refused: {other:?}")),
+        }
     })
 }
 

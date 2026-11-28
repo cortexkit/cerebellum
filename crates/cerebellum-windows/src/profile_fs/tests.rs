@@ -26,6 +26,16 @@ impl Drop for Scratch {
     }
 }
 
+fn open_root(path: &Path, create: bool) -> Result<HeldRoot, OpenError> {
+    HeldRoot::open(path, create, |requested, observed| {
+        if same_path(requested, observed) || same_path(&read_long_path(requested)?, observed) {
+            Ok(())
+        } else {
+            Err(OpenError::Unstable)
+        }
+    })
+}
+
 fn security_text(path: &Path) -> String {
     let file = fs::OpenOptions::new()
         .access_mode(READ_CONTROL)
@@ -93,7 +103,7 @@ fn assert_private(path: &Path) {
 fn windows_profile_creation_returns_the_held_private_directory() {
     let scratch = Scratch::new();
     let root_path = scratch.0.join("new").join("browser");
-    let root = HeldRoot::open(&root_path, true).unwrap();
+    let root = open_root(&root_path, true).unwrap();
     assert_private(&scratch.0.join("new"));
     assert_private(&root_path);
     let broad = Descriptor::new("D:P(A;OICI;FA;;;WD)").unwrap();
@@ -131,7 +141,7 @@ fn windows_profile_creation_returns_the_held_private_directory() {
 #[test]
 fn windows_profile_adopts_modify_only_inheritance_and_sets_owner() {
     let scratch = Scratch::new();
-    let root = HeldRoot::open(&scratch.0, false).unwrap();
+    let root = open_root(&scratch.0, false).unwrap();
     let sid = current_process_token_user_sid().unwrap();
     let parent = fs::OpenOptions::new()
         .access_mode(HELD_ACCESS)
@@ -173,26 +183,52 @@ fn windows_profile_adopts_modify_only_inheritance_and_sets_owner() {
 fn windows_profile_opens_the_environment_temp_root() {
     let scratch = Scratch::new();
     let requested = &scratch.0;
-    if let Err(error) = HeldRoot::open(requested, false) {
-        let input = wide_z(requested.as_os_str()).unwrap();
-        let mut wide = [0; 264];
-        let len = unsafe { GetLongPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) }
-            as usize;
-        let long = match len {
-            0 => Err(io::Error::last_os_error()),
-            len if len >= wide.len() => Err(io::ErrorKind::InvalidData.into()),
-            len => String::from_utf16(&wide[..len]).map_err(io::Error::other),
-        };
-        let final_name = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(requested)
-            .and_then(|file| final_path(&file));
-        panic!(
-            "temp root refused: {error:?}; requested: {requested:?}; \
-             GetLongPathNameW: {long:?}; GetFinalPathNameByHandleW: {final_name:?}"
-        );
+    let error = match open_root(requested, false) {
+        Ok(held) => {
+            drop(held);
+            return;
+        }
+        Err(error) => error,
+    };
+    let long = read_long_path(requested.to_str().unwrap());
+    let final_name = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(requested)
+        .and_then(|file| final_path(&file));
+    panic!(
+        "temp root refused: {error:?}; requested: {requested:?}; \
+         GetLongPathNameW: {long:?}; GetFinalPathNameByHandleW: {final_name:?}"
+    );
+}
+
+#[test]
+fn windows_profile_opens_a_short_name_root() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("long browser profile root");
+    fs::create_dir(&path).unwrap();
+    let input = wide_z(path.as_os_str()).unwrap();
+    let mut wide = [0; 264];
+    let len =
+        unsafe { GetShortPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    assert_ne!(len, 0, "GetShortPathNameW: {}", io::Error::last_os_error());
+    assert!(len < wide.len());
+    let short = PathBuf::from(String::from_utf16(&wide[..len]).unwrap());
+    if same_path(
+        short.file_name().unwrap().to_str().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+    ) {
+        eprintln!("skipping 8.3 alias test: the temp volume did not assign a short name");
+        return;
     }
+    let held = open_root(&short, false).expect("open the existing directory by its short name");
+    assert_eq!(held.path(), fs::canonicalize(&path).unwrap());
+    let held = open_root(&short.join("new").join("browser"), true)
+        .expect("create a directory below a short-name ancestor");
+    assert_eq!(
+        held.path(),
+        fs::canonicalize(path.join("new").join("browser")).unwrap()
+    );
 }
 
 #[test]
@@ -204,13 +240,13 @@ fn windows_profile_rejects_a_reparse_ancestor_before_creating_anything() {
     let alias = scratch.0.join("alias");
     symlink_dir(&actual, &alias).unwrap();
     assert!(matches!(
-        HeldRoot::open(&alias.join("new").join("browser"), true),
+        open_root(&alias.join("new").join("browser"), true),
         Err(OpenError::ReparsePoint)
     ));
     assert_eq!(fs::read_dir(&actual).unwrap().count(), 0);
     assert_eq!(security_text(&actual), before);
     assert!(matches!(
-        HeldRoot::open(Path::new(r"\\server\share\profile"), true),
+        open_root(Path::new(r"\\server\share\profile"), true),
         Err(OpenError::UnsupportedVolume)
     ));
 }
@@ -218,7 +254,7 @@ fn windows_profile_rejects_a_reparse_ancestor_before_creating_anything() {
 #[test]
 fn windows_profile_handoff_does_not_dispose_a_replacement() {
     let scratch = Scratch::new();
-    let root = HeldRoot::open(&scratch.0, false).unwrap();
+    let root = open_root(&scratch.0, false).unwrap();
     let profile = root.create_profile(Path::new("live")).unwrap();
     let path = profile.path().to_owned();
     let original = scratch.0.join("original");
@@ -249,7 +285,7 @@ fn windows_profile_handoff_does_not_dispose_a_replacement() {
 #[test]
 fn windows_profile_cleanup_unlinks_a_junction_without_following_it() {
     let scratch = Scratch::new();
-    let root = HeldRoot::open(&scratch.0, false).unwrap();
+    let root = open_root(&scratch.0, false).unwrap();
     let outside = scratch.0.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("marker"), b"external").unwrap();
@@ -345,7 +381,7 @@ fn windows_profile_handle_has_exact_access() {
         FileAccessInformation, NtQueryInformationFile, FILE_ACCESS_INFORMATION,
     };
     let scratch = Scratch::new();
-    let root = HeldRoot::open(&scratch.0, false).unwrap();
+    let root = open_root(&scratch.0, false).unwrap();
     let profile = root.create_profile(Path::new("profile")).unwrap();
     let mut io = IO_STATUS_BLOCK::default();
     let mut info = FILE_ACCESS_INFORMATION::default();
