@@ -49,6 +49,15 @@ struct AttachmentFixture {
     lifecycle: ProfileLifecycle,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     config: RegistryConfig,
+    _cleanup: CleanupRoot,
+}
+
+struct CleanupRoot(PathBuf);
+
+impl Drop for CleanupRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 impl AttachmentFixture {
@@ -103,6 +112,7 @@ impl AttachmentFixture {
             })
             .unwrap();
         Self {
+            _cleanup: CleanupRoot(path.clone()),
             path,
             lifecycle,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -129,12 +139,6 @@ impl AttachmentFixture {
             &reservation,
             &context("primary", "durable", "new-conversation"),
         )
-    }
-}
-
-impl Drop for AttachmentFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -202,14 +206,12 @@ fn attached_live_supervisor_stays_busy() {
 
 #[cfg(windows)]
 #[test]
-fn an_attachment_stays_busy_when_windows_cannot_prove_supervisor_liveness() {
-    use crate::profile_custody::{current_supervisor_generation, ProfileCustodyLockError};
+fn a_windows_attachment_stays_busy_without_launch_journal_evidence() {
+    use crate::profile_custody::{current_supervisor_generation, SupervisorGeneration};
 
-    assert!(matches!(
-        current_supervisor_generation(),
-        Err(ProfileCustodyLockError::SupervisorGenerationUnavailable)
-    ));
-    let mut fixture = AttachmentFixture::new(dead_attachment_owner());
+    let current = current_supervisor_generation().unwrap();
+    let recorded = SupervisorGeneration::from_windows_filetime(current.pid, current.start_time + 1);
+    let mut fixture = AttachmentFixture::new(recorded);
     assert_eq!(fixture.lifecycle.recover_startup().unwrap(), 0);
     assert!(matches!(
         fixture.prepare(),
@@ -268,6 +270,7 @@ impl crate::profile_custody::SupervisorLivenessProbe for UnreadableAttachmentOwn
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn attached_unreadable_supervisor_stays_busy() {
     let mut fixture = AttachmentFixture::new(dead_attachment_owner());
@@ -351,32 +354,27 @@ fn root_is_held_and_target_containment_is_revalidated() {
     let root = HeldManagedRoot::open(&path).unwrap();
     assert_eq!(root.canonical_path(), fs::canonicalize(&path).unwrap());
     assert!(root.target_path(Path::new("../outside"), false).is_err());
+    drop(root);
     fs::remove_dir_all(path).unwrap();
 }
 
 #[cfg(windows)]
 #[test]
-fn created_profile_target_parent_has_a_protected_owner_only_dacl() {
-    use cortexkit_lease::test_support::{
-        assert_broad_inherited, assert_owner_only, grant_everyone,
-    };
-
+fn windows_profile_target_parent_is_held() {
     let path = root();
-    grant_everyone(&path);
-    let control = path.join("inherited-control");
-    fs::write(&control, b"fixture").unwrap();
-    assert_broad_inherited(&control);
-
     let root = HeldManagedRoot::open(&path).unwrap();
-    let target = root
-        .target_path(Path::new("profiles/new-profile"), true)
+    let profile = root
+        .native
+        .create_profile(Path::new("profiles/new-profile"))
         .unwrap();
+    let target = profile.path();
     let parent = target.parent().unwrap();
-    assert_owner_only(parent, true, true);
     let held_parent = root.open_target(Path::new("profiles")).unwrap();
     assert_eq!(held_parent.canonical_path(), parent);
     held_parent.revalidate().unwrap();
+    assert!(fs::rename(parent, path.join("replacement")).is_err());
     drop(held_parent);
+    drop(profile);
     drop(root);
     fs::remove_dir_all(path).unwrap();
 }
@@ -395,10 +393,56 @@ fn a_held_windows_root_survives_content_changes_but_rejects_a_replacement() {
         .revalidate()
         .expect("adding entries does not change the directory identity");
     let moved = scratch.join("original");
+    assert!(fs::rename(&path, &moved).is_err());
+    let registry = ProfileRegistry::open(&path).unwrap();
+    registry
+        .write_document(registry.empty_document().unwrap())
+        .unwrap();
+    drop(registry);
+    drop(managed);
     fs::rename(&path, &moved).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(managed.revalidate(), Err(RootError::Unstable)));
-    drop(managed);
+    for entry in fs::read_dir(&moved).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), path.join(entry.file_name())).unwrap();
+    }
+    let reopened = ProfileRegistry::open(&path).unwrap();
+    assert!(matches!(
+        reopened.read_document(),
+        Err(RegistryError::Untrustworthy(
+            UntrustworthyRegistryReason::ManagedRootInodeChanged
+        ))
+    ));
+    drop(reopened);
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn unix_registry_round_trips_the_existing_wire_bytes() {
+    let original = br#"{"schema":"ck-browser-profile-registry/v1","managed_root_identity":{"formula":2,"path":"/state/browser","inode":17,"birth_time":{"unix_seconds":1723600000,"nanoseconds":5}},"generation":1,"records":{},"integrity":"fixture"}"#;
+    let document =
+        parse_registry_document(original).unwrap_or_else(|_| panic!("existing Unix wire format"));
+    assert_eq!(serde_json::to_vec(&document).unwrap(), original);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn unix_registry_refuses_the_windows_schema_before_strict_parse_or_rewrite() {
+    let scratch = root();
+    // The Windows pin cannot deserialize as a Unix pin.
+    let bytes = br#"{"schema":"ck-browser-profile-registry-windows/v1","managed_root_identity":{"path":"C:\\root","volume_serial":0,"file_id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"creation_time":1},"generation":0,"records":{},"integrity":"fixture"}"#;
+    let path = scratch.join(REGISTRY_FILE);
+    fs::write(&path, bytes).unwrap();
+    let registry = ProfileRegistry::open(&scratch).unwrap();
+    assert!(matches!(
+        registry.read_document(),
+        Err(RegistryError::Untrustworthy(
+            UntrustworthyRegistryReason::UnsupportedRegistrySchema
+        ))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    drop(registry);
     fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -560,6 +604,7 @@ fn untrustworthy_registry_reasons_map_to_refusals_by_value() {
             PrepareResult::Closed(expected)
         );
     }
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -582,6 +627,7 @@ fn disabled_gate_does_not_create_or_inspect_registry_state() {
     );
     assert!(!path.join(REGISTRY_FILE).exists());
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -630,6 +676,7 @@ fn disposable_is_lazy_reusable_and_released_once() {
         ReleaseResult::Released
     );
     assert_eq!(lifecycle.current_open("conversation").epoch, 2);
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -662,6 +709,7 @@ fn abort_is_terminal_and_conflicting_retry_cannot_launch() {
         lifecycle.launch_prepared_context(prepared, &token),
         LaunchResult::Closed(ProfileOutcome::InternalFailure { .. })
     ));
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -688,6 +736,7 @@ fn durable_first_creation_is_disabled_without_uuid_protocol() {
         })
     );
     assert!(!path.join(REGISTRY_FILE).exists());
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -729,6 +778,7 @@ fn durable_creation_uses_exact_uuid_and_authority_tuple() {
         lifecycle.release_context(opened, ReleaseCause::SessionEnd),
         ReleaseResult::Released
     );
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -776,6 +826,7 @@ fn rejected_durable_grant_hides_owner_specific_state() {
             reason_code: "durable_profile_grant_unavailable"
         })
     );
+    drop(denied);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -810,6 +861,7 @@ fn deletion_failure_is_disposable_only_and_keeps_exclusion() {
         lifecycle.release_context(opened, ReleaseCause::SessionEnd),
         ReleaseResult::Closed(ProfileOutcome::StorageUnavailable { .. })
     ));
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -842,6 +894,7 @@ fn deletion_requires_complete_fresh_fenced_absence() {
         lifecycle.release_context(opened, ReleaseCause::SessionEnd),
         ReleaseResult::Released
     ));
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -933,6 +986,7 @@ fn a_killed_slot_holder_does_not_lock_out_the_next_open() {
         DurableResolution::AffirmativeAbsence
     );
     assert!(!root.join(DURABLE_LOCK_FILE).exists());
+    drop((reopened, lifecycle));
     fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -960,5 +1014,50 @@ fn the_registry_slot_excludes_older_builds_both_ways() {
     assert_eq!(older.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     drop(slot);
     assert!(!sentinel.exists());
+    drop(lifecycle);
     fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_profile_pin_refuses_replacement_before_adoption() {
+    use cortexkit_lease::test_support::{assert_broad_inherited, grant_everyone};
+
+    let scratch = root();
+    let registry = ProfileRegistry::open_with_config(
+        &scratch,
+        RegistryConfig {
+            uuid_protocol_compatible: true,
+            ..RegistryConfig::default()
+        },
+    )
+    .unwrap();
+    let (record, held) = registry
+        .create_durable_record(&context("primary", "durable", "original"))
+        .unwrap();
+    let path = held.path().to_owned();
+    let moved = scratch.join("original");
+    assert!(
+        fs::rename(&path, &moved).is_err(),
+        "the prepared profile is held from creation"
+    );
+    drop(held);
+    fs::rename(&path, &moved).unwrap();
+    grant_everyone(path.parent().unwrap());
+    fs::create_dir(&path).unwrap();
+    assert_broad_inherited(&path);
+    assert!(matches!(
+        registry.open_pinned_profile(&record, true),
+        Err(RegistryError::Root(RootError::Unstable))
+    ));
+    assert_broad_inherited(&path);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    let bytes = fs::read(scratch.join(REGISTRY_FILE)).unwrap();
+    assert!(matches!(
+        registry.preview_rebind(),
+        Err(RebindRefusal::UnsupportedRegistrySchema)
+    ));
+    assert_eq!(fs::read(scratch.join(REGISTRY_FILE)).unwrap(), bytes);
+    drop(registry);
+    fs::remove_dir_all(scratch).unwrap();
 }

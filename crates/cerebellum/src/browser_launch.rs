@@ -5307,16 +5307,12 @@ where
             .map_err(|_| BrowserLaunchOutcome::CleanupFailure {
                 stage: LaunchCleanupStage::RecordTerminalization,
             })?;
-        self.release_and_delete(&held.claim, &held.attempt)?;
-        match self
-            .lifecycle
-            .complete_opened_rollback(rollback, &held.attempt)
-        {
-            ReleaseResult::Released => Ok(()),
-            ReleaseResult::Closed(_) => Err(BrowserLaunchOutcome::CleanupFailure {
-                stage: cleanup_stage_after_profile_completion(&held.attempt),
-            }),
-        }
+        self.finish_rollback(&held.claim, &held.attempt, |lifecycle| {
+            matches!(
+                lifecycle.complete_opened_rollback(rollback, &held.attempt),
+                ReleaseResult::Released
+            )
+        })
     }
 
     fn rollback_prepared_parts(
@@ -5344,16 +5340,12 @@ where
         let attempt = attempt.ok_or(BrowserLaunchOutcome::CleanupFailure {
             stage: LaunchCleanupStage::RecordTerminalization,
         })?;
-        self.release_and_delete(&claim, &attempt)?;
-        match self
-            .lifecycle
-            .complete_prepared_rollback(rollback, &attempt)
-        {
-            AbortResult::Aborted(_) => Ok(()),
-            AbortResult::Closed(_) => Err(BrowserLaunchOutcome::CleanupFailure {
-                stage: cleanup_stage_after_profile_completion(&attempt),
-            }),
-        }
+        self.finish_rollback(&claim, &attempt, |lifecycle| {
+            matches!(
+                lifecycle.complete_prepared_rollback(rollback, &attempt),
+                AbortResult::Aborted(_)
+            )
+        })
     }
 
     fn release_unprepared(
@@ -5365,19 +5357,14 @@ where
             .map_err(|_| BrowserLaunchOutcome::CleanupFailure {
                 stage: LaunchCleanupStage::RecordTerminalization,
             })?;
-        match self.locks.release_exact(claim) {
-            Ok(ProfileCustodyRelease::Released) => Ok(()),
-            Ok(ProfileCustodyRelease::HolderMismatch { .. } | ProfileCustodyRelease::Missing)
-            | Err(_) => Err(BrowserLaunchOutcome::CleanupFailure {
-                stage: LaunchCleanupStage::CustodyRelease,
-            }),
-        }
+        self.release_rollback_holder(claim)
     }
 
-    fn release_and_delete(
+    fn finish_rollback(
         &mut self,
         claim: &ProfileCustodyClaim,
         attempt: &PreparedProfileAttempt,
+        complete: impl FnOnce(&mut ProfileLifecycle) -> bool,
     ) -> Result<(), BrowserLaunchOutcome> {
         if claim.profile_directory() != Some(attempt.directory()) {
             return Err(BrowserLaunchOutcome::CleanupFailure {
@@ -5391,16 +5378,28 @@ where
                 }
             })?;
         }
-        match self.locks.release_exact(claim) {
-            Ok(ProfileCustodyRelease::Released) => {}
-            Ok(ProfileCustodyRelease::HolderMismatch { .. } | ProfileCustodyRelease::Missing)
-            | Err(_) => {
-                return Err(BrowserLaunchOutcome::CleanupFailure {
-                    stage: LaunchCleanupStage::CustodyRelease,
-                })
-            }
+        #[cfg(not(windows))]
+        self.release_rollback_holder(claim)?;
+        if !complete(self.lifecycle) {
+            return Err(BrowserLaunchOutcome::CleanupFailure {
+                stage: cleanup_stage_after_profile_completion(attempt),
+            });
         }
+        #[cfg(windows)]
+        self.release_rollback_holder(claim)?;
         Ok(())
+    }
+
+    fn release_rollback_holder(
+        &mut self,
+        claim: &ProfileCustodyClaim,
+    ) -> Result<(), BrowserLaunchOutcome> {
+        match self.locks.release_exact(claim) {
+            Ok(ProfileCustodyRelease::Released) => Ok(()),
+            _ => Err(BrowserLaunchOutcome::CleanupFailure {
+                stage: LaunchCleanupStage::CustodyRelease,
+            }),
+        }
     }
 }
 

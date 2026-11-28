@@ -46,6 +46,8 @@ pub mod process;
 #[cfg(windows)]
 mod process_readings;
 #[cfg(windows)]
+pub mod profile_fs;
+#[cfg(windows)]
 mod registry_values;
 #[cfg(any(target_os = "windows", test))]
 mod session;
