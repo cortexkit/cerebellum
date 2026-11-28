@@ -175,6 +175,18 @@ jobs:
           timeout 90s sudo -n apt-get install -qy --no-install-recommends xvfb xauth libjpeg-dev
           bash crates/cerebellum-computer/src/platform/linux/fixtures/run-picture.sh
 
+      - name: Native X11 keyboard and fronting safety
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+            echo 'Skipping X11 keyboard tests outside GitHub-hosted Ubuntu.'
+            exit 0
+          fi
+          timeout 90s sudo -n apt-get install -qy --no-install-recommends xvfb xauth dbus-daemon python3
+          bash crates/cerebellum-computer/src/platform/linux/fixtures/run-keyboard.sh
+
   test-windows:
     name: Test (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}

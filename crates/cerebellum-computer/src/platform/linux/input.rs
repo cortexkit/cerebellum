@@ -127,6 +127,11 @@ impl Seat {
         Ok((devices.keyboard, devices.keyboard_master))
     }
 
+    pub(super) fn keys_confirmed_up(&self, keys: &[u8]) -> bool {
+        self.keyboards()
+            .is_ok_and(|(_, master)| self.connection.keys_confirmed_up(master, keys) == Ok(true))
+    }
+
     pub fn marker(&self) -> Result<(), &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;

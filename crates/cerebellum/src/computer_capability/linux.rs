@@ -122,6 +122,16 @@ type TestReadBracket = dyn Fn(
     + Sync;
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardCheckpoint {
+    WaitingForSeat,
+    BeforeKey,
+}
+
+#[cfg(test)]
+type TestKeyboardCheckpoint = dyn Fn(u32, KeyboardCheckpoint) + Send + Sync;
+
+#[cfg(test)]
 pub(super) struct PictureFrontTest {
     pub observer: InputObserverLiveness,
     pub bracket: Box<TestReadBracket>,
@@ -294,6 +304,8 @@ pub(super) struct LinuxSession {
     fronting_reviewed: bool,
     #[cfg(test)]
     pub(super) picture_front_for_test: Option<Arc<PictureFrontTest>>,
+    #[cfg(test)]
+    keyboard_checkpoint_for_test: Option<Arc<TestKeyboardCheckpoint>>,
     #[cfg(test)]
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
@@ -511,6 +523,8 @@ impl LinuxSession {
             fronting_reviewed: false,
             #[cfg(test)]
             picture_front_for_test: None,
+            #[cfg(test)]
+            keyboard_checkpoint_for_test: None,
             #[cfg(test)]
             proof_for_test: None,
             #[cfg(test)]
@@ -1214,10 +1228,36 @@ impl LinuxDriver {
             })
             .transpose()?;
         let (seat, epoch, environment) = self.keyboard_session().map_err(input_preflight)?;
-        let _lane = seat.take(cancelled).map_err(input_preflight)?;
+        #[cfg(test)]
+        let polls = std::cell::Cell::new(0_u8);
+        #[cfg(test)]
+        let observe_wait = || {
+            let count = polls.get();
+            polls.set(count.saturating_add(1));
+            // A second poll means the first acquisition attempt found the
+            // seat occupied, not merely that dispatch reached the seat.
+            if count == 1 {
+                if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
+                    checkpoint(request.target.pid, KeyboardCheckpoint::WaitingForSeat);
+                }
+            }
+            cancelled()
+        };
+        #[cfg(test)]
+        let seat_cancelled = &observe_wait;
+        #[cfg(not(test))]
+        let seat_cancelled = cancelled;
+        let _lane = seat.take(seat_cancelled).map_err(input_preflight)?;
         let (window, stack) = Self::bind_window(&seat, &request.target).map_err(input_preflight)?;
-        let floor = || self.keyboard_floor(&request.target);
-        floor().map_err(input_preflight)?;
+        self.keyboard_floor(&request.target)
+            .map_err(input_preflight)?;
+        let floor = || {
+            #[cfg(test)]
+            if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
+                checkpoint(request.target.pid, KeyboardCheckpoint::BeforeKey);
+            }
+            self.keyboard_floor(&request.target)
+        };
         let shortcuts = keyboard::read_shortcuts(&environment, self.session.identity.as_deref());
         let plan =
             keyboard::Plan::preflight(&seat, &request.action, &shortcuts).map_err(|error| {

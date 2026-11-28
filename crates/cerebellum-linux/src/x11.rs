@@ -310,6 +310,8 @@ pub struct Connection {
     read_count: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "x11-test-support")]
     before_image_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "x11-test-support")]
+    after_key_post: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Connection {
@@ -382,6 +384,8 @@ impl Connection {
             read_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "x11-test-support")]
             before_image_read: std::sync::Mutex::new(None),
+            #[cfg(feature = "x11-test-support")]
+            after_key_post: std::sync::Mutex::new(None),
         })
     }
 
@@ -577,11 +581,57 @@ impl Connection {
             .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?;
         let sequence = request.sequence_number();
         request.check()?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let after = self.after_key_post.lock().unwrap().take();
+            if let Some(after) = after {
+                after();
+            }
+        }
         Ok(sequence)
     }
 
     pub fn keymap_pressed(&self) -> Result<[u8; 32], Error> {
         Ok(self.wire.query_keymap()?.reply()?.keys)
+    }
+
+    /// A clear core bitmap is not sufficient: an XTEST up can clear the
+    /// master bit while a physical slave still holds the same key.
+    pub fn keys_confirmed_up(&self, master: u16, keys: &[u8]) -> Result<bool, Error> {
+        let all_up = |bitmap: &[u8; 32]| {
+            keys.iter()
+                .all(|&key| bitmap[usize::from(key / 8)] & (1 << (key % 8)) == 0)
+        };
+        if !all_up(&self.keymap_pressed()?) {
+            return Ok(false);
+        }
+        let devices = self
+            .wire
+            .xinput_xi_query_device(xinput::Device::ALL)?
+            .reply()?
+            .infos;
+        let mut read_slave = false;
+        for device in devices.into_iter().filter(|device| {
+            device.enabled
+                && device.type_ == xinput::DeviceType::SLAVE_KEYBOARD
+                && device.attachment == master
+        }) {
+            let device = u8::try_from(device.deviceid).map_err(|_| Error::Unreadable)?;
+            let state = self.wire.xinput_query_device_state(device)?.reply()?;
+            let mut keyboards = state.classes.iter().filter_map(|class| match &class.data {
+                xinput::InputStateData::Key(keyboard) => Some(keyboard),
+                _ => None,
+            });
+            let keyboard = keyboards.next().ok_or(Error::Unreadable)?;
+            if keyboards.next().is_some() {
+                return Err(Error::Unreadable);
+            }
+            if !all_up(&keyboard.keys) {
+                return Ok(false);
+            }
+            read_slave = true;
+        }
+        read_slave.then_some(true).ok_or(Error::Unreadable)
     }
 
     pub fn keyboard_state(&self) -> Result<KeyboardState, Error> {

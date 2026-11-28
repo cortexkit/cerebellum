@@ -93,11 +93,7 @@ impl Held<'_> {
         }
         // The compositor or post receipt cannot attest that all devices are
         // up. This is server state, not evidence a window consumed a release.
-        let released = self.seat.connection.keymap_pressed().is_ok_and(|pressed| {
-            self.keys
-                .iter()
-                .all(|&code| !keyboard::is_down(&pressed, code))
-        });
+        let released = self.seat.keys_confirmed_up(&self.keys);
         self.keys.clear();
         if released {
             HeldStateDisposition::Released { posts_returned }
@@ -196,12 +192,7 @@ fn run_posts(
                     })?;
                 report.posts_returned += 1;
                 if !step.down {
-                    let pressed = target
-                        .seat
-                        .connection
-                        .keymap_pressed()
-                        .map_err(|_| "held_input_unconfirmed")?;
-                    if keyboard::is_down(&pressed, step.code) {
+                    if !target.seat.keys_confirmed_up(&[step.code]) {
                         return Err("held_input_unconfirmed");
                     }
                     held.keys.retain(|&code| code != step.code);
