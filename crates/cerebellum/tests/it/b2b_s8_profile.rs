@@ -291,6 +291,9 @@ fn invalid_artifact_is_a_non_mutating_gate_failure() {
         })
     );
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    // On Windows the lifecycle holds its root open without delete sharing, so
+    // it has to be dropped before the directory can be removed.
+    drop(lifecycle);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -319,6 +322,8 @@ fn gate_failure_is_fail_closed_for_all_dispositions() {
         );
     }
     assert!(!root.join(".ck-browser-profile-v1.json").exists());
+    // As above: release the held Windows root before removing it.
+    drop(lifecycle);
     std::fs::remove_dir_all(root).unwrap();
 }
 
