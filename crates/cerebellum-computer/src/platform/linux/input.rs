@@ -140,7 +140,7 @@ impl Seat {
             .map_err(|_| UNAVAILABLE)?;
         self.consume(
             &mut observer,
-            Some(Echo::exact(RawInput::Motion(true))),
+            Some(Echo::exact(RawInput::Motion(0, 0))),
             None,
         )?;
         Ok(())
@@ -183,6 +183,61 @@ impl Seat {
         let _ = self.consume(
             &mut observer,
             Some(Echo::exact(RawInput::Key(u32::from(code), false))),
+            None,
+        );
+        Ok(())
+    }
+
+    pub(super) fn pointer_buttons(&self) -> Result<Vec<u32>, &'static str> {
+        let master = self
+            .observer
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .devices
+            .pointer_master;
+        self.connection
+            .pointer_buttons(master)
+            .map_err(|_| super::pointer::UNVERIFIABLE)
+    }
+
+    pub(super) fn post_pointer(
+        &self,
+        event: super::pointer::Event,
+        inputs: u64,
+        commit: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<Result<(), &'static str>, &'static str> {
+        use super::pointer::{Event, UNVERIFIABLE};
+        let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.consume(&mut observer, None, None)?;
+        if observer.inputs != inputs {
+            return Err(PERSON);
+        }
+        commit()?;
+        let raw = match event {
+            Event::Motion(point) => {
+                self.connection
+                    .post_pointer_motion(point)
+                    .map_err(|_| UNVERIFIABLE)?;
+                RawInput::Motion(point.0.into(), point.1.into())
+            }
+            Event::Button(button, down) => {
+                self.connection
+                    .post_pointer_button(button, down)
+                    .map_err(|_| UNVERIFIABLE)?;
+                RawInput::Button(button.into(), down)
+            }
+        };
+        Ok(self
+            .consume(&mut observer, Some(Echo::exact(raw)), None)
+            .map(|_| ()))
+    }
+
+    pub(super) fn release_button(&self, button: u8) -> Result<(), Error> {
+        let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
+        self.connection.post_pointer_button(button, false)?;
+        let _ = self.consume(
+            &mut observer,
+            Some(Echo::exact(RawInput::Button(button.into(), false))),
             None,
         );
         Ok(())
@@ -288,7 +343,9 @@ impl Observer {
                 InputReading::Raw(source, event) => {
                     let xtest = match event {
                         RawInput::Key(..) => self.devices.keyboard,
-                        RawInput::Button(..) | RawInput::Motion(..) => self.devices.pointer,
+                        RawInput::Button(..) | RawInput::Motion(..) | RawInput::OtherMotion => {
+                            self.devices.pointer
+                        }
                     };
                     let matches = source == xtest && pending.is_some_and(|echo| echo.raw == event);
                     if candidate {

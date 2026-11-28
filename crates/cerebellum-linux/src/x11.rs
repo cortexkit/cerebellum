@@ -312,6 +312,8 @@ pub struct Connection {
     before_image_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
     after_key_post: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "x11-test-support")]
+    after_button_press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Connection {
@@ -386,6 +388,8 @@ impl Connection {
             before_image_read: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
             after_key_post: std::sync::Mutex::new(None),
+            #[cfg(feature = "x11-test-support")]
+            after_button_press: std::sync::Mutex::new(None),
         })
     }
 
@@ -460,6 +464,89 @@ impl Connection {
         self.wire
             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, x11rb::NONE, 0, 0, 0)?
             .check()?;
+        Ok(())
+    }
+
+    pub fn pointer_position(&self) -> Result<(i16, i16), Error> {
+        let reply = self.wire.query_pointer(self.root())?.reply()?;
+        if !reply.same_screen || reply.root != self.root() {
+            return Err(Error::Unreadable);
+        }
+        Ok((reply.root_x, reply.root_y))
+    }
+
+    /// Follow server hit testing through the window-manager frame and input-only children.
+    pub fn window_at(&self, point: (i16, i16)) -> Result<u32, Error> {
+        let root = self.root();
+        let mut window = root;
+        for _ in 0..64 {
+            let reply = self
+                .wire
+                .translate_coordinates(root, window, point.0, point.1)?
+                .reply()?;
+            if !reply.same_screen || reply.child == window {
+                return Err(Error::Unreadable);
+            }
+            if reply.child == x11rb::NONE {
+                return Ok(window);
+            }
+            window = reply.child;
+        }
+        Err(Error::Unreadable)
+    }
+
+    pub fn probe_active_pointer(&self) -> Result<(), Error> {
+        let reply = self
+            .wire
+            .grab_pointer(
+                false,
+                self.root(),
+                xproto::EventMask::NO_EVENT,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )?
+            .reply()?;
+        if reply.status != xproto::GrabStatus::SUCCESS {
+            return Err(Error::Unreadable);
+        }
+        self.wire.ungrab_pointer(x11rb::CURRENT_TIME)?.check()?;
+        Ok(())
+    }
+
+    pub fn post_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
+        self.wire
+            .xtest_fake_input(
+                xproto::MOTION_NOTIFY_EVENT,
+                0,
+                0,
+                self.root(),
+                point.0,
+                point.1,
+                0,
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
+        let kind = if down {
+            xproto::BUTTON_PRESS_EVENT
+        } else {
+            xproto::BUTTON_RELEASE_EVENT
+        };
+        self.wire
+            .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?
+            .check()?;
+        #[cfg(feature = "x11-test-support")]
+        if down {
+            let hook = self.after_button_press.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         Ok(())
     }
 
@@ -541,14 +628,23 @@ impl Connection {
                 Event::XinputRawButtonRelease(e) => {
                     InputReading::Raw(e.sourceid, RawInput::Button(e.detail, false))
                 }
-                Event::XinputRawMotion(e) => InputReading::Raw(
-                    e.sourceid,
-                    RawInput::Motion(
-                        e.axisvalues_raw
-                            .iter()
-                            .all(|v| v.integral == 0 && v.frac == 0),
-                    ),
-                ),
+                Event::XinputRawMotion(e) => {
+                    let axes = e.valuator_mask.first().copied().unwrap_or(0);
+                    let xy_only = axes & !3 == 0 && e.valuator_mask.iter().skip(1).all(|&w| w == 0);
+                    let mut values = e.axisvalues_raw.iter();
+                    let mut axis = |bit| {
+                        if axes & bit == 0 {
+                            Some(0)
+                        } else {
+                            values.next().filter(|v| v.frac == 0).map(|v| v.integral)
+                        }
+                    };
+                    let raw = match (xy_only, axis(1), axis(2)) {
+                        (true, Some(x), Some(y)) => RawInput::Motion(x, y),
+                        _ => RawInput::OtherMotion,
+                    };
+                    InputReading::Raw(e.sourceid, raw)
+                }
                 Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
                     InputReading::Destroyed(e.window)
                 }
@@ -741,6 +837,23 @@ impl Connection {
             return Err(Error::Unreadable);
         }
         Ok(pointer.buttons)
+    }
+
+    pub fn all_master_pointer_buttons(&self) -> Result<Vec<(u16, Vec<u32>)>, Error> {
+        let devices = self
+            .wire
+            .xinput_xi_query_device(xinput::Device::ALL_MASTER)?
+            .reply()?;
+        let mut buttons = Vec::new();
+        for device in devices.infos {
+            if device.type_ == xinput::DeviceType::MASTER_POINTER {
+                buttons.push((device.deviceid, self.pointer_buttons(device.deviceid)?));
+            }
+        }
+        if buttons.is_empty() {
+            return Err(Error::Unreadable);
+        }
+        Ok(buttons)
     }
 
     pub fn open_shortcut_config(path: &Path) -> io::Result<std::fs::File> {
@@ -1239,7 +1352,8 @@ pub enum RawInput {
     Key(u32, bool),
     Button(u32, bool),
     /// True if every raw valuator delta is zero.
-    Motion(bool),
+    Motion(i32, i32),
+    OtherMotion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1626,7 +1740,7 @@ mod tests {
         assert!(observer
             .drain_input()
             .unwrap()
-            .contains(&InputReading::Raw(devices.pointer, RawInput::Motion(true),)));
+            .contains(&InputReading::Raw(devices.pointer, RawInput::Motion(0, 0),)));
     }
 
     #[test]

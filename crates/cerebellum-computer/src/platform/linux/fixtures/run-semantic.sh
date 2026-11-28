@@ -74,6 +74,10 @@ gtk_flags=$(pkg-config --cflags --libs gtk4)
 # shellcheck disable=SC2086
 timeout 45s cc -Wall -Wextra -Werror "$fixture_dir/semantic.c" $gtk_flags -o "$root/editor"
 cp -- "$root/editor" "$root/pinentry-semantic-fixture"
+gtk_pointer_flags=$(pkg-config --cflags --libs gtk+-3.0)
+# GTK 3 exposes X11 screen coordinates through its accessibility Component interface.
+# shellcheck disable=SC2086
+timeout 45s cc -Wall -Wextra -Werror "$fixture_dir/pointer.c" $gtk_pointer_flags -o "$root/pointer"
 
 for kind in x11 wayland; do
     printf '\nNative semantic fixture: %s\n' "$kind"
@@ -119,5 +123,12 @@ for kind in x11 wayland; do
     await owns_focus "$dir/other"
     timeout --kill-after=10s 6m cargo test --locked -p cerebellum --lib \
         computer_capability::linux::semantic_tests::native_gtk_semantic_actions -- --ignored --exact --nocapture
+    if [[ $kind == x11 ]]; then
+        export CK_GTK_POINTER_STATE="$dir/pointer"
+        start "$dir/pointer.log" "$root/pointer" "$CK_GTK_POINTER_STATE"
+        await test -s "$CK_GTK_POINTER_STATE"
+        timeout --kill-after=10s 4m cargo test --locked -p cerebellum --lib \
+            computer_capability::linux::semantic_tests::pointer_tests::native_x11_openbox_gtk_takeover -- --ignored --exact --nocapture
+    fi
     cleanup_children
 done

@@ -102,6 +102,8 @@ fn rig_with(
     }
     configure(&mut session);
     let admitted = session.admitted.clone();
+    let pointer_fronting = fronting_reviewed && session.takeover_reviewed;
+    let pointer_measurement = admitted.contains("computer.takeover_drag");
     let session = Arc::new(session);
     let driver_session = session.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
@@ -111,7 +113,13 @@ fn rig_with(
     )
     .with_app_state_source(Arc::new(Source(session.clone())))
     .with_fronting_bracket_admitted(fronting_reviewed)
-    .with_app_use_fronting_admitted(fronting_reviewed);
+    .with_app_use_fronting_admitted(fronting_reviewed)
+    .with_takeover_pointer_fronting_admitted(pointer_fronting);
+    let plane = if pointer_measurement {
+        plane.with_measured_pointer_recovery_for_test()
+    } else {
+        plane
+    };
     let mut planes = crate::Planes::with_browser_config_journaling(
         Arc::default(),
         None,
@@ -135,6 +143,10 @@ mod picture_tests;
 #[path = "linux_keyboard_tests.rs"]
 mod keyboard_tests;
 
+#[cfg(test)]
+#[path = "linux_pointer_tests.rs"]
+mod pointer_tests;
+
 async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {
         panic!("unexpected consent for {action}")
@@ -146,6 +158,16 @@ async fn wire_observing_consent(
     planes: &crate::Planes,
     action: &str,
     args: Value,
+    before_consent: impl FnMut(),
+) -> Value {
+    wire_with_decision(planes, action, args, "allow_30m", before_consent).await
+}
+
+async fn wire_with_decision(
+    planes: &crate::Planes,
+    action: &str,
+    args: Value,
+    decision: &str,
     mut before_consent: impl FnMut(),
 ) -> Value {
     static NEXT: AtomicU64 = AtomicU64::new(100);
@@ -164,7 +186,7 @@ async fn wire_observing_consent(
             tokio::select! {
                 question = service.card(7, 1) => {
                     before_consent();
-                    assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))));
+                    assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
                 }
                 frame = rx.recv() => {
                     let frame = frame.unwrap();

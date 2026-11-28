@@ -386,7 +386,11 @@ fn require_app_grant(
     if management.computer_grants().holds(caller, &need) {
         return Ok(());
     }
-    Err(json!({
+    Err(app_grant_required(grant))
+}
+
+fn app_grant_required(grant: &ProcessGrant) -> Value {
+    json!({
         "outcome": "app_grant_required",
         "bundle_identity": grant.bundle_identity,
         "remedy": format!(
@@ -395,7 +399,7 @@ fn require_app_grant(
              {bundle}, which asks the person, then retry",
             bundle = grant.bundle_identity
         ),
-    }))
+    })
 }
 
 /// A dispatch refusal in the reply vocabulary the takeover rows declare.
@@ -469,6 +473,34 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
+    use cerebellum_computer::platform::linux::pointer;
+    use cerebellum_computer::platform::process_event::ProcessEventRefusal;
+    let DispatchError::SyntheticSequenceFailed {
+        posts_returned,
+        refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
+        held_state,
+    } = refusal
+    else {
+        return refusal_reply(refusal);
+    };
+    let (outcome, remedy) = match reason.as_str() {
+        pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
+        pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Read state before retrying."),
+        "user_idle_below_threshold" => ("not_idle", "Wait until the person has stepped away before retrying."),
+        "human_or_ambiguous_input" => ("user_seized_control", "The person or another input source took the seat. Ask before trying again."),
+        _ => ("dispatch_failed", "The pointer sequence stopped. Read state before retrying."),
+    };
+    let held_state = match held_state {
+        HeldStateDisposition::NoneHeld => "none_held",
+        HeldStateDisposition::Released { .. } => "released",
+        HeldStateDisposition::Unknown => "unknown",
+    };
+    json!({"outcome": outcome, "reason": reason, "posts_returned": posts_returned,
+        "detail": {"held_state": held_state}, "remedy": remedy})
+}
+
 fn cancelled_before_posting() -> Value {
     super::synthetic_dispatch_refusal(&DispatchError::Cancelled {
         posts_returned: 0,
@@ -534,6 +566,10 @@ where
         arguments: &Value,
         context: super::ServeContext<'_, C>,
     ) -> Value {
+        #[cfg(target_os = "linux")]
+        let linux_pointer = self.linux_session.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let linux_pointer = false;
         #[cfg(windows)]
         if Self::windows_pointer_for_takeover()
             && matches!(capability, ComputerCapability::TakeoverClick | ComputerCapability::TakeoverDrag)
@@ -541,12 +577,21 @@ where
         {
             return invalid("action", "unknown_value");
         }
-        if self.pointer_fronting_for_takeover()
+        if (linux_pointer || self.pointer_fronting_for_takeover())
             && matches!(
                 capability,
                 ComputerCapability::TakeoverClick | ComputerCapability::TakeoverDrag
             )
-            && !cerebellum_computer::platform::DOWN_GESTURE_RECOVERY_MEASURED
+            && !{
+                #[cfg(target_os = "linux")]
+                if self.linux_session.is_some() {
+                    cerebellum_computer::platform::LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED
+                } else {
+                    cerebellum_computer::platform::DOWN_GESTURE_RECOVERY_MEASURED
+                }
+                #[cfg(not(target_os = "linux"))]
+                cerebellum_computer::platform::DOWN_GESTURE_RECOVERY_MEASURED
+            }
             && !{
                 #[cfg(test)]
                 {
@@ -572,11 +617,13 @@ where
         };
         // A scroll's target may be the application's name; it is resolved
         // to a bundle identity once, before anything is placed or asked.
-        if let TakeoverRequest::Scroll { target, .. } = &mut request {
-            *target = match self.resolve_target_name(target).await {
-                Ok(bundle_identity) => bundle_identity,
-                Err(refusal) => return refusal,
-            };
+        if !linux_pointer {
+            if let TakeoverRequest::Scroll { target, .. } = &mut request {
+                *target = match self.resolve_target_name(target).await {
+                    Ok(bundle_identity) => bundle_identity,
+                    Err(refusal) => return refusal,
+                };
+            }
         }
         let super::ServeContext {
             cancel,
@@ -588,7 +635,8 @@ where
             now_ms: _,
         } = context;
 
-        if self.pointer_fronting_for_takeover()
+        if !linux_pointer
+            && self.pointer_fronting_for_takeover()
             && matches!(
                 capability,
                 ComputerCapability::TakeoverMove | ComputerCapability::TakeoverScroll
@@ -723,6 +771,41 @@ where
         target: &ProcessGrant,
         scroll_window: Option<u32>,
     ) -> cerebellum_computer::platform::GlobalPointerGuard {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.linux_session.as_ref() {
+            use cerebellum_computer::platform::linux::pointer::UNVERIFIABLE;
+            use cerebellum_computer::platform::GlobalPointerGuard;
+            let session = Arc::clone(session);
+            let target = target.clone();
+            let image_id = match request {
+                TakeoverRequest::Move { image_id, .. }
+                | TakeoverRequest::Click { image_id, .. }
+                | TakeoverRequest::Drag { image_id, .. } => image_id.clone(),
+                TakeoverRequest::Scroll { .. } => {
+                    return GlobalPointerGuard(Arc::new(move |_| {
+                        session.check_pointer_client(&target, None)
+                    }))
+                }
+            };
+            let management = Arc::clone(management);
+            let conversation = conversation_key.to_owned();
+            return GlobalPointerGuard(Arc::new(move |deadline| {
+                if std::time::Instant::now() >= deadline {
+                    return Err(UNVERIFIABLE);
+                }
+                let images = management.app_state_sessions();
+                let image = images
+                    .resolve_image(&conversation, &image_id)
+                    .ok_or(UNVERIFIABLE)?;
+                let (window, frame) = images
+                    .image_window_geometry(&conversation, &image_id)
+                    .ok_or(UNVERIFIABLE)?;
+                if Some(window) != scroll_window || image_grant(&image) != target {
+                    return Err(UNVERIFIABLE);
+                }
+                session.check_pointer_client(&target, Some((window, frame.ok_or(UNVERIFIABLE)?)))
+            }));
+        }
         let (image_id, points) = match request {
             TakeoverRequest::Move { image_id, to } => (image_id.clone(), vec![*to]),
             TakeoverRequest::Click { image_id, point } => (image_id.clone(), vec![*point]),
@@ -794,6 +877,12 @@ where
         caller: &GrantCaller,
         request: &TakeoverRequest,
     ) -> Result<(ProcessGrant, SyntheticAction, Option<u32>), Value> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.linux_session.as_ref() {
+            return self
+                .place_x11(session, management, conversation_key, caller, request)
+                .await;
+        }
         let (image_id, points) = match request {
             TakeoverRequest::Click { image_id, point } => (image_id, vec![*point]),
             TakeoverRequest::Scroll {
@@ -1028,6 +1117,87 @@ where
         }
     }
 
+    #[cfg(target_os = "linux")]
+    async fn place_x11(
+        &self,
+        session: &Arc<super::linux::LinuxSession>,
+        management: &Arc<ManagementPlane>,
+        conversation_key: &str,
+        caller: &GrantCaller,
+        request: &TakeoverRequest,
+    ) -> Result<(ProcessGrant, SyntheticAction, Option<u32>), Value> {
+        use cerebellum_computer::platform::linux::pointer::UNVERIFIABLE;
+        let unverifiable = || {
+            json!({"outcome":"dispatch_failed", "reason":UNVERIFIABLE,
+            "remedy":"Read state again before retrying. Nothing was posted."})
+        };
+        let (target, action, window) = match request {
+            TakeoverRequest::Scroll {
+                target,
+                axis,
+                lines,
+            } => {
+                let (grant, _) = session.select(target).await?;
+                (
+                    grant,
+                    SyntheticAction::scroll_along(*axis, SyntheticScrollUnit::Line, *lines),
+                    None,
+                )
+            }
+            _ => {
+                let (id, points) = match request {
+                    TakeoverRequest::Move { image_id, to } => (image_id, vec![*to]),
+                    TakeoverRequest::Click { image_id, point } => (image_id, vec![*point]),
+                    TakeoverRequest::Drag { image_id, from, to } => (image_id, vec![*from, *to]),
+                    TakeoverRequest::Scroll { .. } => unreachable!(),
+                };
+                let images = management.app_state_sessions();
+                let image = images
+                    .resolve_image(conversation_key, id)
+                    .ok_or_else(image_unknown)?;
+                if points.iter().any(|point| !inside(&image, *point)) {
+                    return Err(out_of_bounds(&image));
+                }
+                let grant = image_grant(&image);
+                session
+                    .verify_bound(&grant)
+                    .await
+                    .map_err(|_| image_unknown())?;
+                let points: Vec<_> = points
+                    .into_iter()
+                    .map(|point| desktop(&image, point))
+                    .collect();
+                let action = match request {
+                    TakeoverRequest::Click { .. } => {
+                        SyntheticAction::ClickPointer { point: points[0] }
+                    }
+                    TakeoverRequest::Drag { .. } => {
+                        SyntheticAction::drag_pointer(points[0], points[1])
+                    }
+                    _ => SyntheticAction::move_pointer(points[0]),
+                };
+                let window = self
+                    .pointer_fronting_for_takeover()
+                    .then(|| {
+                        images
+                            .image_window(conversation_key, id)
+                            .ok_or_else(unverifiable)
+                    })
+                    .transpose()?;
+                (grant, action, window)
+            }
+        };
+        let need = crate::computer_grants::GrantNeed::App {
+            bundle_identity: target.bundle_identity.clone(),
+            display_name: target.bundle_identity.clone(),
+            code: session.driver().app_code(&target),
+        };
+        if !management.computer_grants().holds(caller, &need) {
+            return Err(app_grant_required(&target));
+        }
+        Ok((target, action, window))
+    }
+
     /// Post one takeover action through the observed global dispatch, which
     /// applies the idle gate, watches for the person's input, and checks the
     /// target's generation and front before every post.
@@ -1046,6 +1216,12 @@ where
         takeover_request: &TakeoverRequest,
         scroll_window: Option<u32>,
     ) -> Value {
+        #[cfg(target_os = "linux")]
+        let linux_session = self.linux_session.clone();
+        #[cfg(target_os = "linux")]
+        let linux_pointer = linux_session.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let linux_pointer = false;
         let Some(row) = FrozenDispatchRow::for_capability(capability.capability_id()) else {
             return json!({
                 "outcome": "dispatch_failed",
@@ -1071,7 +1247,9 @@ where
                 element: AccessibilityElementName::Identifier(target.bundle_identity.clone()),
             },
         );
-        let held_press = if self.pointer_fronting_for_takeover() {
+        let held_press = if self.pointer_fronting_for_takeover()
+            || linux_pointer && matches!(action, SyntheticAction::Scroll { .. })
+        {
             Some(super::held_input::HeldPress::global_send(&target, &action))
         } else {
             super::held_input::HeldPress::global(&target, &action)
@@ -1251,6 +1429,10 @@ where
             let target = target.clone();
             let failure = Arc::clone(&pointer_failure);
             cerebellum_computer::platform::GlobalScrollGuard(Arc::new(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(session) = &linux_session {
+                    return session.check_pointer_client(&target, None);
+                }
                 #[cfg(windows)]
                 let result = if Self::windows_pointer_for_takeover() {
                     windows_scroll_recipient(source.as_ref(), &target, scroll_window).map(|_| ())
@@ -1274,6 +1456,10 @@ where
         let input_source = self.app_state_source.clone();
         let worker_hooks = hooks.clone();
         let record_hooks = hooks.clone();
+        #[cfg(target_os = "linux")]
+        let linux_exact_window = linux_pointer
+            && self.pointer_fronting_for_takeover()
+            && !matches!(takeover_request, TakeoverRequest::Scroll { .. });
         let dispatched = tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
             let _windows_lock = windows_lock;
@@ -1285,8 +1471,11 @@ where
             });
             let cancelled = || cancel.is_cancelled();
             let mut driver = make_driver();
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let exact_window_admitted = true;
+            #[cfg(target_os = "linux")]
+            let exact_window_admitted = !linux_exact_window
+                || scroll_window.is_some_and(|window| driver.accept_linux_pointer_window(window));
             #[cfg(windows)]
             let exact_window_admitted = !Self::windows_pointer_for_takeover()
                 || scroll_window.is_some_and(|window| driver.accept_windows_pointer_window(window));
@@ -1340,6 +1529,8 @@ where
         .unwrap_or(Err(DispatchError::Platform));
         let mut reply = match dispatched {
             Ok(_) => json!({"outcome": "completed"}),
+            #[cfg(target_os = "linux")]
+            Err(refusal) if linux_pointer => linux_pointer_refusal(&refusal),
             #[cfg(windows)]
             Err(refusal) if Self::windows_pointer_for_takeover() => {
                 windows_pointer_refusal(&refusal)

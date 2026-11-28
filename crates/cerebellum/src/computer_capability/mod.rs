@@ -831,7 +831,7 @@ where
 
     /// Keep dormant down-gesture parser/orchestration tests independent of
     /// the production measurement barrier. This override is never compiled in releases.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn with_measured_pointer_recovery_for_test(mut self) -> Self {
         self.down_gesture_recovery_measured = true;
         self

@@ -18,6 +18,7 @@ mod actions;
 pub mod input;
 pub mod launch;
 pub mod picture;
+pub mod pointer;
 mod scoped;
 mod tree;
 
