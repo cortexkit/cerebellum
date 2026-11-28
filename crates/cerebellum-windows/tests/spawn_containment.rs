@@ -19,8 +19,11 @@ use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_NEW_PROCESS;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_DUP_HANDLE,
-    PROCESS_TERMINATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
+
+#[path = "support/spawn_token_probe.rs"]
+mod spawn_token_probe;
 
 const WAIT_MS: u32 = 20_000;
 const MARKER: &str = "s6a-child-marker";
@@ -230,6 +233,18 @@ fn windows_spawn_browser_token_can_open_itself_for_sandboxing() {
     let f = Fixture::new();
     let (spawn, pipe) = f.prepared(Some("probe-broker-token"));
     let (mut child, _command, mut response) = spawn.spawn(pipe, NonZeroUsize::MIN).unwrap();
+    let user_sid = cerebellum_windows::current_process_token_user_sid().unwrap();
+    // SAFETY: This pseudo-handle identifies the test parent.
+    let parent = unsafe { GetCurrentProcess() };
+    let witness = test_process_handle(child.pid(), PROCESS_QUERY_LIMITED_INFORMATION);
+    eprintln!(
+        "parent token: {}",
+        spawn_token_probe::describe(parent, &user_sid)
+    );
+    eprintln!(
+        "child token observed by parent: {}",
+        spawn_token_probe::describe(witness.as_raw_handle(), &user_sid)
+    );
     if std::env::var_os("CK_WINDOWS_BROWSER_CHROME").is_some() {
         assert!(
             cerebellum_windows::current_process_token_facts()
@@ -240,19 +255,18 @@ fn windows_spawn_browser_token_can_open_itself_for_sandboxing() {
             child.token_integrity_and_administrators().unwrap(),
             (0x2000, false)
         );
-        assert_eq!(
-            child.process().token_user_sid().unwrap(),
-            cerebellum_windows::current_process_token_user_sid().unwrap()
-        );
+        assert_eq!(child.process().token_user_sid().unwrap(), user_sid);
     }
     child.resume().unwrap();
     assert_eq!(child.wait(WAIT_MS).unwrap(), Some(0));
-    let mut bytes = [0; 128];
+    let mut bytes = [0; 2048];
     let len = response
         .try_read(&mut bytes)
         .expect("read the broker token probe result");
-    assert_eq!(
-        std::str::from_utf8(&bytes[..len]).unwrap(),
-        "OpenProcessToken(TOKEN_ALL_ACCESS): ok"
-    );
+    let report = String::from_utf8_lossy(&bytes[..len]);
+    let (status, detail) = report
+        .split_once('\n')
+        .unwrap_or((&report, "no token details"));
+    eprintln!("child token observed from inside child: {detail}");
+    assert_eq!(status, "OpenProcessToken(TOKEN_ALL_ACCESS): ok");
 }

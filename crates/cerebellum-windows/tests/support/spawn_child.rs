@@ -1,5 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod spawn_token_probe;
+
 #[cfg(not(windows))]
 fn main() {
     panic!("the spawn child fixture only runs on Windows");
@@ -33,7 +36,15 @@ fn main() {
     // whose value is in the child command line.
     let mut response = unsafe { File::from_raw_handle(output) };
     if probe_token {
-        response.write_all(probe_broker_token().as_bytes()).unwrap();
+        let status = probe_broker_token();
+        let user_sid = cerebellum_windows::current_process_token_user_sid();
+        // SAFETY: This pseudo-handle always names the fixture itself.
+        let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        let details = user_sid.map(|sid| spawn_token_probe::describe(process, &sid));
+        let result = format!("{status}\n{details:?}");
+        response
+            .write_all(&result.as_bytes()[..result.len().min(2000)])
+            .unwrap();
         return;
     }
     let directory = std::env::current_dir().unwrap();
