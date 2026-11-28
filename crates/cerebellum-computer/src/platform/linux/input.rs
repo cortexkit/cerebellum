@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::x11::{Connection, Error, InputDevices, InputReading, RawInput};
+use cerebellum_linux::x11::{Connection, Error, InputDevices, InputReading, KeyboardMap, RawInput};
 
 use crate::dispatch::UserIdleEstimator;
 use crate::platform::{IdleReading, IdleUnreadable, InputObserverLiveness, ProcessGrant};
@@ -93,85 +93,99 @@ impl Seat {
     fn consume(
         &self,
         observer: &mut Observer,
-        expected: Option<RawInput>,
-    ) -> Result<(), &'static str> {
+        echo: Option<Echo>,
+        pivot_map: Option<&KeyboardMap>,
+    ) -> Result<bool, &'static str> {
         if !self.is_live() {
             return Err(UNAVAILABLE);
         }
         let result = self.connection.drain_input().and_then(|readings| {
-            let mut pending = expected;
-            for reading in readings {
-                match reading {
-                    InputReading::Raw(source, event) => {
-                        let xtest = match event {
-                            RawInput::Key(..) => observer.devices.keyboard,
-                            RawInput::Button(..) | RawInput::Motion(..) => observer.devices.pointer,
-                        };
-                        if source == xtest && pending == Some(event) {
-                            pending = None;
-                        } else {
-                            observer.inputs = observer.inputs.wrapping_add(1);
-                            observer.last_input = Some(Instant::now());
-                        }
-                    }
-                    InputReading::Destroyed(id) => {
-                        observer.watches.remove(&id);
-                    }
-                    InputReading::KeymapChanged => {
-                        observer.map_change = observer.map_change.wrapping_add(1)
-                    }
-                    InputReading::Group(group) if group != observer.last_group => {
-                        observer.last_group = group;
-                        observer.group_change = observer.group_change.wrapping_add(1);
-                    }
-                    InputReading::Group(_) => {}
-                }
-            }
-            pending.is_none().then_some(()).ok_or(Error::Unreadable)
+            observer.observe(readings, echo, |master| {
+                pivot_map.is_some_and(|map| {
+                    self.connection.keyboard_device_map_matches(master, map) == Ok(true)
+                })
+            })
         });
-        if result.is_err() {
-            observer.watches.clear();
-            self.live.store(false, Ordering::Release);
-            return Err(UNAVAILABLE);
+        match result {
+            Ok(pivoted) => Ok(pivoted),
+            Err(_) => {
+                observer.watches.clear();
+                self.live.store(false, Ordering::Release);
+                Err(UNAVAILABLE)
+            }
         }
-        Ok(())
     }
 
     pub fn sample(&self) -> Result<Sample, &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
-        self.consume(&mut observer, None)?;
+        self.consume(&mut observer, None, None)?;
         Ok(observer.sample())
     }
 
-    pub fn keyboard_device(&self) -> Result<u16, &'static str> {
-        Ok(self
-            .observer
-            .lock()
-            .map_err(|_| UNAVAILABLE)?
-            .devices
-            .keyboard)
+    pub fn keyboards(&self) -> Result<(u16, u16), &'static str> {
+        let devices = self.observer.lock().map_err(|_| UNAVAILABLE)?.devices;
+        Ok((devices.keyboard, devices.keyboard_master))
     }
 
     pub fn marker(&self) -> Result<(), &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
-        self.consume(&mut observer, None)?;
+        self.consume(&mut observer, None, None)?;
         self.connection
             .post_relative_marker()
             .map_err(|_| UNAVAILABLE)?;
-        self.consume(&mut observer, Some(RawInput::Motion(true)))
+        self.consume(
+            &mut observer,
+            Some(Echo::exact(RawInput::Motion(true))),
+            None,
+        )?;
+        Ok(())
     }
 
-    /// A returned request and its observation are separate: a missed echo
-    /// still leaves a returned down post that may need its paired release.
-    pub fn post_key(&self, code: u8, down: bool) -> Result<Result<(), &'static str>, Error> {
+    /// Keep the post receipt separate from its evidence so an unverified
+    /// down post still gets a paired release.
+    pub(super) fn post_planned_key(
+        &self,
+        code: u8,
+        down: bool,
+        map: &KeyboardMap,
+        pivot: &mut KeyboardPivot,
+    ) -> Result<Result<(), &'static str>, Error> {
         let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
-        self.connection.post_key(code, down)?;
-        Ok(self.consume(&mut observer, Some(RawInput::Key(u32::from(code), down))))
+        let before = observer.sample();
+        let sequence = self.connection.post_key(code, down)?;
+        let echo = pivot.echo(sequence, RawInput::Key(u32::from(code), down));
+        Ok(self
+            .consume(&mut observer, Some(echo), Some(map))
+            .and_then(|pivoted| {
+                pivot.confirm(before, observer.sample(), pivoted)?;
+                if !pivoted
+                    && self
+                        .connection
+                        .keyboard_device_map_matches(observer.devices.keyboard_master, map)
+                        != Ok(true)
+                {
+                    return Err(keyboard::MAP);
+                }
+                Ok(())
+            }))
+    }
+
+    /// Cleanup may still post a release after observation has failed, but
+    /// it never accepts a keyboard pivot as part of a delivery plan.
+    pub(super) fn release_key(&self, code: u8) -> Result<(), Error> {
+        let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
+        self.connection.post_key(code, false)?;
+        let _ = self.consume(
+            &mut observer,
+            Some(Echo::exact(RawInput::Key(u32::from(code), false))),
+            None,
+        );
+        Ok(())
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
-        self.consume(&mut observer, None)?;
+        self.consume(&mut observer, None, None)?;
         if observer.watches.contains_key(&id) {
             return Err("stale_reference");
         }
@@ -202,6 +216,47 @@ impl Drop for SeatGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Echo {
+    raw: RawInput,
+    pivot_sequence: Option<u64>,
+}
+
+impl Echo {
+    fn exact(raw: RawInput) -> Self {
+        Self {
+            raw,
+            pivot_sequence: None,
+        }
+    }
+}
+
+/// One accepted keyboard-source pivot per keyboard action, including all its posts.
+#[derive(Default)]
+pub(super) struct KeyboardPivot {
+    accepted: bool,
+}
+
+impl KeyboardPivot {
+    fn echo(&self, sequence: u64, raw: RawInput) -> Echo {
+        Echo {
+            raw,
+            pivot_sequence: (!self.accepted).then_some(sequence),
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        before: Sample,
+        after: Sample,
+        pivoted: bool,
+    ) -> Result<(), &'static str> {
+        before.unchanged(after)?;
+        self.accepted |= pivoted;
+        Ok(())
+    }
+}
+
 struct Observer {
     devices: InputDevices,
     opened: Instant,
@@ -215,6 +270,73 @@ struct Observer {
 }
 
 impl Observer {
+    fn observe(
+        &mut self,
+        readings: Vec<InputReading>,
+        mut pending: Option<Echo>,
+        mut master_matches_plan: impl FnMut(u16) -> bool,
+    ) -> Result<bool, Error> {
+        let mut candidate = false;
+        let mut pivoted = false;
+        for reading in readings {
+            match reading {
+                InputReading::Raw(source, event) => {
+                    let xtest = match event {
+                        RawInput::Key(..) => self.devices.keyboard,
+                        RawInput::Button(..) | RawInput::Motion(..) => self.devices.pointer,
+                    };
+                    let matches = source == xtest && pending.is_some_and(|echo| echo.raw == event);
+                    if candidate {
+                        // A keyboard pivot is not established until the next
+                        // raw event is the exact key echo that was pending.
+                        if matches {
+                            pivoted = true;
+                        } else {
+                            self.map_change = self.map_change.wrapping_add(1);
+                        }
+                        candidate = false;
+                    }
+                    if matches {
+                        pending = None;
+                    } else {
+                        self.inputs = self.inputs.wrapping_add(1);
+                        self.last_input = Some(Instant::now());
+                    }
+                }
+                InputReading::NewKeyboard {
+                    sequence,
+                    destination,
+                } => {
+                    // The server may describe its internal source switch
+                    // as SetMap. Match the actual post sequence, master and
+                    // read-back map instead of trusting that opcode label.
+                    if !candidate
+                        && !pivoted
+                        && destination == self.devices.keyboard_master
+                        && pending.is_some_and(|echo| echo.pivot_sequence == Some(sequence))
+                        && master_matches_plan(destination)
+                    {
+                        candidate = true;
+                    } else {
+                        self.map_change = self.map_change.wrapping_add(1);
+                    }
+                }
+                InputReading::Destroyed(id) => {
+                    self.watches.remove(&id);
+                }
+                InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
+                InputReading::Group(group) if group != self.last_group => {
+                    self.last_group = group;
+                    self.group_change = self.group_change.wrapping_add(1);
+                }
+                InputReading::Group(_) => {}
+            }
+        }
+        pending
+            .is_none()
+            .then_some(pivoted)
+            .ok_or(Error::Unreadable)
+    }
     fn sample(&self) -> Sample {
         Sample {
             opened: self.opened,
@@ -234,6 +356,16 @@ pub struct Sample {
 }
 
 impl Sample {
+    pub(super) fn unchanged(self, other: Self) -> Result<(), &'static str> {
+        if self.inputs != other.inputs {
+            Err(PERSON)
+        } else if self.map != other.map {
+            Err(keyboard::MAP)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn idle(self) -> IdleReading {
         IdleReading::Milliseconds(
             self.last_input.unwrap_or(self.opened).elapsed().as_millis() as u64
@@ -261,7 +393,7 @@ impl WindowRecord {
         };
         binding.as_ref().ok() == self.binding.as_ref()
             && self.binding.is_some()
-            && self.seat.consume(&mut observer, None).is_ok()
+            && self.seat.consume(&mut observer, None, None).is_ok()
             && observer.watches.get(&self.id) == Some(&self.stamp)
     }
 
@@ -277,7 +409,7 @@ impl WindowRecord {
 impl Drop for WindowRecord {
     fn drop(&mut self) {
         if let Ok(mut observer) = self.seat.observer.lock() {
-            if self.seat.consume(&mut observer, None).is_ok()
+            if self.seat.consume(&mut observer, None, None).is_ok()
                 && observer.watches.get(&self.id) == Some(&self.stamp)
             {
                 observer.watches.remove(&self.id);
@@ -355,4 +487,149 @@ pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool,
         return Err(FOCUS);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod pivot_tests {
+    use super::*;
+
+    const MASTER: u16 = 21;
+    const XTEST: u16 = 47;
+    const PHYSICAL: u16 = 52;
+    const POST: u64 = 0x1_0123;
+    const KEY: RawInput = RawInput::Key(38, true);
+    const ECHO: InputReading = InputReading::Raw(XTEST, KEY);
+    const MAP: &[u8] = &[38, b'a', b'A', 0];
+
+    fn observer() -> Observer {
+        Observer {
+            devices: InputDevices {
+                keyboard: XTEST,
+                keyboard_master: MASTER,
+                pointer: 67,
+                pointer_master: 19,
+                has_physical_slave: true,
+            },
+            opened: Instant::now(),
+            last_input: None,
+            next_window: 0,
+            watches: HashMap::new(),
+            map_change: 0,
+            group_change: 0,
+            last_group: 0,
+            inputs: 0,
+        }
+    }
+
+    fn notify(sequence: u64) -> InputReading {
+        InputReading::NewKeyboard {
+            sequence,
+            destination: MASTER,
+        }
+    }
+
+    fn post(
+        observer: &mut Observer,
+        guard: &mut KeyboardPivot,
+        sequence: u64,
+        readings: &[InputReading],
+        readback: &[u8],
+    ) -> Result<(), &'static str> {
+        let before = observer.sample();
+        let echo = guard.echo(sequence, KEY);
+        let pivoted = observer
+            .observe(readings.to_vec(), Some(echo), |destination| {
+                assert_eq!(destination, MASTER);
+                readback == MAP
+            })
+            .map_err(|_| UNAVAILABLE)?;
+        guard.confirm(before, observer.sample(), pivoted)
+    }
+
+    #[test]
+    fn same_low_sequence_bits_do_not_identify_our_post() {
+        let mut guard = KeyboardPivot::default();
+        assert_eq!(
+            post(
+                &mut observer(),
+                &mut guard,
+                POST,
+                &[notify(POST & 0xffff), ECHO],
+                MAP
+            ),
+            Err(keyboard::MAP)
+        );
+        assert!(!guard.accepted);
+    }
+
+    #[test]
+    fn mismatched_post_pivot_map_refuses_even_with_the_exact_echo() {
+        let mut guard = KeyboardPivot::default();
+        assert_eq!(
+            post(
+                &mut observer(),
+                &mut guard,
+                POST,
+                &[notify(POST), ECHO],
+                &[38, b'z', b'A', 0]
+            ),
+            Err(keyboard::MAP)
+        );
+        assert!(!guard.accepted);
+    }
+
+    #[test]
+    fn second_pivot_is_refused_even_on_a_later_own_post() {
+        let mut guard = KeyboardPivot::default();
+        let mut observer = observer();
+        assert_eq!(
+            post(&mut observer, &mut guard, POST, &[notify(POST), ECHO], MAP),
+            Ok(())
+        );
+        assert!(guard.accepted);
+        let next = POST + 3;
+        assert_eq!(
+            post(&mut observer, &mut guard, next, &[notify(next), ECHO], MAP),
+            Err(keyboard::MAP)
+        );
+    }
+
+    #[test]
+    fn wrong_destination_or_duplicate_notice_or_map_notify_refuses() {
+        for events in [
+            vec![
+                InputReading::NewKeyboard {
+                    sequence: POST,
+                    destination: MASTER + 1,
+                },
+                ECHO,
+            ],
+            vec![notify(POST), notify(POST), ECHO],
+            vec![notify(POST), InputReading::KeymapChanged, ECHO],
+            vec![ECHO, notify(POST)],
+        ] {
+            assert_eq!(
+                post(
+                    &mut observer(),
+                    &mut KeyboardPivot::default(),
+                    POST,
+                    &events,
+                    MAP
+                ),
+                Err(keyboard::MAP),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_raw_event_from_the_physical_keyboard_is_person_input() {
+        let mut guard = KeyboardPivot::default();
+        let events = [notify(POST), InputReading::Raw(PHYSICAL, KEY), ECHO];
+        assert_eq!(
+            post(&mut observer(), &mut guard, POST, &events, MAP),
+            Err(PERSON)
+        );
+        assert!(!guard.accepted);
+    }
 }

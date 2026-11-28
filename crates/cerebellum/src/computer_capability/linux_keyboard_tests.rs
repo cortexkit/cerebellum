@@ -47,30 +47,68 @@ async fn native_x11_keyboard_matrix() {
     assert!(state_text(&read().await).contains("button Apply"));
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
-    // A fresh Xvfb master copies its XTEST slave's keymap on the first
-    // FakeInput. XKB attributes the resulting NewKeyboardNotify to SetMap,
-    // which is not proof the agent's requested map still applies.
-    let first = call("Ab").await;
-    assert_eq!(first["reason"], "keymap_changed", "{first}");
-    assert_eq!(first["posts_returned"], 1, "{first}");
-    assert_eq!(first["detail"]["held_state"], "released", "{first}");
-    assert_eq!(desk.key_events().len(), 2, "only the Shift pair may return");
+    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let devices = x.begin_input_observation().unwrap();
+    let xtest_map = x.keyboard_map_for(devices.keyboard).unwrap();
+    let code_for = |symbol| {
+        xtest_map
+            .codes()
+            .find(|&code| {
+                xtest_map
+                    .level(code, 0, 0)
+                    .is_some_and(|level| level.keysym == symbol)
+            })
+            .unwrap()
+    };
+    let shift = code_for(0xffe1);
+    let a = code_for(u32::from(b'a'));
+    let b = code_for(u32::from(b'b'));
 
-    let reply = call("Ab").await;
-    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
-    assert!(desk.requests().is_empty());
-    let events = desk.key_events();
-    assert_eq!(events.len(), 6, "{events:?}");
-    assert!(events.iter().all(|event| event.0 == desk.target));
-    assert_eq!(reply["containment_rung"], "global_none");
+    for pivot_back in [false, true] {
+        if pivot_back {
+            let physical = desk.physical_keyboard_tap(b);
+            assert_ne!(physical, devices.keyboard);
+            let seen = x.drain_input().unwrap();
+            assert!(seen.iter().any(|event| matches!(event, x11::InputReading::NewKeyboard { destination, .. } if *destination == devices.keyboard_master)), "{seen:?}");
+            assert!(
+                seen.contains(&x11::InputReading::Raw(
+                    physical,
+                    x11::RawInput::Key(u32::from(b), true)
+                )),
+                "{seen:?}"
+            );
+            assert_eq!(desk.key_events().len(), 2);
+            let _ = read().await;
+            let idle = call("a").await;
+            assert_eq!(idle["outcome"], "not_idle", "{idle}");
+            assert!(desk.key_events().is_empty());
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let reply = call("Ab").await;
+        assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+        assert!(desk.requests().is_empty());
+        let seen = x.drain_input().unwrap();
+        assert!(seen.iter().any(|event| matches!(event, x11::InputReading::NewKeyboard { destination, .. } if *destination == devices.keyboard_master)), "{seen:?}");
+        let events = desk.key_events();
+        assert_eq!(
+            events,
+            [
+                (desk.target, shift, true, 0),
+                (desk.target, a, true, 1),
+                (desk.target, a, false, 1),
+                (desk.target, shift, false, 1),
+                (desk.target, b, true, 0),
+                (desk.target, b, false, 0),
+            ]
+        );
+        assert_eq!(reply["containment_rung"], "global_none");
+    }
 
     let reply = call("abc🛰").await;
     assert_eq!(reply["reason"], "character_not_typable", "{reply}");
     assert_eq!(reply["posts_returned"], 0);
     assert!(desk.key_events().is_empty());
 
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
-    x.begin_input_observation().unwrap();
     for (key, symbol) in [("l", b'l'), ("t", b't')] {
         let map = x.keyboard_map().unwrap();
         let code = map

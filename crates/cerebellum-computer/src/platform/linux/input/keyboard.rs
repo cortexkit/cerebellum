@@ -9,7 +9,7 @@ use crate::platform::blocked_chord::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 
-use super::{ancestors, Sample, Seat};
+use super::{ancestors, KeyboardPivot, Sample, Seat};
 
 mod shortcuts;
 pub use shortcuts::{read_shortcuts, Shortcuts};
@@ -31,6 +31,8 @@ pub struct Plan {
     start: KeyboardState,
     lock_variants: u8,
     map: KeyboardMap,
+    slave: u16,
+    master: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -60,13 +62,10 @@ impl Plan {
     ) -> Result<Self, Refusal> {
         let sample = seat.sample()?;
         let x = &seat.connection;
-        let map = x.keyboard_map().map_err(|_| MAP)?;
-        if !x
-            .keyboard_device_map_matches(seat.keyboard_device()?, &map)
-            .map_err(|_| MAP)?
-        {
-            return Err(MAP.into());
-        }
+        let (slave, master) = seat.keyboards()?;
+        // XTEST sends from the slave. The master can still carry the map
+        // of the keyboard the person used most recently.
+        let map = x.keyboard_map_for(slave).map_err(|_| MAP)?;
         let start = x.keyboard_state().map_err(|_| MAP)?;
         let pressed = x.keymap_pressed().map_err(|_| MAP)?;
         if start.latched != 0 || start.latched_group != 0 || seat.sample()?.map != sample.map {
@@ -102,6 +101,8 @@ impl Plan {
             start,
             lock_variants,
             map,
+            slave,
+            master,
         })
     }
 
@@ -149,26 +150,28 @@ impl Plan {
         Ok(())
     }
 
-    pub fn check(&self, seat: &Seat, step: Step) -> Result<(), &'static str> {
+    pub fn check(&self, seat: &Seat, step: Step, posted: bool) -> Result<(), &'static str> {
         let mut expect = self.start;
         expect.base |= step.own_mods;
         expect.effective |= step.own_mods;
         let x = &seat.connection;
-        if !x
-            .keyboard_device_map_matches(seat.keyboard_device()?, &self.map)
-            .map_err(|_| MAP)?
-        {
+        let maps_match = x.keyboard_device_map_matches(self.slave, &self.map) == Ok(true)
+            && (!posted || x.keyboard_device_map_matches(self.master, &self.map) == Ok(true));
+        let state = x.keyboard_state();
+        self.sample.unchanged(seat.sample()?)?;
+        if !maps_match || state != Ok(expect) {
             return Err(MAP);
         }
-        let state = x.keyboard_state().map_err(|_| MAP)?;
-        let observed = seat.sample()?;
-        if state != expect || self.sample.map != observed.map {
-            Err(MAP)
-        } else if self.sample.inputs != observed.inputs {
-            Err(super::PERSON)
-        } else {
-            Ok(())
-        }
+        Ok(())
+    }
+
+    pub(super) fn post(
+        &self,
+        seat: &Seat,
+        step: Step,
+        pivot: &mut KeyboardPivot,
+    ) -> Result<Result<(), &'static str>, cerebellum_linux::x11::Error> {
+        seat.post_planned_key(step.code, step.down, &self.map, pivot)
     }
 }
 

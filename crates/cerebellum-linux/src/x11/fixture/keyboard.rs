@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self as x, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -154,17 +155,61 @@ impl Desk {
         self.wm.delay_ms.store(ms, Ordering::Relaxed);
     }
 
-    pub fn key_events(&self) -> Vec<(u32, u8, bool)> {
+    pub fn key_events(&self) -> Vec<(u32, u8, bool, u16)> {
         self.app.get_input_focus().unwrap().reply().unwrap();
         let mut result = Vec::new();
         while let Some(event) = self.app.poll_for_event().unwrap() {
             match event {
-                Event::KeyPress(e) => result.push((e.event, e.detail, true)),
-                Event::KeyRelease(e) => result.push((e.event, e.detail, false)),
+                Event::KeyPress(e) => result.push((e.event, e.detail, true, e.state.into())),
+                Event::KeyRelease(e) => result.push((e.event, e.detail, false, e.state.into())),
                 _ => {}
             }
         }
         result
+    }
+
+    /// Route a tap through Xvfb's non-XTEST slave, like a physical key.
+    pub fn physical_keyboard_tap(&self, key: u8) -> u16 {
+        let keyboard = self
+            .app
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos
+            .into_iter()
+            .find(|device| {
+                device.enabled
+                    && device.type_ == xinput::DeviceType::SLAVE_KEYBOARD
+                    && device.name == b"Xvfb keyboard"
+            })
+            .expect("Xvfb physical keyboard")
+            .deviceid;
+        let xi = self
+            .app
+            .extension_information(xinput::X11_EXTENSION_NAME)
+            .unwrap()
+            .unwrap();
+        for event in [
+            xinput::DEVICE_KEY_PRESS_EVENT,
+            xinput::DEVICE_KEY_RELEASE_EVENT,
+        ] {
+            // The core event form ignores deviceid and always uses the XTEST slave.
+            self.app
+                .xtest_fake_input(
+                    xi.first_event + event,
+                    key,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u8::try_from(keyboard).unwrap(),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        keyboard
     }
 
     pub fn core_grab(&self, window: u32, code: u8, mods: u8, enable: bool) {

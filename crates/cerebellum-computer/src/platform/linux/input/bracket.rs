@@ -87,7 +87,7 @@ impl Held<'_> {
         }
         let mut posts_returned = 0;
         for code in self.keys.iter().rev() {
-            if self.seat.post_key(*code, false).is_ok() {
+            if self.seat.release_key(*code).is_ok() {
                 posts_returned += 1;
             }
         }
@@ -157,6 +157,7 @@ fn run_posts(
         }
     };
     let mut uncertain_post = false;
+    let mut pivot = super::KeyboardPivot::default();
     let result = (|| {
         for (index, unit) in typing.plan.units.iter().enumerate() {
             let began = Instant::now();
@@ -164,9 +165,7 @@ fn run_posts(
                 let since = Instant::now();
                 while since.elapsed() < typing.interval {
                     check()?;
-                    if typing.plan.sample.inputs != target.seat.sample()?.inputs {
-                        return Err(PERSON);
-                    }
+                    typing.plan.sample.unchanged(target.seat.sample()?)?;
                     std::thread::sleep(POLL.min(typing.interval.saturating_sub(since.elapsed())));
                 }
             }
@@ -174,7 +173,9 @@ fn run_posts(
                 check()?;
                 (typing.floor)()?;
                 target.check()?;
-                typing.plan.check(target.seat, step)?;
+                typing
+                    .plan
+                    .check(target.seat, step, report.posts_returned != 0)?;
                 if !target.active()? {
                     return Err(FOCUS);
                 }
@@ -186,12 +187,14 @@ fn run_posts(
                 if step.down {
                     held.keys.push(step.code);
                 }
-                let observed = target.seat.post_key(step.code, step.down).map_err(|_| {
-                    uncertain_post = true;
-                    UNAVAILABLE
-                })?;
+                let observed = typing
+                    .plan
+                    .post(target.seat, step, &mut pivot)
+                    .map_err(|_| {
+                        uncertain_post = true;
+                        UNAVAILABLE
+                    })?;
                 report.posts_returned += 1;
-                observed?;
                 if !step.down {
                     let pressed = target
                         .seat
@@ -208,9 +211,8 @@ fn run_posts(
                         gate.all_released();
                     }
                 }
-                if typing.plan.sample.inputs != target.seat.sample()?.inputs {
-                    return Err(PERSON);
-                }
+                observed?;
+                typing.plan.sample.unchanged(target.seat.sample()?)?;
             }
             report.units_posted += 1;
             report.slowest_unit_ms = report

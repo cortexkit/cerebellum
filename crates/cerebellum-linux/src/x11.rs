@@ -11,8 +11,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
 use x11rb::connection::Connection as _;
 use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
@@ -466,16 +464,6 @@ impl Connection {
         if !self.wire.xkb_use_extension(1, 0)?.reply()?.supported {
             return Err(Error::Unreadable);
         }
-        self.wire
-            .xkb_select_events(
-                u16::from(xkb::ID::USE_CORE_KBD),
-                xkb::EventType::default(),
-                xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::STATE_NOTIFY,
-                keyboard_map_parts(),
-                keyboard_map_parts(),
-                &xkb::SelectEventsAux::default(),
-            )?
-            .check()?;
         let devices = self
             .wire
             .xinput_xi_query_device(xinput::Device::ALL)?
@@ -501,10 +489,28 @@ impl Connection {
                 return Err(Error::Unreadable);
             }
         }
-        let (keyboard, _) = keyboard.ok_or(Error::Unreadable)?;
+        let (keyboard, keyboard_master) = keyboard.ok_or(Error::Unreadable)?;
         let (pointer, pointer_master) = pointer.ok_or(Error::Unreadable)?;
+        for device in [keyboard_master, keyboard] {
+            let state = if device == keyboard_master {
+                xkb::EventType::STATE_NOTIFY
+            } else {
+                xkb::EventType::default()
+            };
+            self.wire
+                .xkb_select_events(
+                    device,
+                    xkb::EventType::default(),
+                    xkb::EventType::NEW_KEYBOARD_NOTIFY | state,
+                    keyboard_map_parts(),
+                    keyboard_map_parts(),
+                    &xkb::SelectEventsAux::default(),
+                )?
+                .check()?;
+        }
         Ok(InputDevices {
             keyboard,
+            keyboard_master,
             pointer,
             pointer_master,
             has_physical_slave,
@@ -515,7 +521,7 @@ impl Connection {
         self.check()?;
         let mut readings = Vec::new();
         for _ in 0..4096 {
-            let Some(event) = self.wire.poll_for_event()? else {
+            let Some((event, sequence)) = self.wire.poll_for_event_with_sequence()? else {
                 return Ok(readings);
             };
             let reading = match event {
@@ -542,6 +548,12 @@ impl Connection {
                 Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
                     InputReading::Destroyed(e.window)
                 }
+                Event::XkbNewKeyboardNotify(event) if event.response_type & 0x80 == 0 => {
+                    InputReading::NewKeyboard {
+                        sequence,
+                        destination: u16::from(event.device_id),
+                    }
+                }
                 Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                     InputReading::KeymapChanged
                 }
@@ -554,16 +566,18 @@ impl Connection {
         Err(Error::Unreadable)
     }
 
-    pub fn post_key(&self, code: u8, down: bool) -> Result<(), Error> {
+    pub fn post_key(&self, code: u8, down: bool) -> Result<u64, Error> {
         let kind = if down {
             xproto::KEY_PRESS_EVENT
         } else {
             xproto::KEY_RELEASE_EVENT
         };
-        self.wire
-            .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?
-            .check()?;
-        Ok(())
+        let request = self
+            .wire
+            .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?;
+        let sequence = request.sequence_number();
+        request.check()?;
+        Ok(sequence)
     }
 
     pub fn keymap_pressed(&self) -> Result<[u8; 32], Error> {
@@ -614,8 +628,12 @@ impl Connection {
     }
 
     pub fn keyboard_map(&self) -> Result<KeyboardMap, Error> {
-        let reply = self.read_keyboard_map(u16::from(xkb::ID::USE_CORE_KBD))?;
-        let digest = keyboard_map_digest(&reply);
+        self.keyboard_map_for(u16::from(xkb::ID::USE_CORE_KBD))
+    }
+
+    pub fn keyboard_map_for(&self, device: u16) -> Result<KeyboardMap, Error> {
+        let reply = self.read_keyboard_map(device)?;
+        let bytes = keyboard_map_bytes(&reply);
         let types = reply.map.types_rtrn.ok_or(Error::Unreadable)?;
         let symbols = reply.map.syms_rtrn.ok_or(Error::Unreadable)?;
         let actions = reply.map.key_actions.ok_or(Error::Unreadable)?;
@@ -653,11 +671,7 @@ impl Connection {
                 ordinary: !behaviors.iter().any(|b| b.keycode == code),
             });
         }
-        Ok(KeyboardMap {
-            keys,
-            types,
-            digest,
-        })
+        Ok(KeyboardMap { keys, types, bytes })
     }
 
     pub fn keyboard_device_map_matches(
@@ -665,7 +679,7 @@ impl Connection {
         device: u16,
         expected: &KeyboardMap,
     ) -> Result<bool, Error> {
-        Ok(keyboard_map_digest(&self.read_keyboard_map(device)?) == expected.digest)
+        Ok(keyboard_map_bytes(&self.read_keyboard_map(device)?) == expected.bytes)
     }
 
     pub fn pointer_buttons(&self, master: u16) -> Result<Vec<u32>, Error> {
@@ -1037,6 +1051,7 @@ impl Connection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputDevices {
     pub keyboard: u16,
+    pub keyboard_master: u16,
     pub pointer: u16,
     pub pointer_master: u16,
     pub has_physical_slave: bool,
@@ -1053,10 +1068,10 @@ fn keyboard_map_parts() -> xkb::MapPart {
         | xkb::MapPart::VIRTUAL_MOD_MAP
 }
 
-fn keyboard_map_digest(reply: &xkb::GetMapReply) -> [u8; 32] {
+fn keyboard_map_bytes(reply: &xkb::GetMapReply) -> Vec<u8> {
     // Ignore the reply's device number and sequence, not any map bytes.
     let bytes = reply.serialize();
-    Sha256::digest(&bytes[4..]).into()
+    bytes[4..].to_vec()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1074,7 +1089,7 @@ pub struct KeyboardState {
 pub struct KeyboardMap {
     keys: Vec<MappedKey>,
     types: Vec<xkb::KeyType>,
-    digest: [u8; 32],
+    bytes: Vec<u8>,
 }
 
 struct MappedKey {
@@ -1182,6 +1197,7 @@ pub enum InputReading {
     Raw(u16, RawInput),
     Destroyed(u32),
     KeymapChanged,
+    NewKeyboard { sequence: u64, destination: u16 },
     Group(u8),
 }
 
@@ -1473,6 +1489,61 @@ pub fn encode_bgra_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_map_bytes_distinguish_symbols_and_modifiers_but_not_reply_identity() {
+        let mut reply = xkb::GetMapReply {
+            device_id: 3,
+            sequence: 4,
+            length: 0,
+            min_key_code: 38,
+            max_key_code: 38,
+            first_type: 0,
+            n_types: 0,
+            total_types: 0,
+            first_key_sym: 38,
+            n_key_syms: 1,
+            total_syms: 2,
+            first_key_action: 0,
+            n_key_actions: 0,
+            total_actions: 0,
+            first_key_behavior: 0,
+            n_key_behaviors: 0,
+            total_key_behaviors: 0,
+            first_key_explicit: 0,
+            n_key_explicit: 0,
+            total_key_explicit: 0,
+            first_mod_map_key: 38,
+            n_mod_map_keys: 1,
+            total_mod_map_keys: 1,
+            first_v_mod_map_key: 0,
+            n_v_mod_map_keys: 0,
+            total_v_mod_map_keys: 0,
+            virtual_mods: xkb::VMod::default(),
+            map: xkb::GetMapMap {
+                syms_rtrn: Some(vec![xkb::KeySymMap {
+                    kt_index: [0; 4],
+                    group_info: 1,
+                    width: 2,
+                    syms: vec![u32::from(b'a'), u32::from(b'A')],
+                }]),
+                modmap_rtrn: Some(vec![xkb::KeyModMap {
+                    keycode: 38,
+                    mods: xproto::ModMask::SHIFT,
+                }]),
+                ..Default::default()
+            },
+        };
+        let planned = keyboard_map_bytes(&reply);
+        reply.device_id = 5;
+        reply.sequence = 120;
+        assert_eq!(keyboard_map_bytes(&reply), planned);
+        reply.map.syms_rtrn.as_mut().unwrap()[0].syms[1] = u32::from(b'Z');
+        assert_ne!(keyboard_map_bytes(&reply), planned);
+        reply.map.syms_rtrn.as_mut().unwrap()[0].syms[1] = u32::from(b'A');
+        reply.map.modmap_rtrn.as_mut().unwrap()[0].mods = xproto::ModMask::CONTROL;
+        assert_ne!(keyboard_map_bytes(&reply), planned);
+    }
 
     #[test]
     #[ignore = "requires an isolated Xvfb server"]
