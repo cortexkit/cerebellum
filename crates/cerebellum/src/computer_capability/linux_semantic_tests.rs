@@ -1,10 +1,11 @@
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cerebellum_computer::platform::vocabulary::validate_capability_result;
-use cerebellum_linux::atspi::fixture::{Effects, TestAtspiBus};
+use cerebellum_linux::atspi::fixture::{disconnect_client, Effects, TestAtspiBus};
 use cerebellum_linux::{process_generation, ProcessGeneration, ProcessGenerationReading};
 use subc_protocol::FrameType;
+use tokio::sync::oneshot;
 
 use super::tests::{bind_fixture, request};
 use super::*;
@@ -371,15 +372,69 @@ async fn linux_semantic_owner_loss_does_not_rebind_on_the_same_bus() {
 
 #[tokio::test]
 async fn linux_semantic_wait_and_element_do_not_rebind_after_epoch_change() {
+    assert_wait_after_atspi_loss(AtspiLoss::Replaced).await;
+}
+
+#[tokio::test]
+async fn linux_semantic_wait_reports_no_supported_session_without_a_replacement_bus() {
+    assert_wait_after_atspi_loss(AtspiLoss::Gone).await;
+}
+
+#[tokio::test]
+async fn linux_semantic_wait_reports_no_supported_session_after_same_bus_connection_loss() {
+    assert_wait_after_atspi_loss(AtspiLoss::Disconnected).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AtspiLoss {
+    Replaced,
+    Gone,
+    Disconnected,
+}
+
+async fn assert_wait_after_atspi_loss(loss: AtspiLoss) {
     for kind in [SessionKind::X11, SessionKind::Wayland] {
         let address = format!(
-            "unix:abstract=ck-atspi-restart-{}-{kind:?}",
+            "unix:abstract=ck-atspi-loss-{}-{kind:?}-{loss:?}",
             std::process::id()
         );
-        let bus = TestAtspiBus::start_at(Some(&address)).await;
-        let editor = bus.app("Semantic Editor").await;
-        let initial = bus.selected.clone();
-        let (planes, desktop) = rig(kind, bus.selected.clone(), false);
+        let mut bus = Some(TestAtspiBus::start_at(Some(&address)).await);
+        let initial = bus.as_ref().unwrap().selected.clone();
+        let editor = bus.as_ref().unwrap().app("Semantic Editor").await;
+        let (captured, reading_captured) = oneshot::channel();
+        let (resume, resume_reading) = oneshot::channel();
+        let checkpoint = Arc::new(std::sync::Mutex::new(Some((captured, resume_reading))));
+        let baseline = Arc::new(AtomicUsize::new(usize::MAX));
+        let effects = editor.effects.clone();
+        let (planes, desktop) = rig_with(
+            kind,
+            initial.clone(),
+            false,
+            Environment::new(),
+            false,
+            |session| {
+                let read = std::mem::replace(&mut session.read, Box::new(|| unreachable!()));
+                let baseline = baseline.clone();
+                session.read = Box::new(move || {
+                    let reading = read();
+                    let (effects, baseline, checkpoint) =
+                        (effects.clone(), baseline.clone(), checkpoint.clone());
+                    Box::pin(async move {
+                        let reading = reading.await;
+                        // After the wait reads the label, pause its next session reading
+                        // between discovering the old bus and checking the cached connection.
+                        if effects.polls.load(Ordering::SeqCst) > baseline.load(Ordering::SeqCst) {
+                            let signal = checkpoint.lock().unwrap().take();
+                            if let Some((captured, resume_reading)) = signal {
+                                captured.send(()).unwrap();
+                                resume_reading.await.unwrap();
+                            }
+                        }
+                        reading
+                    })
+                });
+            },
+        );
         let read = wire_observing_consent(
             &planes,
             "read_state",
@@ -388,29 +443,81 @@ async fn linux_semantic_wait_and_element_do_not_rebind_after_epoch_change() {
         )
         .await;
         let button = element(&read, "Apply");
-        let baseline = editor.effects.polls.load(Ordering::SeqCst);
+        let session = planes
+            .computer
+            .as_ref()
+            .unwrap()
+            .linux_session
+            .as_ref()
+            .unwrap();
+        let cached_bus = session
+            .epoch
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .0
+            .bus
+            .clone()
+            .unwrap();
+        baseline.store(
+            editor.effects.polls.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         let replace = async {
-            poll_started(&editor.effects, baseline).await;
+            tokio::time::timeout(crate::test_support::HANG_GUARD, reading_captured)
+                .await
+                .expect("the wait did not capture a session reading after polling the app")
+                .unwrap();
+            let polls_at_loss = editor.effects.polls.load(Ordering::SeqCst);
             let mut reading = desktop.lock().await;
-            drop(bus);
-            let replacement_bus = TestAtspiBus::start_at(Some(&address)).await;
-            let replacement = replacement_bus.app("Semantic Editor").await;
-            assert_eq!(initial.address, replacement_bus.selected.address);
-            assert_ne!(initial.id, replacement_bus.selected.id);
-            assert_eq!(editor.peer(), replacement.peer());
-            replacement.effects.ready.store(true, Ordering::SeqCst);
-            reading.as_mut().unwrap().accessibility = Some(replacement_bus.selected.clone());
-            (replacement_bus, replacement)
+            let replacement = match loss {
+                AtspiLoss::Replaced => {
+                    drop(bus.take());
+                    let replacement_bus = TestAtspiBus::start_at(Some(&address)).await;
+                    let replacement = replacement_bus.app("Semantic Editor").await;
+                    assert_eq!(initial.address, replacement_bus.selected.address);
+                    assert_ne!(initial.id, replacement_bus.selected.id);
+                    assert_eq!(editor.peer(), replacement.peer());
+                    replacement.effects.ready.store(true, Ordering::SeqCst);
+                    reading.as_mut().unwrap().accessibility =
+                        Some(replacement_bus.selected.clone());
+                    Some((replacement_bus, replacement))
+                }
+                AtspiLoss::Gone => {
+                    drop(bus.take());
+                    *reading = None;
+                    None
+                }
+                AtspiLoss::Disconnected => {
+                    disconnect_client(cached_bus).await;
+                    assert_eq!(
+                        atspi::Bus::identify(&initial.address).await.unwrap(),
+                        initial
+                    );
+                    None
+                }
+            };
+            resume
+                .send(())
+                .expect("the captured session reading timed out");
+            (replacement, polls_at_loss)
         };
-        let (waited, (_replacement_bus, replacement)) = tokio::join!(
+        let (waited, (replacement, polls_at_loss)) = tokio::join!(
             wire(&planes, "wait", wait_args("Semantic Editor", 2000)),
             replace
         );
-        assert_eq!(waited["reason"], "stale_reference", "{waited}");
-        let refused = wire(&planes, "press_element", json!({"element_id":button})).await;
-        assert_eq!(refused["reason"], "stale_reference", "{refused}");
-        assert_eq!(replacement.effects.polls.load(Ordering::SeqCst), 0);
-        assert_eq!(replacement.effects.posts.load(Ordering::SeqCst), 0);
+        assert_eq!(waited["outcome"], "indeterminate", "{waited}");
+        assert_eq!(editor.effects.polls.load(Ordering::SeqCst), polls_at_loss);
+        if let Some((_replacement_bus, replacement)) = replacement {
+            assert_eq!(waited["reason"], "stale_reference", "{waited}");
+            let refused = wire(&planes, "press_element", json!({"element_id":button})).await;
+            assert_eq!(refused["reason"], "stale_reference", "{refused}");
+            assert_eq!(replacement.effects.polls.load(Ordering::SeqCst), 0);
+            assert_eq!(replacement.effects.posts.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(waited["reason"], "no_supported_session", "{waited}");
+        }
     }
 }
 

@@ -10,6 +10,11 @@ use zbus::fdo;
 
 use super::*;
 
+/// Close a cached client without stopping its daemon or other clients.
+pub async fn disconnect_client(bus: Bus) {
+    bus.0.close().await.unwrap();
+}
+
 pub struct TestAtspiBus {
     daemon: Child,
     pub selected: AccessibilityBus,

@@ -657,6 +657,18 @@ impl LinuxSession {
                     Ok(Ok(()))
                 ) {
                     *latch = None;
+                    // The desktop reading can predate the loss of the cached connection.
+                    // Check the selected bus identity once to classify the refusal; do not
+                    // install or use the replacement for the in-flight request.
+                    if Instant::now() < deadline
+                        && matches!(
+                            timeout_at(deadline, (self.read)()).await,
+                            Ok(Ok(latest)) if latest.desktop.accessibility.as_ref()
+                                .is_some_and(|bus| bus.id != accessibility.id)
+                        )
+                    {
+                        return Err(LinuxRefusal::AccessibilityBusReplaced);
+                    }
                     return Err(LinuxRefusal::NoSupportedSession);
                 }
                 Some(bus.clone())
@@ -1031,6 +1043,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxRefusal {
     NoSupportedSession,
+    AccessibilityBusReplaced,
     RouteNotReviewed,
     PointHitTestUnsupported,
     WaylandSeatInputUnverifiable,
@@ -1077,9 +1090,13 @@ impl semantic::Session for LinuxSession {
 
     fn current(&self) -> Result<semantic::Live, &'static str> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
-        let (epoch, locked) = runtime
-            .block_on(self.refresh())
-            .map_err(|_| "no_supported_session")?;
+        let (epoch, locked) =
+            runtime
+                .block_on(self.refresh())
+                .map_err(|refusal| match refusal {
+                    LinuxRefusal::AccessibilityBusReplaced => "stale_reference",
+                    _ => "no_supported_session",
+                })?;
         if locked {
             return Err("screen_locked");
         }
@@ -1132,7 +1149,7 @@ impl LinuxRefusal {
     fn reply(self, capability: ComputerCapability) -> Value {
         use ComputerCapability::*;
         let (reason, remedy) = match self {
-            Self::NoSupportedSession => (
+            Self::NoSupportedSession | Self::AccessibilityBusReplaced => (
                 "no_supported_session",
                 "use an active, verifiable Linux desktop session",
             ),
