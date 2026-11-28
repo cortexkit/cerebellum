@@ -595,21 +595,21 @@ mod token {
         bool_result, io, null, null_mut, size_of, AsRawHandle, FromRawHandle, OwnedHandle, HANDLE,
     };
     use std::mem::offset_of;
-    use windows_sys::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    use windows_sys::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ,
     };
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetSidSubAuthority,
-        GetSidSubAuthorityCount, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
-        TokenGroups, TokenIntegrityLevel, TokenPrimary, WinBuiltinAdministratorsSid,
-        WinMediumLabelSid, DISABLE_MAX_PRIVILEGE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
+        AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetLengthSid,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
+        SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid, ACCESS_ALLOWED_ACE, ACL,
+        ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        WELL_KNOWN_SID_TYPE,
     };
     use windows_sys::Win32::System::SystemServices::{
-        SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_ENABLED, SE_GROUP_INTEGRITY,
+        SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_ENABLED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -672,7 +672,7 @@ mod token {
                 size_of::<TOKEN_MANDATORY_LABEL>() as u32 + label.sid.len,
             ))?;
         }
-        let restricted = duplicate_for_browser_broker(&restricted)?;
+        set_broker_default_dacl(&restricted)?;
         let (integrity, enabled) = readings(&restricted, administrators.as_ptr())?;
         if integrity != SECURITY_MANDATORY_MEDIUM_RID as u32 || enabled {
             return Err(io::Error::other(
@@ -682,59 +682,57 @@ mod token {
         Ok(Some(restricted))
     }
 
-    struct TokenDescriptor(PSECURITY_DESCRIPTOR);
-
-    impl Drop for TokenDescriptor {
-        fn drop(&mut self) {
-            // SAFETY: The descriptor is a live allocation returned by Windows.
-            unsafe { LocalFree(self.0) };
+    fn set_broker_default_dacl(restricted: &OwnedHandle) -> io::Result<()> {
+        // Windows uses TokenDefaultDacl for the new process's token object,
+        // not the descriptor of the token passed to CreateProcessAsUserW.
+        // Chromium needs to reopen its own token to create sandbox tokens.
+        // An elevated default DACL can grant full access to Administrators
+        // but not to the user, so it stops working after Administrators is disabled.
+        let (user, bytes) = token_information(restricted, TokenUser)?;
+        if bytes < size_of::<TOKEN_USER>() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-    }
-
-    fn duplicate_for_browser_broker(restricted: &OwnedHandle) -> io::Result<OwnedHandle> {
-        // Chromium opens its own token with TOKEN_ALL_ACCESS to build its
-        // children's sandbox tokens. The original kernel object's security
-        // descriptor came from the elevated context. Lowering TokenIntegrityLevel
-        // alone can still leave that object inaccessible to the medium browser.
-        // CreateRestrictedToken preserves the current primary token's user SID.
-        // That SID comes from Windows in numeric form, not from launch inputs.
-        let user = crate::current_process_token_user_sid()?;
-        let sddl = format!(
-            "D:P(A;;{TOKEN_ALL_ACCESS:#x};;;{user})(A;;{TOKEN_ALL_ACCESS:#x};;;SY)S:(ML;;NW;;;ME)"
-        );
-        let wide: Vec<_> = sddl.encode_utf16().chain([0]).collect();
-        let mut descriptor = null_mut();
-        // SAFETY: The string is NUL-terminated and the descriptor output is
-        // writable. The successful result must be freed with LocalFree.
-        let descriptor = unsafe {
-            bool_result(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                null_mut(),
-            ))?;
-            TokenDescriptor(descriptor)
-        };
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        };
-        let mut duplicate = null_mut();
-        // SAFETY: The source is already a restricted medium primary token.
-        // The descriptor applies only to its new, non-inheritable duplicate;
-        // neither the source object's security nor the token's grants change.
-        unsafe {
-            bool_result(DuplicateTokenEx(
-                restricted.as_raw_handle(),
-                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-                &attributes,
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut duplicate,
-            ))?;
-            Ok(OwnedHandle::from_raw_handle(duplicate))
-        }
+        let mut system = Sid::new(WinLocalSystemSid)?;
+        with_token_groups(restricted, |groups| {
+            let logon = groups.iter().find(|group| {
+                group.Attributes & SE_GROUP_LOGON_ID as u32 == SE_GROUP_LOGON_ID as u32
+            });
+            // SAFETY: Windows initialized the user's SID and the group SIDs.
+            // The buffers and System SID remain live while the ACL copies them.
+            unsafe {
+                let owner = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                let system = system.as_ptr();
+                let mut entries = vec![(owner, GENERIC_ALL)];
+                if EqualSid(owner, system) == 0 {
+                    entries.push((system, GENERIC_ALL));
+                }
+                // Preserve limited access for this logon session; do not
+                // grant it the full access assigned to the user and System.
+                if let Some(logon) = logon {
+                    entries.push((logon.Sid, GENERIC_READ | GENERIC_EXECUTE));
+                }
+                let bytes = size_of::<ACL>()
+                    + entries
+                        .iter()
+                        .map(|&(sid, _)| {
+                            offset_of!(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid(sid) as usize
+                        })
+                        .sum::<usize>();
+                let mut storage = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
+                let acl = storage.as_mut_ptr().cast();
+                bool_result(InitializeAcl(acl, bytes as u32, ACL_REVISION))?;
+                for (sid, rights) in entries {
+                    bool_result(AddAccessAllowedAce(acl, ACL_REVISION, rights, sid))?;
+                }
+                let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+                bool_result(SetTokenInformation(
+                    restricted.as_raw_handle(),
+                    TokenDefaultDacl,
+                    (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                    size_of::<TOKEN_DEFAULT_DACL>() as u32,
+                ))
+            }
+        })?
     }
 
     #[repr(C)]
@@ -820,6 +818,20 @@ mod token {
                 .ok_or(io::ErrorKind::InvalidData)?;
             *GetSidSubAuthority(sid, u32::from(last))
         };
+        let enabled = with_token_groups(token, |groups| {
+            groups.iter().any(|group| {
+                // SAFETY: Both SID pointers refer to live SID buffers.
+                group.Attributes & SE_GROUP_ENABLED as u32 != 0
+                    && unsafe { EqualSid(group.Sid, administrators) != 0 }
+            })
+        })?;
+        Ok((integrity, enabled))
+    }
+
+    fn with_token_groups<T>(
+        token: &OwnedHandle,
+        read: impl FnOnce(&[SID_AND_ATTRIBUTES]) -> T,
+    ) -> io::Result<T> {
         let (groups, bytes) = token_information(token, TokenGroups)?;
         let offset = offset_of!(TOKEN_GROUPS, Groups);
         if bytes < offset {
@@ -831,7 +843,8 @@ mod token {
         if count > (bytes - offset) / size_of::<SID_AND_ATTRIBUTES>() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let enabled = unsafe {
+        // SAFETY: The initialized group array fits the live aligned buffer.
+        let array = unsafe {
             std::slice::from_raw_parts(
                 groups
                     .as_ptr()
@@ -840,13 +853,8 @@ mod token {
                     .cast::<SID_AND_ATTRIBUTES>(),
                 count,
             )
-            .iter()
-            .any(|group| {
-                group.Attributes & SE_GROUP_ENABLED as u32 != 0
-                    && EqualSid(group.Sid, administrators) != 0
-            })
         };
-        Ok((integrity, enabled))
+        Ok(read(array))
     }
 }
 

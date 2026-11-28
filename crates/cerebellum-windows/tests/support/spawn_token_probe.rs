@@ -133,7 +133,11 @@ fn sddl(descriptor: PSECURITY_DESCRIPTOR, requested: u32) -> io::Result<String> 
             &mut units,
         ))?;
         let wide = std::slice::from_raw_parts(text, units as usize);
-        let text_value = String::from_utf16_lossy(wide.strip_suffix(&[0]).unwrap_or(wide));
+        let end = wide
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(wide.len());
+        let text_value = String::from_utf16_lossy(&wide[..end]);
         LocalFree(text.cast());
         Ok(text_value)
     }
