@@ -1,0 +1,807 @@
+use super::*;
+use cerebellum_linux::x11::fixture::keyboard::Desk;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_matrix() {
+    let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+    let authority = std::env::var("XAUTHORITY").unwrap();
+    let desk = Desk::open(&display);
+    let bus = TestAtspiBus::start().await;
+    let app = bus.app("Keyboard Fixture").await;
+    let environment = Environment::from([
+        ("DISPLAY".into(), display.clone()),
+        ("XAUTHORITY".into(), authority.clone()),
+        ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+        ("HOME".into(), "/nonexistent/ck-x11-keyboard-fixture".into()),
+    ]);
+    let (planes, control) = rig_with(
+        SessionKind::X11,
+        bus.selected.clone(),
+        false,
+        environment,
+        true,
+        |session| {
+            session.connect_x11 = true;
+            session.fronting_reviewed = true;
+            Arc::make_mut(&mut session.admitted)
+                .extend(["computer.type".into(), "computer.keys".into()]);
+        },
+    );
+    let call = |text: &'static str| {
+        wire(
+            &planes,
+            "type",
+            json!({"target":"Keyboard Fixture", "text":text}),
+        )
+    };
+    let read = || async {
+        wire_observing_consent(
+            &planes,
+            "read_state",
+            json!({"target":"Keyboard Fixture"}),
+            || {},
+        )
+        .await
+    };
+    assert!(state_text(&read().await).contains("button Apply"));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let devices = x.begin_input_observation().unwrap();
+    let xtest_map = x.keyboard_map_for(devices.keyboard).unwrap();
+    let code_for = |symbol| {
+        xtest_map
+            .codes()
+            .find(|&code| {
+                xtest_map
+                    .level(code, 0, 0)
+                    .is_some_and(|level| level.keysym == symbol)
+            })
+            .unwrap()
+    };
+    let shift = code_for(0xffe1);
+    let a = code_for(u32::from(b'a'));
+    let b = code_for(u32::from(b'b'));
+
+    for pivot_back in [false, true] {
+        if pivot_back {
+            let physical = desk.physical_keyboard_tap(b);
+            assert_ne!(physical, devices.keyboard);
+            let seen = x.drain_input().unwrap();
+            assert!(seen.iter().any(|event| matches!(event, x11::InputReading::NewKeyboard { destination, .. } if *destination == devices.keyboard_master)), "{seen:?}");
+            assert!(
+                seen.contains(&x11::InputReading::Raw(
+                    physical,
+                    x11::RawInput::Key(u32::from(b), true)
+                )),
+                "{seen:?}"
+            );
+            assert_eq!(desk.key_events().len(), 2);
+            let _ = read().await;
+            let idle = call("a").await;
+            assert_eq!(idle["outcome"], "not_idle", "{idle}");
+            assert!(desk.key_events().is_empty());
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let reply = call("Ab").await;
+        assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+        assert!(desk.requests().is_empty());
+        let seen = x.drain_input().unwrap();
+        assert!(seen.iter().any(|event| matches!(event, x11::InputReading::NewKeyboard { destination, .. } if *destination == devices.keyboard_master)), "{seen:?}");
+        let events = desk.key_events();
+        assert_eq!(
+            events,
+            [
+                (desk.target, shift, true, 0),
+                (desk.target, a, true, 1),
+                (desk.target, a, false, 1),
+                (desk.target, shift, false, 1),
+                (desk.target, b, true, 0),
+                (desk.target, b, false, 0),
+            ]
+        );
+        assert_eq!(reply["containment_rung"], "global_none");
+    }
+
+    let reply = call("abc🛰").await;
+    assert_eq!(reply["reason"], "character_not_typable", "{reply}");
+    assert_eq!(reply["posts_returned"], 0);
+    assert!(desk.key_events().is_empty());
+
+    for (key, symbol) in [("l", b'l'), ("t", b't')] {
+        let map = x.keyboard_map().unwrap();
+        let code = map
+            .codes()
+            .find(|&code| {
+                map.level(code, 0, 0)
+                    .is_some_and(|l| l.keysym == u32::from(symbol))
+            })
+            .unwrap();
+        if key == "l" {
+            let keys = wire(
+                &planes,
+                "keys",
+                json!({"target":"Keyboard Fixture","keys":["control","option",key]}),
+            )
+            .await;
+            assert_eq!(keys["outcome"], "chord_blocked", "{keys}");
+            assert_eq!(keys["reason"], keyboard::LOCK_REASON);
+            assert_eq!(keys["posts_returned"], 0);
+            assert!(desk.key_events().is_empty());
+
+            // The same floor must see modifiers not named in the request.
+            let modifier = |keysym| {
+                map.codes()
+                    .find(|&code| map.level(code, 0, 0).is_some_and(|l| l.keysym == keysym))
+                    .unwrap()
+            };
+            let ctrl = modifier(0xffe3);
+            let alt = modifier(0xffe9);
+            x.post_key(ctrl, true).unwrap();
+            x.post_key(alt, true).unwrap();
+            let _ = desk.key_events();
+            let _ = read().await;
+            let typed = call("l").await;
+            assert_eq!(typed["outcome"], "dispatch_failed", "{typed}");
+            assert_eq!(typed["reason"], keyboard::LOCK_REASON);
+            assert_eq!(typed["posts_returned"], 0);
+            assert!(desk.key_events().is_empty());
+            x.post_key(alt, false).unwrap();
+            x.post_key(ctrl, false).unwrap();
+            let _ = desk.key_events();
+            let _ = read().await;
+            let idle = call("a").await;
+            assert_eq!(idle["outcome"], "not_idle", "{idle}");
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        } else {
+            for where_ in [x.root(), desk.frame] {
+                desk.core_grab(where_, code, 12, true);
+                let reply = wire(
+                    &planes,
+                    "keys",
+                    json!({"target":"Keyboard Fixture","keys":["control","option",key]}),
+                )
+                .await;
+                assert_eq!(reply["reason"], "key_grabbed_elsewhere", "{reply}");
+                desk.core_grab(where_, code, 12, false);
+            }
+            desk.xi_grab(code, 12, true);
+            let reply = wire(
+                &planes,
+                "keys",
+                json!({"target":"Keyboard Fixture","keys":["control","option",key]}),
+            )
+            .await;
+            assert_eq!(reply["reason"], "key_grabbed_elsewhere", "{reply}");
+            desk.xi_grab(code, 12, false);
+            desk.active_grab(true);
+            let reply = call("a").await;
+            assert_eq!(reply["reason"], "key_grabbed_elsewhere", "{reply}");
+            desk.active_grab(false);
+            assert!(desk.requests().is_empty());
+            assert!(desk.key_events().is_empty());
+        }
+    }
+
+    control
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .environment
+        .insert("XDG_CURRENT_DESKTOP".into(), "XFCE".into());
+    let keys = wire(
+        &planes,
+        "keys",
+        json!({"target":"Keyboard Fixture","keys":["control","s"]}),
+    )
+    .await;
+    assert_eq!(keys["reason"], "shortcut_bindings_unreadable", "{keys}");
+    assert_eq!(keys["posts_returned"], 0);
+
+    desk.focus(Some(desk.previous));
+    let _ = read().await;
+    let initial = desk.stack();
+    let reply = call("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(desk.requests(), [desk.target, desk.previous]);
+    assert_eq!(desk.active(), Some(desk.previous));
+    assert_eq!(desk.stack(), initial);
+    assert_eq!(desk.key_events().len(), 2);
+
+    desk.focus(None);
+    let _ = read().await;
+    let reply = call("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "not_needed", "{reply}");
+    assert_eq!(desk.requests(), [desk.target, desk.previous, desk.target]);
+    assert_eq!(desk.key_events().len(), 2);
+
+    desk.focus(Some(desk.previous));
+    let _ = read().await;
+    desk.delay(230);
+    let reply = call("a").await;
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(desk.active(), Some(desk.previous));
+    assert_eq!(desk.stack(), initial);
+    assert!(desk.key_events().is_empty());
+    assert!(desk.requests().ends_with(&[desk.target, desk.previous]));
+
+    desk.delay(450);
+    let _ = read().await;
+    let before = desk.requests().len();
+    let reply = call("a").await;
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(desk.active(), Some(desk.target));
+    assert_eq!(desk.requests().len(), before + 1);
+    assert!(desk.key_events().is_empty());
+    app.close().await;
+}
+
+struct KeyboardRig {
+    desk: Arc<Desk>,
+    wire: crate::Planes,
+    listener: x11::Connection,
+    devices: x11::InputDevices,
+    _app: cerebellum_linux::atspi::fixture::TestAtspiApp,
+    bus: TestAtspiBus,
+}
+
+impl KeyboardRig {
+    async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    async fn start_with(checkpoint: Option<Arc<TestKeyboardCheckpoint>>) -> Self {
+        let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+        let authority = std::env::var("XAUTHORITY").unwrap();
+        let desk = Arc::new(Desk::open(&display));
+        let listener =
+            x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+        let devices = listener.begin_input_observation().unwrap();
+        let bus = TestAtspiBus::start().await;
+        let app = bus.app("Keyboard Fixture").await;
+        let environment = Environment::from([
+            ("DISPLAY".into(), display),
+            ("XAUTHORITY".into(), authority),
+            ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+            ("HOME".into(), "/nonexistent/ck-x11-keyboard-fixture".into()),
+        ]);
+        let (wire, _) = rig_with(
+            SessionKind::X11,
+            bus.selected.clone(),
+            false,
+            environment,
+            true,
+            |session| {
+                session.connect_x11 = true;
+                session.fronting_reviewed = true;
+                session.keyboard_checkpoint_for_test = checkpoint;
+                session.proof_for_test = Some(keyboard_fixture_identity);
+                Arc::make_mut(&mut session.admitted)
+                    .extend(["computer.type".into(), "computer.keys".into()]);
+            },
+        );
+        let rig = Self {
+            desk,
+            wire,
+            listener,
+            devices,
+            _app: app,
+            bus,
+        };
+        rig.remember().await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        rig
+    }
+
+    fn session(&self) -> &Arc<LinuxSession> {
+        self.wire
+            .computer
+            .as_ref()
+            .unwrap()
+            .linux_session
+            .as_ref()
+            .unwrap()
+    }
+
+    async fn live_seat(&self) -> (u64, Arc<Seat>) {
+        let (epoch, locked) = self.session().refresh().await.unwrap();
+        assert!(!locked);
+        (
+            epoch.serial,
+            epoch.x11.as_ref().unwrap().seat.clone().unwrap(),
+        )
+    }
+
+    async fn remember(&self) {
+        let reply = wire_observing_consent(
+            &self.wire,
+            "read_state",
+            json!({"target":"Keyboard Fixture"}),
+            || {},
+        )
+        .await;
+        assert!(state_text(&reply).contains("button Apply"));
+    }
+
+    async fn type_text(&self, text: &str) -> Value {
+        wire(
+            &self.wire,
+            "type",
+            json!({"target":"Keyboard Fixture", "text":text}),
+        )
+        .await
+    }
+
+    fn code(&self, symbol: u32) -> u8 {
+        let map = self
+            .listener
+            .keyboard_map_for(self.devices.keyboard)
+            .unwrap();
+        let mut codes = map.codes();
+        codes
+            .find(|&code| {
+                map.level(code, 0, 0)
+                    .is_some_and(|level| level.keysym == symbol)
+            })
+            .unwrap()
+    }
+
+    fn xtest_keys(&self) -> Vec<(u32, bool)> {
+        self.listener
+            .drain_input()
+            .unwrap()
+            .into_iter()
+            .filter_map(|reading| match reading {
+                x11::InputReading::Raw(source, x11::RawInput::Key(code, down))
+                    if source == self.devices.keyboard =>
+                {
+                    Some((code, down))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn second_device_interrupt(&self) -> Value {
+        let code = self.code(b'a'.into());
+        let physical = self.desk.physical_keyboard();
+        let (_, seat) = self.live_seat().await;
+        let desk = self.desk.clone();
+        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(
+            &seat.connection,
+            move || {
+                desk.device_key(physical, code, true);
+                assert!(desk.device_key_is_down(physical, code));
+            },
+        );
+        let reply = self.type_text("abc").await;
+        let down_after_cleanup = self.desk.device_key_is_down(physical, code);
+        self.desk.device_key(physical, code, false);
+        assert!(
+            down_after_cleanup,
+            "the second device must still hold the key"
+        );
+        assert_eq!(reply["reason"], "human_or_ambiguous_input", "{reply}");
+        assert_eq!(reply["detail"]["held_state"], "unknown", "{reply}");
+        assert_eq!(reply["posts_returned"], 1, "{reply}");
+        assert_eq!(
+            self.xtest_keys(),
+            [(u32::from(code), true), (u32::from(code), false)],
+            "only the original down and its paired cleanup up"
+        );
+        reply
+    }
+}
+
+fn keyboard_fixture_identity(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
+    let mut app = fixture_proof(pid)?;
+    if pid != std::process::id() {
+        app.subject = "dpkg:keyboard-peer-fixture".into();
+    }
+    Ok(app)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_reused_xid_is_never_reactivated_or_typed_into() {
+    let rig = KeyboardRig::start().await;
+    let desk = &rig.desk;
+    let previous = rig.listener.window_generation(desk.previous).unwrap();
+    desk.focus(Some(desk.previous));
+    rig.remember().await;
+    let watched = Arc::downgrade(desk);
+    desk.on_next_target_front(move || {
+        let desk = watched.upgrade().unwrap();
+        desk.recreate(desk.previous, false);
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "not_needed", "{reply}");
+    assert_eq!(
+        rig.listener.window_generation(desk.previous).unwrap(),
+        previous
+    );
+    assert_eq!(
+        desk.requests(),
+        [desk.target],
+        "never reactivate the reused XID"
+    );
+    assert_eq!(
+        rig.xtest_keys(),
+        [
+            (u32::from(rig.code(b'a'.into())), true),
+            (u32::from(rig.code(b'a'.into())), false)
+        ]
+    );
+    assert!(desk.key_events().iter().all(|event| event.0 == desk.target));
+
+    let target = rig.listener.window_generation(desk.target).unwrap();
+    desk.focus(Some(desk.previous));
+    rig.remember().await;
+    let watched = Arc::downgrade(desk);
+    desk.on_next_target_front(move || {
+        let desk = watched.upgrade().unwrap();
+        desk.recreate(desk.target, false);
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "stale_reference", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(rig.listener.window_generation(desk.target).unwrap(), target);
+    assert_eq!(desk.requests(), [desk.target, desk.target]);
+    assert!(rig.xtest_keys().is_empty());
+    assert!(desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_observer_reconnect_resets_idle_after_an_admitted_post() {
+    let rig = KeyboardRig::start().await;
+    let sent = rig.type_text("a").await;
+    assert_eq!(sent["outcome"], "delivery_unconfirmed", "{sent}");
+    assert_eq!(rig.xtest_keys().len(), 2);
+    let (old_epoch, old_seat) = rig.live_seat().await;
+    cerebellum_linux::x11::fixture::keyboard::disconnect_observer(
+        &old_seat.connection,
+        &rig.listener,
+    );
+    assert!(old_seat.sample().is_err());
+    assert!(!old_seat.is_live());
+    let refused = rig.type_text("bc").await;
+    assert_eq!(refused["outcome"], "not_idle", "{refused}");
+    assert_eq!(refused["reason"], "user_idle_below_threshold", "{refused}");
+    assert_eq!(refused["posts_returned"], 0);
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.requests().is_empty());
+    let (new_epoch, new_seat) = rig.live_seat().await;
+    assert_ne!(old_epoch, new_epoch);
+    assert!(!Arc::ptr_eq(&old_seat, &new_seat));
+    assert!(new_seat.is_live());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_cleanup_is_unknown_while_a_second_device_holds_the_key() {
+    let rig = KeyboardRig::start().await;
+    let reply = rig.second_device_interrupt().await;
+    assert_eq!(reply["outcome"], "held_state_unknown", "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_unconfirmed_second_device_release_prevents_restore() {
+    let rig = KeyboardRig::start().await;
+    rig.desk.focus(Some(rig.desk.previous));
+    rig.remember().await;
+    let reply = rig.second_device_interrupt().await;
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(
+        rig.desk.requests(),
+        [rig.desk.target],
+        "no restore request while the key can still be down"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_caps_lock_does_not_change_planned_case() {
+    let rig = KeyboardRig::start().await;
+    rig.desk.lock_caps();
+    assert_eq!(rig.listener.keyboard_state().unwrap().locked & 2, 2);
+    let reply = rig.type_text("aA").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let a = rig.code(b'a'.into());
+    let shift = rig.code(0xffe1);
+    let down: Vec<_> = rig
+        .desk
+        .key_events()
+        .into_iter()
+        .filter(|e| e.2)
+        .map(|e| (e.1, e.3 & 3))
+        .collect();
+    assert_eq!(
+        down,
+        [(shift, 2), (a, 3), (a, 2)],
+        "Shift cancels Caps for the lowercase key only"
+    );
+    assert_eq!(rig.listener.keyboard_state().unwrap().locked & 2, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_real_same_group_map_change_aborts_after_the_first_post() {
+    let rig = KeyboardRig::start().await;
+    let a = rig.code(b'a'.into());
+    let b = rig.code(b'b'.into());
+    let group = rig.listener.keyboard_state().unwrap().group;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        desk.replace_keysym(b, b'z');
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+    assert_eq!(reply["reason"], "keymap_changed", "{reply}");
+    assert_eq!(reply["posts_returned"], 1, "{reply}");
+    assert_eq!(reply["detail"]["held_state"], "released", "{reply}");
+    assert_eq!(
+        rig.xtest_keys(),
+        [(u32::from(a), true), (u32::from(a), false)],
+        "only the original down and its paired cleanup up"
+    );
+    assert_eq!(rig.listener.keyboard_state().unwrap().group, group);
+    assert_eq!(
+        rig.listener
+            .keyboard_map()
+            .unwrap()
+            .level(b, group, 0)
+            .unwrap()
+            .keysym,
+        u32::from(b'z')
+    );
+}
+
+const PEER_NAME: &str = "Second Keyboard Fixture";
+
+fn peer_directory() -> std::path::PathBuf {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("CK_X11_KEYBOARD_PEER").expect("run the isolated keyboard fixture runner"),
+    );
+    assert!(directory.starts_with("/tmp"));
+    directory
+}
+
+fn publish_fixture_file(path: &std::path::Path, contents: &Value) {
+    let temporary = path.with_extension("writing");
+    std::fs::write(&temporary, contents.to_string()).unwrap();
+    std::fs::rename(temporary, path).unwrap();
+}
+
+async fn wait_for_fixture_file(path: &std::path::Path) -> Value {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match std::fs::read(path) {
+                Ok(bytes) => return serde_json::from_slice(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(2)).await
+                }
+                Err(error) => panic!("read fixture signal: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the other fixture process")
+}
+
+#[tokio::test]
+#[ignore = "helper executable launched only by the private keyboard fixture runner"]
+async fn x11_keyboard_peer_fixture() {
+    let directory = peer_directory();
+    let request = wait_for_fixture_file(&directory.join("request")).await;
+    let parent = request["parent"]
+        .as_u64()
+        .map(|id| u32::try_from(id).unwrap());
+    let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+    let window = cerebellum_linux::x11::fixture::keyboard::PeerWindow::open(&display, parent);
+    let application = if let Some(address) = request["bus"].as_str() {
+        Some(cerebellum_linux::atspi::fixture::connect_application(address, PEER_NAME).await)
+    } else {
+        None
+    };
+    let peer = application
+        .as_ref()
+        .map(|(connection, _)| connection.unique_name().unwrap().as_str());
+    publish_fixture_file(
+        &directory.join("ready"),
+        &json!({"window": window.window, "pid": std::process::id(), "peer": peer}),
+    );
+    wait_for_fixture_file(&directory.join("finish")).await;
+    publish_fixture_file(&directory.join("keys"), &json!(window.key_events()));
+}
+
+async fn start_peer(rig: &KeyboardRig, parent: Option<u32>) -> (u32, u32) {
+    let directory = peer_directory();
+    let bus = parent
+        .is_none()
+        .then_some(rig.bus.selected.address.as_str());
+    publish_fixture_file(
+        &directory.join("request"),
+        &json!({"parent": parent, "bus": bus}),
+    );
+    let ready = wait_for_fixture_file(&directory.join("ready")).await;
+    let window = u32::try_from(ready["window"].as_u64().unwrap()).unwrap();
+    let pid = u32::try_from(ready["pid"].as_u64().unwrap()).unwrap();
+    assert_ne!(pid, std::process::id());
+    assert_eq!(rig.listener.owner_pid(window).unwrap(), Some(pid));
+    if bus.is_some() {
+        rig.bus.register_peer(ready["peer"].as_str().unwrap());
+        rig.desk.adopt_client(window);
+    }
+    (window, pid)
+}
+
+async fn finish_peer() -> Vec<(u32, u8, bool, u16)> {
+    let directory = peer_directory();
+    publish_fixture_file(&directory.join("finish"), &json!(true));
+    serde_json::from_value(wait_for_fixture_file(&directory.join("keys")).await).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display and the separate fixture process"]
+async fn native_x11_foreign_focused_child_is_refused_before_any_post() {
+    let rig = KeyboardRig::start().await;
+    let (child, _) = start_peer(&rig, Some(rig.desk.target)).await;
+    assert_eq!(rig.listener.tree(child).unwrap().parent, rig.desk.target);
+    rig.desk.focus_child(child);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(child));
+    let reply = rig.type_text("abc").await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.requests().is_empty());
+    assert!(finish_peer().await.is_empty());
+}
+
+async fn second_conversation_call(planes: &crate::Planes, action: &str, args: Value) -> Value {
+    static NEXT: AtomicU64 = AtomicU64::new(90_000);
+    let name = format!("computer.{action}");
+    let frame = subc_protocol::Frame::build(
+        FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, true),
+        8,
+        1,
+        NEXT.fetch_add(1, AtomicOrdering::Relaxed),
+        serde_json::to_vec(&json!({"name":name, "arguments":args})).unwrap(),
+    )
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    crate::handle_frame_for_test(frame, &tx, planes)
+        .await
+        .unwrap();
+    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        loop {
+            tokio::select! {
+                question = planes.consent_test.as_ref().unwrap().card(8, 1), if action == "read_state" => {
+                    assert!(planes.consent_test.as_ref().unwrap().answer(question.header.corr,
+                        crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))));
+                }
+                frame = rx.recv() => {
+                    let frame = frame.unwrap();
+                    let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+                    assert_eq!(frame.header.ty, FrameType::Response, "{reply}");
+                    validate_capability_result(&name, &reply).unwrap();
+                    return reply;
+                }
+            }
+        }
+    }).await.expect("second conversation did not settle")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a private Xvfb display and the separate fixture process"]
+async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
+    use std::sync::atomic::AtomicUsize;
+    let first_down = Arc::new(tokio::sync::Notify::new());
+    let second_at_seat = Arc::new(tokio::sync::Notify::new());
+    let second_pid = Arc::new(AtomicU32::new(0));
+    let first_key = AtomicUsize::new(0);
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = std::sync::Mutex::new(paused);
+    let checkpoint = {
+        let first_down = first_down.clone();
+        let second_at_seat = second_at_seat.clone();
+        let second_pid = second_pid.clone();
+        move |pid, at| {
+            if pid == std::process::id()
+                && at == KeyboardCheckpoint::BeforeKey
+                && first_key.fetch_add(1, AtomicOrdering::Relaxed) == 1
+            {
+                first_down.notify_one();
+                paused
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap();
+            }
+            if pid == second_pid.load(AtomicOrdering::Relaxed)
+                && at == KeyboardCheckpoint::WaitingForSeat
+            {
+                second_at_seat.notify_one();
+            }
+        }
+    };
+    let rig = KeyboardRig::start_with(Some(Arc::new(checkpoint))).await;
+    let (peer, pid) = start_peer(&rig, None).await;
+    second_pid.store(pid, AtomicOrdering::Relaxed);
+    rig.wire.routes.insert(8, 1, crate::AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", "keyboard-second-session".to_owned()),
+        crate::session_caller_principal_for_test(),
+        Some(&json!({"agentProjectId":"test-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"]})),
+        Some(&["elicitation".to_owned()]),
+        &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+    ).with_scope(Some(crate::computer_grants::tests::stamp("test-project"))));
+    assert_ne!(
+        rig.wire.routes.get(7, 1).unwrap().identity.conversation_key,
+        rig.wire.routes.get(8, 1).unwrap().identity.conversation_key
+    );
+    let seen = second_conversation_call(&rig.wire, "read_state", json!({"target":PEER_NAME})).await;
+    assert!(state_text(&seen).contains("button Apply"));
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    let (a, b, c) = (
+        rig.code(b'a'.into()),
+        rig.code(b'b'.into()),
+        rig.code(b'c'.into()),
+    );
+    let first = rig.type_text("ab");
+    let second = async {
+        tokio::time::timeout(Duration::from_secs(4), first_down.notified())
+            .await
+            .unwrap();
+        second_conversation_call(&rig.wire, "type", json!({"target":PEER_NAME, "text":"c"})).await
+    };
+    let coordinate = async {
+        tokio::time::timeout(Duration::from_secs(4), second_at_seat.notified())
+            .await
+            .unwrap();
+        assert!(
+            rig.desk.requests().is_empty(),
+            "the background request must wait before fronting"
+        );
+        assert_eq!(rig.xtest_keys(), [(u32::from(a), true)]);
+        resume.send(()).unwrap();
+    };
+    let (first, second, ()) = tokio::join!(first, second, coordinate);
+    assert_eq!(first["outcome"], "delivery_unconfirmed", "{first}");
+    assert_eq!(second["outcome"], "delivery_unconfirmed", "{second}");
+    assert_eq!(second["fronting"]["restore"], "restored", "{second}");
+    assert_eq!(rig.desk.requests(), [peer, rig.desk.target]);
+    assert_eq!(
+        rig.xtest_keys(),
+        [
+            (a.into(), false),
+            (b.into(), true),
+            (b.into(), false),
+            (c.into(), true),
+            (c.into(), false)
+        ]
+    );
+    assert_eq!(
+        rig.desk.key_events(),
+        [
+            (rig.desk.target, a, true, 0),
+            (rig.desk.target, a, false, 0),
+            (rig.desk.target, b, true, 0),
+            (rig.desk.target, b, false, 0)
+        ]
+    );
+    assert_eq!(
+        finish_peer().await,
+        [(peer, c, true, 0), (peer, c, false, 0)]
+    );
+}

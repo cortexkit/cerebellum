@@ -1791,6 +1791,10 @@ pub trait PlatformDriver {
     ) -> Option<process_event::PerProcessTransport> {
         None
     }
+    #[cfg(target_os = "linux")]
+    fn uses_x11_seat_keyboard(&self) -> bool {
+        false
+    }
     fn dispatch_per_pid(
         &mut self,
         request: SyntheticDispatchRequest,
@@ -1921,6 +1925,17 @@ pub trait PlatformDriver {
 /// is the clock of the session or bracket it came from, so a front instant
 /// read there can be compared with it.
 pub trait FrontingRestoreHost: Send {
+    /// Linux restores exact window records, not the process named in the
+    /// obligation. Returning a decision consumes the obligation's only restore.
+    #[cfg(target_os = "linux")]
+    fn restore_x11(
+        &mut self,
+        _confirmed: bool,
+        _permit: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::dispatch::RestoreOutcome> {
+        None
+    }
+
     fn now_ms(&mut self) -> u64;
     fn pause_ms(&mut self, milliseconds: u64);
     fn frontmost_pid(&mut self) -> Option<u32>;

@@ -15,6 +15,8 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::{Connection, Rect};
 
+pub mod keyboard;
+
 pub fn pixels_requested(connection: &Connection) -> usize {
     connection.read_count.load(Ordering::Relaxed)
 }

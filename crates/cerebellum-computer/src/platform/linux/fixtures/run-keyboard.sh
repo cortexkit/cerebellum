@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Give each native wire test its own authenticated X server.
+set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    if [[ ${CK_X11_FIXTURE_LOCAL:-} != 1 ]]; then
+        echo 'X11 keyboard tests require the private fixture runner.' >&2
+        exit 2
+    fi
+fi
+
+work=$(mktemp -d /tmp/ck-x11-keyboard.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+cargo test --locked -p cerebellum --lib --no-run --message-format=json >"$work/artifacts"
+binary=$(python3 - "$work/artifacts" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as log:
+    artifacts = [entry for line in log if (entry := json.loads(line)).get("executable")]
+(binary,) = [entry["executable"] for entry in artifacts
+             if entry["target"]["name"] == "cerebellum" and entry["profile"]["test"]]
+print(binary)
+PY
+)
+cp -- "$binary" "$work/keyboard-fixture"
+
+prefix=computer_capability::linux::semantic_tests::keyboard_tests::
+tests=(
+    native_x11_keyboard_matrix
+    native_x11_two_conversations_and_two_processes_serialize_the_seat
+    native_x11_reused_xid_is_never_reactivated_or_typed_into
+    native_x11_observer_reconnect_resets_idle_after_an_admitted_post
+    native_x11_cleanup_is_unknown_while_a_second_device_holds_the_key
+    native_x11_unconfirmed_second_device_release_prevents_restore
+    native_x11_foreign_focused_child_is_refused_before_any_post
+    native_x11_caps_lock_does_not_change_planned_case
+    native_x11_real_same_group_map_change_aborts_after_the_first_post
+)
+
+failed=0
+for test in "${tests[@]}"; do
+    mode=single
+    case "$test" in
+        native_x11_two_conversations_and_two_processes_serialize_the_seat|native_x11_foreign_focused_child_is_refused_before_any_post) mode=peer ;;
+    esac
+    mkdir -m 700 "$work/$test"
+    # xauth needs the inherited environment, but neither client uses an
+    # inherited display: the display is set by this fresh xvfb-run.
+    if ! xvfb-run -a bash -c '
+        set -euo pipefail
+        export CK_X11_KEYBOARD_DISPLAY="$DISPLAY" CK_X11_KEYBOARD_PEER="$2"
+        peer=
+        cleanup() {
+            if [[ -n "$peer" ]]; then kill "$peer" 2>/dev/null || true; wait "$peer" 2>/dev/null || true; fi
+        }
+        trap cleanup EXIT
+        trap "exit 1" HUP INT TERM
+        if [[ $5 == peer ]]; then
+            "$1" --ignored --exact "$4" >"$2/peer.log" 2>&1 &
+            peer=$!
+        fi
+        "$1" --ignored --exact "$3"
+        if [[ -n "$peer" ]]; then wait "$peer"; peer=; fi
+    ' _ "$work/keyboard-fixture" "$work/$test" "$prefix$test" "${prefix}x11_keyboard_peer_fixture" "$mode"; then
+        if [[ -f "$work/$test/peer.log" ]]; then
+            while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$work/$test/peer.log"
+        fi
+        failed=1
+    fi
+done
+exit "$failed"

@@ -380,6 +380,12 @@ fn snapshot(
     })
 }
 
+/// Apply the same ownership and package checksum proof to a fixed system helper.
+pub fn verify_system_helper(reader: &IdentityReader, path: &Path) -> Result<(), LaunchRefusal> {
+    let root = open_path(Path::new("/")).map_err(|_| LaunchRefusal::Unsupported)?;
+    program_at(reader, &root, path).map(|_| ())
+}
+
 fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {
     if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
         return Err(LaunchRefusal::Unsupported);

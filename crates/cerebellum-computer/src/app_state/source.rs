@@ -746,6 +746,12 @@ pub trait AppStateSource: Send + Sync {
         None
     }
 
+    /// A readable X11 desktop can explicitly have no active window.
+    #[cfg(target_os = "linux")]
+    fn x11_has_no_active_window(&self) -> bool {
+        false
+    }
+
     /// The target application's own focused window and its title, asked of
     /// that application rather than of whichever one is frontmost. `Ok(None)`
     /// when it reports no focused window.

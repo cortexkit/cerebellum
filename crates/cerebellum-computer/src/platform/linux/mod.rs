@@ -15,6 +15,7 @@ use super::{DriverError, ProcessGrant};
 use crate::app_state::source::{ElementHandle, ElementToken, RawAppState, RawElement, ReadBounds};
 
 mod actions;
+pub mod input;
 pub mod launch;
 pub mod picture;
 mod scoped;
@@ -32,6 +33,12 @@ pub trait Session: Send + Sync {
     fn current(&self) -> Result<Live, &'static str>;
     fn frontmost_pid(&self) -> Option<u32> {
         None
+    }
+    fn x11_has_no_active_window(&self) -> bool {
+        false
+    }
+    fn hardware_input(&self) -> Result<(Instant, Option<Instant>), &'static str> {
+        Err("observer_unavailable")
     }
     fn prove(&self, pid: u32) -> Result<VerifiedApp, identity::Refusal>;
     fn reprove(

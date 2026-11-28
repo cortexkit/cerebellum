@@ -70,62 +70,9 @@ impl TestAtspiBus {
     }
 
     pub async fn app(&self, name: &str) -> TestAtspiApp {
-        let effects = Arc::new(Effects::default());
-        let mut builder = Builder::address(self.selected.address.as_str());
-        for node in [
-            Node::new(ROOT, "", name, 75, "application", &[WINDOW]),
-            Node::new(
-                WINDOW,
-                ROOT,
-                "Editor window",
-                23,
-                "frame",
-                &[
-                    ENTRY,
-                    BUTTON,
-                    PASSWORD,
-                    PAYMENT,
-                    UNREADABLE,
-                    UNREADABLE_ROLE,
-                    LABEL,
-                ],
-            ),
-            Node::new(ENTRY, WINDOW, "Message", 79, "entry", &[]),
-            Node::new(BUTTON, WINDOW, "Apply", 43, "push button", &[]),
-            Node::new(PASSWORD, WINDOW, "Password", 40, "password text", &[]),
-            Node::new(PAYMENT, WINDOW, "Payment", 79, "entry", &[PAYMENT_CHILD]),
-            Node::new(PAYMENT_CHILD, PAYMENT, "Card child", 79, "entry", &[]),
-            Node::new(UNREADABLE, WINDOW, "Unknown field", 79, "entry", &[]),
-            Node::new(UNREADABLE_ROLE, WINDOW, "Unknown role", 79, "entry", &[]),
-            Node::new(LABEL, WINDOW, "Awaiting", 29, "label", &[]),
-        ] {
-            let path = node.path;
-            let object = Accessible {
-                node,
-                effects: effects.clone(),
-            };
-            builder = builder.serve_at(path, object);
-            if matches!(
-                path,
-                ENTRY | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE
-            ) {
-                builder = builder
-                    .serve_at(path, Editable(effects.clone()))
-                    .serve_at(path, Text(effects.clone()));
-            }
-            if matches!(
-                path,
-                BUTTON | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE
-            ) {
-                builder = builder.serve_at(path, Action(effects.clone()));
-            }
-        }
-        let connection = builder.build().await.unwrap();
+        let (connection, effects) = connect_application(&self.selected.address, name).await;
         let own = connection.unique_name().unwrap().as_str().to_owned();
-        self.registry
-            .lock()
-            .unwrap()
-            .push((own.clone(), path(ROOT)));
+        self.register_peer(&own);
         TestAtspiApp {
             connection,
             own,
@@ -133,6 +80,70 @@ impl TestAtspiBus {
             effects,
         }
     }
+
+    pub fn register_peer(&self, peer: &str) {
+        self.registry
+            .lock()
+            .unwrap()
+            .push((peer.to_owned(), path(ROOT)));
+    }
+}
+
+/// Builds the same application tree in a second fixture process; its real
+/// D-Bus UID/PID still comes from the private bus daemon.
+pub async fn connect_application(address: &str, name: &str) -> (Connection, Arc<Effects>) {
+    let effects = Arc::new(Effects::default());
+    let mut builder = Builder::address(address);
+    for node in [
+        Node::new(ROOT, "", name, 75, "application", &[WINDOW]),
+        Node::new(
+            WINDOW,
+            ROOT,
+            "Editor window",
+            23,
+            "frame",
+            &[
+                ENTRY,
+                BUTTON,
+                PASSWORD,
+                PAYMENT,
+                UNREADABLE,
+                UNREADABLE_ROLE,
+                LABEL,
+            ],
+        ),
+        Node::new(ENTRY, WINDOW, "Message", 79, "entry", &[]),
+        Node::new(BUTTON, WINDOW, "Apply", 43, "push button", &[]),
+        Node::new(PASSWORD, WINDOW, "Password", 40, "password text", &[]),
+        Node::new(PAYMENT, WINDOW, "Payment", 79, "entry", &[PAYMENT_CHILD]),
+        Node::new(PAYMENT_CHILD, PAYMENT, "Card child", 79, "entry", &[]),
+        Node::new(UNREADABLE, WINDOW, "Unknown field", 79, "entry", &[]),
+        Node::new(UNREADABLE_ROLE, WINDOW, "Unknown role", 79, "entry", &[]),
+        Node::new(LABEL, WINDOW, "Awaiting", 29, "label", &[]),
+    ] {
+        let path = node.path;
+        let object = Accessible {
+            node,
+            effects: effects.clone(),
+        };
+        builder = builder.serve_at(path, object);
+        if matches!(
+            path,
+            ENTRY | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE
+        ) {
+            builder = builder
+                .serve_at(path, Editable(effects.clone()))
+                .serve_at(path, Text(effects.clone()));
+        }
+        if matches!(
+            path,
+            BUTTON | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE
+        ) {
+            builder = builder.serve_at(path, Action(effects.clone()));
+        }
+    }
+    let connection = builder.build().await.unwrap();
+    (connection, effects)
 }
 
 const WINDOW: &str = "/fixture/window";

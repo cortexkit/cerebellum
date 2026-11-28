@@ -41,7 +41,7 @@ use cerebellum_computer::dispatch::post_condition::PostCondition;
 use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
 use cerebellum_computer::dispatch::{
     AttendanceContext, AttendanceLease, DispatchError, DispatchRequest, Dispatcher,
-    ExpectedPostCondition, FrozenDispatchRow,
+    ExpectedPostCondition,
 };
 #[cfg(test)]
 use cerebellum_computer::dispatch::{WaitEvidence, WaitOutcome, WaitResult};
@@ -1562,7 +1562,7 @@ where
         // unmarked reads as effect_indeterminate, which is the safe default
         // for any path added later without thought.
         use keystrokes::refused_before_posting as unposted;
-        let mut parsed = match parse_synthetic_request(capability, arguments) {
+        let mut parsed = match self.parse_keyboard_request(capability, arguments) {
             Ok(parsed) => parsed,
             Err(refusal) => return unposted(refusal),
         };
@@ -1700,10 +1700,8 @@ where
                 return unposted(reply);
             }
         }
-        // Foreground mode brings the application to the front before
-        // anything else, the focus read and the badge included.
         let foreground = self
-            .front_for_foreground(fronting::FrontCall {
+            .front_for_keyboard(fronting::FrontCall {
                 grant: &grant,
                 consent: &consent,
                 cancel: &cancel,
@@ -1764,10 +1762,7 @@ where
             cursor::WindowChoice::Element,
         );
 
-        // Only shortcut modifiers need the front. Plain typing stays inside
-        // the target process without taking the person's focus.
         let capability_id = capability.capability_id();
-        let frontmost = self.app_state_source.frontmost_pid();
         let mut bracket_bound = None;
         let takeover_held = management.computer_grants().holds(
             &consent.caller,
@@ -1777,12 +1772,13 @@ where
         let shortcut = matches!(&parsed.action,
             SyntheticAction::KeyCombination { modifiers, .. }
             if modifiers.command || modifiers.control || modifiers.option);
-        let route = keystrokes::application_route::<D>(
-            fronting_admission,
-            frontmost == Some(grant.pid),
-            shortcut,
-            system_wide,
-        );
+        let route = match self
+            .keyboard_route(&grant, fronting_admission, shortcut, system_wide)
+            .await
+        {
+            Ok(route) => route,
+            Err(reply) => return unposted(reply),
+        };
         // Focus may have moved while the focused element was read. Recheck
         // before choosing a delivery path that would front the target.
         if let fronting::ChordRoute::Refuse(refusal) = route {
@@ -1957,7 +1953,7 @@ where
 
         // Every served capability has a dispatch row; a missing one is a table
         // disagreement to report, not a reason to take the module down.
-        let Some(mut row) = FrozenDispatchRow::for_capability(capability_id) else {
+        let Some(mut row) = self.keyboard_row(capability_id) else {
             return unposted(json!({
                 "outcome": "not_servable",
                 "remedy": "this capability has no dispatch row; report it",
@@ -2201,7 +2197,11 @@ where
                 // posts_returned: see `post_call_made` for why the two differ.
                 unposted_refusal =
                     keystrokes::post_call_made(&refusal, bracket.as_ref()) == Some(false);
-                let mut refused = keystrokes::dispatch_refusal_reply(&refusal, bracket.as_ref());
+                let mut refused = self.keyboard_dispatch_reply(
+                    &refusal,
+                    bracket.as_ref(),
+                    chord_names.as_deref(),
+                );
                 // A bracket that stopped part-way may already have posted
                 // earlier chunks. Saying how many keeps a caller from retrying
                 // text that partly landed as though none of it had.
@@ -3498,7 +3498,7 @@ fn synthetic_wire_envelope(mut reply: Value) -> Value {
                 | "target_busy"
                 | "blocking_capacity_exhausted"
         )
-    ) && !keystrokes::windows_input_detail(object)
+    ) && !keystrokes::input_failure_detail(object)
     {
         object.remove("detail");
     }

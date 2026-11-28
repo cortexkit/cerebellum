@@ -174,6 +174,15 @@ type ReleaseJob = std::pin::Pin<Box<dyn std::future::Future<Output = HeldState> 
 /// Its clock must be the one the worker reads the front instant from, since
 /// the decision compares the two.
 pub trait RestoreHost: Send {
+    #[cfg(target_os = "linux")]
+    fn restore_x11(
+        &mut self,
+        _confirmed: bool,
+        _permit: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::computer::dispatch::RestoreOutcome> {
+        None
+    }
+
     /// Milliseconds on the host's clock.
     fn now_ms(&mut self) -> u64;
     /// Wait before checking the front again.
@@ -622,6 +631,14 @@ impl RestoreCell {
         let started = fronting_now();
         let deadline = self.gate.deadline();
         let native_overrun = self.gate.native_overrun_until();
+        #[cfg(target_os = "linux")]
+        if let Some(outcome) = host.restore_x11(confirmed, &mut || {
+            deadline.is_none_or(|end| fronting_now() < end)
+        }) {
+            // The window-bound decision has already settled late activation.
+            // Never hand its host to the process-level late watcher.
+            return self.complete_x11(outcome);
+        }
         if !timed && deadline.is_some() {
             restore_preparation::record_held_release(native_overrun.is_some());
         }
@@ -867,6 +884,12 @@ impl RestoreCell {
             Ok((_, host)) => host,
             Err(decided) => return decided,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(outcome) = host.restore_x11(false, &mut || false) {
+            // A release settling after the reply never reopens the X11
+            // restore write window.
+            return self.complete_x11(outcome);
+        }
         let restored = {
             let mut adapter = RestoreDecisionHost {
                 host: host.as_mut(),
@@ -891,6 +914,20 @@ impl RestoreCell {
             RestoreDecided {
                 restore: restored,
                 ..self.failed()
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn complete_x11(&self, outcome: crate::computer::dispatch::RestoreOutcome) -> RestoreDecided {
+        self.complete(
+            self.inner(),
+            RestoreDecided {
+                restore: outcome.restore,
+                person_input_during_fronting: outcome.person_input_during_fronting,
+                input_coverage_unavailable: outcome.input_coverage_unavailable,
+                restore_ms: outcome.restore_ms,
+                front_requested: true,
             },
         )
     }

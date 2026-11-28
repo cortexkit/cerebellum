@@ -229,6 +229,8 @@ pub(crate) fn person_change_since_seen(
             Ok((since, latest)) if since <= seen.at => Ok(person_change(&seen, &now, true, latest)),
             _ => Err(()),
         },
+        #[cfg(target_os = "linux")]
+        None if source.x11_has_no_active_window() => Ok(None),
         None => Err(()),
     }
 }
@@ -323,6 +325,8 @@ pub(crate) fn person_check_before_action(
                 }
                 _ => Err(()),
             },
+            #[cfg(target_os = "linux")]
+            None if source.x11_has_no_active_window() => Ok(PersonCheck::Unchanged),
             None => Err(()),
         },
     }
