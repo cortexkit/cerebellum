@@ -2653,7 +2653,7 @@ where
         writer,
         config,
         planes,
-        None,
+        module_runtime::ConnectionControl::default(),
     )
     .await
 }
@@ -2664,7 +2664,7 @@ async fn serve_registered<R, F, Next>(
     writer: mpsc::Sender<Frame>,
     config: &ModuleConfig,
     planes: Planes,
-    settings: Option<&settings::Session>,
+    connection_control: module_runtime::ConnectionControl<'_>,
 ) -> Result<(), ModuleError>
 where
     F: std::future::Future<Output = (Result<Option<Frame>, String>, R)>,
@@ -2700,18 +2700,16 @@ where
         let writer = writer.clone();
         let planes = handler_planes.clone();
         async move {
-            if let Some(settings) = settings {
-                if module_runtime::offer_settings_control(
-                    settings,
-                    &frame,
-                    &writer,
-                    &config.module_id,
-                    &planes,
-                )
-                .await?
-                {
-                    return Ok(true);
-                }
+            if module_runtime::offer_control(
+                connection_control,
+                &frame,
+                &writer,
+                &config.module_id,
+                &planes,
+            )
+            .await?
+            {
+                return Ok(true);
             }
             handle_frame(frame, &writer, &planes).await
         }
@@ -2722,7 +2720,9 @@ where
     // handler is still running instead of after it.
     let reply_planes = planes.clone();
     let take_reply = move |frame: Frame| {
-        if settings.is_some_and(|settings| settings.take(&frame))
+        if connection_control
+            .settings
+            .is_some_and(|settings| settings.take(&frame))
             || (frame.header.channel == 0
                 && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
                 && deliver_control_reply(&frame, &reply_planes))

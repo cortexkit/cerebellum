@@ -387,6 +387,19 @@ pub(super) fn health_report(
     report
 }
 
+pub(super) fn degrade_health(report: &mut ModuleControlResponse, reason: &str) {
+    if let ModuleControlResponse::HealthCheck { status, detail, .. } = report {
+        use subc_protocol::session::HealthStatus;
+        if *status == HealthStatus::Ok {
+            *status = HealthStatus::Degraded;
+        }
+        *detail = Some(match detail.take() {
+            Some(existing) => format!("{existing}; {reason}"),
+            None => reason.to_owned(),
+        });
+    }
+}
+
 pub(super) fn is_health_request(frame: &Frame) -> bool {
     frame.header.channel == 0
         && frame.header.ty == FrameType::Request
@@ -507,9 +520,8 @@ async fn send_principal_denied(
 /// - `windowImageWithholding`, stale-cover refusals by stage and prepare error
 ///   kind since module start. Missing keys are zero.
 ///
-/// None of these gauges changes the status. The helper PID, when
-/// present, is checked against the OS process-start time without waiting on
-/// its transport.
+/// The bus connection tracker can degrade health. When the agent-cursor helper
+/// has a PID, health checks its OS process-start time without querying the helper.
 pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
@@ -667,5 +679,6 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
     }
+    event_publish::gauges().annotate_health(&mut report);
     report
 }
