@@ -71,6 +71,14 @@ pub(super) struct Window {
 }
 
 fn largest_normal_window(windows: &[Window], pid: u32) -> Option<&Window> {
+    // `CK_STALENESS_PICK=frontmost` samples the target's frontmost normal
+    // window instead, so a scratch window opened for the run can be chosen
+    // over a larger document the person has open.
+    if std::env::var_os("CK_STALENESS_PICK").is_some_and(|v| v == "frontmost") {
+        return windows.iter().find(|window| {
+            window.pid == Some(pid) && window.id.is_some() && window.layer == Some(0.0)
+        });
+    }
     windows
         .iter()
         .rev() // In an area tie, keep the frontmost window.
