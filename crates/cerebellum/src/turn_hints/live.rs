@@ -59,10 +59,11 @@ impl Transport for LiveTransport {
                 );
             }
             let (sender, notices) = tokio::sync::mpsc::channel(64);
+            let health = crate::event_publish::ConnectionHealth::new(client.connection_state());
             let reader = tokio::spawn(async move {
-                // Raw subscriptions stay on their original socket. A credential
-                // rotation or failed renewal ends this reader so the listener
-                // can reopen while a cursor badge or preview is still visible.
+                // Raw subscriptions follow same-client reconnects but stay on
+                // the original client when the SDK replaces it. Reopen on a
+                // replacement or if the SDK stops maintaining credentials.
                 let _client = client;
                 let mut messages = futures_util::stream::select_all(subscribers);
                 loop {
@@ -89,6 +90,7 @@ impl Transport for LiveTransport {
             Ok(Connection {
                 notices,
                 refresh_at: None,
+                health: Some(health),
                 _guard: Box::new(Reader(reader)),
             })
         })

@@ -13,6 +13,7 @@ pub(crate) struct BusTransport {
 
 struct BusConnection {
     client: BusClient,
+    health: ConnectionHealth,
 }
 
 impl Transport for BusTransport {
@@ -25,12 +26,17 @@ impl Transport for BusTransport {
             let client = BusClient::connect(Arc::new(subc), options)
                 .await
                 .map_err(|_| Failure::Unavailable)?;
-            Ok(Box::new(BusConnection { client }) as Box<dyn Connection>)
+            let health = ConnectionHealth::new(client.connection_state());
+            Ok(Box::new(BusConnection { client, health }) as Box<dyn Connection>)
         })
     }
 }
 
 impl Connection for BusConnection {
+    fn health(&self) -> Option<&ConnectionHealth> {
+        Some(&self.health)
+    }
+
     fn views_bucket(&self) -> Result<Box<dyn views::Bucket>, Failure> {
         let bucket = self
             .client

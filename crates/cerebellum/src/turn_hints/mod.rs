@@ -129,6 +129,7 @@ pub(crate) trait Transport: Send + Sync {
 pub(crate) struct Connection {
     notices: mpsc::Receiver<Delivery>,
     refresh_at: Option<Instant>,
+    health: Option<crate::event_publish::ConnectionHealth>,
     // Owns the reader and every NATS client clone; dropping a subscription alone
     // would leave the connection's authentication/reconnect work alive.
     _guard: Box<dyn Send>,
@@ -326,6 +327,7 @@ async fn run(
                 opening = None;
                 match bus_gauges.record_connect(result) {
                     Ok(bus) => {
+                        bus_gauges.track_connection(bus.health.as_ref());
                         gauges
                             .opened
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

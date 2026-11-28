@@ -13,7 +13,7 @@ use std::{
         },
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cortexkit_role_tool_display::DisplayWrite;
@@ -25,8 +25,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::Instant};
 
+mod health;
 mod late_result;
 mod records;
+pub(crate) use health::ConnectionHealth;
 pub(crate) use late_result::outcome as late_result_outcome;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -102,6 +104,10 @@ pub(crate) trait Transport: Send + Sync {
 /// Dropping a connection must release all client owners and background work.
 /// Success means the JetStream acknowledgement arrived, not just a socket write.
 pub(crate) trait Connection: Send {
+    fn health(&self) -> Option<&ConnectionHealth> {
+        None
+    }
+
     fn views_bucket(&self) -> Result<Box<dyn views::Bucket>, Failure> {
         Err(Failure::Unavailable)
     }
@@ -124,9 +130,9 @@ pub(crate) struct Gauges {
     failed: AtomicU64,
     /// `busEventsLastFailureReason`: the reason word of the latest failure.
     last_failure: AtomicU8,
-    /// The earliest evidence of an outage since the last successful connection.
-    /// An idle close does not count as evidence.
-    bus_outage_since: Mutex<Option<Instant>>,
+    /// Start of failed opens since the last successful open.
+    failed_open_since: Mutex<Option<Instant>>,
+    live_connections: health::LiveConnections,
     /// `displayRecordsHeld`: display records the store holds right now.
     display_held: AtomicU64,
     /// `displayRecordDiskWriteFailures`: display store disk operations that failed.
@@ -149,32 +155,50 @@ pub(crate) fn gauges() -> &'static Arc<Gauges> {
 
 impl Gauges {
     pub(crate) fn record_connect<T, E>(&self, result: Result<T, E>) -> Result<T, E> {
-        self.observe_connection(result.is_err().then(Instant::now));
+        let mut since = self
+            .failed_open_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if result.is_err() {
+            since.get_or_insert_with(Instant::now);
+        } else {
+            *since = None;
+        }
         result
     }
 
-    /// Record the start of an outage, or `None` after connecting successfully.
-    /// The current bus client only supplies connect results. Once bus-client
-    /// 0.2.0 is available, its `connection_state` watch can also report when
-    /// reconnecting began, translated to this monotonic clock.
-    pub(crate) fn observe_connection(&self, reported_since: Option<Instant>) {
-        let mut outage_since = self
-            .bus_outage_since
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *outage_since =
-            reported_since.map(|since| outage_since.map_or(since, |first| first.min(since)));
+    pub(crate) fn track_connection(&self, connection: Option<&ConnectionHealth>) {
+        if let Some(connection) = connection {
+            self.live_connections.track(connection);
+        }
     }
 
     pub(crate) fn annotate_health(
         &self,
         report: &mut subc_protocol::session::ModuleControlResponse,
     ) {
-        let outage_since = *self
-            .bus_outage_since
+        let unix_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.annotate_health_at(report, Instant::now(), unix_now_ms);
+    }
+
+    fn annotate_health_at(
+        &self,
+        report: &mut subc_protocol::session::ModuleControlResponse,
+        now: Instant,
+        unix_now_ms: u64,
+    ) {
+        let failed_open_since = *self
+            .failed_open_since
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if outage_since.is_some_and(|since| since.elapsed() >= BUS_UNREACHABLE_AFTER) {
+        let live_unreachable = self.live_connections.unreachable_at(now, unix_now_ms);
+        if live_unreachable
+            || failed_open_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= BUS_UNREACHABLE_AFTER)
+        {
             crate::control::degrade_health(report, "bus_unreachable");
         }
     }
@@ -595,5 +619,7 @@ async fn open(
     let result = tokio::time::timeout_at(deadline, transport.open())
         .await
         .unwrap_or(Err(Failure::Timeout));
-    gauges.record_connect(result)
+    let connection = gauges.record_connect(result)?;
+    gauges.track_connection(connection.health());
+    Ok(connection)
 }

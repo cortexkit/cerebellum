@@ -2,6 +2,7 @@ use super::notice::ThalamusNotice;
 use super::*;
 use crate::computer_capability::cursor::{Coordinator, Identity, SessionScope, TurnOutcome};
 use cerebellum_computer::cursor::{CursorEvent, CursorKind, CursorLine, PictureMotion};
+use cortexkit_bus_client::ConnectionState;
 use cortexkit_bus_naming::AccountNames;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -19,6 +20,7 @@ struct Fake {
     senders: Mutex<Vec<mpsc::Sender<Delivery>>>,
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     refresh_after: AtomicU64,
+    state: Mutex<Option<tokio::sync::watch::Receiver<ConnectionState>>>,
 }
 
 struct Closed(Arc<AtomicUsize>);
@@ -42,6 +44,12 @@ impl Transport for Fake {
             Ok(Connection {
                 notices,
                 refresh_at: (refresh != 0).then(|| Instant::now() + Duration::from_secs(refresh)),
+                health: self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(crate::event_publish::ConnectionHealth::new),
                 _guard: Box::new(Closed(self.closed.clone())),
             })
         })
@@ -142,6 +150,54 @@ async fn matching_turn_ended_hint_ends_the_badge() {
     settle().await;
     transport.emit("agent-a", Kind::Ended, 2).await;
     assert_eq!(hides(&mut lines), ["agent-a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_listener_degrades_after_sixty_seconds_and_recovers_on_reconnect() {
+    use crate::event_publish::tests::bus_health_at;
+    use subc_protocol::session::HealthStatus;
+
+    let (state, receiver) = tokio::sync::watch::channel(ConnectionState::Connected);
+    let transport = Arc::new(Fake {
+        state: Mutex::new(Some(receiver)),
+        ..Fake::default()
+    });
+    let gauges = Arc::new(crate::event_publish::Gauges::default());
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let task = {
+        let gauges = gauges.clone();
+        let transport = transport.clone();
+        tokio::spawn(async move {
+            run(transport, receiver, |_| 0, &HintGauges::default(), &gauges).await;
+        })
+    };
+    commands
+        .send(Activity::Drawn(
+            "agent-a".into(),
+            Instant::now() + Duration::from_secs(120),
+        ))
+        .unwrap();
+    settle().await;
+    assert_eq!(transport.opened.load(Ordering::SeqCst), 1);
+
+    state.send_replace(ConnectionState::Reconnecting {
+        since_unix_ms: 1_000,
+    });
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(bus_health_at(&gauges, 60_000), (HealthStatus::Ok, None));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // An open by the publisher clears failed opens, not the listener's outage.
+    gauges.record_connect(Ok::<(), ()>(())).unwrap();
+    assert_eq!(
+        bus_health_at(&gauges, 61_000),
+        (HealthStatus::Degraded, Some("bus_unreachable".into()))
+    );
+
+    state.send_replace(ConnectionState::Connected);
+    assert_eq!(bus_health_at(&gauges, 61_000), (HealthStatus::Ok, None));
+    assert_eq!(transport.opened.load(Ordering::SeqCst), 1);
+    commands.send(Activity::Shutdown).unwrap();
+    task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
