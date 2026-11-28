@@ -22,6 +22,111 @@ fn declaration() -> subc_protocol::config::ConfigDeclareRequest {
     settings::config_declaration(std::path::Path::new("/fixture/cerebellum.jsonc")).unwrap()
 }
 
+#[tokio::test]
+async fn missing_hello_ack_op_degrades_health_without_blocking_startup() {
+    let (mut reader, mut daemon) = tokio::io::duplex(4096);
+    let ops = REQUIRED_DAEMON_OPS
+        .iter()
+        .copied()
+        .filter(|op| *op != "claim.mint")
+        .collect::<Vec<_>>();
+    let mut capabilities = REQUIRED_DAEMON_CAPABILITIES.to_vec();
+    capabilities.push(CONFIG_GATE_CAPABILITY);
+    write_frame(
+        &mut daemon,
+        &frame(
+            FrameType::HelloAck,
+            0,
+            0,
+            1,
+            json!({"negotiated_ver":PROTOCOL_VERSION,"subc_ops":ops,"subc_capabilities":capabilities}),
+        ),
+    )
+    .await
+    .unwrap();
+    let ack = expect_hello_ack(&mut reader).await.unwrap();
+    let missing = missing_daemon_features(&ack, true);
+    let session = Session::new(ack.negotiated_ver);
+    let connection_control = ConnectionControl {
+        settings: Some(&session),
+        missing_features: &missing,
+    };
+
+    let mut incoming = Incoming::new(&mut reader, read_one);
+    let (writer, mut sent) = mpsc::channel(8);
+    let (ready, work) = tokio::sync::oneshot::channel();
+    let mut waiting = VecDeque::new();
+    let startup = wait_for_startup(
+        &mut incoming,
+        &writer,
+        connection_control,
+        "cerebellum",
+        &mut waiting,
+        async { Ok(work.await.unwrap()) },
+    );
+    let probe_startup = async {
+        write_frame(
+            &mut daemon,
+            &frame(FrameType::Request, 0, 0, 2, json!({"op":"health.check"})),
+        )
+        .await
+        .unwrap();
+        let report = body(&sent.recv().await.unwrap());
+        assert_eq!(report["status"], "degraded");
+        assert_eq!(
+            report["detail"],
+            "missing daemon op: claim.mint; settings_view_missing; check `ck config status`."
+        );
+        ready.send("ready").unwrap();
+    };
+    let (startup, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(startup, probe_startup)
+    })
+    .await
+    .unwrap();
+    assert_eq!(startup.unwrap(), Some("ready"));
+
+    session.mark_applied();
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    planes.health.stamp_heartbeat();
+    assert!(offer_control(
+        connection_control,
+        &frame(FrameType::Request, 0, 0, 3, json!({"op":"health.check"})),
+        &writer,
+        "cerebellum",
+        &planes,
+    )
+    .await
+    .unwrap());
+    let report = body(&sent.try_recv().unwrap());
+    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["detail"], "missing daemon op: claim.mint");
+}
+
+#[test]
+fn hello_ack_config_gate_capability_advertises_managed_settings() {
+    let mut ack = ModuleHelloAckBody {
+        negotiated_ver: PROTOCOL_VERSION,
+        subc_ops: REQUIRED_DAEMON_OPS.iter().map(|op| (*op).into()).collect(),
+        subc_capabilities: REQUIRED_DAEMON_CAPABILITIES
+            .iter()
+            .map(|cap| (*cap).into())
+            .collect(),
+        storage: None,
+        machine_id: None,
+    };
+    assert_eq!(
+        missing_daemon_features(&ack, true),
+        "missing daemon capability: config.gate"
+    );
+    ack.subc_capabilities.push(CONFIG_GATE_CAPABILITY.into());
+    assert!(missing_daemon_features(&ack, true).is_empty());
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn browser_controls_check_the_executable_only_for_own_launch() {
@@ -84,7 +189,10 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     let server = wait_for_startup(
         &mut incoming,
         &writer,
-        Some(&session),
+        ConnectionControl {
+            settings: Some(&session),
+            ..Default::default()
+        },
         "cerebellum",
         &mut waiting,
         work,
@@ -178,7 +286,10 @@ async fn settings_startup_times_out_early_calls_without_falling_back() {
     let server = wait_for_startup(
         &mut incoming,
         &writer,
-        Some(&session),
+        ConnectionControl {
+            settings: Some(&session),
+            ..Default::default()
+        },
         "cerebellum",
         &mut waiting,
         work,

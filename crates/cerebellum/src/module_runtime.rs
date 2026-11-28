@@ -4,10 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 
-use subc_protocol::{
-    config::{ConfigAppliedRequest, CONFIG_GATE_CAPABILITY},
-    session::HealthStatus,
-};
+use subc_protocol::config::{ConfigAppliedRequest, CONFIG_GATE_CAPABILITY};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -23,6 +20,61 @@ pub(super) struct Prepared {
 }
 
 type Preparation = (ModuleConfig, Prepared, Option<ConfigAppliedRequest>);
+
+const REQUIRED_DAEMON_OPS: &[&str] = &[
+    "claim.mint",
+    "claim.present",
+    subc_control::ops::CATALOG_LIST,
+    subc_control::ops::ROUTE_OPEN,
+    subc_control::ops::ROUTE_POLL,
+    subc_protocol::scope::SCOPE_DESCRIBE_OP,
+    "supervisor.live_roots",
+    "operator.confirm",
+];
+
+const REQUIRED_DAEMON_CAPABILITIES: &[&str] = &[
+    "manifest_registration_v1",
+    "channel_lifecycle_v1",
+    "admission_facts_relay_v1",
+    subc_protocol::scope::CAP_SCOPES_V1,
+    subc_protocol::scope::FLOW_IDENTITY_SCOPES_CAPABILITY,
+    subc_protocol::scope::WORKER_RUNS_CAPABILITY,
+    subc_protocol::ROUTE_CLOSE_REASONS_CAPABILITY,
+];
+
+fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> String {
+    // The daemon advertises config.declare, config.get, and config.applied
+    // through the config.gate capability, not as individual entries in subc_ops.
+    let settings = expect_settings.then_some(CONFIG_GATE_CAPABILITY);
+    let caps = REQUIRED_DAEMON_CAPABILITIES.iter().copied().chain(settings);
+    REQUIRED_DAEMON_OPS
+        .iter()
+        .filter(|op| !ack.subc_ops.iter().any(|present| present == **op))
+        .map(|op| format!("missing daemon op: {op}"))
+        .chain(
+            caps.filter(|cap| !ack.subc_capabilities.iter().any(|present| present == *cap))
+                .map(|cap| format!("missing daemon capability: {cap}")),
+        )
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ConnectionControl<'a> {
+    pub(super) settings: Option<&'a Session>,
+    missing_features: &'a str,
+}
+
+impl ConnectionControl<'_> {
+    fn annotate_health(self, report: &mut ModuleControlResponse) {
+        if !self.missing_features.is_empty() {
+            control::degrade_health(report, self.missing_features);
+        }
+        if let Some(session) = self.settings {
+            session.annotate_health(report);
+        }
+    }
+}
 
 pub(super) async fn run(
     config: ModuleConfig,
@@ -59,6 +111,11 @@ pub(super) async fn run(
                 .iter()
                 .any(|cap| cap == CONFIG_GATE_CAPABILITY);
         let session = real_module.then(|| Session::new(ack.negotiated_ver));
+        let missing_features = missing_daemon_features(&ack, real_module);
+        let connection_control = ConnectionControl {
+            settings: session.as_ref(),
+            missing_features: &missing_features,
+        };
         let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
         let module_id = config.module_id.clone();
@@ -120,7 +177,7 @@ pub(super) async fn run(
         let result = wait_for_startup(
             &mut incoming,
             &writer,
-            session.as_ref(),
+            connection_control,
             &module_id,
             &mut waiting,
             startup,
@@ -138,7 +195,7 @@ pub(super) async fn run(
             writer.clone(),
             &config,
             planes.clone(),
-            session.as_ref(),
+            connection_control,
         ));
         if let Some(session) = &session {
             tokio::select! {
@@ -188,7 +245,7 @@ pub(super) async fn run(
 async fn wait_for_startup<R, F, Next, T>(
     incoming: &mut Incoming<F, Next>,
     writer: &mpsc::Sender<Frame>,
-    session: Option<&Session>,
+    connection_control: ConnectionControl<'_>,
     module_id: &str,
     waiting: &mut VecDeque<Frame>,
     work: impl Future<Output = Result<T, ModuleError>>,
@@ -197,6 +254,7 @@ where
     F: Future<Output = (Result<Option<Frame>, String>, R)>,
     Next: Fn(R) -> F,
 {
+    let session = connection_control.settings;
     let mut work = std::pin::pin!(work);
     let mut timeout = std::pin::pin!(tokio::time::sleep(STARTUP_WAIT));
     let health = HealthState::new();
@@ -215,12 +273,11 @@ where
                 let Some(frame) = incoming.map_err(ModuleError::Message)? else { return Ok(None) };
                 if control::is_health_request(&frame) {
                     let mut report = health.report();
-                    if let Some(session) = session {
-                        session.annotate_health(&mut report);
-                    } else if let ModuleControlResponse::HealthCheck { status, detail, .. } = &mut report {
-                        *status = HealthStatus::Degraded;
-                        *detail = Some("startup_in_progress".into());
+                    if session.is_none() {
+                        control::degrade_health(&mut report, "startup_in_progress");
                     }
+                    event_publish::gauges().annotate_health(&mut report);
+                    connection_control.annotate_health(&mut report);
                     control::send_control_response(&frame, writer, report).await?;
                     continue;
                 }
@@ -289,14 +346,15 @@ async fn refuse_early(
     .await
 }
 
-pub(super) async fn offer_settings_control(
-    session: &Session,
+pub(super) async fn offer_control(
+    connection_control: ConnectionControl<'_>,
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     module_id: &str,
     planes: &Planes,
 ) -> Result<bool, ModuleError> {
-    if session.take(frame) {
+    let session = connection_control.settings;
+    if session.is_some_and(|session| session.take(frame)) {
         return Ok(true);
     }
     if control::is_health_request(frame) {
@@ -306,11 +364,11 @@ pub(super) async fn offer_settings_control(
             Some(&planes.call_record_workers),
             Some(&planes.private_content),
         );
-        session.annotate_health(&mut report);
+        connection_control.annotate_health(&mut report);
         control::send_control_response(frame, writer, report).await?;
         return Ok(true);
     }
-    if session.is_review(frame) {
+    if let Some(session) = session.filter(|session| session.is_review(frame)) {
         session.review(writer, frame, module_id).await?;
         return Ok(true);
     }

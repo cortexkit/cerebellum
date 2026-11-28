@@ -1,7 +1,10 @@
 use std::sync::atomic::AtomicBool;
 
 use cortexkit_role_tool_display::DisplayKind;
-use subc_protocol::Principal;
+use subc_protocol::{
+    session::{HealthStatus, ModuleControlResponse},
+    Principal,
+};
 
 use super::*;
 
@@ -21,6 +24,7 @@ pub(crate) struct Fake {
     opened: AtomicU64,
     closed: AtomicU64,
     pub(crate) fail_publish: AtomicBool,
+    fail_open: AtomicBool,
     hang_open: AtomicBool,
     pub(crate) hang_publish: AtomicBool,
     pub(crate) readable: Mutex<Option<std::sync::Weak<Publisher>>>,
@@ -41,6 +45,9 @@ impl Transport for Arc<Fake> {
             self.opened.fetch_add(1, Relaxed);
             if self.hang_open.load(Relaxed) {
                 return std::future::pending().await;
+            }
+            if self.fail_open.load(Relaxed) {
+                return Err(Failure::Unavailable);
             }
             Ok(Box::new(FakeConnection(self.clone())) as Box<dyn Connection>)
         })
@@ -348,6 +355,7 @@ async fn bus_notice_idle_close_is_thirty_seconds_after_last_publish() {
     assert_eq!(fake.closed.load(Relaxed), 1);
     tokio::time::advance(Duration::from_secs(300)).await;
     settle().await;
+    assert_eq!(bus_health(&publisher.gauges), (HealthStatus::Ok, None));
     assert_eq!(
         fake.opened.load(Relaxed),
         1,
@@ -356,6 +364,72 @@ async fn bus_notice_idle_close_is_thirty_seconds_after_last_publish() {
     publisher.late_result("reserved:broca", "second", "settlement:2", "declined");
     settle().await;
     assert_eq!(fake.opened.load(Relaxed), 2);
+}
+
+fn bus_health(gauges: &Gauges) -> (HealthStatus, Option<String>) {
+    let mut report = ModuleControlResponse::HealthCheck {
+        status: HealthStatus::Ok,
+        detail: None,
+        metrics: None,
+    };
+    gauges.annotate_health(&mut report);
+    let ModuleControlResponse::HealthCheck { status, detail, .. } = report else {
+        unreachable!("annotating health must preserve the response variant");
+    };
+    (status, detail)
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_health_tracks_failed_connects_across_the_startup_watch_and_publisher() {
+    let gauges = Arc::new(Gauges::default());
+    let publisher = Publisher::new(gauges.clone());
+    let fake = Arc::new(Fake::default());
+    fake.fail_open.store(true, Relaxed);
+    publisher.connect_and_reconcile(Arc::new(fake.clone()));
+    settle().await;
+    assert_eq!(gauges.failed.load(Relaxed), 1, "startup watch open failed");
+
+    tokio::time::advance(Duration::from_secs(59)).await;
+    publisher.late_result("reserved:broca", "first", "settlement:1", "declined");
+    settle().await;
+    assert_eq!(gauges.failed.load(Relaxed), 2, "publisher open also failed");
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        bus_health(&gauges),
+        (HealthStatus::Degraded, Some("bus_unreachable".into()))
+    );
+
+    fake.fail_open.store(false, Relaxed);
+    fake.fail_publish.store(true, Relaxed);
+    publisher.late_result("reserved:broca", "second", "settlement:2", "declined");
+    settle().await;
+    assert_eq!(gauges.failed.load(Relaxed), 3, "only the publish failed");
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_health_uses_the_reported_start_of_a_reconnecting_outage() {
+    let gauges = Gauges::default();
+    let reconnecting_since = Instant::now();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+
+    assert_eq!(
+        gauges.record_connect(Err::<(), _>(Failure::Unavailable)),
+        Err(Failure::Unavailable)
+    );
+    gauges.observe_connection(Some(reconnecting_since));
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        bus_health(&gauges),
+        (HealthStatus::Degraded, Some("bus_unreachable".into()))
+    );
+
+    gauges.observe_connection(None);
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
 }
 
 #[tokio::test(start_paused = true)]

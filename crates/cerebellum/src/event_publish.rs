@@ -43,6 +43,7 @@ const OPEN_WINDOW: Duration = Duration::from_secs(5);
 const PUBLISH_WINDOW: Duration = Duration::from_secs(3);
 const QUEUE_WINDOW: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(30);
+const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// The transport builds subjects with `cortexkit-bus-naming` and the credential's
 /// account. No account, session, or agent name is inferred at the commit hooks.
@@ -123,6 +124,9 @@ pub(crate) struct Gauges {
     failed: AtomicU64,
     /// `busEventsLastFailureReason`: the reason word of the latest failure.
     last_failure: AtomicU8,
+    /// The earliest evidence of an outage since the last successful connection.
+    /// An idle close does not count as evidence.
+    bus_outage_since: Mutex<Option<Instant>>,
     /// `displayRecordsHeld`: display records the store holds right now.
     display_held: AtomicU64,
     /// `displayRecordDiskWriteFailures`: display store disk operations that failed.
@@ -144,6 +148,37 @@ pub(crate) fn gauges() -> &'static Arc<Gauges> {
 }
 
 impl Gauges {
+    pub(crate) fn record_connect<T, E>(&self, result: Result<T, E>) -> Result<T, E> {
+        self.observe_connection(result.is_err().then(Instant::now));
+        result
+    }
+
+    /// Record the start of an outage, or `None` after connecting successfully.
+    /// The current bus client only supplies connect results. Once bus-client
+    /// 0.2.0 is available, its `connection_state` watch can also report when
+    /// reconnecting began, translated to this monotonic clock.
+    pub(crate) fn observe_connection(&self, reported_since: Option<Instant>) {
+        let mut outage_since = self
+            .bus_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *outage_since =
+            reported_since.map(|since| outage_since.map_or(since, |first| first.min(since)));
+    }
+
+    pub(crate) fn annotate_health(
+        &self,
+        report: &mut subc_protocol::session::ModuleControlResponse,
+    ) {
+        let outage_since = *self
+            .bus_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if outage_since.is_some_and(|since| since.elapsed() >= BUS_UNREACHABLE_AFTER) {
+            crate::control::degrade_health(report, "bus_unreachable");
+        }
+    }
+
     fn failed(&self, reason: Failure) {
         self.last_failure.store(reason as u8, Relaxed);
         self.failed.fetch_add(1, Relaxed);
@@ -445,8 +480,8 @@ async fn run(
     let mut idle_close = None;
     let mut reconciling = None;
     if reconcile_views {
-        match tokio::time::timeout(OPEN_WINDOW, transport.open()).await {
-            Ok(Ok(opened)) => {
+        match open(transport.as_ref(), &gauges, Instant::now() + OPEN_WINDOW).await {
+            Ok(opened) => {
                 let bucket = opened.views_bucket();
                 connection = Some(opened);
                 // Repair runs beside the notice loop, never in front of it: a
@@ -472,8 +507,7 @@ async fn run(
                     }
                 }));
             }
-            Ok(Err(reason)) => gauges.failed(reason),
-            Err(_) => gauges.failed(Failure::Timeout),
+            Err(reason) => gauges.failed(reason),
         }
     }
     // Startup recovery may predate transport installation. Its queue budget
@@ -513,18 +547,16 @@ async fn run(
             continue;
         }
         if connection.is_none() {
-            match tokio::time::timeout_at(
+            match open(
+                transport.as_ref(),
+                &gauges,
                 expires.min(Instant::now() + OPEN_WINDOW),
-                transport.open(),
             )
             .await
             {
-                Ok(Ok(opened)) => connection = Some(opened),
-                failure => {
-                    gauges.failed(match failure {
-                        Ok(Err(reason)) => reason,
-                        _ => Failure::Timeout,
-                    });
+                Ok(opened) => connection = Some(opened),
+                Err(reason) => {
+                    gauges.failed(reason);
                     continue;
                 }
             }
@@ -553,4 +585,15 @@ async fn run(
     if let Some(reconciling) = reconciling {
         reconciling.abort();
     }
+}
+
+async fn open(
+    transport: &dyn Transport,
+    gauges: &Gauges,
+    deadline: Instant,
+) -> Result<Box<dyn Connection>, Failure> {
+    let result = tokio::time::timeout_at(deadline, transport.open())
+        .await
+        .unwrap_or(Err(Failure::Timeout));
+    gauges.record_connect(result)
 }

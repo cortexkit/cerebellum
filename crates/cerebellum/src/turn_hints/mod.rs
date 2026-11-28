@@ -153,7 +153,13 @@ impl Listener {
         receive: impl Fn(Notice) -> usize + Send + Sync + 'static,
     ) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(transport, receiver, receive, &HINT_GAUGES));
+        tokio::spawn(run(
+            transport,
+            receiver,
+            receive,
+            &HINT_GAUGES,
+            crate::event_publish::gauges(),
+        ));
         Self { commands, idle }
     }
 
@@ -244,6 +250,7 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<Activity>,
     receive: impl Fn(Notice) -> usize,
     gauges: &HintGauges,
+    bus_gauges: &crate::event_publish::Gauges,
 ) {
     let mut active = HashMap::<String, Instant>::new();
     let mut connection: Option<Connection> = None;
@@ -317,7 +324,7 @@ async fn run(
                 }
             } => {
                 opening = None;
-                match result {
+                match bus_gauges.record_connect(result) {
                     Ok(bus) => {
                         gauges
                             .opened
