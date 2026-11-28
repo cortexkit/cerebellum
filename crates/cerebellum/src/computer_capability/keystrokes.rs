@@ -35,7 +35,17 @@ pub(super) fn application_route<D: PlatformDriver>(
     chord_route(admission, frontmost, shortcut, system_wide)
 }
 
-pub(super) fn windows_input_detail(object: &serde_json::Map<String, Value>) -> bool {
+pub(super) fn input_failure_detail(object: &serde_json::Map<String, Value>) -> bool {
+    #[cfg(target_os = "linux")]
+    if object.get("detail").is_some_and(|detail| {
+        detail.get("reason").is_some_and(Value::is_string)
+            && matches!(
+                detail.get("held_state").and_then(Value::as_str),
+                Some("none_held" | "released" | "unknown")
+            )
+    }) {
+        return true;
+    }
     cfg!(windows)
         && object
             .get("detail")

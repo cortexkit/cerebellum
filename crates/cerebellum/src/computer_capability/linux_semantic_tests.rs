@@ -86,7 +86,12 @@ fn rig_with(
             Ok(SessionReading {
                 desktop: desktop.ok_or(session::NoSupportedSession)?,
                 x11_connection: None,
-                permissions: PermissionLivenessReport::default(),
+                permissions: PermissionLivenessReport::from_results([PermissionProbeResult {
+                    service: PermissionService::Accessibility,
+                    liveness: PermissionLiveness::Live,
+                    responsible_process: "fixture".into(),
+                    off_main: true,
+                }]),
             })
         })
     });
@@ -96,6 +101,7 @@ fn rig_with(
         session.proof_for_test = Some(fixture_proof);
     }
     configure(&mut session);
+    let admitted = session.admitted.clone();
     let session = Arc::new(session);
     let driver_session = session.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
@@ -125,6 +131,9 @@ fn rig_with(
 
 #[path = "linux_picture_tests.rs"]
 mod picture_tests;
+
+#[path = "linux_keyboard_tests.rs"]
+mod keyboard_tests;
 
 async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {

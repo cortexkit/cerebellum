@@ -12,6 +12,7 @@ use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
 use cerebellum_computer::audit::ComputerCapability;
 use cerebellum_computer::capture::*;
+use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat, WindowRecord};
 use cerebellum_computer::platform::linux::{self as semantic, picture, Source};
 use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
@@ -71,9 +72,6 @@ pub(crate) fn plane(
     if reviews.bound(LinuxReleaseInputs::IDENTITY) {
         session.identity = Some(Arc::default());
     }
-    let session = Arc::new(session);
-    let audit = computer_audit(journal)?;
-    let driver_session = Arc::clone(&session);
     let app_use_fronting = [
         LinuxReleaseInputs::IDENTITY,
         LinuxReleaseInputs::SEMANTIC,
@@ -81,6 +79,10 @@ pub(crate) fn plane(
     ]
     .iter()
     .all(|gate| reviews.bound(gate));
+    session.fronting_reviewed = app_use_fronting;
+    let session = Arc::new(session);
+    let audit = computer_audit(journal)?;
+    let driver_session = Arc::clone(&session);
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         audit,
         ResultSchemaEnforcement::Withhold,
@@ -152,6 +154,7 @@ struct Epoch {
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_X11_CONNECTION: AtomicU64 = AtomicU64::new(1);
+static X11_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[derive(PartialEq, Eq)]
 struct X11Endpoint {
@@ -183,24 +186,51 @@ struct X11Epoch {
     connection_id: u64,
     desktop: Arc<picture::Desktop>,
     active_pid: AtomicU32,
+    seat: Option<Arc<Seat>>,
+    post_event: bool,
 }
 
 impl X11Epoch {
     fn refresh(
         endpoint: X11Endpoint,
         previous: Option<Arc<Self>>,
+        observe: bool,
     ) -> Result<Arc<Self>, x11::Error> {
+        let open_seat = || {
+            Seat::open(&endpoint.display, endpoint.authority.as_deref())
+                .ok()
+                .map(Arc::new)
+        };
         let current = if let Some(previous) = previous.filter(|x| x.endpoint == endpoint) {
             previous.desktop.connection.check()?;
-            previous
+            if observe && !previous.seat.as_ref().is_some_and(|seat| seat.is_live()) {
+                if let Some(seat) = open_seat() {
+                    Arc::new(Self {
+                        endpoint,
+                        connection_id: NEXT_X11_CONNECTION.fetch_add(1, AtomicOrdering::Relaxed),
+                        desktop: previous.desktop.clone(),
+                        active_pid: AtomicU32::new(0),
+                        seat: Some(seat),
+                        post_event: true,
+                    })
+                } else {
+                    previous
+                }
+            } else {
+                previous
+            }
         } else {
             let connection =
                 x11::Connection::open(&endpoint.display, endpoint.authority.as_deref())?;
+            let post_event = observe && connection.xtest_available();
+            let seat = if post_event { open_seat() } else { None };
             Arc::new(Self {
                 endpoint,
                 connection_id: NEXT_X11_CONNECTION.fetch_add(1, AtomicOrdering::Relaxed),
                 desktop: Arc::new(picture::Desktop::new(connection)),
                 active_pid: AtomicU32::new(0),
+                seat,
+                post_event,
             })
         };
         current.active_pid.store(
@@ -213,11 +243,12 @@ impl X11Epoch {
 
 fn x11_permissions(
     base: &PermissionLivenessReport,
-    connection: &x11::Connection,
+    epoch: &X11Epoch,
+    observe: bool,
 ) -> PermissionLivenessReport {
     let x11::Facilities {
         composite, damage, ..
-    } = connection.facilities();
+    } = epoch.desktop.connection.facilities();
     PermissionLivenessReport::from_results(
         [
             PermissionService::Accessibility,
@@ -229,17 +260,28 @@ fn x11_permissions(
         .into_iter()
         .map(|service| PermissionProbeResult {
             service,
-            liveness: if service != PermissionService::ScreenRecording {
-                base.state(service)
-            } else if composite && damage {
-                PermissionLiveness::Live
-            } else {
-                PermissionLiveness::Unavailable
+            liveness: match service {
+                PermissionService::ScreenRecording => facility_live(composite && damage),
+                PermissionService::PostEvent if observe => facility_live(epoch.post_event),
+                PermissionService::InputMonitoring | PermissionService::RawHidObservation
+                    if observe =>
+                {
+                    facility_live(epoch.seat.as_ref().is_some_and(|seat| seat.is_live()))
+                }
+                _ => base.state(service),
             },
             responsible_process: "ck-cerebellum".into(),
             off_main: true,
         }),
     )
+}
+
+fn facility_live(present: bool) -> PermissionLiveness {
+    if present {
+        PermissionLiveness::Live
+    } else {
+        PermissionLiveness::Unavailable
+    }
 }
 
 pub(super) struct LinuxSession {
@@ -249,6 +291,7 @@ pub(super) struct LinuxSession {
     identity: Option<Arc<IdentityReader>>,
     connect_x11: bool,
     capture_reviewed: bool,
+    fronting_reviewed: bool,
     #[cfg(test)]
     pub(super) picture_front_for_test: Option<Arc<PictureFrontTest>>,
     #[cfg(test)]
@@ -258,6 +301,25 @@ pub(super) struct LinuxSession {
 }
 
 impl LinuxSession {
+    pub(super) fn seat_keyboard_reviewed(&self) -> bool {
+        self.fronting_reviewed
+    }
+
+    pub(super) async fn target_is_active(
+        self: &Arc<Self>,
+        grant: &ProcessGrant,
+    ) -> Result<bool, &'static str> {
+        let driver = self.driver();
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || {
+            let (seat, _, _) = driver.keyboard_session()?;
+            let (window, _) = input::target_window(&seat.connection, &grant)?;
+            input::active(&seat.connection, window, &grant)
+        })
+        .await
+        .unwrap_or(Err("focus_unreadable"))
+    }
+
     pub(super) async fn select(
         self: &Arc<Self>,
         target: &str,
@@ -389,8 +451,7 @@ impl LinuxSession {
         LinuxDriver {
             session: self.clone(),
             resolved: None,
-            #[cfg(test)]
-            picture_hooks: None,
+            hooks: None,
         }
     }
 
@@ -447,6 +508,7 @@ impl LinuxSession {
             identity: None,
             connect_x11: false,
             capture_reviewed: false,
+            fronting_reviewed: false,
             #[cfg(test)]
             picture_front_for_test: None,
             #[cfg(test)]
@@ -485,12 +547,13 @@ impl LinuxSession {
                 .as_ref()
                 .filter(|(epoch, _)| epoch.key.accessibility == reading.desktop.accessibility)
                 .and_then(|(epoch, _)| epoch.x11.clone());
-            let probe = tokio::task::spawn_blocking(move || X11Epoch::refresh(endpoint, previous));
+            let observe = self.fronting_reviewed && !reading.desktop.locked;
+            let probe =
+                tokio::task::spawn_blocking(move || X11Epoch::refresh(endpoint, previous, observe));
             match timeout_at(deadline, probe).await {
                 Ok(Ok(Ok(x11))) => {
                     reading.x11_connection = Some(x11.connection_id);
-                    reading.permissions =
-                        x11_permissions(&reading.permissions, &x11.desktop.connection);
+                    reading.permissions = x11_permissions(&reading.permissions, &x11, observe);
                     Some(x11)
                 }
                 _ => {
@@ -603,6 +666,15 @@ impl LinuxSession {
                 LinuxRefusal::BackendUnavailable
             } else if let Some(reply) = permissions::refusal(capability, &epoch.permissions) {
                 return Some(reply);
+            } else if matches!(capability, Type | Keys)
+                && self.fronting_reviewed
+                && epoch
+                    .x11
+                    .as_ref()
+                    .and_then(|x| x.seat.as_ref())
+                    .is_some_and(|seat| seat.is_live())
+            {
+                return None;
             } else {
                 // Do not fall through to handlers for an unavailable Linux backend.
                 LinuxRefusal::BackendUnavailable
@@ -901,6 +973,36 @@ impl semantic::Session for LinuxSession {
         (!locked && pid != 0).then_some(pid)
     }
 
+    fn x11_has_no_active_window(&self) -> bool {
+        let seat = self.epoch.try_lock().ok().and_then(|latch| {
+            let (epoch, locked) = latch.as_ref()?;
+            if *locked {
+                return None;
+            }
+            epoch.x11.as_ref()?.seat.clone()
+        });
+        seat.is_some_and(|seat| seat.is_live() && seat.connection.active_window() == Ok(None))
+    }
+
+    fn hardware_input(
+        &self,
+    ) -> Result<(std::time::Instant, Option<std::time::Instant>), &'static str> {
+        let seat = self
+            .epoch
+            .try_lock()
+            .ok()
+            .and_then(|latch| {
+                let (epoch, locked) = latch.as_ref()?;
+                if *locked {
+                    return None;
+                }
+                epoch.x11.as_ref()?.seat.clone()
+            })
+            .ok_or(input::UNAVAILABLE)?;
+        let sample = seat.sample()?;
+        Ok((sample.opened, sample.last_input))
+    }
+
     fn current(&self) -> Result<semantic::Live, &'static str> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
         let (epoch, locked) = runtime
@@ -908,6 +1010,11 @@ impl semantic::Session for LinuxSession {
             .map_err(|_| "no_supported_session")?;
         if locked {
             return Err("screen_locked");
+        }
+        if let Some(seat) = epoch.x11.as_ref().and_then(|x| x.seat.as_ref()) {
+            // Capture queued input before a state read establishes its
+            // comparison baseline. Observation loss does not stop AT-SPI.
+            let _ = seat.sample();
         }
         let bus = epoch.bus.clone().ok_or("accessibility_tree_unavailable")?;
         Ok(semantic::Live {
@@ -987,8 +1094,7 @@ impl LinuxRefusal {
 pub struct LinuxDriver {
     session: Arc<LinuxSession>,
     resolved: Option<(ElementResolutionResult, ElementHandle)>,
-    #[cfg(test)]
-    picture_hooks: Option<Box<dyn FrontedDispatchHooks>>,
+    hooks: Option<Box<dyn FrontedDispatchHooks>>,
 }
 
 impl LinuxDriver {
@@ -1033,6 +1139,220 @@ impl LinuxDriver {
     fn source(&self) -> Source {
         Source(self.session.clone())
     }
+
+    fn keyboard_session(
+        &self,
+    ) -> Result<(Arc<Seat>, bracket::EpochCheck, Environment), &'static str> {
+        if !self.session.fronting_reviewed {
+            return Err("route_not_reviewed");
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
+        let (epoch, locked, environment) = runtime
+            .block_on(self.session.refresh_with_environment())
+            .map_err(|_| "no_supported_session")?;
+        if locked {
+            return Err("screen_locked");
+        }
+        if epoch.key.kind != SessionKind::X11 {
+            return Err("wayland_seat_input_unverifiable");
+        }
+        let seat = epoch
+            .x11
+            .as_ref()
+            .and_then(|x| x.seat.clone())
+            .ok_or(input::UNAVAILABLE)?;
+        let session = self.session.clone();
+        let check: bracket::EpochCheck = Arc::new(move || {
+            let (current, locked) = runtime
+                .block_on(session.refresh())
+                .map_err(|_| "no_supported_session")?;
+            if locked {
+                return Err("screen_locked");
+            }
+            if current.serial != epoch.serial {
+                return Err("stale_reference");
+            }
+            Ok(())
+        });
+        Ok((seat, check, environment))
+    }
+
+    fn keyboard_floor(&self, grant: &ProcessGrant) -> Result<(), &'static str> {
+        self.source().verify(grant)?;
+        let source = self.source();
+        let focus = source
+            .focused_element(grant)
+            .map_err(|_| "focus_unreadable")?
+            .ok_or("focus_unreadable")?;
+        source.action_floor(&focus, true)
+    }
+
+    fn bind_window(
+        seat: &Arc<Seat>,
+        grant: &ProcessGrant,
+    ) -> Result<(Arc<WindowRecord>, Vec<u32>), &'static str> {
+        let (id, stack) = input::target_window(&seat.connection, grant)?;
+        let window = seat.record(id)?;
+        if !window.matches(grant) {
+            return Err("stale_reference");
+        }
+        Ok((Arc::new(window), stack))
+    }
+
+    fn keyboard_dispatch(
+        &mut self,
+        request: SyntheticDispatchRequest,
+        character_interval: Duration,
+        max_front_ms: Option<u64>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<KeyboardDispatch, DriverError> {
+        let mut hooks = max_front_ms
+            .map(|_| {
+                self.hooks
+                    .take()
+                    .ok_or_else(|| input_preflight("fronting_unavailable"))
+            })
+            .transpose()?;
+        let (seat, epoch, environment) = self.keyboard_session().map_err(input_preflight)?;
+        let _lane = seat.take(cancelled).map_err(input_preflight)?;
+        let (window, stack) = Self::bind_window(&seat, &request.target).map_err(input_preflight)?;
+        let floor = || self.keyboard_floor(&request.target);
+        floor().map_err(input_preflight)?;
+        let shortcuts = keyboard::read_shortcuts(&environment, self.session.identity.as_deref());
+        let plan =
+            keyboard::Plan::preflight(&seat, &request.action, &shortcuts).map_err(|error| {
+                match error {
+                    keyboard::Refusal::Reason(reason) | keyboard::Refusal::Blocked(reason) => {
+                        input_preflight(reason)
+                    }
+                }
+            })?;
+        // Evaluate the full floor against the physical modifier state before
+        // applying the idle gate; a held modifier can complete a blocked chord.
+        bracket::observe_idle(&seat).map_err(input_preflight)?;
+        if max_front_ms.is_none()
+            && !input::active(&seat.connection, window.id, &request.target)
+                .map_err(input_preflight)?
+        {
+            return Err(input_preflight(input::FOCUS));
+        }
+        plan.probe(&seat, window.id, cancelled)
+            .map_err(input_preflight)?;
+        let target = bracket::Target {
+            seat: &seat,
+            grant: &request.target,
+            window,
+            epoch,
+        };
+        let typing = bracket::Typing {
+            plan: &plan,
+            interval: character_interval,
+            floor: &floor,
+        };
+        if let (Some(bound), Some(hooks)) = (max_front_ms, hooks.as_mut()) {
+            Ok(KeyboardDispatch::Fronted(bracket::run(
+                target,
+                &stack,
+                bound,
+                cancelled,
+                hooks.as_mut(),
+                bracket::Work::Type(typing),
+            )))
+        } else {
+            bracket::type_active(&target, &typing, cancelled)
+                .map(KeyboardDispatch::Active)
+                .map_err(DriverError::SyntheticDispatchFailed)
+        }
+    }
+}
+
+enum KeyboardDispatch {
+    Active(DispatchResult),
+    Fronted(cerebellum_computer::dispatch::BracketReport),
+}
+
+fn input_preflight(reason: &'static str) -> DriverError {
+    DriverError::SyntheticDispatchFailed(bracket::failure(
+        reason,
+        0,
+        HeldStateDisposition::NoneHeld,
+    ))
+}
+
+pub(super) fn keyboard_route_refusal(reason: &'static str) -> Value {
+    keyboard_reason_reply(reason, 0, HeldStateDisposition::NoneHeld, None)
+}
+
+pub(super) fn keyboard_dispatch_refusal(
+    refusal: &cerebellum_computer::dispatch::DispatchError,
+    chord: Option<&str>,
+) -> Option<Value> {
+    use cerebellum_computer::dispatch::DispatchError;
+    use cerebellum_computer::platform::process_event::ProcessEventRefusal;
+    match refusal {
+        DispatchError::SyntheticSequenceFailed {
+            posts_returned,
+            held_state,
+            refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
+        } => Some(keyboard_reason_reply(
+            reason,
+            *posts_returned,
+            *held_state,
+            chord,
+        )),
+        DispatchError::SyntheticSequenceFailed {
+            posts_returned,
+            held_state,
+            refusal: ProcessEventRefusal::PostCallFailed(post),
+        } => {
+            let mut reply =
+                keyboard_reason_reply(&post.reason, *posts_returned, *held_state, chord);
+            reply["effect_status"] = json!("effect_indeterminate");
+            Some(reply)
+        }
+        _ => None,
+    }
+}
+
+fn keyboard_reason_reply(
+    reason: &str,
+    posts: u64,
+    state: HeldStateDisposition,
+    chord: Option<&str>,
+) -> Value {
+    let blocked = matches!(
+        reason,
+        keyboard::LOCK_REASON | "logout" | "vt_switch" | "sysrq" | "power"
+    );
+    let outcome = match (state, reason) {
+        (HeldStateDisposition::Unknown, _) => "held_state_unknown",
+        (_, "secure_field_focused" | "focus_unreadable") => "secure_field_refused",
+        (_, "observer_unavailable") => "observer_unavailable",
+        (_, "user_idle_below_threshold") => "not_idle",
+        (_, "human_or_ambiguous_input") => "user_seized_control",
+        (_, "screen_locked") => "screen_locked",
+        (_, "fronting_bound_exceeded") => "fronting_bound_exceeded",
+        _ => "dispatch_failed",
+    };
+    let mut reply = if blocked {
+        if let Some(chord) = chord {
+            super::chord_blocked_refusal(chord, reason)
+        } else {
+            json!({"outcome": outcome, "reason": reason, "remedy": "do this yourself; no grant admits a session-ending chord"})
+        }
+    } else {
+        json!({"outcome": outcome, "reason": reason, "remedy": "read the current desktop state before deciding whether to retry"})
+    };
+    reply["posts_returned"] = json!(posts);
+    reply["detail"] = json!({"reason": reason, "held_state": match state {
+        HeldStateDisposition::NoneHeld => "none_held",
+        HeldStateDisposition::Released { .. } => "released",
+        HeldStateDisposition::Unknown => "unknown",
+    }});
+    if posts == 0 && state == HeldStateDisposition::NoneHeld {
+        reply["effect_status"] = json!("not_dispatched");
+    }
+    reply
 }
 
 macro_rules! unsupported {
@@ -1059,6 +1379,21 @@ impl PlatformDriver for LinuxDriver {
         if let Some(test) = &self.session.picture_front_for_test {
             return test.observer.clone();
         }
+        if let Some(live) = self.session.epoch.try_lock().ok().and_then(|latch| {
+            latch
+                .as_ref()
+                .filter(|(_, locked)| !locked)
+                .and_then(|(epoch, _)| {
+                    epoch
+                        .x11
+                        .as_ref()?
+                        .seat
+                        .as_ref()
+                        .map(|seat| seat.liveness())
+                })
+        }) {
+            return live;
+        }
         InputObserverLiveness {
             session_tap_live: false,
             raw_hid_live: false,
@@ -1066,48 +1401,125 @@ impl PlatformDriver for LinuxDriver {
         }
     }
 
-    #[cfg(test)]
     fn accept_fronted_dispatch_hooks(&mut self, hooks: Box<dyn FrontedDispatchHooks>) -> bool {
+        #[cfg(test)]
         if self.session.picture_front_for_test.is_some() {
-            self.picture_hooks = Some(hooks);
-            true
-        } else {
-            false
+            self.hooks = Some(hooks);
+            return true;
         }
+        if !self.session.fronting_reviewed {
+            return false;
+        }
+        self.hooks = Some(hooks);
+        true
     }
 
-    #[cfg(test)]
     fn read_fronted(
         &mut self,
         target: &ProcessGrant,
         maximum_interval_ms: u64,
-        _cancelled: &dyn Fn() -> bool,
+        cancelled: &dyn Fn() -> bool,
         read: &mut dyn FnMut(),
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
         let mut hooks = self
-            .picture_hooks
+            .hooks
             .take()
             .ok_or(DriverError::Unsupported("recording Linux picture hooks"))?;
-        self.session
-            .picture_front_for_test
-            .as_ref()
-            .map(|test| (test.bracket)(target, maximum_interval_ms, hooks.as_mut(), read))
-            .ok_or(DriverError::Unsupported("recording Linux picture bracket"))
+        #[cfg(test)]
+        if let Some(test) = self.session.picture_front_for_test.as_ref() {
+            return Ok((test.bracket)(
+                target,
+                maximum_interval_ms,
+                hooks.as_mut(),
+                read,
+            ));
+        }
+        let (seat, epoch, _) = self.keyboard_session().map_err(input_preflight)?;
+        let _lane = seat.take(cancelled).map_err(input_preflight)?;
+        self.source().verify(target).map_err(input_preflight)?;
+        let (window, stack) = Self::bind_window(&seat, target).map_err(input_preflight)?;
+        let target = bracket::Target {
+            seat: &seat,
+            grant: target,
+            window,
+            epoch,
+        };
+        Ok(bracket::run(
+            target,
+            &stack,
+            maximum_interval_ms,
+            cancelled,
+            hooks.as_mut(),
+            bracket::Work::Read(read),
+        ))
     }
 
     fn verify_attendance(
         &mut self,
         request: AttendancePreconditionRequest,
     ) -> Result<AttendancePreconditionResult, DriverError> {
-        self.verify_target(&request.target)
-            .map_err(|reason| DriverError::StartupRefused(reason.reason()))?;
-        // A verified app and unlocked desktop are not enough to post input.
-        // An observer must also attest that the person is not using the seat.
-        Err(DriverError::StartupRefused(match self.session_locked() {
-            Some(true) => "screen_locked",
-            None => "no_supported_session",
-            Some(false) => "backend_unavailable",
-        }))
+        self.source()
+            .verify(&request.target)
+            .map_err(DriverError::StartupRefused)?;
+        Ok(AttendancePreconditionResult {
+            valid: self.session_locked() == Some(false),
+            lease_generation: Some(request.target.process_generation_evidence),
+            age_ms: Some(0),
+        })
+    }
+
+    fn uses_x11_seat_keyboard(&self) -> bool {
+        true
+    }
+
+    fn fronting_session(&mut self) -> Result<Box<dyn FrontingSession>, DriverError> {
+        let (seat, epoch, _) = self
+            .keyboard_session()
+            .map_err(DriverError::StartupRefused)?;
+        let source = self.source();
+        Ok(Box::new(bracket::OneWay::new(seat, epoch, move |grant| {
+            source.verify(grant)
+        })))
+    }
+
+    fn dispatch_per_pid(
+        &mut self,
+        request: SyntheticDispatchRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DispatchResult, DriverError> {
+        self.dispatch_per_pid_paced(request, Duration::ZERO, cancelled)
+    }
+
+    fn dispatch_per_pid_paced(
+        &mut self,
+        request: SyntheticDispatchRequest,
+        interval: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DispatchResult, DriverError> {
+        match self.keyboard_dispatch(request, interval, None, cancelled)? {
+            KeyboardDispatch::Active(result) => Ok(result),
+            KeyboardDispatch::Fronted(_) => {
+                Err(DriverError::Unsupported("active X11 keyboard route"))
+            }
+        }
+    }
+
+    fn dispatch_fronted(
+        &mut self,
+        request: FrontedDispatchRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
+        match self.keyboard_dispatch(
+            request.synthetic,
+            Duration::ZERO,
+            Some(request.maximum_interval_ms),
+            cancelled,
+        )? {
+            KeyboardDispatch::Fronted(report) => Ok(report),
+            KeyboardDispatch::Active(_) => {
+                Err(DriverError::Unsupported("fronted X11 keyboard route"))
+            }
+        }
     }
 
     fn read_accessibility_tree(
@@ -1169,18 +1581,81 @@ impl PlatformDriver for LinuxDriver {
     }
 
     fn query_focus(&mut self, request: FocusQueryRequest) -> Result<FocusQueryResult, DriverError> {
-        // AT-SPI focus is reported by the app. Never use it as evidence that
-        // seat input would reach a particular process or surface.
-        let _ = self.source().focused_element(&request.target);
-        Err(DriverError::StartupRefused("focus_unreadable"))
+        let (seat, _, _) = self
+            .keyboard_session()
+            .map_err(DriverError::StartupRefused)?;
+        let (id, _) = input::target_window(&seat.connection, &request.target)
+            .map_err(DriverError::StartupRefused)?;
+        let active = input::active(&seat.connection, id, &request.target)
+            .map_err(DriverError::StartupRefused)?;
+        if active {
+            self.keyboard_floor(&request.target)
+                .map_err(DriverError::StartupRefused)?;
+        }
+        Ok(FocusQueryResult {
+            matches_target: active,
+        })
     }
 
     unsupported!(DriverError::Unsupported("Linux desktop backend");
-        fn dispatch_per_pid(_request: SyntheticDispatchRequest, _cancelled: &dyn Fn() -> bool) -> Result<DispatchResult, DriverError>;
         fn dispatch_global(_request: GlobalDispatchRequest, _cancelled: &dyn Fn() -> bool) -> Result<DispatchResult, DriverError>;
-        fn fronting_snapshot(_target: &ProcessGrant) -> Result<FrontingSnapshot, DriverError>;
-        fn observe_input(_request: InputObservationRequest) -> Result<InputObservationResult, DriverError>;
     );
+
+    fn fronting_snapshot(
+        &mut self,
+        target: &ProcessGrant,
+    ) -> Result<FrontingSnapshot, DriverError> {
+        let (seat, _, _) = self
+            .keyboard_session()
+            .map_err(DriverError::StartupRefused)?;
+        let x = &seat.connection;
+        let (id, stack) = input::target_window(x, target).map_err(DriverError::StartupRefused)?;
+        let active = x
+            .active_window()
+            .map_err(|_| DriverError::StartupRefused(input::FOCUS))?;
+        let active_pid = active
+            .map(|window| x.window_generation(window))
+            .transpose()
+            .map_err(|_| DriverError::StartupRefused(input::FOCUS))?;
+        Ok(FrontingSnapshot {
+            captured_at_ms: X11_CLOCK
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis() as u64,
+            frontmost_application_identity: active_pid.map(|(pid, _)| pid.to_string()),
+            target_windows: vec![FrontingWindow {
+                observation_window_id: id.to_string(),
+                owning_process_generation: target.process_generation_evidence.clone(),
+                activation_state: if active == Some(id) {
+                    "active"
+                } else {
+                    "background"
+                }
+                .into(),
+                z_order: stack.iter().position(|&window| window == id).unwrap_or(0) as i32,
+            }],
+            completeness: true,
+        })
+    }
+
+    fn observe_input(
+        &mut self,
+        _request: InputObservationRequest,
+    ) -> Result<InputObservationResult, DriverError> {
+        let (seat, _, _) = self
+            .keyboard_session()
+            .map_err(DriverError::StartupRefused)?;
+        let sample = seat.sample().map_err(DriverError::StartupRefused)?;
+        Ok(InputObservationResult {
+            human_or_ambiguous_input: sample.last_input.is_some_and(|at| {
+                at.elapsed()
+                    < Duration::from_millis(
+                        cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS,
+                    )
+            }),
+            detection_latency_ms: 0,
+        })
+    }
 }
 
 pub struct LinuxCaptureBackend;

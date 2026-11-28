@@ -31,9 +31,9 @@ use cerebellum_computer::audit::{
 };
 use cerebellum_computer::dispatch::{
     begin_observed_sequence, heartbeat_liveness, not_fronted_reason, AbortReason, BracketOutcome,
-    DeferredRestore, FrontingBracketHost, FrontingStop, NotFrontedReason, ObservedPostRefusal,
-    ObservedSequenceHooks, ObserverLiveness, RestoreStatus, SeizeWatcher, UserIdleEstimator,
-    FRONTING_POLL_MS,
+    BracketReport, DeferredRestore, DispatchError, FrontingBracketHost, FrontingStop,
+    FrozenDispatchRow, NotFrontedReason, ObservedPostRefusal, ObservedSequenceHooks,
+    ObserverLiveness, RestoreStatus, SeizeWatcher, UserIdleEstimator, FRONTING_POLL_MS,
 };
 use cerebellum_computer::platform::{
     FrontedDispatchHooks, FrontingRestoreHost, FrontingSession, HookedRestore, ProcessGrant,
@@ -524,6 +524,12 @@ pub(crate) fn chord_route(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_chord_route(admission: Admission, active_window: bool, system_wide: bool) -> ChordRoute {
+    // XTEST is seat-global even for text; no background per-PID path exists.
+    chord_route(admission, active_window, true, system_wide)
+}
+
 /// The takeover bracket, for a caller holding the takeover grant in an
 /// attended session of a build that carries the takeover review; otherwise
 /// the refusal naming what is missing.
@@ -690,6 +696,15 @@ pub(crate) struct PlatformRestoreHost {
 }
 
 impl RestoreHost for PlatformRestoreHost {
+    #[cfg(target_os = "linux")]
+    fn restore_x11(
+        &mut self,
+        confirmed: bool,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> Option<cerebellum_computer::dispatch::RestoreOutcome> {
+        self.host.restore_x11(confirmed, permit)
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.host.now_ms()
     }
@@ -1239,6 +1254,86 @@ where
     S: super::JournalStorage + Send + 'static,
     D: super::PlatformDriver + 'static,
 {
+    pub(super) fn parse_keyboard_request(
+        &self,
+        capability: cerebellum_computer::audit::ComputerCapability,
+        arguments: &Value,
+    ) -> Result<super::ParsedSynthetic, Value> {
+        #[cfg(target_os = "linux")]
+        if self.linux_session.is_some()
+            && capability == cerebellum_computer::audit::ComputerCapability::Keys
+            && arguments
+                .get("keys")
+                .is_some_and(|keys| keys == &json!(["command"]))
+            && arguments.get("target").is_some_and(Value::is_string)
+        {
+            use cerebellum_computer::platform::blocked_chord::{
+                linux_blocked_chord, LinuxChordInput,
+            };
+            if let Ok(Some(blocked)) = linux_blocked_chord(Some(LinuxChordInput::SuperTap)) {
+                return Err(super::chord_blocked_refusal("command", blocked.reason));
+            }
+        }
+        super::parse_synthetic_request(capability, arguments)
+    }
+
+    pub(super) async fn front_for_keyboard(&self, call: FrontCall<'_>) -> Option<ForegroundFront> {
+        // Linux keys always use the temporary bracket for a non-active
+        // window. A one-way front here would bypass the grab preflight.
+        #[cfg(target_os = "linux")]
+        if self.linux_session.is_some() {
+            return None;
+        }
+        self.front_for_foreground(call).await
+    }
+
+    pub(super) async fn keyboard_route(
+        &self,
+        grant: &ProcessGrant,
+        admission: Admission,
+        shortcut: bool,
+        system_wide: bool,
+    ) -> Result<ChordRoute, Value> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.linux_session {
+            let active = session
+                .target_is_active(grant)
+                .await
+                .map_err(super::linux::keyboard_route_refusal)?;
+            return Ok(linux_chord_route(admission, active, system_wide));
+        }
+        Ok(super::keystrokes::application_route::<D>(
+            admission,
+            self.app_state_source.frontmost_pid() == Some(grant.pid),
+            shortcut,
+            system_wide,
+        ))
+    }
+
+    pub(super) fn keyboard_row(&self, capability: &str) -> Option<FrozenDispatchRow> {
+        let row = FrozenDispatchRow::for_capability(capability)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.linux_session {
+            return Some(row.with_private_envelope(session.seat_keyboard_reviewed()));
+        }
+        Some(row)
+    }
+
+    pub(super) fn keyboard_dispatch_reply(
+        &self,
+        refusal: &DispatchError,
+        bracket: Option<&BracketReport>,
+        _chord: Option<&str>,
+    ) -> Value {
+        #[cfg(target_os = "linux")]
+        if self.linux_session.is_some() {
+            if let Some(reply) = super::linux::keyboard_dispatch_refusal(refusal, _chord) {
+                return reply;
+            }
+        }
+        super::keystrokes::dispatch_refusal_reply(refusal, bracket)
+    }
+
     /// The fronting admission of the call being served.
     pub(super) fn fronting_admission(
         &self,
@@ -1719,4 +1814,85 @@ pub(crate) fn keystroke_row_fronting(mode: AppUse, end: &HookedEnd) -> Fronting 
         };
     }
     chord_fronting(mode, end)
+}
+
+#[cfg(test)]
+mod keyboard_route_tests {
+    use super::*;
+
+    fn reviewed() -> Admission {
+        Admission {
+            mode: AppUse::Background,
+            attended: true,
+            app_use_fronting_admitted: true,
+            bracket_admitted: true,
+            takeover_held: true,
+            agent_run: false,
+        }
+    }
+
+    #[test]
+    fn original_process_and_windows_chord_decisions_are_unchanged() {
+        let admission = reviewed();
+        assert_eq!(
+            chord_route(admission, false, false, false),
+            ChordRoute::PerProcess
+        );
+        assert_eq!(
+            chord_route(admission, true, true, false),
+            ChordRoute::PerProcess
+        );
+        assert_eq!(
+            chord_route(admission, false, true, false),
+            ChordRoute::FrontWithAppGrant
+        );
+        assert_eq!(
+            chord_route(admission, true, false, true),
+            ChordRoute::TakeoverBracket
+        );
+        // Windows first supplies `false, true` for its bracket-only keyboard.
+        let windows = Admission {
+            app_use_fronting_admitted: admission.bracket_admitted,
+            ..admission
+        };
+        assert_eq!(
+            chord_route(windows, false, true, false),
+            ChordRoute::FrontWithAppGrant
+        );
+        let no_review = Admission {
+            app_use_fronting_admitted: false,
+            bracket_admitted: false,
+            ..windows
+        };
+        assert_eq!(
+            chord_route(no_review, false, true, false),
+            ChordRoute::Refuse(ChordRefusal::KeystrokesNeedForeground)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_background_plain_keys_need_front_and_active_needs_none() {
+        let admission = reviewed();
+        assert_eq!(
+            linux_chord_route(admission, false, false),
+            ChordRoute::FrontWithAppGrant
+        );
+        assert_eq!(
+            linux_chord_route(admission, true, false),
+            ChordRoute::PerProcess
+        );
+        assert_eq!(
+            linux_chord_route(admission, true, true),
+            ChordRoute::TakeoverBracket
+        );
+        let unattended = Admission {
+            attended: false,
+            ..admission
+        };
+        assert_eq!(
+            linux_chord_route(unattended, false, false),
+            ChordRoute::Refuse(ChordRefusal::TakeoverNotForFlows)
+        );
+    }
 }

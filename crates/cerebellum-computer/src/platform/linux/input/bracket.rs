@@ -1,0 +1,830 @@
+//! X11 keyboard actuation under the caller's front and restore obligation.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::dispatch::{
+    idle_gate, BracketOutcome, BracketReport, BracketStop, CutoffGate, HardwareInputSnapshot,
+    HeartbeatMarker, HeartbeatObservation, HeartbeatProbe, RestoreOutcome, RestoreStatus,
+    SeizeWatcher, SourcedInputEvent,
+};
+use crate::platform::process_event::{PostCallFailure, ProcessEventRefusal, SequencePostFailure};
+use crate::platform::{
+    DispatchResult, EffectStatus, FrontedDispatchHooks, FrontingRestoreHost, FrontingSession,
+    HeldStateDisposition, IdleReading, ProcessGrant,
+};
+
+use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON, UNAVAILABLE};
+
+const FRONT_WAIT: Duration = Duration::from_millis(200);
+const SETTLE: Duration = Duration::from_millis(200);
+const RESTORE_WAIT: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(2);
+
+pub type EpochCheck = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
+pub fn failure(
+    reason: &str,
+    posts_returned: u64,
+    held_state: HeldStateDisposition,
+) -> SequencePostFailure {
+    SequencePostFailure {
+        posts_returned,
+        refusal: if reason == "cancelled" {
+            ProcessEventRefusal::Cancelled
+        } else {
+            ProcessEventRefusal::WindowServerUnreadable {
+                reason: reason.to_owned(),
+            }
+        },
+        held_state,
+    }
+}
+
+pub fn observe_idle(seat: &Seat) -> Result<Sample, &'static str> {
+    let started = Instant::now();
+    seat.marker()?;
+    if started.elapsed() > Duration::from_millis(crate::dispatch::OBSERVER_HEARTBEAT_BOUND_MS) {
+        return Err(UNAVAILABLE);
+    }
+    let sample = seat.sample()?;
+    let idle = seat
+        .idle
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .user_idle(sample.idle(), Instant::now());
+    idle_gate(idle).map_err(|_| "user_idle_below_threshold")?;
+    Ok(sample)
+}
+
+pub struct Target<'a> {
+    pub seat: &'a Arc<Seat>,
+    pub grant: &'a ProcessGrant,
+    pub window: Arc<WindowRecord>,
+    pub epoch: EpochCheck,
+}
+
+impl Target<'_> {
+    fn check(&self) -> Result<(), &'static str> {
+        (self.epoch)()?;
+        self.window.current().then_some(()).ok_or("stale_reference")
+    }
+
+    fn active(&self) -> Result<bool, &'static str> {
+        active(&self.seat.connection, self.window.id, self.grant)
+    }
+}
+
+struct Held<'a> {
+    seat: &'a Seat,
+    keys: Vec<u8>,
+}
+
+impl Held<'_> {
+    fn release(&mut self) -> HeldStateDisposition {
+        if self.keys.is_empty() {
+            return HeldStateDisposition::NoneHeld;
+        }
+        let mut posts_returned = 0;
+        for code in self.keys.iter().rev() {
+            if self.seat.post_key(*code, false).is_ok() {
+                posts_returned += 1;
+            }
+        }
+        // The compositor or post receipt cannot attest that all devices are
+        // up. This is server state, not evidence a window consumed a release.
+        let released = self.seat.connection.keymap_pressed().is_ok_and(|pressed| {
+            self.keys
+                .iter()
+                .all(|&code| !keyboard::is_down(&pressed, code))
+        });
+        self.keys.clear();
+        if released {
+            HeldStateDisposition::Released { posts_returned }
+        } else {
+            HeldStateDisposition::Unknown
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub struct Typing<'a> {
+    pub plan: &'a keyboard::Plan,
+    pub interval: Duration,
+    pub floor: &'a dyn Fn() -> Result<(), &'static str>,
+}
+
+pub fn type_active(
+    target: &Target<'_>,
+    typing: &Typing<'_>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<DispatchResult, SequencePostFailure> {
+    let mut report = report(None);
+    run_posts(target, typing, stopped, None, &mut report)?;
+    Ok(DispatchResult {
+        accepted_by_platform: report.posts_returned != 0,
+        effect_status: EffectStatus::EffectIndeterminate,
+        unreadable_subtrees: 0,
+        delivery_posts_returned: report.posts_returned,
+        delivery_generation_verifications: report.generation_verifications,
+    })
+}
+
+fn run_posts(
+    target: &Target<'_>,
+    typing: &Typing<'_>,
+    stopped: &dyn Fn() -> bool,
+    cutoff: Option<&CutoffGate>,
+    report: &mut BracketReport,
+) -> Result<(), SequencePostFailure> {
+    let mut held = Held {
+        seat: target.seat,
+        keys: Vec::new(),
+    };
+    let stop = || stopped() || cutoff.is_some_and(CutoffGate::closed);
+    let check = || {
+        if stopped() {
+            Err("cancelled")
+        } else if stop() {
+            Err("fronting_bound_exceeded")
+        } else {
+            Ok(())
+        }
+    };
+    let mut uncertain_post = false;
+    let result = (|| {
+        for (index, unit) in typing.plan.units.iter().enumerate() {
+            let began = Instant::now();
+            if index != 0 {
+                let since = Instant::now();
+                while since.elapsed() < typing.interval {
+                    check()?;
+                    if typing.plan.sample.inputs != target.seat.sample()?.inputs {
+                        return Err(PERSON);
+                    }
+                    std::thread::sleep(POLL.min(typing.interval.saturating_sub(since.elapsed())));
+                }
+            }
+            for &step in unit {
+                check()?;
+                (typing.floor)()?;
+                target.check()?;
+                typing.plan.check(target.seat, step)?;
+                if !target.active()? {
+                    return Err(FOCUS);
+                }
+                check()?;
+                if cutoff.is_some_and(|gate| !gate.begin_post(step.down)) {
+                    return Err("fronting_bound_exceeded");
+                }
+                report.generation_verifications += 1;
+                if step.down {
+                    held.keys.push(step.code);
+                }
+                let observed = target.seat.post_key(step.code, step.down).map_err(|_| {
+                    uncertain_post = true;
+                    UNAVAILABLE
+                })?;
+                report.posts_returned += 1;
+                observed?;
+                if !step.down {
+                    let pressed = target
+                        .seat
+                        .connection
+                        .keymap_pressed()
+                        .map_err(|_| "held_input_unconfirmed")?;
+                    if keyboard::is_down(&pressed, step.code) {
+                        return Err("held_input_unconfirmed");
+                    }
+                    held.keys.retain(|&code| code != step.code);
+                }
+                if held.keys.is_empty() {
+                    if let Some(gate) = cutoff {
+                        gate.all_released();
+                    }
+                }
+                if typing.plan.sample.inputs != target.seat.sample()?.inputs {
+                    return Err(PERSON);
+                }
+            }
+            report.units_posted += 1;
+            report.slowest_unit_ms = report
+                .slowest_unit_ms
+                .max(began.elapsed().as_millis() as u64);
+        }
+        Ok(())
+    })();
+    result.map_err(|reason| {
+        let released = held.release();
+        if released != HeldStateDisposition::Unknown {
+            if let Some(gate) = cutoff {
+                gate.all_released();
+            }
+        }
+        let mut failure = failure(reason, report.posts_returned, released);
+        if uncertain_post {
+            failure.refusal = ProcessEventRefusal::PostCallFailed(PostCallFailure::new(reason));
+        }
+        failure
+    })
+}
+
+pub enum Work<'a> {
+    Type(Typing<'a>),
+    Read(&'a mut dyn FnMut()),
+}
+
+pub fn run(
+    target: Target<'_>,
+    stack: &[u32],
+    maximum_interval_ms: u64,
+    stopped: &dyn Fn() -> bool,
+    hooks: &mut dyn FrontedDispatchHooks,
+    work: Work<'_>,
+) -> BracketReport {
+    let x = &target.seat.connection;
+    let mut output = report(None);
+    let mut person = false;
+    let outcome = (|| -> Result<(), &'static str> {
+        let sample = observe_idle(target.seat)?;
+        target.check()?;
+        if target.active()? {
+            // Focus may have moved back while the caller waited on the seat.
+            perform(&target, work, stopped, None, &mut output);
+            return Ok(());
+        }
+        let old = x.active_window().map_err(|_| FOCUS)?;
+        let previous = old.map(|id| target.seat.record(id)).transpose()?;
+        let above_id = stack
+            .iter()
+            .position(|id| *id == target.window.id)
+            .and_then(|index| stack.get(index + 1).copied());
+        let above = above_id
+            .filter(|id| Some(*id) != old)
+            .map(|id| target.seat.record(id))
+            .transpose()?;
+        let previous_pid = old
+            .map(|id| x.owner_pid(id).ok().flatten().ok_or(FOCUS))
+            .transpose()?;
+        output.previous_frontmost = previous_pid;
+        target.check()?;
+        if x.active_window().map_err(|_| FOCUS)? != old
+            || x.client_stack().map_err(|_| FOCUS)? != stack
+        {
+            return Err(FOCUS);
+        }
+        if target.seat.sample()?.inputs != sample.inputs {
+            return Err(PERSON);
+        }
+        let cutoff = Arc::new(CutoffGate::new());
+        let origin = Instant::now();
+        let input_end = origin + Duration::from_millis(maximum_interval_ms);
+        let settle_end = origin + FRONT_WAIT + SETTLE;
+        cutoff.set_bound(input_end, input_end.max(settle_end) + RESTORE_WAIT);
+        let restore = Restore {
+            seat: target.seat.clone(),
+            target: target.window.clone(),
+            epoch: target.epoch.clone(),
+            previous,
+            above,
+            above_id,
+            origin,
+            sample,
+            settle_end,
+        };
+        // The terminal keeps the lock and only the restore host knows window
+        // identities. Zero denotes a read of no active window, never a PID.
+        if !hooks.register(
+            previous_pid.unwrap_or(0),
+            target.grant.pid,
+            Box::new(restore),
+            &cutoff,
+        ) {
+            return Err("cancelled");
+        }
+        let mut attempt = Attempt {
+            hooks,
+            cutoff: &cutoff,
+            pending: false,
+        };
+        let boundary = (|| {
+            target.check()?;
+            if x.active_window().map_err(|_| FOCUS)? != old {
+                return Err(FOCUS);
+            }
+            if target.seat.sample()?.inputs != sample.inputs {
+                return Err(PERSON);
+            }
+            if stopped() || cutoff.closed() || !attempt.hooks.begin_front_attempt(0) {
+                return Err("cancelled");
+            }
+            attempt.pending = true;
+            if !attempt.hooks.target_front_permitted() || stopped() || cutoff.closed() {
+                attempt.hooks.front_attempt_denied();
+                attempt.pending = false;
+                return Err("cancelled");
+            }
+            // A failed round trip does not establish the WM saw no request.
+            x.request_active(target.window.id, old).map_err(|_| FOCUS)
+        })();
+        if !attempt.pending {
+            return boundary;
+        }
+        output.chunks = 1;
+        let fronting = boundary.and_then(|_| loop {
+            if stopped() {
+                break Err("cancelled");
+            }
+            if cutoff.closed() || origin.elapsed() >= FRONT_WAIT {
+                break Ok(false);
+            }
+            if target.seat.sample()?.inputs != sample.inputs {
+                break Err(PERSON);
+            }
+            if target.active()? {
+                break Ok(true);
+            }
+            let active = x.active_window().map_err(|_| FOCUS)?;
+            if active != old && active != Some(target.window.id) {
+                break Err(FOCUS);
+            }
+            std::thread::sleep(POLL);
+        });
+        attempt.hooks.front_attempt_returned();
+        match fronting {
+            Ok(true) => {
+                attempt.hooks.front_confirmed();
+                perform(&target, work, stopped, Some(&cutoff), &mut output);
+            }
+            Ok(false) => output.stop = Some(BracketStop::FrontFailed),
+            Err(reason) => output.stop = Some(stop(reason)),
+        }
+        cutoff.end_front();
+        if cutoff.input_held() {
+            attempt.hooks.forgo_restore();
+            output.restore = RestoreStatus::Failed {
+                left_in_front: Some(target.grant.pid),
+            };
+        } else {
+            let restore = attempt.hooks.decide_restore();
+            output.restore = restore.restore;
+            output.slowest_restore_ms = restore.restore_ms.unwrap_or(0);
+            person = restore.person_input_during_fronting;
+        }
+        attempt.pending = false;
+        output.longest_fronted_interval_ms = origin.elapsed().as_millis() as u64;
+        Ok(())
+    })();
+    if let Err(reason) = outcome {
+        output.stop = Some(stop(reason));
+    }
+    hooks.finished(&BracketOutcome {
+        report: output.clone(),
+        person_input_during_fronting: person,
+        deferred_restore: None,
+    });
+    output
+}
+
+/// Unwinding closes the call's gate. Only the hooked obligation can restore.
+struct Attempt<'a> {
+    hooks: &'a mut dyn FrontedDispatchHooks,
+    cutoff: &'a CutoffGate,
+    pending: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.pending && std::thread::panicking() {
+            self.cutoff.end_front();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.front_attempt_returned();
+                if self.cutoff.input_held() {
+                    self.hooks.forgo_restore();
+                } else {
+                    self.hooks.decide_restore();
+                }
+            }));
+        }
+    }
+}
+
+fn perform(
+    target: &Target<'_>,
+    work: Work<'_>,
+    stopped: &dyn Fn() -> bool,
+    cutoff: Option<&CutoffGate>,
+    report: &mut BracketReport,
+) {
+    match work {
+        Work::Type(typing) => {
+            if let Err(failure) = run_posts(target, &typing, stopped, cutoff, report) {
+                report.stop = Some(BracketStop::PostFailed(failure));
+            }
+        }
+        Work::Read(read) => {
+            if stopped() || cutoff.is_some_and(CutoffGate::closed) {
+                report.stop = Some(BracketStop::Cancelled);
+            } else if let Err(reason) = target
+                .check()
+                .and_then(|()| target.active()?.then_some(()).ok_or(FOCUS))
+            {
+                report.stop = Some(stop(reason));
+            } else {
+                read();
+                report.units_posted = 1;
+            }
+        }
+    }
+}
+
+fn stop(reason: &str) -> BracketStop {
+    match reason {
+        "cancelled" => BracketStop::Cancelled,
+        UNAVAILABLE => BracketStop::ObserverUnavailable,
+        _ => BracketStop::PostFailed(failure(reason, 0, HeldStateDisposition::NoneHeld)),
+    }
+}
+
+fn report(previous_frontmost: Option<u32>) -> BracketReport {
+    BracketReport {
+        previous_frontmost,
+        chunks: 0,
+        units_posted: 0,
+        posts_returned: 0,
+        generation_verifications: 0,
+        longest_fronted_interval_ms: 0,
+        slowest_unit_ms: 0,
+        slowest_restore_ms: 0,
+        restore: RestoreStatus::NotNeeded,
+        stop: None,
+        waiting_out_slow_post: false,
+        waiting_out_slow_restore: false,
+        restore_calibrated: false,
+        restore_started_by_cutoff: false,
+    }
+}
+
+struct Restore {
+    seat: Arc<Seat>,
+    target: Arc<WindowRecord>,
+    epoch: EpochCheck,
+    previous: Option<WindowRecord>,
+    above: Option<WindowRecord>,
+    above_id: Option<u32>,
+    origin: Instant,
+    sample: Sample,
+    settle_end: Instant,
+}
+
+impl Restore {
+    fn decision(
+        &self,
+        mut confirmed: bool,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> (RestoreStatus, bool, bool) {
+        let x = &self.seat.connection;
+        let target = self.target.id;
+        let old = self.previous.as_ref().map(|w| w.id);
+        let state = || -> Result<(Option<u32>, bool), &'static str> {
+            (self.epoch)()?;
+            let now = x.active_window().map_err(|_| UNAVAILABLE)?;
+            let input = self.seat.sample()?.inputs != self.sample.inputs;
+            Ok((now, input))
+        };
+        let skipped = |window: Option<u32>, person| {
+            (
+                RestoreStatus::SkippedPerson {
+                    now_front: window.and_then(|id| x.owner_pid(id).ok().flatten()),
+                },
+                person,
+                false,
+            )
+        };
+        let failed = || {
+            (
+                RestoreStatus::Failed {
+                    left_in_front: x
+                        .active_window()
+                        .ok()
+                        .flatten()
+                        .and_then(|id| x.owner_pid(id).ok().flatten()),
+                },
+                false,
+                false,
+            )
+        };
+        loop {
+            let Ok((now, person)) = state() else {
+                return (
+                    RestoreStatus::SkippedPerson { now_front: None },
+                    false,
+                    true,
+                );
+            };
+            if person || (now != Some(target) && (confirmed || now != old)) {
+                return skipped(now, person);
+            }
+            if now == Some(target) {
+                if !confirmed && Instant::now() >= self.settle_end {
+                    return failed();
+                }
+                confirmed = true;
+                break;
+            }
+            if Instant::now() >= self.settle_end || !permit() {
+                return failed();
+            }
+            std::thread::sleep(POLL);
+        }
+        debug_assert!(confirmed);
+        let Some(previous) = self.previous.as_ref().filter(|w| w.current()) else {
+            return (RestoreStatus::NotNeeded, false, false);
+        };
+        if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
+            return failed();
+        }
+        match state() {
+            Ok((now, person)) if person || now != Some(target) => return skipped(now, person),
+            Err(_) => {
+                return (
+                    RestoreStatus::SkippedPerson { now_front: None },
+                    false,
+                    true,
+                )
+            }
+            _ => {}
+        }
+        if !permit() || x.request_active(previous.id, Some(target)).is_err() {
+            return failed();
+        }
+        let end = Instant::now() + RESTORE_WAIT;
+        let mut restacked = false;
+        while Instant::now() < end {
+            let Ok((now, person)) = state() else {
+                return (
+                    RestoreStatus::SkippedPerson { now_front: None },
+                    false,
+                    true,
+                );
+            };
+            if person || (now != old && now != Some(target)) {
+                return skipped(now, person);
+            }
+            if now == old {
+                if !previous.current()
+                    || !self.target.current()
+                    || self.above.as_ref().is_some_and(|w| !w.current())
+                {
+                    return failed();
+                }
+                let Ok(stack) = x.client_stack() else {
+                    return failed();
+                };
+                if let Some(index) = stack.iter().position(|&id| id == target) {
+                    if stack.get(index + 1).copied() == self.above_id {
+                        return (RestoreStatus::Restored, false, false);
+                    }
+                }
+                if !restacked {
+                    match state() {
+                        Ok((now, person)) if person || now != old => return skipped(now, person),
+                        Err(_) => {
+                            return (
+                                RestoreStatus::SkippedPerson { now_front: None },
+                                false,
+                                true,
+                            )
+                        }
+                        _ => {}
+                    }
+                    if !permit() || x.request_restack(target, self.above_id).is_err() {
+                        return failed();
+                    }
+                    restacked = true;
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+        failed()
+    }
+}
+
+impl FrontingRestoreHost for Restore {
+    fn restore_x11(
+        &mut self,
+        confirmed: bool,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> Option<RestoreOutcome> {
+        let began = self.now_ms();
+        let (restore, input, unavailable) = self.decision(confirmed, permit);
+        let ended = self.now_ms();
+        Some(RestoreOutcome {
+            restore,
+            person_input_during_fronting: input,
+            input_coverage_unavailable: unavailable,
+            finished_at_ms: ended,
+            restore_ms: Some(ended - began),
+        })
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn request_front(&mut self, _pid: u32) -> bool {
+        false
+    }
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        self.seat
+            .connection
+            .active_window()
+            .ok()
+            .flatten()
+            .and_then(|id| self.seat.connection.owner_pid(id).ok().flatten())
+    }
+    fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+        let sample = self.seat.sample().ok()?;
+        Some(HardwareInputSnapshot::from_instants(
+            self.origin,
+            sample.opened,
+            sample.last_input,
+        ))
+    }
+}
+
+type GrantCheck = dyn Fn(&ProcessGrant) -> Result<(), &'static str>;
+
+pub struct OneWay {
+    seat: Arc<Seat>,
+    epoch: EpochCheck,
+    verify: Box<GrantCheck>,
+    lane: Option<SeatGuard>,
+    observed: Option<Sample>,
+    destination: Option<(WindowRecord, ProcessGrant)>,
+    origin: Instant,
+    marker: Option<HeartbeatObservation>,
+}
+
+impl OneWay {
+    pub fn new(
+        seat: Arc<Seat>,
+        epoch: EpochCheck,
+        verify: impl Fn(&ProcessGrant) -> Result<(), &'static str> + 'static,
+    ) -> Self {
+        Self {
+            seat,
+            epoch,
+            verify: Box::new(verify),
+            lane: None,
+            observed: None,
+            destination: None,
+            origin: Instant::now(),
+            marker: None,
+        }
+    }
+}
+
+impl FrontingSession for OneWay {
+    fn now_ms(&mut self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        (self.epoch)().ok()?;
+        let x = &self.seat.connection;
+        if let Some((record, grant)) = &self.destination {
+            return (record.current() && active(x, record.id, grant).ok()?).then_some(grant.pid);
+        }
+        x.active_window()
+            .ok()
+            .flatten()
+            .and_then(|id| x.owner_pid(id).ok().flatten())
+    }
+    fn request_front(&mut self, _pid: u32) -> bool {
+        false
+    }
+    fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+        let requested = (|| -> Result<(), &'static str> {
+            if self.lane.is_none() {
+                return Err(UNAVAILABLE);
+            }
+            let baseline = self.observed.ok_or(UNAVAILABLE)?;
+            (self.verify)(grant)?;
+            (self.epoch)()?;
+            let x = &self.seat.connection;
+            let (id, _) = super::target_window(x, grant)?;
+            let record = self.seat.record(id)?;
+            if !record.matches(grant) || !record.current() {
+                return Err("stale_reference");
+            }
+            let old = x.active_window().map_err(|_| FOCUS)?;
+            if baseline.inputs != self.seat.sample()?.inputs {
+                return Err(PERSON);
+            }
+            x.request_active(id, old).map_err(|_| FOCUS)?;
+            self.destination = Some((record, grant.clone()));
+            Ok(())
+        })();
+        requested.is_ok()
+    }
+    fn our_pid(&self) -> i64 {
+        i64::from(std::process::id())
+    }
+    fn open_observer(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        self.lane = self.seat.take(&|| Instant::now() >= deadline).ok();
+        self.observed = self.seat.sample().ok();
+        self.lane.is_some() && self.observed.is_some()
+    }
+    fn read_idle(&mut self) -> IdleReading {
+        self.seat
+            .sample()
+            .map(Sample::idle)
+            .unwrap_or_else(|_| super::unreadable_idle())
+    }
+    fn drain(&mut self) -> Vec<SourcedInputEvent> {
+        let newest = self.seat.sample().ok();
+        if let (Some(old), Some(new)) = (self.observed, newest) {
+            self.observed = newest;
+            if old.inputs == new.inputs {
+                return Vec::new();
+            }
+        }
+        vec![SourcedInputEvent {
+            source_unix_process_id: 0,
+            detection_latency_ms: 0,
+            platform_delivery_latency_ms: None,
+        }]
+    }
+    fn post_heartbeat(&mut self) -> HeartbeatProbe {
+        let probe = HeartbeatProbe {
+            marker: HeartbeatMarker::new(0),
+            posted_at_ms: self.now_ms(),
+            our_pid: self.our_pid(),
+        };
+        self.marker = (self.lane.is_some() && self.seat.marker().is_ok()).then(|| {
+            HeartbeatObservation::Seen {
+                marker: probe.marker,
+                source_unix_process_id: probe.our_pid,
+                observed_at_ms: self.now_ms(),
+            }
+        });
+        probe
+    }
+    fn observe_heartbeat(
+        &mut self,
+        _probe: HeartbeatProbe,
+        watcher: &mut SeizeWatcher,
+    ) -> HeartbeatObservation {
+        for event in self.drain() {
+            watcher.observe_sourced_input(event, self.our_pid(), 0);
+        }
+        self.marker.take().unwrap_or(HeartbeatObservation::Missed)
+    }
+    fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+        let sample = self.seat.sample().ok()?;
+        Some(HardwareInputSnapshot::from_instants(
+            self.origin,
+            sample.opened,
+            sample.last_input,
+        ))
+    }
+    fn restore_host(&self) -> Box<dyn FrontingRestoreHost> {
+        Box::new(NoRestore(self.origin))
+    }
+    fn user_idle(&self) -> Arc<std::sync::Mutex<crate::dispatch::UserIdleEstimator>> {
+        self.seat.idle.clone()
+    }
+}
+
+// A one-way front has no authority to restore. Temporary fronts use Restore.
+struct NoRestore(Instant);
+
+impl FrontingRestoreHost for NoRestore {
+    fn now_ms(&mut self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+    fn pause_ms(&mut self, _ms: u64) {}
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        None
+    }
+    fn request_front(&mut self, _pid: u32) -> bool {
+        false
+    }
+    fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+        None
+    }
+    fn remember_previous(&mut self, _pid: u32) -> bool {
+        false
+    }
+}

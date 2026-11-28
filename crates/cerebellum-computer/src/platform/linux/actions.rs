@@ -86,6 +86,17 @@ impl AppStateSource for Source {
         self.0.frontmost_pid()
     }
 
+    fn x11_has_no_active_window(&self) -> bool {
+        self.0.x11_has_no_active_window()
+    }
+
+    fn hardware_input(
+        &self,
+        _target: &ProcessGrant,
+    ) -> Result<(Instant, Option<Instant>), ElementActionError> {
+        self.0.hardware_input().map_err(action_error)
+    }
+
     fn semantic_action_floor(
         &self,
         element: &ElementHandle,

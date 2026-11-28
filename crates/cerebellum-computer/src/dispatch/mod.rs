@@ -1176,13 +1176,30 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             || request.row.capability_id.clone(),
             |semantic| semantic.action.clone(),
         );
+        #[cfg(target_os = "linux")]
+        let x11_seat = self.driver.uses_x11_seat_keyboard()
+            && matches!(
+                request.row.capability_id.as_str(),
+                "computer.type" | "computer.keys"
+            );
+        #[cfg(not(target_os = "linux"))]
+        let x11_seat = false;
+        let background_primitive = if x11_seat {
+            DeliveryPrimitive::GlobalSynthetic
+        } else {
+            DeliveryPrimitive::PerPidSynthetic
+        };
         let action = if request.mode == DispatchMode::Background {
-            self.driver
-                .per_process_transport(&synthetic.action)
-                .map_or_else(
-                    || action.clone(),
-                    |route| format!("{action} via {}", route.journal_name()),
-                )
+            if x11_seat {
+                format!("{action} via x11_xtest_seat_global")
+            } else {
+                self.driver
+                    .per_process_transport(&synthetic.action)
+                    .map_or_else(
+                        || action.clone(),
+                        |route| format!("{action} via {}", route.journal_name()),
+                    )
+            }
         } else {
             action
         };
@@ -1204,7 +1221,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 if let Some(plan) = request.fronting_bracket {
                     let result = self.deliver_fronted(audit, state, request, synthetic, plan)?;
                     self.trace.push(DispatchPhase::PerPidDispatch);
-                    return Ok((DeliveryPrimitive::PerPidSynthetic, result, None));
+                    return Ok((background_primitive, result, None));
                 }
                 let cancelled = self.cancelled;
                 let stopped = || cancelled() || audit.mutation_stopped();
@@ -1269,7 +1286,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                     }
                 };
                 self.trace.push(DispatchPhase::PerPidDispatch);
-                Ok((DeliveryPrimitive::PerPidSynthetic, result, None))
+                Ok((background_primitive, result, None))
             }
             DispatchMode::Observed => {
                 if request.row.global_cursor_movement != PermissionLiveness::Live {
@@ -1419,8 +1436,28 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         );
         let report = match fronted {
             Ok(report) => report,
-            Err(_) => {
+            Err(_error) => {
                 let refusal = DispatchError::SyntheticUnavailable;
+                #[cfg(target_os = "linux")]
+                let refusal = match _error {
+                    DriverError::SyntheticDispatchFailed(failure)
+                        if self.driver.uses_x11_seat_keyboard() =>
+                    {
+                        if failure.refusal == ProcessEventRefusal::Cancelled {
+                            DispatchError::Cancelled {
+                                posts_returned: failure.posts_returned,
+                                held_state: failure.held_state,
+                            }
+                        } else {
+                            DispatchError::SyntheticSequenceFailed {
+                                posts_returned: failure.posts_returned,
+                                refusal: failure.refusal,
+                                held_state: failure.held_state,
+                            }
+                        }
+                    }
+                    _ => refusal,
+                };
                 self.finalize_audit_outcome(
                     audit,
                     state,

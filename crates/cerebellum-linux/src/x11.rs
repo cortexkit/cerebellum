@@ -11,17 +11,23 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use x11rb::connection::Connection as _;
 use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::res::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::reexports::x11rb_protocol::xauth::Family;
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
+use x11rb::x11_utils::Serialize as _;
 
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
@@ -292,6 +298,7 @@ pub struct Facilities {
 struct Atoms {
     clients: u32,
     active: u32,
+    restack: u32,
     compositor: u32,
 }
 
@@ -344,6 +351,7 @@ impl Connection {
         let atoms = Atoms {
             clients: atom(b"_NET_CLIENT_LIST_STACKING")?,
             active: atom(b"_NET_ACTIVE_WINDOW")?,
+            restack: atom(b"_NET_RESTACK_WINDOW")?,
             compositor: atom(format!("_NET_WM_CM_S{screen}").as_bytes())?,
         };
         let has =
@@ -406,6 +414,396 @@ impl Connection {
 
     pub fn facilities(&self) -> Facilities {
         self.facilities
+    }
+
+    pub fn xtest_available(&self) -> bool {
+        self.wire
+            .xtest_get_version(2, 2)
+            .ok()
+            .and_then(|request| request.reply().ok())
+            .is_some_and(|v| (v.major_version, v.minor_version) >= (2, 2))
+    }
+
+    fn select_raw_input(&self) -> Result<(), Error> {
+        let version = self.wire.xinput_xi_query_version(2, 1)?.reply()?;
+        if (version.major_version, version.minor_version) < (2, 1) {
+            return Err(Error::Unreadable);
+        }
+        self.wire
+            .xinput_xi_select_events(
+                self.root(),
+                &[
+                    xinput::EventMask {
+                        deviceid: u16::from(xinput::Device::ALL_MASTER),
+                        mask: vec![
+                            xinput::XIEventMask::RAW_KEY_PRESS
+                                | xinput::XIEventMask::RAW_KEY_RELEASE
+                                | xinput::XIEventMask::RAW_BUTTON_PRESS
+                                | xinput::XIEventMask::RAW_BUTTON_RELEASE
+                                | xinput::XIEventMask::RAW_MOTION,
+                        ],
+                    },
+                    xinput::EventMask {
+                        deviceid: u16::from(xinput::Device::ALL),
+                        mask: vec![xinput::XIEventMask::HIERARCHY],
+                    },
+                ],
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn post_relative_marker(&self) -> Result<(), Error> {
+        // XTEST FakeInput uses detail=1 for relative core pointer motion.
+        self.wire
+            .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, x11rb::NONE, 0, 0, 0)?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn begin_input_observation(&self) -> Result<InputDevices, Error> {
+        self.select_raw_input()?;
+        if !self.wire.xkb_use_extension(1, 0)?.reply()?.supported {
+            return Err(Error::Unreadable);
+        }
+        self.wire
+            .xkb_select_events(
+                u16::from(xkb::ID::USE_CORE_KBD),
+                xkb::EventType::default(),
+                xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::STATE_NOTIFY,
+                keyboard_map_parts(),
+                keyboard_map_parts(),
+                &xkb::SelectEventsAux::default(),
+            )?
+            .check()?;
+        let devices = self
+            .wire
+            .xinput_xi_query_device(xinput::Device::ALL)?
+            .reply()?
+            .infos;
+        let mut keyboard = None;
+        let mut pointer = None;
+        let mut has_physical_slave = false;
+        for device in devices.into_iter().filter(|d| d.enabled) {
+            let slot = match (device.type_, device.name.as_slice()) {
+                (xinput::DeviceType::SLAVE_KEYBOARD, b"Virtual core XTEST keyboard") => {
+                    &mut keyboard
+                }
+                (xinput::DeviceType::SLAVE_POINTER, b"Virtual core XTEST pointer") => &mut pointer,
+                (xinput::DeviceType::SLAVE_KEYBOARD | xinput::DeviceType::SLAVE_POINTER, name) => {
+                    has_physical_slave |=
+                        !name.ends_with(b" XTEST keyboard") && !name.ends_with(b" XTEST pointer");
+                    continue;
+                }
+                _ => continue,
+            };
+            if slot.replace((device.deviceid, device.attachment)).is_some() {
+                return Err(Error::Unreadable);
+            }
+        }
+        let (keyboard, _) = keyboard.ok_or(Error::Unreadable)?;
+        let (pointer, pointer_master) = pointer.ok_or(Error::Unreadable)?;
+        Ok(InputDevices {
+            keyboard,
+            pointer,
+            pointer_master,
+            has_physical_slave,
+        })
+    }
+
+    pub fn drain_input(&self) -> Result<Vec<InputReading>, Error> {
+        self.check()?;
+        let mut readings = Vec::new();
+        for _ in 0..4096 {
+            let Some(event) = self.wire.poll_for_event()? else {
+                return Ok(readings);
+            };
+            let reading = match event {
+                Event::XinputRawKeyPress(e) => {
+                    InputReading::Raw(e.sourceid, RawInput::Key(e.detail, true))
+                }
+                Event::XinputRawKeyRelease(e) => {
+                    InputReading::Raw(e.sourceid, RawInput::Key(e.detail, false))
+                }
+                Event::XinputRawButtonPress(e) => {
+                    InputReading::Raw(e.sourceid, RawInput::Button(e.detail, true))
+                }
+                Event::XinputRawButtonRelease(e) => {
+                    InputReading::Raw(e.sourceid, RawInput::Button(e.detail, false))
+                }
+                Event::XinputRawMotion(e) => InputReading::Raw(
+                    e.sourceid,
+                    RawInput::Motion(
+                        e.axisvalues_raw
+                            .iter()
+                            .all(|v| v.integral == 0 && v.frac == 0),
+                    ),
+                ),
+                Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
+                    InputReading::Destroyed(e.window)
+                }
+                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
+                    InputReading::KeymapChanged
+                }
+                Event::XkbStateNotify(event) => InputReading::Group(u8::from(event.group)),
+                Event::XinputHierarchy(_) | Event::Error(_) => return Err(Error::Unreadable),
+                _ => continue,
+            };
+            readings.push(reading);
+        }
+        Err(Error::Unreadable)
+    }
+
+    pub fn post_key(&self, code: u8, down: bool) -> Result<(), Error> {
+        let kind = if down {
+            xproto::KEY_PRESS_EVENT
+        } else {
+            xproto::KEY_RELEASE_EVENT
+        };
+        self.wire
+            .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn keymap_pressed(&self) -> Result<[u8; 32], Error> {
+        Ok(self.wire.query_keymap()?.reply()?.keys)
+    }
+
+    pub fn keyboard_state(&self) -> Result<KeyboardState, Error> {
+        let s = self
+            .wire
+            .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))?
+            .reply()?;
+        Ok(KeyboardState {
+            group: s.group.into(),
+            locked_group: s.locked_group.into(),
+            base_group: s.base_group,
+            latched_group: s.latched_group,
+            effective: u16::from(s.mods) as u8,
+            base: u16::from(s.base_mods) as u8,
+            latched: u16::from(s.latched_mods) as u8,
+            locked: u16::from(s.locked_mods) as u8,
+        })
+    }
+
+    fn read_keyboard_map(&self, device: u16) -> Result<xkb::GetMapReply, Error> {
+        Ok(self
+            .wire
+            .xkb_get_map(
+                device,
+                keyboard_map_parts(),
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?
+            .reply()?)
+    }
+
+    pub fn keyboard_map(&self) -> Result<KeyboardMap, Error> {
+        let reply = self.read_keyboard_map(u16::from(xkb::ID::USE_CORE_KBD))?;
+        let digest = keyboard_map_digest(&reply);
+        let types = reply.map.types_rtrn.ok_or(Error::Unreadable)?;
+        let symbols = reply.map.syms_rtrn.ok_or(Error::Unreadable)?;
+        let actions = reply.map.key_actions.ok_or(Error::Unreadable)?;
+        let mods = reply.map.modmap_rtrn.ok_or(Error::Unreadable)?;
+        let behaviors = reply.map.behaviors_rtrn.ok_or(Error::Unreadable)?;
+        if reply.first_type != 0
+            || reply.first_key_sym != reply.min_key_code
+            || reply.first_key_action != reply.min_key_code
+            || symbols.len() != actions.acts_rtrn_count.len()
+        {
+            return Err(Error::Unreadable);
+        }
+        let mut offset = 0;
+        let mut keys = Vec::with_capacity(symbols.len());
+        for (i, (sym, count)) in symbols.into_iter().zip(actions.acts_rtrn_count).enumerate() {
+            let code = reply
+                .first_key_sym
+                .checked_add(u8::try_from(i).map_err(|_| Error::Unreadable)?)
+                .ok_or(Error::Unreadable)?;
+            let end = offset + usize::from(count);
+            let actions = actions
+                .acts_rtrn_acts
+                .get(offset..end)
+                .ok_or(Error::Unreadable)?
+                .to_vec();
+            offset = end;
+            keys.push(MappedKey {
+                code,
+                sym,
+                actions,
+                mods: mods
+                    .iter()
+                    .find(|m| m.keycode == code)
+                    .map_or(0, |m| u16::from(m.mods) as u8),
+                ordinary: !behaviors.iter().any(|b| b.keycode == code),
+            });
+        }
+        Ok(KeyboardMap {
+            keys,
+            types,
+            digest,
+        })
+    }
+
+    pub fn keyboard_device_map_matches(
+        &self,
+        device: u16,
+        expected: &KeyboardMap,
+    ) -> Result<bool, Error> {
+        Ok(keyboard_map_digest(&self.read_keyboard_map(device)?) == expected.digest)
+    }
+
+    pub fn pointer_buttons(&self, master: u16) -> Result<Vec<u32>, Error> {
+        let pointer = self
+            .wire
+            .xinput_xi_query_pointer(self.root(), master)?
+            .reply()?;
+        if !pointer.same_screen {
+            return Err(Error::Unreadable);
+        }
+        Ok(pointer.buttons)
+    }
+
+    pub fn open_shortcut_config(path: &Path) -> io::Result<std::fs::File> {
+        // An unreadable store is a refusal, not a wait on a user-owned FIFO.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shortcut store is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub fn input_focus(&self) -> Result<Option<u32>, Error> {
+        let focus = self.wire.get_input_focus()?.reply()?.focus;
+        Ok((focus > 1).then_some(focus))
+    }
+
+    fn root_message(&self, window: u32, kind: u32, data: [u32; 5]) -> Result<(), Error> {
+        let event = xproto::ClientMessageEvent::new(32, window, kind, data);
+        self.wire
+            .send_event(
+                false,
+                self.root(),
+                xproto::EventMask::SUBSTRUCTURE_NOTIFY | xproto::EventMask::SUBSTRUCTURE_REDIRECT,
+                event,
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn request_active(&self, window: u32, current: Option<u32>) -> Result<(), Error> {
+        self.root_message(
+            window,
+            self.atoms.active,
+            [2, 0, current.unwrap_or(0), 0, 0],
+        )
+    }
+
+    pub fn request_restack(&self, window: u32, above: Option<u32>) -> Result<(), Error> {
+        self.root_message(
+            window,
+            self.atoms.restack,
+            [2, above.unwrap_or(0), u32::from(above.is_some()), 0, 0],
+        )
+    }
+
+    /// A dedicated observer connection has no other subscriptions on a watched window.
+    pub fn watch_destroy(&self, window: u32, enable: bool) -> Result<(), Error> {
+        let mask = if enable {
+            xproto::EventMask::STRUCTURE_NOTIFY
+        } else {
+            xproto::EventMask::NO_EVENT
+        };
+        self.wire
+            .change_window_attributes(
+                window,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn probe_active_keyboard(&self) -> Result<(), Error> {
+        let reply = self
+            .wire
+            .grab_keyboard(
+                false,
+                self.root(),
+                x11rb::CURRENT_TIME,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+            )?
+            .reply()?;
+        if reply.status != xproto::GrabStatus::SUCCESS {
+            return Err(Error::Unreadable);
+        }
+        self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?;
+        Ok(())
+    }
+
+    pub fn probe_passive_key(&self, window: u32, key: u8, mods: u8) -> Result<(), Error> {
+        let mode = xproto::GrabMode::ASYNC;
+        self.wire
+            .grab_key(
+                false,
+                window,
+                xproto::ModMask::from(u16::from(mods)),
+                key,
+                mode,
+                mode,
+            )?
+            .check()?;
+        self.wire
+            .ungrab_key(key, window, xproto::ModMask::from(u16::from(mods)))?
+            .check()?;
+        let master = xinput::Device::ALL_MASTER;
+        let kind = xinput::GrabType::KEYCODE;
+        let modifiers = [u32::from(mods)];
+        let reply = self
+            .wire
+            .xinput_xi_passive_grab_device(
+                x11rb::CURRENT_TIME,
+                window,
+                x11rb::NONE,
+                u32::from(key),
+                master,
+                kind,
+                xinput::GrabMode22::ASYNC,
+                mode,
+                xinput::GrabOwner::NO_OWNER,
+                &[u32::from(xinput::XIEventMask::KEY_PRESS)],
+                &modifiers,
+            )?
+            .reply()?;
+        self.wire
+            .xinput_xi_passive_ungrab_device(window, u32::from(key), master, kind, &modifiers)?
+            .check()?;
+        if reply.modifiers.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Unreadable)
+        }
     }
 
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
@@ -472,6 +870,20 @@ impl Connection {
             }
             _ => None,
         })
+    }
+
+    pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {
+        use crate::identity::{generation, generation_evidence};
+        use std::os::unix::fs::MetadataExt;
+
+        let pid = self.owner_pid(window)?.ok_or(Error::Unreadable)?;
+        let read = || generation(pid).map_err(|_| Error::WindowGone);
+        let before = read()?;
+        let exe = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| Error::WindowGone)?;
+        if before != read()? || exe.nlink() == 0 || self.owner_pid(window)? != Some(pid) {
+            return Err(Error::WindowGone);
+        }
+        Ok((pid, generation_evidence(before, exe.dev(), exe.ino())))
     }
 
     pub fn facts(&self, window: u32) -> Result<WindowFacts, Error> {
@@ -620,6 +1032,157 @@ impl Connection {
                 _ => Reading::Other,
             }))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputDevices {
+    pub keyboard: u16,
+    pub pointer: u16,
+    pub pointer_master: u16,
+    pub has_physical_slave: bool,
+}
+
+fn keyboard_map_parts() -> xkb::MapPart {
+    xkb::MapPart::KEY_TYPES
+        | xkb::MapPart::KEY_SYMS
+        | xkb::MapPart::MODIFIER_MAP
+        | xkb::MapPart::KEY_ACTIONS
+        | xkb::MapPart::KEY_BEHAVIORS
+        | xkb::MapPart::EXPLICIT_COMPONENTS
+        | xkb::MapPart::VIRTUAL_MODS
+        | xkb::MapPart::VIRTUAL_MOD_MAP
+}
+
+fn keyboard_map_digest(reply: &xkb::GetMapReply) -> [u8; 32] {
+    // Ignore the reply's device number and sequence, not any map bytes.
+    let bytes = reply.serialize();
+    Sha256::digest(&bytes[4..]).into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardState {
+    pub group: u8,
+    pub locked_group: u8,
+    pub base_group: i16,
+    pub latched_group: i16,
+    pub effective: u8,
+    pub base: u8,
+    pub latched: u8,
+    pub locked: u8,
+}
+
+pub struct KeyboardMap {
+    keys: Vec<MappedKey>,
+    types: Vec<xkb::KeyType>,
+    digest: [u8; 32],
+}
+
+struct MappedKey {
+    code: u8,
+    sym: xkb::KeySymMap,
+    actions: Vec<xkb::Action>,
+    mods: u8,
+    ordinary: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyLevel {
+    pub keysym: u32,
+    /// None if this level has a server action other than an ordinary key or
+    /// momentary modifier. Never synthesize a key with such an action.
+    pub sets_modifiers: Option<u8>,
+    pub clears_locks: bool,
+}
+
+impl KeyboardMap {
+    pub fn codes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.keys.iter().map(|k| k.code)
+    }
+
+    pub fn modmap(&self, code: u8) -> Option<u8> {
+        self.keys
+            .get(usize::from(code.checked_sub(self.keys.first()?.code)?))
+            .map(|key| key.mods)
+    }
+
+    pub fn level(&self, code: u8, group: u8, modifiers: u8) -> Option<KeyLevel> {
+        let key = self
+            .keys
+            .get(usize::from(code.checked_sub(self.keys.first()?.code)?))?;
+        let groups = key.sym.group_info & 0x0f;
+        if !(1..=4).contains(&groups) {
+            return None;
+        }
+        let group = if group < groups {
+            group
+        } else {
+            match key.sym.group_info & 0xc0 {
+                0 => group % groups,
+                0x40 => groups - 1,
+                0x80 => (key.sym.group_info >> 4) & 3,
+                _ => return None,
+            }
+        };
+        let group = usize::from(group);
+        let kind = self.types.get(usize::from(*key.sym.kt_index.get(group)?))?;
+        let active = modifiers & u16::from(kind.mods_mask) as u8;
+        let level = kind
+            .map
+            .iter()
+            .find(|m| m.active && u16::from(m.mods_mask) as u8 == active)
+            .map_or(0, |m| m.level);
+        if level >= key.sym.width || level >= kind.num_levels {
+            return None;
+        }
+        let index = group * usize::from(key.sym.width) + usize::from(level);
+        let keysym = *key.sym.syms.get(index)?;
+        if keysym == 0 {
+            return None;
+        }
+        let mut clears_locks = false;
+        let sets_modifiers = if !key.ordinary {
+            None
+        } else if key.actions.is_empty() {
+            Some(0)
+        } else {
+            let action = key.actions.get(index)?.as_setmods();
+            match action.type_ {
+                xkb::SAType::NO_ACTION => Some(0),
+                xkb::SAType::SET_MODS => {
+                    clears_locks = u8::from(action.flags) & 0x01 != 0;
+                    // The mask in GetMap is already resolved unless the
+                    // action explicitly uses the key's modifier mapping.
+                    Some(if u8::from(action.flags) & 0x04 == 0 {
+                        u16::from(action.mask) as u8
+                    } else {
+                        key.mods
+                    })
+                }
+                _ => None,
+            }
+        };
+        Some(KeyLevel {
+            keysym,
+            sets_modifiers,
+            clears_locks,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawInput {
+    Key(u32, bool),
+    Button(u32, bool),
+    /// True if every raw valuator delta is zero.
+    Motion(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputReading {
+    Raw(u16, RawInput),
+    Destroyed(u32),
+    KeymapChanged,
+    Group(u8),
 }
 
 pub enum Reading {
@@ -910,6 +1473,115 @@ pub fn encode_bgra_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated Xvfb server"]
+    fn xvfb_relative_marker_is_observed_without_moving_pointer() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY");
+        let x = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        assert!(x.xtest_available());
+        x.select_raw_input().unwrap();
+        let pointer = || {
+            let p = x.wire.query_pointer(x.root()).unwrap().reply().unwrap();
+            (p.root_x, p.root_y)
+        };
+        let before = pointer();
+        x.post_relative_marker().unwrap();
+        let after = pointer();
+        assert_eq!(before, after);
+        assert!(matches!(
+            x.wire.poll_for_event().unwrap(),
+            Some(Event::XinputRawMotion(_)),
+        ));
+
+        // Also prove the wire event carries the exact source and zero raw
+        // delta required by the production filter on a fresh connection.
+        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        assert!(observer.xtest_available());
+        let devices = observer.begin_input_observation().unwrap();
+        assert!(devices.has_physical_slave);
+        observer.post_relative_marker().unwrap();
+        assert!(observer
+            .drain_input()
+            .unwrap()
+            .contains(&InputReading::Raw(devices.pointer, RawInput::Motion(true),)));
+    }
+
+    #[test]
+    #[ignore = "requires a fresh isolated Xvfb server"]
+    fn xvfb_keyboard_notify_reports_xkb_set_map_after_only_xtest_fake_input() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY");
+        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        assert!(observer.xtest_available());
+        let devices = observer.begin_input_observation().unwrap();
+        let state = observer.keyboard_state().unwrap();
+        let map = observer.keyboard_map().unwrap();
+        let shift = map
+            .codes()
+            .find(|&code| {
+                map.level(code, state.group, 0)
+                    .is_some_and(|l| l.keysym == 0xffe1)
+            })
+            .unwrap();
+        let level = map.level(shift, state.group, 0).unwrap();
+        assert_eq!(level.sets_modifiers, Some(1));
+        let opcode = |name| {
+            observer
+                .wire
+                .query_extension(name)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .major_opcode
+        };
+        let xtest = opcode(b"XTEST");
+        let xkb = opcode(b"XKEYBOARD");
+        let before = observer.sync_sequence().unwrap();
+        assert!(observer.wire.poll_for_event().unwrap().is_none());
+        // There is exactly one request after that barrier before the observed
+        // transition. Its request number is that of the XTEST FakeInput.
+        let request = observer
+            .wire
+            .xtest_fake_input(xproto::KEY_PRESS_EVENT, shift, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        let posted = request.sequence_number();
+        assert_eq!(posted, before + 1);
+        request.check().unwrap();
+        let after = observer.keyboard_state().unwrap();
+        observer.check().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = observer.wire.poll_for_event().unwrap() {
+            events.push(event);
+        }
+        observer.post_key(shift, false).unwrap();
+        assert_eq!(
+            after,
+            KeyboardState {
+                base: 1,
+                effective: 1,
+                ..state
+            },
+            "{events:?}"
+        );
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::XkbNewKeyboardNotify(n) => {
+                    Some((n.sequence, n.request_major, n.request_minor))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_ne!(xtest, xkb);
+        assert_eq!(
+            notices,
+            [(posted as u16, xkb, 9)],
+            "XTEST={xtest}, XKEYBOARD={xkb}"
+        );
+        assert!(events.iter().any(|event| matches!(event, Event::XinputRawKeyPress(e) if e.sourceid == devices.keyboard && e.detail == u32::from(shift))));
+    }
 
     fn entry(family: u16, address: &[u8], display: &[u8], secret: u8) -> Vec<u8> {
         let mut bytes = family.to_be_bytes().to_vec();

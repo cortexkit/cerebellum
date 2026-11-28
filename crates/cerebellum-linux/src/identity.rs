@@ -261,7 +261,7 @@ impl IdentityReader {
     }
 }
 
-fn generation(pid: u32) -> Result<ProcessGeneration, Refusal> {
+pub(crate) fn generation(pid: u32) -> Result<ProcessGeneration, Refusal> {
     match process_generation(pid) {
         ProcessGenerationReading::Started {
             boot_id,
@@ -275,7 +275,11 @@ fn generation(pid: u32) -> Result<ProcessGeneration, Refusal> {
     }
 }
 
-fn generation_evidence(generation: ProcessGeneration, exe_dev: u64, exe_ino: u64) -> String {
+pub(crate) fn generation_evidence(
+    generation: ProcessGeneration,
+    exe_dev: u64,
+    exe_ino: u64,
+) -> String {
     use std::fmt::Write;
     let mut boot = String::with_capacity(32);
     for byte in generation.boot_id {
