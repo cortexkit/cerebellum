@@ -269,6 +269,27 @@ impl Bus {
         self.object(object, ACCESSIBLE, "GetInterfaces", &()).await
     }
 
+    pub async fn screen_extents(&self, object: &Object) -> Result<(i32, i32, i32, i32), Error> {
+        self.object(object, "org.a11y.atspi.Component", "GetExtents", &(0_u32,))
+            .await
+    }
+
+    pub async fn accessible_at_screen_point(
+        &self,
+        object: &Object,
+        point: (i32, i32),
+    ) -> Result<Option<Object>, Error> {
+        let child: WireObject = self
+            .object(
+                object,
+                "org.a11y.atspi.Component",
+                "GetAccessibleAtPoint",
+                &(point.0, point.1, 0_u32),
+            )
+            .await?;
+        Ok(Object::from_wire(child, &object.peer))
+    }
+
     pub async fn action_names(&self, object: &Object) -> Result<Vec<String>, Error> {
         let count: i32 = self.property(object, ACTION, "NActions").await?;
         if !(0..=64).contains(&count) {

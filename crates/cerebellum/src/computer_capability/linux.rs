@@ -13,7 +13,7 @@ use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError,
 use cerebellum_computer::audit::ComputerCapability;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat, WindowRecord};
-use cerebellum_computer::platform::linux::{self as semantic, picture, Source};
+use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
 use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
 use cerebellum_linux::desktop_entry::{self, LaunchRefusal};
@@ -80,6 +80,14 @@ pub(crate) fn plane(
     .iter()
     .all(|gate| reviews.bound(gate));
     session.fronting_reviewed = app_use_fronting;
+    session.takeover_reviewed = [
+        LinuxReleaseInputs::IDENTITY,
+        LinuxReleaseInputs::SEMANTIC,
+        LinuxReleaseInputs::CAPTURE,
+        LinuxReleaseInputs::TAKEOVER,
+    ]
+    .iter()
+    .all(|gate| reviews.bound(gate));
     let session = Arc::new(session);
     let audit = computer_audit(journal)?;
     let driver_session = Arc::clone(&session);
@@ -302,6 +310,7 @@ pub(super) struct LinuxSession {
     connect_x11: bool,
     capture_reviewed: bool,
     fronting_reviewed: bool,
+    takeover_reviewed: bool,
     #[cfg(test)]
     pub(super) picture_front_for_test: Option<Arc<PictureFrontTest>>,
     #[cfg(test)]
@@ -313,6 +322,47 @@ pub(super) struct LinuxSession {
 }
 
 impl LinuxSession {
+    fn has_unlocked_x11(&self) -> bool {
+        self.epoch.try_lock().is_ok_and(|latch| {
+            latch
+                .as_ref()
+                .is_some_and(|(epoch, locked)| !locked && epoch.x11.is_some())
+        })
+    }
+
+    pub(super) fn check_pointer_client(
+        &self,
+        target: &ProcessGrant,
+        image: Option<(u32, [f64; 4])>,
+    ) -> Result<(), &'static str> {
+        let epoch = self.epoch.try_lock().map_err(|_| pointer::UNVERIFIABLE)?;
+        let (epoch, _) = epoch
+            .as_ref()
+            .filter(|(_, locked)| !locked)
+            .ok_or(pointer::UNVERIFIABLE)?;
+        let x = &epoch
+            .x11
+            .as_ref()
+            .ok_or(pointer::UNVERIFIABLE)?
+            .desktop
+            .connection;
+        if let Some((window, frame)) = image {
+            let rect = pointer::client_geometry(x, window, target)?;
+            let current = [
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            ];
+            if current != frame {
+                return Err(pointer::UNVERIFIABLE);
+            }
+        } else {
+            pointer::scroll_client(x, target)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn seat_keyboard_reviewed(&self) -> bool {
         self.fronting_reviewed
     }
@@ -464,6 +514,9 @@ impl LinuxSession {
             session: self.clone(),
             resolved: None,
             hooks: None,
+            pointer_window: None,
+            pointer_guard: None,
+            scroll_guard: None,
         }
     }
 
@@ -521,6 +574,7 @@ impl LinuxSession {
             connect_x11: false,
             capture_reviewed: false,
             fronting_reviewed: false,
+            takeover_reviewed: false,
             #[cfg(test)]
             picture_front_for_test: None,
             #[cfg(test)]
@@ -561,7 +615,8 @@ impl LinuxSession {
                 .as_ref()
                 .filter(|(epoch, _)| epoch.key.accessibility == reading.desktop.accessibility)
                 .and_then(|(epoch, _)| epoch.x11.clone());
-            let observe = self.fronting_reviewed && !reading.desktop.locked;
+            let observe =
+                (self.fronting_reviewed || self.takeover_reviewed) && !reading.desktop.locked;
             let probe =
                 tokio::task::spawn_blocking(move || X11Epoch::refresh(endpoint, previous, observe));
             match timeout_at(deadline, probe).await {
@@ -680,8 +735,11 @@ impl LinuxSession {
                 LinuxRefusal::BackendUnavailable
             } else if let Some(reply) = permissions::refusal(capability, &epoch.permissions) {
                 return Some(reply);
-            } else if matches!(capability, Type | Keys)
-                && self.fronting_reviewed
+            } else if (matches!(capability, Type | Keys) && self.fronting_reviewed
+                || matches!(
+                    capability,
+                    TakeoverMove | TakeoverClick | TakeoverDrag | TakeoverScroll
+                ) && self.takeover_reviewed)
                 && epoch
                     .x11
                     .as_ref()
@@ -1109,6 +1167,9 @@ pub struct LinuxDriver {
     session: Arc<LinuxSession>,
     resolved: Option<(ElementResolutionResult, ElementHandle)>,
     hooks: Option<Box<dyn FrontedDispatchHooks>>,
+    pointer_window: Option<u32>,
+    pointer_guard: Option<GlobalPointerGuard>,
+    scroll_guard: Option<GlobalScrollGuard>,
 }
 
 impl LinuxDriver {
@@ -1160,6 +1221,12 @@ impl LinuxDriver {
         if !self.session.fronting_reviewed {
             return Err("route_not_reviewed");
         }
+        self.x11_seat_session()
+    }
+
+    fn x11_seat_session(
+        &self,
+    ) -> Result<(Arc<Seat>, bracket::EpochCheck, Environment), &'static str> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
         let (epoch, locked, environment) = runtime
             .block_on(self.session.refresh_with_environment())
@@ -1637,9 +1704,142 @@ impl PlatformDriver for LinuxDriver {
         })
     }
 
-    unsupported!(DriverError::Unsupported("Linux desktop backend");
-        fn dispatch_global(_request: GlobalDispatchRequest, _cancelled: &dyn Fn() -> bool) -> Result<DispatchResult, DriverError>;
-    );
+    fn accept_linux_pointer_window(&mut self, window: u32) -> bool {
+        if !self.session.fronting_reviewed || !self.session.takeover_reviewed || window == 0 {
+            return false;
+        }
+        self.pointer_window = Some(window);
+        true
+    }
+
+    fn accept_pointer_fronting(&mut self, guard: GlobalPointerGuard) -> bool {
+        if !self.session.fronting_reviewed
+            || !self.session.takeover_reviewed
+            || !self.session.has_unlocked_x11()
+        {
+            return false;
+        }
+        self.pointer_guard = Some(guard);
+        true
+    }
+
+    fn accept_global_scroll_guard(&mut self, guard: GlobalScrollGuard) -> bool {
+        if !self.session.takeover_reviewed || !self.session.has_unlocked_x11() {
+            return false;
+        }
+        self.scroll_guard = Some(guard);
+        true
+    }
+
+    fn dispatch_global(
+        &mut self,
+        request: GlobalDispatchRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DispatchResult, DriverError> {
+        use cerebellum_computer::dispatch::BracketStop;
+        let fail = |reason| {
+            DriverError::SyntheticDispatchFailed(bracket::failure(
+                reason,
+                0,
+                HeldStateDisposition::NoneHeld,
+            ))
+        };
+        if !self.session.takeover_reviewed || !request.action_is_admitted() {
+            return Err(fail("route_not_reviewed"));
+        }
+        let action = request.synthetic.action;
+        let grant = request.synthetic.target;
+        let pointer_guard = self.pointer_guard.take();
+        let scroll_guard = self.scroll_guard.take();
+        let exact = self.pointer_window.take();
+        let mut hooks = self.hooks.take();
+        let fronting = pointer_guard.is_some();
+        let scroll = matches!(action, SyntheticAction::Scroll { .. });
+        if fronting != hooks.is_some()
+            || fronting && !self.session.fronting_reviewed
+            || (scroll && !fronting) != scroll_guard.is_some()
+            || !fronting && matches!(action, SyntheticAction::ClickPointer { .. })
+            || exact.is_some() != (fronting && !scroll)
+        {
+            return Err(fail(pointer::UNVERIFIABLE));
+        }
+        let (seat, epoch, _) = self.x11_seat_session().map_err(fail)?;
+        let _lane = seat.take(cancelled).map_err(fail)?;
+        let source = self.source();
+        source
+            .verify(&grant)
+            .map_err(|_| fail(pointer::UNVERIFIABLE))?;
+        let x = &seat.connection;
+        let id = match (exact, fronting) {
+            (Some(id), true) => id,
+            (None, true) => pointer::scroll_client(x, &grant).map_err(fail)?,
+            _ => pointer::active_client(x, &grant).map_err(fail)?,
+        };
+        let stack = x.client_stack().map_err(|_| fail(pointer::UNVERIFIABLE))?;
+        if !stack.contains(&id) || pointer::client_geometry(x, id, &grant).is_err() {
+            return Err(fail(pointer::UNVERIFIABLE));
+        }
+        let window = Arc::new(seat.record(id).map_err(|_| fail(pointer::UNVERIFIABLE))?);
+        if !window.matches(&grant) {
+            return Err(fail(pointer::UNVERIFIABLE));
+        }
+        let target = bracket::Target {
+            seat: &seat,
+            grant: &grant,
+            window,
+            epoch,
+        };
+        let gesture = pointer::Gesture::plan(
+            &seat,
+            &action,
+            Duration::from_millis(request.minimum_inter_post_interval_ms.into()),
+        )
+        .map_err(fail)?;
+        if cancelled() {
+            return Err(fail("cancelled"));
+        }
+        if let Some(guard) = &pointer_guard {
+            (guard.0)(std::time::Instant::now() + Duration::from_millis(300)).map_err(fail)?;
+        }
+        x.probe_active_pointer()
+            .map_err(|_| fail(pointer::UNVERIFIABLE))?;
+        let posting = pointer::Posting {
+            gesture,
+            source: &source,
+            pointer_guard,
+            scroll_guard,
+        };
+        let report = if let Some(hooks) = hooks.as_deref_mut() {
+            let report = bracket::run(
+                target,
+                &stack,
+                300,
+                cancelled,
+                hooks,
+                bracket::Work::Pointer(posting),
+            );
+            match report.stop {
+                Some(BracketStop::PostFailed(failure)) => {
+                    return Err(DriverError::SyntheticDispatchFailed(failure))
+                }
+                Some(BracketStop::Cancelled) => return Err(fail("cancelled")),
+                Some(BracketStop::ObserverUnavailable) => return Err(fail(input::UNAVAILABLE)),
+                Some(_) => return Err(fail(pointer::UNVERIFIABLE)),
+                None => report,
+            }
+        } else {
+            posting
+                .active(&target, cancelled)
+                .map_err(DriverError::SyntheticDispatchFailed)?
+        };
+        Ok(DispatchResult {
+            accepted_by_platform: true,
+            effect_status: EffectStatus::EffectIndeterminate,
+            unreadable_subtrees: 0,
+            delivery_posts_returned: report.posts_returned,
+            delivery_generation_verifications: report.generation_verifications,
+        })
+    }
 
     fn fronting_snapshot(
         &mut self,

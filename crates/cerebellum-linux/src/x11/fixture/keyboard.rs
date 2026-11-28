@@ -25,6 +25,15 @@ pub fn after_next_key_post(connection: &Connection, action: impl FnOnce() + Send
         .is_none());
 }
 
+pub fn after_next_button_press(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .after_button_press
+        .lock()
+        .unwrap()
+        .replace(Box::new(action))
+        .is_none());
+}
+
 pub fn disconnect_observer(observer: &Connection, peer: &Connection) {
     let pixmap = observer.wire.generate_id().unwrap();
     observer
@@ -47,7 +56,7 @@ pub struct Desk {
     pump: Option<JoinHandle<()>>,
 }
 
-/// An X11 connection owned by a separately launched fixture process.
+/// An independent X11 fixture client, optionally in a separate process.
 pub struct PeerWindow {
     app: RustConnection,
     pub window: u32,
@@ -60,7 +69,10 @@ impl PeerWindow {
         let window = window(
             &app,
             parent.unwrap_or(root),
-            x::EventMask::KEY_PRESS | x::EventMask::KEY_RELEASE,
+            x::EventMask::KEY_PRESS
+                | x::EventMask::KEY_RELEASE
+                | x::EventMask::BUTTON_PRESS
+                | x::EventMask::BUTTON_RELEASE,
         );
         if parent.is_some() {
             app.map_window(window).unwrap().check().unwrap();
@@ -70,6 +82,69 @@ impl PeerWindow {
 
     pub fn key_events(&self) -> Vec<(u32, u8, bool, u16)> {
         key_events(&self.app)
+    }
+
+    pub fn button_events(&self) -> Vec<(u32, u8, bool)> {
+        button_events(&self.app)
+    }
+
+    pub fn destroy(&self) {
+        self.app
+            .destroy_window(self.window)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+}
+
+pub struct ReleaseCatcher {
+    client: RustConnection,
+}
+
+impl ReleaseCatcher {
+    pub fn open(display: &str, wm_frame: Option<u32>) -> Self {
+        let (client, screen) = x11rb::connect(Some(display)).unwrap();
+        let root = client.setup().roots[screen].root;
+        client
+            .xinput_xi_query_version(2, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for window in std::iter::once(root).chain(wm_frame) {
+            client
+                .change_window_attributes(
+                    window,
+                    &x::ChangeWindowAttributesAux::new().event_mask(x::EventMask::BUTTON_RELEASE),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            client
+                .xinput_xi_select_events(
+                    window,
+                    &[xinput::EventMask {
+                        deviceid: u16::from(xinput::Device::ALL_MASTER),
+                        mask: vec![xinput::XIEventMask::BUTTON_RELEASE],
+                    }],
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        Self { client }
+    }
+
+    pub fn releases(&self) -> Vec<(&'static str, u32, u32)> {
+        self.client.get_input_focus().unwrap().reply().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = self.client.poll_for_event().unwrap() {
+            match event {
+                Event::ButtonRelease(e) => events.push(("core", e.event, e.detail.into())),
+                Event::XinputButtonRelease(e) => events.push(("XI2", e.event, e.detail)),
+                _ => {}
+            }
+        }
+        events
     }
 }
 
@@ -103,7 +178,10 @@ impl Desk {
             let id = window(
                 &app,
                 root,
-                x::EventMask::KEY_PRESS | x::EventMask::KEY_RELEASE,
+                x::EventMask::KEY_PRESS
+                    | x::EventMask::KEY_RELEASE
+                    | x::EventMask::BUTTON_PRESS
+                    | x::EventMask::BUTTON_RELEASE,
             );
             x.reparent_window(id, frame, 10, 10)
                 .unwrap()
@@ -224,6 +302,79 @@ impl Desk {
 
     pub fn key_events(&self) -> Vec<(u32, u8, bool, u16)> {
         key_events(&self.app)
+    }
+
+    pub fn button_events(&self) -> Vec<(u32, u8, bool)> {
+        button_events(&self.app)
+    }
+
+    pub fn place_window(&self, id: u32, x: i32, y: i32) {
+        self.app
+            .configure_window(id, &x::ConfigureWindowAux::new().x(x).y(y))
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn cover_target(&self, x: i32, y: i32) {
+        self.app
+            .configure_window(
+                self.previous,
+                &x::ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .stack_mode(x::StackMode::ABOVE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn expand_frame(&self) {
+        self.wm
+            .x
+            .configure_window(
+                self.frame,
+                &x::ConfigureWindowAux::new().width(600).height(400),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn destroy_target(&self) {
+        self.app
+            .destroy_window(self.target)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn active_pointer_grab(&self, enable: bool) {
+        if enable {
+            let result = self
+                .app
+                .grab_pointer(
+                    false,
+                    self.target,
+                    x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+                    x::GrabMode::ASYNC,
+                    x::GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(result.status, x::GrabStatus::SUCCESS);
+        } else {
+            self.app
+                .ungrab_pointer(x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
     }
 
     pub fn adopt_client(&self, peer: u32) {
@@ -523,6 +674,19 @@ fn key_events(app: &RustConnection) -> Vec<(u32, u8, bool, u16)> {
         }
     }
     result
+}
+
+fn button_events(app: &RustConnection) -> Vec<(u32, u8, bool)> {
+    app.get_input_focus().unwrap().reply().unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = app.poll_for_event().unwrap() {
+        match event {
+            Event::ButtonPress(e) => events.push((e.event, e.detail, true)),
+            Event::ButtonRelease(e) => events.push((e.event, e.detail, false)),
+            _ => {}
+        }
+    }
+    events
 }
 
 fn create_window(c: &RustConnection, id: u32, parent: u32, mask: x::EventMask) {

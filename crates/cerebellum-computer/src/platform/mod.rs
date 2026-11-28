@@ -1752,6 +1752,11 @@ pub trait PlatformDriver {
     fn accept_windows_pointer_window(&mut self, _window: u32) -> bool {
         false
     }
+    /// Bind the exact X11 client captured in the image for pointer fronting.
+    #[cfg(target_os = "linux")]
+    fn accept_linux_pointer_window(&mut self, _window: u32) -> bool {
+        false
+    }
     /// Install one separately admitted pointer-fronting unit. Unsupported
     /// drivers must refuse rather than dispatch without containment checks.
     fn accept_pointer_fronting(&mut self, _guard: GlobalPointerGuard) -> bool {

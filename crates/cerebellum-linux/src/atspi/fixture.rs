@@ -126,7 +126,9 @@ pub async fn connect_application(address: &str, name: &str) -> (Connection, Arc<
             node,
             effects: effects.clone(),
         };
-        builder = builder.serve_at(path, object);
+        builder = builder
+            .serve_at(path, object)
+            .serve_at(path, Component(path, effects.clone()));
         if matches!(
             path,
             ENTRY | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE
@@ -168,6 +170,47 @@ pub struct Effects {
     pub text: Mutex<String>,
     pub entry_payment: AtomicBool,
     pub unreadable_role: AtomicBool,
+    pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
+    pub ambiguous_pointer_window: AtomicBool,
+}
+
+struct Component(&'static str, Arc<Effects>);
+
+#[zbus::interface(name = "org.a11y.atspi.Component")]
+impl Component {
+    fn get_extents(&self, coordinates: u32) -> fdo::Result<(i32, i32, i32, i32)> {
+        if self.0 != WINDOW || coordinates != 0 {
+            return Err(fdo::Error::Failed("no fixture screen extents".into()));
+        }
+        self.1
+            .pointer_window
+            .lock()
+            .unwrap()
+            .ok_or_else(|| fdo::Error::Failed("fixture window has no pointer geometry".into()))
+    }
+
+    fn get_accessible_at_point(
+        &self,
+        x: i32,
+        _y: i32,
+        coordinates: u32,
+    ) -> fdo::Result<WireObject> {
+        if coordinates != 0 {
+            return Err(fdo::Error::Failed(
+                "fixture requires screen coordinates".into(),
+            ));
+        }
+        let child = match self.0 {
+            WINDOW => match x - self.get_extents(coordinates)?.0 {
+                80..=94 => PASSWORD,
+                95..=110 => PAYMENT,
+                _ => BUTTON,
+            },
+            PAYMENT => PAYMENT_CHILD,
+            _ => "/org/a11y/atspi/null",
+        };
+        Ok((String::new(), path(child)))
+    }
 }
 
 pub struct TestAtspiApp {
@@ -249,11 +292,16 @@ impl Accessible {
     }
 
     fn get_children(&self) -> Vec<WireObject> {
-        self.node
+        let mut children: Vec<_> = self
+            .node
             .children
             .iter()
             .map(|child| (String::new(), path(child)))
-            .collect()
+            .collect();
+        if self.node.path == ROOT && self.effects.ambiguous_pointer_window.load(Ordering::SeqCst) {
+            children.push((String::new(), path(WINDOW)));
+        }
+        children
     }
 
     fn get_role(&self) -> u32 {

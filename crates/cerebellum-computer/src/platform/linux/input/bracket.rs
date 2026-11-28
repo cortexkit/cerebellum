@@ -65,12 +65,12 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn check(&self) -> Result<(), &'static str> {
+    pub(in crate::platform::linux) fn check(&self) -> Result<(), &'static str> {
         (self.epoch)()?;
         self.window.current().then_some(()).ok_or("stale_reference")
     }
 
-    fn active(&self) -> Result<bool, &'static str> {
+    pub(in crate::platform::linux) fn active(&self) -> Result<bool, &'static str> {
         active(&self.seat.connection, self.window.id, self.grant)
     }
 }
@@ -230,6 +230,7 @@ fn run_posts(
 pub enum Work<'a> {
     Type(Typing<'a>),
     Read(&'a mut dyn FnMut()),
+    Pointer(super::super::pointer::Posting<'a>),
 }
 
 pub fn run(
@@ -433,6 +434,11 @@ fn perform(
                 report.units_posted = 1;
             }
         }
+        Work::Pointer(pointer) => {
+            if let Err(failure) = pointer.run(target, stopped, cutoff, report) {
+                report.stop = Some(BracketStop::PostFailed(failure));
+            }
+        }
     }
 }
 
@@ -444,7 +450,7 @@ fn stop(reason: &str) -> BracketStop {
     }
 }
 
-fn report(previous_frontmost: Option<u32>) -> BracketReport {
+pub(in crate::platform::linux) fn report(previous_frontmost: Option<u32>) -> BracketReport {
     BracketReport {
         previous_frontmost,
         chunks: 0,
