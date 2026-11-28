@@ -1,0 +1,119 @@
+use super::*;
+#[cfg(feature = "windows-browser-release")]
+use crate::browser_launch::{DurableLaunchJournal, WindowsRecoveryBasis};
+#[cfg(feature = "windows-browser-release")]
+use cerebellum_core::journal::{BindingError, InMemoryJournalStorage, JournalConfig};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ck-profile-lock-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn windows_holder_publication_reconciles_both_ambiguous_renames() {
+    let fixture = Scratch::new();
+    let mut locks = ProfileCustodyLocks::open_filesystem(&fixture.0).unwrap();
+    let holder = locks.mint_holder().unwrap();
+    let key = ProfileCustodyKey::durable("profile");
+    let destination = locks.root.join(key.filename());
+    FAIL_AFTER_PUBLICATION.set(true);
+    let ProfileCustodyAcquisition::Acquired(mut claim) =
+        locks.acquire(key.clone(), holder.clone()).unwrap()
+    else {
+        panic!("publication despite error must grant the exact holder once");
+    };
+    assert_eq!(read_record(&destination).unwrap().holder_id, holder);
+    let candidate = ProfileCustodyLockRecord::new(locks.mint_holder().unwrap(), locks.supervisor);
+    assert!(install_record(&locks.root, &destination, &candidate).is_err());
+    assert_eq!(read_record(&destination).unwrap().holder_id, holder);
+
+    FAIL_AFTER_PUBLICATION.set(true);
+    locks
+        .bind_profile_directory(&mut claim, &fixture.0)
+        .unwrap();
+    locks.verify_exact_holder(&claim).unwrap();
+    assert_eq!(
+        read_record(&destination).unwrap().profile_directory,
+        claim.profile_directory
+    );
+
+    let mut second = ProfileCustodyLocks::open_filesystem(&fixture.0).unwrap();
+    assert!(
+        matches!(second.acquire(key, candidate.holder_id), Ok(ProfileCustodyAcquisition::ProfileBusy { holder_id }) if holder_id == holder)
+    );
+    assert_eq!(
+        locks.release_exact(&claim).unwrap(),
+        ProfileCustodyRelease::Released
+    );
+}
+
+#[cfg(feature = "windows-browser-release")]
+#[test]
+fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_basis() {
+    let fixture = Scratch::new();
+    let mut current = ProfileCustodyLocks::open_filesystem(&fixture.0).unwrap();
+    let real = current.supervisor;
+    let fake = SupervisorGeneration::from_windows_filetime(real.pid, real.start_time + 1);
+    let key = ProfileCustodyKey::durable("profile");
+    let previous_holder = current.mint_holder().unwrap();
+    let replacement = current.mint_holder().unwrap();
+    let destination = current.root.join(key.filename());
+    let prior_record = ProfileCustodyLockRecord::new(previous_holder, fake);
+    install_record(&current.root, &destination, &prior_record).unwrap();
+    assert!(matches!(
+        current.acquire(key.clone(), replacement.clone()),
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ));
+    let unreadable = || -> Result<DurableLaunchJournal<InMemoryJournalStorage>, BindingError> {
+        Err(BindingError::Storage(
+            cerebellum_core::journal::StorageError::LockPoisoned {
+                binding: "fixture read".into(),
+            },
+        ))
+    };
+    assert!(matches!(
+        current.acquire_windows(key.clone(), replacement.clone(), unreadable),
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ));
+    assert_eq!(read_record(&destination).unwrap(), prior_record);
+    let open_empty = || {
+        DurableLaunchJournal::open(
+            JournalConfig {
+                journal_retention_bytes: 1024 * 1024,
+                journal_max_entry_bytes: 64 * 1024,
+            },
+            InMemoryJournalStorage::new(),
+        )
+    };
+    let ProfileCustodyAcquisition::Acquired(claim) = current
+        .acquire_windows(key, replacement.clone(), open_empty)
+        .unwrap()
+    else {
+        panic!("absent intent and a distinct creation tick must establish the stale break");
+    };
+    let installed = read_record(&destination).unwrap();
+    assert_eq!(installed.holder_id, replacement);
+    assert_eq!(
+        installed.stale_break_basis,
+        Some(WindowsRecoveryBasis::NoIntentHolderGone)
+    );
+    assert_eq!(
+        current.release_exact(&claim).unwrap(),
+        ProfileCustodyRelease::Released
+    );
+}

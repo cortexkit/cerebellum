@@ -43,6 +43,7 @@ pub mod browser_launch_readiness;
 pub mod browser_launch_service;
 #[cfg(windows)]
 pub mod windows_launch {
+    pub mod data_root;
     #[cfg(feature = "windows-browser-release")]
     pub mod discovery;
     pub mod generation;

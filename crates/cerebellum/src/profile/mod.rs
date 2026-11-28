@@ -19,6 +19,8 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+use cerebellum_windows::profile_fs as windows_fs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +31,11 @@ pub const REGISTRY_ARTIFACT: &[u8] =
 pub const REGISTRY_ARTIFACT_ID: &str = "ck-browser-profile-registry";
 pub const REGISTRY_ARTIFACT_REVISION: &str = "v1";
 pub const REGISTRY_SCHEMA: &str = "ck-browser-profile-registry/v1";
+const WINDOWS_REGISTRY_SCHEMA: &str = "ck-browser-profile-registry-windows/v1";
+#[cfg(windows)]
+const DOCUMENT_SCHEMA: &str = WINDOWS_REGISTRY_SCHEMA;
+#[cfg(not(windows))]
+const DOCUMENT_SCHEMA: &str = REGISTRY_SCHEMA;
 /// The registry document's format, as the format floor and staging name it.
 pub const REGISTRY_FORMAT: cerebellum_core::format_floor::DurableFormat =
     cerebellum_core::format_floor::DurableFormat::new(
@@ -626,6 +633,8 @@ pub fn verify_root_identity(
 
 #[derive(Debug)]
 pub enum RootError {
+    #[cfg(windows)]
+    UnsupportedVolume,
     Io(io::Error),
     NotDirectory,
     SymlinkNotAllowed,
@@ -636,6 +645,8 @@ pub enum RootError {
 impl fmt::Display for RootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(windows)]
+            Self::UnsupportedVolume => write!(f, "managed root is not on a supported local volume"),
             Self::Io(e) => write!(f, "managed root I/O: {e}"),
             Self::NotDirectory => write!(f, "managed root is not a directory"),
             Self::SymlinkNotAllowed => write!(f, "managed root or target is a symlink"),
@@ -652,44 +663,28 @@ impl From<io::Error> for RootError {
     }
 }
 
+#[cfg(windows)]
+impl From<windows_fs::OpenError> for RootError {
+    fn from(error: windows_fs::OpenError) -> Self {
+        match error {
+            windows_fs::OpenError::Io(error) => Self::Io(error),
+            windows_fs::OpenError::UnsupportedVolume => Self::UnsupportedVolume,
+            windows_fs::OpenError::ReparsePoint => Self::SymlinkNotAllowed,
+            windows_fs::OpenError::Unstable => Self::Unstable,
+        }
+    }
+}
+
 /// A held managed-root directory handle.  The canonical string is only used to
 /// revalidate containment; target access always revalidates against this handle.
 #[derive(Debug)]
 pub struct HeldManagedRoot {
     path: PathBuf,
+    #[cfg(windows)]
+    native: windows_fs::HeldRoot,
+    #[cfg(not(windows))]
     handle: File,
     identity: StableIdentity,
-}
-
-fn open_directory_handle(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // CreateFileW requires this flag to open a directory. Open the leaf
-        // itself so it cannot redirect the identity read through a link.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options.open(path)
-}
-
-#[cfg(windows)]
-fn held_directory_identity(
-    handle: &File,
-    _metadata: &fs::Metadata,
-) -> Result<StableIdentity, RootError> {
-    cerebellum_windows::file_identity(handle).map_err(|_| RootError::Unstable)
-}
-
-#[cfg(not(windows))]
-fn held_directory_identity(
-    _handle: &File,
-    metadata: &fs::Metadata,
-) -> Result<StableIdentity, RootError> {
-    Ok(stable_identity(metadata))
 }
 
 fn redirects_profile_path(metadata: &fs::Metadata) -> bool {
@@ -705,6 +700,7 @@ fn redirects_profile_path(metadata: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn revalidate_directory_identity(
     path: &Path,
     handle: &File,
@@ -715,20 +711,30 @@ fn revalidate_directory_identity(
         return Err(RootError::Unstable);
     }
     let held = handle.metadata()?;
-    #[cfg(windows)]
-    let observed = {
-        let fresh = open_directory_handle(path).map_err(|_| RootError::Unstable)?;
-        held_directory_identity(&fresh, &current)?
-    };
-    #[cfg(not(windows))]
-    let observed = stable_identity(&current);
-    if held_directory_identity(handle, &held)? != identity || observed != identity {
+    if stable_identity(&held) != identity || stable_identity(&current) != identity {
         return Err(RootError::Unstable);
     }
     Ok(())
 }
 
 impl HeldManagedRoot {
+    #[cfg(windows)]
+    pub(crate) fn open_windows(path: &Path, create_missing: bool) -> Result<Self, RootError> {
+        let native = windows_fs::HeldRoot::open(path, create_missing)?;
+        let identity = cerebellum_windows::file_identity(native.file())?;
+        Ok(Self {
+            path: native.path().to_owned(),
+            native,
+            identity,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, RootError> {
+        Self::open_windows(path.as_ref(), false)
+    }
+
+    #[cfg(not(windows))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RootError> {
         let supplied = path.as_ref();
         let link_meta = fs::symlink_metadata(supplied)?;
@@ -739,12 +745,12 @@ impl HeldManagedRoot {
             return Err(RootError::NotDirectory);
         }
         let canonical = fs::canonicalize(supplied)?;
-        let handle = open_directory_handle(&canonical)?;
+        let handle = File::open(&canonical)?;
         let metadata = handle.metadata()?;
         if !metadata.is_dir() {
             return Err(RootError::NotDirectory);
         }
-        let identity = held_directory_identity(&handle, &metadata)?;
+        let identity = stable_identity(&metadata);
         Ok(Self {
             path: canonical,
             handle,
@@ -757,18 +763,23 @@ impl HeldManagedRoot {
     }
 
     fn revalidate(&self) -> Result<(), RootError> {
-        let current_path = fs::canonicalize(&self.path).map_err(RootError::Io)?;
-        if current_path != self.path {
-            return Err(RootError::Unstable);
+        #[cfg(windows)]
+        return Ok(self.native.verify(self.identity)?);
+        #[cfg(not(windows))]
+        {
+            let current_path = fs::canonicalize(&self.path).map_err(RootError::Io)?;
+            if current_path != self.path {
+                return Err(RootError::Unstable);
+            }
+            revalidate_directory_identity(&self.path, &self.handle, self.identity)
         }
-        revalidate_directory_identity(&self.path, &self.handle, self.identity)
     }
 
     fn contained(&self, path: &Path) -> bool {
         path == self.path || path.strip_prefix(&self.path).is_ok()
     }
 
-    fn target_path(&self, relative: &Path, create: bool) -> Result<PathBuf, RootError> {
+    fn target_path(&self, relative: &Path, _create: bool) -> Result<PathBuf, RootError> {
         self.revalidate()?;
         if relative.is_absolute()
             || relative.components().any(|component| {
@@ -803,10 +814,8 @@ impl HeldManagedRoot {
             }
         }
         let parent = target.parent().ok_or(RootError::InvalidTarget)?;
-        if create {
-            #[cfg(windows)]
-            cerebellum_core::private_fs::create_dir_all(parent)?;
-            #[cfg(not(windows))]
+        #[cfg(not(windows))]
+        if _create {
             fs::create_dir_all(parent)?;
         }
         let canonical_parent = fs::canonicalize(parent)?;
@@ -826,6 +835,15 @@ impl HeldManagedRoot {
         Ok(target)
     }
 
+    #[cfg(windows)]
+    pub fn open_target(&self, relative: &Path) -> Result<TargetHandle, RootError> {
+        self.revalidate()?;
+        Ok(TargetHandle {
+            native: self.native.inspect_profile(relative)?,
+        })
+    }
+
+    #[cfg(not(windows))]
     pub fn open_target(&self, relative: &Path) -> Result<TargetHandle, RootError> {
         let target = self.target_path(relative, false)?;
         let metadata = fs::symlink_metadata(&target).map_err(RootError::Io)?;
@@ -836,8 +854,8 @@ impl HeldManagedRoot {
         if !self.contained(&canonical) {
             return Err(RootError::OutsideRoot);
         }
-        let handle = open_directory_handle(&canonical)?;
-        let identity = held_directory_identity(&handle, &handle.metadata()?)?;
+        let handle = File::open(&canonical)?;
+        let identity = stable_identity(&handle.metadata()?);
         Ok(TargetHandle {
             path: canonical,
             handle,
@@ -847,11 +865,13 @@ impl HeldManagedRoot {
 }
 
 #[derive(Debug)]
+#[cfg(not(windows))]
 pub struct TargetHandle {
     path: PathBuf,
     handle: File,
     identity: StableIdentity,
 }
+#[cfg(not(windows))]
 impl TargetHandle {
     pub fn canonical_path(&self) -> &Path {
         &self.path
@@ -867,6 +887,23 @@ impl TargetHandle {
         let path = self.path;
         drop(self.handle);
         fs::remove_dir_all(path).map_err(RootError::Io)
+    }
+}
+
+#[derive(Debug)]
+#[cfg(windows)]
+pub struct TargetHandle {
+    native: windows_fs::HeldProfile,
+}
+
+#[cfg(windows)]
+impl TargetHandle {
+    pub fn canonical_path(&self) -> &Path {
+        self.native.path()
+    }
+
+    pub fn revalidate(&self) -> Result<(), RootError> {
+        Ok(self.native.verify()?)
     }
 }
 
@@ -1485,6 +1522,9 @@ pub struct RegistryRecord {
     pub project_id: String,
     pub kind: ProfileKind,
     pub target: String,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_pin: Option<WindowsDirectoryPin>,
     pub transaction_id: String,
     pub state: ProfileState,
     pub owner_instance: String,
@@ -1544,10 +1584,59 @@ impl QuarantineReason {
 #[serde(deny_unknown_fields)]
 struct RegistryDocument {
     schema: String,
-    managed_root_identity: ManagedRootIdentity,
+    managed_root_identity: DocumentRootIdentity,
     generation: u64,
     records: BTreeMap<String, RegistryRecord>,
     integrity: String,
+}
+
+#[cfg(not(windows))]
+type DocumentRootIdentity = ManagedRootIdentity;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum DocumentRootIdentity {
+    Windows(WindowsDirectoryPin),
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct WindowsDirectoryPin {
+    path: String,
+    volume_serial: u64,
+    file_id: [u8; 16],
+    creation_time: u64,
+}
+
+#[cfg(windows)]
+impl WindowsDirectoryPin {
+    fn new(path: &Path, identity: windows_fs::DirectoryIdentity) -> Result<Self, RootError> {
+        Ok(Self {
+            path: path.to_str().ok_or(RootError::Unstable)?.to_owned(),
+            volume_serial: identity.file.volume_serial_number(),
+            file_id: identity.file.file_id(),
+            creation_time: identity.creation_time,
+        })
+    }
+
+    fn from_profile(profile: &windows_fs::HeldProfile) -> Result<Self, RootError> {
+        Self::new(profile.path(), profile.identity())
+    }
+
+    fn verify(&self, observed: &Self) -> Result<(), UntrustworthyRegistryReason> {
+        if self.volume_serial != observed.volume_serial || self.file_id != observed.file_id {
+            return Err(UntrustworthyRegistryReason::ManagedRootInodeChanged);
+        }
+        if self.creation_time != observed.creation_time {
+            return Err(UntrustworthyRegistryReason::ManagedRootBirthTimeChanged);
+        }
+        if !windows_fs::same_path(&self.path, &observed.path) {
+            return Err(UntrustworthyRegistryReason::ManagedRootPathChanged);
+        }
+        Ok(())
+    }
 }
 
 /// Provenance recorded beside the registry before its root identity is changed.
@@ -1608,8 +1697,10 @@ pub enum RebindRefusal {
 /// fact-based object, and `old_identity` is either that object or, for a
 /// migration from the hash-only formula, the old digest string. Version 1
 /// lines (both identities as digest strings) remain in older files untouched.
+#[cfg(not(windows))]
 const PROFILE_ROOT_REBIND_RECORD_SCHEMA: &str = "ck-browser-profile-root-rebind/v2";
 
+#[cfg(not(windows))]
 #[derive(Serialize)]
 struct DurableRebindRecord<'a> {
     schema: &'static str,
@@ -1622,6 +1713,7 @@ struct DurableRebindRecord<'a> {
     elicited: DurableRebindElicitation<'a>,
 }
 
+#[cfg(not(windows))]
 #[derive(Serialize)]
 struct DurableRebindElicitation<'a> {
     ask_id: &'a str,
@@ -1675,6 +1767,11 @@ pub struct ProfileRegistry {
     format_floor: cerebellum_core::format_floor::FormatFloor,
 }
 
+#[cfg(windows)]
+type CreationHold = windows_fs::HeldProfile;
+#[cfg(not(windows))]
+struct CreationHold;
+
 /// Read a registry document, refusing one from a newer build by its schema
 /// before the strict parse. A newer document may carry fields this build
 /// rejects, and it must read as an unsupported schema, not as malformed.
@@ -1682,19 +1779,32 @@ fn parse_registry_document(bytes: &[u8]) -> Result<RegistryDocument, RegistryDoc
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| RegistryDocumentRefusal::Malformed)?;
     if let Some(schema) = value.get("schema").and_then(Value::as_str) {
-        if REGISTRY_FORMAT
-            .refuse_newer_tag(schema, REGISTRY_SCHEMA)
-            .is_err()
+        if is_other_platform_registry_schema(schema)
+            || REGISTRY_FORMAT
+                .refuse_newer_tag(schema, DOCUMENT_SCHEMA)
+                .is_err()
         {
             return Err(RegistryDocumentRefusal::UnsupportedSchema);
         }
     }
     let document: RegistryDocument =
         serde_json::from_value(value).map_err(|_| RegistryDocumentRefusal::Malformed)?;
-    if document.schema != REGISTRY_SCHEMA {
+    if document.schema != DOCUMENT_SCHEMA {
         return Err(RegistryDocumentRefusal::UnsupportedSchema);
     }
     Ok(document)
+}
+
+fn is_other_platform_registry_schema(schema: &str) -> bool {
+    let other = if cfg!(windows) {
+        REGISTRY_SCHEMA
+    } else {
+        WINDOWS_REGISTRY_SCHEMA
+    };
+    schema
+        .split_once('/')
+        .zip(other.split_once('/'))
+        .is_some_and(|((schema, _), (other, _))| schema == other)
 }
 
 enum RegistryDocumentRefusal {
@@ -1712,6 +1822,7 @@ fn empty_artifact_report() -> ArtifactGateReport {
     }
 }
 
+#[cfg(not(windows))]
 fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     match error {
         RootError::Io(error) => RebindRefusal::Io(error),
@@ -1723,6 +1834,7 @@ fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     }
 }
 
+#[cfg(not(windows))]
 fn rebind_registry_error(error: RegistryError) -> RebindRefusal {
     match error {
         RegistryError::Root(error) => rebind_root_refusal(error),
@@ -1766,7 +1878,14 @@ impl ProfileRegistry {
         root_path: impl AsRef<Path>,
         config: RegistryConfig,
     ) -> Result<Self, RegistryError> {
-        let root = Arc::new(HeldManagedRoot::open(root_path)?);
+        Self::from_held_root(HeldManagedRoot::open(root_path)?, config)
+    }
+
+    fn from_held_root(
+        root: HeldManagedRoot,
+        config: RegistryConfig,
+    ) -> Result<Self, RegistryError> {
+        let root = Arc::new(root);
         let gate = if config.fixture_conformance {
             artifact_value(&config.artifact_bytes)
                 .ok()
@@ -1849,11 +1968,22 @@ impl ProfileRegistry {
         }
     }
     /// The managed root's identity as the filesystem reports it now.
+    #[cfg(not(windows))]
     fn current_root_identity(&self) -> Result<RootIdentityFacts, RegistryError> {
         let metadata = self.root.handle.metadata()?;
         let facts = (self.config.root_facts)(&metadata);
         RootIdentityFacts::observe(self.root.canonical_path(), &facts)
             .map_err(RegistryError::Untrustworthy)
+    }
+
+    #[cfg(windows)]
+    fn current_root_identity(&self) -> Result<WindowsDirectoryPin, RegistryError> {
+        let identity =
+            windows_fs::directory_identity(self.root.native.file()).map_err(RootError::from)?;
+        Ok(WindowsDirectoryPin::new(
+            self.root.canonical_path(),
+            identity,
+        )?)
     }
 
     fn lock_path(&self) -> Result<PathBuf, RegistryError> {
@@ -1921,10 +2051,12 @@ impl ProfileRegistry {
         })
     }
 
+    #[cfg(not(windows))]
     fn acquire_rebind_slot_lock(&self) -> Result<RegistryLock, RebindRefusal> {
         self.acquire_slot_lock().map_err(rebind_registry_error)
     }
 
+    #[cfg(not(windows))]
     fn read_rebind_document(&self) -> Result<RegistryDocument, RebindRefusal> {
         let path = self
             .root
@@ -1955,6 +2087,7 @@ impl ProfileRegistry {
         Ok(document)
     }
 
+    #[cfg(not(windows))]
     fn unaccounted_profile_paths(
         &self,
         document: &RegistryDocument,
@@ -1993,6 +2126,7 @@ impl ProfileRegistry {
         Ok(unaccounted.into_iter().collect())
     }
 
+    #[cfg(not(windows))]
     fn inspect_rebind_locked(&self) -> Result<(RegistryDocument, RebindReport), RebindRefusal> {
         let document = self.read_rebind_document()?;
         // A stored identity in a formula newer than this build must not be
@@ -2037,6 +2171,7 @@ impl ProfileRegistry {
         Ok((document, report))
     }
 
+    #[cfg(not(windows))]
     fn write_rebind_record(
         &self,
         report: &RebindReport,
@@ -2072,6 +2207,7 @@ impl ProfileRegistry {
         file.sync_all().map_err(RebindRefusal::Io)
     }
 
+    #[cfg(not(windows))]
     fn rebind_managed_root_checked(
         &self,
         provenance: &RebindProvenance,
@@ -2090,10 +2226,25 @@ impl ProfileRegistry {
         Ok(report)
     }
 
+    #[cfg(windows)]
+    fn rebind_managed_root_checked(
+        &self,
+        _provenance: &RebindProvenance,
+        _expected: Option<&RebindReport>,
+    ) -> Result<RebindReport, RebindRefusal> {
+        // Rebinding the root alone would leave every stored profile path out of date.
+        Err(RebindRefusal::UnsupportedRegistrySchema)
+    }
+
     /// Read and validate the rebind situation without writing provenance or registry state.
     pub fn preview_rebind(&self) -> Result<RebindReport, RebindRefusal> {
-        let _lock = self.acquire_rebind_slot_lock()?;
-        self.inspect_rebind_locked().map(|(_, report)| report)
+        #[cfg(windows)]
+        return Err(RebindRefusal::UnsupportedRegistrySchema);
+        #[cfg(not(windows))]
+        {
+            let _lock = self.acquire_rebind_slot_lock()?;
+            self.inspect_rebind_locked().map(|(_, report)| report)
+        }
     }
 
     /// Re-identify a registry whose already-provenanced managed root was moved.
@@ -2141,8 +2292,16 @@ impl ProfileRegistry {
             })
         })?;
         let current = self.current_root_identity()?;
+        #[cfg(not(windows))]
         verify_root_identity(&document.managed_root_identity, &current)
             .map_err(RegistryError::Untrustworthy)?;
+        #[cfg(windows)]
+        {
+            let DocumentRootIdentity::Windows(stored) = &document.managed_root_identity;
+            stored
+                .verify(&current)
+                .map_err(RegistryError::Untrustworthy)?;
+        }
         if hex(&Sha256::digest(canonical_json(&document_payload(
             &document,
         )))) != document.integrity
@@ -2154,6 +2313,12 @@ impl ProfileRegistry {
         let mut durable_projects = BTreeSet::new();
         let mut targets = BTreeSet::new();
         for record in document.records.values() {
+            #[cfg(windows)]
+            if record.windows_pin.is_none() && record.state != ProfileState::Provisional {
+                return Err(RegistryError::Untrustworthy(
+                    UntrustworthyRegistryReason::InvalidRegistryIdentity,
+                ));
+            }
             if !targets.insert(record.target.clone()) {
                 return Err(RegistryError::Conflict);
             }
@@ -2191,8 +2356,11 @@ impl ProfileRegistry {
     /// identified, so no registry is ever minted without a checkable identity.
     fn empty_document(&self) -> Result<RegistryDocument, RegistryError> {
         Ok(RegistryDocument {
-            schema: REGISTRY_SCHEMA.to_string(),
+            schema: DOCUMENT_SCHEMA.to_string(),
+            #[cfg(not(windows))]
             managed_root_identity: ManagedRootIdentity::Facts(self.current_root_identity()?),
+            #[cfg(windows)]
+            managed_root_identity: DocumentRootIdentity::Windows(self.current_root_identity()?),
             generation: 0,
             records: BTreeMap::new(),
             integrity: String::new(),
@@ -2230,6 +2398,7 @@ impl ProfileRegistry {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     fn profile_target(&self, target: &str, create: bool) -> Result<PathBuf, RegistryError> {
         let path = Path::new(target);
         if path.is_absolute()
@@ -2245,6 +2414,56 @@ impl ProfileRegistry {
             ));
         }
         Ok(self.root.target_path(path, create)?)
+    }
+
+    #[cfg(windows)]
+    fn check_profile_pin(
+        &self,
+        record: &RegistryRecord,
+        held: &windows_fs::HeldProfile,
+    ) -> Result<(), RegistryError> {
+        let expected = record.windows_pin.as_ref().ok_or(RootError::Unstable)?;
+        expected
+            .verify(&WindowsDirectoryPin::from_profile(held)?)
+            .map_err(|_| RootError::Unstable)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn open_pinned_profile(
+        &self,
+        record: &RegistryRecord,
+        adopt: bool,
+    ) -> Result<windows_fs::HeldProfile, RegistryError> {
+        self.root.revalidate()?;
+        let target = Path::new(&record.target);
+        let held = if adopt {
+            self.root.native.open_profile(target)
+        } else {
+            self.root.native.inspect_profile(target)
+        }
+        .map_err(RootError::from)?;
+        self.check_profile_pin(record, &held)?;
+        if adopt {
+            held.protect(&self.root.native, held.identity())
+                .map_err(RootError::from)?;
+        }
+        Ok(held)
+    }
+
+    #[cfg(windows)]
+    fn create_pinned_profile(
+        &self,
+        record: &mut RegistryRecord,
+    ) -> Result<windows_fs::HeldProfile, RegistryError> {
+        self.root.revalidate()?;
+        let held = self
+            .root
+            .native
+            .create_profile(Path::new(&record.target))
+            .map_err(RootError::from)?;
+        record.windows_pin = Some(WindowsDirectoryPin::from_profile(&held)?);
+        Ok(held)
     }
 
     /// Whether the profiles directory holds anything this registry did not mint.
@@ -2339,8 +2558,19 @@ impl ProfileRegistry {
                 UntrustworthyRegistryReason::DurableDeletionState,
             ));
         }
-        let target = self.profile_target(&record.target, false)?;
-        if !target.exists() {
+        #[cfg(not(windows))]
+        let exists = self.profile_target(&record.target, false)?.exists();
+        #[cfg(windows)]
+        let exists = match self.open_pinned_profile(record, false) {
+            Ok(_) => true,
+            Err(RegistryError::Root(RootError::Io(error)))
+                if error.kind() == io::ErrorKind::NotFound =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if !exists {
             return Ok(DurableResolution::Untrustworthy(
                 UntrustworthyRegistryReason::RecordTargetMissing,
             ));
@@ -2351,7 +2581,7 @@ impl ProfileRegistry {
     fn create_durable_record(
         &self,
         context: &StampedBindContext,
-    ) -> Result<RegistryRecord, RegistryError> {
+    ) -> Result<(RegistryRecord, CreationHold), RegistryError> {
         let _lock = self.acquire_slot_lock()?;
         match self.resolve_without_lock(context.agent_project_id())? {
             DurableResolution::AffirmativeAbsence => {}
@@ -2372,6 +2602,8 @@ impl ProfileRegistry {
             project_id: context.agent_project_id().to_string(),
             kind: ProfileKind::Durable,
             target: target.clone(),
+            #[cfg(windows)]
+            windows_pin: None,
             transaction_id,
             state: ProfileState::Provisional,
             owner_instance: self.instance_id.clone(),
@@ -2396,8 +2628,13 @@ impl ProfileRegistry {
             .insert(context.agent_project_id().to_string(), record.clone());
         document.generation = document.generation.saturating_add(1);
         self.write_document(document)?;
-        let target_path = self.profile_target(&target, true)?;
-        fs::create_dir(&target_path)?;
+        #[cfg(not(windows))]
+        let held = {
+            fs::create_dir(self.profile_target(&target, true)?)?;
+            CreationHold
+        };
+        #[cfg(windows)]
+        let held = self.create_pinned_profile(&mut record)?;
         record.state = ProfileState::Available;
         record.seal_state = SealState::Available;
         record.generation = 2;
@@ -2410,7 +2647,7 @@ impl ProfileRegistry {
             .insert(context.agent_project_id().to_string(), record.clone());
         document.generation = document.generation.saturating_add(1);
         self.write_document(document)?;
-        Ok(record)
+        Ok((record, held))
     }
 
     fn resolve_without_lock(&self, project_id: &str) -> Result<DurableResolution, RegistryError> {
@@ -2473,6 +2710,7 @@ impl ProfileRegistry {
         // the uuid was accepted — and every agent after it fail with a conflict
         // against a directory that does not exist. One browser profile per
         // machine, which is the opposite of what per-agent profiles are for.
+        #[cfg(not(windows))]
         match self.profile_target(&format!("profiles/{uuid}"), false) {
             Ok(path) if path.exists() => return Err(RegistryError::Conflict),
             // An unresolvable path is not a collision: nothing occupies it.
@@ -2825,16 +3063,19 @@ pub enum ReleaseResult {
     Closed(ProfileOutcome),
 }
 
+#[cfg(not(windows))]
 struct AttachmentLiveness(
     std::sync::Arc<dyn crate::profile_custody::SupervisorLivenessProbe + Send + Sync>,
 );
 
+#[cfg(not(windows))]
 impl fmt::Debug for AttachmentLiveness {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("AttachmentLiveness")
     }
 }
 
+#[cfg(not(windows))]
 impl Default for AttachmentLiveness {
     fn default() -> Self {
         Self(std::sync::Arc::new(
@@ -2848,8 +3089,11 @@ impl Default for AttachmentLiveness {
 /// only opaque handles across that boundary.
 #[derive(Debug)]
 pub struct ProfileLifecycle {
+    #[cfg(not(windows))]
     attachment_liveness: AttachmentLiveness,
     registry: ProfileRegistry,
+    #[cfg(windows)]
+    held_profiles: HashMap<String, windows_fs::HeldProfile>,
     namespace: u64,
     prepared: HashMap<u64, PreparedState>,
     opened: HashMap<u64, OpenedState>,
@@ -2870,10 +3114,25 @@ impl ProfileLifecycle {
         config: RegistryConfig,
     ) -> Result<Self, RegistryError> {
         let registry = ProfileRegistry::open_with_config(root, config)?;
+        Self::from_registry(registry)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_root(
+        root: HeldManagedRoot,
+        config: RegistryConfig,
+    ) -> Result<Self, RegistryError> {
+        Self::from_registry(ProfileRegistry::from_held_root(root, config)?)
+    }
+
+    fn from_registry(registry: ProfileRegistry) -> Result<Self, RegistryError> {
         let namespace = handle_namespace(registry.root());
         let mut lifecycle = Self {
+            #[cfg(not(windows))]
             attachment_liveness: AttachmentLiveness::default(),
             registry,
+            #[cfg(windows)]
+            held_profiles: HashMap::new(),
             namespace,
             prepared: HashMap::new(),
             opened: HashMap::new(),
@@ -2903,8 +3162,11 @@ impl ProfileLifecycle {
         let registry = ProfileRegistry::disabled(root, RegistryConfig::default())?;
         let namespace = handle_namespace(registry.root());
         Ok(Self {
+            #[cfg(not(windows))]
             attachment_liveness: AttachmentLiveness::default(),
             registry,
+            #[cfg(windows)]
+            held_profiles: HashMap::new(),
             namespace,
             prepared: HashMap::new(),
             opened: HashMap::new(),
@@ -3062,7 +3324,11 @@ impl ProfileLifecycle {
             }),
             ProfileDisposition::Disposable => {
                 let uuid = match self.create_disposable(context) {
-                    Ok(uuid) => uuid,
+                    Ok((uuid, _held)) => {
+                        #[cfg(windows)]
+                        self.held_profiles.insert(uuid.clone(), _held);
+                        uuid
+                    }
                     Err(_) => {
                         return self.closed_storage(
                             FailureOrigin::RegistryOrStorage,
@@ -3165,7 +3431,7 @@ impl ProfileLifecycle {
             }
         };
         let mut freshly_created = false;
-        let mut record = match resolution {
+        let (mut record, _created_hold) = match resolution {
             DurableResolution::Untrustworthy(reason) => return self.closed_untrusted_root(reason),
             DurableResolution::Unavailable => {
                 return self.closed_storage(
@@ -3187,9 +3453,9 @@ impl ProfileLifecycle {
                     });
                 }
                 match self.registry.create_durable_record(context) {
-                    Ok(record) => {
+                    Ok((record, held)) => {
                         freshly_created = true;
-                        record
+                        (record, Some(held))
                     }
                     Err(RegistryError::Untrustworthy(reason)) => {
                         return self.closed_untrusted_root(reason)
@@ -3202,7 +3468,7 @@ impl ProfileLifecycle {
                     }
                 }
             }
-            DurableResolution::TrustworthyExisting(record) => record,
+            DurableResolution::TrustworthyExisting(record) => (record, None),
         };
         // Grant verification must succeed before the profile's owner-specific
         // authority data is exposed. An unavailable adapter has already caused
@@ -3250,6 +3516,21 @@ impl ProfileLifecycle {
                 "profile_durable_state_invalid",
             );
         }
+        #[cfg(windows)]
+        {
+            let held = match _created_hold
+                .map_or_else(|| self.registry.open_pinned_profile(&record, true), Ok)
+            {
+                Ok(held) => held,
+                Err(_) => {
+                    return self.closed_storage(
+                        FailureOrigin::RegistryOrStorage,
+                        "profile_preparation_directory_unavailable",
+                    )
+                }
+            };
+            self.held_profiles.insert(record.profile_uuid.clone(), held);
+        }
         let id = self.next();
         self.prepared.insert(
             id,
@@ -3273,10 +3554,14 @@ impl ProfileLifecycle {
         })
     }
 
-    fn create_disposable(&self, context: &StampedBindContext) -> Result<String, RegistryError> {
+    fn create_disposable(
+        &self,
+        context: &StampedBindContext,
+    ) -> Result<(String, CreationHold), RegistryError> {
         let uuid = self.registry.new_uuid(context, ProfileKind::Disposable)?;
         let target = format!("profiles/{uuid}");
         let _lock = self.registry.acquire_slot_lock()?;
+        #[cfg(not(windows))]
         if self.registry.profile_target(&target, false).is_ok() {
             return Err(RegistryError::Conflict);
         }
@@ -3284,6 +3569,8 @@ impl ProfileLifecycle {
             project_id: context.agent_project_id().to_string(),
             kind: ProfileKind::Disposable,
             target: target.clone(),
+            #[cfg(windows)]
+            windows_pin: None,
             transaction_id: self.registry.new_id("tx", context.conversation_key()),
             state: ProfileState::Provisional,
             owner_instance: self.registry.instance_id.clone(),
@@ -3311,8 +3598,13 @@ impl ProfileLifecycle {
             .insert(record.transaction_id.clone(), record.clone());
         document.generation = document.generation.saturating_add(1);
         self.registry.write_document(document)?;
-        let target_path = self.registry.profile_target(&target, true)?;
-        fs::create_dir(&target_path)?;
+        #[cfg(not(windows))]
+        let held = {
+            fs::create_dir(self.registry.profile_target(&target, true)?)?;
+            CreationHold
+        };
+        #[cfg(windows)]
+        let held = self.registry.create_pinned_profile(&mut record)?;
         record.state = ProfileState::Available;
         record.generation = 2;
         record.integrity = record_integrity(&record);
@@ -3327,7 +3619,23 @@ impl ProfileLifecycle {
             .insert(record.transaction_id.clone(), record);
         document.generation = document.generation.saturating_add(1);
         self.registry.write_document(document)?;
-        Ok(uuid)
+        Ok((uuid, held))
+    }
+
+    fn attempt_directory(&self, record: &RegistryRecord) -> Result<PathBuf, RegistryError> {
+        #[cfg(not(windows))]
+        return self.registry.profile_target(&record.target, false);
+        #[cfg(windows)]
+        {
+            self.registry.root.revalidate()?;
+            let held = self
+                .held_profiles
+                .get(&record.profile_uuid)
+                .ok_or(RootError::Unstable)?;
+            self.registry.check_profile_pin(record, held)?;
+            held.verify().map_err(RootError::from)?;
+            Ok(held.path().to_owned())
+        }
     }
 
     /// Return the disposition and canonical directory selected for this opaque
@@ -3359,13 +3667,12 @@ impl ProfileLifecycle {
                 origin: FailureOrigin::RegistryOrStorage,
             }
         })?;
-        let directory = self
-            .registry
-            .profile_target(&record.target, false)
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_preparation_directory_unavailable",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
+        let directory =
+            self.attempt_directory(&record)
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_preparation_directory_unavailable",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
         Ok(PreparedProfileAttempt {
             disposition: match record.kind {
                 ProfileKind::Durable => ProfileDisposition::Durable,
@@ -3481,6 +3788,11 @@ impl ProfileLifecycle {
             }
             PreparedKind::Reuse | PreparedKind::Creating(ProfileKind::Durable) => Ok(()),
         };
+        #[cfg(windows)]
+        if result.is_ok() && state.kind == PreparedKind::Creating(ProfileKind::Durable) {
+            self.held_profiles
+                .remove(state.profile_uuid.as_deref().expect("durable profile"));
+        }
         match result {
             Ok(()) => AbortResult::Aborted(signal),
             Err(error) => AbortResult::Closed(error),
@@ -3541,6 +3853,12 @@ impl ProfileLifecycle {
         };
         match result {
             Ok(()) => {
+                #[cfg(windows)]
+                if let (PreparedKind::Creating(ProfileKind::Durable), Some(uuid)) =
+                    (state.kind, &state.profile_uuid)
+                {
+                    self.held_profiles.remove(uuid);
+                }
                 self.abort_signals.push(signal.clone());
                 self.prepared
                     .get_mut(&prepared.id)
@@ -3573,34 +3891,43 @@ impl ProfileLifecycle {
                 origin: FailureOrigin::RegistryOrStorage,
             }
         })?;
-        if self.registry.config.deletion_failure_after_start {
-            self.deletion_excluded.insert(uuid.clone());
-            let _ = self.registry.mark_deletion_failed(&record);
-            return Err(ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_rollback_deletion_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            });
+        #[cfg(windows)]
+        return self.delete_disposable_with_proof(
+            uuid,
+            LivenessObservation::all_absent(record.generation, record.generation),
+            DeletionFence::held(record.generation),
+        );
+        #[cfg(not(windows))]
+        {
+            if self.registry.config.deletion_failure_after_start {
+                self.deletion_excluded.insert(uuid.clone());
+                let _ = self.registry.mark_deletion_failed(&record);
+                return Err(ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_rollback_deletion_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                });
+            }
+            let handle = self
+                .registry
+                .root
+                .open_target(Path::new(&record.target))
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_rollback_directory_unavailable",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
+            handle
+                .remove_recursive()
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_rollback_directory_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
+            self.registry
+                .remove_record(&record.transaction_id)
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_rollback_record_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })
         }
-        let handle = self
-            .registry
-            .root
-            .open_target(Path::new(&record.target))
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_rollback_directory_unavailable",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        handle
-            .remove_recursive()
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_rollback_directory_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        self.registry
-            .remove_record(&record.transaction_id)
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_rollback_record_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })
     }
 
     fn remove_prepared_durable(&self, state: &PreparedState) -> Result<(), ProfileOutcome> {
@@ -3846,13 +4173,12 @@ impl ProfileLifecycle {
                 reason_code: "profile_opened_record_unavailable",
                 origin: FailureOrigin::RegistryOrStorage,
             })?;
-        let directory = self
-            .registry
-            .profile_target(&record.target, false)
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_opened_directory_unavailable",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
+        let directory =
+            self.attempt_directory(&record)
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_opened_directory_unavailable",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
         Ok(PreparedProfileAttempt {
             disposition: match state.kind {
                 ProfileKind::Durable => ProfileDisposition::Durable,
@@ -3947,6 +4273,8 @@ impl ProfileLifecycle {
         };
         match outcome {
             Ok(()) => {
+                #[cfg(windows)]
+                self.held_profiles.remove(&state.profile_uuid);
                 self.sessions.remove(&state.conversation_key);
                 self.set_open_snapshot(&state.conversation_key, None, None);
                 self.opened
@@ -3993,6 +4321,8 @@ impl ProfileLifecycle {
             }
         };
         if outcome.is_ok() {
+            #[cfg(windows)]
+            self.held_profiles.remove(&state.profile_uuid);
             self.sessions.remove(&state.conversation_key);
             self.set_open_snapshot(&state.conversation_key, None, None);
         } else {
@@ -4033,38 +4363,43 @@ impl ProfileLifecycle {
                 origin: FailureOrigin::RegistryOrStorage,
             });
         }
-        let handle = self
-            .registry
-            .root
-            .open_target(Path::new(&record.target))
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_release_directory_unavailable",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        if self.registry.config.deletion_failure_after_start {
-            self.registry
-                .mark_deletion_failed_locked(&record)
+        #[cfg(windows)]
+        return self.remove_windows_disposable_locked(&record);
+        #[cfg(not(windows))]
+        {
+            let handle = self
+                .registry
+                .root
+                .open_target(Path::new(&record.target))
                 .map_err(|_| ProfileOutcome::StorageUnavailable {
-                    reason_code: "profile_disposable_release_deletion_mark_failed",
+                    reason_code: "profile_disposable_release_directory_unavailable",
                     origin: FailureOrigin::RegistryOrStorage,
                 })?;
-            return Err(ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_release_deletion_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            });
+            if self.registry.config.deletion_failure_after_start {
+                self.registry
+                    .mark_deletion_failed_locked(&record)
+                    .map_err(|_| ProfileOutcome::StorageUnavailable {
+                        reason_code: "profile_disposable_release_deletion_mark_failed",
+                        origin: FailureOrigin::RegistryOrStorage,
+                    })?;
+                return Err(ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_release_deletion_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                });
+            }
+            handle
+                .remove_recursive()
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_release_directory_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
+            self.registry
+                .remove_record_locked(&record.transaction_id)
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_release_record_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })
         }
-        handle
-            .remove_recursive()
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_release_directory_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        self.registry
-            .remove_record_locked(&record.transaction_id)
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_release_record_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })
     }
 
     fn release_durable(&self, state: &OpenedState) -> Result<(), ProfileOutcome> {
@@ -4117,39 +4452,77 @@ impl ProfileLifecycle {
                     reason_code: "profile_disposable_delete_lock_unavailable",
                     origin: FailureOrigin::RegistryOrStorage,
                 })?;
-        let handle = self
-            .registry
-            .root
-            .open_target(Path::new(&record.target))
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_delete_directory_unavailable",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        if self.registry.config.deletion_failure_after_start {
-            self.deletion_excluded.insert(profile_uuid.to_string());
-            self.registry
-                .mark_deletion_failed_locked(&record)
+        #[cfg(windows)]
+        return self.remove_windows_disposable_locked(&record);
+        #[cfg(not(windows))]
+        {
+            let handle = self
+                .registry
+                .root
+                .open_target(Path::new(&record.target))
                 .map_err(|_| ProfileOutcome::StorageUnavailable {
-                    reason_code: "profile_disposable_delete_deletion_mark_failed",
+                    reason_code: "profile_disposable_delete_directory_unavailable",
                     origin: FailureOrigin::RegistryOrStorage,
                 })?;
-            return Err(ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            });
+            if self.registry.config.deletion_failure_after_start {
+                self.deletion_excluded.insert(profile_uuid.to_string());
+                self.registry
+                    .mark_deletion_failed_locked(&record)
+                    .map_err(|_| ProfileOutcome::StorageUnavailable {
+                        reason_code: "profile_disposable_delete_deletion_mark_failed",
+                        origin: FailureOrigin::RegistryOrStorage,
+                    })?;
+                return Err(ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                });
+            }
+            handle
+                .remove_recursive()
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_delete_directory_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })?;
+            self.registry
+                .remove_record_locked(&record.transaction_id)
+                .map_err(|_| ProfileOutcome::StorageUnavailable {
+                    reason_code: "profile_disposable_delete_record_delete_failed",
+                    origin: FailureOrigin::RegistryOrStorage,
+                })
         }
-        handle
-            .remove_recursive()
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_delete_directory_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })?;
-        self.registry
-            .remove_record_locked(&record.transaction_id)
-            .map_err(|_| ProfileOutcome::StorageUnavailable {
-                reason_code: "profile_disposable_delete_record_delete_failed",
-                origin: FailureOrigin::RegistryOrStorage,
-            })
+    }
+
+    #[cfg(windows)]
+    fn remove_windows_disposable_locked(
+        &mut self,
+        record: &RegistryRecord,
+    ) -> Result<(), ProfileOutcome> {
+        let failure = |reason_code| ProfileOutcome::StorageUnavailable {
+            reason_code,
+            origin: FailureOrigin::RegistryOrStorage,
+        };
+        let mut remove = || -> Result<(), RegistryError> {
+            if self.registry.config.deletion_failure_after_start {
+                return Err(RegistryError::InvalidTransition);
+            }
+            self.registry.root.revalidate()?;
+            let held = match self.held_profiles.remove(&record.profile_uuid) {
+                Some(held) => held,
+                None => self.registry.open_pinned_profile(record, true)?,
+            };
+            self.registry.check_profile_pin(record, &held)?;
+            held.remove_tree(&self.registry.root.native)
+                .map_err(RootError::from)?;
+            self.registry.remove_record_locked(&record.transaction_id)
+        };
+        if remove().is_err() {
+            self.deletion_excluded.insert(record.profile_uuid.clone());
+            self.registry
+                .mark_deletion_failed_locked(record)
+                .map_err(|_| failure("profile_disposable_release_deletion_mark_failed"))?;
+            return Err(failure("profile_disposable_release_deletion_failed"));
+        }
+        Ok(())
     }
 
     pub fn recover_startup(&mut self) -> Result<usize, RegistryError> {
@@ -4160,11 +4533,15 @@ impl ProfileLifecycle {
         let Some(document) = self.registry.read_document()? else {
             return Ok(0);
         };
+        #[cfg(not(windows))]
         let mut recovered = 0;
+        #[cfg(windows)]
+        let recovered = 0;
         for record in document.records.values() {
             if record.state == ProfileState::DeletionFailed || record.deletion_pending {
                 self.deletion_excluded.insert(record.profile_uuid.clone());
             }
+            #[cfg(not(windows))]
             if record.state == ProfileState::Attached && record.process.is_none() {
                 self.registry.mark_unavailable(record)?;
                 self.deletion_excluded.insert(record.profile_uuid.clone());
@@ -4186,53 +4563,63 @@ impl ProfileLifecycle {
         &self,
         original: &RegistryRecord,
     ) -> Result<Option<RegistryRecord>, RegistryError> {
-        use crate::profile_custody::{
-            current_supervisor_generation, recorded_profile_supervisor, SupervisorLiveness,
-        };
-        let _slot = self.registry.acquire_slot_lock()?;
-        let Some(document) = self.registry.read_document()? else {
-            return Ok(None);
-        };
-        let Some((key, record)) = document
-            .records
-            .iter()
-            .find(|(_, record)| record.profile_uuid == original.profile_uuid)
-        else {
-            return Ok(None);
-        };
-        if record.state != ProfileState::Attached
-            || record.process != original.process
-            || record.attachment_id != original.attachment_id
-            || record.generation != original.generation
+        #[cfg(windows)]
         {
-            return Ok(None);
+            // A dead Windows supervisor does not show whether a child was
+            // created or resumed. Only the launch journal can clear the attachment.
+            let _ = original;
+            Ok(None)
         }
-        let Some(process) = &record.process else {
-            return Ok(None);
-        };
-        let directory = self.registry.profile_target(&record.target, false)?;
-        let Ok(Some(owner)) = recorded_profile_supervisor(
-            self.registry.root().canonical_path(),
-            &directory,
-            process.pid,
-        ) else {
-            return Ok(None);
-        };
-        let Ok(current) = current_supervisor_generation() else {
-            return Ok(None);
-        };
-        if owner == current
-            || self.attachment_liveness.0.observe(owner) != SupervisorLiveness::NotLive
+        #[cfg(not(windows))]
         {
-            return Ok(None);
+            use crate::profile_custody::{
+                current_supervisor_generation, recorded_profile_supervisor, SupervisorLiveness,
+            };
+            let _slot = self.registry.acquire_slot_lock()?;
+            let Some(document) = self.registry.read_document()? else {
+                return Ok(None);
+            };
+            let Some((key, record)) = document
+                .records
+                .iter()
+                .find(|(_, record)| record.profile_uuid == original.profile_uuid)
+            else {
+                return Ok(None);
+            };
+            if record.state != ProfileState::Attached
+                || record.process != original.process
+                || record.attachment_id != original.attachment_id
+                || record.generation != original.generation
+            {
+                return Ok(None);
+            }
+            let Some(process) = &record.process else {
+                return Ok(None);
+            };
+            let directory = self.registry.profile_target(&record.target, false)?;
+            let Ok(Some(owner)) = recorded_profile_supervisor(
+                self.registry.root().canonical_path(),
+                &directory,
+                process.pid,
+            ) else {
+                return Ok(None);
+            };
+            let Ok(current) = current_supervisor_generation() else {
+                return Ok(None);
+            };
+            if owner == current
+                || self.attachment_liveness.0.observe(owner) != SupervisorLiveness::NotLive
+            {
+                return Ok(None);
+            }
+            self.registry
+                .update_record_by_key_locked(key, |record| {
+                    release_attachment(record);
+                    record.deletion_pending = record.kind == ProfileKind::Disposable;
+                    Ok(())
+                })
+                .map(Some)
         }
-        self.registry
-            .update_record_by_key_locked(key, |record| {
-                release_attachment(record);
-                record.deletion_pending = record.kind == ProfileKind::Disposable;
-                Ok(())
-            })
-            .map(Some)
     }
 }
 
@@ -4286,6 +4673,7 @@ impl ProfileRegistry {
         document.generation = document.generation.saturating_add(1);
         self.write_document(document)
     }
+    #[cfg(not(windows))]
     fn mark_deletion_failed(&self, original: &RegistryRecord) -> Result<(), RegistryError> {
         let _lock = self.acquire_slot_lock()?;
         self.mark_deletion_failed_locked(original)
@@ -4303,6 +4691,7 @@ impl ProfileRegistry {
         })
         .map(|_| ())
     }
+    #[cfg(not(windows))]
     fn mark_unavailable(&self, original: &RegistryRecord) -> Result<(), RegistryError> {
         self.update_record_by_key(&original.transaction_id, |record| {
             record.state = ProfileState::Unavailable;
@@ -4311,6 +4700,7 @@ impl ProfileRegistry {
         })
         .map(|_| ())
     }
+    #[cfg(not(windows))]
     fn update_record_by_key<F>(&self, key: &str, update: F) -> Result<RegistryRecord, RegistryError>
     where
         F: FnMut(&mut RegistryRecord) -> Result<(), RegistryError>,

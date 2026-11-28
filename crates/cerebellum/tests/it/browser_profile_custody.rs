@@ -770,7 +770,11 @@ fn assert_cleanup_journal_failure(
         service.rollback_prepared(held),
         Err(BrowserLaunchOutcome::CleanupFailure { stage })
     );
-    assert!(directory.is_dir());
+    // Windows disposes before holder release; Unix still releases first.
+    assert_eq!(
+        directory.is_dir(),
+        !cfg!(windows) || event != ProfileCustodyEventKind::HolderRelease
+    );
     assert_eq!(profile_lock_paths(root.path()).len(), 1);
 }
 
@@ -790,6 +794,65 @@ fn holder_release_journal_failure_prevents_lock_release() {
         ProfileCustodyEventKind::HolderRelease,
         LaunchCleanupStage::CustodyRelease,
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rollback_keeps_the_holder_when_disposal_fails() {
+    use cerebellum::profile_custody::FilesystemProfileCustodyJournal;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TestRoot::new("windows-keeps-holder-on-delete-failure");
+    let supervisor = generation(95, 9500);
+    let mut lifecycle = ProfileLifecycle::open(root.path()).unwrap();
+    let mut locks = ProfileCustodyLocks::open(
+        root.path(),
+        supervisor,
+        FilesystemProfileCustodyJournal::open(root.path()).unwrap(),
+        GenerationProbe { live: supervisor },
+    )
+    .unwrap();
+    let (invocation, reservation, _) = tokens("blocked-disposal");
+    let holder = locks.mint_holder().unwrap();
+    let mut service = ProfileBoundLaunch::new(&mut lifecycle, &mut locks);
+    let held = service
+        .acquire_and_prepare(
+            ProfileCustodyKey::disposable("project-1", "conversation", &holder),
+            &invocation,
+            &reservation,
+            &context("subagent", "disposable", "conversation"),
+        )
+        .unwrap();
+    let directory = held.attempt().directory().to_owned();
+    let marker = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(directory.join("undeletable-during-cleanup"))
+        .unwrap();
+    assert_eq!(
+        service.rollback_prepared(held),
+        Err(BrowserLaunchOutcome::CleanupFailure {
+            stage: LaunchCleanupStage::DisposableDelete,
+        })
+    );
+    assert_eq!(
+        profile_lock_paths(root.path()).len(),
+        1,
+        "the holder must survive failed disposal"
+    );
+    let document: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.path().join(".ck-browser-profile-registry-v1.json")).unwrap(),
+    )
+    .unwrap();
+    let record = document["records"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(record["state"], "deletion_failed");
+    drop(marker);
 }
 
 #[test]

@@ -1,8 +1,10 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 #[cfg(not(windows))]
+use std::io::BufRead;
+#[cfg(not(windows))]
 use std::io::Read;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -203,6 +205,9 @@ pub struct ProfileCustodyLockRecord {
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation_unit: Option<crate::browser_launch::GenerationUnit>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stale_break_basis: Option<crate::browser_launch::WindowsRecoveryBasis>,
     profile_directory: Option<PathBuf>,
 }
 
@@ -216,6 +221,8 @@ impl ProfileCustodyLockRecord {
             supervisor_boot_id: supervisor.boot_id,
             #[cfg(windows)]
             generation_unit: supervisor.generation_unit,
+            #[cfg(windows)]
+            stale_break_basis: None,
             profile_directory: None,
         }
     }
@@ -603,6 +610,7 @@ pub struct FilesystemProfileCustodyJournal {
 /// released or stale-broken. The custody journal records the supervisor's pid
 /// and kernel start time; the registry's attachment counter cannot distinguish
 /// two processes that reuse the same pid.
+#[cfg(not(windows))]
 pub(crate) fn recorded_profile_supervisor(
     root: &Path,
     directory: &Path,
@@ -716,6 +724,8 @@ impl From<io::Error> for ProfileCustodyLockError {
 /// processes respectively.
 pub struct ProfileCustodyLocks<J, P> {
     root: PathBuf,
+    #[cfg(windows)]
+    _held_root: cerebellum_windows::profile_fs::HeldRoot,
     supervisor: SupervisorGeneration,
     journal: J,
     liveness: P,
@@ -734,6 +744,9 @@ where
         liveness: P,
     ) -> Result<Self, ProfileCustodyLockError> {
         let root = managed_root.as_ref().join(LOCK_DIRECTORY);
+        #[cfg(windows)]
+        let held_root = open_windows_custody_root(&root)?;
+        #[cfg(not(windows))]
         cerebellum_core::private_fs::create_dir_all(&root)?;
         let coordination_path = root.join(COORDINATION_FILE);
         cerebellum_core::private_fs::open_lock(&coordination_path)?;
@@ -742,6 +755,8 @@ where
         let floor = FormatFloor::governing(&root);
         Ok(Self {
             root,
+            #[cfg(windows)]
+            _held_root: held_root,
             supervisor,
             journal,
             liveness,
@@ -777,6 +792,47 @@ where
         key: ProfileCustodyKey,
         holder_id: HolderId,
     ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+        self.acquire_with_probe(
+            key,
+            holder_id,
+            #[cfg(windows)]
+            |_| Ok(None),
+        )
+    }
+
+    /// Acquire with a fresh read of the launch journal under custody coordination.
+    /// An unreadable journal cannot establish that no attempt names the holder.
+    #[cfg(windows)]
+    pub fn acquire_windows<S: cerebellum_core::journal::JournalStorage>(
+        &mut self,
+        key: ProfileCustodyKey,
+        holder_id: HolderId,
+        open_journal: impl FnOnce() -> Result<
+            crate::browser_launch::DurableLaunchJournal<S>,
+            cerebellum_core::journal::BindingError,
+        >,
+    ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+        self.acquire_with_probe(key, holder_id, |installed| {
+            crate::browser_launch::windows_recovery::no_intent_basis(
+                open_journal,
+                &installed.holder_id,
+                installed.supervisor(),
+            )
+            .map_err(|_| ProfileCustodyLockError::SupervisorLivenessUnavailable)
+        })
+    }
+
+    fn acquire_with_probe(
+        &mut self,
+        key: ProfileCustodyKey,
+        holder_id: HolderId,
+        #[cfg(windows)] prove: impl FnOnce(
+            &ProfileCustodyLockRecord,
+        ) -> Result<
+            Option<crate::browser_launch::WindowsRecoveryBasis>,
+            ProfileCustodyLockError,
+        >,
+    ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
         self.raise_format_floor()?;
         let lock_path = self.root.join(key.filename());
         let stale = if let Some(installed) = read_record_if_present(&lock_path)? {
@@ -793,7 +849,7 @@ where
                 // browser is gone. The journal-aware path must supply a basis.
                 #[cfg(windows)]
                 SupervisorLiveness::NotLive if installed.generation_unit.is_some() => {
-                    return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
+                    Some(installed)
                 }
                 SupervisorLiveness::NotLive => {
                     let event = ProfileCustodyEvent::new(
@@ -830,6 +886,27 @@ where
         };
 
         let record = ProfileCustodyLockRecord::new(holder_id.clone(), self.supervisor);
+        #[cfg(windows)]
+        let record = {
+            let mut record = record;
+            if let Some(installed) = break_current
+                .as_ref()
+                .filter(|r| r.generation_unit.is_some())
+            {
+                let basis = prove(installed)?
+                    .ok_or(ProfileCustodyLockError::SupervisorLivenessUnavailable)?;
+                let reason = serde_json::to_value(basis).map_err(io::Error::other)?;
+                self.journal
+                    .record(&ProfileCustodyEvent::new(
+                        ProfileCustodyEventKind::StaleBreak,
+                        installed,
+                        reason.as_str().map(str::to_owned),
+                    ))
+                    .map_err(ProfileCustodyLockError::Journal)?;
+                record.stale_break_basis = Some(basis);
+            }
+            record
+        };
         self.journal
             .record(&ProfileCustodyEvent::new(
                 ProfileCustodyEventKind::HolderAcquire,
@@ -837,11 +914,21 @@ where
                 None,
             ))
             .map_err(ProfileCustodyLockError::Journal)?;
+        #[cfg(not(windows))]
         if break_current.is_some() {
             fs::remove_file(&lock_path)?;
             sync_directory(&self.root)?;
         }
-        match install_record(&self.root, &lock_path, &record) {
+        #[cfg(windows)]
+        let replaced = break_current.is_some();
+        #[cfg(not(windows))]
+        let replaced = false;
+        let publication = if replaced {
+            replace_record(&self.root, &lock_path, &record)
+        } else {
+            install_record(&self.root, &lock_path, &record)
+        };
+        match publication {
             Ok(()) => {
                 super::lease_acquired(holder_id.as_str());
                 drop(coordination);
@@ -961,6 +1048,7 @@ where
             ))
             .map_err(ProfileCustodyLockError::Journal)?;
         fs::remove_file(path)?;
+        #[cfg(not(windows))]
         sync_directory(&self.root)?;
         super::lease_released(claim.holder_id.as_str());
         Ok(ProfileCustodyRelease::Released)
@@ -1003,9 +1091,20 @@ impl ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLivene
     ) -> Result<Self, ProfileCustodyLockError> {
         let supervisor = current_supervisor_generation()?;
         let journal_root = managed_root.as_ref().join(LOCK_DIRECTORY);
+        #[cfg(windows)]
+        let _held = open_windows_custody_root(&journal_root)?;
         let journal = FilesystemProfileCustodyJournal::open(&journal_root)?;
         Self::open(managed_root, supervisor, journal, KernelSupervisorLiveness)
     }
+}
+
+#[cfg(windows)]
+fn open_windows_custody_root(path: &Path) -> io::Result<cerebellum_windows::profile_fs::HeldRoot> {
+    use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
+    HeldRoot::open(path, true).map_err(|error| match error {
+        OpenError::Io(error) => error,
+        other => io::Error::other(format!("custody root refused: {other:?}")),
+    })
 }
 
 fn require_exact_holder(
@@ -1049,6 +1148,14 @@ fn decode_record(bytes: &[u8]) -> Result<ProfileCustodyLockRecord, ProfileCustod
     }
     let record: ProfileCustodyLockRecord =
         serde_json::from_value(value).map_err(|_| ProfileCustodyLockError::InvalidRecord)?;
+    #[cfg(windows)]
+    if record.stale_break_basis.is_some_and(|basis| {
+        basis != crate::browser_launch::WindowsRecoveryBasis::NoIntentHolderGone
+            || record.supervisor().windows_filetime().is_none()
+            || record.format_version != LOCK_FORMAT_VERSION
+    }) {
+        return Err(ProfileCustodyLockError::InvalidRecord);
+    }
     // A version-1 record predates the boot ID, so one claiming a boot ID would
     // pair a boot with a start time in epoch microseconds.
     let version_known = match record.format_version.as_str() {
@@ -1072,15 +1179,20 @@ fn install_record(
     record: &ProfileCustodyLockRecord,
 ) -> io::Result<()> {
     let temporary = root.join(format!(".install-{}.tmp", record.holder_id.as_str()));
-    let result = (|| {
-        let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
-        file.sync_all()?;
-        fs::hard_link(&temporary, destination)?;
-        sync_directory(root)
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
+    #[cfg(windows)]
+    return publish_windows_record(&temporary, destination, record, false);
+    #[cfg(not(windows))]
+    {
+        let result = (|| {
+            let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
+            serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
+            file.sync_all()?;
+            fs::hard_link(&temporary, destination)?;
+            sync_directory(root)
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
 }
 
 fn replace_record(
@@ -1089,11 +1201,16 @@ fn replace_record(
     record: &ProfileCustodyLockRecord,
 ) -> io::Result<()> {
     let temporary = root.join(format!(".replace-{}.tmp", record.holder_id.as_str()));
-    let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-    serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
-    file.sync_all()?;
-    fs::rename(&temporary, destination)?;
-    sync_directory(root)
+    #[cfg(windows)]
+    return publish_windows_record(&temporary, destination, record, true);
+    #[cfg(not(windows))]
+    {
+        let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
+        serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;
+        file.sync_all()?;
+        fs::rename(&temporary, destination)?;
+        sync_directory(root)
+    }
 }
 
 #[cfg(not(windows))]
@@ -1102,10 +1219,34 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn sync_directory(_path: &Path) -> io::Result<()> {
-    // The custody record is flushed before the rename. Windows cannot flush
-    // its parent directory through std::fs::File.
-    Ok(())
+fn publish_windows_record(
+    temporary: &Path,
+    destination: &Path,
+    record: &ProfileCustodyLockRecord,
+    replace: bool,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    let result =
+        cerebellum_windows::profile_fs::publish_record(temporary, destination, &bytes, replace);
+    #[cfg(test)]
+    let result = result.and_then(|()| {
+        if FAIL_AFTER_PUBLICATION.replace(false) {
+            Err(io::Error::other("injected error after publication"))
+        } else {
+            Ok(())
+        }
+    });
+    // An error can be reported after the rename. Under the coordination lock,
+    // only this exact record can prove that this writer's publication won.
+    match result {
+        Err(_) if read_record(destination).is_ok_and(|installed| installed == *record) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static FAIL_AFTER_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1193,3 +1334,6 @@ mod journal_tests {
         );
     }
 }
+
+#[cfg(all(windows, test))]
+mod windows_tests;
