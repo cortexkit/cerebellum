@@ -29,14 +29,12 @@ fn shortcut_com_reads_target_and_unexpanded_arguments() {
         .join("WindowsPowerShell/v1.0/powershell.exe");
     // System PowerShell only writes a scratch shortcut file; it never starts a
     // browser.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "runs System32 PowerShell to create a scratch shortcut, never a browser"
-    )]
-    let status = std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; $sh = New-Object -ComObject WScript.Shell; $link = $sh.CreateShortcut($env:CEREB_TEST_LINK); $link.TargetPath = $env:CEREB_TEST_IMAGE; $link.Arguments = 'fixture argument'; $link.Save()"])
-        .env("CEREB_TEST_LINK", &link).env("CEREB_TEST_IMAGE", &target)
-        .status().expect("create an isolated shell link");
+    let mut command = std::process::Command::new(powershell);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; $sh = New-Object -ComObject WScript.Shell; $link = $sh.CreateShortcut($env:CEREB_TEST_LINK); $link.TargetPath = $env:CEREB_TEST_IMAGE; $link.Arguments = 'fixture argument'; $link.Save()"])
+        .env("CEREB_TEST_LINK", &link).env("CEREB_TEST_IMAGE", &target);
+    let status = crate::spawn::spawn_command(&mut command)
+        .and_then(|mut child| child.wait())
+        .expect("create an isolated shell link");
     assert!(status.success());
     use std::os::windows::fs::OpenOptionsExt;
     let _locked = std::fs::OpenOptions::new()

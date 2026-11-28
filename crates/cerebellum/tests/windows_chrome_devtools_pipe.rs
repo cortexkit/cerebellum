@@ -5,13 +5,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::num::NonZeroU64;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cerebellum_windows::{spawn_with_devtools_pipe, DevToolsProcess};
+use cerebellum_windows::{DevToolsProcess, LaunchEnvironment, PreparedDevToolsPipe, PreparedSpawn};
 
 use cerebellum::browser_launch_readiness::{
     CdpPipeIo, ChildExitStatus, PipeHandshake, PipeHandshakeState, PipeRead,
@@ -65,11 +65,21 @@ fn windows_chrome_devtools_pipe_lifecycle() {
     // reading possible so closing the response pipe cannot cause this exit.
     // https://github.com/chromium/chromium/blob/main/chrome/browser/devtools/remote_debugging_server.cc#L325-L328
     drop(command);
+    let exit = closed
+        .process
+        .wait(EXIT_TIMEOUT_MS)
+        .expect("wait for Chrome on EOF");
+    if exit != Some(0) {
+        eprintln!(
+            "Chrome exit after the DevTools handshake and command EOF: {:08x?}; \
+             active processes in the job: {:?}\n{}",
+            exit,
+            closed.process.active_processes(),
+            chrome_log_tail(&closed_profile.0),
+        );
+    }
     assert_eq!(
-        closed
-            .process
-            .wait(EXIT_TIMEOUT_MS)
-            .expect("wait for Chrome on EOF"),
+        exit,
         Some(0),
         "Chrome should exit cleanly when only its command writer is closed"
     );
@@ -81,7 +91,9 @@ fn windows_chrome_devtools_pipe_lifecycle() {
 }
 
 fn installed_chrome() -> PathBuf {
-    if let Some(path) = env::var_os("CHROME_PATH") {
+    if let Some(path) =
+        env::var_os("CK_WINDOWS_BROWSER_CHROME").or_else(|| env::var_os("CHROME_PATH"))
+    {
         let path = std::path::absolute(PathBuf::from(path)).expect("resolve CHROME_PATH");
         assert!(
             path.is_file(),
@@ -158,21 +170,64 @@ impl Drop for Child {
 fn start_chrome(chrome: &Path, profile: &Path) -> (Child, WindowsCdpPipe) {
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(profile);
+    let mut log_arg = OsString::from("--log-file=");
+    log_arg.push(profile.join("chrome-debug.log"));
+    let prepared_pipe = PreparedDevToolsPipe::new().expect("prepare disposable Chrome pipes");
     let arguments = [
+        OsString::from("--remote-debugging-pipe"),
+        prepared_pipe.handle_argument(),
         OsString::from("--headless=new"),
         OsString::from("--no-first-run"),
         OsString::from("--no-default-browser-check"),
         OsString::from("--disable-background-networking"),
+        OsString::from("--enable-logging"),
+        log_arg,
         profile_arg,
         OsString::from("about:blank"),
     ];
-    let (process, command, response) =
-        spawn_with_devtools_pipe(chrome, &arguments).expect("spawn disposable headless Chrome");
+    let application_data = ["LOCALAPPDATA", "APPDATA"].map(|name| {
+        let path = profile.join(name);
+        fs::create_dir(&path).expect("isolate Chrome application data");
+        (OsString::from(name), path.into_os_string())
+    });
+    let environment = LaunchEnvironment::from_source(env::vars_os().chain(application_data))
+        .expect("Chrome environment");
+    let (mut process, command, response) =
+        PreparedSpawn::new(chrome, &arguments, profile, environment)
+            .expect("prepare suspended Chrome")
+            .spawn(prepared_pipe, NonZeroUsize::MIN)
+            .expect("spawn disposable headless Chrome in its job");
+    if env::var_os("CK_WINDOWS_BROWSER_CHROME").is_some() {
+        assert!(
+            cerebellum_windows::current_process_token_facts()
+                .unwrap()
+                .elevated,
+            "the Windows browser CI runner must be elevated for the Chrome token proof"
+        );
+        assert_eq!(
+            process.token_integrity_and_administrators().unwrap(),
+            (0x2000, false),
+            "the barred Chrome root must have medium integrity and no enabled Administrators group"
+        );
+    }
+    process.resume().expect("release headless Chrome");
     let child = Child {
         process,
         released_at: Instant::now(),
     };
     (child, WindowsCdpPipe::new(command, response))
+}
+
+fn chrome_log_tail(profile: &Path) -> String {
+    const LIMIT: u64 = 16 * 1024;
+    let read = || -> io::Result<String> {
+        let mut log = fs::File::open(profile.join("chrome-debug.log"))?;
+        log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(LIMIT)))?;
+        let mut bytes = Vec::new();
+        log.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    read().unwrap_or_else(|error| format!("Could not read the isolated Chrome log: {error}"))
 }
 
 fn get_version(case: &str, child: &Child, pipe: &mut WindowsCdpPipe) {

@@ -48,7 +48,7 @@ fn binary() -> &'static Path {
         // Pay macOS's first-execution signature scan before measuring CLI latency.
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
         )]
         let output = Command::new(&binary).arg("--version").output().unwrap();
         assert!(output.status.success());
@@ -59,7 +59,7 @@ fn binary() -> &'static Path {
 fn inspect(home: &Path) -> Value {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
     )]
     let mut child = Command::new(binary())
         .arg("--manifest")

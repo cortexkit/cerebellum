@@ -1266,17 +1266,16 @@ async fn start_live_daemon_with_browser(
     // a production-named image or a hard link to a concurrently rebuilt binary.
     // The module exits immediately without --subc, so this costs nothing once
     // the binary is already validated.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let _ = tokio::process::Command::new(&binary)
+    let mut command = tokio::process::Command::new(&binary);
+    command
         .envs(cortexkit_test_support::fenced_subc_daemon_env(&directory))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    let _ = cerebellum_windows::spawn::status_tokio_command(&mut command).await;
+    #[cfg(not(windows))]
+    let _ = command.status().await;
 
     if browser {
         let config_dir = config_home.join("cortexkit");
@@ -1453,19 +1452,20 @@ fn a_failing_live_test_prints_what_the_module_wrote() {
         panic!("a live test failing while the module's output is on disk");
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("test binary path"));
+    command
         .args([
             "--exact",
             "a_failing_live_test_prints_what_the_module_wrote",
             "--test-threads=1",
         ])
-        .env(FAILING_LIVE_CHILD, "1")
-        .output()
-        .expect("run the failing child");
+        .env(FAILING_LIVE_CHILD, "1");
+    #[cfg(windows)]
+    let output = cerebellum_windows::spawn::capture_command(&mut command);
+    #[cfg(not(windows))]
+    let output = command.output();
+    let output = output.expect("run the failing child");
     let shown = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

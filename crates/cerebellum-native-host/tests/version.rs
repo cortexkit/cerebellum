@@ -4,7 +4,7 @@ use std::process::Command;
 fn version_prints_name_and_package_version_without_a_browser() {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone version probe only runs the native messaging host"
     )]
     let output = Command::new(cortexkit_test_support::ckdev_binary(env!(
         "CARGO_BIN_EXE_ck-cerebellum-native-host"
@@ -30,7 +30,7 @@ fn version_prints_name_and_package_version_without_a_browser() {
 fn a_chrome_invocation_does_not_print_version_text() {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone version probe only runs the native messaging host"
     )]
     let output = Command::new(cortexkit_test_support::ckdev_binary(env!(
         "CARGO_BIN_EXE_ck-cerebellum-native-host"
