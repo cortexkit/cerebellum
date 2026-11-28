@@ -10,9 +10,13 @@
 //! Now both homes come from `cortexkit-store-types`, which mirrors the
 //! daemon's ladder under a golden fixture pinned on both sides:
 //!   1. `$XDG_DATA_HOME` / `$XDG_CONFIG_HOME`          (every platform)
-//!   2. `%APPDATA%`                                     (Windows)
-//!   3. `%USERPROFILE%\AppData\Roaming`                 (Windows)
+//!   2. data: `%LOCALAPPDATA%`; config: `%APPDATA%`     (Windows)
+//!   3. data: `%USERPROFILE%\AppData\Local`;
+//!      config: `%USERPROFILE%\AppData\Roaming`        (Windows)
 //!   4. `$HOME/.local/share` / `$HOME/.config`          (every platform)
+//!
+//! Data lives in local (not roaming) app data on Windows, the same place the
+//! daemon keeps its own.
 //!
 //! Empty values count as unset at every rung.
 //!
