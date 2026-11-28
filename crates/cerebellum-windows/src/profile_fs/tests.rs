@@ -170,6 +170,32 @@ fn windows_profile_adopts_modify_only_inheritance_and_sets_owner() {
 }
 
 #[test]
+fn windows_profile_opens_the_environment_temp_root() {
+    let scratch = Scratch::new();
+    let requested = &scratch.0;
+    if let Err(error) = HeldRoot::open(requested, false) {
+        let input = wide_z(requested.as_os_str()).unwrap();
+        let mut wide = [0; 264];
+        let len = unsafe { GetLongPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) }
+            as usize;
+        let long = match len {
+            0 => Err(io::Error::last_os_error()),
+            len if len >= wide.len() => Err(io::ErrorKind::InvalidData.into()),
+            len => String::from_utf16(&wide[..len]).map_err(io::Error::other),
+        };
+        let final_name = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(requested)
+            .and_then(|file| final_path(&file));
+        panic!(
+            "temp root refused: {error:?}; requested: {requested:?}; \
+             GetLongPathNameW: {long:?}; GetFinalPathNameByHandleW: {final_name:?}"
+        );
+    }
+}
+
+#[test]
 fn windows_profile_rejects_a_reparse_ancestor_before_creating_anything() {
     let scratch = Scratch::new();
     let actual = scratch.0.join("actual");
