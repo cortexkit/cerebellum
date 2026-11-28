@@ -1,8 +1,28 @@
-param([switch] $ReleaseTests)
+param([switch] $ReleaseTests, [switch] $StartupDiagnostics)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$IsWindows) {
     throw 'Run the browser image suite on a disposable GitHub-hosted runner.'
 }
+
+function Set-FixtureChrome {
+    $chrome = @( ${env:ProgramFiles}, ${env:ProgramFiles(x86)} ) | Where-Object { $_ } | ForEach-Object {
+        Join-Path $_ 'Google\Chrome\Application\chrome.exe'
+    } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (!$chrome) { throw 'Chrome Stable must be installed machine-wide.' }
+    $env:CK_IMAGE_TEST_WINDOWS_CHROME = $chrome
+    $version = (Get-Item -LiteralPath $chrome).VersionInfo
+    $env:CK_IMAGE_TEST_WINDOWS_CHROME_VERSION = $version.ProductVersion
+    Write-Host "Chrome Stable: $chrome (product version $($version.ProductVersion), file version $($version.FileVersion))"
+}
+
+if ($StartupDiagnostics) {
+    Set-FixtureChrome
+    cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
+        --test real_browser_ci windows::chrome_startup_diagnostics -- --ignored --exact --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "Windows Chrome startup diagnostic test failed to run (exit $LASTEXITCODE)." }
+    return
+}
+
 $scratch = Join-Path $env:RUNNER_TEMP "ck-real-browser-$([Guid]::NewGuid())"
 $null = New-Item -ItemType Directory -Path $scratch
 $daemon = $null
@@ -27,16 +47,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Could not build the Windows parent fixture (exit $LASTEXITCODE)." }
 
     $env:CK_IMAGE_TEST_WINDOWS_CMD = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
-    $chrome = @( ${env:ProgramFiles}, ${env:ProgramFiles(x86)} ) | Where-Object { $_ } | ForEach-Object {
-        Join-Path $_ 'Google\Chrome\Application\chrome.exe'
-    } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (!$chrome) { throw 'Chrome Stable must be installed machine-wide.' }
-    $env:CK_IMAGE_TEST_WINDOWS_CHROME = $chrome
-    $version = (Get-Item -LiteralPath $chrome).VersionInfo
-    Write-Host "Chrome Stable: $chrome (product version $($version.ProductVersion), file version $($version.FileVersion))"
+    Set-FixtureChrome
 
     cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
-        --test real_browser_ci windows:: -- --ignored --skip windows::fixture_entry --nocapture --test-threads=1
+        --test real_browser_ci windows:: -- --ignored --skip windows::fixture_entry `
+        --skip windows::chrome_startup_diagnostics --nocapture --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw "Windows browser predicate tests failed (exit $LASTEXITCODE)." }
     return
     }

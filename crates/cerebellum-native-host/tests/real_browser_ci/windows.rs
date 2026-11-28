@@ -297,10 +297,17 @@ impl Drop for Browser {
 }
 
 fn start_chrome(scratch: &Scratch) -> Browser {
+    try_start_chrome(scratch)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics}"))
+        .0
+}
+
+fn try_start_chrome(scratch: &Scratch) -> Result<(Browser, Duration), String> {
     let image = env_path("CK_IMAGE_TEST_WINDOWS_CHROME");
     let profile = scratch.join("profile");
     let marker = profile.join("DevToolsActivePort");
     let stderr = scratch.join("chrome-stderr");
+    let profile_state = || chrome_profile_diagnostic(scratch, &profile, &marker, &stderr);
     let mut command = Command::new(&image);
     command
         .args([
@@ -312,41 +319,76 @@ fn start_chrome(scratch: &Scratch) -> Browser {
             "--enable-logging=stderr",
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
-        .arg("about:blank")
-        .stderr(fs::File::create(&stderr).unwrap());
-    let child = command
-        .spawn()
-        .unwrap_or_else(|error| panic!("could not spawn {command:?}: {error}"));
+        .arg("about:blank");
+    let stderr_file = fs::File::create(&stderr).map_err(|error| {
+        format!(
+            "could not capture stderr for {command:?}: {error}\n{}",
+            profile_state()
+        )
+    })?;
+    command.stderr(stderr_file);
+    let started = Instant::now();
+    let child = command.spawn().map_err(|error| {
+        format!(
+            "could not spawn {command:?} after {:?}: {error}\n{}",
+            started.elapsed(),
+            profile_state()
+        )
+    })?;
     let mut browser = Browser(Running(child));
+    let pid = browser.0 .0.id();
     let ready = poll_until_ready(|| match browser.0 .0.try_wait() {
         Ok(None) => marker.exists().then_some(Ok(())),
         Ok(Some(status)) => Some(Err(format!("Chrome exited before readiness: {status}"))),
         Err(error) => Some(Err(format!("could not query Chrome process: {error}"))),
     });
+    let elapsed = started.elapsed();
     let reason = match ready {
-        Some(Ok(())) => return browser,
+        Some(Ok(())) => {
+            println!(
+                "Chrome pid {pid} ready in {elapsed:?}: {marker:?}; {}",
+                chrome_startup_environment()
+            );
+            return Ok((browser, elapsed));
+        }
         Some(Err(reason)) => reason,
         None => format!(
-            "timed out after {READY_LIMIT:?} waiting for Chrome's disposable profile; process status: {:?}",
+            "timed out waiting for Chrome's disposable profile (limit {READY_LIMIT:?}); process status: {:?}",
             browser.0 .0.try_wait()
         ),
     };
-    panic!(
-        "{reason} (pid {})\nlaunch command: {command:?}\n\
-         TEMP={:?}; TMP={:?}; temp_dir={:?}; LOCALAPPDATA={:?}\n\
-         expected marker {marker:?}: {:?}\n{}\n{}\n{}\n\
-         Chrome stderr ({stderr:?}):\n{}",
-        browser.0 .0.id(),
+    Err(format!(
+        "{reason} (pid {pid}, elapsed {elapsed:?})\nlaunch command: {command:?}\n{}",
+        profile_state()
+    ))
+}
+
+fn chrome_startup_environment() -> String {
+    format!(
+        "Chrome version={:?}; TEMP={:?}; TMP={:?}; temp_dir={:?}; LOCALAPPDATA={:?}",
+        std::env::var_os("CK_IMAGE_TEST_WINDOWS_CHROME_VERSION"),
         std::env::var_os("TEMP"),
         std::env::var_os("TMP"),
         std::env::temp_dir(),
         std::env::var_os("LOCALAPPDATA"),
-        fs::metadata(&marker).map(|data| (data.is_file(), data.len())),
+    )
+}
+
+fn chrome_profile_diagnostic(
+    scratch: &Scratch,
+    profile: &Path,
+    marker: &Path,
+    stderr: &Path,
+) -> String {
+    format!(
+        "{}\nexpected marker {marker:?}: {:?}\n{}\n{}\n{}\nChrome stderr ({stderr:?}):\n{}",
+        chrome_startup_environment(),
+        fs::metadata(marker).map(|data| (data.is_file(), data.len())),
         directory_diagnostic(&scratch.0),
-        directory_diagnostic(&profile),
+        directory_diagnostic(profile),
         directory_diagnostic(&profile.join("Default")),
-        diagnostic(&stderr),
-    );
+        diagnostic(stderr),
+    )
 }
 
 fn directory_diagnostic(path: &Path) -> String {
@@ -358,6 +400,39 @@ fn directory_diagnostic(path: &Path) -> String {
             .collect::<Vec<_>>()
     });
     format!("directory {path:?} resolves to {resolved:?}; first 40 entries: {entries:?}")
+}
+
+#[test]
+#[ignore = "diagnostic only; run by the Windows Chrome startup diagnostics step"]
+fn chrome_startup_diagnostics() {
+    const ATTEMPTS: usize = 20;
+    let mut ready_times = Vec::with_capacity(ATTEMPTS);
+    for attempt in 1..=ATTEMPTS {
+        println!("Chrome startup sample {attempt}/{ATTEMPTS}:");
+        let scratch = Scratch::new();
+        match try_start_chrome(&scratch) {
+            Ok((_browser, elapsed)) => ready_times.push(elapsed),
+            Err(diagnostics) => println!("Chrome startup sample {attempt} failed: {diagnostics}"),
+        }
+    }
+
+    ready_times.sort_unstable();
+    let count = ready_times.len();
+    println!(
+        "Chrome startup summary: {count}/{ATTEMPTS} ready, {} failed",
+        ATTEMPTS - count
+    );
+    if count == 0 {
+        println!("Chrome readiness times: min, median, p95 and max unavailable (no ready samples)");
+        return;
+    }
+    let median = (ready_times[(count - 1) / 2] + ready_times[count / 2]) / 2;
+    let p95 = ready_times[(95 * count).div_ceil(100) - 1];
+    println!(
+        "Chrome readiness times (successful starts): min={:?}; median={median:?}; p95={p95:?}; max={:?}",
+        ready_times[0],
+        ready_times[count - 1]
+    );
 }
 
 struct Suspended {
