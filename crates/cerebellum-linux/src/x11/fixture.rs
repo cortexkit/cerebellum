@@ -15,6 +15,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::{Connection, Rect};
 
+pub mod button;
 pub mod keyboard;
 
 pub fn pixels_requested(connection: &Connection) -> usize {

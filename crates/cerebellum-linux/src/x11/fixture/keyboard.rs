@@ -89,8 +89,29 @@ impl PeerWindow {
     }
 
     pub fn destroy(&self) {
+        self.destroy_child(self.window);
+    }
+
+    pub fn child(&self) -> u32 {
+        let child = window(
+            &self.app,
+            self.window,
+            x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+        );
+        self.app.map_window(child).unwrap().check().unwrap();
+        child
+    }
+
+    pub fn destroy_child(&self, window: u32) {
+        self.app.destroy_window(window).unwrap().check().unwrap();
+    }
+
+    pub fn place(&self, point: (i32, i32)) {
         self.app
-            .destroy_window(self.window)
+            .configure_window(
+                self.window,
+                &x::ConfigureWindowAux::new().x(point.0).y(point.1),
+            )
             .unwrap()
             .check()
             .unwrap();
@@ -111,10 +132,16 @@ impl ReleaseCatcher {
             .reply()
             .unwrap();
         for window in std::iter::once(root).chain(wm_frame) {
+            let mut core = x::EventMask::BUTTON_RELEASE;
+            let mut xi2 = xinput::XIEventMask::BUTTON_RELEASE;
+            if window == root {
+                core |= x::EventMask::SUBSTRUCTURE_NOTIFY;
+                xi2 |= xinput::XIEventMask::RAW_BUTTON_RELEASE;
+            }
             client
                 .change_window_attributes(
                     window,
-                    &x::ChangeWindowAttributesAux::new().event_mask(x::EventMask::BUTTON_RELEASE),
+                    &x::ChangeWindowAttributesAux::new().event_mask(core),
                 )
                 .unwrap()
                 .check()
@@ -124,7 +151,7 @@ impl ReleaseCatcher {
                     window,
                     &[xinput::EventMask {
                         deviceid: u16::from(xinput::Device::ALL_MASTER),
-                        mask: vec![xinput::XIEventMask::BUTTON_RELEASE],
+                        mask: vec![xi2],
                     }],
                 )
                 .unwrap()
@@ -134,14 +161,14 @@ impl ReleaseCatcher {
         Self { client }
     }
 
-    pub fn releases(&self) -> Vec<(&'static str, u32, u32)> {
+    pub fn trace(&self) -> Vec<(&'static str, u32, u32)> {
         self.client.get_input_focus().unwrap().reply().unwrap();
         let mut events = Vec::new();
         while let Some(event) = self.client.poll_for_event().unwrap() {
             match event {
-                Event::ButtonRelease(e) => events.push(("core", e.event, e.detail.into())),
-                Event::XinputButtonRelease(e) => events.push(("XI2", e.event, e.detail)),
-                _ => {}
+                Event::MapNotify(e) => events.push(("map", e.window, 0)),
+                Event::XinputRawButtonRelease(e) => events.push(("raw", 0, e.detail)),
+                _ => events.extend(super::button::release_event(&event)),
             }
         }
         events

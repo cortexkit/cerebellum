@@ -1,0 +1,165 @@
+//! Release recordings and a racing tooltip on a private Xvfb display.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self as x, ConnectionExt as _};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use super::Connection;
+
+type Hook = Box<dyn FnOnce() + Send>;
+type MapHook = Box<dyn FnOnce(&Connection) + Send>;
+
+#[derive(Default)]
+pub(in crate::x11) struct Probe {
+    pub(in crate::x11) after_grab: Option<Hook>,
+    pub(in crate::x11) after_map: Option<MapHook>,
+    sample: Option<Sample>,
+}
+
+#[derive(Default)]
+pub struct Sample {
+    pub grabs: Vec<Duration>,
+    pub releases: Vec<(&'static str, u32, u32)>,
+    windows: HashSet<u32>,
+}
+
+impl Probe {
+    pub(in crate::x11) fn watch_window(&mut self, window: u32) {
+        if let Some(sample) = &mut self.sample {
+            sample.windows.insert(window);
+        }
+    }
+
+    pub(in crate::x11) fn record_duration(&mut self, duration: Duration) {
+        if let Some(sample) = &mut self.sample {
+            sample.grabs.push(duration);
+        }
+    }
+
+    pub(in crate::x11) fn observe(&mut self, event: &Event) {
+        if let Some(sample) = &mut self.sample {
+            if let Some((protocol, window, button)) = release_event(event) {
+                if sample.windows.contains(&window) {
+                    sample.releases.push((protocol, window, button));
+                }
+            }
+        }
+    }
+}
+
+pub fn start_recording(connection: &Connection) {
+    connection.button_probe.lock().unwrap().sample = Some(Sample::default());
+}
+
+pub fn finish_recording(connection: &Connection) -> Sample {
+    connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .sample
+        .take()
+        .unwrap()
+}
+
+pub fn after_next_server_grab(connection: &Connection, hook: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .after_grab
+        .replace(Box::new(hook))
+        .is_none());
+}
+
+pub fn after_next_release_window_map(
+    connection: &Connection,
+    hook: impl FnOnce(&Connection) + Send + 'static,
+) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .after_map
+        .replace(Box::new(hook))
+        .is_none());
+}
+
+pub(super) fn release_event(event: &Event) -> Option<(&'static str, u32, u32)> {
+    match event {
+        Event::ButtonRelease(e) => Some(("core", e.event, e.detail.into())),
+        Event::XinputButtonRelease(e) => Some(("XI2", e.event, e.detail)),
+        _ => None,
+    }
+}
+
+pub struct Tooltip {
+    client: RustConnection,
+    pub window: u32,
+}
+
+impl Tooltip {
+    pub fn open(display: &str, point: (i16, i16)) -> Self {
+        let (client, screen) = x11rb::connect(Some(display)).unwrap();
+        let window = client.generate_id().unwrap();
+        client
+            .create_window(
+                0,
+                window,
+                client.setup().roots[screen].root,
+                point.0,
+                point.1,
+                12,
+                12,
+                0,
+                x::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &x::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .event_mask(x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        client
+            .xinput_xi_query_version(2, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        client
+            .xinput_xi_select_events(
+                window,
+                &[xinput::EventMask {
+                    deviceid: u16::from(xinput::Device::ALL_MASTER),
+                    mask: vec![
+                        xinput::XIEventMask::BUTTON_PRESS | xinput::XIEventMask::BUTTON_RELEASE,
+                    ],
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        Self { client, window }
+    }
+
+    pub fn queue_map(&self) {
+        self.client.map_window(self.window).unwrap().ignore_error();
+        // Do not wait: the server cannot process this request until UngrabServer.
+        self.client.flush().unwrap();
+    }
+
+    pub fn buttons(&self) -> Vec<(&'static str, u32, u32)> {
+        self.client.get_input_focus().unwrap().reply().unwrap();
+        std::iter::from_fn(|| self.client.poll_for_event().unwrap())
+            .filter_map(|event| match event {
+                Event::ButtonPress(e) => Some(("core press", e.event, e.detail.into())),
+                Event::XinputButtonPress(e) => Some(("XI2 press", e.event, e.detail)),
+                _ => release_event(&event),
+            })
+            .collect()
+    }
+}

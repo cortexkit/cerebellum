@@ -1,4 +1,6 @@
 use super::*;
+use cerebellum_computer::platform::linux::input::PointerPress;
+use cerebellum_linux::x11::fixture::button::{self, Tooltip};
 use cerebellum_linux::x11::fixture::keyboard::{Desk, PeerWindow, ReleaseCatcher};
 
 fn private_display() -> (String, String) {
@@ -6,6 +8,35 @@ fn private_display() -> (String, String) {
         std::env::var("CK_X11_POINTER_DISPLAY").unwrap(),
         std::env::var("XAUTHORITY").unwrap(),
     )
+}
+
+fn measurement_seat(display: &str, authority: &str) -> Arc<Seat> {
+    Arc::new(Seat::open(display, Some(std::path::Path::new(authority))).unwrap())
+}
+
+fn press_record(seat: &Arc<Seat>, target: u32, leaf: u32) -> PointerPress {
+    let target_window = Arc::new(seat.record(target).unwrap());
+    let leaf_window = if leaf == target {
+        target_window.clone()
+    } else {
+        Arc::new(seat.record(leaf).unwrap())
+    };
+    PointerPress::new(target_window, leaf_window).unwrap()
+}
+
+fn all_up(masters: &[(u16, Vec<u32>)]) -> bool {
+    !masters.is_empty()
+        && masters
+            .iter()
+            .all(|(_, mask)| mask.iter().all(|&word| word == 0))
+}
+
+fn window_releases(trace: &[(&'static str, u32, u32)]) -> Vec<(&'static str, u32, u32)> {
+    trace
+        .iter()
+        .copied()
+        .filter(|(kind, ..)| matches!(*kind, "core" | "XI2"))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -226,26 +257,23 @@ fn native_x11_down_gesture_recovery_measurement() {
     let (display, authority) = private_display();
     let desk = Desk::open(&display);
     desk.expand_frame();
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
-    let master = x.begin_input_observation().unwrap().pointer_master;
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
+    let record = press_record(&seat, desk.target, desk.target);
     let (left, top) = x.translate(desk.target, x.root()).unwrap();
     let press = || {
         x.post_pointer_motion((left as i16 + 20, top as i16 + 20))
             .unwrap();
         x.post_pointer_button(1, true).unwrap();
         assert_eq!(desk.button_events(), [(desk.target, 1, true)]);
-        assert!(x
-            .pointer_buttons(master)
-            .unwrap()
-            .iter()
-            .any(|&word| word != 0));
+        assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
     };
     let release = |name| {
-        x.post_pointer_button(1, false).unwrap();
-        let buttons = x.pointer_buttons(master).unwrap();
+        record.release(1).unwrap();
+        let buttons = x.all_master_pointer_buttons().unwrap();
         let owner_events = desk.button_events();
         println!("{name}: release post returned; XIQueryPointer buttons={buttons:?}; press-owner events={owner_events:?}");
-        assert!(buttons.iter().all(|&word| word == 0));
+        assert!(all_up(&buttons));
         owner_events == [(desk.target, 1, false)]
     };
 
@@ -280,12 +308,12 @@ fn native_x11_closed_window_wheel_measurement() {
 
 fn measure_closed_window_releases(codes: &[u8]) -> bool {
     let (display, authority) = private_display();
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
     let mut passes = true;
     for (code, wm, mid_drag) in codes.iter().copied().flat_map(|code| {
         [(true, false), (false, false), (true, true), (false, true)]
             .into_iter()
-            .filter(move |&(_, mid_drag)| code == 1 || !mid_drag)
             .map(move |(wm, mid_drag)| (code, wm, mid_drag))
     }) {
         let desk = wm.then(|| Desk::open(&display));
@@ -306,11 +334,13 @@ fn measure_closed_window_releases(codes: &[u8]) -> bool {
         };
         let frame = desk.as_ref().map(|d| d.frame);
         let catcher = ReleaseCatcher::open(&display, frame);
+        let press = press_record(&seat, target, target);
         let (left, top) = x.translate(target, x.root()).unwrap();
         x.post_pointer_motion((left as i16 + 20, top as i16 + 20))
             .unwrap();
         x.post_pointer_button(code, true).unwrap();
         assert_eq!(owner_events(), [(target, code, true)]);
+        assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
         if mid_drag {
             x.post_pointer_motion((left as i16 + 50, top as i16 + 40))
                 .unwrap();
@@ -324,18 +354,191 @@ fn measure_closed_window_releases(codes: &[u8]) -> bool {
             x.window_at(x.pointer_position().unwrap()).unwrap(),
             frame.unwrap_or(x.root())
         );
-        x.post_pointer_button(code, false).unwrap();
+        button::start_recording(x);
+        press.release(code).unwrap();
         let buttons = x.all_master_pointer_buttons().unwrap();
-        let releases = catcher.releases();
+        let trace = catcher.trace();
+        let releases = window_releases(&trace);
+        let own = button::finish_recording(x);
         let owner = owner_events();
-        println!("button={code}, wm={wm}, mid_drag={mid_drag}: target={target}, frame={frame:?}, root={}; release post returned, XIQueryPointer={buttons:?}, owner={owner:?}, catcher={releases:?}", x.root());
-        passes &= buttons
-            .iter()
-            .all(|(_, mask)| mask.iter().all(|&word| word == 0))
-            && owner.is_empty()
-            && releases.is_empty();
+        println!("button={code}, wm={wm}, mid_drag={mid_drag}: target={target}, frame={frame:?}, root={}; XIQueryPointer={buttons:?}, owner={owner:?}, independent={trace:?}, ours={:?}", x.root(), own.releases);
+        let caught =
+            matches!(own.releases.as_slice(), [(_, _, detail)] if *detail == u32::from(code));
+        passes &= all_up(&buttons) && owner.is_empty() && releases.is_empty() && caught;
     }
     passes
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display; measures the release after a press child is destroyed"]
+fn native_x11_destroyed_press_child_release_measurement() {
+    let (display, authority) = private_display();
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
+    let catcher = ReleaseCatcher::open(&display, None);
+    let owner = PeerWindow::open(&display, Some(x.root()));
+    let foreign_point = (450, 300);
+    let foreign = Tooltip::open(&display, foreign_point);
+    foreign.queue_map();
+    assert!(foreign.buttons().is_empty());
+    let (left, top) = x.translate(owner.window, x.root()).unwrap();
+    for over_foreign in [true, false] {
+        let child = owner.child();
+        let press = press_record(&seat, owner.window, child);
+        x.post_pointer_motion((left as i16 + 40, top as i16 + 40))
+            .unwrap();
+        x.post_pointer_button(1, true).unwrap();
+        assert_eq!(owner.button_events(), [(child, 1, true)]);
+        let (end, recipient) = if over_foreign {
+            (foreign_point, foreign.window)
+        } else {
+            ((left as i16 + 10, top as i16 + 10), owner.window)
+        };
+        x.post_pointer_motion(end).unwrap();
+        owner.destroy_child(child);
+        assert_eq!(x.window_at(end).unwrap(), recipient);
+        assert!(x.window_attributes(owner.window).is_ok());
+        let _ = catcher.trace();
+        button::start_recording(x);
+        press.release(1).unwrap();
+        let buttons = x.all_master_pointer_buttons().unwrap();
+        let ours = button::finish_recording(x).releases;
+        let original = owner.button_events();
+        let foreign_events = foreign.buttons();
+        let trace = catcher.trace();
+        println!("child={child}, target={}, under_pointer={recipient}, over_foreign={over_foreign}: XIQueryPointer={buttons:?}, owner={original:?}, foreign={foreign_events:?}, independent={trace:?}, ours={ours:?}", owner.window);
+        assert!(all_up(&buttons));
+        assert!(foreign_events.is_empty());
+        assert!(window_releases(&trace).is_empty(), "{trace:?}");
+        if over_foreign {
+            assert!(original.is_empty());
+            assert!(matches!(ours.as_slice(), [(_, _, 1)]));
+        } else {
+            assert_eq!(original, [(owner.window, 1, false)]);
+            assert!(ours.is_empty());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display; races a foreign override-redirect map with release"]
+fn native_x11_release_tooltip_order() {
+    let (display, authority) = private_display();
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
+    let owner = PeerWindow::open(&display, Some(x.root()));
+    let press = press_record(&seat, owner.window, owner.window);
+    let point = (45, 45);
+    let tooltip = Arc::new(Tooltip::open(&display, point));
+    let catcher = ReleaseCatcher::open(&display, None);
+    x.post_pointer_motion(point).unwrap();
+    x.post_pointer_button(1, true).unwrap();
+    assert_eq!(owner.button_events(), [(owner.window, 1, true)]);
+    owner.destroy();
+    let racing_client = tooltip.clone();
+    button::after_next_server_grab(x, move || racing_client.queue_map());
+    button::start_recording(x);
+    press.release(1).unwrap();
+    let tooltip_events = tooltip.buttons();
+    let trace = catcher.trace();
+    let ours = button::finish_recording(x).releases;
+    let buttons = x.all_master_pointer_buttons().unwrap();
+    println!("tooltip={}: XIQueryPointer={buttons:?}, tooltip_buttons={tooltip_events:?}, independent={trace:?}, ours={ours:?}", tooltip.window);
+    let [(_, release_window, 1)] = ours.as_slice() else {
+        panic!("no release into our catcher: {ours:?}");
+    };
+    assert_eq!(
+        trace,
+        [
+            ("map", *release_window, 0),
+            ("raw", 0, 1),
+            ("map", tooltip.window, 0)
+        ]
+    );
+    assert!(tooltip_events.is_empty());
+    assert!(owner.button_events().is_empty());
+    assert_eq!(x.root_pointer().unwrap().1, tooltip.window);
+    assert!(all_up(&buttons));
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display; measures live and orphaned server-grab durations"]
+fn native_x11_release_grab_timings() {
+    let (display, authority) = private_display();
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
+    let catcher = ReleaseCatcher::open(&display, None);
+    for orphaned in [false, true] {
+        let runs = 128;
+        button::start_recording(x);
+        for i in 0..runs {
+            let code = [1, 2, 3, 4, 5, 6, 7][i % 7];
+            let owner = PeerWindow::open(&display, Some(x.root()));
+            let press = press_record(&seat, owner.window, owner.window);
+            x.post_pointer_motion((45, 45)).unwrap();
+            x.post_pointer_button(code, true).unwrap();
+            assert_eq!(owner.button_events(), [(owner.window, code, true)]);
+            if orphaned {
+                owner.destroy();
+            }
+            press.release(code).unwrap();
+            if orphaned {
+                assert!(owner.button_events().is_empty());
+            } else {
+                assert_eq!(owner.button_events(), [(owner.window, code, false)]);
+            }
+            assert!(all_up(&x.all_master_pointer_buttons().unwrap()));
+            let trace = catcher.trace();
+            assert!(window_releases(&trace).is_empty(), "{trace:?}");
+        }
+        let button::Sample {
+            mut grabs,
+            releases,
+            ..
+        } = button::finish_recording(x);
+        assert_eq!(grabs.len(), runs);
+        assert_eq!(releases.len(), if orphaned { runs } else { 0 });
+        grabs.sort_unstable();
+        let us = |d: Duration| d.as_secs_f64() * 1_000_000.0;
+        println!("orphaned={orphaned}, n={runs}: min={:.1} us, median={:.1} us, p95={:.1} us, max={:.1} us", us(grabs[0]), us((grabs[runs / 2 - 1] + grabs[runs / 2]) / 2), us(grabs[(runs * 95).div_ceil(100) - 1]), us(grabs[runs - 1]));
+    }
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display; tests a missed catcher and grab unwinding"]
+fn native_x11_release_refuses_uncovered_pointer() {
+    let (display, authority) = private_display();
+    let seat = measurement_seat(&display, &authority);
+    let x = &seat.connection;
+    let owner = PeerWindow::open(&display, Some(x.root()));
+    let press = press_record(&seat, owner.window, owner.window);
+    let catcher = ReleaseCatcher::open(&display, None);
+    x.post_pointer_motion((45, 45)).unwrap();
+    x.post_pointer_button(1, true).unwrap();
+    assert_eq!(owner.button_events(), [(owner.window, 1, true)]);
+    owner.destroy();
+
+    button::after_next_release_window_map(x, |x| x.post_pointer_motion((450, 300)).unwrap());
+    assert_eq!(press.release(1), Err(x11::Error::Unreadable));
+    let trace = catcher.trace();
+    let before = x.all_master_pointer_buttons().unwrap();
+    println!("missed catcher: independent={trace:?}, still held XIQueryPointer={before:?}");
+    assert!(matches!(trace.as_slice(), [("map", _, 0)]));
+    assert!(!all_up(&before));
+    assert_eq!(x.root_pointer().unwrap(), ((450, 300), 0));
+
+    button::after_next_release_window_map(x, |_| panic!("fixture unwinds inside the grab"));
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let grab = x.grab_server().unwrap();
+        let _ = grab.release_window((450, 300));
+    }));
+    assert!(unwind.is_err());
+    assert!(matches!(catcher.trace().as_slice(), [("map", _, 0)]));
+    assert_eq!(x.root_pointer().unwrap(), ((450, 300), 0));
+
+    press.release(1).unwrap();
+    assert!(all_up(&x.all_master_pointer_buttons().unwrap()));
+    assert!(window_releases(&catcher.trace()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

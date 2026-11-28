@@ -497,6 +497,11 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
         HeldStateDisposition::Released { .. } => "released",
         HeldStateDisposition::Unknown => "unknown",
     };
+    let remedy = if held_state == "unknown" {
+        format!("A button may still be held. {remedy}")
+    } else {
+        remedy.to_owned()
+    };
     json!({"outcome": outcome, "reason": reason, "posts_returned": posts_returned,
         "detail": {"held_state": held_state}, "remedy": remedy})
 }

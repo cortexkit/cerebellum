@@ -352,7 +352,7 @@ impl LinuxReleaseInputs {
 }
 
 #[cfg(target_os = "linux")]
-pub const LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED: bool = false;
+pub const LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED: bool = true;
 
 #[cfg(target_os = "linux")]
 pub const fn linux_attestation_bound(value: Option<&str>) -> bool {
