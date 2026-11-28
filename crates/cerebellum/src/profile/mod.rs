@@ -714,6 +714,28 @@ fn protect_windows_profile(
     owner.set_private_owner()
 }
 
+#[cfg(windows)]
+pub(crate) fn require_windows_root_path(
+    requested: &str,
+    observed: &str,
+) -> Result<(), windows_fs::OpenError> {
+    let matches_handle =
+        |path: &str| windows_fs::path_order(path, observed) == Some(std::cmp::Ordering::Equal);
+    if matches_handle(requested) {
+        return Ok(());
+    }
+    // The walker has already opened this component without following a reparse point.
+    // Expand the spelling of that name, not the destination of an arbitrary path.
+    let long =
+        windows_fs::read_long_path(requested).map_err(|_| windows_fs::OpenError::Unstable)?;
+    let long = cerebellum_windows::identity::checked_path_forms(std::ffi::OsStr::new(&long))
+        .map_err(|_| windows_fs::OpenError::Unstable)?;
+    if !matches_handle(long.stored()) {
+        return Err(windows_fs::OpenError::Unstable);
+    }
+    Ok(())
+}
+
 /// A held managed-root directory handle.  The canonical string is only used to
 /// revalidate containment; target access always revalidates against this handle.
 #[derive(Debug)]
@@ -759,7 +781,7 @@ fn revalidate_directory_identity(
 impl HeldManagedRoot {
     #[cfg(windows)]
     pub(crate) fn open_windows(path: &Path, create_missing: bool) -> Result<Self, RootError> {
-        let native = windows_fs::HeldRoot::open(path, create_missing)?;
+        let native = windows_fs::HeldRoot::open(path, create_missing, require_windows_root_path)?;
         let identity = native.read_identity()?;
         Ok(Self {
             path: native.path().to_owned(),
@@ -804,7 +826,8 @@ impl HeldManagedRoot {
     fn revalidate(&self) -> Result<(), RootError> {
         #[cfg(windows)]
         {
-            let fresh = windows_fs::HeldRoot::open(self.native.path(), false)?;
+            let fresh =
+                windows_fs::HeldRoot::open(self.native.path(), false, require_windows_root_path)?;
             if self.native.read_identity()? != self.identity
                 || fresh.read_identity()? != self.identity
             {

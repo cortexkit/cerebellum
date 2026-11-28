@@ -85,7 +85,13 @@ pub struct HeldRoot {
 }
 
 impl HeldRoot {
-    pub fn open(path: &Path, create_missing: bool) -> Result<Self, OpenError> {
+    /// Report the requested and handle paths to `require_path` while each component is held.
+    /// A refusal stops the walk before opening or creating any descendants.
+    pub fn open(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(&str, &str) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
         let input = path.to_str().ok_or(OpenError::Unstable)?;
         if input.starts_with("\\\\") && !input.starts_with("\\\\?\\")
             || input
@@ -115,9 +121,7 @@ impl HeldRoot {
         ordinary_directory(&drive)?;
         check_volume(&drive)?;
         let mut expected = paths.stored()[..7].to_owned();
-        if !same_path(&expected, &final_path(&drive)?) {
-            return Err(OpenError::Unstable);
-        }
+        require_path(&expected, &final_path(&drive)?)?;
         let mut chain = vec![drive];
         for name in paths.spawn()[3..]
             .split('\\')
@@ -130,15 +134,11 @@ impl HeldRoot {
                 expected.push('\\');
             }
             expected.push_str(name);
-            if !same_path(&expected, &final_path(&directory)?) {
-                return Err(OpenError::Unstable);
-            }
+            require_path(&expected, &final_path(&directory)?)?;
             chain.push(directory);
         }
         let actual = final_path(chain.last().expect("drive root is held"))?;
-        if !same_path(paths.stored(), &actual) {
-            return Err(OpenError::Unstable);
-        }
+        require_path(paths.stored(), &actual)?;
         Ok(Self {
             path: PathBuf::from(actual),
             chain,
@@ -368,6 +368,23 @@ fn wide_z(name: &OsStr) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+/// Read the long spelling of an existing Windows path without canonicalizing it through a handle.
+pub fn read_long_path(path: &str) -> io::Result<String> {
+    let input = wide_z(OsStr::new(path))?;
+    // MAX_PATH plus the verbatim prefix.
+    let mut wide = [0; 264];
+    // The input is NUL-terminated and the output buffer has the supplied capacity.
+    let len =
+        unsafe { GetLongPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= wide.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    String::from_utf16(&wide[..len]).map_err(io::Error::other)
 }
 
 fn final_path(file: &File) -> io::Result<String> {
