@@ -64,6 +64,12 @@
 //! cutoff, so never compare its durations with a passive run.
 //! The summary counts each kind even if a safety check ends the run early.
 //!
+//! `--covered-staleness --pid <pid> --seconds <n> --out <dir>` takes
+//! single-window samples without activating the app or sending input. The
+//! PID must be the app the operator has chosen to measure. Use a new output
+//! directory directly under `/tmp/cereb-desk/`; the PNGs contain the chosen
+//! window's contents. The log records the title length, never the title.
+//!
 //! On normal return, a failed check, a panic, and Ctrl-C, the probe kills the
 //! scratch TextEdit only while it is the unique new pid, its start time is
 //! unchanged, and its main window's AXDocument identifies the private scratch
@@ -1004,6 +1010,27 @@ fn main() {
         let dock = arguments.iter().any(|arg| arg == DOCK_OVERLAY_FLAG);
         let covered = arguments.iter().any(|arg| arg == PICTURE_FLAG);
         let overlap = arguments.iter().any(|arg| arg == PICTURE_OVERLAP_FLAG);
+        if arguments
+            .iter()
+            .any(|arg| arg == covered_staleness_probe::FLAG)
+        {
+            let Some(data_home) = covered_picture_probe::open_log(
+                approved(arguments.iter().cloned()),
+                "run-covered-staleness.log",
+            ) else {
+                std::process::exit(2);
+            };
+            let options = match covered_staleness_probe::Options::parse(&arguments) {
+                Ok(options) => options,
+                Err(error) => {
+                    eprintln!("REFUSED: {error}");
+                    std::process::exit(2);
+                }
+            };
+            std::process::exit(desk_preflight(|| {
+                covered_staleness_probe::run(options, &data_home, desk::staleness_windows)
+            }));
+        }
         if dock || covered || overlap {
             let (arm, log_name) = if dock {
                 (DeskImageArm::DockOverlay, "run-dock-overlay.log")
@@ -1062,6 +1089,10 @@ mod allowing_cingulate;
 #[path = "support/covered_picture_probe.rs"]
 mod covered_picture_probe;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "support/covered_staleness_probe.rs"]
+mod covered_staleness_probe;
+
 #[cfg(target_os = "macos")]
 #[path = "support/dock_overlay_probe.rs"]
 mod dock_overlay_probe;
@@ -1094,6 +1125,8 @@ mod desk {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
     use subc_protocol::{Flags, Frame, FrameType, Principal, Priority, PROTOCOL_VERSION};
+
+    pub(super) use sys::staleness_windows;
 
     const TEXTEDIT_BUNDLE: &str = "com.apple.TextEdit";
     /// The agent the probe acts as; its badge and preview carry this name.
@@ -1519,6 +1552,7 @@ mod desk {
     /// Process CPU time, windows and document ownership, read from the system.
     #[allow(unsafe_code)]
     mod sys {
+        use super::super::covered_staleness_probe::{Frame, Window};
         use super::super::{cpu_nanos, same_document, ListedWindow, TextSelection};
         use std::ffi::{c_void, CStr, CString};
         use std::os::unix::ffi::OsStrExt;
@@ -2148,10 +2182,9 @@ mod desk {
             (converted != 0).then_some(out)
         }
 
-        /// The owner, size and opacity of each on-screen window whose owner
-        /// and size can be read (an unreadable opacity counts as opaque), or
-        /// `None` when the window server's list cannot be read.
-        pub fn on_screen_windows() -> Option<Vec<ListedWindow>> {
+        fn read_on_screen_windows<T>(
+            mut read: impl FnMut(CfRef, CfRef) -> Option<T>,
+        ) -> Option<Vec<T>> {
             // SAFETY: returns one retained CFArray, or null.
             let list =
                 unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS, 0) };
@@ -2171,21 +2204,54 @@ mod desk {
                 if bounds.is_null() || unsafe { CFGetTypeID(bounds) != CFDictionaryGetTypeID() } {
                     continue;
                 }
-                let (Some(owner), Some(width), Some(height)) = (
-                    number(entry, "kCGWindowOwnerPID"),
-                    number(bounds, "Width"),
-                    number(bounds, "Height"),
-                ) else {
-                    continue;
-                };
-                windows.push(ListedWindow {
-                    owner: owner as i32,
-                    width,
-                    height,
-                    alpha: number(entry, "kCGWindowAlpha").unwrap_or(1.0),
-                });
+                windows.extend(read(entry, bounds));
             }
             Some(windows)
+        }
+
+        /// An unreadable opacity counts as opaque for the helper preview check.
+        pub fn on_screen_windows() -> Option<Vec<ListedWindow>> {
+            read_on_screen_windows(|entry, bounds| {
+                Some(ListedWindow {
+                    owner: number(entry, "kCGWindowOwnerPID")? as i32,
+                    width: number(bounds, "Width")?,
+                    height: number(bounds, "Height")?,
+                    alpha: number(entry, "kCGWindowAlpha").unwrap_or(1.0),
+                })
+            })
+        }
+
+        pub fn staleness_windows(title_pid: Option<u32>) -> Option<Vec<Window>> {
+            let title_key = string("kCGWindowName");
+            let owner_key = string("kCGWindowOwnerName");
+            read_on_screen_windows(|entry, bounds| {
+                let pid = number(entry, "kCGWindowOwnerPID").map(|n| n as u32);
+                let title_length = title_pid
+                    .filter(|pid_to_read| Some(*pid_to_read) == pid)
+                    .and_then(|_| {
+                        // SAFETY: the entry and key are live; the title remains borrowed.
+                        let title = unsafe { CFDictionaryGetValue(entry, title_key.0) };
+                        // SAFETY: check the string type before reading its UTF-16 length.
+                        (!title.is_null() && unsafe { CFGetTypeID(title) == CFStringGetTypeID() })
+                            .then(|| unsafe { CFStringGetLength(title) })
+                    });
+                // SAFETY: the entry and key are live; the owner name is copied out.
+                let owner_name = string_text(unsafe { CFDictionaryGetValue(entry, owner_key.0) });
+                Some(Window {
+                    pid,
+                    owner_name,
+                    id: number(entry, "kCGWindowNumber").map(|n| n as u32),
+                    layer: number(entry, "kCGWindowLayer"),
+                    alpha: number(entry, "kCGWindowAlpha"),
+                    frame: Frame::new(
+                        number(bounds, "X")?,
+                        number(bounds, "Y")?,
+                        number(bounds, "Width")?,
+                        number(bounds, "Height")?,
+                    )?,
+                    title_length,
+                })
+            })
         }
     }
 
