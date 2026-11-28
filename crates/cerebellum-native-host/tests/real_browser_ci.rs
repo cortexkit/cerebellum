@@ -74,8 +74,11 @@ fn wait_for<T>(context: &str, try_read: impl FnMut() -> Option<T>) -> T {
     poll_until_ready(try_read).unwrap_or_else(|| panic!("timed out waiting for {context}"))
 }
 
-fn poll_until_ready<T>(mut try_read: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + READY_LIMIT;
+fn poll_until_ready<T>(try_read: impl FnMut() -> Option<T>) -> Option<T> {
+    poll_until(Instant::now() + READY_LIMIT, try_read)
+}
+
+fn poll_until<T>(deadline: Instant, mut try_read: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
         if let Some(value) = try_read() {
             return Some(value);
