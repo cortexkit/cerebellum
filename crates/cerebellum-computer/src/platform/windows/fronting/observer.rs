@@ -7,8 +7,8 @@ use crate::dispatch::{
     SourcedInputEvent,
 };
 use cerebellum_windows::{
-    async_key_down, foreground_window_number, input_tick, last_input_tick, post_input, InputHooks,
-    RawInputEvent, RawInputPost,
+    absolute_mouse_probe, async_key_down, cursor_position, foreground_window_number, input_tick,
+    last_input_tick, post_input, virtual_screen, InputHooks, RawInputEvent, RawInputPost,
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -177,6 +177,19 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+struct ProbeFixture {
+    posts: Arc<AtomicUsize>,
+    // None scripts a keyboard-only echo while the pointer remains at its initial position.
+    after: Option<(i32, i32)>,
+}
+
+#[cfg(test)]
+impl ProbeFixture {
+    const START: (i32, i32) = (100, 100);
+    const SCREEN: [i32; 4] = [0, 0, 200, 200];
+}
+
 pub(super) struct NativeObserver {
     record: Arc<Record>,
     #[cfg(not(test))]
@@ -184,7 +197,7 @@ pub(super) struct NativeObserver {
     #[cfg(test)]
     _hooks: Option<InputHooks>,
     #[cfg(test)]
-    keyboard_only_probe_posts: Option<Arc<AtomicUsize>>,
+    probe_fixture: Option<ProbeFixture>,
     idle: IdleReading,
     held_at_start: bool,
     echo_at: OnceLock<Option<u64>>,
@@ -222,7 +235,7 @@ impl NativeObserver {
             #[cfg(test)]
             _hooks: Some(hooks),
             #[cfg(test)]
-            keyboard_only_probe_posts: None,
+            probe_fixture: None,
             idle,
             held_at_start,
             echo_at: OnceLock::new(),
@@ -233,6 +246,19 @@ impl NativeObserver {
 
     #[cfg(test)]
     pub(super) fn keyboard_only_probe_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::probe_for_test(ProbeFixture { posts, after: None })
+    }
+
+    #[cfg(test)]
+    pub(super) fn moved_pointer_probe_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::probe_for_test(ProbeFixture {
+            posts,
+            after: Some((ProbeFixture::START.0 + 1, ProbeFixture::START.1)),
+        })
+    }
+
+    #[cfg(test)]
+    fn probe_for_test(fixture: ProbeFixture) -> Arc<Self> {
         assert_eq!(
             ECHO_MS, 30,
             "keep the hosted mouse check on the observer's deadline"
@@ -242,7 +268,7 @@ impl NativeObserver {
         Arc::new(Self {
             record,
             _hooks: None,
-            keyboard_only_probe_posts: Some(posts),
+            probe_fixture: Some(fixture),
             idle: IdleReading::Milliseconds(crate::dispatch::OBSERVED_DISPATCH_IDLE_MS + 1),
             held_at_start: false,
             echo_at: OnceLock::new(),
@@ -286,12 +312,26 @@ impl NativeObserver {
 
     pub(super) fn post(&self, events: &[RawInputPost]) -> usize {
         #[cfg(test)]
-        if let Some(posts) = &self.keyboard_only_probe_posts {
-            assert_eq!(
+        if let Some(fixture) = &self.probe_fixture {
+            assert!(matches!(
                 events,
-                [RawInputPost::RelativeMouseMove { x: 0, y: 0 }, MARKER]
-            );
-            posts.fetch_add(events.len(), Relaxed);
+                [RawInputPost::AbsoluteMouseProbe { .. }, MARKER]
+            ));
+            fixture.posts.fetch_add(events.len(), Relaxed);
+            let held = std::cell::RefCell::new(Vec::new());
+            if fixture.after.is_some() {
+                assert!(self.record.observe(
+                    RawInputEvent::Mouse {
+                        tag: self.record.tag,
+                        message: WM_MOUSEMOVE,
+                        point: ProbeFixture::START,
+                        flags: 1,
+                        injected: true,
+                        event_tick: 0,
+                    },
+                    &held,
+                ));
+            }
             assert!(self.record.observe(
                 RawInputEvent::Keyboard {
                     tag: self.record.tag,
@@ -301,11 +341,31 @@ impl NativeObserver {
                     injected: true,
                     event_tick: 0,
                 },
-                &std::cell::RefCell::new(Vec::new())
+                &held,
             ));
             return events.len();
         }
         post_input(self.record.tag, events)
+    }
+
+    fn probe_position(&self) -> Option<(i32, i32)> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.probe_fixture {
+            return Some(if fixture.posts.load(Relaxed) == 0 {
+                ProbeFixture::START
+            } else {
+                fixture.after.unwrap_or(ProbeFixture::START)
+            });
+        }
+        cursor_position().ok()
+    }
+
+    fn probe_screen(&self) -> [i32; 4] {
+        #[cfg(test)]
+        if self.probe_fixture.is_some() {
+            return ProbeFixture::SCREEN;
+        }
+        virtual_screen()
     }
 
     pub(super) fn counts(&self) -> (usize, usize) {
@@ -405,15 +465,26 @@ impl Observer for NativeObserver {
             };
         }
         let echo = self.echo_at.get_or_init(|| {
-            if self.held()
-                || self.post(&[RawInputPost::RelativeMouseMove { x: 0, y: 0 }, MARKER]) != 2
-            {
+            if self.held() {
                 return None;
             }
-            wait_until(stamp.saturating_add(ECHO_MS), || {
-                self.record.mouse.load(Acquire) == 1 && self.record.marker.load(Acquire) == 1
-            })
-            .then(now_ms)
+            let screen = self.probe_screen();
+            let before = self.probe_position()?;
+            let mouse = absolute_mouse_probe(before, screen)?;
+            if self.person() {
+                return None;
+            }
+            let echo = (self.post(&[mouse, MARKER]) == 2
+                && wait_until(stamp.saturating_add(ECHO_MS), || {
+                    self.record.mouse.load(Acquire) == 1 && self.record.marker.load(Acquire) == 1
+                }))
+            .then(now_ms);
+            if self.probe_position()? != before {
+                // Treat unexplained movement as person input, not a position to undo.
+                self.record.person.store(now_ms(), Release);
+                return None;
+            }
+            echo
         });
         if echo.is_none() {
             self.lost.store(true, Release);
