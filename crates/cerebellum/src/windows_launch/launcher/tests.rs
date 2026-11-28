@@ -1,0 +1,501 @@
+use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+
+use cerebellum_core::identity::{
+    AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
+};
+use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage};
+use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
+use cerebellum_windows::spawn::read_command_line_arguments;
+
+use crate::browser_launch::{
+    AuthorizedLaunchIntent, DurableLaunchJournal, LaunchGenerationRecord, LaunchProfile,
+    LAUNCH_JOURNAL_FILE_NAME,
+};
+use crate::browser_launch_shared::launch_journal_config;
+use crate::launch_recovery::ClearRefusal;
+use crate::profile_custody::current_supervisor_generation;
+use crate::windows_launch::discovery::DiscoveryRoots;
+use crate::{HealthState, Planes};
+
+struct TestHome(PathBuf);
+
+impl TestHome {
+    fn new() -> Self {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ck launch ä {:016x}", u64::from_le_bytes(nonce)));
+        cerebellum_core::private_fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn journal_path(home: &Path) -> PathBuf {
+    home.join("cortexkit")
+        .join("cerebellum")
+        .join("journal")
+        .join(LAUNCH_JOURNAL_FILE_NAME)
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(path: &Path, result: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                result.insert(path.clone(), None);
+                walk(&path, result);
+            } else {
+                result.insert(path.clone(), Some(fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    walk(root, &mut result);
+    result
+}
+
+fn accepted() -> AcceptedBindFacts {
+    AcceptedBindFacts {
+        identity: RouteIdentity {
+            witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            conversation_key: "fixture-conversation".into(),
+            agent_project_id: "fixture-project".into(),
+            session_kind: SessionKind::Primary,
+            profile_disposition: ProfileDisposition::Durable,
+            origin: Default::default(),
+        },
+        principal: None,
+        agent_project_id_attested: true,
+        acts_as_agent: true,
+        session_kind_attested: true,
+        control_operations: Vec::new(),
+        effective_capability_scope: None,
+        consumer_capabilities: Vec::new(),
+        surface: RouteSurface::Tools,
+        scope: None,
+        call_mode: subc_protocol::call_mode::CallMode::Classic,
+        codemode_head: None,
+        flow_id: None,
+    }
+}
+
+#[test]
+fn windows_launch_production_refuses_before_discovery_custody_journal_or_spawn() {
+    use crate::browser_launch_service::DISCOVERY_ATTEMPTS;
+
+    let root = TestHome::new();
+    let missing = root.0.join("missing-discovery-root");
+    let roots = DiscoveryRoots::new(Some(missing.clone()), None, None);
+    let config = Planes::short_test_browser_config();
+    let discovery_attempts = DISCOVERY_ATTEMPTS.with(std::cell::Cell::get);
+    let (planes, _) = Planes::with_windows_browser_test_root(
+        std::sync::Arc::new(HealthState::new()),
+        config,
+        &root.0,
+        roots,
+        Vec::new(),
+    )
+    .unwrap();
+    let before = snapshot(&root.0);
+    assert!(!missing.exists());
+    let attempts = SPAWN_ATTEMPTS.with(std::cell::Cell::get);
+    let refusal = match planes
+        .launch_service
+        .as_ref()
+        .unwrap()
+        .launch(&accepted(), "not-launched")
+    {
+        Ok(_) => panic!("production launched without a bounded transport"),
+        Err(refusal) => refusal,
+    };
+    assert_eq!(refusal, PlatformLaunchError::ProcessControl.refusal());
+    assert_eq!(
+        DISCOVERY_ATTEMPTS.with(std::cell::Cell::get),
+        discovery_attempts
+    );
+    assert_eq!(SPAWN_ATTEMPTS.with(std::cell::Cell::get), attempts);
+    assert_eq!(snapshot(&root.0), before);
+    let journal = DurableLaunchJournal::open(
+        launch_journal_config(),
+        FilesystemJournalStorage::new(journal_path(&root.0)),
+    )
+    .unwrap();
+    assert!(journal.read_attempt(1).is_err());
+    let clear = planes
+        .management
+        .launch_recovery_registry()
+        .preview("fixture-project", None);
+    assert!(matches!(clear, Err(ClearRefusal::ProcessTableUnreadable)));
+}
+
+#[test]
+fn windows_launch_fixture_does_not_fall_back_from_an_invalid_root() {
+    let absent = TestHome::new();
+    let absent = absent.0.join("absent");
+    assert!(Planes::with_windows_browser_test_root(
+        std::sync::Arc::new(HealthState::new()),
+        Planes::short_test_browser_config(),
+        &absent,
+        DiscoveryRoots::new(None, None, None),
+        Vec::new(),
+    )
+    .is_err());
+    assert!(!absent.exists());
+}
+
+#[test]
+fn windows_launch_refuses_working_directory_different_from_journalled_profile() {
+    let canonical = Path::new(r"\\?\C:\fixture path\ä");
+    let stripped = Path::new(r"C:\fixture path\ä");
+    assert!(check_working_directory(canonical, stripped).is_ok());
+    assert!(check_working_directory(canonical, Path::new(r"C:\fixture path\other")).is_err());
+    assert!(check_working_directory(canonical, canonical).is_err());
+    assert!(check_working_directory(stripped, stripped).is_err());
+}
+
+fn prepare_real(
+    root: &TestHome,
+) -> (
+    PreparedWindowsLaunch,
+    HeldRoot,
+    cerebellum_windows::profile_fs::HeldProfile,
+) {
+    let mut config = Planes::short_test_browser_config();
+    config.executable_path = Some(
+        std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+            .expect("installed Chrome fixture")
+            .into(),
+    );
+    let (_, service) = Planes::with_windows_browser_test_root(
+        std::sync::Arc::new(HealthState::new()),
+        config,
+        &root.0,
+        DiscoveryRoots::new(None, None, None),
+        std::env::var_os("SystemRoot")
+            .map(|value| ("SystemRoot".into(), value))
+            .into_iter()
+            .chain([("CK_LAUNCH_SECRET".into(), "not-for-chrome".into())])
+            .collect(),
+    )
+    .unwrap();
+    let executable = service.prepare_executable().unwrap();
+    let held_root = HeldRoot::open(&root.0, false, |expected, actual| {
+        if expected.eq_ignore_ascii_case(actual) {
+            Ok(())
+        } else {
+            Err(OpenError::Unstable)
+        }
+    })
+    .unwrap();
+    let profile = held_root
+        .create_profile(Path::new("browser profile"))
+        .unwrap();
+    let forms = checked_path_forms(profile.path().as_os_str()).unwrap();
+    let prepared = service
+        .prepare_barred(
+            executable,
+            ProfileLaunchInput {
+                route: LaunchRouteIdentity {
+                    principal: "fixture".into(),
+                    conversation_key: "fixture-conversation".into(),
+                    agent_project_id: "fixture-project".into(),
+                    session_kind: SessionKind::Primary,
+                },
+                profile: LaunchProfileIdentity {
+                    profile_uuid: "fixture-profile".into(),
+                    canonical_profile_path: Vec::new(),
+                    disposition: LaunchProfile::Registry(ProfileDisposition::Durable),
+                },
+                canonical_directory: profile.path().to_path_buf(),
+                working_directory: PathBuf::from(forms.spawn()),
+                attempt_id: "fixture-attempt".into(),
+                holder_id: "fixture-holder".into(),
+                supervisor: current_supervisor_generation().unwrap(),
+            },
+        )
+        .unwrap();
+    (prepared, held_root, profile)
+}
+
+fn bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
+    arg.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+fn check_barred_vector(headful: bool) {
+    let root = TestHome::new();
+    let (prepared, _held, profile) = prepare_real(&root);
+    assert_eq!(prepared.launcher.headful_ci, headful);
+    let quarantined: Vec<_> = prepared
+        .launcher
+        .quarantined
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let prepared_pair = prepared
+        .launcher
+        .prepared
+        .as_ref()
+        .unwrap()
+        .pipe
+        .handle_argument();
+    let profile_forms = checked_path_forms(profile.path().as_os_str()).unwrap();
+    let working_dir = Path::new(profile_forms.spawn());
+    let mut production = browser_launch_arguments(working_dir, &working_dir.join("crash-dumps"));
+    production.push(prepared_pair);
+    if !headful {
+        production.push("--headless=new".into());
+    }
+    assert_eq!(quarantined, production);
+    let storage = FilesystemJournalStorage::new(journal_path(&root.0));
+    let mut journal = DurableLaunchJournal::open(launch_journal_config(), storage.clone()).unwrap();
+    let (barred, attestation) = prepared.commit_barred(&mut journal).unwrap();
+    assert_eq!(barred.process.wait(0).unwrap(), None);
+    assert_eq!(
+        barred.process.token_integrity_and_administrators().unwrap(),
+        (0x2000, false)
+    );
+    barred.terminate_and_reap().unwrap();
+    drop(journal);
+    let journal = DurableLaunchJournal::open(launch_journal_config(), storage).unwrap();
+    let audit = journal.read_attempt(1).unwrap();
+    let intent: AuthorizedLaunchIntent = serde_json::from_slice(&audit.descriptor_bytes).unwrap();
+    let generation: LaunchGenerationRecord = serde_json::from_slice(
+        &audit
+            .attachment_slots
+            .iter()
+            .find(|slot| slot.slot == "browser.launch.generation")
+            .unwrap()
+            .opaque_bytes,
+    )
+    .unwrap();
+    let persisted: LaunchAttestationRecord = serde_json::from_slice(
+        &audit
+            .attachment_slots
+            .iter()
+            .find(|slot| slot.slot == "browser.launch.attestation")
+            .unwrap()
+            .opaque_bytes,
+    )
+    .unwrap();
+    assert_eq!(generation.intent, intent);
+    assert_eq!(persisted.generation, generation);
+    assert_eq!(persisted, attestation);
+    assert_eq!(
+        intent.profile.canonical_profile_path,
+        bytes(profile.path().as_os_str())
+    );
+    assert_eq!(
+        intent.launch_vector.arguments,
+        quarantined.iter().map(|arg| bytes(arg)).collect::<Vec<_>>()
+    );
+    let line = intent.launch_vector.lp_command_line.unwrap();
+    let (pairs, remainder) = line.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let line = pairs
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect::<Vec<_>>();
+    let parsed = read_command_line_arguments(&line).unwrap();
+    let VerifiedExecutableIdentity::WindowsImage(identity) = intent.verified_executable_identity
+    else {
+        panic!("expected a Windows image")
+    };
+    let image = checked_path_forms(identity.canonical_image_path.as_os_str()).unwrap();
+    assert_eq!(
+        intent.launch_vector.executable,
+        bytes(identity.canonical_image_path.as_os_str())
+    );
+    assert_eq!(parsed[0], image.spawn());
+    assert_eq!(parsed[1..], quarantined);
+    assert_eq!(
+        intent.launch_vector.environment,
+        vec![(
+            bytes(std::ffi::OsStr::new("SystemRoot")),
+            bytes(&std::env::var_os("SystemRoot").expect("Windows fixture must have SystemRoot")),
+        )]
+    );
+}
+
+#[test]
+#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+fn windows_browser_real_barred_vector_is_quarantined_and_journalled_byte_for_byte() {
+    check_barred_vector(false);
+}
+
+#[test]
+#[ignore = "requires the CI headful gate and native Chrome; never resumes the child"]
+fn windows_browser_headful_barred_launch_preserves_the_production_vector() {
+    check_barred_vector(true);
+}
+
+#[test]
+#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
+    let root = TestHome::new();
+    let (mut prepared, _held, _profile) = prepare_real(&root);
+    let unrelated = File::create(root.0.join("not-the-image")).unwrap();
+    let wrong_id = cerebellum_windows::file_identity(&unrelated).unwrap();
+    prepared
+        .launcher
+        .prepared
+        .as_mut()
+        .unwrap()
+        .executable
+        .image_id = wrong_id;
+    let VerifiedExecutableIdentity::WindowsImage(expected) =
+        &mut prepared.request.verified_executable_identity
+    else {
+        panic!("Windows fixture must have a Windows image identity");
+    };
+    // Keep the journal claim in agreement with the held claim. Only a fresh
+    // read of the child's actual image should detect the different file ID.
+    expected.volume_serial_number = wrong_id.volume_serial_number();
+    expected.file_id = wrong_id.file_id();
+    let mut journal =
+        DurableLaunchJournal::open(launch_journal_config(), InMemoryJournalStorage::new()).unwrap();
+    assert!(matches!(
+        prepared.commit_barred(&mut journal),
+        Err(AttestedLaunchError::ImageAttestationFailed { .. })
+    ));
+    assert!(journal.read_attempt(1).unwrap().attachment_slots.is_empty());
+}
+
+#[test]
+fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
+    use crate::browser_launch::{VerifiedLaunchVector, WindowsRecoveryBasis};
+    use crate::browser_launch_service::STARTUP_RECOVERIES;
+    use crate::profile_custody::{
+        FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyAcquisition,
+        ProfileCustodyKey, ProfileCustodyLocks,
+    };
+
+    let home = TestHome::new();
+    let lifecycle = crate::windows_launch::data_root::open_at_data_home(&home.0)
+        .unwrap()
+        .unwrap();
+    let root = lifecycle.registry().root().canonical_path();
+    let custody_root = root.join(".ck-browser-profile-custody");
+    let journal_path = journal_path(&home.0);
+    let mut journal = DurableLaunchJournal::open(
+        launch_journal_config(),
+        FilesystemJournalStorage::prepare(&journal_path).unwrap(),
+    )
+    .unwrap();
+    let current = current_supervisor_generation().unwrap();
+    let dead = SupervisorGeneration::from_windows_filetime(current.pid, current.start_time + 1);
+    let owner = |generation| {
+        ProfileCustodyLocks::open(
+            root,
+            generation,
+            FilesystemProfileCustodyJournal::open(&custody_root).unwrap(),
+            KernelSupervisorLiveness,
+        )
+        .unwrap()
+    };
+    let mut record = |generation, name: &str| {
+        let mut owner = owner(generation);
+        let key = ProfileCustodyKey::durable(name);
+        let holder = owner.mint_holder().unwrap();
+        let ProfileCustodyAcquisition::Acquired(mut claim) =
+            owner.acquire(key, holder.clone()).unwrap()
+        else {
+            panic!("new profile must be available")
+        };
+        let profile = root.join(name);
+        fs::create_dir(&profile).unwrap();
+        owner.bind_profile_directory(&mut claim, &profile).unwrap();
+        let image = PathBuf::from(r"\\?\C:\fixture\chrome.exe");
+        let mut vector = VerifiedLaunchVector::new(&image, &[], &[]);
+        vector.lp_command_line = Some(bytes(std::ffi::OsStr::new(r"C:\fixture\chrome.exe")));
+        let intent = AuthorizedLaunchIntent {
+            format_version: "ck-browser-launch-attestation/v6".into(),
+            launch_attempt_id: format!("attempt-{name}"),
+            holder_id: holder.as_str().into(),
+            route: LaunchRouteIdentity {
+                principal: "fixture".into(),
+                conversation_key: name.into(),
+                agent_project_id: name.into(),
+                session_kind: SessionKind::Primary,
+            },
+            profile: LaunchProfileIdentity {
+                profile_uuid: name.into(),
+                canonical_profile_path: bytes(claim.profile_directory().unwrap().as_os_str()),
+                disposition: LaunchProfile::Registry(ProfileDisposition::Durable),
+            },
+            verified_executable_identity: VerifiedExecutableIdentity::WindowsImage(
+                WindowsVerifiedExecutable {
+                    canonical_image_path: image,
+                    publisher: "Google LLC".into(),
+                    root_certificate_sha256: [1; 32],
+                    image_sha256: [2; 32],
+                    volume_serial_number: 3,
+                    file_id: [4; 16],
+                    revocation_checked: true,
+                    token_elevated: false,
+                    skipped_candidates: Vec::new(),
+                    install_writable_by_user: Some(false),
+                },
+            ),
+            launch_vector: vector,
+            supervisor_generation: Some(generation),
+        };
+        let sequence = journal.record_intent(&intent).unwrap().sequence();
+        (sequence, claim)
+    };
+    let (dead_attempt, dead_claim) = record(dead, "dead");
+    let (live_attempt, live_claim) = record(current, "live");
+    let before = journal.read_attempt(live_attempt).unwrap();
+    drop(journal);
+    let count = STARTUP_RECOVERIES.with(std::cell::Cell::get);
+    let (planes, service) = Planes::with_windows_browser_test_root(
+        std::sync::Arc::new(HealthState::new()),
+        Planes::short_test_browser_config(),
+        &home.0,
+        DiscoveryRoots::new(None, None, None),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(STARTUP_RECOVERIES.with(std::cell::Cell::get), count + 1);
+    let [pending] = service.pending_recovery() else {
+        panic!("only the live reservation should be pending")
+    };
+    assert_eq!(pending.holder_id, live_claim.holder_id().as_str());
+    let journal = DurableLaunchJournal::open(
+        launch_journal_config(),
+        FilesystemJournalStorage::new(journal_path),
+    )
+    .unwrap();
+    assert!(journal
+        .active_launch_record(dead_attempt)
+        .unwrap()
+        .is_none());
+    assert_eq!(journal.read_attempt(live_attempt).unwrap(), before);
+    let recovered = journal.read_attempt(dead_attempt).unwrap();
+    let proof = recovered
+        .attachment_slots
+        .iter()
+        .find(|slot| slot.slot == "browser.launch.recovery_clear")
+        .unwrap();
+    let proof: serde_json::Value = serde_json::from_slice(&proof.opaque_bytes).unwrap();
+    assert_eq!(
+        proof["basis"],
+        serde_json::to_value(WindowsRecoveryBasis::NeverResumedHolderGone).unwrap()
+    );
+    let owner = owner(current);
+    assert!(owner.verify_exact_holder(&dead_claim).is_err());
+    owner.verify_exact_holder(&live_claim).unwrap();
+    assert!(planes.launch_service.is_some());
+}

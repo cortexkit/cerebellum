@@ -1054,6 +1054,53 @@ where
         Ok(ProfileCustodyRelease::Released)
     }
 
+    /// Release the recorded holder only if its supervisor generation is gone
+    /// and its profile path matches. The caller coordinates journal writes and
+    /// must already have proved that the browser cannot still use the profile.
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    pub(crate) fn release_recovered_windows(
+        &mut self,
+        key: &ProfileCustodyKey,
+        holder: &str,
+        supervisor: SupervisorGeneration,
+        canonical_profile_path: &Path,
+    ) -> Result<(), ProfileCustodyLockError> {
+        if supervisor.windows_filetime().is_none()
+            || self.liveness.observe(supervisor) != SupervisorLiveness::NotLive
+        {
+            return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
+        }
+        let _process_guard = IN_PROCESS_COORDINATION
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| io::Error::other("profile-custody mutex poisoned"))?;
+        let _coordination = self.lock_coordination_file()?;
+        let path = self.root.join(key.filename());
+        let Some(installed) = read_record_if_present(&path)? else {
+            return Ok(());
+        };
+        if installed.holder_id.as_str() != holder || installed.supervisor() != supervisor {
+            return Err(ProfileCustodyLockError::HolderMismatch);
+        }
+        if installed.profile_directory.as_deref().map(Path::as_os_str)
+            != Some(canonical_profile_path.as_os_str())
+        {
+            return Err(ProfileCustodyLockError::DirectoryMismatch);
+        }
+        if self.liveness.observe(installed.supervisor()) != SupervisorLiveness::NotLive {
+            return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
+        }
+        self.journal
+            .record(&ProfileCustodyEvent::new(
+                ProfileCustodyEventKind::HolderRelease,
+                &installed,
+                None,
+            ))
+            .map_err(ProfileCustodyLockError::Journal)?;
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     fn record_for_exact_holder(
         &mut self,
         claim: &ProfileCustodyClaim,

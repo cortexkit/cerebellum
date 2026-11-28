@@ -76,13 +76,15 @@ pub struct TriedRoot {
     pub path: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedCandidate {
     pub path: PathBuf,
     pub reason: SkipReason,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkipReason {
     Missing,
     WrongMachine { found: u16, native: u16 },

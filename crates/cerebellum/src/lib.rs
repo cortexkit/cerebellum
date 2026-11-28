@@ -41,12 +41,24 @@ pub mod browser_launch;
 pub mod browser_launch_readiness;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod browser_launch_service;
+#[cfg(all(windows, feature = "windows-browser-release"))]
+#[path = "windows_launch/service.rs"]
+pub mod browser_launch_service;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, feature = "windows-browser-release")
+))]
+#[path = "browser_launch_service/shared.rs"]
+mod browser_launch_shared;
 #[cfg(windows)]
 pub mod windows_launch {
     pub mod data_root;
     #[cfg(feature = "windows-browser-release")]
     pub mod discovery;
     pub mod generation;
+    #[cfg(feature = "windows-browser-release")]
+    pub(crate) mod launcher;
     #[cfg(feature = "windows-browser-release")]
     pub mod writability;
 }
@@ -2231,7 +2243,11 @@ fn prepare_module(
     // an attested orphan from a previous process cannot race a fresh spawn. That
     // ordering matters on every platform that can launch, not only the first one
     // that could.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, feature = "windows-browser-release")
+    ))]
     if planes.launch_service.is_none() {
         if let Some(browser) = browser_config.clone() {
             // Startup recovery belongs before `module_loop`: once that loop owns
@@ -2245,6 +2261,7 @@ fn prepare_module(
                     &planes.management.launch_recovery_registry(),
                 ),
             );
+            #[cfg(unix)]
             planes.capture.set_launcher(service.clone());
             planes.launch_service =
                 Some(service as Arc<dyn browser_session::BrowserSessionLauncher>);

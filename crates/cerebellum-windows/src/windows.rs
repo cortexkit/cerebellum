@@ -1,7 +1,7 @@
 use std::{
     ffi::c_void,
     mem,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
 };
 
 use windows_sys::Win32::{
@@ -67,6 +67,12 @@ impl RetainedProcessHandle {
 
     pub(crate) fn raw_handle(&self) -> HANDLE {
         self.handle.as_raw_handle()
+    }
+}
+
+impl AsHandle for RetainedProcessHandle {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
     }
 }
 
