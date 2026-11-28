@@ -218,9 +218,7 @@ fn bound_advertised_rows() -> Vec<&'static str> {
         "computer.type",
         "computer.keys",
         "computer.takeover_move",
-        #[cfg(not(target_os = "linux"))]
         "computer.takeover_click",
-        #[cfg(not(target_os = "linux"))]
         "computer.takeover_drag",
         "computer.takeover_scroll",
         "computer.wait",
@@ -239,9 +237,7 @@ fn bound_advertised_rows_but(withheld: &[&str]) -> Vec<&'static str> {
 
 const TAKEOVER_ROWS: &[&str] = &[
     "computer.takeover_move",
-    #[cfg(not(target_os = "linux"))]
     "computer.takeover_click",
-    #[cfg(not(target_os = "linux"))]
     "computer.takeover_drag",
     "computer.takeover_scroll",
 ];
@@ -365,8 +361,8 @@ fn complete_immutable_pins_advertise_only_canonical_runtime_rows_and_keep_zero_e
     assert_eq!(evidence.frozen_row_count, 13);
     assert_eq!(evidence.advertised_capabilities, computer_tools);
 
-    // Full bindings still do not admit Linux point presses or unmeasured down
-    // gestures. Only the macOS fixture advertises every frozen row.
+    // The Linux fixture admits click and drag but not point press. Only the
+    // macOS fixture advertises every frozen row.
     //
     // This is a release-visible claim: it says what a caller can do on the
     // computer plane rather than only what it declares. Changing this
@@ -449,9 +445,7 @@ fn caller_manifest_requires_the_input_review_to_advertise_keystrokes() {
         "computer.press_point",
         "computer.write_text",
         "computer.takeover_move",
-        #[cfg(not(target_os = "linux"))]
         "computer.takeover_click",
-        #[cfg(not(target_os = "linux"))]
         "computer.takeover_drag",
         "computer.takeover_scroll",
     ] {
@@ -753,8 +747,12 @@ fn every_missing_pin_is_reported_as_external_input_and_suppresses_affected_adver
             #[cfg(target_os = "linux")]
             LinuxReleaseInputs::FRONTING => assert_eq!(
                 admitted,
-                bound_advertised_rows_but(&["computer.type", "computer.keys"]),
-                "{gate} governs the keystroke rows"
+                bound_advertised_rows_but(&[
+                    "computer.type",
+                    "computer.keys",
+                    "computer.takeover_click"
+                ]),
+                "{gate} governs keystrokes and click, but not the frontmost drag route"
             ),
             "takeover_pointer_fronting_review_revision" => {
                 assert!(cerebellum::takeover_pointer_fronting_admitted(
@@ -763,10 +761,16 @@ fn every_missing_pin_is_reported_as_external_input_and_suppresses_affected_adver
                 assert!(!cerebellum::takeover_pointer_fronting_admitted(
                     &context.inputs
                 ));
-                let mut legacy = bound_advertised_rows();
-                legacy.retain(|row| *row != "computer.takeover_click");
+                #[cfg(target_os = "linux")]
                 assert_eq!(
-                    admitted, legacy,
+                    admitted,
+                    bound_advertised_rows(),
+                    "{gate} is not the X11 fronting review"
+                );
+                #[cfg(not(target_os = "linux"))]
+                assert_eq!(
+                    admitted,
+                    bound_advertised_rows_but(&["computer.takeover_click"]),
                     "unbound drag retains its legacy frontmost-only route; click remains withheld"
                 );
             }

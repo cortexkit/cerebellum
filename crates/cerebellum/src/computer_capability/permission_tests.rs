@@ -506,7 +506,10 @@ fn linux_reviews_admit_only_their_rows_independent_of_startup_readings() {
                 expected.extend(["type", "keys"]);
             }
             if mask & 40 == 40 {
-                expected.extend(["takeover_move", "takeover_scroll"]);
+                expected.extend(["takeover_move", "takeover_drag", "takeover_scroll"]);
+                if mask & 16 != 0 {
+                    expected.push("takeover_click");
+                }
             }
         }
         if mask & 5 == 5 {
@@ -609,4 +612,15 @@ fn linux_down_gesture_measurement_does_not_require_fronting_for_drag() {
     assert!(Keys::row_reviewed(TakeoverDrag, bound, true));
     assert!(!Keys::row_reviewed(TakeoverClick, bound, true));
     assert!(Keys::row_reviewed(TakeoverClick, |_| true, true));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_unmeasured_down_gestures_are_withheld_even_with_all_reviews_bound() {
+    use cerebellum_computer::{audit::ComputerCapability::*, platform::LinuxReleaseInputs as Keys};
+    let all_reviews_bound = |_: &str| true;
+    for row in [TakeoverClick, TakeoverDrag] {
+        assert!(!Keys::row_reviewed(row, all_reviews_bound, false));
+        assert!(Keys::row_reviewed(row, all_reviews_bound, true));
+    }
 }
