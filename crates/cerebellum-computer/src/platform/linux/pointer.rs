@@ -1,11 +1,12 @@
 //! X11 takeover posts are seat-wide. Window and accessibility checks authorize
 //! each destination, not just the application or the first point in a gesture.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerebellum_linux::x11::{Connection, Rect, WindowFacts};
 
-use super::input::{self, bracket, Seat, PERSON};
+use super::input::{self, bracket, PointerPress, Seat, PERSON};
 use super::{atspi, tree, Error, Source};
 use crate::dispatch::{BracketReport, CutoffGate};
 use crate::platform::process_event::SequencePostFailure;
@@ -271,7 +272,7 @@ fn contained(
     client: u32,
     grant: &ProcessGrant,
     point: Point,
-) -> Result<Rect, &'static str> {
+) -> Result<(Rect, u32), &'static str> {
     let rect = client_geometry(x, client, grant)?;
     let (px, py) = (i32::from(point.0), i32::from(point.1));
     if px < rect.x
@@ -291,7 +292,7 @@ fn contained(
     {
         return Err(UNVERIFIABLE);
     }
-    Ok(rect)
+    Ok((rect, leaf))
 }
 
 #[derive(Clone, Copy)]
@@ -398,7 +399,11 @@ impl Posting<'_> {
     ) -> Result<(), SequencePostFailure> {
         let seat = target.seat;
         let x = &seat.connection;
-        let mut held = Held { seat, button: None };
+        let mut held = Held {
+            seat,
+            press: None,
+            release_attempted: false,
+        };
         let mut last_post: Option<Instant> = None;
         let stop = || {
             if stopped() {
@@ -440,20 +445,25 @@ impl Posting<'_> {
                 if let Some(guard) = &self.scroll_guard {
                     (guard.0)().map_err(|_| UNVERIFIABLE)?;
                 }
-                let rect = contained(x, id, target.grant, point)?;
+                let (rect, _) = contained(x, id, target.grant, point)?;
                 let matched_frame = self.source.pointer_floor(target, rect, point, deadline)?;
                 if !target.window.current()
                     || !target.active().unwrap_or(false)
                     || matched_frame
                         .is_some_and(|matched| outer_frame(target, rect) != Some(matched))
-                    || contained(x, id, target.grant, point)? != rect
+                {
+                    return Err(UNVERIFIABLE);
+                }
+                let (latest_rect, leaf) = contained(x, id, target.grant, point)?;
+                if latest_rect != rect
                     || !buttons_match(seat, holding)?
                     || matches!(event, Event::Button(..))
                         && x.pointer_position().ok() != Some(point)
                 {
                     return Err(UNVERIFIABLE);
                 }
-                stop()
+                stop()?;
+                Ok(leaf)
             };
             // Check the drag's destination before starting a gesture as well
             // as when we reach it: a known unsafe end never gets a press.
@@ -471,31 +481,53 @@ impl Posting<'_> {
                         );
                     }
                 }
-                check(point, event, held.button, report.posts_returned != 0)?;
+                let leaf = check(point, event, held.button(), report.posts_returned != 0)?;
                 if matches!(event, Event::Motion(_)) && x.pointer_position().ok() == Some(point) {
                     continue;
                 }
                 let down = matches!(event, Event::Button(_, true));
-                let observed = seat.post_pointer(event, baseline.inputs, || {
-                    stop()?;
-                    if cutoff.is_some_and(|gate| !gate.begin_post(down)) {
-                        return Err("fronting_bound_exceeded");
-                    }
-                    if let Event::Button(button, true) = event {
-                        held.button = Some(button);
-                    }
-                    Ok(())
-                })?;
+                let new_press = if down {
+                    let leaf = if leaf == id {
+                        target.window.clone()
+                    } else {
+                        let record = seat.record(leaf).map_err(|_| UNVERIFIABLE)?;
+                        if !record.matches(target.grant) {
+                            return Err(UNVERIFIABLE);
+                        }
+                        Arc::new(record)
+                    };
+                    Some(PointerPress::new(target.window.clone(), leaf).map_err(|_| UNVERIFIABLE)?)
+                } else {
+                    None
+                };
+                let up = matches!(event, Event::Button(_, false));
+                let release = held
+                    .press
+                    .as_ref()
+                    .filter(|_| up)
+                    .map(|(_, press)| press.clone());
+                let observed =
+                    seat.post_pointer(event, baseline.inputs, release.as_ref(), || {
+                        stop()?;
+                        if cutoff.is_some_and(|gate| !gate.begin_post(down)) {
+                            return Err("fronting_bound_exceeded");
+                        }
+                        if let (Event::Button(button, true), Some(press)) = (event, &new_press) {
+                            held.press = Some((button, press.clone()));
+                        }
+                        held.release_attempted = up;
+                        Ok(())
+                    })?;
                 last_post = Some(Instant::now());
                 report.posts_returned += 1;
                 report.generation_verifications += 1;
-                if matches!(event, Event::Button(_, false)) {
+                if up {
                     if !buttons_match(seat, None)? {
                         return Err(UNVERIFIABLE);
                     }
-                    held.button = None;
+                    held.press = None;
                 }
-                if held.button.is_none() {
+                if held.press.is_none() {
                     if let Some(gate) = cutoff {
                         gate.all_released();
                     }
@@ -516,8 +548,8 @@ impl Posting<'_> {
                     gate.all_released();
                 }
             }
-            // A failed guard after a press retains its reason even when the
-            // paired cleanup post has to be sent without a recipient check.
+            // Keep the original refusal even if the paired cleanup release
+            // was diverted to our own window.
             bracket::failure(reason, report.posts_returned, disposition)
         })
     }
@@ -539,15 +571,23 @@ fn buttons_match(seat: &Seat, held: Option<u8>) -> Result<bool, &'static str> {
 
 struct Held<'a> {
     seat: &'a Seat,
-    button: Option<u8>,
+    press: Option<(u8, PointerPress)>,
+    release_attempted: bool,
 }
 
 impl Held<'_> {
+    fn button(&self) -> Option<u8> {
+        self.press.as_ref().map(|(button, _)| *button)
+    }
+
     fn release(&mut self) -> HeldStateDisposition {
-        let Some(button) = self.button.take() else {
+        let Some((button, press)) = self.press.take() else {
             return HeldStateDisposition::NoneHeld;
         };
-        if self.seat.release_button(button).is_ok()
+        // Don't retry a release that may have posted, or that was withheld
+        // because the catcher wasn't the pointer child.
+        if !self.release_attempted
+            && press.release(button).is_ok()
             && self
                 .seat
                 .connection

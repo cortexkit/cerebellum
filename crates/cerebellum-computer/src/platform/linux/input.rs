@@ -204,6 +204,7 @@ impl Seat {
         &self,
         event: super::pointer::Event,
         inputs: u64,
+        press: Option<&PointerPress>,
         commit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Result<(), &'static str>, &'static str> {
         use super::pointer::{Event, UNVERIFIABLE};
@@ -213,6 +214,7 @@ impl Seat {
             return Err(PERSON);
         }
         commit()?;
+        let mut route = ReleaseRoute::PressClient;
         let raw = match event {
             Event::Motion(point) => {
                 self.connection
@@ -220,27 +222,26 @@ impl Seat {
                     .map_err(|_| UNVERIFIABLE)?;
                 RawInput::Motion(point.0.into(), point.1.into())
             }
-            Event::Button(button, down) => {
+            Event::Button(button, true) => {
                 self.connection
-                    .post_pointer_button(button, down)
+                    .post_pointer_button(button, true)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Button(button.into(), down)
+                RawInput::Button(button.into(), true)
+            }
+            Event::Button(button, false) => {
+                route = press
+                    .ok_or(UNVERIFIABLE)?
+                    .post_release(&observer, button)
+                    .map_err(|_| UNVERIFIABLE)?;
+                RawInput::Button(button.into(), false)
             }
         };
         Ok(self
             .consume(&mut observer, Some(Echo::exact(raw)), None)
-            .map(|_| ()))
-    }
-
-    pub(super) fn release_button(&self, button: u8) -> Result<(), Error> {
-        let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
-        self.connection.post_pointer_button(button, false)?;
-        let _ = self.consume(
-            &mut observer,
-            Some(Echo::exact(RawInput::Button(button.into(), false))),
-            None,
-        );
-        Ok(())
+            .and(match route {
+                ReleaseRoute::PressClient => Ok(()),
+                ReleaseRoute::Catcher => Err(UNVERIFIABLE),
+            }))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
@@ -444,6 +445,81 @@ pub struct WindowRecord {
     pub id: u32,
     stamp: u64,
     binding: Option<(u32, String)>,
+}
+
+#[derive(Clone)]
+pub struct PointerPress {
+    target: Arc<WindowRecord>,
+    leaf: Arc<WindowRecord>,
+    target_client: u32,
+}
+
+enum ReleaseRoute {
+    PressClient,
+    Catcher,
+}
+
+impl PointerPress {
+    pub fn new(target: Arc<WindowRecord>, leaf: Arc<WindowRecord>) -> Result<Self, Error> {
+        if !Arc::ptr_eq(&target.seat, &leaf.seat) {
+            return Err(Error::Unreadable);
+        }
+        let target_client = target.seat.connection.resource_client(target.id)?;
+        Ok(Self {
+            target,
+            leaf,
+            target_client,
+        })
+    }
+
+    fn post_release(&self, observer: &Observer, button: u8) -> Result<ReleaseRoute, Error> {
+        let x = &self.target.seat.connection;
+        let watched =
+            |window: &WindowRecord| observer.watches.get(&window.id) == Some(&window.stamp);
+        let grab = x.grab_server()?;
+        if watched(&self.leaf) && x.window_attributes(self.leaf.id).is_ok() {
+            x.post_pointer_button(button, false)?;
+            return Ok(ReleaseRoute::PressClient);
+        }
+
+        let (point, child) = x.root_pointer()?;
+        if watched(&self.target)
+            && child != 0
+            && x.window_path_at(point).is_ok_and(|path| {
+                path.contains(&self.target.id)
+                    && path
+                        .last()
+                        .is_some_and(|&id| x.resource_client(id) == Ok(self.target_client))
+            })
+        {
+            x.post_pointer_button(button, false)?;
+            return Ok(ReleaseRoute::PressClient);
+        }
+
+        // The press recipient is gone and the pointer can be over another
+        // client. Only a release into our own window may clear that hold.
+        let catcher = grab.release_window(point)?;
+        if x.root_pointer()?.1 != catcher.id() {
+            return Err(Error::Unreadable);
+        }
+        x.post_pointer_button(button, false)?;
+        Ok(ReleaseRoute::Catcher)
+    }
+
+    pub fn release(&self, button: u8) -> Result<(), Error> {
+        let seat = &self.target.seat;
+        let mut observer = seat.observer.lock().map_err(|_| Error::Unreadable)?;
+        // Even if observation has failed, pair the press only after the
+        // server grab and window checks establish a release destination.
+        let _ = seat.consume(&mut observer, None, None);
+        self.post_release(&observer, button)?;
+        let _ = seat.consume(
+            &mut observer,
+            Some(Echo::exact(RawInput::Button(button.into(), false))),
+            None,
+        );
+        Ok(())
+    }
 }
 
 impl WindowRecord {

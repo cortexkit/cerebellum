@@ -32,6 +32,9 @@ const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
+mod button;
+pub use button::{ReleaseWindow, ServerGrab};
+
 #[cfg(feature = "x11-test-support")]
 pub mod fixture;
 
@@ -314,6 +317,8 @@ pub struct Connection {
     after_key_post: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
     after_button_press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "x11-test-support")]
+    button_probe: std::sync::Mutex<fixture::button::Probe>,
 }
 
 impl Connection {
@@ -390,6 +395,8 @@ impl Connection {
             after_key_post: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
             after_button_press: std::sync::Mutex::new(None),
+            #[cfg(feature = "x11-test-support")]
+            button_probe: std::sync::Mutex::default(),
         })
     }
 
@@ -468,18 +475,33 @@ impl Connection {
     }
 
     pub fn pointer_position(&self) -> Result<(i16, i16), Error> {
+        Ok(self.root_pointer()?.0)
+    }
+
+    pub fn root_pointer(&self) -> Result<((i16, i16), u32), Error> {
         let reply = self.wire.query_pointer(self.root())?.reply()?;
         if !reply.same_screen || reply.root != self.root() {
             return Err(Error::Unreadable);
         }
-        Ok((reply.root_x, reply.root_y))
+        Ok(((reply.root_x, reply.root_y), reply.child))
     }
 
     /// Follow server hit testing through the window-manager frame and input-only children.
     pub fn window_at(&self, point: (i16, i16)) -> Result<u32, Error> {
+        self.walk_hit_test(point, |_| {})
+    }
+
+    pub fn window_path_at(&self, point: (i16, i16)) -> Result<Vec<u32>, Error> {
+        let mut path = Vec::new();
+        self.walk_hit_test(point, |window| path.push(window))?;
+        Ok(path)
+    }
+
+    fn walk_hit_test(&self, point: (i16, i16), mut visit: impl FnMut(u32)) -> Result<u32, Error> {
         let root = self.root();
         let mut window = root;
         for _ in 0..64 {
+            visit(window);
             let reply = self
                 .wire
                 .translate_coordinates(root, window, point.0, point.1)?
@@ -615,6 +637,8 @@ impl Connection {
             let Some((event, sequence)) = self.wire.poll_for_event_with_sequence()? else {
                 return Ok(readings);
             };
+            #[cfg(feature = "x11-test-support")]
+            self.button_probe.lock().unwrap().observe(&event);
             let reading = match event {
                 Event::XinputRawKeyPress(e) => {
                     InputReading::Raw(e.sourceid, RawInput::Key(e.detail, true))
@@ -1047,6 +1071,31 @@ impl Connection {
             }
             _ => None,
         })
+    }
+
+    pub fn resource_client(&self, window: u32) -> Result<u32, Error> {
+        if !self.facilities.resource || window == 0 || window == self.root() {
+            return Err(Error::Unreadable);
+        }
+        let ids = self
+            .wire
+            .res_query_client_ids(&[res::ClientIdSpec {
+                client: window,
+                mask: res::ClientIdMask::CLIENT_XID,
+            }])?
+            .reply()?
+            .ids;
+        match ids.as_slice() {
+            [id] if id.spec.mask == res::ClientIdMask::CLIENT_XID && id.spec.client != 0 => {
+                Ok(id.spec.client)
+            }
+            _ => Err(Error::Unreadable),
+        }
+    }
+
+    pub fn window_attributes(&self, window: u32) -> Result<(), Error> {
+        self.wire.get_window_attributes(window)?.reply()?;
+        Ok(())
     }
 
     pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {
