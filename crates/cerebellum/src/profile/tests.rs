@@ -949,11 +949,8 @@ fn contended(resolution: Result<DurableResolution, RegistryError>) -> bool {
 fn a_killed_slot_holder_does_not_lock_out_the_next_open() {
     let scratch = slot_scratch();
     let root = scratch.join("root");
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "--exact",
             "profile::tests::slot_helper_holds_the_registry_slot_until_killed",
@@ -961,9 +958,11 @@ fn a_killed_slot_holder_does_not_lock_out_the_next_open() {
         ])
         .env(SLOT_HELPER_ROOT, &root)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    let mut helper = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
+    #[cfg(not(windows))]
+    let mut helper = command.spawn().unwrap();
     let started = std::time::Instant::now();
     while !scratch.join("ready").exists() {
         assert!(

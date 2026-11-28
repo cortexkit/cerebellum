@@ -81,23 +81,23 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
     let mut result = PROCESS_INFORMATION::default();
     // A null command line passes only argv[0]. The current user's environment
     // is inherited, but neither handles nor job membership are requested.
-    if unsafe {
-        CreateProcessW(
-            path.as_ptr(),
-            null_mut(),
-            null(),
-            null(),
-            0,
-            CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
-            null(),
-            directory.as_ptr(),
-            &startup,
-            &mut result,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    crate::spawn::with_spawn_lock(|| {
+        let created = unsafe {
+            CreateProcessW(
+                path.as_ptr(),
+                null_mut(),
+                null(),
+                null(),
+                0,
+                CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
+                null(),
+                directory.as_ptr(),
+                &startup,
+                &mut result,
+            )
+        };
+        crate::spawn::bool_result(created)
+    })?;
     // Successful CreateProcessW transfers both handles to this caller.
     Ok(SuspendedProcess {
         process: Some(RetainedProcessHandle::from_owned(unsafe {

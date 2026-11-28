@@ -1,8 +1,10 @@
+# A browser launch temporarily marks two DevTools handles inheritable. Other
+# Windows children must start through the shared lock, even if they use no pipe.
 disallowed-methods = [
-    "std::process::Command::spawn",
-    "std::process::Command::output",
-    "std::process::Command::status",
-    "tokio::process::Command::spawn",
-    "tokio::process::Command::output",
-    "tokio::process::Command::status",
+    { path = "std::process::Command::spawn", reason = "use cerebellum_windows::spawn::spawn_command" },
+    { path = "std::process::Command::output", reason = "start under the spawn lock; collect output after releasing it" },
+    { path = "std::process::Command::status", reason = "start under the spawn lock; wait after releasing it" },
+    { path = "tokio::process::Command::spawn", reason = "use cerebellum_windows::spawn::spawn_tokio_command" },
+    { path = "tokio::process::Command::output", reason = "use cerebellum_windows::spawn::output_tokio_command" },
+    { path = "tokio::process::Command::status", reason = "use cerebellum_windows::spawn::status_tokio_command" },
 ]

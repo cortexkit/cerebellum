@@ -95,7 +95,7 @@ fn every_repository_vocabulary_mirror_names_the_current_revision() {
     // No source directory, extension, or individual mirror is exempted.
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this platform fixture only runs a probe binary and does not link the browser launcher"
     )]
     let listing = std::process::Command::new("git")
         .args([

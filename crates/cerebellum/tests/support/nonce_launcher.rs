@@ -27,7 +27,7 @@ fn main() {
     }
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone nonce fixture has no browser launcher"
     )]
     let status = std::process::Command::new(program)
         .args(std::env::args_os().skip(1))

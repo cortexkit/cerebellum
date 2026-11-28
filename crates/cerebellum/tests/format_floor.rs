@@ -465,7 +465,7 @@ fn isolated_stores_neither_create_nor_read_the_operator_floor() {
 
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone format probe only opens test stores and cannot launch a browser in-process"
     )]
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

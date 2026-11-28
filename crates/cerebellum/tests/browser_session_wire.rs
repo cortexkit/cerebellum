@@ -2824,12 +2824,9 @@ fn an_isolated_plane_leaves_nothing_under_the_data_home() {
     let home = scratch.join("home");
     std::fs::create_dir_all(&data_home).expect("create the scratch data home");
     std::fs::create_dir_all(&home).expect("create the scratch home");
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("test binary path"));
+    command
         .args([
             "--exact",
             "an_isolated_plane_leaves_nothing_under_the_data_home",
@@ -2838,9 +2835,12 @@ fn an_isolated_plane_leaves_nothing_under_the_data_home() {
         ])
         .env(ISOLATED_DATA_HOME_CHILD, "1")
         .env("XDG_DATA_HOME", &data_home)
-        .env("HOME", &home)
-        .output()
-        .expect("spawn the child test process");
+        .env("HOME", &home);
+    #[cfg(windows)]
+    let output = cerebellum_windows::spawn::capture_command(&mut command);
+    #[cfg(not(windows))]
+    let output = command.output();
+    let output = output.expect("spawn the child test process");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),

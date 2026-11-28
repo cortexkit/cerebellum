@@ -12,25 +12,23 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         "ckdev-cerebellum-settings",
         std::env::current_exe().unwrap(),
     );
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let output = tokio::time::timeout(
-        hang_guard,
-        tokio::process::Command::new(exe)
-            .args(["--exact", test, "--nocapture"])
-            .envs(cortexkit_test_support::fenced_subc_daemon_env(home.path()))
-            .env(FIXTURE_HOME, home.path())
-            // Make the daemon keep the key that signs settings views in the
-            // fenced home instead of the operator's keychain.
-            .env("SUBC_TEST_CONFIG_GATE", "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("fenced settings test finished within the hang guard")
-    .expect("run the fenced settings test");
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .args(["--exact", test, "--nocapture"])
+        .envs(cortexkit_test_support::fenced_subc_daemon_env(home.path()))
+        .env(FIXTURE_HOME, home.path())
+        // Make the daemon keep the key that signs settings views in the
+        // test home instead of the operator's keychain.
+        .env("SUBC_TEST_CONFIG_GATE", "1")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    let child_output = cerebellum_windows::spawn::output_tokio_command(&mut command);
+    #[cfg(not(windows))]
+    let child_output = command.output();
+    let output = tokio::time::timeout(hang_guard, child_output)
+        .await
+        .expect("fenced settings test finished within the hang guard")
+        .expect("run the fenced settings test");
     assert!(
         output.status.success(),
         "{}\n{}",

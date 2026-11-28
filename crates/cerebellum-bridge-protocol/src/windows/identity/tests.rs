@@ -29,17 +29,13 @@ fn a_retained_handle_observes_exit_without_reopening_the_pid() {
         .join("cmd.exe");
     // A throwaway System32 cmd.exe, not a browser: the test needs a real
     // child to watch exit through a retained handle.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "spawns System32 cmd.exe as a plain child process, never a browser"
-    )]
-    let mut child = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(["/d", "/q", "/k"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut child = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
     let process = Process::open(child.id());
     let before = process.as_ref().is_ok_and(|process| {
         process.require_live().is_ok()

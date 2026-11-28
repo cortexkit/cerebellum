@@ -889,16 +889,15 @@ fn sqlite(
             "SQLite transfer timed out",
         ));
     }
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let mut child = command
+    command
         .arg(store)
         .arg(sql)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    let mut child = cerebellum_windows::spawn::spawn_command(&mut command)?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn()?;
     let mut stdout = child.stdout.take().expect("SQLite stdout is piped");
     // Drain concurrently so a full pipe cannot stop SQLite from exiting.
     // Dropping this thread's handle on timeout does not wait for a blocked read.

@@ -285,7 +285,7 @@ fn signing_tool_reproduces_the_independent_golden_vectors_byte_for_byte() {
         let image = TempImage::new(&vector.image());
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this standalone signing fixture has no browser launcher"
         )]
         let signer = tool("sign")
             .arg("--test-key")
@@ -298,7 +298,7 @@ fn signing_tool_reproduces_the_independent_golden_vectors_byte_for_byte() {
         assert_eq!(image.bytes(), vector.signed_image());
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this standalone signing fixture has no browser launcher"
         )]
         let signer = tool("sign")
             .arg("--test-key")
@@ -325,7 +325,7 @@ fn release_signing_reads_pkcs8_pem_from_stdin_and_verifies_the_pinned_image() {
 
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_success(
         &tool("verify")
@@ -338,7 +338,7 @@ fn release_signing_reads_pkcs8_pem_from_stdin_and_verifies_the_pinned_image() {
     );
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_failure(
         &tool("verify")
@@ -356,7 +356,7 @@ fn release_signing_reads_pkcs8_pem_from_stdin_and_verifies_the_pinned_image() {
 fn release_preflight_refuses_test_key_in_either_case_and_invalid_keys() {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_failure(
         &tool("preflight").output().unwrap(),
@@ -365,7 +365,7 @@ fn release_preflight_refuses_test_key_in_either_case_and_invalid_keys() {
     for invalid in ["", "bad hex", &"0".repeat(64)] {
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this standalone signing fixture has no browser launcher"
         )]
         assert_failure(
             &tool("preflight")
@@ -381,7 +381,7 @@ fn release_preflight_refuses_test_key_in_either_case_and_invalid_keys() {
     ] {
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this standalone signing fixture has no browser launcher"
         )]
         assert_failure(
             &tool("preflight")
@@ -394,7 +394,7 @@ fn release_preflight_refuses_test_key_in_either_case_and_invalid_keys() {
     let key = SigningKey::from_bytes(&[17; 32]).verifying_key();
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_success(
         &tool("preflight")
@@ -419,7 +419,7 @@ fn release_signing_refuses_without_output_on_bad_pin_or_private_key() {
     ] {
         #[allow(
             clippy::disallowed_methods,
-            reason = "migrated by the spawn-wrapper slice"
+            reason = "this standalone signing fixture has no browser launcher"
         )]
         let output = sign_command(image.path(), &public_key_hex, bad_pin)
             .output()
@@ -452,7 +452,7 @@ fn release_signing_refuses_without_output_on_bad_pin_or_private_key() {
     }
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     let output = sign_command(image.path(), TEST_PEER_PUBLIC_KEY_HEX, &pin)
         .output()
@@ -466,13 +466,13 @@ fn assert_unsigned_refuses_even_a_malformed_trailer_marker() {
     let image = TempImage::new(b"MZ");
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_success(&tool("assert-unsigned").arg(image.path()).output().unwrap());
     let image = TempImage::new(b"MZCKPEER01");
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     assert_failure(
         &tool("assert-unsigned").arg(image.path()).output().unwrap(),
@@ -503,7 +503,7 @@ fn sign_command(path: &Path, public_key: &str, pin: &str) -> Command {
 fn with_stdin(mut command: Command, bytes: &[u8]) -> Output {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone signing fixture has no browser launcher"
     )]
     let mut child = command
         .stdin(Stdio::piped())

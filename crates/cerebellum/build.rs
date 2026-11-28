@@ -54,7 +54,7 @@ fn main() {
     // dirty the next one and this crate would never be fresh.
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone build script runs Git and never links the browser launcher"
     )]
     let dirty = Command::new("git")
         .args(["--no-optional-locks", "status", "--porcelain"])
@@ -73,7 +73,7 @@ fn main() {
 fn git<const N: usize>(args: [&str; N]) -> Option<String> {
     #[allow(
         clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
+        reason = "this standalone build script runs Git and never links the browser launcher"
     )]
     let output = Command::new("git").args(args).output();
     output

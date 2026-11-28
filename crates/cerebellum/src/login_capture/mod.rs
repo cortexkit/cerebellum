@@ -758,17 +758,16 @@ pub fn run_bounded(
     const POLL: Duration = Duration::from_millis(10);
     let started = Instant::now();
     let mut command = std::process::Command::new(program);
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "migrated by the spawn-wrapper slice"
-    )]
-    let mut child = crate::launch_nonce::without_launch_nonce(&mut command)
+    crate::launch_nonce::without_launch_nonce(&mut command)
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| ToolError::Failed)?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    let child = cerebellum_windows::spawn::spawn_command(&mut command);
+    #[cfg(not(windows))]
+    let child = command.spawn();
+    let mut child = child.map_err(|_| ToolError::Failed)?;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,

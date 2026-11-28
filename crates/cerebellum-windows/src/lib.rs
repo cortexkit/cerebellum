@@ -55,6 +55,8 @@ mod registry_values;
 mod session;
 #[cfg(windows)]
 mod signer_facts;
+#[cfg(windows)]
+pub mod spawn;
 #[cfg(target_os = "windows")]
 mod token_facts;
 #[cfg(windows)]
@@ -95,7 +97,7 @@ pub use capture_facts::{
     window_capture_properties, FrameReadError, WindowCaptureProperties, WindowFrameMetadata,
 };
 #[cfg(windows)]
-pub use devtools_pipe::{spawn_with_devtools_pipe, DevToolsPipeReader, DevToolsProcess};
+pub use devtools_pipe::{DevToolsPipeReader, PreparedDevToolsPipe};
 #[cfg(windows)]
 pub use file_identity::{file_identity, FileIdentity};
 #[cfg(windows)]
@@ -135,6 +137,8 @@ pub use process_readings::system_time_100ns;
 pub use registry_values::set_current_user_default_string;
 #[cfg(windows)]
 pub use signer_facts::{AuthenticodeFacts, SignerFields};
+#[cfg(windows)]
+pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(target_os = "windows")]
 pub use token_facts::{
     current_process_token_elevation_type, current_process_token_facts,
