@@ -147,6 +147,21 @@ async fn native_x11_takeover_wire_matrix() {
         assert_eq!(ambiguous["reason"], pointer::UNVERIFIABLE, "{ambiguous}");
         assert_eq!(x.pointer_position().unwrap(), before);
 
+        let (frame_x, frame_y) = x.translate(desk.frame, x.root()).unwrap();
+        let frame = x.facts(desk.frame).unwrap().rect;
+        *app.effects.pointer_window.lock().unwrap() =
+            Some((frame_x, frame_y, frame.width.into(), frame.height.into()));
+        let shared_frame = wire(&planes, "takeover_move", to(35, 20)).await;
+        *app.effects.pointer_window.lock().unwrap() =
+            Some((left, top, rect.width.into(), rect.height.into()));
+        assert_eq!(
+            shared_frame["reason"],
+            pointer::UNVERIFIABLE,
+            "{shared_frame}"
+        );
+        assert_eq!(shared_frame["posts_returned"], 0);
+        assert_eq!(x.pointer_position().unwrap(), before);
+
         // The sibling covers the end, but belongs to the same process. PID
         // equality is not enough to post into a different client window.
         desk.cover_target(60, 10);
@@ -332,11 +347,11 @@ async fn native_x11_openbox_gtk_takeover() {
         .await
         .unwrap();
     let bus = atspi::Bus::connect(&selected).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let app = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             for root in bus.applications().await.unwrap() {
                 if bus.name(&root).await.as_deref() == Ok("Native Pointer Fixture") {
-                    return;
+                    return root;
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -373,10 +388,33 @@ async fn native_x11_openbox_gtk_takeover() {
         .unwrap_or_else(|| panic!("no GTK client image: {reply}"));
     let x = x11::Connection::open(&display, None).unwrap();
     let window = x.active_window().unwrap().unwrap();
+    assert_eq!(
+        x.owner_pid(window).unwrap(),
+        Some(bus.pid(&app).await.unwrap())
+    );
+    let frame = x.tree(window).unwrap().parent;
+    assert_ne!(frame, x.root(), "fixture requires a reparenting WM");
+    let extents = |id| {
+        let (left, top) = x.translate(id, x.root()).unwrap();
+        let rect = x.facts(id).unwrap().rect;
+        (left, top, i32::from(rect.width), i32::from(rect.height))
+    };
+    let [top]: [Option<atspi::Object>; 1] = bus
+        .children(&app)
+        .await
+        .unwrap()
+        .try_into()
+        .expect("one GTK window");
+    let reported = bus.screen_extents(&top.unwrap()).await.unwrap();
+    assert_eq!(
+        reported,
+        extents(frame),
+        "GTK reports the outer Openbox frame"
+    );
     assert_ne!(
-        x.tree(window).unwrap().parent,
-        x.root(),
-        "fixture requires a reparenting WM"
+        reported,
+        extents(window),
+        "the client-only match must not work in this fixture"
     );
     assert_eq!(events(), "0 0\n");
     tokio::time::sleep(Duration::from_millis(1100)).await;

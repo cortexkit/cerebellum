@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::x11::{Connection, Rect};
+use cerebellum_linux::x11::{Connection, Rect, WindowFacts};
 
 use super::input::{self, bracket, Seat, PERSON};
 use super::{atspi, tree, Error, Source};
@@ -23,17 +23,19 @@ type Point = (i16, i16);
 impl Source {
     fn pointer_floor(
         &self,
-        grant: &ProcessGrant,
+        target: &bracket::Target<'_>,
         rect: Rect,
         point: Point,
         deadline: Instant,
-    ) -> Result<(), &'static str> {
-        let open = self.open(grant, deadline).map_err(|_| UNVERIFIABLE)?;
+    ) -> Result<Option<OuterFrame>, &'static str> {
+        let open = self
+            .open(target.grant, deadline)
+            .map_err(|_| UNVERIFIABLE)?;
         let point = (i32::from(point.0), i32::from(point.1));
-        let extents = (rect.x, rect.y, rect.width as i32, rect.height as i32);
-        atspi::bounded(deadline, async {
-            let bus = &open.live.bus;
-            let mut top = None;
+        let extents = screen_extents(rect);
+        let bus = &open.live.bus;
+        let windows = atspi::bounded(deadline, async {
+            let mut windows = Vec::new();
             for child in bus.children(&open.root).await? {
                 let child = child.ok_or(Error::Unreadable)?;
                 if child.peer != open.root.peer {
@@ -41,13 +43,36 @@ impl Source {
                 }
                 if tree::role(&bus.role(&child).await?) == "AXWindow"
                     && tree::state(&bus.state(&child).await?, SHOWING).ok_or(Error::Unreadable)?
-                    && bus.screen_extents(&child).await? == extents
-                    && top.replace(child).is_some()
                 {
-                    return Err(Error::Unreadable);
+                    let geometry = bus.screen_extents(&child).await?;
+                    windows.push((child, geometry));
                 }
             }
-            let mut current = top.ok_or(Error::Unreadable)?;
+            Ok(windows)
+        })
+        .map_err(|_| UNVERIFIABLE)?;
+        // GTK 3 can report the window manager's decorations as part of a
+        // top-level rectangle. Only consider the alternate geometry after
+        // proving the frame belongs to this client alone.
+        let frame = if windows.iter().any(|(_, geometry)| *geometry != extents) {
+            outer_frame(target, rect)
+        } else {
+            None
+        };
+        let mut matches = windows.into_iter().filter_map(|(child, geometry)| {
+            if geometry == extents {
+                Some((child, None))
+            } else {
+                frame
+                    .filter(|frame| geometry == screen_extents(frame.rect))
+                    .map(|frame| (child, Some(frame)))
+            }
+        });
+        let (mut current, matched_frame) = matches.next().ok_or(UNVERIFIABLE)?;
+        if matches.next().is_some() {
+            return Err(UNVERIFIABLE);
+        }
+        atspi::bounded(deadline, async {
             let mut seen = std::collections::HashSet::new();
             for _ in 0..64 {
                 if current.peer != open.root.peer || !seen.insert(current.clone()) {
@@ -99,8 +124,95 @@ impl Source {
             Err(Error::Unreadable)
         })
         .map_err(|_| UNVERIFIABLE)?;
-        self.same_epoch(open.live.epoch).map_err(|_| UNVERIFIABLE)
+        self.same_epoch(open.live.epoch).map_err(|_| UNVERIFIABLE)?;
+        Ok(matched_frame)
     }
+}
+
+fn screen_extents(rect: Rect) -> (i32, i32, i32, i32) {
+    (
+        rect.x,
+        rect.y,
+        i32::from(rect.width),
+        i32::from(rect.height),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OuterFrame {
+    id: u32,
+    owner: u32,
+    rect: Rect,
+}
+
+struct FrameEvidence {
+    frame: OuterFrame,
+    parent: u32,
+    direct_client: bool,
+    facts: WindowFacts,
+    managed_clients: Vec<u32>,
+}
+
+impl FrameEvidence {
+    fn bind(
+        &self,
+        client: u32,
+        root: u32,
+        target_pid: u32,
+        client_rect: Rect,
+    ) -> Option<OuterFrame> {
+        let rect = self.frame.rect;
+        (self.frame.id != client
+            && self.frame.id != root
+            && self.frame.owner != target_pid
+            && self.parent == root
+            && self.direct_client
+            && self.facts.input_output
+            && self.facts.viewable
+            && !self.facts.override_redirect
+            && self.managed_clients.as_slice() == [client]
+            && rect.x <= client_rect.x
+            && rect.y <= client_rect.y
+            && rect.x + i32::from(rect.width) >= client_rect.x + i32::from(client_rect.width)
+            && rect.y + i32::from(rect.height) >= client_rect.y + i32::from(client_rect.height))
+        .then_some(self.frame)
+    }
+}
+
+fn outer_frame(target: &bracket::Target<'_>, client_rect: Rect) -> Option<OuterFrame> {
+    let x = &target.seat.connection;
+    let client = target.window.id;
+    let root = x.root();
+    let id = x.tree(client).ok()?.parent;
+    if id == root || id == client {
+        return None;
+    }
+    let tree = x.tree(id).ok()?;
+    let facts = x.facts(id).ok()?;
+    let owner = x.owner_pid(id).ok().flatten()?;
+    let (left, top) = x.translate(id, root).ok()?;
+    let mut managed_clients = Vec::new();
+    for candidate in x.client_stack().ok()? {
+        if input::ancestors(x, candidate).ok()?.contains(&id) {
+            managed_clients.push(candidate);
+        }
+    }
+    FrameEvidence {
+        frame: OuterFrame {
+            id,
+            owner,
+            rect: Rect {
+                x: left,
+                y: top,
+                ..facts.rect
+            },
+        },
+        parent: tree.parent,
+        direct_client: tree.children.contains(&client),
+        facts,
+        managed_clients,
+    }
+    .bind(client, root, target.grant.pid, client_rect)
 }
 
 pub fn active_client(x: &Connection, grant: &ProcessGrant) -> Result<u32, &'static str> {
@@ -329,10 +441,11 @@ impl Posting<'_> {
                     (guard.0)().map_err(|_| UNVERIFIABLE)?;
                 }
                 let rect = contained(x, id, target.grant, point)?;
-                self.source
-                    .pointer_floor(target.grant, rect, point, deadline)?;
+                let matched_frame = self.source.pointer_floor(target, rect, point, deadline)?;
                 if !target.window.current()
                     || !target.active().unwrap_or(false)
+                    || matched_frame
+                        .is_some_and(|matched| outer_frame(target, rect) != Some(matched))
                     || contained(x, id, target.grant, point)? != rect
                     || !buttons_match(seat, holding)?
                     || matches!(event, Event::Button(..))
@@ -455,5 +568,84 @@ impl Held<'_> {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: u32 = 1;
+    const CLIENT: u32 = 10;
+    const TARGET: u32 = 100;
+    const CLIENT_RECT: Rect = Rect {
+        x: 348,
+        y: 311,
+        width: 328,
+        height: 160,
+    };
+
+    fn frame() -> FrameEvidence {
+        let rect = Rect {
+            x: 347,
+            y: 291,
+            width: 330,
+            height: 185,
+        };
+        FrameEvidence {
+            frame: OuterFrame {
+                id: 20,
+                owner: 200,
+                rect,
+            },
+            parent: ROOT,
+            direct_client: true,
+            facts: WindowFacts {
+                input_output: true,
+                override_redirect: false,
+                viewable: true,
+                visual: 33,
+                depth: 24,
+                border: 0,
+                rect,
+            },
+            managed_clients: vec![CLIENT],
+        }
+    }
+
+    #[test]
+    fn decorated_top_level_can_match_an_exclusive_foreign_outer_frame() {
+        assert_eq!(
+            frame().bind(CLIENT, ROOT, TARGET, CLIENT_RECT),
+            Some(frame().frame)
+        );
+    }
+
+    #[test]
+    fn outer_frame_cannot_bind_two_clients() {
+        let mut evidence = frame();
+        evidence.managed_clients.push(11);
+        assert_eq!(evidence.bind(CLIENT, ROOT, TARGET, CLIENT_RECT), None);
+    }
+
+    #[test]
+    fn override_redirect_envelope_cannot_bind_outer_frame() {
+        let mut evidence = frame();
+        evidence.facts.override_redirect = true;
+        assert_eq!(evidence.bind(CLIENT, ROOT, TARGET, CLIENT_RECT), None);
+    }
+
+    #[test]
+    fn frame_must_enclose_the_client() {
+        let mut evidence = frame();
+        evidence.frame.rect.width = CLIENT_RECT.width;
+        assert_eq!(evidence.bind(CLIENT, ROOT, TARGET, CLIENT_RECT), None);
+    }
+
+    #[test]
+    fn outer_frame_must_be_owned_by_another_process() {
+        let mut evidence = frame();
+        evidence.frame.owner = TARGET;
+        assert_eq!(evidence.bind(CLIENT, ROOT, TARGET, CLIENT_RECT), None);
     }
 }
