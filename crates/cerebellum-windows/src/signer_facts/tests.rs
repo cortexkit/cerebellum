@@ -1,7 +1,114 @@
 use super::*;
 use crate::lock_image_file;
+use std::fs;
 
 const ALGORITHMS: [CatalogAlgorithm; 2] = [CatalogAlgorithm::Sha256, CatalogAlgorithm::Sha1];
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(purpose: &str) -> Self {
+        let path = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("ck-catalog-{purpose}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn windows_held_catalog_blocks_rename_and_replacement() {
+    let root = Scratch::new("share");
+    let folder = root.0.join("catalogs");
+    std::fs::create_dir(&folder).unwrap();
+    let original = folder.join("fixture.cat");
+    let moved = folder.join("moved.cat");
+    let replacement = root.0.join("other.cat");
+    std::fs::write(&original, b"fixture catalog").unwrap();
+    std::fs::write(&replacement, b"replacement").unwrap();
+
+    let catalog = open_catalog(&original).unwrap();
+    let namespace = catalog.device_namespace().unwrap();
+    assert!(
+        std::fs::rename(&original, &moved).is_err(),
+        "held catalog could be renamed"
+    );
+    assert!(
+        std::fs::rename(&replacement, &original).is_err(),
+        "held catalog could be replaced"
+    );
+    let moved_folder = root.0.join("moved-catalogs");
+    assert!(
+        std::fs::rename(&folder, &moved_folder).is_err(),
+        "held catalog parent could be renamed"
+    );
+    namespace.recheck_provider_file().unwrap();
+    drop(namespace);
+    drop(catalog);
+
+    // The same operations succeed without the handles, so a refusal is not an ACL artifact.
+    std::fs::rename(&original, &moved).unwrap();
+    std::fs::rename(&moved, &original).unwrap();
+    std::fs::rename(&replacement, &original).unwrap();
+    std::fs::rename(&folder, &moved_folder).unwrap();
+}
+
+#[test]
+fn windows_catalog_provider_path_must_name_the_walked_file() {
+    let root = Scratch::new("provider");
+    let first = root.0.join("first.cat");
+    let second = root.0.join("second.cat");
+    for path in [&first, &second] {
+        std::fs::write(path, b"same bytes, different objects").unwrap();
+    }
+    let catalog = open_catalog(&first).unwrap();
+    let mut namespace = catalog.device_namespace().unwrap();
+    namespace.recheck_provider_file().unwrap();
+    namespace.provider_path = second;
+    assert!(
+        namespace.recheck_provider_file().is_err(),
+        "different provider file ID admitted"
+    );
+}
+
+#[test]
+fn windows_wintrust_verifies_a_catalog_with_namespace_handles_held() {
+    use crate::image_namespace::diagnostics::filtered_writability;
+    use crate::writability::namespace_diagnostics::browser_impersonation_token;
+    use crate::writability::InstallWritability::NotWritable;
+
+    let image =
+        lock_image_file(&crate::windows_system_directory().unwrap().join("cmd.exe")).unwrap();
+    let namespace = image.device_namespace().unwrap();
+    let filtered = browser_impersonation_token().unwrap();
+    assert_eq!(
+        filtered_writability(&namespace, &filtered, true),
+        NotWritable
+    );
+    let candidates = namespace.catalog_matches().unwrap();
+    assert!(
+        !candidates.is_empty(),
+        "cmd.exe must have an indexed catalog"
+    );
+    for member in candidates {
+        let catalog = member.catalog_namespace().unwrap();
+        assert_eq!(
+            filtered_writability(&catalog, &filtered, false),
+            NotWritable
+        );
+        let facts = namespace.catalog_facts(&member, &catalog).unwrap();
+        assert!(
+            matches!(facts, AuthenticodeFacts::Signer(_)),
+            "WinTrust did not verify the held catalog: {facts:?}"
+        );
+    }
+}
 
 fn built_in_paths() -> Vec<(&'static str, PathBuf)> {
     let system = crate::windows_system_directory().unwrap();
@@ -227,21 +334,8 @@ fn windows_catalog_wintrust_status_follows_member_handle_not_path() {
 
 #[test]
 fn windows_catalog_locator_refuses_a_link_to_a_different_file_path() {
-    use std::fs;
     use std::os::windows::fs::symlink_file;
-
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let root = fs::canonicalize(std::env::temp_dir())
-        .unwrap()
-        .join(format!("ck-catalog-locator-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    let scratch = Scratch(root);
+    let scratch = Scratch::new("locator");
     let real = scratch.0.join("fixture.cat");
     let link = scratch.0.join("alias.cat");
     fs::write(&real, b"catalog locator fixture").unwrap();

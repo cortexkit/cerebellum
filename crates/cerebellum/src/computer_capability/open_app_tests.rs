@@ -726,6 +726,7 @@ async fn open_app_locked_screen_refuses_before_consent_or_launch() {
     assert!(desk.state().opens.is_empty());
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn open_app_partial_inventory_launches_a_unique_signer_approved_match() {
     let (planes, desk, _) = rig();
@@ -736,6 +737,87 @@ async fn open_app_partial_inventory_launches_a_unique_signer_approved_match() {
     assert_eq!(questions, 1);
     assert_eq!(desk.state().opens.len(), 1);
     assert!(!desk.state().opens[0].activates);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_open_app_refuses_one_visible_match_in_a_partial_installed_inventory() {
+    let (planes, desk, _) = rig();
+    desk.state().installed.complete = false;
+    let (reply, questions) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
+    assert_eq!(
+        reply["outcome"], "no_installed_app_named",
+        "partial installed match was admitted: {reply}"
+    );
+    assert_eq!(reply["installed_list"], "partial");
+    assert_eq!(questions, 0);
+    assert!(desk.state().opens.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_open_app_withholds_package_only_target_even_with_whole_computer() {
+    use crate::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
+    use crate::computer_grants::{GrantCaller, GrantNeed, NoIdentityReader};
+    use cerebellum_computer::platform::windows::identity::Principal;
+
+    let (mut planes, desk, _) = rig();
+    let package = Principal::Packaged {
+        family: "FixtureCalculator_publisher".into(),
+        application: "App".into(),
+    }
+    .to_string();
+    desk.state().installed.apps = vec![installed("Calculator", &package)];
+
+    let grants = Arc::new(AgentGrants::in_memory(Some("fixture-machine".into())));
+    let now = grants.now_ms();
+    let caller = GrantCaller::new("test-session".into(), "test-project".into(), true);
+    grants
+        .upsert(
+            AgentGrant {
+                id: "fixture-whole-computer".into(),
+                holder: GrantHolder::Head {
+                    agent_id: "test-project".into(),
+                },
+                subject: GrantSubject::WholeComputer,
+                browser_target: None,
+                machine_uuid: "fixture-machine".into(),
+                granted_at_ms: now,
+                expires_at_ms: None,
+                card_ref: None,
+                max_level: 3,
+                hazards: vec![],
+                team_id: None,
+                designated_requirement: None,
+            },
+            now,
+        )
+        .unwrap();
+    planes.management = Arc::new(
+        crate::management::ManagementPlane::new(Arc::new(support::Fixed(
+            cerebellum_computer::platform::TargetResolution::NotRunning,
+        )))
+        .with_agent_grants(grants),
+    );
+    assert!(planes.management.computer_grants().holds(
+        &caller,
+        &GrantNeed::App {
+            bundle_identity: package.clone(),
+            display_name: "Calculator".into(),
+            code: Arc::new(NoIdentityReader),
+        }
+    ));
+
+    for target in ["Calculator", package.as_str()] {
+        let (reply, questions) = wire(&planes, "open_app", json!({"target":target})).await;
+        assert_eq!(
+            reply["outcome"], "no_installed_app_named",
+            "packaged candidate was admitted: {reply}"
+        );
+        assert_eq!(reply["installed_list"], "complete");
+        assert_eq!(questions, 0);
+        assert!(desk.state().opens.is_empty());
+    }
 }
 
 #[tokio::test]

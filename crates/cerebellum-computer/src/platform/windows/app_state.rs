@@ -16,8 +16,8 @@ use std::{
 
 use self::{uia::UiWindow, windows::*};
 use super::identity::{
-    frame_proof, frame_target_pid, identity_inventory, running_list, FrameProof, LiveIdentity,
-    Principal, IDENTITY_BOUND,
+    frame_proof, frame_target_pid, identity_inventory, running_list, FrameProof, IdentityInventory,
+    LiveIdentity, Principal, IDENTITY_BOUND,
 };
 use super::launch::LaunchInventory;
 
@@ -43,6 +43,32 @@ pub(super) enum ReadError {
 }
 
 type ReadResult<T> = Result<T, ReadError>;
+
+fn instances_for_principal(
+    inventory: IdentityInventory,
+    principal: &Principal,
+    blocked: fn(&LiveIdentity) -> bool,
+) -> Result<Vec<RunningAppInstance>, AppStateReadError> {
+    inventory
+        .require_complete()
+        .map_err(|_| AppStateReadError::Unreadable)?;
+    let mut instances = Vec::new();
+    for app in inventory
+        .apps
+        .into_iter()
+        .filter(|app| &app.identity.principal == principal)
+    {
+        // Do not mistake a blocked instance for an absent one or make its sibling unique.
+        if blocked(&app.identity) {
+            return Err(AppStateReadError::Unreadable);
+        }
+        instances.push(RunningAppInstance {
+            process: app.identity.grant(app.pid),
+            executable_path: app.identity.image_path,
+        });
+    }
+    Ok(instances)
+}
 
 impl From<AccessibilityReadFailure> for ReadError {
     fn from(value: AccessibilityReadFailure) -> Self {
@@ -738,18 +764,7 @@ impl AppStateSource for WindowsAppStateSource {
             .map_err(|_| AppStateReadError::Unreadable)?;
         let inventory = identity_inventory(Instant::now() + IDENTITY_BOUND)
             .map_err(|_| AppStateReadError::Unreadable)?;
-        inventory
-            .require_complete()
-            .map_err(|_| AppStateReadError::Unreadable)?;
-        Ok(inventory
-            .apps
-            .into_iter()
-            .filter(|app| app.identity.principal == principal && !(self.app_blocked)(&app.identity))
-            .map(|app| RunningAppInstance {
-                process: app.identity.grant(app.pid),
-                executable_path: app.identity.image_path,
-            })
-            .collect())
+        instances_for_principal(inventory, &principal, self.app_blocked)
     }
 
     fn installed_apps(&self, timeout: Duration) -> InstalledApps {

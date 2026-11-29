@@ -33,6 +33,7 @@ pub struct ImageNamespace<'a> {
     pub(crate) image: &'a LockedImageFile,
     pub(crate) provider_path: PathBuf,
     ancestors: Vec<File>,
+    leaf: File,
 }
 
 #[derive(Debug)]
@@ -106,6 +107,7 @@ impl LockedImageFile {
                     image: self,
                     provider_path: format!("{GLOBAL_ROOT}{native}").into(),
                     ancestors,
+                    leaf,
                 });
             }
         }
@@ -158,6 +160,20 @@ fn native_components(
 }
 
 impl ImageNamespace<'_> {
+    pub(crate) fn recheck_provider_file(&self) -> io::Result<()> {
+        let named = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.provider_path)?;
+        namespace_attributes(&named, false)?;
+        let id = file_identity(self.image.file())?;
+        if file_identity(&self.leaf)? != id || file_identity(&named)? != id {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub fn volume(&self) -> io::Result<ImageVolume> {
         self.read_volume(|_, _| {})
     }

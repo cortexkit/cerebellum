@@ -1,3 +1,4 @@
+use super::super::identity::{live_identity, LiveIdentity};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,20 +45,25 @@ impl BackgroundForeground {
     pub fn after_launch(
         self,
         admitted: bool,
-        opened_pid: Option<u32>,
+        opened: Option<(u32, u64)>,
         principal: &str,
+        app_blocked: fn(&LiveIdentity) -> bool,
         deadline: Instant,
     ) -> Option<BackgroundRestore> {
         self.finish(admitted, |after| {
-            // A pid in an open result is not a grant. Verify the actual
-            // foreground process against the admitted launch principal.
-            opened_pid == Some(after.pid())
-                && super::super::identity::live_identity(after.pid(), deadline).is_ok_and(
-                    |identity| {
-                        identity.principal.to_string() == principal
-                            && generation(&after.target) == Some(identity.generation)
-                    },
-                )
+            let Some((pid, started)) = opened else {
+                return false;
+            };
+            pid == after.pid()
+                && live_identity(pid, deadline).is_ok_and(|identity| {
+                    launch_focus_matches(
+                        &identity,
+                        principal,
+                        started,
+                        generation(&after.target),
+                        app_blocked,
+                    )
+                })
         })
     }
 
@@ -92,6 +98,19 @@ impl BackgroundForeground {
             },
         ))
     }
+}
+
+fn launch_focus_matches(
+    identity: &LiveIdentity,
+    principal: &str,
+    launched_generation: u64,
+    foreground_generation: Option<u64>,
+    app_blocked: fn(&LiveIdentity) -> bool,
+) -> bool {
+    identity.principal.to_string() == principal
+        && !app_blocked(identity)
+        && identity.generation == launched_generation
+        && foreground_generation == Some(identity.generation)
 }
 
 fn after_change(
@@ -144,6 +163,41 @@ fn restore(before: &Binding, after: &Binding, input: u32) -> BackgroundRestore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_background_restore_refuses_blocked_or_recycled_launch_owner() {
+        let mut live = LiveIdentity {
+            principal: super::super::super::identity::Principal::Signed {
+                root: [0; 32],
+                cn: "Fixture publisher".into(),
+                organization: String::new(),
+                program: "fixture.exe".into(),
+            },
+            image_path: r"C:\Fixture\fixture.exe".into(),
+            image_name: "fixture.exe".into(),
+            original_filename: None,
+            display_name: "Fixture".into(),
+            generation: 10,
+        };
+        let principal = live.principal.to_string();
+        let blocked = |app: &LiveIdentity| app.image_name == "Alfonso.exe";
+        assert!(launch_focus_matches(
+            &live,
+            &principal,
+            10,
+            Some(10),
+            blocked
+        ));
+        assert!(
+            !launch_focus_matches(&live, &principal, 9, Some(10), blocked),
+            "recycled launch generation admitted"
+        );
+        live.image_name = "Alfonso.exe".into();
+        assert!(
+            !launch_focus_matches(&live, &principal, 10, Some(10), blocked),
+            "blocked foreground admitted"
+        );
+    }
 
     #[test]
     fn background_change_only_enters_restore_with_review_and_unchanged_readable_input() {

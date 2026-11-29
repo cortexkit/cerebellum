@@ -18,23 +18,14 @@ pub(super) const READ_EXECUTE: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 pub(super) fn set_acl(handle: &File, user: &str, rights: u32) -> io::Result<()> {
     // Owner Rights suppresses the owner's implicit WRITE_DAC. Both application
     // package groups have the same read/execute permissions on every fixture.
-    let sddl: Vec<u16> = format!(
+    let sddl = format!(
         "D:P(A;;0x{rights:x};;;{user})(A;;0x{READ_EXECUTE:x};;;AC)(A;;0x{READ_EXECUTE:x};;;S-1-15-2-2)(A;;0x{rights:x};;;OW)"
-    ).encode_utf16().chain([0]).collect();
-    let mut descriptor = null_mut();
-    // The text is NUL-terminated. The returned descriptor uses LocalFree.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let descriptor = SecurityDescriptor(descriptor);
+    );
+    set_sddl(handle, &sddl)
+}
+
+pub(super) fn set_sddl(handle: &File, sddl: &str) -> io::Result<()> {
+    let descriptor = fixture_descriptor(sddl)?;
     // The descriptor and pre-opened WRITE_DAC handle stay live during the call.
     let status = unsafe {
         NtSetSecurityObject(
@@ -49,6 +40,24 @@ pub(super) fn set_acl(handle: &File, user: &str, rights: u32) -> io::Result<()> 
         ));
     }
     Ok(())
+}
+
+pub(super) fn fixture_descriptor(sddl: &str) -> io::Result<SecurityDescriptor> {
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // The text is NUL-terminated. The returned descriptor uses LocalFree.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(SecurityDescriptor(descriptor))
 }
 
 /// A WRITE_DAC handle taken before protecting the fixture. The writability

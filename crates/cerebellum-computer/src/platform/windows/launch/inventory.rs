@@ -1,10 +1,8 @@
-use super::super::identity::{
-    installed_file_principal, installed_original_filename, shell_image, IdentityError, Principal,
-};
+use super::super::identity::{installed_file_principal, shell_image, IdentityError, Principal};
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
-    file_identity, lock_image_file, package_applications, read_shortcut, registered_packages,
-    start_menu_directories, FileIdentity, LockedImageFile, PackageApplication, RegisteredPackage,
+    file_identity, lock_image_file, read_shortcut, start_menu_directories, FileIdentity,
+    LockedImageFile,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -31,22 +29,12 @@ impl FileStamp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum InstallKind {
-    Shortcut,
-    Package {
-        registration: RegisteredPackage,
-        application: PackageApplication,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct Candidate {
     title: String,
     entry: PathBuf,
     target: PathBuf,
     stamp: FileStamp,
-    shortcut_stamp: Option<FileStamp>,
-    kind: InstallKind,
+    shortcut_stamp: FileStamp,
 }
 
 /// Evidence pinned to the selected record through consent and dispatch. A
@@ -77,50 +65,11 @@ enum State {
     Unreadable(Instant),
 }
 
-#[derive(Default)]
-struct Cache {
-    shortcuts: HashMap<FileStamp, State>,
-    packages: HashMap<String, HashMap<String, (Candidate, State)>>,
-}
-
-impl Cache {
-    fn slot(&mut self, candidate: &Candidate) -> Option<&mut State> {
-        match &candidate.kind {
-            InstallKind::Shortcut => self.shortcuts.get_mut(&candidate.stamp),
-            InstallKind::Package {
-                registration,
-                application,
-            } => self
-                .packages
-                .get_mut(&registration.full_name)?
-                .get_mut(&application.id)
-                .and_then(|(cached, state)| (cached == candidate).then_some(state)),
-        }
-    }
-
-    fn insert(&mut self, candidate: &Candidate, state: State) {
-        match &candidate.kind {
-            InstallKind::Shortcut => {
-                self.shortcuts.insert(candidate.stamp, state);
-            }
-            InstallKind::Package {
-                registration,
-                application,
-            } => {
-                self.packages
-                    .entry(registration.full_name.clone())
-                    .or_default()
-                    .insert(application.id.clone(), (candidate.clone(), state));
-            }
-        }
-    }
-}
-
 type ReadWork = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
-    cache: Arc<Mutex<Cache>>,
+    cache: Arc<Mutex<HashMap<FileStamp, State>>>,
     verifier: mpsc::SyncSender<Candidate>,
     reader: mpsc::SyncSender<ReadWork>,
     name_blocked: fn(&str) -> bool,
@@ -128,7 +77,7 @@ pub(crate) struct LaunchInventory {
 
 impl LaunchInventory {
     pub(crate) fn start(name_blocked: fn(&str) -> bool) -> io::Result<Self> {
-        let cache = Arc::new(Mutex::new(Cache::default()));
+        let cache = Arc::new(Mutex::new(HashMap::new()));
         let (verifier, receive) = mpsc::sync_channel::<Candidate>(MAX_ENTRIES);
         let verifier_cache = cache.clone();
         std::thread::Builder::new()
@@ -142,7 +91,7 @@ impl LaunchInventory {
                         Err(_) => State::Unreadable(Instant::now()),
                     };
                     if let Ok(mut cache) = verifier_cache.lock() {
-                        if let Some(slot @ State::Pending) = cache.slot(&entry) {
+                        if let Some(slot @ State::Pending) = cache.get_mut(&entry.stamp) {
                             *slot = state;
                         }
                     }
@@ -244,26 +193,18 @@ impl LaunchInventory {
 
     fn cached(&self, entry: &Candidate) -> Option<State> {
         let mut cache = self.cache.lock().ok()?;
-        match cache.slot(entry) {
+        match cache.get(&entry.stamp) {
             Some(State::Read(facts)) => return Some(State::Read(facts.clone())),
             Some(State::Blocked) => return Some(State::Blocked),
             Some(State::Pending) => return None,
             Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => return None,
             _ => (),
         }
-        if cache.shortcuts.len() + cache.packages.values().map(HashMap::len).sum::<usize>()
-            >= MAX_ENTRIES * 2
-        {
-            cache
-                .shortcuts
-                .retain(|_, slot| matches!(slot, State::Pending));
-            cache.packages.retain(|_, apps| {
-                apps.retain(|_, (_, slot)| matches!(slot, State::Pending));
-                !apps.is_empty()
-            });
+        if cache.len() >= MAX_ENTRIES * 2 {
+            cache.retain(|_, slot| matches!(slot, State::Pending));
         }
         if self.verifier.try_send(entry.clone()).is_ok() {
-            cache.insert(entry, State::Pending);
+            cache.insert(entry.stamp, State::Pending);
         }
         None
     }
@@ -299,48 +240,14 @@ impl LaunchInventory {
         {
             return None;
         }
-        let entry_lock = match &entry.kind {
-            InstallKind::Shortcut => {
-                let shortcut = lock_shortcut(&entry.entry).ok()?;
-                if entry.shortcut_stamp != Some(FileStamp::read(&shortcut).ok()?) {
-                    return None;
-                }
-                let raw = read_shortcut(&entry.entry).ok()?;
-                if !raw.arguments.is_empty() || raw.target != entry.target {
-                    return None;
-                }
-                Some(shortcut)
-            }
-            InstallKind::Package {
-                registration,
-                application,
-            } => {
-                let records = registered_packages()
-                    .ok()?
-                    .into_iter()
-                    .collect::<io::Result<Vec<_>>>()
-                    .ok()?;
-                let mut registrations = records
-                    .into_iter()
-                    .filter(|package| package.family == registration.family);
-                if registrations.next().as_ref() != Some(registration)
-                    || registrations.next().is_some()
-                {
-                    return None;
-                }
-                let mut applications = package_applications(&registration.directory)
-                    .ok()?
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .filter(|app| app.id == application.id);
-                if applications.next().as_ref() != Some(application)
-                    || applications.next().is_some()
-                {
-                    return None;
-                }
-                None
-            }
-        };
+        let entry_lock = lock_shortcut(&entry.entry).ok()?;
+        if entry.shortcut_stamp != FileStamp::read(&entry_lock).ok()? {
+            return None;
+        }
+        let raw = read_shortcut(&entry.entry).ok()?;
+        if !raw.arguments.is_empty() || raw.target != entry.target {
+            return None;
+        }
         let (file, final_path, facts) = inspect(entry, end).ok()?;
         if facts.principal != evidence.principal
             || final_path != evidence.final_path
@@ -353,7 +260,6 @@ impl LaunchInventory {
             file,
             final_path,
             principal: facts.principal,
-            kind: entry.kind.clone(),
             _entry_lock: entry_lock,
         })
     }
@@ -363,8 +269,7 @@ pub(super) struct Fresh {
     pub file: LockedImageFile,
     pub final_path: PathBuf,
     pub principal: Principal,
-    pub kind: InstallKind,
-    _entry_lock: Option<File>,
+    _entry_lock: File,
 }
 
 fn inspect(
@@ -379,39 +284,7 @@ fn inspect(
     {
         return Err(IdentityError::ReadingUnavailable);
     }
-    let (principal, original) = match &candidate.kind {
-        InstallKind::Shortcut => installed_file_principal(&lock, &final_path, end)?,
-        InstallKind::Package {
-            registration,
-            application,
-        } => {
-            // A loose registration does not attest the contents of its directory.
-            if registration.development_mode || !(1..=4).contains(&registration.signature_kind) {
-                return Err(IdentityError::ReadingUnavailable);
-            }
-            let directory = registration.directory.canonicalize().map_err(unreadable)?;
-            if !final_path.starts_with(&directory)
-                || final_path == directory
-                || application.aumid != format!("{}!{}", registration.family, application.id)
-            {
-                return Err(IdentityError::ReadingUnavailable);
-            }
-            let executable = final_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(IdentityError::ReadingUnavailable)?;
-            if shell_image(executable) {
-                return Err(IdentityError::Shell);
-            }
-            (
-                Principal::Packaged {
-                    family: registration.family.clone(),
-                    application: application.id.clone(),
-                },
-                installed_original_filename(&lock)?,
-            )
-        }
-    };
+    let (principal, original) = installed_file_principal(&lock, &final_path, end)?;
     if Instant::now() >= end {
         return Err(IdentityError::Deadline);
     }
@@ -437,80 +310,35 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn discover_target(
-    title: String,
-    entry: PathBuf,
-    target: PathBuf,
-    kind: InstallKind,
-) -> io::Result<Option<(Candidate, PathBuf)>> {
-    if title.is_empty() || !local_executable(&target) {
-        return Ok(None);
-    }
-    let file = lock_image_file(&target)?;
-    let final_path = file.final_path()?;
-    let stamp = FileStamp::read(file.read_only_handle())?;
-    Ok(Some((
-        Candidate {
-            title,
-            entry,
-            target,
-            stamp,
-            shortcut_stamp: None,
-            kind,
-        },
-        final_path,
-    )))
-}
-
 fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
-    let name = path
+    let title = path
         .file_stem()
         .and_then(|name| name.to_str())
         .ok_or(io::ErrorKind::InvalidData)?
         .to_owned();
     let lock = lock_shortcut(&path)?;
     let link = read_shortcut(&path)?;
-    if !link.arguments.is_empty() {
+    if !link.arguments.is_empty() || title.is_empty() || !local_executable(&link.target) {
         return Ok(None);
     }
-    let stamp = FileStamp::read(&lock)?;
-    Ok(
-        discover_target(name, path, link.target, InstallKind::Shortcut)?.map(
-            |(mut entry, path)| {
-                entry.shortcut_stamp = Some(stamp);
-                (entry, path)
-            },
-        ),
-    )
+    let shortcut_stamp = FileStamp::read(&lock)?;
+    let file = lock_image_file(&link.target)?;
+    let final_path = file.final_path()?;
+    Ok(Some((
+        Candidate {
+            title,
+            entry: path,
+            target: link.target,
+            stamp: FileStamp::read(file.read_only_handle())?,
+            shortcut_stamp,
+        },
+        final_path,
+    )))
 }
 
 fn lock_shortcut(path: &Path) -> io::Result<File> {
     // FILE_SHARE_READ: keep the link itself stable through the selected launch.
     OpenOptions::new().read(true).share_mode(1).open(path)
-}
-
-fn package_entry(
-    registration: &RegisteredPackage,
-    application: PackageApplication,
-) -> io::Result<Option<(Candidate, PathBuf)>> {
-    let relative = Path::new(&application.executable);
-    if relative.as_os_str().is_empty()
-        || !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Ok(None);
-    }
-    let target = registration.directory.join(relative);
-    discover_target(
-        application.id.clone(),
-        target.clone(),
-        target,
-        InstallKind::Package {
-            registration: registration.clone(),
-            application,
-        },
-    )
 }
 
 fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
@@ -566,91 +394,13 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
     if Instant::now() >= end || remaining == 0 {
         return (discovered, false);
     }
-    match registered_packages() {
-        Ok(packages) => {
-            for package in packages {
-                if Instant::now() >= end || remaining == 0 {
-                    return (discovered, false);
-                }
-                remaining -= 1;
-                match package {
-                    Ok(package) => match package_applications(&package.directory) {
-                        Ok(apps) => {
-                            for app in apps {
-                                if Instant::now() >= end || remaining == 0 {
-                                    return (discovered, false);
-                                }
-                                remaining -= 1;
-                                record(app.and_then(|app| package_entry(&package, app)));
-                            }
-                        }
-                        Err(err) => record(Err(err)),
-                    },
-                    Err(err) => record(Err(err)),
-                }
-            }
-        }
-        Err(err) => record(Err(err)),
-    }
+    // Package registration does not prove which protected image activation would run.
     (discovered, complete)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn candidate(id: &str, executable: &str) -> Candidate {
-        let file = File::open(std::env::current_exe().unwrap()).unwrap();
-        let registration = RegisteredPackage {
-            full_name: "Fixture_1.0.0.0_x64__publisher".to_owned(),
-            family: "Fixture_publisher".to_owned(),
-            directory: r"C:\Fixture".into(),
-            signature_kind: 2,
-            development_mode: false,
-        };
-        let application = PackageApplication {
-            id: id.to_owned(),
-            aumid: format!("{}!{id}", registration.family),
-            executable: executable.to_owned(),
-        };
-        let entry = registration.directory.join(executable);
-        Candidate {
-            title: id.to_owned(),
-            entry: entry.clone(),
-            target: entry,
-            stamp: FileStamp::read(&file).unwrap(),
-            shortcut_stamp: None,
-            kind: InstallKind::Package {
-                registration,
-                application,
-            },
-        }
-    }
-
-    #[test]
-    fn package_cache_results_never_cross_application_ids_or_manifest_paths() {
-        let allowed = candidate("First", "Neutral.exe");
-        let sibling = candidate("Second", "Alfonso.exe");
-        let changed = candidate("First", "Different.exe");
-        let mut cache = Cache::default();
-        cache.insert(
-            &allowed,
-            State::Read(ImageFacts {
-                principal: Principal::Packaged {
-                    family: "Fixture_publisher".into(),
-                    application: "First".into(),
-                },
-                original: None,
-            }),
-        );
-        assert!(matches!(cache.slot(&allowed), Some(State::Read(_))));
-        assert!(cache.slot(&sibling).is_none());
-        assert!(cache.slot(&changed).is_none());
-        let inventory =
-            LaunchInventory::start(|name| name.eq_ignore_ascii_case("Alfonso.exe")).unwrap();
-        assert!(inventory.blocked(&sibling, &sibling.target, None));
-        assert!(!inventory.blocked(&allowed, &allowed.target, None));
-    }
 
     #[test]
     fn launch_unbound_source_returns_default_partial_inventory() {

@@ -17,9 +17,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AccessCheck, DuplicateToken, SecurityImpersonation, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
-    GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
-    TOKEN_DUPLICATE, TOKEN_QUERY,
+    AccessCheck, DuplicateToken, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl,
+    SecurityImpersonation, ACE_HEADER, ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION,
+    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    PSECURITY_DESCRIPTOR, SCOPE_SECURITY_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileFullDirectoryInfo, GetFileInformationByHandleEx, DELETE,
@@ -30,6 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
     READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -45,6 +47,7 @@ const ENTRY_LIMIT: usize = 4096;
 
 #[cfg(any(test, feature = "spawn-test-fixtures"))]
 mod acl_fixture;
+mod desktop_subject;
 #[cfg(feature = "spawn-test-fixtures")]
 pub use acl_fixture::InstallFixtureAcl;
 
@@ -99,7 +102,34 @@ pub(crate) fn inspect_namespace(
     let Ok(token) = impersonation_token() else {
         return InstallWritability::Unknown;
     };
-    inspect_namespace_with(&token, ancestors, leaf, executable)
+    inspect_namespace_as_desktop(&token, ancestors, leaf, executable)
+}
+
+fn inspect_namespace_as_desktop(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
+    if desktop_subject::check_account(token).is_err() {
+        return InstallWritability::Unknown;
+    }
+    namespace_privilege_floor(
+        inspect_namespace_with(token, ancestors, leaf, executable),
+        || desktop_subject::has_ownership_privilege(token),
+    )
+}
+
+fn namespace_privilege_floor(
+    dacl: InstallWritability,
+    has_privilege: impl FnOnce() -> io::Result<bool>,
+) -> InstallWritability {
+    if dacl == InstallWritability::NotWritable && !matches!(has_privilege(), Ok(false)) {
+        // The subject may change the owner or DACL even after a normal open is denied.
+        InstallWritability::Unknown
+    } else {
+        dacl
+    }
 }
 
 fn inspect_namespace_with(
@@ -110,7 +140,7 @@ fn inspect_namespace_with(
 ) -> InstallWritability {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
-        if probe.saw_grant(access_check(
+        if probe.saw_grant(namespace_access_check(
             token,
             directory,
             namespace_directory_mask(index, ancestors.len(), executable),
@@ -118,7 +148,7 @@ fn inspect_namespace_with(
             return InstallWritability::Writable;
         }
     }
-    if probe.saw_grant(access_check(token, leaf, IMAGE_FILE_MASK)) {
+    if probe.saw_grant(namespace_access_check(token, leaf, IMAGE_FILE_MASK)) {
         return InstallWritability::Writable;
     }
     if probe.incomplete {
@@ -248,6 +278,10 @@ impl Probe {
 }
 
 fn impersonation_token() -> io::Result<OwnedHandle> {
+    duplicate_impersonation_token(&primary_token()?)
+}
+
+fn primary_token() -> io::Result<OwnedHandle> {
     let mut primary = null_mut();
     // The current-process pseudo-handle is valid and the output is writable.
     if unsafe {
@@ -261,8 +295,7 @@ fn impersonation_token() -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     // OpenProcessToken transferred a real handle.
-    let primary = unsafe { OwnedHandle::from_raw_handle(primary) };
-    duplicate_impersonation_token(&primary)
+    Ok(unsafe { OwnedHandle::from_raw_handle(primary) })
 }
 
 fn duplicate_impersonation_token(primary: &OwnedHandle) -> io::Result<OwnedHandle> {
@@ -296,7 +329,68 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
     Ok(access_status && granted & mask != 0)
 }
 
+fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
+    let descriptor = read_security_descriptor(
+        file,
+        DACL_SUBJECT_INFORMATION | SCOPE_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
+    )?;
+    require_no_resource_policy(&descriptor)?;
+    let mut present = 0;
+    let mut dacl = null_mut();
+    let mut defaulted = 0;
+    // The descriptor and its DACL remain live for the ACE type readings.
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if present != 0 && !dacl.is_null() {
+        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace = null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // AccessCheck's ordinary file mapping is not a proof for callback,
+            // object-specific or otherwise unsupported ACE types.
+            if ace.is_null()
+                || !matches!(
+                    u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }),
+                    ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
+                )
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    let (granted, access_status) = maximum_allowed(token, &descriptor)?;
+    Ok(access_status && granted & mask != 0)
+}
+
+fn require_no_resource_policy(descriptor: &SecurityDescriptor) -> io::Result<()> {
+    let mut present = 0;
+    let mut policy = null_mut();
+    let mut defaulted = 0;
+    // Only policy scope and resource attributes were requested from the SACL.
+    if unsafe { GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut policy, &mut defaulted) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // The ACL pointer, if present, is backed by the live descriptor.
+    if present != 0 && !policy.is_null() && unsafe { (*policy).AceCount } != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+const DACL_SUBJECT_INFORMATION: u32 =
+    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
 fn security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
+    read_security_descriptor(file, DACL_SUBJECT_INFORMATION)
+}
+
+fn read_security_descriptor(file: &File, information: u32) -> io::Result<SecurityDescriptor> {
     let mut descriptor = null_mut();
     // AccessCheck requires owner and group SIDs as well as the DACL. Request
     // one allocation containing all three; the individual output pointers are optional.
@@ -304,7 +398,7 @@ fn security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
         GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            information,
             null_mut(),
             null_mut(),
             null_mut(),

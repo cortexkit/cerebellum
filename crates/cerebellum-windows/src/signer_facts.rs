@@ -400,7 +400,13 @@ impl ImageNamespace<'_> {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        catalog_facts(member, &self.provider_path, &catalog.provider_path)
+        // WinTrust opens the catalog by name. Keep the original catalog and
+        // walked leaf open for read sharing only, and keep every ancestor open
+        // without delete sharing so their names cannot be replaced underneath it.
+        catalog.recheck_provider_file()?;
+        let facts = catalog_facts(member, &self.provider_path, &catalog.provider_path);
+        catalog.recheck_provider_file()?;
+        facts
     }
 }
 

@@ -78,7 +78,7 @@ pub(crate) fn filtered_namespace_writability(
     leaf: &File,
     executable: bool,
 ) -> InstallWritability {
-    inspect_namespace_with(token, ancestors, leaf, executable)
+    inspect_namespace_as_desktop(token, ancestors, leaf, executable)
 }
 
 pub(crate) fn trace_access(label: &str, ancestors: &[File], leaf: &File, executable: bool) {
