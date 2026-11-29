@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsString;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 use std::path::Path;
 use std::path::PathBuf;
 
