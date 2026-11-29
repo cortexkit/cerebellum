@@ -272,6 +272,14 @@ start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh
 wait_parallel_phases
 
+# Workers run only the source and script checks above before delivering: they
+# take about three minutes, need no workspace build, and catch rule breaks far from
+# the code a worker touched. Every gate run still does the full set below.
+if [ "${RUST_TEST_GATE_SCANS_ONLY:-0}" = 1 ]; then
+  echo "SCANS PASSED: the independent source/script phases are green; no Cargo phase ran"
+  exit 0
+fi
+
 # Phase 1: format workspace members. Keep the scope explicit so only this
 # repository's source is checked, and refuse an empty member list.
 check_members_formatted() {
