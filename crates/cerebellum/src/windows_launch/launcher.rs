@@ -72,6 +72,7 @@ impl PreparedWindowsLaunch {
         #[cfg(test)]
         if !headful_ci {
             arguments.push("--headless=new".into());
+            super::real_browser_tests::append_startup_logging(&mut arguments, &input.attempt_id);
         }
         let exact_text = arguments
             .iter()
@@ -90,6 +91,13 @@ impl PreparedWindowsLaunch {
             environment,
         )
         .map_err(|_| PlatformLaunchError::Spawn)?;
+        #[cfg(test)]
+        super::real_browser_tests::observe_invocation(
+            &input.canonical_directory,
+            &input.working_directory,
+            spawn.command_line(),
+            &entries,
+        );
         let canonical_image_path = PathBuf::from(executable.held.paths().stored());
         let request = AttestedLaunchRequest {
             launch_attempt_id: input.attempt_id,

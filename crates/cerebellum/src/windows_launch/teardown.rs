@@ -124,11 +124,15 @@ impl HandshakeProcess for Released {
     }
 
     fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
+        #[cfg(test)]
+        super::real_browser_tests::observe_startup_exit(&self.process);
         // The root may have exited while its descendants still use the profile.
         drain_job(&self.process)
     }
 
     fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
+        #[cfg(test)]
+        super::real_browser_tests::observe_startup_exit(&self.process);
         drain_job(&self.process)
     }
 }
