@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 use std::ffi::OsString;
-use std::fs::File;
 use std::num::NonZeroUsize;
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
@@ -11,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use cerebellum_windows::identity::checked_path_forms;
 use cerebellum_windows::spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn};
-use cerebellum_windows::{DevToolsPipeReader, PreparedDevToolsPipe, ProcessStartTime};
+use cerebellum_windows::{
+    DevToolsPipeReader, OverlappedPipe, PreparedDevToolsPipe, ProcessStartTime,
+};
 
 use crate::browser_launch::{
     self, AttestedLaunchError, AttestedLaunchRequest, BarredLaunchProcess, BarredProcessLauncher,
@@ -248,12 +249,12 @@ pub(crate) struct WindowsBarredProcess {
     generation: BrowserProcessGeneration,
     chain: ExecutableIdentityChain,
     executable: PreparedExecutable,
-    command: File,
+    command: OverlappedPipe,
     response: DevToolsPipeReader,
 }
 
 impl BarredLaunchProcess for WindowsBarredProcess {
-    type Released = (DevToolsProcess, File, DevToolsPipeReader);
+    type Released = (DevToolsProcess, OverlappedPipe, DevToolsPipeReader);
 
     fn generation(&self) -> BrowserProcessGeneration {
         self.generation

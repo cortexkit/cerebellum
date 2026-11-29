@@ -97,7 +97,9 @@ pub use capture_facts::{
     window_capture_properties, FrameReadError, WindowCaptureProperties, WindowFrameMetadata,
 };
 #[cfg(windows)]
-pub use devtools_pipe::{DevToolsPipeReader, PreparedDevToolsPipe};
+pub use devtools_pipe::{
+    DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
+};
 #[cfg(windows)]
 pub use file_identity::{file_identity, FileIdentity};
 #[cfg(windows)]

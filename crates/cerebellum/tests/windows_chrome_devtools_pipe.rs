@@ -90,6 +90,52 @@ fn windows_chrome_devtools_pipe_lifecycle() {
     );
 }
 
+#[test]
+fn windows_cdp_write_deadline_cancels_when_child_never_reads() {
+    let profile = Profile::new("blocked-command");
+    let image = profile.0.join("suspended child.exe");
+    fs::copy(env::current_exe().unwrap(), &image).unwrap();
+    let prepared = PreparedDevToolsPipe::new().unwrap();
+    let args = ["--remote-debugging-pipe".into(), prepared.handle_argument()];
+    let environment = LaunchEnvironment::from_source(env::vars_os()).unwrap();
+    let (process, command, response) = PreparedSpawn::new(&image, &args, &profile.0, environment)
+        .unwrap()
+        .spawn(prepared, NonZeroUsize::MIN)
+        .unwrap();
+    // This child owns the only reader, but is never resumed. The small
+    // write proves the deadline path can also succeed on a connected pipe.
+    let mut pipe = WindowsCdpPipe::new(command, response);
+    let child = Child {
+        process,
+        released_at: Instant::now(),
+    };
+    pipe.write_frame_until(b"{}\0", Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let payload = vec![b'x'; 4 * 1024 * 1024];
+    let (tx, done) = std::sync::mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let limit = deadline + Duration::from_millis(250);
+        scope.spawn(move || {
+            let result = pipe.write_frame_until(&payload, deadline);
+            tx.send((result, Instant::now())).unwrap();
+        });
+        let received = done.recv_timeout(limit.saturating_duration_since(Instant::now()));
+        if received.is_err() {
+            // Unblock a regressed synchronous write before joining the test thread.
+            child.process.terminate(KILLED_EXIT_CODE).unwrap();
+        }
+        let (result, finished) = received.expect("write exceeded its deadline plus 250 ms");
+        assert!(finished <= limit);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            child.process.wait(0).unwrap(),
+            None,
+            "child exited before the deadline"
+        );
+    });
+}
+
 fn installed_chrome() -> PathBuf {
     if let Some(path) =
         env::var_os("CK_WINDOWS_BROWSER_CHROME").or_else(|| env::var_os("CHROME_PATH"))

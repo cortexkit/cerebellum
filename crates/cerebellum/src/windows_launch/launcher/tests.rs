@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::os::windows::ffi::OsStrExt;
 
 use cerebellum_core::identity::{
