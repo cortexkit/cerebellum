@@ -145,6 +145,36 @@ mod tests {
     }
 
     #[cfg(feature = "windows-browser-release")]
+    async fn management_call(
+        planes: &Planes,
+        corr: u64,
+        method: &str,
+        params: Value,
+    ) -> (FrameType, Value) {
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            10,
+            1,
+            corr,
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+        )
+        .unwrap();
+        crate::install_test_bind(&planes.routes, &frame);
+        let facts = planes.routes.get(10, 1).unwrap();
+        let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+        crate::handle_management_request_observed(frame, &writer, &facts, planes, None)
+            .await
+            .unwrap();
+        let reply = replies.try_recv().expect("management alias must refuse");
+        assert!(replies.try_recv().is_err());
+        (
+            reply.header.ty,
+            serde_json::from_slice(&reply.body).unwrap(),
+        )
+    }
+
+    #[cfg(feature = "windows-browser-release")]
     #[tokio::test]
     async fn windows_browser_bound_refuses_user_before_the_bridge() {
         let planes = Planes::new(Arc::new(HealthState::new()));
@@ -203,27 +233,81 @@ mod tests {
             .filter(|(_, method, _)| *method != browser::fill::FILL_LOGIN)
             .enumerate()
         {
-            let frame = Frame::build(
-                FrameType::Request,
-                Flags::new(false, Priority::Interactive, false),
-                10,
-                1,
-                index as u64 + 7,
-                serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap(),
-            )
-            .unwrap();
-            crate::install_test_bind(&planes.routes, &frame);
-            let facts = planes.routes.get(10, 1).unwrap();
-            let (writer, mut replies) = tokio::sync::mpsc::channel(8);
-            crate::handle_management_request_observed(frame, &writer, &facts, &planes, None)
-                .await
-                .unwrap();
-            let reply = replies.try_recv().expect("management alias must refuse");
-            assert_refused(
-                reply.header.ty,
-                &serde_json::from_slice(&reply.body).unwrap(),
-                "browser_action_not_supported",
-            );
+            let (kind, reply) = management_call(&planes, index as u64 + 7, method, json!({})).await;
+            assert_refused(kind, &reply, "browser_action_not_supported");
         }
+    }
+
+    #[cfg(feature = "windows-browser-release")]
+    async fn assert_import_store_withheld(contents: &[u8], lock_store: bool) {
+        use crate::windows_launch::discovery::DiscoveryRoots;
+        use std::fs::{self, File, OpenOptions};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = cortexkit_test_support::ScratchDir::new("windows-withheld-import");
+        let local_app_data = scratch.join("LocalAppData");
+        let source = local_app_data.join("Google/Chrome/User Data/Default/Network");
+        let store = source.join("Cookies");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(&store, contents).unwrap();
+        let lock = lock_store.then(|| {
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&store)
+                .unwrap();
+            assert_eq!(File::open(&store).unwrap_err().raw_os_error(), Some(32));
+            lock
+        });
+        let state = scratch.join("state");
+        fs::create_dir(&state).unwrap();
+        let state = state.canonicalize().unwrap();
+        let environment = vec![(
+            "LOCALAPPDATA".into(),
+            local_app_data.clone().into_os_string(),
+        )];
+        let (planes, _) = Planes::with_windows_browser_test_root(
+            Arc::new(HealthState::new()),
+            Planes::short_test_browser_config(),
+            &state,
+            DiscoveryRoots::new(None, None, Some(local_app_data)),
+            environment,
+        )
+        .unwrap();
+        assert!(planes.browser_admitted());
+        let origin = "https://example.test";
+        let (kind, flat_reply) = tool(
+            &planes,
+            1,
+            flat_tools::BROWSER_USE,
+            json!({"action":"import_login", "browser":"own", "origin":origin}),
+        )
+        .await;
+        assert_refused(kind, &flat_reply, "browser_action_not_supported");
+        let (kind, management_reply) = management_call(
+            &planes,
+            2,
+            management::IMPORT_LOGIN,
+            json!({"origin":origin}),
+        )
+        .await;
+        assert_refused(kind, &management_reply, "browser_action_not_supported");
+        assert_eq!(flat_reply["message"], management_reply["message"]);
+        drop(lock);
+        assert_eq!(fs::read(&store).unwrap(), contents);
+    }
+
+    #[cfg(feature = "windows-browser-release")]
+    #[tokio::test]
+    async fn windows_browser_bound_import_refuses_mixed_store() {
+        // The dispatcher must refuse before SQLite could parse the source.
+        // Opaque row markers suffice; there is no real cookie data in the fixture.
+        assert_import_store_withheld(b"v10-fictional-row\nv20-fictional-row", false).await;
+    }
+
+    #[cfg(feature = "windows-browser-release")]
+    #[tokio::test]
+    async fn windows_browser_bound_import_refuses_locked_store() {
+        assert_import_store_withheld(b"v10-fictional-row", true).await;
     }
 }
