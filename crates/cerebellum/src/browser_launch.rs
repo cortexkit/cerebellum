@@ -5,7 +5,7 @@
 
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsString;
