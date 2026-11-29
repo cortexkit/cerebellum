@@ -277,6 +277,7 @@ wait_parallel_phases
 # the code a worker touched. Every gate run still does the full set below.
 if [ "${RUST_TEST_GATE_SCANS_ONLY:-0}" = 1 ]; then
   echo "SCANS PASSED: the independent source/script phases are green; no Cargo phase ran"
+  finished=1
   exit 0
 fi
 
