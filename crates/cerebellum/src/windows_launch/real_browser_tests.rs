@@ -27,6 +27,7 @@ use crate::{
 use super::discovery::DiscoveryRoots;
 use super::recovery::CustodyLocks;
 
+mod ambient_data;
 mod startup_diagnostics;
 pub(crate) use startup_diagnostics::{
     append_startup_logging, observe_invocation, observe_startup_exit,
@@ -116,27 +117,6 @@ fn explicit_config() -> BrowserConfig {
     config
 }
 
-fn fixture_environment(home: &Path) -> Vec<(OsString, OsString)> {
-    let mut source: Vec<_> = ["SystemRoot", "windir", "SystemDrive"]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-        .collect();
-    let profile = home.join("environment");
-    for (name, relative) in [
-        ("USERPROFILE", "user"),
-        ("APPDATA", "roaming"),
-        ("LOCALAPPDATA", "local"),
-        ("TEMP", "tmp"),
-        ("TMP", "tmp"),
-        ("ProgramData", "shared"),
-    ] {
-        let directory = profile.join(relative);
-        fs::create_dir_all(&directory).unwrap();
-        source.push((name.into(), directory.into_os_string()));
-    }
-    source
-}
-
 fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
     let path = home
         .join("cortexkit/cerebellum/journal")
@@ -150,6 +130,7 @@ struct BrowserFixture {
     trace: Arc<LaunchTrace>,
     home: TestHome,
     corr: u64,
+    _ambient_data: ambient_data::AmbientDataHome,
 }
 
 impl BrowserFixture {
@@ -159,38 +140,24 @@ impl BrowserFixture {
         roots: DiscoveryRoots,
         session_kind: &str,
     ) -> Self {
-        let environment = fixture_environment(&home.0);
-        let (planes, trace) = Self::open(&home.0, config, roots, session_kind, environment);
-        Self {
-            planes,
-            trace,
-            home,
-            corr: 0,
-        }
-    }
-
-    fn open(
-        home: &Path,
-        config: BrowserConfig,
-        roots: DiscoveryRoots,
-        session_kind: &str,
-        environment: Vec<(OsString, OsString)>,
-    ) -> (Planes, Arc<LaunchTrace>) {
         use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
+        let ambient_data = ambient_data::AmbientDataHome::capture();
         let discovery_before = DISCOVERY_ATTEMPTS.get();
         let recovery_before = STARTUP_RECOVERIES.get();
+        // Chrome needs the account's real shell folders. Cerebellum's data home
+        // and Chrome's user-data-dir still come from the explicit fixture root.
         let (planes, service) = Planes::with_windows_browser_test_root(
             Arc::new(HealthState::new()),
             config,
-            home,
+            &home.0,
             roots,
-            environment,
+            std::env::vars_os().collect(),
         )
         .unwrap();
         assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery_before);
         assert_eq!(STARTUP_RECOVERIES.get(), recovery_before + 1);
         let trace = Arc::new(LaunchTrace {
-            startup: startup_diagnostics::StartupDiagnostics::in_test_home(home),
+            startup: startup_diagnostics::StartupDiagnostics::in_test_home(&home.0),
             ..LaunchTrace::default()
         });
         *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
@@ -221,7 +188,13 @@ impl BrowserFixture {
                 "browserControlOperations":["browser.launch", "browser.status", "browser.close"],
             })), None, &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
         ).with_scope(Some(scope)));
-        (planes, trace)
+        Self {
+            planes,
+            trace,
+            home,
+            corr: 0,
+            _ambient_data: ambient_data,
+        }
     }
 
     async fn call(&mut self, action: &str, mut args: Value) -> Value {
@@ -255,7 +228,9 @@ impl BrowserFixture {
     fn intent(&self, sequence: u64, state: LifecycleState) -> AuthorizedLaunchIntent {
         let record = open_journal(&self.home.0).read_attempt(sequence).unwrap();
         assert_eq!(record.lifecycle, state);
-        serde_json::from_slice(&record.descriptor_bytes).unwrap()
+        let intent = serde_json::from_slice(&record.descriptor_bytes).unwrap();
+        assert!(profile_path(&intent).starts_with(self.home.0.join("cortexkit/cerebellum/browser")));
+        intent
     }
 
     async fn allow_page(&self, origin: &str) {
@@ -316,18 +291,7 @@ async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_
         DiscoveryRoots::new(None, None, None),
         "primary",
     );
-    let reply = fixture.call("launch", json!({})).await;
-    if reply["outcome"] != "launched" {
-        let diagnostics = fixture.trace.startup.report(&reply);
-        let comparison = if reply["outcome"] == "profile_startup_indeterminate" {
-            compare_startup_environments(&mut fixture).await
-        } else {
-            String::new()
-        };
-        panic!("{diagnostics}{comparison}");
-    }
-    assert_eq!(reply["profile_disposition"], "durable", "{reply}");
-    let session = reply["browser_session_id"].as_str().unwrap().to_owned();
+    let session = fixture.launch("durable").await;
     assert_eq!(
         *fixture.trace.events.lock().unwrap(),
         [
@@ -343,67 +307,6 @@ async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_
     assert!(!intent.holder_id.is_empty());
     assert!(!intent.launch_attempt_id.is_empty());
     fixture.close(&session, 1).await;
-}
-
-async fn compare_startup_environments(fixture: &mut BrowserFixture) -> String {
-    use cerebellum_windows::identity::checked_path_forms;
-    use std::fmt::Write;
-    let mut report = String::new();
-    if std::env::var_os("CI").as_deref() != Some(OsStr::new("true")) {
-        return report;
-    }
-    let mut win32_paths = fixture_environment(&fixture.home.0);
-    for (_, value) in &mut win32_paths {
-        if value
-            .to_str()
-            .is_some_and(|value| value.starts_with(r"\\?\"))
-        {
-            *value = checked_path_forms(value).unwrap().spawn().into();
-        }
-    }
-    let mut with_install_roots = win32_paths.clone();
-    with_install_roots.extend(
-        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-            .into_iter()
-            .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value))),
-    );
-    // The ambient control is CI-only. It matches the environment source used
-    // by the prepared-launch tests, with the same pinned fixture profile.
-    for (label, environment) in [
-        ("test-owned paths in Win32 spelling", win32_paths),
-        (
-            "Win32 spelling plus runner install roots",
-            with_install_roots,
-        ),
-        ("S8 ambient source", std::env::vars_os().collect()),
-    ] {
-        (fixture.planes, fixture.trace) = BrowserFixture::open(
-            &fixture.home.0,
-            explicit_config(),
-            DiscoveryRoots::new(None, None, None),
-            "primary",
-            environment,
-        );
-        let reply = fixture.call("launch", json!({})).await;
-        let _ = writeln!(
-            report,
-            "\nWindows Chrome startup comparison: {label}\n{}",
-            fixture.trace.startup.report(&reply)
-        );
-        if reply["outcome"] == "launched" {
-            let closed = fixture
-                .call(
-                    "close",
-                    json!({"browser_session_id":reply["browser_session_id"]}),
-                )
-                .await;
-            assert_eq!(
-                closed["outcome"], "closed",
-                "comparison control did not settle: {closed}\n{report}"
-            );
-        }
-    }
-    report
 }
 
 const PAGE: &str = r#"<!doctype html><meta charset=utf-8><title>Windows browser fixture</title>
