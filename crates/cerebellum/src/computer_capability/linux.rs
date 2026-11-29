@@ -320,6 +320,8 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     daemon_proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
+    trace_atspi_daemon_for_test: bool,
+    #[cfg(test)]
     scope_for_test: Option<Arc<ScopePlacer>>,
 }
 
@@ -586,6 +588,8 @@ impl LinuxSession {
             #[cfg(test)]
             daemon_proof_for_test: None,
             #[cfg(test)]
+            trace_atspi_daemon_for_test: false,
+            #[cfg(test)]
             scope_for_test: None,
         }
     }
@@ -656,10 +660,10 @@ impl LinuxSession {
             previous.as_ref().and_then(|epoch| epoch.bus.as_ref()),
         ) {
             (Some(accessibility), Some(bus)) => {
-                if !matches!(
-                    timeout_at(deadline, bus.check_id(&accessibility.id)).await,
-                    Ok(Ok(()))
-                ) {
+                let checked = timeout_at(deadline, bus.check_id(&accessibility.id)).await;
+                if !matches!(checked, Ok(Ok(()))) {
+                    #[cfg(test)]
+                    self.trace_atspi_daemon(format_args!("cached GetId failed: {checked:?}"));
                     *latch = None;
                     // The desktop reading can predate the loss of the cached connection.
                     // Check the selected bus identity once to classify the refusal; do not
@@ -677,10 +681,17 @@ impl LinuxSession {
                 }
                 Some(bus.clone())
             }
-            (Some(accessibility), None) => timeout_at(deadline, atspi::Bus::connect(accessibility))
-                .await
-                .ok()
-                .and_then(Result::ok),
+            (Some(accessibility), None) => {
+                let connected = timeout_at(deadline, atspi::Bus::connect(accessibility)).await;
+                #[cfg(test)]
+                if !matches!(connected, Ok(Ok(_))) {
+                    self.trace_atspi_daemon(format_args!(
+                        "reconnect to {} with selected peer {:?} and GetId {} failed: {connected:?}",
+                        accessibility.address, accessibility.daemon, accessibility.id,
+                    ));
+                }
+                connected.ok().and_then(Result::ok)
+            }
             (None, _) => None,
         };
         if let Some(bus) = &bus {
@@ -688,19 +699,46 @@ impl LinuxSession {
             let bus = bus.clone();
             #[cfg(test)]
             let daemon_proof = self.daemon_proof_for_test;
+            #[cfg(test)]
+            let trace = self.trace_atspi_daemon_for_test;
+            #[cfg(test)]
+            let before = Instant::now();
             let probe = tokio::task::spawn_blocking(move || {
-                prove_accessibility_daemon(&bus, |pid| {
+                let proof = prove_accessibility_daemon(
+                    &bus,
+                    |pid| {
+                        #[cfg(test)]
+                        if let Some(prove) = daemon_proof {
+                            return prove(pid);
+                        }
+                        identity
+                            .as_ref()
+                            .ok_or(IdentityRefusal::AppIdentityUnproven)?
+                            .prove(pid)
+                    },
                     #[cfg(test)]
-                    if let Some(prove) = daemon_proof {
-                        return prove(pid);
-                    }
-                    identity
-                        .as_ref()
-                        .ok_or(IdentityRefusal::AppIdentityUnproven)?
-                        .prove(pid)
-                })
+                    |step| trace_atspi_daemon(trace, format_args!("{step}")),
+                );
+                #[cfg(test)]
+                if trace {
+                    trace_atspi_daemon(
+                        trace,
+                        format_args!(
+                            "proof worker finished for peer {:?} in {:?}: {proof:?}",
+                            bus.daemon_peer(),
+                            before.elapsed(),
+                        ),
+                    );
+                }
+                proof
             });
-            if !matches!(timeout_at(deadline, probe).await, Ok(Ok(Ok(_)))) {
+            let proved = timeout_at(deadline, probe).await;
+            if !matches!(proved, Ok(Ok(Ok(_)))) {
+                #[cfg(test)]
+                self.trace_atspi_daemon(format_args!(
+                    "could not admit daemon after {:?}: {proved:?}",
+                    before.elapsed(),
+                ));
                 *latch = None;
                 return Err(LinuxRefusal::NoSupportedSession);
             }
@@ -718,6 +756,11 @@ impl LinuxSession {
             });
         *latch = Some((epoch.clone(), reading.desktop.locked));
         Ok((epoch, reading.desktop.locked, reading.desktop.environment))
+    }
+
+    #[cfg(test)]
+    fn trace_atspi_daemon(&self, message: std::fmt::Arguments<'_>) {
+        trace_atspi_daemon(self.trace_atspi_daemon_for_test, message);
     }
 
     async fn check_launch_session(&self, serial: u64) -> Result<(), &'static str> {
@@ -796,20 +839,44 @@ impl LinuxSession {
 fn prove_accessibility_daemon(
     bus: &atspi::Bus,
     prove: impl FnOnce(u32) -> Result<VerifiedApp, IdentityRefusal>,
+    #[cfg(test)] trace: impl Fn(&str),
 ) -> Result<VerifiedApp, IdentityRefusal> {
     let refusal = IdentityRefusal::AppIdentityUnproven;
     let peer = bus.daemon_peer();
     if peer.uid != cerebellum_linux::bridge::read_effective_uid() {
+        #[cfg(test)]
+        trace("SO_PEERCRED UID differs from effective UID");
         return Err(refusal);
     }
-    let proof = prove(peer.pid)?;
-    if !is_accessibility_daemon(&proof)
-        || proof.generation_evidence() != peer.generation
-        || bus.read_daemon_generation().ok().as_deref() != Some(&peer.generation)
-    {
+    let proof = prove(peer.pid);
+    #[cfg(test)]
+    if proof.is_err() {
+        trace("K1 refused the SO_PEERCRED PID");
+    }
+    let proof = proof?;
+    if !is_accessibility_daemon(&proof) {
+        #[cfg(test)]
+        trace("K1 proof has an unapproved executable basename or subject");
+        return Err(refusal);
+    }
+    if proof.generation_evidence() != peer.generation {
+        #[cfg(test)]
+        trace("K1 generation differs from the pre-handshake generation");
+        return Err(refusal);
+    }
+    if bus.read_daemon_generation().ok().as_deref() != Some(&peer.generation) {
+        #[cfg(test)]
+        trace("daemon generation changed or could not be read after K1");
         return Err(refusal);
     }
     Ok(proof)
+}
+
+#[cfg(test)]
+fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
+    if enabled {
+        println!("Native AT-SPI session: {message}");
+    }
 }
 
 fn is_accessibility_daemon(proof: &VerifiedApp) -> bool {

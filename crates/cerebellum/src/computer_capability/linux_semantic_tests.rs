@@ -645,7 +645,15 @@ async fn native_gtk_semantic_actions() {
         .unwrap();
     let bus = atspi::Bus::connect(&selected).await.unwrap();
     let identity = IdentityReader::new().unwrap();
-    let daemon = prove_accessibility_daemon(&bus, |pid| identity.prove(pid)).unwrap();
+    let started = Instant::now();
+    let daemon = prove_accessibility_daemon(
+        &bus,
+        |pid| identity.prove(pid),
+        |step| {
+            println!("GTK {kind:?} independent daemon probe: {step}");
+        },
+    )
+    .unwrap();
     let peer = bus.daemon_peer();
     println!(
         "GTK {kind:?} AT-SPI SO_PEERCRED: pid={} uid={} executable={} package={}",
@@ -659,8 +667,14 @@ async fn native_gtk_semantic_actions() {
         required("CK_SEMANTIC_DAEMON_PID").parse::<u32>().unwrap()
     );
     assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
+    println!(
+        "GTK {kind:?} independent cold daemon proof: {:?}",
+        started.elapsed()
+    );
     wait_for_gtk_registry(&bus, kind).await;
-    let (planes, _) = rig(kind, selected, true);
+    let (planes, _) = rig_with(kind, selected, true, Environment::new(), false, |session| {
+        session.trace_atspi_daemon_for_test = true;
+    });
     let target_file = required("CK_SEMANTIC_TARGET");
     let other_file = required("CK_SEMANTIC_OTHER");
     let assert_focus_unchanged = || {
