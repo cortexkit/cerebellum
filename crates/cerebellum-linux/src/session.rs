@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use zbus::proxy::{CacheProperties, MethodFlags};
-use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant, Proxy};
+use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
+
+use crate::atspi::{guarded_call, unique_owner, CallError};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
-const DBUS: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const A11Y: &str = "org.a11y.Bus";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
@@ -75,30 +75,6 @@ async fn connect(address: &str) -> zbus::Result<Connection> {
     Builder::address(address).build().await
 }
 
-async fn call<B, R>(
-    connection: &Connection,
-    destination: &str,
-    path: &str,
-    interface: &str,
-    method: &str,
-    body: &B,
-) -> zbus::Result<R>
-where
-    B: Serialize + DynamicType,
-    R: for<'d> zbus::wire::DynamicDeserialize<'d>,
-{
-    zbus::proxy::Builder::<Proxy<'_>>::new(connection)
-        .destination(destination)
-        .path(path)
-        .interface(interface)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?
-        .call_with_flags(method, MethodFlags::NO_AUTO_START, body)
-        .await?
-        .ok_or(zbus::Error::Failure("missing reply".into()))
-}
-
 async fn property<T: TryFrom<OwnedVariant>>(
     system: &Connection,
     destination: &str,
@@ -106,7 +82,7 @@ async fn property<T: TryFrom<OwnedVariant>>(
     interface: &str,
     name: &str,
 ) -> Result<T, NoSupportedSession> {
-    let value: OwnedVariant = call(
+    let value: OwnedVariant = guarded_call(
         system,
         destination,
         path,
@@ -119,14 +95,19 @@ async fn property<T: TryFrom<OwnedVariant>>(
     T::try_from(value).map_err(|_| NoSupportedSession)
 }
 
-async fn logind<B, R>(system: &Connection, method: &str, body: &B) -> zbus::Result<R>
+async fn logind<B, R>(
+    system: &Connection,
+    owner: &str,
+    method: &str,
+    body: &B,
+) -> Result<R, CallError>
 where
     B: Serialize + DynamicType,
     R: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
-    call(
+    guarded_call(
         system,
-        LOGIN,
+        owner,
         LOGIN_PATH,
         "org.freedesktop.login1.Manager",
         method,
@@ -135,28 +116,31 @@ where
     .await
 }
 
-async fn session_of(system: &Connection, pid: u32) -> zbus::Result<OwnedObjectPath> {
-    logind(system, "GetSessionByPID", &(pid,)).await
-}
-
-fn method_error(error: &zbus::Error, name: &str) -> bool {
-    matches!(error, zbus::Error::MethodError(actual, ..) if actual.as_str() == name)
+async fn session_of(
+    system: &Connection,
+    owner: &str,
+    pid: u32,
+) -> Result<OwnedObjectPath, CallError> {
+    logind(system, owner, "GetSessionByPID", &(pid,)).await
 }
 
 async fn selected_session(
     system: &Connection,
+    owner: &str,
     uid: u32,
     pid: u32,
 ) -> Result<OwnedObjectPath, NoSupportedSession> {
-    match session_of(system, pid).await {
+    match session_of(system, owner, pid).await {
         Ok(path) => Ok(path),
-        Err(error) if method_error(&error, "org.freedesktop.login1.NoSessionForPID") => {
-            let user: OwnedObjectPath = logind(system, "GetUser", &(uid,))
+        Err(CallError::Method(name))
+            if name.as_str() == "org.freedesktop.login1.NoSessionForPID" =>
+        {
+            let user: OwnedObjectPath = logind(system, owner, "GetUser", &(uid,))
                 .await
                 .map_err(|_| NoSupportedSession)?;
             let (_, path): (String, OwnedObjectPath) = property(
                 system,
-                LOGIN,
+                owner,
                 user.as_str(),
                 "org.freedesktop.login1.User",
                 "Display",
@@ -170,12 +154,13 @@ async fn selected_session(
 
 async fn session_property<T: TryFrom<OwnedVariant>>(
     system: &Connection,
+    owner: &str,
     path: &OwnedObjectPath,
     name: &str,
 ) -> Result<T, NoSupportedSession> {
     property(
         system,
-        LOGIN,
+        owner,
         path.as_str(),
         "org.freedesktop.login1.Session",
         name,
@@ -192,20 +177,24 @@ async fn resolve_on(
     fallback: impl FnOnce() -> Environment,
     require_accessibility: bool,
 ) -> Result<DesktopSession, NoSupportedSession> {
-    let selected = selected_session(system, uid, pid).await?;
+    let logind_owner = unique_owner(system, LOGIN)
+        .await
+        .map_err(|_| NoSupportedSession)?;
+    let selected = selected_session(system, &logind_owner, uid, pid).await?;
     type ListedSession = (String, u32, String, String, OwnedObjectPath);
-    let sessions: Vec<ListedSession> = logind(system, "ListSessions", &())
+    let sessions: Vec<ListedSession> = logind(system, &logind_owner, "ListSessions", &())
         .await
         .map_err(|_| NoSupportedSession)?;
     let mut graphical = None;
     for (id, owner, _, _, path) in sessions {
-        if owner != uid || !session_property::<bool>(system, &path, "Active").await? {
+        if owner != uid || !session_property::<bool>(system, &logind_owner, &path, "Active").await?
+        {
             continue;
         }
-        if session_property::<String>(system, &path, "State").await? == "closing" {
+        if session_property::<String>(system, &logind_owner, &path, "State").await? == "closing" {
             continue;
         }
-        let kind = match session_property::<String>(system, &path, "Type")
+        let kind = match session_property::<String>(system, &logind_owner, &path, "Type")
             .await?
             .as_str()
         {
@@ -232,7 +221,8 @@ async fn resolve_on(
     }
     match kind {
         SessionKind::X11 => {
-            let display: String = session_property(system, &selected, "Display").await?;
+            let display: String =
+                session_property(system, &logind_owner, &selected, "Display").await?;
             if display.is_empty()
                 || environment.get("DISPLAY") != Some(&display)
                 || environment.contains_key("WAYLAND_DISPLAY")
@@ -270,7 +260,9 @@ async fn resolve_on(
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
                 .ok_or(NoSupportedSession)?;
-            if peer.uid() != uid || session_of(system, pid).await.ok().as_ref() != Some(&selected) {
+            if peer.uid() != uid
+                || session_of(system, &logind_owner, pid).await.ok().as_ref() != Some(&selected)
+            {
                 return Err(NoSupportedSession);
             }
         }
@@ -280,7 +272,7 @@ async fn resolve_on(
     } else {
         None
     };
-    let locked = session_property(system, &selected, "LockedHint").await?;
+    let locked = session_property(system, &logind_owner, &selected, "LockedHint").await?;
     Ok(DesktopSession {
         id,
         kind,
@@ -296,13 +288,9 @@ async fn manager_environment(
     let Some(user) = user else {
         return Ok(None);
     };
-    let owner: String = match call(user, DBUS, DBUS_PATH, DBUS, "GetNameOwner", &(SYSTEMD,)).await {
-        Ok(owner) => owner,
-        Err(error) if method_error(&error, "org.freedesktop.DBus.NameHasNoOwner") => {
-            return Ok(None)
-        }
-        Err(_) => return Err(NoSupportedSession),
-    };
+    let owner = unique_owner(user, SYSTEMD)
+        .await
+        .map_err(|_| NoSupportedSession)?;
     let entries: Vec<String> = property(
         user,
         &owner,
@@ -336,18 +324,18 @@ async fn accessibility_bus(
         let session = connect(session_address)
             .await
             .map_err(|_| NoSupportedSession)?;
-        call(
-            &session,
-            "org.a11y.Bus",
-            "/org/a11y/bus",
-            "org.a11y.Bus",
-            "GetAddress",
-            &(),
-        )
-        .await
-        .map_err(|_| NoSupportedSession)?
+        accessibility_address_on(&session).await?
     };
     crate::atspi::Bus::identify(&address)
+        .await
+        .map_err(|_| NoSupportedSession)
+}
+
+async fn accessibility_address_on(session: &Connection) -> Result<String, NoSupportedSession> {
+    let owner = unique_owner(session, A11Y)
+        .await
+        .map_err(|_| NoSupportedSession)?;
+    guarded_call(session, &owner, "/org/a11y/bus", A11Y, "GetAddress", &())
         .await
         .map_err(|_| NoSupportedSession)
 }
@@ -360,6 +348,9 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use zbus::Message;
+
+    use crate::atspi::reply_fixture::ReplyFixture;
 
     static NEXT_BUS: AtomicUsize = AtomicUsize::new(0);
     const FIRST: &str = "/org/freedesktop/login1/session/first";
@@ -367,6 +358,139 @@ mod tests {
     const USER: &str = "/org/freedesktop/login1/user/fixture";
     const CALLER: u32 = u32::MAX;
     type Listed = (String, u32, String, String, OwnedObjectPath);
+
+    const DAEMON: &str = "org.freedesktop.DBus";
+    const SERVICE: &str = ":1.42";
+    const OTHER: &str = ":1.43";
+
+    async fn reply_owner(fixture: &mut ReplyFixture, name: &str, sender: &str, owner: &str) {
+        let request = fixture.request(DAEMON, "GetNameOwner").await;
+        assert_eq!(request.body().deserialize::<String>().unwrap(), name);
+        fixture.reply(
+            Message::method_return(&request.header())
+                .sender(sender)
+                .build(&owner)
+                .unwrap(),
+        );
+    }
+
+    async fn assert_discovery_rejects_owner(sender: &str, owner: &str) {
+        let (connection, mut fixture) = ReplyFixture::new().await;
+        let discovery = manager_environment(Some(&connection));
+        let answer = reply_owner(&mut fixture, SYSTEMD, sender, owner);
+        assert_eq!(tokio::join!(discovery, answer).0, Err(NoSupportedSession));
+        fixture.assert_no_request();
+
+        let discovery = accessibility_address_on(&connection);
+        let answer = reply_owner(&mut fixture, A11Y, sender, owner);
+        assert_eq!(tokio::join!(discovery, answer).0, Err(NoSupportedSession));
+        fixture.assert_no_request();
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_unattributed_name_owners() {
+        assert_discovery_rejects_owner(OTHER, SERVICE).await;
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_non_unique_name_owners() {
+        assert_discovery_rejects_owner(DAEMON, DAEMON).await;
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_only_the_resolved_owners_environment_and_address() {
+        let (connection, mut fixture) = ReplyFixture::new().await;
+        for sender in [Some(OTHER), None, Some(SERVICE)] {
+            let discovery = manager_environment(Some(&connection));
+            let answer = async {
+                reply_owner(&mut fixture, SYSTEMD, DAEMON, SERVICE).await;
+                let request = fixture.request(SERVICE, "Get").await;
+                let header = request.header();
+                let reply = Message::method_return(&header);
+                let reply = match sender {
+                    Some(sender) => reply.sender(sender),
+                    None => reply,
+                };
+                let value = zbus::Variant::from(vec!["DISPLAY=:42"]);
+                fixture.reply(reply.build(&value).unwrap());
+            };
+            let (environment, ()) = tokio::join!(discovery, answer);
+            if sender == Some(SERVICE) {
+                assert_eq!(environment.unwrap().unwrap()["DISPLAY"], ":42");
+            } else {
+                assert_eq!(
+                    environment,
+                    Err(NoSupportedSession),
+                    "Environment from {sender:?}"
+                );
+            }
+
+            let discovery = accessibility_address_on(&connection);
+            let answer = async {
+                reply_owner(&mut fixture, A11Y, DAEMON, SERVICE).await;
+                let request = fixture.request(SERVICE, "GetAddress").await;
+                let header = request.header();
+                let reply = Message::method_return(&header);
+                let reply = match sender {
+                    Some(sender) => reply.sender(sender),
+                    None => reply,
+                };
+                fixture.reply(reply.build(&"fixture address").unwrap());
+            };
+            let (address, ()) = tokio::join!(discovery, answer);
+            if sender == Some(SERVICE) {
+                assert_eq!(address.as_deref(), Ok("fixture address"));
+            } else {
+                assert_eq!(
+                    address,
+                    Err(NoSupportedSession),
+                    "GetAddress from {sender:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn logind_fallback_requires_an_attributed_method_error() {
+        let (connection, mut fixture) = ReplyFixture::new().await;
+        for sender in [Some(OTHER), None, Some(SERVICE)] {
+            let discovery = selected_session(&connection, SERVICE, 42, 43);
+            let answer = async {
+                let request = fixture.request(SERVICE, "GetSessionByPID").await;
+                let header = request.header();
+                let reply = Message::error(&header, "org.freedesktop.login1.NoSessionForPID");
+                let reply = match sender {
+                    Some(sender) => reply.sender(sender),
+                    None => reply,
+                };
+                fixture.reply(reply.build(&"no session").unwrap());
+                if sender == Some(SERVICE) {
+                    let user = fixture.request(SERVICE, "GetUser").await;
+                    fixture.reply(
+                        Message::method_return(&user.header())
+                            .sender(SERVICE)
+                            .build(&path(USER))
+                            .unwrap(),
+                    );
+                    let request = fixture.request(SERVICE, "Get").await;
+                    let display = zbus::Variant::from(("first", path(FIRST)));
+                    fixture.reply(
+                        Message::method_return(&request.header())
+                            .sender(SERVICE)
+                            .build(&display)
+                            .unwrap(),
+                    );
+                }
+            };
+            let (result, ()) = tokio::join!(discovery, answer);
+            if sender == Some(SERVICE) {
+                assert_eq!(result, Ok(path(FIRST)));
+            } else {
+                assert_eq!(result, Err(NoSupportedSession));
+                fixture.assert_no_request();
+            }
+        }
+    }
 
     struct Bus(Child);
     impl Bus {
@@ -506,10 +630,10 @@ mod tests {
     #[zbus::interface(name = "org.a11y.Bus")]
     impl BusLocator {
         fn get_address(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> String {
-            assert!(header
-                .primary()
-                .flags()
-                .contains(zbus::message::Flags::NO_AUTO_START));
+            assert!(matches!(
+                header.destination(),
+                Some(zbus::names::BusName::Unique(_))
+            ));
             self.0.clone()
         }
     }
