@@ -318,6 +318,8 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
+    daemon_proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
+    #[cfg(test)]
     scope_for_test: Option<Arc<ScopePlacer>>,
 }
 
@@ -582,6 +584,8 @@ impl LinuxSession {
             #[cfg(test)]
             proof_for_test: None,
             #[cfg(test)]
+            daemon_proof_for_test: None,
+            #[cfg(test)]
             scope_for_test: None,
         }
     }
@@ -663,8 +667,8 @@ impl LinuxSession {
                     if Instant::now() < deadline
                         && matches!(
                             timeout_at(deadline, (self.read)()).await,
-                            Ok(Ok(latest)) if latest.desktop.accessibility.as_ref()
-                                .is_some_and(|bus| bus.id != accessibility.id)
+                             Ok(Ok(latest)) if latest.desktop.accessibility.as_ref()
+                                 .is_some_and(|bus| bus.id != accessibility.id || bus.daemon != accessibility.daemon)
                         )
                     {
                         return Err(LinuxRefusal::AccessibilityBusReplaced);
@@ -679,6 +683,28 @@ impl LinuxSession {
                 .and_then(Result::ok),
             (None, _) => None,
         };
+        if let Some(bus) = &bus {
+            let identity = self.identity.clone();
+            let bus = bus.clone();
+            #[cfg(test)]
+            let daemon_proof = self.daemon_proof_for_test;
+            let probe = tokio::task::spawn_blocking(move || {
+                prove_accessibility_daemon(&bus, |pid| {
+                    #[cfg(test)]
+                    if let Some(prove) = daemon_proof {
+                        return prove(pid);
+                    }
+                    identity
+                        .as_ref()
+                        .ok_or(IdentityRefusal::AppIdentityUnproven)?
+                        .prove(pid)
+                })
+            });
+            if !matches!(timeout_at(deadline, probe).await, Ok(Ok(Ok(_)))) {
+                *latch = None;
+                return Err(LinuxRefusal::NoSupportedSession);
+            }
+        }
         let epoch = previous
             .filter(|epoch| epoch.bus.is_some() == bus.is_some())
             .unwrap_or_else(|| {
@@ -765,6 +791,32 @@ impl LinuxSession {
             };
         Some(reason.reply(capability))
     }
+}
+
+fn prove_accessibility_daemon(
+    bus: &atspi::Bus,
+    prove: impl FnOnce(u32) -> Result<VerifiedApp, IdentityRefusal>,
+) -> Result<VerifiedApp, IdentityRefusal> {
+    let refusal = IdentityRefusal::AppIdentityUnproven;
+    let peer = bus.daemon_peer();
+    if peer.uid != cerebellum_linux::bridge::read_effective_uid() {
+        return Err(refusal);
+    }
+    let proof = prove(peer.pid)?;
+    if !is_accessibility_daemon(&proof)
+        || proof.generation_evidence() != peer.generation
+        || bus.read_daemon_generation().ok().as_deref() != Some(&peer.generation)
+    {
+        return Err(refusal);
+    }
+    Ok(proof)
+}
+
+fn is_accessibility_daemon(proof: &VerifiedApp) -> bool {
+    matches!(
+        proof.path.file_name().and_then(|name| name.to_str()),
+        Some("dbus-daemon" | "dbus-broker" | "dbus-broker-launch")
+    ) && matches!(proof.subject.split_once(':'), Some(("dpkg" | "rpm", _)))
 }
 
 // The launch resolver proved this program before deriving the grant need. No
@@ -1989,6 +2041,11 @@ mod tests {
                 accessibility: Some(AccessibilityBus {
                     address: "fixture-bus".into(),
                     id: a11y_id.into(),
+                    daemon: atspi::DaemonPeer {
+                        pid: 1,
+                        uid: 0,
+                        generation: "first".into(),
+                    },
                 }),
             },
             x11_connection: Some(1),
@@ -2005,8 +2062,17 @@ mod tests {
         let first = read_with(kind, "1", "bus-one", unresolved.clone());
         let mut same = read_with(kind, "1", "bus-one", live.clone());
         same.desktop.locked = true;
-        same.x11_connection = Some(31); // Xwayland has no X11 epoch component.
-        let replaced_bus = read_with(kind, "1", "bus-two", live.clone());
+        // Xwayland has no X11 epoch component.
+        same.x11_connection = Some(31);
+        // A replacement daemon can report the same D-Bus ID.
+        let mut replaced_bus = read_with(kind, "1", "bus-one", live.clone());
+        replaced_bus
+            .desktop
+            .accessibility
+            .as_mut()
+            .unwrap()
+            .daemon
+            .generation = "second".into();
         let replaced_session = read_with(SessionKind::X11, "2", "bus-two", unresolved);
         let mut reconnected_x11 = read_with(SessionKind::X11, "2", "bus-two", live);
         reconnected_x11.x11_connection = Some(2);

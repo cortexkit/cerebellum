@@ -15,6 +15,88 @@ pub async fn disconnect_client(bus: Bus) {
     bus.0.close().await.unwrap();
 }
 
+struct ClaimedCredentials(u32);
+
+#[zbus::interface(name = "org.freedesktop.DBus")]
+impl ClaimedCredentials {
+    fn hello(&self) -> &str {
+        ":1.1"
+    }
+
+    fn get_id(&self) -> &str {
+        "00000000000000000000000000000001"
+    }
+
+    fn get_connection_credentials(&self, _peer: &str) -> HashMap<&str, OwnedVariant> {
+        HashMap::from([("ProcessID", OwnedVariant::from(self.0))])
+    }
+}
+
+struct ClaimedApp;
+
+#[zbus::interface(name = "org.a11y.atspi.Accessible")]
+impl ClaimedApp {
+    fn get_children(&self) -> Vec<WireObject> {
+        vec![(":1.42".into(), path(ROOT))]
+    }
+
+    #[zbus(property)]
+    fn name(&self) -> &str {
+        "Claimed application"
+    }
+}
+
+pub struct TestClaimedCredentials {
+    pub address: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl TestClaimedCredentials {
+    pub fn start(pid: u32) -> Self {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let name = format!("ck-atspi-claimed-{}", std::process::id());
+        let listener =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let server = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        clients.spawn(async move {
+                            let connection = Builder::unix_stream(stream.into_std().unwrap())
+                                .server(zbus::Guid::generate())
+                                .p2p()
+                                .serve_at("/org/freedesktop/DBus", ClaimedCredentials(pid))
+                                .serve_at(ROOT, ClaimedApp)
+                                .build()
+                                .await;
+                            if let Ok(_connection) = connection {
+                                std::future::pending::<()>().await;
+                            }
+                        });
+                    }
+                    result = clients.join_next(), if !clients.is_empty() => { result.unwrap().unwrap(); }
+                }
+            }
+        });
+        Self {
+            address: format!("unix:abstract={name}"),
+            server,
+        }
+    }
+}
+
+impl Drop for TestClaimedCredentials {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
 pub struct TestAtspiBus {
     daemon: Child,
     pub selected: AccessibilityBus,
@@ -39,6 +121,10 @@ impl Registry {
 }
 
 impl TestAtspiBus {
+    pub fn daemon_pid(&self) -> u32 {
+        self.daemon.id()
+    }
+
     pub async fn start() -> Self {
         Self::start_at(None).await
     }
@@ -174,6 +260,8 @@ pub struct Effects {
     pub ready: AtomicBool,
     pub text: Mutex<String>,
     pub entry_payment: AtomicBool,
+    pub window_payment: AtomicBool,
+    pub window_parent_reads: AtomicUsize,
     pub unreadable_role: AtomicBool,
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
@@ -288,6 +376,11 @@ impl Accessible {
 
     #[zbus(property)]
     fn parent(&self) -> WireObject {
+        if self.node.path == WINDOW {
+            self.effects
+                .window_parent_reads
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let parent = if self.node.parent.is_empty() {
             "/org/a11y/atspi/null"
         } else {
@@ -330,6 +423,12 @@ impl Accessible {
             )])),
             ENTRY if self.effects.entry_payment.load(Ordering::SeqCst) => {
                 Ok(Attributes::from([("autocomplete".into(), "cc-csc".into())]))
+            }
+            WINDOW if self.effects.window_payment.load(Ordering::SeqCst) => {
+                Ok(Attributes::from([(
+                    "autocomplete".into(),
+                    "cc-number".into(),
+                )]))
             }
             _ => Ok(Attributes::new()),
         }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::app_state::source::ElementValue;
 
 use super::*;
@@ -77,36 +79,74 @@ pub(super) fn payment(attributes: &Attributes) -> bool {
 }
 
 pub(super) async fn floor(open: &Open, object: &Object, writing: bool) -> Result<(), &'static str> {
+    walk_floor(open, object, writing, None).await
+}
+
+const MAX_FLOOR_NODES: usize = 64;
+// A positive verdict carries the number of nodes left to check, including
+// this one. A cache hit must not let a deep path skip the normal ancestry cap.
+type ReadFloors = HashMap<Object, Option<usize>>;
+
+async fn walk_floor(
+    open: &Open,
+    object: &Object,
+    writing: bool,
+    cache: Option<&mut ReadFloors>,
+) -> Result<(), &'static str> {
     let bus = &open.live.bus;
     let mut current = object.clone();
-    let mut visited = HashSet::new();
+    let mut visited = Vec::new();
     let mut web = false;
-    for _ in 0..64 {
-        if current.peer != open.root.peer || !visited.insert(current.clone()) {
+    let suffix = loop {
+        if visited.len() == MAX_FLOOR_NODES {
+            // Skip cache insertion: an ancestor closer to the root can still pass.
             return Err("focus_unreadable");
         }
-        let raw = bus.role(&current).await.map_err(floor_error)?;
-        if password(&raw) {
-            return Err("secure_field_focused");
+        if current.peer != open.root.peer || visited.contains(&current) {
+            break Err("focus_unreadable");
         }
-        if payment(&bus.attributes(&current).await.map_err(floor_error)?) {
-            return Err("secure_field_focused");
+        if let Some(verdict) = cache.as_ref().and_then(|cache| cache.get(&current)) {
+            break verdict.ok_or("focus_unreadable");
         }
-        web |= raw.1 == "document web";
+        visited.push(current.clone());
+        match floor_role(bus, &current).await {
+            Ok(is_web) => web |= is_web,
+            Err(reason) => break Err(reason),
+        }
         if current == open.root {
-            return if writing && web {
-                Err("web_content_needs_type")
-            } else {
-                Ok(())
-            };
+            break Ok(0);
         }
-        current = bus
-            .parent(&current)
-            .await
-            .map_err(floor_error)?
-            .ok_or("focus_unreadable")?;
+        current = match bus.parent(&current).await {
+            Ok(Some(parent)) => parent,
+            Ok(None) => break Err("focus_unreadable"),
+            Err(error) => break Err(floor_error(error)),
+        };
+    };
+    let walked = visited.len();
+    if let Some(cache) = cache {
+        let mut depth = suffix.ok();
+        for ancestor in visited.into_iter().rev() {
+            depth = depth
+                .filter(|count| *count < MAX_FLOOR_NODES)
+                .map(|count| count + 1);
+            cache.insert(ancestor, depth);
+        }
     }
-    Err("focus_unreadable")
+    if walked + suffix? > MAX_FLOOR_NODES {
+        Err("focus_unreadable")
+    } else if writing && web {
+        Err("web_content_needs_type")
+    } else {
+        Ok(())
+    }
+}
+
+async fn floor_role(bus: &Bus, object: &Object) -> Result<bool, &'static str> {
+    let raw = bus.role(object).await.map_err(floor_error)?;
+    if password(&raw) || payment(&bus.attributes(object).await.map_err(floor_error)?) {
+        return Err("secure_field_focused");
+    }
+    Ok(raw.1 == "document web")
 }
 
 fn floor_error(error: Error) -> &'static str {
@@ -132,6 +172,7 @@ pub(super) async fn read(
         open,
         grant,
         bounds,
+        floors: ReadFloors::new(),
         visited: HashSet::new(),
         state: RawAppState {
             roots: Vec::new(),
@@ -155,6 +196,7 @@ struct Reader<'a> {
     open: &'a Open,
     grant: &'a ProcessGrant,
     bounds: ReadBounds,
+    floors: ReadFloors,
     visited: HashSet<Object>,
     state: RawAppState,
 }
@@ -189,16 +231,19 @@ impl Reader<'_> {
             let focused = state(&bits, FOCUSED) == Some(true);
             let window = translated == Some("AXWindow");
             let active = state(&bits, ACTIVE) == Some(true);
-            let value =
-                if has(&interfaces, "Text") && floor(self.open, &object, false).await.is_ok() {
-                    bus.text(&object)
-                        .await
-                        .map_or(ElementValue::Absent, ElementValue::Text)
-                } else if matches!(translated, Some("AXCheckBox" | "AXRadioButton")) {
-                    state(&bits, CHECKED).map_or(ElementValue::Absent, ElementValue::Boolean)
-                } else {
-                    ElementValue::Absent
-                };
+            let value = if has(&interfaces, "Text")
+                && walk_floor(self.open, &object, false, Some(&mut self.floors))
+                    .await
+                    .is_ok()
+            {
+                bus.text(&object)
+                    .await
+                    .map_or(ElementValue::Absent, ElementValue::Text)
+            } else if matches!(translated, Some("AXCheckBox" | "AXRadioButton")) {
+                state(&bits, CHECKED).map_or(ElementValue::Absent, ElementValue::Boolean)
+            } else {
+                ElementValue::Absent
+            };
             let role = translated.map(str::to_owned);
             let handle: ElementHandle = Arc::new(Token {
                 object: object.clone(),

@@ -2,7 +2,9 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cerebellum_computer::platform::vocabulary::validate_capability_result;
-use cerebellum_linux::atspi::fixture::{disconnect_client, Effects, TestAtspiBus};
+use cerebellum_linux::atspi::fixture::{
+    disconnect_client, Effects, TestAtspiBus, TestClaimedCredentials,
+};
 use cerebellum_linux::{process_generation, ProcessGeneration, ProcessGenerationReading};
 use subc_protocol::FrameType;
 use tokio::sync::oneshot;
@@ -96,10 +98,12 @@ fn rig_with(
             })
         })
     });
-    if native_proof {
-        session.identity = Some(Arc::new(IdentityReader::new().unwrap()));
-    } else {
+    session.identity = Some(Arc::new(IdentityReader::new().unwrap()));
+    if !native_proof {
         session.proof_for_test = Some(fixture_proof);
+        // The portable build runner mounts its root nosuid and does not ship
+        // the dbus-daemon package record. Native fixtures use the real proof.
+        session.daemon_proof_for_test = Some(fixture_proof);
     }
     configure(&mut session);
     let admitted = session.admitted.clone();
@@ -147,6 +151,112 @@ mod keyboard_tests;
 #[cfg(test)]
 #[path = "linux_pointer_tests.rs"]
 mod pointer_tests;
+
+#[tokio::test]
+async fn unproved_bus_cannot_claim_a_provable_app_pid() {
+    let private_bus = TestAtspiBus::start().await;
+    let pid = private_bus.daemon_pid();
+    assert_ne!(pid, std::process::id());
+    let app = fixture_proof(pid).unwrap();
+    let fake = TestClaimedCredentials::start(pid);
+    let selected = atspi::Bus::identify(&fake.address).await.unwrap();
+    let raw_bus = atspi::Bus::connect(&selected).await.unwrap();
+    let claimed = raw_bus.applications().await.unwrap().pop().unwrap();
+    assert_eq!(raw_bus.pid(&claimed).await.unwrap(), app.generation.pid);
+
+    let _editor = private_bus.app("Granted fixture").await;
+    let (planes, desktop) = rig_with(
+        SessionKind::Wayland,
+        private_bus.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_proof_for_test = Some(|pid| {
+                let fixture = fixture_proof(pid)?;
+                if fixture
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == "dbus-daemon")
+                {
+                    Ok(fixture)
+                } else {
+                    IdentityReader::new()?.prove(pid)
+                }
+            });
+        },
+    );
+    let granted = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Granted fixture"}),
+        || {},
+    )
+    .await;
+    assert_eq!(granted["outcome"], "completed", "{granted}");
+    let grants = planes.management.computer_grants().agent_grants();
+    assert!(grants
+        .live_rows(None, grants.now_ms())
+        .unwrap()
+        .iter()
+        .any(|row| { row.subject == crate::agent_grants::GrantSubject::App(app.subject.clone()) }));
+
+    desktop.lock().await.as_mut().unwrap().accessibility = Some(selected);
+    let listed = wire(&planes, "list_apps", json!({})).await;
+    assert_eq!(listed["reason"], "no_supported_session", "{listed}");
+}
+
+#[tokio::test]
+async fn text_floor_verdicts_share_ancestors_only_within_one_read() {
+    use cerebellum_computer::app_state::source::{ElementValue, RawAppState, ReadBounds};
+
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Floor Editor").await;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let marker = "fixture floor value";
+    *editor.effects.text.lock().unwrap() = marker.into();
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let (grant, _) = session.select("Floor Editor").await.unwrap();
+    let read = || {
+        let source = Source(session.clone());
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || source.read_tree(&grant, None, ReadBounds::default()))
+    };
+    let check = |state: RawAppState, clear: bool| {
+        let children = &state.roots[0].children;
+        for field in [
+            "Message",
+            "Unknown role",
+            "Password",
+            "Payment",
+            "Card child",
+            "Unknown field",
+        ] {
+            let expected = if clear && matches!(field, "Message" | "Unknown role") {
+                ElementValue::Text(marker.into())
+            } else {
+                ElementValue::Absent
+            };
+            let actual = children
+                .iter()
+                .chain(children.iter().flat_map(|node| &node.children))
+                .find(|node| node.title.as_deref() == Some(field))
+                .unwrap();
+            assert_eq!(actual.value, expected, "{field}");
+        }
+    };
+    check(read().await.unwrap().unwrap(), true);
+    assert_eq!(editor.effects.window_parent_reads.load(Ordering::SeqCst), 1);
+
+    editor.effects.window_payment.store(true, Ordering::SeqCst);
+    check(read().await.unwrap().unwrap(), false);
+}
 
 async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {
@@ -534,6 +644,21 @@ async fn native_gtk_semantic_actions() {
         .await
         .unwrap();
     let bus = atspi::Bus::connect(&selected).await.unwrap();
+    let identity = IdentityReader::new().unwrap();
+    let daemon = prove_accessibility_daemon(&bus, |pid| identity.prove(pid)).unwrap();
+    let peer = bus.daemon_peer();
+    println!(
+        "GTK {kind:?} AT-SPI SO_PEERCRED: pid={} uid={} executable={} package={}",
+        peer.pid,
+        peer.uid,
+        daemon.path.display(),
+        daemon.subject,
+    );
+    assert_eq!(
+        peer.pid,
+        required("CK_SEMANTIC_DAEMON_PID").parse::<u32>().unwrap()
+    );
+    assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
     wait_for_gtk_registry(&bus, kind).await;
     let (planes, _) = rig(kind, selected, true);
     let target_file = required("CK_SEMANTIC_TARGET");
