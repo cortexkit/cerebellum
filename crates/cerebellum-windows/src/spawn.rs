@@ -626,6 +626,9 @@ impl DevToolsProcess {
     }
 }
 
+#[cfg(test)]
+pub(crate) use token::browser_token as test_browser_token;
+
 mod token {
     use super::{
         bool_result, io, null, null_mut, size_of, AsRawHandle, FromRawHandle, OwnedHandle, HANDLE,
@@ -649,7 +652,7 @@ mod token {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    pub(super) fn browser_token() -> io::Result<Option<OwnedHandle>> {
+    pub(crate) fn browser_token() -> io::Result<Option<OwnedHandle>> {
         // SAFETY: GetCurrentProcess returns a live pseudo-handle.
         let process = unsafe { GetCurrentProcess() };
         let query = open_token(process, TOKEN_QUERY)?;

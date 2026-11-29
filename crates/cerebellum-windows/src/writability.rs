@@ -23,10 +23,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileFullDirectoryInfo, GetFileInformationByHandleEx, DELETE,
-    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_DELETE_CHILD, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
     READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -35,6 +36,8 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 const DIRECTORY_MASK: u32 =
     FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
 const FILE_MASK: u32 = FILE_WRITE_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
+const NAMESPACE_DIRECTORY_MASK: u32 = DIRECTORY_MASK | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+const IMAGE_FILE_MASK: u32 = FILE_MASK | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 // winnt.h: request the entire granted mask from AccessCheck.
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -50,6 +53,100 @@ pub enum InstallWritability {
     Writable,
     NotWritable,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageWritability {
+    pub executable: InstallWritability,
+    pub load_directory: InstallWritability,
+}
+
+pub(crate) fn inspect_image(image: &File, directory: Option<&File>) -> ImageWritability {
+    let Ok(token) = impersonation_token() else {
+        return ImageWritability {
+            executable: InstallWritability::Unknown,
+            load_directory: InstallWritability::Unknown,
+        };
+    };
+    let executable = reading(access_check(&token, image, IMAGE_FILE_MASK));
+    let load_directory = directory.map_or(InstallWritability::Unknown, |directory| {
+        let mut probe = Probe { incomplete: false };
+        if probe.directory_with_masks(&token, directory, NAMESPACE_DIRECTORY_MASK, IMAGE_FILE_MASK)
+        {
+            InstallWritability::Writable
+        } else if probe.incomplete {
+            InstallWritability::Unknown
+        } else {
+            InstallWritability::NotWritable
+        }
+    });
+    ImageWritability {
+        executable,
+        load_directory,
+    }
+}
+
+const CHANGE_SECURITY: u32 = WRITE_DAC | WRITE_OWNER;
+const REDIRECT_CHILD: u32 = FILE_DELETE_CHILD | CHANGE_SECURITY;
+const REPLACE_COMPONENT: u32 = DELETE | CHANGE_SECURITY;
+const LOAD_DIRECTORY_ADDITIONS: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+
+pub(crate) fn inspect_namespace(
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
+    let Ok(token) = impersonation_token() else {
+        return InstallWritability::Unknown;
+    };
+    inspect_namespace_with(&token, ancestors, leaf, executable)
+}
+
+fn inspect_namespace_with(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
+    let mut probe = Probe { incomplete: false };
+    for (index, directory) in ancestors.iter().enumerate() {
+        if probe.saw_grant(access_check(
+            token,
+            directory,
+            namespace_directory_mask(index, ancestors.len(), executable),
+        )) {
+            return InstallWritability::Writable;
+        }
+    }
+    if probe.saw_grant(access_check(token, leaf, IMAGE_FILE_MASK)) {
+        return InstallWritability::Writable;
+    }
+    if probe.incomplete {
+        InstallWritability::Unknown
+    } else {
+        InstallWritability::NotWritable
+    }
+}
+
+fn namespace_directory_mask(index: usize, count: usize, executable: bool) -> u32 {
+    let mut mask = REDIRECT_CHILD;
+    if index > 0 {
+        mask |= REPLACE_COMPONENT;
+    }
+    // Planting a DLL or an EXE-local redirection directory matters only where
+    // the loader looks beside the executable, not in an arbitrary ancestor.
+    if executable && index + 1 == count {
+        mask |= LOAD_DIRECTORY_ADDITIONS;
+    }
+    mask
+}
+
+fn reading(result: io::Result<bool>) -> InstallWritability {
+    match result {
+        Ok(true) => InstallWritability::Writable,
+        Ok(false) => InstallWritability::NotWritable,
+        Err(_) => InstallWritability::Unknown,
+    }
 }
 
 /// Check the install beside the held executable, using the current process
@@ -113,11 +210,21 @@ impl Probe {
     }
 
     fn directory(&mut self, token: &OwnedHandle, directory: &File) -> bool {
+        self.directory_with_masks(token, directory, DIRECTORY_MASK, FILE_MASK)
+    }
+
+    fn directory_with_masks(
+        &mut self,
+        token: &OwnedHandle,
+        directory: &File,
+        directory_mask: u32,
+        file_mask: u32,
+    ) -> bool {
         // READ_CONTROL and list access are independent. A failure to list a
         // directory must not hide a granted right on the directory itself.
         if self.saw_grant(
             reopen(directory, READ_CONTROL)
-                .and_then(|file| access_check(token, &file, DIRECTORY_MASK)),
+                .and_then(|file| access_check(token, &file, directory_mask)),
         ) {
             return true;
         }
@@ -125,7 +232,7 @@ impl Probe {
             scan_entries(&listed, |name| {
                 self.saw_grant(
                     open_entry(directory, name, READ_CONTROL)
-                        .and_then(|file| access_check(token, &file, FILE_MASK)),
+                        .and_then(|file| access_check(token, &file, file_mask)),
                 )
             })
         });
@@ -155,6 +262,10 @@ fn impersonation_token() -> io::Result<OwnedHandle> {
     }
     // OpenProcessToken transferred a real handle.
     let primary = unsafe { OwnedHandle::from_raw_handle(primary) };
+    duplicate_impersonation_token(&primary)
+}
+
+fn duplicate_impersonation_token(primary: &OwnedHandle) -> io::Result<OwnedHandle> {
     let mut duplicate = null_mut();
     // AccessCheck requires an impersonation token but the thread need not impersonate it.
     if unsafe {
@@ -180,6 +291,12 @@ impl Drop for SecurityDescriptor {
 }
 
 fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
+    let descriptor = security_descriptor(file)?;
+    let (granted, access_status) = maximum_allowed(token, &descriptor)?;
+    Ok(access_status && granted & mask != 0)
+}
+
+fn security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
     let mut descriptor = null_mut();
     // AccessCheck requires owner and group SIDs as well as the DACL. Request
     // one allocation containing all three; the individual output pointers are optional.
@@ -198,7 +315,13 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    let descriptor = SecurityDescriptor(descriptor);
+    Ok(SecurityDescriptor(descriptor))
+}
+
+fn maximum_allowed(
+    token: &OwnedHandle,
+    descriptor: &SecurityDescriptor,
+) -> io::Result<(u32, bool)> {
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -225,7 +348,7 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
             )
         } != 0
         {
-            return Ok(access_status != 0 && granted & mask != 0);
+            return Ok((granted, access_status != 0));
         }
         let error = io::Error::last_os_error();
         let required = (len as usize).div_ceil(size_of::<PRIVILEGE_SET>());
@@ -237,6 +360,9 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
         privileges.resize(required, PRIVILEGE_SET::default());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod namespace_diagnostics;
 
 fn reopen(file: &File, access: u32) -> io::Result<File> {
     // An empty relative name reopens the held directory itself. Listing uses

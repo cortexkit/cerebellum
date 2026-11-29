@@ -2,7 +2,8 @@
 
 use cerebellum_windows::{lock_image_file, retain_image_process, ImageMappingReading};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,15 +26,12 @@ impl Drop for Fixture {
 #[test]
 #[ignore = "helper invoked by the image-mapping test"]
 fn image_mapping_child() {
-    use std::io::Write;
-
     println!("IMAGE_MAPPING_CHILD_READY");
     std::io::stdout().flush().unwrap();
     let _ = std::io::stdin().read(&mut [0]);
 }
 
-#[test]
-fn image_mapping_refuses_a_replacement_at_the_same_path() {
+fn running_image() -> (Fixture, PathBuf) {
     let dir = PathBuf::from(r"\tmp").join(format!(
         "cerebellum-image-mapping-{}-{}",
         std::process::id(),
@@ -45,7 +43,6 @@ fn image_mapping_refuses_a_replacement_at_the_same_path() {
     fs::create_dir_all(&dir).unwrap();
     let mut fixture = Fixture { child: None, dir };
     let original = fixture.dir.join("fixture.exe");
-    let renamed = fixture.dir.join("original.exe");
     let this_test = std::env::current_exe().unwrap();
     fs::copy(&this_test, &original).unwrap();
     let mut command = Command::new(&original);
@@ -73,8 +70,15 @@ fn image_mapping_refuses_a_replacement_at_the_same_path() {
     wait.recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     reader.join().unwrap();
+    (fixture, original)
+}
 
-    let process = retain_image_process(child.id()).unwrap();
+#[test]
+fn image_mapping_refuses_a_replacement_at_the_same_path() {
+    let (fixture, original) = running_image();
+    let renamed = fixture.dir.join("original.exe");
+    let this_test = std::env::current_exe().unwrap();
+    let process = retain_image_process(fixture.child.as_ref().unwrap().id()).unwrap();
     let recorded_path = process.image_path().unwrap();
     assert_eq!(recorded_path.file_name(), original.file_name());
     let loaded_id = match process
@@ -108,4 +112,40 @@ fn image_mapping_refuses_a_replacement_at_the_same_path() {
         ImageMappingReading::SameFile(loaded_id),
         "the moved file still backs the loaded image"
     );
+}
+
+#[test]
+fn windows_image_mapping_observes_an_in_place_write_to_a_running_image() {
+    let (fixture, original) = running_image();
+    let process = retain_image_process(fixture.child.as_ref().unwrap().id()).unwrap();
+    let before = fs::read(&original).unwrap();
+    let locked = lock_image_file(&original).unwrap();
+    let identity = cerebellum_windows::file_identity(locked.read_only_handle()).unwrap();
+    assert_eq!(
+        process.image_mapping(&locked).unwrap(),
+        ImageMappingReading::SameFile(identity)
+    );
+    drop(locked);
+
+    // This is an ordinary append to the owned fixture. Do not hold a locking
+    // file handle during it: the observation must be about the image section.
+    fs::OpenOptions::new()
+        .append(true)
+        .share_mode(0x7) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        .open(&original)
+        .and_then(|mut file| file.write_all(b"owned fixture append"))
+        .expect("a running image allowed a same-object append on the reviewed hosts");
+    let locked = lock_image_file(&original).unwrap();
+    assert_eq!(
+        cerebellum_windows::file_identity(locked.read_only_handle()).unwrap(),
+        identity
+    );
+    let after = fs::read(&original).unwrap();
+    let mapping = process.image_mapping(&locked).unwrap();
+    assert_eq!(
+        after.strip_prefix(before.as_slice()),
+        Some(b"owned fixture append".as_slice())
+    );
+    assert_eq!(mapping, ImageMappingReading::SameFile(identity));
+    println!("same-object append permitted; class 44 after append: {mapping:?}");
 }

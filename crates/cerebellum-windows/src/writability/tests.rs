@@ -193,3 +193,182 @@ fn windows_install_writability_checks_reparse_entry_not_target() {
     fixture.set(relative, READ_EXECUTE | WRITE_DAC);
     assert_eq!(fixture.measure(), InstallWritability::Writable);
 }
+
+#[test]
+fn windows_desktop_writability_reads_executable_and_direct_load_directory() {
+    const SIBLING: &str = r"Application\sibling.dll";
+    let mut fixture = Fixture::new();
+    fixture.file(SIBLING);
+    fixture.protect_directories();
+    let image = crate::lock_image_file(&fixture.root.join(IMAGE)).unwrap();
+    let reporting = |executable, load_directory| ImageWritability {
+        executable,
+        load_directory,
+    };
+    use InstallWritability::{NotWritable, Unknown, Writable};
+    assert_eq!(
+        image.image_writability(),
+        reporting(NotWritable, NotWritable)
+    );
+    fixture.set(IMAGE, READ_EXECUTE | FILE_WRITE_DATA);
+    assert_eq!(image.image_writability(), reporting(Writable, Writable));
+    fixture.set(IMAGE, READ_EXECUTE);
+    fixture.set(SIBLING, READ_EXECUTE | FILE_APPEND_DATA);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Writable));
+    fixture.set(SIBLING, READ_EXECUTE & !READ_CONTROL);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Unknown));
+    fixture.set(APPLICATION, READ_EXECUTE | FILE_DELETE_CHILD);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Writable));
+    fixture.set(SIBLING, READ_EXECUTE);
+    fixture.set(APPLICATION, READ_EXECUTE & !READ_CONTROL);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Unknown));
+}
+
+const PATH_ROOT: &str = "";
+
+fn namespace_fixture() -> Fixture {
+    let mut fixture = Fixture::with_version_dir(false);
+    fixture.retain_acl_handle(PATH_ROOT);
+    fixture.set(PATH_ROOT, READ_EXECUTE);
+    fixture.set(APPLICATION, READ_EXECUTE);
+    fixture
+}
+
+fn namespace_fact(fixture: &Fixture, token: &OwnedHandle, executable: bool) -> InstallWritability {
+    let open_directory = |component| {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(fixture.root.join(component))
+            .unwrap()
+    };
+    let ancestors = [open_directory(PATH_ROOT), open_directory(APPLICATION)];
+    let leaf = crate::lock_image_file(&fixture.root.join(IMAGE)).unwrap();
+    inspect_namespace_with(token, &ancestors, leaf.read_only_handle(), executable)
+}
+
+#[test]
+fn windows_signer_path_allows_add_subdirectory_on_a_higher_ancestor() {
+    let fixture = namespace_fixture();
+    let token = impersonation_token().unwrap();
+    fixture.set(PATH_ROOT, READ_EXECUTE | FILE_ADD_SUBDIRECTORY);
+    assert_eq!(
+        namespace_fact(&fixture, &token, true),
+        InstallWritability::NotWritable,
+        "creating an unrelated directory is not redirection"
+    );
+}
+
+#[test]
+fn windows_signer_path_reads_ancestor_delete_child_and_child_delete() {
+    let fixture = namespace_fixture();
+    let token = impersonation_token().unwrap();
+    for (component, rights) in [(PATH_ROOT, FILE_DELETE_CHILD), (APPLICATION, DELETE)] {
+        fixture.set(component, READ_EXECUTE | rights);
+        assert_eq!(
+            namespace_fact(&fixture, &token, true),
+            InstallWritability::Writable,
+            "replacement rights at {component:?}: {rights:#x}"
+        );
+        fixture.set(component, READ_EXECUTE);
+    }
+}
+
+#[test]
+fn windows_signer_path_reads_security_changes_on_each_component() {
+    let fixture = namespace_fixture();
+    let token = impersonation_token().unwrap();
+    for component in [PATH_ROOT, APPLICATION, IMAGE] {
+        for right in [WRITE_DAC, WRITE_OWNER] {
+            fixture.set(component, READ_EXECUTE | right);
+            assert_eq!(
+                namespace_fact(&fixture, &token, true),
+                InstallWritability::Writable,
+                "security changes at {component:?}: {right:#x}"
+            );
+            fixture.set(component, READ_EXECUTE);
+        }
+    }
+}
+
+#[test]
+fn windows_signer_path_reads_each_leaf_write_right() {
+    let fixture = namespace_fixture();
+    let token = impersonation_token().unwrap();
+    for right in [
+        FILE_WRITE_DATA,
+        FILE_APPEND_DATA,
+        FILE_WRITE_EA,
+        FILE_WRITE_ATTRIBUTES,
+        DELETE,
+        WRITE_DAC,
+        WRITE_OWNER,
+    ] {
+        fixture.set(IMAGE, READ_EXECUTE | right);
+        assert_eq!(
+            namespace_fact(&fixture, &token, true),
+            InstallWritability::Writable,
+            "leaf write right {right:#x}"
+        );
+        fixture.set(IMAGE, READ_EXECUTE);
+    }
+}
+
+#[test]
+fn windows_signer_path_withholds_dll_planting_in_the_executable_directory() {
+    let fixture = namespace_fixture();
+    let token = impersonation_token().unwrap();
+    for right in [FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY] {
+        fixture.set(APPLICATION, READ_EXECUTE | right);
+        assert_eq!(
+            namespace_fact(&fixture, &token, true),
+            InstallWritability::Writable,
+            "executable directory right {right:#x}"
+        );
+        assert_eq!(
+            namespace_fact(&fixture, &token, false),
+            InstallWritability::NotWritable,
+            "a catalog data file does not load DLLs from its folder"
+        );
+    }
+}
+
+#[test]
+fn windows_filtered_token_withholds_a_signed_copy_in_an_add_file_directory() {
+    use crate::image_namespace::diagnostics::filtered_writability;
+    use crate::writability::namespace_diagnostics::browser_impersonation_token;
+
+    let fixture = namespace_fixture();
+    let signed = crate::windows_system_directory().unwrap().join("cmd.exe");
+    let original = crate::lock_image_file(&signed).unwrap();
+    let namespace = original.device_namespace().unwrap();
+    let candidates = namespace.catalog_matches().unwrap();
+    assert!(
+        candidates.iter().any(|member| {
+            member.catalog_namespace().is_ok_and(|catalog| {
+                matches!(
+                    namespace.catalog_facts(member, &catalog),
+                    Ok(crate::AuthenticodeFacts::Signer(_))
+                )
+            })
+        }),
+        "system fixture must have a signed catalog reading"
+    );
+    let token = browser_impersonation_token().unwrap();
+    fixture.set(APPLICATION, READ_EXECUTE | FILE_ADD_FILE);
+    fixture.set(IMAGE, FILE_ALL_ACCESS);
+    fs::write(fixture.root.join(IMAGE), fs::read(&signed).unwrap()).unwrap();
+    fixture.set(IMAGE, READ_EXECUTE);
+    assert_eq!(
+        namespace_fact(&fixture, &token, true),
+        InstallWritability::Writable,
+        "filtered token can add a file next to the signed copy"
+    );
+    let copy = crate::lock_image_file(&fixture.root.join(IMAGE)).unwrap();
+    let copy_namespace = copy.device_namespace().unwrap();
+    assert_eq!(
+        filtered_writability(&copy_namespace, &token, true),
+        InstallWritability::Writable
+    );
+}

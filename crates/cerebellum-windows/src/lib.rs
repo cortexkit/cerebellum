@@ -32,6 +32,8 @@ pub mod identity;
 #[cfg(windows)]
 mod image_file_facts;
 #[cfg(windows)]
+mod image_namespace;
+#[cfg(windows)]
 mod input_facts;
 #[cfg(windows)]
 mod launch_facts;
@@ -110,6 +112,8 @@ pub use image_file_facts::{
     ProcessPackageFields,
 };
 #[cfg(windows)]
+pub use image_namespace::{ImageNamespace, ImageVolume};
+#[cfg(windows)]
 pub use input_facts::{
     absolute_mouse_probe, async_key_down, input_tick, post_input, InputHooks, RawInputEvent,
     RawInputPost,
@@ -138,7 +142,7 @@ pub use process_readings::system_time_100ns;
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
 #[cfg(windows)]
-pub use signer_facts::{AuthenticodeFacts, SignerFields};
+pub use signer_facts::{AuthenticodeFacts, CatalogMember, SignerFields};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(target_os = "windows")]

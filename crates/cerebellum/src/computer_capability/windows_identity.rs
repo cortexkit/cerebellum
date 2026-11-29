@@ -22,6 +22,11 @@ pub(super) fn blocked(identity: &LiveIdentity) -> bool {
     shell_image(&identity.image_name)
         || operator_apps::identity_blocked(&identity.image_name)
         || identity
+            .image_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(operator_apps::identity_blocked)
+        || identity
             .original_filename
             .as_deref()
             .is_some_and(|program| shell_image(program) || operator_apps::identity_blocked(program))
@@ -105,12 +110,12 @@ pub(super) fn resolve_in_inventory(
             Err(unreadable())
         };
     }
+    inventory.require_complete().map_err(|_| unreadable())?;
     let principals: BTreeSet<_> = matches
         .iter()
         .map(|app| app.identity.principal.to_string())
         .collect();
     match principals.len() {
-        0 if inventory.unattributed_windows > 0 => Err(unreadable()),
         0 => Ok(TargetResolution::NotRunning),
         1 => {
             let principal = &matches[0].identity.principal;
@@ -305,6 +310,45 @@ mod tests {
                 .map(|app| (app.pid, app.window_count))
                 .collect::<Vec<_>>(),
             [(41, 2), (42, 2)]
+        );
+    }
+
+    #[test]
+    fn windows_target_refuses_one_visible_match_in_a_partial_inventory() {
+        let visible = fixture(2, 1, "viewer.exe", "Ordinary");
+        let canonical = visible.identity.principal.to_string();
+        let mut inventory = IdentityInventory {
+            apps: vec![visible],
+            unreadable: vec!["Unrelated looking title".into()],
+            unattributed_windows: 1,
+            ..Default::default()
+        };
+        for target in [&canonical, "Ordinary"] {
+            assert_eq!(
+                resolve_in_inventory(target, &inventory).unwrap_err()["detail"]["reason"],
+                "app_identity_unreadable",
+                "{target}"
+            );
+        }
+        inventory.unattributed_windows = 0;
+        assert!(matches!(
+            resolve_in_inventory(&canonical, &inventory),
+            Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+        ));
+    }
+
+    #[test]
+    fn windows_target_blocks_the_operator_final_basename_through_an_alias() {
+        let mut live = fixture(9, 1, "Other.exe", "Ordinary");
+        live.identity.image_path = r"C:\test\Alfonso.exe".into();
+        let canonical = live.identity.principal.to_string();
+        let inventory = IdentityInventory {
+            apps: vec![live],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_in_inventory(&canonical, &inventory).unwrap_err()["reason"],
+            "operator_app_blocked"
         );
     }
 
