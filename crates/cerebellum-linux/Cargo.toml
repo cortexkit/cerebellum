@@ -8,7 +8,7 @@ description = "Linux process readings, ptrace launch barrier and read-only EDS D
 
 [features]
 desk-probe = []
-atspi-test-support = ["zbus/p2p", "zbus/service"]
+atspi-test-support = ["zbus/service"]
 x11-test-support = []
 
 [lib]

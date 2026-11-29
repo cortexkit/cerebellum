@@ -34,6 +34,9 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+timeout --kill-after=10s 4m cargo test --locked -p cerebellum-linux --features atspi-test-support --lib \
+    atspi::tests::native_daemon_process_is_bound_to_the_socket_peer -- --ignored --exact
+
 start() {
     local log=$1
     shift

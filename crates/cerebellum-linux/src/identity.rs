@@ -158,9 +158,12 @@ impl IdentityReader {
     }
 
     pub fn prove(&self, pid: u32) -> Result<VerifiedApp, Refusal> {
-        let proc = ProcessDirectory::open(pid)?;
+        self.prove_in(&ProcessDirectory::open(pid)?)
+    }
+
+    pub(crate) fn prove_in(&self, proc: &ProcessDirectory) -> Result<VerifiedApp, Refusal> {
         let started = proc.generation()?;
-        self.prove_at(&proc, started)
+        self.prove_at(proc, started)
     }
 
     fn prove_at(
@@ -321,31 +324,61 @@ impl IdentityReader {
 }
 
 pub(crate) fn process_image_generation(pid: u32) -> Result<String, Refusal> {
-    let proc = ProcessDirectory::open(pid)?;
-    let started = proc.generation()?;
-    let image = proc
-        .open_entry(c"exe", libc::O_PATH)
-        .and_then(|file| file.metadata())
-        .map_err(|_| StaleReference)?;
-    if image.nlink() == 0 || proc.generation()? != started {
-        return Err(StaleReference);
-    }
-    Ok(generation_evidence(started, image.dev(), image.ino()))
+    ProcessDirectory::open(pid)?.image_generation()
 }
 
-struct ProcessDirectory {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidNamespace {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl PidNamespace {
+    fn from_metadata(meta: Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    }
+}
+
+pub fn read_current_pid_namespace() -> io::Result<PidNamespace> {
+    fs::metadata("/proc/self/ns/pid").map(PidNamespace::from_metadata)
+}
+
+#[derive(Debug)]
+pub(crate) struct ProcessDirectory {
     pid: u32,
     dir: File,
 }
 
 impl ProcessDirectory {
-    fn open(pid: u32) -> Result<Self, Refusal> {
+    pub(crate) fn open(pid: u32) -> Result<Self, Refusal> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(format!("/proc/{pid}"))
             .map_err(|_| StaleReference)?;
         Ok(Self { pid, dir })
+    }
+
+    pub(crate) fn read_pid_namespace(&self) -> Result<PidNamespace, Refusal> {
+        self.open_entry(c"ns/pid", libc::O_PATH)
+            .and_then(|file| file.metadata())
+            .map(PidNamespace::from_metadata)
+            .map_err(|_| StaleReference)
+    }
+
+    pub(crate) fn image_generation(&self) -> Result<String, Refusal> {
+        let started = self.generation()?;
+        let image = self
+            .open_entry(c"exe", libc::O_PATH)
+            .and_then(|file| file.metadata())
+            .map_err(|_| StaleReference)?;
+        if image.nlink() == 0 || self.generation()? != started {
+            return Err(StaleReference);
+        }
+        Ok(generation_evidence(started, image.dev(), image.ino()))
     }
 
     fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {

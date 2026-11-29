@@ -3,19 +3,23 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
 use tokio::net::UnixStream;
 use zbus::address::transport::UnixSocket;
 use zbus::address::Transport;
-use zbus::proxy::{CacheProperties, MethodFlags};
-use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant, Proxy};
+use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
-use crate::{identity::process_image_generation, session::AccessibilityBus};
+use crate::bridge::PidFd;
+use crate::identity::{IdentityReader, PidNamespace, ProcessDirectory, Refusal, VerifiedApp};
+use crate::session::AccessibilityBus;
 
 const DBUS: &str = "org.freedesktop.DBus";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -53,8 +57,12 @@ impl Object {
     }
 
     pub fn is_unique(&self) -> bool {
-        zbus::names::UniqueName::try_from(self.peer.as_str()).is_ok() && self.peer.starts_with(':')
+        is_unique_name(&self.peer)
     }
+}
+
+fn is_unique_name(name: &str) -> bool {
+    name.starts_with(':') && zbus::names::UniqueName::try_from(name).is_ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +70,24 @@ pub enum Error {
     Stale,
     Unreadable,
     Timeout,
+}
+
+fn call_destination(destination: &str) -> Result<(), Error> {
+    // zbus exposes reply headers through call_method, which does not take
+    // NO_AUTO_START. Neither a unique name nor the bus daemon can be activated.
+    if destination == DBUS || is_unique_name(destination) {
+        Ok(())
+    } else {
+        Err(Error::Unreadable)
+    }
+}
+
+fn reply_sender(destination: &str, sender: Option<&str>) -> Result<(), Error> {
+    if sender == Some(destination) {
+        Ok(())
+    } else {
+        Err(Error::Unreadable)
+    }
 }
 
 /// Run a synchronous driver's query from a blocking worker so it cannot stall
@@ -79,13 +105,69 @@ pub fn bounded<T>(
 }
 
 #[derive(Clone, Debug)]
-pub struct Bus(Connection, DaemonPeer);
+pub struct Bus(Connection, DaemonPeer, Arc<DaemonProcess>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonPeer {
     pub pid: u32,
     pub uid: u32,
     pub generation: String,
+}
+
+#[derive(Debug)]
+struct DaemonProcess {
+    dir: ProcessDirectory,
+    pidfd: Option<PidFd>,
+}
+
+fn socket_pidfd(reading: io::Result<PidFd>) -> Result<Option<PidFd>, Refusal> {
+    match reading {
+        Ok(pidfd) => Ok(Some(pidfd)),
+        // Older kernels do not implement SO_PEERPIDFD. Keep the directory
+        // and the generation checks even when we cannot bind it to the socket.
+        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
+        Err(_) => Err(Refusal::StaleReference),
+    }
+}
+
+impl DaemonProcess {
+    fn open(socket: BorrowedFd<'_>, pid: u32) -> Result<Self, Refusal> {
+        Self::bind(pid, socket_pidfd(PidFd::open_peer(socket))?)
+    }
+
+    fn bind(pid: u32, pidfd: Option<PidFd>) -> Result<Self, Refusal> {
+        let dir = ProcessDirectory::open(pid)?;
+        let process = Self { dir, pidfd };
+        // fdinfo and /proc/<pid> use the same procfs mount. A live pidfd that
+        // names this slot after open rules out reuse before the directory was held.
+        if let Some(pidfd) = &process.pidfd {
+            let observed = pidfd.read_pid().map_err(|_| Refusal::StaleReference)?;
+            if observed.and_then(|pid| u32::try_from(pid).ok()) != Some(pid) {
+                return Err(Refusal::StaleReference);
+            }
+            process.check_live()?;
+        }
+        Ok(process)
+    }
+
+    fn check_live(&self) -> Result<(), Refusal> {
+        if let Some(pidfd) = &self.pidfd {
+            if pidfd.read_ready().map_err(|_| Refusal::StaleReference)? {
+                return Err(Refusal::StaleReference);
+            }
+        }
+        Ok(())
+    }
+
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&ProcessDirectory) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.check_live()?;
+        let result = read(&self.dir)?;
+        self.check_live()?;
+        Ok(result)
+    }
 }
 
 impl Bus {
@@ -132,10 +214,13 @@ impl Bus {
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid != 0)
             .ok_or(Error::Unreadable)?;
+        let daemon = DaemonProcess::open(stream.as_fd(), pid).map_err(|_| Error::Unreadable)?;
         let peer = DaemonPeer {
             pid,
             uid: credentials.uid(),
-            generation: process_image_generation(pid).map_err(|_| Error::Unreadable)?,
+            generation: daemon
+                .read(ProcessDirectory::image_generation)
+                .map_err(|_| Error::Unreadable)?,
         };
         let connection = Builder::unix_stream(stream.into_std().map_err(|_| Error::Unreadable)?)
             .build()
@@ -147,7 +232,7 @@ impl Bus {
         {
             return Err(Error::Stale);
         }
-        Ok(Self(connection, peer))
+        Ok(Self(connection, peer, Arc::new(daemon)))
     }
 
     pub fn daemon_peer(&self) -> &DaemonPeer {
@@ -155,7 +240,17 @@ impl Bus {
     }
 
     pub fn read_daemon_generation(&self) -> Result<String, Error> {
-        process_image_generation(self.1.pid).map_err(|_| Error::Unreadable)
+        self.2
+            .read(ProcessDirectory::image_generation)
+            .map_err(|_| Error::Unreadable)
+    }
+
+    pub fn read_daemon_pid_namespace(&self) -> Result<PidNamespace, Refusal> {
+        self.2.read(ProcessDirectory::read_pid_namespace)
+    }
+
+    pub fn read_daemon_identity(&self, identity: &IdentityReader) -> Result<VerifiedApp, Refusal> {
+        self.2.read(|proc| identity.prove_in(proc))
     }
 
     pub async fn check_id(&self, expected: &str) -> Result<(), Error> {
@@ -179,31 +274,33 @@ impl Bus {
         B: Serialize + DynamicType,
         R: for<'d> zbus::wire::DynamicDeserialize<'d>,
     {
-        let proxy = zbus::proxy::Builder::<Proxy<'_>>::new(&self.0)
-            .destination(destination)
-            .path(path)
-            .interface(interface)
-            .cache_properties(CacheProperties::No)
-            .build()
+        call_destination(destination)?;
+        let reply = match self
+            .0
+            .call_method(Some(destination), path, Some(interface), method, body)
             .await
-            .map_err(|_| Error::Unreadable)?;
-        proxy
-            .call_with_flags(method, MethodFlags::NO_AUTO_START, body)
-            .await
-            .map_err(|error| match error {
-                zbus::Error::MethodError(ref name, _, _)
-                    if matches!(
-                        name.as_str(),
-                        "org.freedesktop.DBus.Error.NameHasNoOwner"
-                            | "org.freedesktop.DBus.Error.ServiceUnknown"
-                            | "org.freedesktop.DBus.Error.UnknownObject"
-                    ) =>
-                {
-                    Error::Stale
-                }
-                _ => Error::Unreadable,
-            })?
-            .ok_or(Error::Unreadable)
+        {
+            Ok(reply) => reply,
+            Err(zbus::Error::MethodError(name, _, reply)) => {
+                reply_sender(
+                    destination,
+                    reply.header().sender().map(|name| name.as_str()),
+                )?;
+                return Err(match name.as_str() {
+                    "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.UnknownObject" => Error::Stale,
+                    _ => Error::Unreadable,
+                });
+            }
+            // An error without a raw, attributable reply cannot supply a reading.
+            Err(_) => return Err(Error::Unreadable),
+        };
+        reply_sender(
+            destination,
+            reply.header().sender().map(|name| name.as_str()),
+        )?;
+        reply.body().deserialize().map_err(|_| Error::Unreadable)
     }
 
     async fn daemon<B, R>(&self, method: &str, body: &B) -> Result<R, Error>
@@ -251,8 +348,12 @@ impl Bus {
     }
 
     pub async fn applications(&self) -> Result<Vec<Object>, Error> {
+        let registry = Object {
+            peer: self.daemon("GetNameOwner", &(REGISTRY,)).await?,
+            path: ROOT.into(),
+        };
         let roots: Vec<WireObject> = self
-            .call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())
+            .object(&registry, ACCESSIBLE, "GetChildren", &())
             .await?;
         Ok(roots
             .into_iter()
@@ -399,6 +500,77 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_non_activatable_destinations_are_called() {
+        for valid in [DBUS, ":1.42"] {
+            assert_eq!(call_destination(valid), Ok(()));
+        }
+        for invalid in [REGISTRY, "org.example.App", ":", ":bogus name", ""] {
+            assert_eq!(call_destination(invalid), Err(Error::Unreadable));
+        }
+    }
+
+    #[test]
+    fn a_reply_requires_the_exact_destination_as_sender() {
+        for (destination, other) in [(DBUS, ":1.42"), (":1.42", ":1.43"), (":1.42", DBUS)] {
+            assert_eq!(reply_sender(destination, Some(destination)), Ok(()));
+            assert_eq!(
+                reply_sender(destination, Some(other)),
+                Err(Error::Unreadable)
+            );
+            assert_eq!(reply_sender(destination, None), Err(Error::Unreadable));
+        }
+    }
+
+    #[test]
+    fn only_a_kernel_without_peer_pidfd_uses_generation_fallback() {
+        assert!(
+            socket_pidfd(Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT)))
+                .unwrap()
+                .is_none()
+        );
+        for code in [libc::EPERM, libc::EINVAL] {
+            assert_eq!(
+                socket_pidfd(Err(io::Error::from_raw_os_error(code))).unwrap_err(),
+                Refusal::StaleReference
+            );
+        }
+        let pid = std::process::id();
+        let process = DaemonProcess::bind(pid, None).unwrap();
+        assert_eq!(
+            process.read(ProcessDirectory::image_generation).unwrap(),
+            crate::identity::process_image_generation(pid).unwrap()
+        );
+    }
+
+    #[cfg(feature = "atspi-test-support")]
+    #[tokio::test]
+    #[ignore = "requires a native Linux kernel with SO_PEERPIDFD and dbus-daemon"]
+    async fn native_daemon_process_is_bound_to_the_socket_peer() {
+        let fixture = fixture::TestAtspiBus::start().await;
+        let bus = Bus::connect(&fixture.selected).await.unwrap();
+        let pid = fixture.daemon_pid();
+        let pidfd = bus.2.pidfd.as_ref().expect("native socket peer pidfd");
+        assert_eq!(pidfd.read_pid().unwrap(), Some(i32::try_from(pid).unwrap()));
+        assert_eq!(
+            bus.read_daemon_generation().unwrap(),
+            bus.daemon_peer().generation
+        );
+        assert_eq!(
+            bus.read_daemon_pid_namespace().unwrap(),
+            crate::identity::read_current_pid_namespace().unwrap()
+        );
+
+        let other_pid = std::process::id();
+        let other = PidFd::open_process(other_pid).unwrap();
+        assert_eq!(
+            DaemonProcess::bind(pid, Some(other)).unwrap_err(),
+            Refusal::StaleReference
+        );
+        drop(fixture);
+        assert_eq!(bus.2.check_live(), Err(Refusal::StaleReference));
+    }
 
     #[tokio::test]
     async fn tcp_atspi_address_is_refused_before_connecting() {
