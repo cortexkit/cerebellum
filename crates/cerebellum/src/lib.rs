@@ -60,6 +60,10 @@ pub mod windows_launch {
     #[cfg(feature = "windows-browser-release")]
     pub(crate) mod launcher;
     #[cfg(feature = "windows-browser-release")]
+    pub(crate) mod recovery;
+    #[cfg(feature = "windows-browser-release")]
+    pub(crate) mod teardown;
+    #[cfg(feature = "windows-browser-release")]
     pub mod writability;
 }
 mod browser_queue;

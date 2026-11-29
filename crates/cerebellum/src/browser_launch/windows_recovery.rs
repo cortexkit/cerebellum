@@ -30,10 +30,26 @@ use serde::{Deserialize, Serialize};
 pub fn open_windows_startup<S: JournalStorage, C>(
     open_journal: impl FnOnce() -> Result<DurableLaunchJournal<S>, BindingError>,
     open_custody: impl FnOnce() -> Result<C, Failure>,
+    release: impl FnMut(
+        &mut C,
+        &AuthorizedLaunchIntent,
+    ) -> Result<(), super::OrphanProfileCustodyFailure>,
+) -> Result<Option<WindowsStartup<S>>, Failure> {
+    open_windows_startup_with_control(open_journal, open_custody, release, |_, _, generation| {
+        generation.windows_filetime().is_some_and(|ticks| {
+            observe_process_generation(generation.pid, ticks) == ProcessGenerationLiveness::Gone
+        })
+    })
+}
+
+pub(crate) fn open_windows_startup_with_control<S: JournalStorage, C>(
+    open_journal: impl FnOnce() -> Result<DurableLaunchJournal<S>, BindingError>,
+    open_custody: impl FnOnce() -> Result<C, Failure>,
     mut release: impl FnMut(
         &mut C,
         &AuthorizedLaunchIntent,
     ) -> Result<(), super::OrphanProfileCustodyFailure>,
+    mut browser_gone: impl FnMut(&mut C, &AuthorizedLaunchIntent, BrowserProcessGeneration) -> bool,
 ) -> Result<Option<WindowsStartup<S>>, Failure> {
     if !crate::browser_build_admits() {
         return Ok(None);
@@ -44,7 +60,9 @@ pub fn open_windows_startup<S: JournalStorage, C>(
     let mut custody = open_custody()?;
     let mut pending = Vec::new();
     for attempt in attempts {
-        let Some(basis) = attempt.clear.or_else(|| attempt.prove()) else {
+        let Some(basis) = attempt.clear.or_else(|| {
+            attempt.prove(|generation| browser_gone(&mut custody, &attempt.intent, generation))
+        }) else {
             pending.push(attempt.intent);
             continue;
         };
@@ -113,22 +131,14 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn prove(&self) -> Option<Basis> {
+    fn prove(&self, browser_gone: impl FnOnce(BrowserProcessGeneration) -> bool) -> Option<Basis> {
         if !holder_is_gone(self.holder) {
             return None;
         }
         match self.cut {
             Cut::IntentOnly => Some(Basis::NeverResumedHolderGone),
-            Cut::Barred(generation)
-                if generation.windows_filetime().is_some_and(|ticks| {
-                    observe_process_generation(generation.pid, ticks)
-                        == ProcessGenerationLiveness::Gone
-                }) =>
-            {
-                Some(Basis::GenerationsGone)
-            }
-            // Unknown, alive, and incomplete evidence all keep custody.
-            _ => None,
+            Cut::Barred(generation) => browser_gone(generation).then_some(Basis::GenerationsGone),
+            Cut::Inconsistent => None,
         }
     }
 }

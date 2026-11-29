@@ -2,11 +2,10 @@
 
 #[cfg(test)]
 use std::ffi::OsString;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use cerebellum_windows::identity::checked_path_forms;
 use cerebellum_windows::spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn};
@@ -21,15 +20,23 @@ use crate::browser_launch::{
     LaunchRouteIdentity, PlatformLaunchError, PreSpawnIdentityVerification,
     VerifiedExecutableIdentity, WindowsLaunchJournalInput, WindowsVerifiedExecutable,
 };
+use crate::browser_launch_readiness::{
+    launch_attested_to_readiness_with_pipe, AttestedReadinessError, FailedLaunchRollback,
+    HandshakeClock, ReadyAttestedBrowser,
+};
 use crate::browser_launch_shared::browser_launch_arguments;
+use crate::cdp::WindowsCdpPipe;
 use crate::profile_custody::SupervisorGeneration;
 
 use super::discovery::{PreparedExecutable, Revocation};
+use super::teardown::{drain_failure, drain_job, Released};
 use super::writability::{record_committed_install_writability, InstallWritability};
 
 #[cfg(test)]
 thread_local! {
     static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BREAK_RELEASED_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) struct ProfileLaunchInput {
@@ -143,6 +150,29 @@ impl PreparedWindowsLaunch {
     ) -> Result<(WindowsBarredProcess, LaunchAttestationRecord), AttestedLaunchError> {
         browser_launch::commit_barred(journal, &mut self.launcher, &self.request)
     }
+
+    pub(crate) fn launch_to_readiness(
+        mut self,
+        journal: &mut impl LaunchJournalPort,
+        deadline_ms: NonZeroU64,
+        clock: &mut impl HandshakeClock,
+        rollback: &mut impl FailedLaunchRollback,
+    ) -> Result<ReadyAttestedBrowser<Released, WindowsCdpPipe>, AttestedReadinessError> {
+        launch_attested_to_readiness_with_pipe(
+            journal,
+            &mut self.launcher,
+            &self.request,
+            |released| {
+                released
+                    .pipe
+                    .take()
+                    .expect("released browser owns its pipe")
+            },
+            deadline_ms,
+            clock,
+            rollback,
+        )
+    }
 }
 
 fn check_working_directory(canonical: &Path, working: &Path) -> Result<(), PlatformLaunchError> {
@@ -254,7 +284,7 @@ pub(crate) struct WindowsBarredProcess {
 }
 
 impl BarredLaunchProcess for WindowsBarredProcess {
-    type Released = (DevToolsProcess, OverlappedPipe, DevToolsPipeReader);
+    type Released = Released;
 
     fn generation(&self) -> BrowserProcessGeneration {
         self.generation
@@ -280,32 +310,23 @@ impl BarredLaunchProcess for WindowsBarredProcess {
             .resume()
             .map_err(|_| drain_failure(&process, PlatformLaunchError::ProcessControl))?;
         drop(executable);
-        Ok((process, command, response))
-    }
-}
-
-fn drain_failure(
-    process: &DevToolsProcess,
-    if_drained: PlatformLaunchError,
-) -> PlatformLaunchError {
-    match drain_job(process) {
-        Ok(()) => if_drained,
-        Err(error) => error,
-    }
-}
-
-fn drain_job(process: &DevToolsProcess) -> Result<(), PlatformLaunchError> {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    // Even if termination lost a race with process exit, require the accounting proof.
-    let _ = process.terminate(1);
-    loop {
-        if process.active_processes().ok() == Some(0) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(PlatformLaunchError::WindowsDrainUnproven);
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        #[cfg(test)]
+        let (command, response) = {
+            RESUMES.with(|count| count.set(count.get() + 1));
+            if BREAK_RELEASED_PIPE.replace(false) {
+                let (broken_command, broken_response, reader, writer) = PreparedDevToolsPipe::new()
+                    .expect("private pipe for the released failure fixture")
+                    .into_local_test_ends();
+                drop((reader, writer));
+                (broken_command, broken_response)
+            } else {
+                (command, response)
+            }
+        };
+        Ok(Released {
+            process,
+            pipe: Some(WindowsCdpPipe::new(command, response)),
+        })
     }
 }
 

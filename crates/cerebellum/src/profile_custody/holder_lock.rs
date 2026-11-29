@@ -1101,6 +1101,39 @@ where
         Ok(())
     }
 
+    /// While custody is coordinated, act only on the dead, exact installed
+    /// holder. A missing claim never authorizes signaling a browser.
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    pub(crate) fn with_dead_windows_holder<T>(
+        &self,
+        key: &ProfileCustodyKey,
+        holder: &str,
+        supervisor: SupervisorGeneration,
+        canonical_profile_path: &Path,
+        run: impl FnOnce() -> T,
+    ) -> Result<T, ProfileCustodyLockError> {
+        let _process_guard = IN_PROCESS_COORDINATION
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| io::Error::other("profile-custody mutex poisoned"))?;
+        let _coordination = self.lock_coordination_file()?;
+        let installed = read_record(&self.root.join(key.filename()))?;
+        if installed.holder_id.as_str() != holder || installed.supervisor() != supervisor {
+            return Err(ProfileCustodyLockError::HolderMismatch);
+        }
+        if installed.profile_directory.as_deref().map(Path::as_os_str)
+            != Some(canonical_profile_path.as_os_str())
+        {
+            return Err(ProfileCustodyLockError::DirectoryMismatch);
+        }
+        if supervisor.windows_filetime().is_none()
+            || self.liveness.observe(supervisor) != SupervisorLiveness::NotLive
+        {
+            return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
+        }
+        Ok(run())
+    }
+
     fn record_for_exact_holder(
         &mut self,
         claim: &ProfileCustodyClaim,
