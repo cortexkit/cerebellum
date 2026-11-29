@@ -17,7 +17,10 @@ use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, S
 use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
 use cerebellum_linux::desktop_entry::{self, LaunchRefusal};
-use cerebellum_linux::identity::{IdentityReader, Refusal as IdentityRefusal, VerifiedApp};
+use cerebellum_linux::identity::{
+    read_current_pid_namespace, IdentityReader, PidNamespace, Refusal as IdentityRefusal,
+    VerifiedApp,
+};
 use cerebellum_linux::session::{self, AccessibilityBus, DesktopSession, Environment, SessionKind};
 use cerebellum_linux::x11;
 use cerebellum_linux::{place_desktop_scope, DesktopExit, ProcessGeneration};
@@ -644,15 +647,16 @@ impl LinuxSession {
             let mut probe = tokio::task::spawn_blocking(move || {
                 let proof = prove_accessibility_daemon(
                     &bus,
-                    |pid| {
+                    |bus| {
                         #[cfg(test)]
                         if let Some(prove) = daemon_proof {
-                            return prove(pid);
+                            return prove(bus.daemon_peer().pid);
                         }
-                        identity
-                            .as_ref()
-                            .ok_or(IdentityRefusal::AppIdentityUnproven)?
-                            .prove(pid)
+                        bus.read_daemon_identity(
+                            identity
+                                .as_deref()
+                                .ok_or(IdentityRefusal::AppIdentityUnproven)?,
+                        )
                     },
                     #[cfg(test)]
                     |step| trace_atspi_daemon(trace, format_args!("{step}")),
@@ -937,9 +941,20 @@ fn accessibility_daemon_generation_is_current(bus: &atspi::Bus) -> bool {
         && bus.read_daemon_generation().ok().as_deref() == Some(peer.generation.as_str())
 }
 
+fn require_daemon_pid_namespace(
+    daemon: Option<PidNamespace>,
+    local: Option<PidNamespace>,
+) -> Result<(), IdentityRefusal> {
+    if daemon.is_some() && daemon == local {
+        Ok(())
+    } else {
+        Err(IdentityRefusal::AppIdentityUnproven)
+    }
+}
+
 fn prove_accessibility_daemon(
     bus: &atspi::Bus,
-    prove: impl FnOnce(u32) -> Result<VerifiedApp, IdentityRefusal>,
+    prove: impl FnOnce(&atspi::Bus) -> Result<VerifiedApp, IdentityRefusal>,
     #[cfg(test)] trace: impl Fn(&str),
 ) -> Result<VerifiedApp, IdentityRefusal> {
     let refusal = IdentityRefusal::AppIdentityUnproven;
@@ -949,7 +964,18 @@ fn prove_accessibility_daemon(
         trace("SO_PEERCRED UID differs from effective UID");
         return Err(refusal);
     }
-    let proof = prove(peer.pid);
+    // App PIDs from the bus are resolved in our own procfs. They are only
+    // meaningful when the credential provider shares our PID namespace.
+    let namespace = require_daemon_pid_namespace(
+        bus.read_daemon_pid_namespace().ok(),
+        read_current_pid_namespace().ok(),
+    );
+    #[cfg(test)]
+    if namespace.is_err() {
+        trace("daemon and local PID namespaces differ or could not be read");
+    }
+    namespace?;
+    let proof = prove(bus);
     #[cfg(test)]
     if proof.is_err() {
         trace("K1 refused the SO_PEERCRED PID");

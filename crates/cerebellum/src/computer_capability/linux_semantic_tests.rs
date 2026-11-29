@@ -2,9 +2,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cerebellum_computer::platform::vocabulary::validate_capability_result;
-use cerebellum_linux::atspi::fixture::{
-    disconnect_client, Effects, TestAtspiBus, TestClaimedCredentials,
-};
+use cerebellum_linux::atspi::fixture::{disconnect_client, Effects, TestAtspiBus};
 use cerebellum_linux::{process_generation, ProcessGeneration, ProcessGenerationReading};
 use subc_protocol::FrameType;
 use tokio::sync::oneshot;
@@ -154,34 +152,30 @@ mod pointer_tests;
 
 #[tokio::test]
 async fn unproved_bus_cannot_claim_a_provable_app_pid() {
-    let private_bus = TestAtspiBus::start().await;
-    let pid = private_bus.daemon_pid();
-    assert_ne!(pid, std::process::id());
+    let proved = TestAtspiBus::start().await;
+    let unproved = TestAtspiBus::start().await;
+    let _editor = proved.app("Granted fixture").await;
+    let _other = unproved.app("Same process, unproved bus").await;
+    let pid = std::process::id();
     let app = fixture_proof(pid).unwrap();
-    let fake = TestClaimedCredentials::start(pid);
-    let selected = atspi::Bus::identify(&fake.address).await.unwrap();
-    let raw_bus = atspi::Bus::connect(&selected).await.unwrap();
+    let raw_bus = atspi::Bus::connect(&unproved.selected).await.unwrap();
     let claimed = raw_bus.applications().await.unwrap().pop().unwrap();
     assert_eq!(raw_bus.pid(&claimed).await.unwrap(), app.generation.pid);
+    let reads_before_refusal = unproved.registry_reads();
 
-    let _editor = private_bus.app("Granted fixture").await;
+    let unproved_pid = unproved.daemon_pid();
     let (planes, desktop) = rig_with(
         SessionKind::Wayland,
-        private_bus.selected.clone(),
+        proved.selected.clone(),
         false,
         Environment::new(),
         false,
         |session| {
-            session.daemon_proof_for_test = Some(Arc::new(|pid| {
-                let fixture = fixture_proof(pid)?;
-                if fixture
-                    .path
-                    .file_name()
-                    .is_some_and(|name| name == "dbus-daemon")
-                {
-                    Ok(fixture)
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                if pid == unproved_pid {
+                    Err(IdentityRefusal::PackageChecksumUnavailable)
                 } else {
-                    IdentityReader::new()?.prove(pid)
+                    fixture_proof(pid)
                 }
             }));
         },
@@ -201,15 +195,32 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
         .iter()
         .any(|row| { row.subject == crate::agent_grants::GrantSubject::App(app.subject.clone()) }));
 
-    desktop.lock().await.as_mut().unwrap().accessibility = Some(selected);
+    desktop.lock().await.as_mut().unwrap().accessibility = Some(unproved.selected.clone());
     let listed = wire(&planes, "list_apps", json!({})).await;
     assert_eq!(listed["reason"], "no_supported_session", "{listed}");
+    assert_eq!(unproved.registry_reads(), reads_before_refusal);
 }
 
 #[tokio::test]
 async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon() {
-    let first = TestAtspiBus::start().await;
-    let _editor = first.app("Cold fixture").await;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = PathBuf::from(format!("/tmp/ck-atspi-reproof-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let scratch = Scratch(directory);
+    let socket = scratch.0.join("bus");
+    let address = format!("unix:path={}", socket.display());
+    let first = TestAtspiBus::start_at(Some(&address)).await;
+    let editor = first.app("Cold fixture").await;
     let proofs = Arc::new(AtomicUsize::new(0));
     let count = proofs.clone();
     let (planes, desktop) = rig_with(
@@ -246,7 +257,17 @@ async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon(
     assert_eq!(warm["outcome"], "completed", "{warm}");
     assert_eq!(proofs.load(Ordering::SeqCst), 1);
 
-    let replacement = TestAtspiBus::start().await;
+    let first_pid = first.daemon_pid();
+    drop(editor);
+    drop(first);
+    match std::fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("removing the exited daemon's socket: {error}"),
+    }
+    let replacement = TestAtspiBus::start_at(Some(&address)).await;
+    assert_eq!(replacement.selected.address, address);
+    assert_ne!(replacement.daemon_pid(), first_pid);
     let _editor = replacement.app("Replacement fixture").await;
     desktop.lock().await.as_mut().unwrap().accessibility = Some(replacement.selected.clone());
     let listed = wire(&planes, "list_apps", json!({})).await;
@@ -256,6 +277,96 @@ async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon(
         "{listed}"
     );
     assert_eq!(proofs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pending_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout() {
+    use crate::test_support::HANG_GUARD;
+
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("After proof fixture").await;
+    let (proof_started, started) = oneshot::channel();
+    let (resume, finish) = std::sync::mpsc::channel();
+    let blocked = std::sync::Mutex::new(Some((proof_started, finish)));
+    let proofs = Arc::new(AtomicUsize::new(0));
+    let count = proofs.clone();
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Some((started, finish)) = blocked.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    finish.recv_timeout(HANG_GUARD).unwrap();
+                }
+                fixture_proof(pid)
+            }));
+        },
+    );
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let inventory = wire(&planes, "list_apps", json!({}));
+    tokio::pin!(inventory);
+    tokio::select! {
+        started = tokio::time::timeout(HANG_GUARD, started) => started.unwrap().unwrap(),
+        reply = &mut inventory => panic!("call completed before the proof started: {reply}"),
+    }
+    assert_eq!(bus.registry_reads(), 0);
+    assert_eq!(editor.effects.polls.load(Ordering::SeqCst), 0);
+    let refused = tokio::time::timeout(HANG_GUARD, inventory).await.unwrap();
+    assert_eq!(refused["reason"], "no_supported_session", "{refused}");
+    assert_eq!(bus.registry_reads(), 0);
+    assert_eq!(editor.effects.polls.load(Ordering::SeqCst), 0);
+
+    resume.send(()).unwrap();
+    // This lock is held until the worker has finished. Waiting for it makes
+    // the cache assertion observe the late result, not race the proof.
+    assert!(
+        tokio::time::timeout(HANG_GUARD, session.daemon_proof.lock())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(bus.registry_reads(), 0);
+    let retry = wire(&planes, "list_apps", json!({})).await;
+    assert!(retry.to_string().contains("After proof fixture"), "{retry}");
+    assert_eq!(proofs.load(Ordering::SeqCst), 2);
+    assert!(bus.registry_reads() > 0);
+}
+
+#[test]
+fn daemon_pid_namespace_refuses_different_or_unreadable_ids() {
+    let local = PidNamespace {
+        device: 7,
+        inode: 9,
+    };
+    let other_device = PidNamespace { device: 8, ..local };
+    let other_inode = PidNamespace { inode: 10, ..local };
+    assert_eq!(
+        require_daemon_pid_namespace(Some(local), Some(local)),
+        Ok(())
+    );
+    for (daemon, caller) in [
+        (Some(other_device), Some(local)),
+        (Some(other_inode), Some(local)),
+        (None, Some(local)),
+        (Some(local), None),
+        (None, None),
+    ] {
+        assert_eq!(
+            require_daemon_pid_namespace(daemon, caller),
+            Err(IdentityRefusal::AppIdentityUnproven)
+        );
+    }
 }
 
 #[tokio::test]
@@ -755,7 +866,7 @@ async fn native_gtk_semantic_actions() {
     let started = Instant::now();
     let daemon = prove_accessibility_daemon(
         &bus,
-        |pid| identity.prove(pid),
+        |bus| bus.read_daemon_identity(&identity),
         |step| {
             println!("GTK {kind:?} independent daemon probe: {step}");
         },
@@ -773,6 +884,10 @@ async fn native_gtk_semantic_actions() {
         peer.pid,
         required("CK_SEMANTIC_DAEMON_PID").parse::<u32>().unwrap()
     );
+    assert_eq!(
+        bus.read_daemon_pid_namespace().unwrap(),
+        read_current_pid_namespace().unwrap()
+    );
     assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
     println!(
         "GTK {kind:?} independent cold daemon proof: {:?}",
@@ -781,7 +896,7 @@ async fn native_gtk_semantic_actions() {
     let started = Instant::now();
     let warm = prove_accessibility_daemon(
         &bus,
-        |pid| identity.prove(pid),
+        |bus| bus.read_daemon_identity(&identity),
         |step| {
             println!("GTK {kind:?} independent warm daemon probe: {step}");
         },
