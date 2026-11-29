@@ -415,10 +415,42 @@ fn state_text(snapshot: &Value) -> &str {
         .expect("snapshot has page text")
 }
 
-fn assert_page(snapshot: &Value, markers: &[&str]) {
-    let text = state_text(snapshot);
+fn observed_page_text(snapshot: &Value) -> (&str, &str) {
+    let (header, body) = state_text(snapshot)
+        .split_once('\n')
+        .expect("snapshot has a header and body");
+    // A new read can have a new snapshot ID even when nothing on the page changed.
+    let (title_and_url, _) = header
+        .rsplit_once(" · snapshot ")
+        .expect("snapshot header names its ID");
+    (title_and_url, body)
+}
+
+async fn read_marker(fixture: &mut BrowserFixture, marker: &str) -> Value {
+    fixture
+        .call("snapshot", json!({"text_filter":marker}))
+        .await
+}
+
+fn marker_line<'a>(text: &'a str, marker: &str) -> &'a str {
+    // A no-match notice echoes the text filter. Only a rendered element is proof
+    // that the browser actually returned the requested page text.
+    text.lines()
+        .find(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(crate::snapshot_store::valid_ref)
+                && line.contains(marker)
+        })
+        .unwrap_or_else(|| panic!("missing {marker}: {text}"))
+}
+
+async fn assert_page(fixture: &mut BrowserFixture, markers: &[&str]) {
     for marker in markers {
-        assert!(text.contains(marker), "missing {marker}: {text}");
+        // Repeated paragraphs are folded in the outline. Ask for the text
+        // directly instead of assuming the outline renders every paragraph.
+        let snapshot = read_marker(fixture, marker).await;
+        marker_line(state_text(&snapshot), marker);
     }
 }
 
@@ -504,10 +536,8 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     let navigated = fixture.call("navigate", json!({"url":url, "wait":"settle", "intent":"read the controlled fixture page", "severity":severity})).await;
     assert_ok(&navigated);
     assert_eq!(navigated["url_final"], url);
-    let initial = fixture.call("snapshot", json!({})).await;
-    assert_source_origin(&initial, &origin);
     assert_page(
-        &initial,
+        &mut fixture,
         &[
             "Windows browser fixture",
             "fixture-toggle-off",
@@ -516,44 +546,48 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
             "fixture-not-submitted",
             "fixture-scroll-0",
         ],
-    );
+    )
+    .await;
+    let initial = fixture.call("snapshot", json!({})).await;
+    assert_source_origin(&initial, &origin);
     let clicked = fixture.call("click", json!({"ref":element_ref(&initial, "button Toggle fixture"), "snapshot_id":initial["snapshot_id"], "intent":"change the fixture toggle", "severity":severity})).await;
     assert_ok(&clicked);
-    let toggled = fixture.call("snapshot", json!({})).await;
-    assert_page(&toggled, &["fixture-toggle-on", "fixture-point-off"]);
+    assert_page(&mut fixture, &["fixture-toggle-on", "fixture-point-off"]).await;
 
     // A point call has to echo the screenshot it was planned against.
     let aim = fixture.call("screenshot", json!({})).await;
     let clicked = fixture.call("click_point", json!({"point":screenshot_point(&aim, 28.0, 24.0), "snapshot_id":aim["snapshot_id"], "image_width_px":aim["image_width_px"], "image_height_px":aim["image_height_px"], "intent":"click the separate fixture button", "severity":severity})).await;
     assert_ok(&clicked);
-    let pointed = fixture.call("snapshot", json!({})).await;
     assert_page(
-        &pointed,
+        &mut fixture,
         &[
             "fixture-toggle-on",
             "fixture-point-on",
             "fixture-input-empty",
         ],
-    );
+    )
+    .await;
+    let pointed = fixture.call("snapshot", json!({})).await;
 
     let typed = fixture.call("type", json!({"ref":element_ref(&pointed, "textbox Fixture text"), "text":"typed-by-cerebellum", "snapshot_id":pointed["snapshot_id"]})).await;
     assert_ok(&typed);
-    let typed = fixture.call("snapshot", json!({})).await;
     assert_page(
-        &typed,
+        &mut fixture,
         &["fixture-typed-typed-by-cerebellum", "fixture-not-submitted"],
-    );
+    )
+    .await;
+    let typed = fixture.call("snapshot", json!({})).await;
     let pressed = fixture.call("press_key", json!({"ref":element_ref(&typed, "textbox Fixture text"), "snapshot_id":typed["snapshot_id"], "key":"enter"})).await;
     assert_ok(&pressed);
-    let submitted = fixture.call("snapshot", json!({})).await;
     assert_page(
-        &submitted,
+        &mut fixture,
         &[
             "fixture-typed-typed-by-cerebellum",
             "fixture-submitted-typed-by-cerebellum",
             "fixture-scroll-0",
         ],
-    );
+    )
+    .await;
 
     assert_ok(
         &fixture
@@ -561,8 +595,9 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
             .await,
     );
     let scrolled = fixture.call("snapshot", json!({})).await;
-    let scroll_state = state_text(&scrolled);
-    let offset = scroll_state
+    let scroll_marker = read_marker(&mut fixture, "fixture-scroll-").await;
+    let scroll_state = state_text(&scroll_marker);
+    let offset = marker_line(scroll_state, "fixture-scroll-")
         .split_once("fixture-scroll-")
         .unwrap()
         .1
@@ -584,7 +619,12 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     assert_eq!(status["browser_session_id"], session);
     let after = fixture.call("snapshot", json!({})).await;
     assert_eq!(after["document_epoch"], initial["document_epoch"]);
-    assert_eq!(state_text(&after), scroll_state);
+    assert_eq!(observed_page_text(&after), observed_page_text(&scrolled));
+    let after_scroll = read_marker(&mut fixture, "fixture-scroll-").await;
+    assert_eq!(
+        observed_page_text(&after_scroll),
+        observed_page_text(&scroll_marker)
+    );
 
     fixture.close(&session, 1).await;
     assert!(!profile.exists(), "the disposable profile survived close");
