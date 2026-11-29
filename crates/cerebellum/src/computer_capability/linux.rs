@@ -18,8 +18,7 @@ use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
 use cerebellum_linux::desktop_entry::{self, LaunchRefusal};
 use cerebellum_linux::identity::{
-    read_current_pid_namespace, IdentityReader, PidNamespace, Refusal as IdentityRefusal,
-    VerifiedApp,
+    IdentityReader, PidNamespace, Refusal as IdentityRefusal, VerifiedApp,
 };
 use cerebellum_linux::session::{self, AccessibilityBus, DesktopSession, Environment, SessionKind};
 use cerebellum_linux::x11;
@@ -124,6 +123,24 @@ type ScopePlacer = dyn Fn(ProcessGeneration) -> Pin<Box<dyn Future<Output = Resu
     + Sync;
 #[cfg(test)]
 type DaemonProofForTest = dyn Fn(u32) -> Result<VerifiedApp, IdentityRefusal> + Send + Sync;
+
+struct DaemonReadings {
+    procfs_ids: fn(&atspi::Bus) -> Option<Vec<u32>>,
+    local_namespace: fn(&atspi::Bus) -> Option<PidNamespace>,
+    daemon_namespace: fn(&atspi::Bus) -> Option<PidNamespace>,
+    generation_after_proof: fn(&atspi::Bus) -> Option<String>,
+}
+
+impl Default for DaemonReadings {
+    fn default() -> Self {
+        Self {
+            procfs_ids: |bus| bus.read_procfs_thread_group_ids().ok(),
+            local_namespace: |bus| bus.read_local_pid_namespace().ok(),
+            daemon_namespace: |bus| bus.read_daemon_pid_namespace().ok(),
+            generation_after_proof: |bus| bus.read_daemon_generation().ok(),
+        }
+    }
+}
 
 #[cfg(test)]
 type TestReadBracket = dyn Fn(
@@ -311,7 +328,7 @@ fn facility_live(present: bool) -> PermissionLiveness {
 pub(super) struct LinuxSession {
     read: Box<SessionReader>,
     epoch: Mutex<Option<(Arc<Epoch>, bool)>>,
-    daemon_proof: Arc<Mutex<Option<atspi::DaemonPeer>>>,
+    daemon_proof: Arc<Mutex<Option<u64>>>,
     admitted: Arc<BTreeSet<String>>,
     identity: Option<Arc<IdentityReader>>,
     connect_x11: bool,
@@ -326,6 +343,8 @@ pub(super) struct LinuxSession {
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
     daemon_proof_for_test: Option<Arc<DaemonProofForTest>>,
+    #[cfg(test)]
+    daemon_readings: Option<Arc<DaemonReadings>>,
     #[cfg(test)]
     trace_atspi_daemon_for_test: bool,
     #[cfg(test)]
@@ -398,6 +417,7 @@ impl LinuxSession {
         target: &str,
     ) -> Result<(ProcessGrant, String), Value> {
         let source = Source(self.clone());
+        let session = self.clone();
         let target = target.trim().to_owned();
         let (epoch, _) = self
             .refresh()
@@ -438,7 +458,7 @@ impl LinuxSession {
                 let pids = desktop.desktop.window_owner_pids()
                     .map_err(|_| semantic_read_refusal("backend_unavailable"))?;
                 for pid in pids {
-                    if let Ok(app) = source.0.prove(pid) {
+                    if let Ok(app) = session.prove_process(pid, None) {
                         let matches = if qualified {
                             app.subject == target
                         } else {
@@ -596,6 +616,8 @@ impl LinuxSession {
             #[cfg(test)]
             daemon_proof_for_test: None,
             #[cfg(test)]
+            daemon_readings: None,
+            #[cfg(test)]
             trace_atspi_daemon_for_test: false,
             #[cfg(test)]
             scope_for_test: None,
@@ -619,8 +641,8 @@ impl LinuxSession {
 
         let refusal = LinuxRefusal::NoSupportedSession;
         let deadline = Instant::now() + DAEMON_PROOF_LIMIT;
-        // Proofs serialize separately from discovery, which also runs on the
-        // frame reader and must not wait for K1 or for another call's proof.
+        // The frame reader also runs discovery. It must not wait on a lock
+        // held while another call verifies the daemon's executable.
         let (mut cache, waited) = match self.daemon_proof.clone().try_lock_owned() {
             Ok(cache) => (cache, false),
             Err(_) => (
@@ -630,8 +652,10 @@ impl LinuxSession {
                 true,
             ),
         };
-        let peer = bus.daemon_peer();
-        let cold = cache.as_ref() != Some(peer);
+        // A changed bus selection or a replacement connection gets a fresh
+        // epoch serial, even if the daemon task did not change.
+        let serial = epoch.serial;
+        let cold = *cache != Some(serial);
         if cold {
             *cache = None;
             let identity = self.identity.clone();
@@ -639,14 +663,21 @@ impl LinuxSession {
             #[cfg(test)]
             let daemon_proof = self.daemon_proof_for_test.clone();
             #[cfg(test)]
+            let daemon_readings = self.daemon_readings.clone();
+            #[cfg(test)]
             let trace = self.trace_atspi_daemon_for_test;
             #[cfg(test)]
             let before = Instant::now();
             // Keep the proof lock in the worker so a timed-out proof cannot
             // be followed by more workers while the original is still running.
             let mut probe = tokio::task::spawn_blocking(move || {
+                let default_readings = DaemonReadings::default();
+                let readings = &default_readings;
+                #[cfg(test)]
+                let readings = daemon_readings.as_deref().unwrap_or(readings);
                 let proof = prove_accessibility_daemon(
                     &bus,
+                    readings,
                     |bus| {
                         #[cfg(test)]
                         if let Some(prove) = daemon_proof {
@@ -690,7 +721,6 @@ impl LinuxSession {
             };
         }
 
-        let serial = epoch.serial;
         // A session or its bus can change while K1 runs. Re-read the selection
         // before installing a verdict; never use the replacement for this call.
         let checked = if cold || waited {
@@ -728,7 +758,7 @@ impl LinuxSession {
             return Err(refusal);
         }
         if cold {
-            *cache = Some(bus.daemon_peer().clone());
+            *cache = Some(serial);
         }
         Ok((checked.0, *locked, checked.2))
     }
@@ -954,6 +984,7 @@ fn require_daemon_pid_namespace(
 
 fn prove_accessibility_daemon(
     bus: &atspi::Bus,
+    readings: &DaemonReadings,
     prove: impl FnOnce(&atspi::Bus) -> Result<VerifiedApp, IdentityRefusal>,
     #[cfg(test)] trace: impl Fn(&str),
 ) -> Result<VerifiedApp, IdentityRefusal> {
@@ -964,11 +995,17 @@ fn prove_accessibility_daemon(
         trace("SO_PEERCRED UID differs from effective UID");
         return Err(refusal);
     }
-    // App PIDs from the bus are resolved in our own procfs. They are only
-    // meaningful when the credential provider shares our PID namespace.
+    // An ancestor-mounted procfs can number tasks differently even when the
+    // daemon and caller share a PID namespace. Compare the caller's only
+    // thread-group ID in the held procfs against getpid() before admitting it.
+    if (readings.procfs_ids)(bus).as_deref() != Some(&[std::process::id()]) {
+        #[cfg(test)]
+        trace("procfs does not use the caller's active PID namespace");
+        return Err(refusal);
+    }
     let namespace = require_daemon_pid_namespace(
-        bus.read_daemon_pid_namespace().ok(),
-        read_current_pid_namespace().ok(),
+        (readings.daemon_namespace)(bus),
+        (readings.local_namespace)(bus),
     );
     #[cfg(test)]
     if namespace.is_err() {
@@ -991,7 +1028,7 @@ fn prove_accessibility_daemon(
         trace("K1 generation differs from the pre-handshake generation");
         return Err(refusal);
     }
-    if bus.read_daemon_generation().ok().as_deref() != Some(&peer.generation) {
+    if (readings.generation_after_proof)(bus).as_deref() != Some(&peer.generation) {
         #[cfg(test)]
         trace("daemon generation changed or could not be read after K1");
         return Err(refusal);
@@ -1358,19 +1395,13 @@ impl semantic::Session for LinuxSession {
         })
     }
 
-    fn prove(&self, pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
-        #[cfg(test)]
-        if let Some(prove) = self.proof_for_test {
-            return prove(pid);
-        }
-        self.identity
-            .as_ref()
-            .ok_or(IdentityRefusal::AppIdentityUnproven)?
-            .prove(pid)
+    fn prove(&self, bus: &atspi::Bus, pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
+        self.prove_process(pid, Some(bus))
     }
 
     fn reprove(
         &self,
+        bus: &atspi::Bus,
         pid: u32,
         generation: &str,
         subject: &str,
@@ -1384,10 +1415,32 @@ impl semantic::Session for LinuxSession {
                 Err(IdentityRefusal::StaleReference)
             };
         }
-        self.identity
+        let identity = self
+            .identity
             .as_ref()
-            .ok_or(IdentityRefusal::AppIdentityUnproven)?
-            .reprove(pid, generation, subject)
+            .ok_or(IdentityRefusal::AppIdentityUnproven)?;
+        bus.read_bound_app_identity(pid, identity, generation, subject)
+    }
+}
+
+impl LinuxSession {
+    fn prove_process(
+        &self,
+        pid: u32,
+        bus: Option<&atspi::Bus>,
+    ) -> Result<VerifiedApp, IdentityRefusal> {
+        #[cfg(test)]
+        if let Some(prove) = self.proof_for_test {
+            return prove(pid);
+        }
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(IdentityRefusal::AppIdentityUnproven)?;
+        match bus {
+            Some(bus) => bus.read_app_identity(pid, identity),
+            None => identity.prove(pid),
+        }
     }
 }
 

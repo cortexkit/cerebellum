@@ -280,7 +280,56 @@ async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon(
 }
 
 #[tokio::test]
-async fn pending_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout() {
+async fn a_new_atspi_connection_to_the_same_daemon_gets_its_own_proof() {
+    let fixture = TestAtspiBus::start().await;
+    let _editor = fixture.app("Reconnected fixture").await;
+    let proofs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&proofs);
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        fixture.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                count.fetch_add(1, Ordering::SeqCst);
+                fixture_proof(pid)
+            }));
+        },
+    );
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let before = session.refresh().await.unwrap().0;
+    assert_eq!(session.refresh().await.unwrap().0.serial, before.serial);
+    assert_eq!(proofs.load(Ordering::SeqCst), 1);
+
+    disconnect_client(before.bus.clone().unwrap()).await;
+    assert!(
+        session.discover().await.is_err(),
+        "the disconnected epoch must be cleared first"
+    );
+    let listed = wire(&planes, "list_apps", json!({})).await;
+    assert!(
+        listed.to_string().contains("Reconnected fixture"),
+        "{listed}"
+    );
+    let after = session.refresh().await.unwrap().0;
+    assert_ne!(before.serial, after.serial);
+    assert!(
+        before.key == after.key,
+        "the daemon tuple, address and GetId did not change"
+    );
+    assert_eq!(proofs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pending_candidate_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout() {
     use crate::test_support::HANG_GUARD;
 
     let bus = TestAtspiBus::start().await;
@@ -321,11 +370,11 @@ async fn pending_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout
         reply = &mut inventory => panic!("call completed before the proof started: {reply}"),
     }
     assert_eq!(bus.registry_reads(), 0);
-    assert_eq!(editor.effects.polls.load(Ordering::SeqCst), 0);
+    assert_eq!(editor.effects.root_name_reads.load(Ordering::SeqCst), 0);
     let refused = tokio::time::timeout(HANG_GUARD, inventory).await.unwrap();
     assert_eq!(refused["reason"], "no_supported_session", "{refused}");
     assert_eq!(bus.registry_reads(), 0);
-    assert_eq!(editor.effects.polls.load(Ordering::SeqCst), 0);
+    assert_eq!(editor.effects.root_name_reads.load(Ordering::SeqCst), 0);
 
     resume.send(()).unwrap();
     // This lock is held until the worker has finished. Waiting for it makes
@@ -341,6 +390,7 @@ async fn pending_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout
     assert!(retry.to_string().contains("After proof fixture"), "{retry}");
     assert_eq!(proofs.load(Ordering::SeqCst), 2);
     assert!(bus.registry_reads() > 0);
+    assert!(editor.effects.root_name_reads.load(Ordering::SeqCst) > 0);
 }
 
 #[test]
@@ -367,6 +417,90 @@ fn daemon_pid_namespace_refuses_different_or_unreadable_ids() {
             Err(IdentityRefusal::AppIdentityUnproven)
         );
     }
+}
+
+async fn assert_candidate_has_no_registry_or_app_traffic(
+    readings: DaemonReadings,
+    expected_proofs: usize,
+) {
+    let fixture = TestAtspiBus::start().await;
+    let editor = fixture.app("Unadmitted fixture").await;
+    let proofs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&proofs);
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        fixture.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_readings = Some(Arc::new(readings));
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                count.fetch_add(1, Ordering::SeqCst);
+                fixture_proof(pid)
+            }));
+        },
+    );
+    let result = wire(&planes, "list_apps", json!({})).await;
+    assert_eq!(result["reason"], "no_supported_session", "{result}");
+    assert_eq!(proofs.load(Ordering::SeqCst), expected_proofs);
+    assert_eq!(fixture.registry_reads(), 0);
+    assert_eq!(editor.effects.root_name_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn atspi_procfs_pid_numbering_refusal_stops_registry_and_app_reads() {
+    for procfs_ids in [
+        (|_: &atspi::Bus| Some(vec![std::process::id(), std::process::id()]))
+            as fn(&atspi::Bus) -> _,
+        |_| Some(vec![std::process::id() + 1]),
+        |_| Some(Vec::new()),
+        |_| None,
+    ] {
+        assert_candidate_has_no_registry_or_app_traffic(
+            DaemonReadings {
+                procfs_ids,
+                ..Default::default()
+            },
+            0,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn atspi_daemon_namespace_refusal_stops_registry_and_app_reads() {
+    let readings = DaemonReadings {
+        daemon_namespace: |bus| {
+            bus.read_local_pid_namespace()
+                .ok()
+                .map(|local| PidNamespace {
+                    inode: local.inode ^ 1,
+                    ..local
+                })
+        },
+        ..Default::default()
+    };
+    assert_candidate_has_no_registry_or_app_traffic(readings, 0).await;
+    let unreadable = DaemonReadings {
+        local_namespace: |_| None,
+        ..Default::default()
+    };
+    assert_candidate_has_no_registry_or_app_traffic(unreadable, 0).await;
+}
+
+#[tokio::test]
+async fn atspi_post_proof_daemon_change_stops_registry_and_app_reads() {
+    let changed = DaemonReadings {
+        generation_after_proof: |_| Some("different generation".into()),
+        ..Default::default()
+    };
+    assert_candidate_has_no_registry_or_app_traffic(changed, 1).await;
+    let unreadable = DaemonReadings {
+        generation_after_proof: |_| None,
+        ..Default::default()
+    };
+    assert_candidate_has_no_registry_or_app_traffic(unreadable, 1).await;
 }
 
 #[tokio::test]
@@ -866,6 +1000,7 @@ async fn native_gtk_semantic_actions() {
     let started = Instant::now();
     let daemon = prove_accessibility_daemon(
         &bus,
+        &DaemonReadings::default(),
         |bus| bus.read_daemon_identity(&identity),
         |step| {
             println!("GTK {kind:?} independent daemon probe: {step}");
@@ -886,7 +1021,11 @@ async fn native_gtk_semantic_actions() {
     );
     assert_eq!(
         bus.read_daemon_pid_namespace().unwrap(),
-        read_current_pid_namespace().unwrap()
+        bus.read_local_pid_namespace().unwrap()
+    );
+    assert_eq!(
+        bus.read_procfs_thread_group_ids().unwrap(),
+        [std::process::id()]
     );
     assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
     println!(
@@ -896,6 +1035,7 @@ async fn native_gtk_semantic_actions() {
     let started = Instant::now();
     let warm = prove_accessibility_daemon(
         &bus,
+        &DaemonReadings::default(),
         |bus| bus.read_daemon_identity(&identity),
         |step| {
             println!("GTK {kind:?} independent warm daemon probe: {step}");

@@ -31,6 +31,35 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn procfs_reads_nstgid_without_accepting_a_missing_or_ambiguous_field() {
+    let scratch = Scratch::new();
+    fs::create_dir(scratch.0.join("self")).unwrap();
+    let status = scratch.0.join("self/status");
+    let procfs = Procfs(open_path(&scratch.0).unwrap());
+    for (bytes, ids) in [
+        (
+            b"Name:\t\xff\nNStgid:\t51\nNSpid:\t52\n".as_slice(),
+            vec![51],
+        ),
+        (b"NStgid:\t51\t3\n", vec![51, 3]),
+    ] {
+        fs::write(&status, bytes).unwrap();
+        assert_eq!(procfs.read_thread_group_ids().unwrap(), ids);
+    }
+    for invalid in [
+        b"NSpid:\t51\n".as_slice(),
+        b"NStgid:\t51\nNStgid:\t51\n",
+        b"NStgid:\t51\tunknown\n",
+    ] {
+        fs::write(&status, invalid).unwrap();
+        assert_eq!(
+            procfs.read_thread_group_ids().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn identity_reader_requires_both_initial_namespace_id_maps() {
     let initial = b"         0          0 4294967295\n";
     assert!(IdentityReader::with_id_maps(initial, initial).is_ok());

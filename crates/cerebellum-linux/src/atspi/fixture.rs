@@ -192,6 +192,7 @@ fn path(path: &str) -> OwnedObjectPath {
 pub struct Effects {
     pub posts: AtomicUsize,
     pub polls: AtomicUsize,
+    pub root_name_reads: AtomicUsize,
     pub ready: AtomicBool,
     pub text: Mutex<String>,
     pub entry_payment: AtomicBool,
@@ -300,6 +301,9 @@ struct Accessible {
 impl Accessible {
     #[zbus(property)]
     fn name(&self) -> String {
+        if self.node.path == ROOT {
+            self.effects.root_name_reads.fetch_add(1, Ordering::SeqCst);
+        }
         if self.node.path == LABEL {
             self.effects.polls.fetch_add(1, Ordering::SeqCst);
             if self.effects.ready.load(Ordering::SeqCst) {

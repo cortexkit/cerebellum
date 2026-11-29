@@ -134,7 +134,15 @@ impl IdentityReader {
         expected_generation: &str,
         subject: &str,
     ) -> Result<VerifiedApp, Refusal> {
-        let proc = ProcessDirectory::open(pid)?;
+        self.reprove_in(&ProcessDirectory::open(pid)?, expected_generation, subject)
+    }
+
+    pub(crate) fn reprove_in(
+        &self,
+        proc: &ProcessDirectory,
+        expected_generation: &str,
+        subject: &str,
+    ) -> Result<VerifiedApp, Refusal> {
         let started = proc.generation()?;
         let image = proc
             .open_entry(c"exe", libc::O_PATH)
@@ -143,7 +151,7 @@ impl IdentityReader {
         if generation_evidence(started, image.dev(), image.ino()) != expected_generation {
             return Err(StaleReference);
         }
-        let app = self.prove_at(&proc, started)?;
+        let app = self.prove_at(proc, started)?;
         if app.generation_evidence() != expected_generation {
             return Err(StaleReference);
         }
@@ -342,8 +350,62 @@ impl PidNamespace {
     }
 }
 
-pub fn read_current_pid_namespace() -> io::Result<PidNamespace> {
-    fs::metadata("/proc/self/ns/pid").map(PidNamespace::from_metadata)
+#[derive(Debug)]
+pub(crate) struct Procfs(File);
+
+impl Procfs {
+    pub(crate) fn open() -> io::Result<Self> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open("/proc")
+            .map(Self)
+    }
+
+    pub(crate) fn open_process(&self, pid: u32) -> Result<ProcessDirectory, Refusal> {
+        let path = CString::new(pid.to_string()).expect("numeric PID");
+        let dir = open_at(
+            &self.0,
+            &path,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+        .map_err(|_| StaleReference)?;
+        Ok(ProcessDirectory { pid, dir })
+    }
+
+    pub(crate) fn read_pid_namespace(&self) -> io::Result<PidNamespace> {
+        open_at(&self.0, c"self/ns/pid", libc::O_PATH)?
+            .metadata()
+            .map(PidNamespace::from_metadata)
+    }
+
+    pub(crate) fn read_fdinfo(&self, fd: i32) -> io::Result<String> {
+        let path = CString::new(format!("self/fdinfo/{fd}")).expect("numeric descriptor");
+        let mut text = String::new();
+        open_at(&self.0, &path, libc::O_RDONLY)?.read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    pub(crate) fn read_thread_group_ids(&self) -> io::Result<Vec<u32>> {
+        let mut status = Vec::new();
+        open_at(&self.0, c"self/status", libc::O_RDONLY)?.read_to_end(&mut status)?;
+        thread_group_ids(&status)
+    }
+}
+
+fn thread_group_ids(status: &[u8]) -> io::Result<Vec<u32>> {
+    let mut fields = status
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"NStgid:"));
+    let ids = fields.next().ok_or_else(invalid)?;
+    if fields.next().is_some() {
+        return Err(invalid());
+    }
+    std::str::from_utf8(ids)
+        .map_err(|_| invalid())?
+        .split_ascii_whitespace()
+        .map(|number| number.parse().map_err(|_| invalid()))
+        .collect()
 }
 
 #[derive(Debug)]

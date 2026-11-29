@@ -54,8 +54,14 @@ impl PidFd {
 
     /// The `Pid:` field as reported by fdinfo, including `-1` or `0`.
     pub fn read_pid(&self) -> io::Result<Option<i32>> {
-        let path = format!("/proc/self/fdinfo/{}", self.0.as_raw_fd());
-        let fdinfo = fs::read_to_string(path)?;
+        self.read_pid_with(|fd| fs::read_to_string(format!("/proc/self/fdinfo/{fd}")))
+    }
+
+    pub(crate) fn read_pid_with(
+        &self,
+        read: impl FnOnce(i32) -> io::Result<String>,
+    ) -> io::Result<Option<i32>> {
+        let fdinfo = read(self.0.as_raw_fd())?;
         Ok(fdinfo_pid(&fdinfo))
     }
 

@@ -41,9 +41,10 @@ pub trait Session: Send + Sync {
     fn hardware_input(&self) -> Result<(Instant, Option<Instant>), &'static str> {
         Err("observer_unavailable")
     }
-    fn prove(&self, pid: u32) -> Result<VerifiedApp, identity::Refusal>;
+    fn prove(&self, bus: &Bus, pid: u32) -> Result<VerifiedApp, identity::Refusal>;
     fn reprove(
         &self,
+        bus: &Bus,
         pid: u32,
         generation: &str,
         subject: &str,
@@ -148,7 +149,7 @@ impl Source {
                 let Ok(pid) = live.bus.pid(&root).await else {
                     continue;
                 };
-                let proof = self.0.prove(pid);
+                let proof = self.0.prove(&live.bus, pid);
                 let name = live.bus.name(&root).await.unwrap_or_default();
                 let grant = proof.as_ref().ok().map(|app| ProcessGrant {
                     pid,
@@ -207,7 +208,12 @@ impl Source {
         }
         let app = self
             .0
-            .reprove(grant.pid, &binding.generation, &grant.bundle_identity)
+            .reprove(
+                &live.bus,
+                grant.pid,
+                &binding.generation,
+                &grant.bundle_identity,
+            )
             .map_err(|e| e.reason())?;
         Ok(Open { live, root, app })
     }
