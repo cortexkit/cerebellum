@@ -36,6 +36,11 @@ pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_
 pub(crate) use live::reap_unpublished;
 
 #[cfg(test)]
+type TestTrace = Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>;
+#[cfg(not(test))]
+type TestTrace = ();
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static DISCOVERY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STARTUP_RECOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -44,9 +49,7 @@ thread_local! {
 pub struct ProductionLaunchService {
     startup: Result<Arc<writer::LaunchState>, RecoveryFailure>,
     pending_profiles: Mutex<Vec<live::ProfileCleanup>>,
-    #[cfg(test)]
-    pub(crate) test_trace:
-        Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>,
+    pub(crate) _test_trace: TestTrace,
     // Launch inputs are read once; construction does not inspect discovery roots or images.
     config: BrowserConfig,
     roots: DiscoveryRoots,
@@ -68,8 +71,7 @@ impl ProductionLaunchService {
         let service = Self {
             startup: startup.map(Arc::new),
             pending_profiles: Mutex::default(),
-            #[cfg(test)]
-            test_trace: Mutex::default(),
+            _test_trace: TestTrace::default(),
             config,
             roots: DiscoveryRoots::from_environment(),
             environment: std::env::vars_os().collect(),
@@ -99,7 +101,7 @@ impl ProductionLaunchService {
         Ok(Self {
             startup: Ok(Arc::new(startup)),
             pending_profiles: Mutex::default(),
-            test_trace: Mutex::default(),
+            _test_trace: TestTrace::default(),
             config,
             roots,
             environment,
@@ -164,7 +166,7 @@ impl BrowserSessionLauncher for ProductionLaunchService {
     ) -> Result<LaunchedBrowser, Value> {
         #[cfg(test)]
         let _trace = crate::windows_launch::real_browser_tests::setup_trace(
-            self.test_trace.lock().unwrap().clone(),
+            self._test_trace.lock().unwrap().clone(),
         );
         let state = self.startup.as_ref().map_err(|_| {
             json!({

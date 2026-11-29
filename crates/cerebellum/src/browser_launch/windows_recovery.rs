@@ -172,7 +172,6 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
     /// An attachment can predate intent. Check all retained intents, not only
     /// the active set: a terminal record is still evidence that spawn was possible.
     pub(crate) fn windows_pre_intent(&self, holder: &str, attempt: Option<&str>) -> bool {
-        use cerebellum_core::journal::JournalError;
         if !active_attempts(self).is_ok_and(|attempts| {
             attempts
                 .iter()
@@ -181,7 +180,8 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
             return false;
         }
         (1..self.core.next_sequence()).all(|sequence| match self.read_attempt(sequence) {
-            Err(JournalError::ObligationUnknown) => true,
+            // A missing sequence below next_sequence may have been pruned.
+            // A retention gap cannot prove the holder never committed intent.
             Err(_) => false,
             Ok(audit) => {
                 refuse_newer_launch_record(sequence, &audit).is_ok()

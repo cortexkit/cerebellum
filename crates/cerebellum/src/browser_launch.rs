@@ -588,7 +588,7 @@ pub struct AttestedLaunchRequest {
 }
 
 impl AttestedLaunchRequest {
-    fn durable_intent(&self) -> AuthorizedLaunchIntent {
+    pub(crate) fn durable_intent(&self) -> AuthorizedLaunchIntent {
         let intent = AuthorizedLaunchIntent {
             format_version: LAUNCH_CODEC_VERSION.to_string(),
             launch_attempt_id: self.launch_attempt_id.clone(),

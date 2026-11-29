@@ -2917,7 +2917,11 @@ fn build_an_isolated_plane_with_a_launcher() {
             }),
             cerebellum::JournalPersistence::Isolated,
         );
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, feature = "windows-browser-release")
+        ))]
         assert!(
             planes.launch_service.is_some(),
             "the launcher wiring changed, so this no longer reaches the launch journal"
@@ -2928,10 +2932,6 @@ fn build_an_isolated_plane_with_a_launcher() {
             all(windows, feature = "windows-browser-release")
         )))]
         assert!(planes.launch_service.is_none());
-        #[cfg(all(windows, feature = "windows-browser-release"))]
-        assert!(planes.launch_service.is_some());
-        // The computer plane journals too; an isolated plane still serves it,
-        // from memory.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(
             planes.computer.is_ok(),
@@ -2948,14 +2948,8 @@ fn build_an_isolated_plane_with_a_launcher() {
     take_profile_custody_through_an_isolated_launch_service(&data_home);
 }
 
-/// Open the profile registry and take custody through an isolated launch
-/// service, the way a launch does before it spawns a browser.
-///
-/// The plane's own launcher is never asked to launch here -- that needs a
-/// verified browser -- so without this the registry and custody locks would
-/// never be opened and an empty data home would prove nothing about them.
-/// The service is built directly because the plane holds it behind the
-/// launcher trait; `Planes` passes its persistence to this same constructor.
+/// Build the same isolated launcher as the plane and exercise custody without
+/// spawning a browser, so the data-home check covers actual registry writes.
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
@@ -3012,8 +3006,7 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
         codemode_head: None,
         scope: None,
     };
-    // It must succeed: a refusal before the registry opened would also leave
-    // the data home empty, and would pass the parent's check for nothing.
+    // A refusal before opening the registry would also leave the data home empty.
     let profile_directory = service
         .take_and_return_profile_custody(&accepted, "isolated-session")
         .expect("an isolated service takes and returns profile custody");
@@ -3023,8 +3016,7 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
         profile_directory.display(),
         data_home.display()
     );
-    // The private root goes with the service, so a test run leaves no
-    // profiles behind in the temporary directory either.
+    // The private root goes with the service.
     drop(service);
     assert!(
         !profile_directory.exists(),

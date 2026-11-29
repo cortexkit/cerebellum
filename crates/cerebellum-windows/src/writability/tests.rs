@@ -1,14 +1,10 @@
+use super::acl_fixture::{set_acl, READ_EXECUTE};
 use super::*;
 use crate::pe_product::tests::fixture_versioned_image;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::{symlink_file, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
@@ -18,7 +14,6 @@ const IMAGE: &str = r"Application\chrome.exe";
 const VERSION: &str = r"Application\143.1.55.706";
 const DLL: &str = r"Application\143.1.55.706\chrome.dll";
 const BROKEN: &str = r"Application\unreadable-acl.dll";
-const READ_EXECUTE: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
 struct Fixture {
     root: PathBuf,
@@ -111,42 +106,6 @@ impl Drop for Fixture {
             cleanup.unwrap();
         }
     }
-}
-
-fn set_acl(handle: &File, user: &str, rights: u32) -> io::Result<()> {
-    // Owner Rights suppresses the owner's implicit WRITE_DAC. Both application
-    // package groups have the same read/execute permissions on every fixture.
-    let sddl: Vec<u16> = format!(
-        "D:P(A;;0x{rights:x};;;{user})(A;;0x{READ_EXECUTE:x};;;AC)(A;;0x{READ_EXECUTE:x};;;S-1-15-2-2)(A;;0x{rights:x};;;OW)"
-    ).encode_utf16().chain([0]).collect();
-    let mut descriptor = null_mut();
-    // The text is NUL-terminated. The returned descriptor uses LocalFree.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let descriptor = SecurityDescriptor(descriptor);
-    // The descriptor and pre-opened WRITE_DAC handle stay live during the call.
-    let status = unsafe {
-        NtSetSecurityObject(
-            handle.as_raw_handle(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor.0,
-        )
-    };
-    if status < 0 {
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32,
-        ));
-    }
-    Ok(())
 }
 
 #[test]
