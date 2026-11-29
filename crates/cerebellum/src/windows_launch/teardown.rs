@@ -144,13 +144,20 @@ pub(crate) struct LiveProcess {
     terminate_requested: bool,
     #[cfg(test)]
     trace: test_hooks::TraceOnDrop,
+    #[cfg(test)]
+    timeout_fixture: Option<Arc<test_hooks::LiveTimeoutFixture>>,
 }
 
 impl LiveProcess {
     pub(crate) fn new(ready: ReadyAttestedBrowser<Released, WindowsCdpPipe>) -> Self {
         let readiness = ready.pipe.readiness();
+        let process = Arc::new(ready.process.process);
+        #[cfg(test)]
+        let timeout_fixture = test_hooks::LIVE_TIMEOUT_FIXTURE.take().inspect(|fixture| {
+            fixture.retain_job(Arc::clone(&process));
+        });
         Self {
-            process: Arc::new(ready.process.process),
+            process,
             driver: CdpNavigationDriver::new(ready.pipe, ready.transport, ready.decoder),
             readiness,
             policy: DrainPolicy::current(),
@@ -158,6 +165,8 @@ impl LiveProcess {
             terminate_requested: false,
             #[cfg(test)]
             trace: test_hooks::TraceOnDrop(test_hooks::LIVE_TRACE.take()),
+            #[cfg(test)]
+            timeout_fixture,
         }
     }
 
@@ -257,7 +266,20 @@ impl OwnedBrowserProcess for LiveProcess {
             self.force_terminate()?;
         }
         let deadline = self.teardown_deadline();
-        prove_zero_active(&self.process, deadline, self.policy)
+        let policy = self.policy;
+        #[cfg(test)]
+        let (deadline, policy) = if self
+            .timeout_fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.is_drained())
+        {
+            // The timed-out test has drained the same retained job. Let the
+            // retry read accounting normally and join the connection owner.
+            (Instant::now() + TEARDOWN_LIMIT, DrainPolicy::current())
+        } else {
+            (deadline, policy)
+        };
+        prove_zero_active(&self.process, deadline, policy)
             .map_err(|_| ProcessControlFailure::new(ProcessControlStep::ReapWait))?;
         #[cfg(test)]
         self.trace.mark("job zero active");
@@ -267,14 +289,41 @@ impl OwnedBrowserProcess for LiveProcess {
 
 #[cfg(test)]
 pub(super) mod test_hooks {
+    use super::{drain_job, DevToolsProcess, PlatformLaunchError};
     use std::cell::Cell;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     type Trace = Arc<Mutex<Vec<&'static str>>>;
 
     thread_local! {
         pub(super) static SUPPRESS_ACCOUNTING: Cell<bool> = const { Cell::new(false) };
         pub(in crate::windows_launch) static LIVE_TRACE: Cell<Option<Trace>> = const { Cell::new(None) };
+        pub(in crate::windows_launch) static LIVE_TIMEOUT_FIXTURE: Cell<Option<Arc<LiveTimeoutFixture>>> = const { Cell::new(None) };
+    }
+
+    #[derive(Default)]
+    pub(in crate::windows_launch) struct LiveTimeoutFixture {
+        job: OnceLock<Arc<DevToolsProcess>>,
+        drained: AtomicBool,
+    }
+
+    impl LiveTimeoutFixture {
+        pub(super) fn retain_job(&self, process: Arc<DevToolsProcess>) {
+            assert!(self.job.set(process).is_ok());
+        }
+
+        pub(in crate::windows_launch) fn terminate_and_drain(
+            &self,
+        ) -> Result<(), PlatformLaunchError> {
+            drain_job(self.job.get().expect("the timeout fixture owns its job"))?;
+            self.drained.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        pub(in crate::windows_launch) fn is_drained(&self) -> bool {
+            self.drained.load(Ordering::Acquire)
+        }
     }
 
     pub(super) struct TraceOnDrop(pub(super) Option<Trace>);

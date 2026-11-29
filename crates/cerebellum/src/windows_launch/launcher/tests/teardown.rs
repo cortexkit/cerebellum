@@ -15,7 +15,9 @@ use crate::profile_custody::{
     ProfileCustodyAcquisition, ProfileCustodyClaim, ProfileCustodyKey, ProfileCustodyRelease,
 };
 use crate::windows_launch::recovery::CustodyLocks;
-use crate::windows_launch::teardown::test_hooks::{without_accounting, LIVE_TRACE};
+use crate::windows_launch::teardown::test_hooks::{
+    without_accounting, LiveTimeoutFixture, LIVE_TIMEOUT_FIXTURE, LIVE_TRACE,
+};
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
 use cerebellum_core::journal::{LifecycleState, TerminalKind};
 use cerebellum_windows::profile_fs::HeldProfile;
@@ -324,6 +326,7 @@ struct DurableCleanup {
     journal: Arc<Mutex<Journal>>,
     trace: Arc<Mutex<Vec<&'static str>>>,
     terminal: Option<BrowserSessionTerminalOutcome>,
+    timeout_fixture: Option<Arc<LiveTimeoutFixture>>,
 }
 
 impl SessionCleanup for DurableCleanup {
@@ -337,6 +340,18 @@ impl SessionCleanup for DurableCleanup {
 
     fn set_terminal_outcome(&mut self, outcome: BrowserSessionTerminalOutcome) {
         self.terminal = Some(outcome);
+    }
+
+    fn prove_profile_unused(&self) -> Result<(), String> {
+        if self
+            .timeout_fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.is_drained())
+        {
+            Ok(())
+        } else {
+            Err("test has not proved its job empty".into())
+        }
     }
 
     fn after_reap(&mut self) -> Result<SessionCleanupOutcome, CleanupStage> {
@@ -383,12 +398,15 @@ fn live_close(suppress_accounting: bool) {
         .unwrap();
     let trace = Arc::new(Mutex::new(Vec::new()));
     LIVE_TRACE.set(Some(Arc::clone(&trace)));
+    let timeout_fixture = suppress_accounting.then(|| Arc::new(LiveTimeoutFixture::default()));
+    LIVE_TIMEOUT_FIXTURE.set(timeout_fixture.clone());
     let cleanup = Box::new(DurableCleanup {
         root: reservation.profile.path().parent().unwrap().to_owned(),
         claim: reservation.claim.clone(),
         journal: Arc::clone(&journal),
         trace: Arc::clone(&trace),
         terminal: None,
+        timeout_fixture: timeout_fixture.clone(),
     });
     let live = if suppress_accounting {
         without_accounting(|| ProductionLaunchService::live_session(ready, cleanup))
@@ -413,7 +431,7 @@ fn live_close(suppress_accounting: bool) {
     let started = Instant::now();
     let result = planes.sessions.close(PROJECT, &id, &config);
     assert!(started.elapsed() < WAIT);
-    if suppress_accounting {
+    if let Some(timeout_fixture) = &timeout_fixture {
         assert_eq!(result["outcome"], "cleanup_failure", "{result}");
         assert_eq!(result["stage"], "reap");
         let status = planes.sessions.status(PROJECT, &TestClock, UNIX_EPOCH);
@@ -421,6 +439,17 @@ fn live_close(suppress_accounting: bool) {
         assert_eq!(status["stage"], "reap");
         assert!(!trace.lock().unwrap().contains(&"custody settled"));
         assert_pending(&home.0, &reservation);
+
+        timeout_fixture
+            .terminate_and_drain()
+            .expect("drain the retained test job");
+        let retry = planes.sessions.close(PROJECT, &id, &config);
+        assert_eq!(retry["outcome"], "closed", "{retry}");
+        assert!(trace.lock().unwrap().ends_with(&[
+            "job zero active",
+            "connection dropped",
+            "custody settled"
+        ]));
     } else {
         assert_eq!(result["outcome"], "closed", "{result}");
         assert_eq!(
@@ -434,13 +463,17 @@ fn live_close(suppress_accounting: bool) {
                 "custody settled"
             ]
         );
-        let audit = open_journal(&home.0).read_attempt(1).unwrap();
-        assert_eq!(audit.terminal_kind, Some(TerminalKind::FinalizedCommitted));
-        assert!(reservation
-            .locks
-            .verify_exact_holder(&reservation.claim)
-            .is_err());
     }
+    let audit = open_journal(&home.0).read_attempt(1).unwrap();
+    assert_eq!(audit.terminal_kind, Some(TerminalKind::FinalizedCommitted));
+    assert!(reservation
+        .locks
+        .verify_exact_holder(&reservation.claim)
+        .is_err());
+    let scratch = home.0.clone();
+    drop((planes, service, reservation, journal, timeout_fixture));
+    drop(home);
+    assert!(!scratch.exists(), "test home was not removed");
 }
 
 #[test]
