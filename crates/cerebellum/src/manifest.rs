@@ -494,6 +494,8 @@ fn build_with_browser_config_and_provenance(
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_string(),
+                #[cfg(any(unix, all(windows, feature = "windows-browser-release")))]
+                "doctor/v1".to_owned(),
             ]
             .into_iter()
             .chain(crate::ability::manifest_capabilities())
@@ -966,6 +968,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn doctor_capability_matches_the_offline_entry_gate() {
+        let capabilities = build("cerebellum").capabilities.unwrap();
+        assert_eq!(
+            capabilities
+                .provides
+                .iter()
+                .filter(|name| *name == "doctor/v1")
+                .count(),
+            usize::from(cfg!(any(
+                unix,
+                all(windows, feature = "windows-browser-release")
+            )))
+        );
+    }
 
     #[test]
     fn browser_controls_follow_configuration_presence() {

@@ -76,7 +76,7 @@ impl LaunchState {
         #[cfg(test)]
         super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
         let (profile_root, lifecycle) = open_profile_root(home)?;
-        let journal_dir = home.join("cortexkit").join("cerebellum").join("journal");
+        let journal_dir = data_root::launch_journal_dir(home);
         let writer = DurableWriter {
             journal_dir: HeldManagedRoot::open_windows(&journal_dir, true)
                 .map_err(|_| Failure::JournalOpen)?,

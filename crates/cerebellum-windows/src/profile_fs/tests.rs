@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::os::windows::fs::{symlink_dir, OpenOptionsExt};
+use std::os::windows::fs::{symlink_dir, symlink_file, OpenOptionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Security::{
     Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo},
@@ -34,6 +34,34 @@ fn open_root(path: &Path, create: bool) -> Result<HeldRoot, OpenError> {
             Err(OpenError::Unstable)
         }
     })
+}
+
+#[test]
+fn windows_bounded_reader_never_follows_file_or_directory_links() {
+    let scratch = Scratch::new();
+    let root = scratch.0.canonicalize().unwrap();
+    let original = root.join("original");
+    fs::create_dir(&original).unwrap();
+    let file = original.join("file");
+    fs::write(&file, b"1234").unwrap();
+    assert_eq!(read_bounded_no_follow(&file, 4).unwrap(), b"1234");
+    assert_eq!(
+        read_bounded_no_follow(&file, 3).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_bounded_no_follow(&root.join("absent/file"), 4)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let file_link = root.join("file-link");
+    symlink_file(&file, &file_link).unwrap();
+    assert!(read_bounded_no_follow(&file_link, 4).is_err());
+    let dir_link = root.join("dir-link");
+    symlink_dir(&original, &dir_link).unwrap();
+    assert!(read_bounded_no_follow(&dir_link.join("file"), 4).is_err());
 }
 
 fn security_text(path: &Path) -> String {

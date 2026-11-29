@@ -579,6 +579,11 @@ where
         self.state.next_sequence
     }
 
+    /// Visit existing reservations without walking historical sequence gaps.
+    pub fn active_reservation_sequences(&self) -> impl Iterator<Item = u64> + '_ {
+        self.state.reservations.keys().copied()
+    }
+
     pub fn retained_bytes(&self) -> u64 {
         retained_bytes(&self.state)
     }

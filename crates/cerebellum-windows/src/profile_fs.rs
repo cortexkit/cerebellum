@@ -5,7 +5,7 @@ use crate::{current_process_token_user_sid, file_identity, FileIdentity};
 use std::cmp::Ordering;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::{
     ffi::OsStrExt,
     fs::MetadataExt,
@@ -16,8 +16,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
     Storage::FileSystem::{
-        NtCreateFile, NtQueryVolumeInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, NtQueryVolumeInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     },
 };
 use windows_sys::Win32::{
@@ -61,6 +61,45 @@ impl From<io::Error> for OpenError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+/// Read an existing file without following a reparse point in any component.
+pub fn read_bounded_no_follow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let requested = checked_path_forms(path.as_os_str()).map_err(|_| invalid())?;
+    let path = Path::new(requested.stored());
+    let root = HeldRoot::open(
+        path.parent().ok_or_else(invalid)?,
+        false,
+        |expected, actual| {
+            same_path(expected, actual)
+                .then_some(())
+                .ok_or(OpenError::Unstable)
+        },
+    )
+    .map_err(|error| match error {
+        OpenError::Io(error) => error,
+        _ => invalid(),
+    })?;
+    let file = open_relative(
+        root.file(),
+        path.file_name().ok_or_else(invalid)?,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        // Let a writer atomically replace the name, but not write into our snapshot.
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+        None,
+    )?;
+    if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file.metadata()?.len() > limit {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

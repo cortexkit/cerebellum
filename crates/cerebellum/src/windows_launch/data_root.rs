@@ -3,6 +3,11 @@
 use crate::profile::{HeldManagedRoot, ProfileLifecycle, RegistryConfig, RegistryError};
 use std::path::Path;
 
+#[cfg(feature = "windows-browser-release")]
+pub(crate) fn launch_journal_dir(home: &Path) -> std::path::PathBuf {
+    home.join("cortexkit").join("cerebellum").join("journal")
+}
+
 #[derive(Debug)]
 pub enum DataRootError {
     MissingDataHome,

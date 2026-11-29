@@ -104,7 +104,7 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum-manifest"]))
         // `ck-cerebellum doctor` reads files and prints a document; it never
         // launches a browser.
-        || (path == "cerebellum/tests/doctor.rs"
+        || (matches!(path, "cerebellum/tests/doctor.rs" | "cerebellum/tests/doctor_windows.rs")
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum-doctor"]))
         // The managed-settings cases relaunch a ckdev- copy of the calling
         // test binary in a fenced process, never a browser.
@@ -125,7 +125,8 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
         // never an arbitrary binary or browser.
         || (matches!(path,
                 "cerebellum/src/computer_capability/operator_confirm_tests.rs"
-                | "cerebellum/src/windows_launch/launcher/tests/teardown.rs")
+                | "cerebellum/src/windows_launch/launcher/tests/teardown.rs"
+                | "cerebellum/tests/doctor_windows.rs")
             && expression.starts_with(&[
                 "cortexkit_test_support", "::", "ckdev_binary", "(",
                 "std", "::", "env", "::", "current_exe", "(", ")",

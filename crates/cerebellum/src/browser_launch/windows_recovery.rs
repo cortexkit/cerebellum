@@ -154,7 +154,12 @@ fn active_attempts<S: JournalStorage>(
     journal: &DurableLaunchJournal<S>,
 ) -> Result<Vec<Attempt>, Failure> {
     let mut attempts = Vec::new();
-    for sequence in 1..journal.core.next_sequence() {
+    let retained = 1..journal.core.next_sequence();
+    for sequence in journal
+        .core
+        .active_reservation_sequences()
+        .filter(|sequence| retained.contains(sequence))
+    {
         let Some(classification) = journal.core.classify(sequence) else {
             continue;
         };
@@ -165,6 +170,15 @@ fn active_attempts<S: JournalStorage>(
         attempts.push(read_attempt(sequence, classification, &audit)?);
     }
     Ok(attempts)
+}
+
+#[cfg(feature = "windows-browser-release")]
+pub(crate) fn active_supervisors<S: JournalStorage>(
+    journal: &DurableLaunchJournal<S>,
+) -> Result<impl Iterator<Item = SupervisorGeneration>, Failure> {
+    Ok(active_attempts(journal)?
+        .into_iter()
+        .map(|attempt| attempt.holder))
 }
 
 #[cfg(feature = "windows-browser-release")]
