@@ -3,13 +3,19 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::SocketAddr;
 use std::time::Instant;
 
 use serde::Serialize;
+use tokio::net::UnixStream;
+use zbus::address::transport::UnixSocket;
+use zbus::address::Transport;
 use zbus::proxy::{CacheProperties, MethodFlags};
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant, Proxy};
 
-use crate::session::AccessibilityBus;
+use crate::{identity::process_image_generation, session::AccessibilityBus};
 
 const DBUS: &str = "org.freedesktop.DBus";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -73,16 +79,18 @@ pub fn bounded<T>(
 }
 
 #[derive(Clone, Debug)]
-pub struct Bus(Connection);
+pub struct Bus(Connection, DaemonPeer);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonPeer {
+    pub pid: u32,
+    pub uid: u32,
+    pub generation: String,
+}
 
 impl Bus {
     pub async fn identify(address: &str) -> Result<AccessibilityBus, Error> {
-        let bus = Self(
-            Builder::address(address)
-                .build()
-                .await
-                .map_err(|_| Error::Unreadable)?,
-        );
+        let bus = Self::open(address).await?;
         let id: String = bus.daemon("GetId", &()).await?;
         if id.is_empty() {
             return Err(Error::Unreadable);
@@ -90,17 +98,64 @@ impl Bus {
         Ok(AccessibilityBus {
             address: address.to_owned(),
             id,
+            daemon: bus.1,
         })
     }
 
     pub async fn connect(selected: &AccessibilityBus) -> Result<Self, Error> {
-        let connection = Builder::address(selected.address.as_str())
+        let bus = Self::open(&selected.address).await?;
+        if bus.1 != selected.daemon {
+            return Err(Error::Stale);
+        }
+        bus.check_id(&selected.id).await?;
+        Ok(bus)
+    }
+
+    async fn open(address: &str) -> Result<Self, Error> {
+        let address: zbus::Address = address.parse().map_err(|_| Error::Unreadable)?;
+        let Transport::Unix(unix) = address.transport() else {
+            return Err(Error::Unreadable);
+        };
+        let socket = match unix.path() {
+            UnixSocket::File(path) => SocketAddr::from_pathname(path),
+            UnixSocket::Abstract(name) => SocketAddr::from_abstract_name(name.as_bytes()),
+            _ => return Err(Error::Unreadable),
+        }
+        .map_err(|_| Error::Unreadable)?;
+        let stream = UnixStream::connect_addr(&socket.into())
+            .await
+            .map_err(|_| Error::Unreadable)?;
+        // SO_PEERCRED must describe the stream that will carry GetConnectionCredentials.
+        let credentials = stream.peer_cred().map_err(|_| Error::Unreadable)?;
+        let pid = credentials
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .ok_or(Error::Unreadable)?;
+        let peer = DaemonPeer {
+            pid,
+            uid: credentials.uid(),
+            generation: process_image_generation(pid).map_err(|_| Error::Unreadable)?,
+        };
+        let connection = Builder::unix_stream(stream.into_std().map_err(|_| Error::Unreadable)?)
             .build()
             .await
             .map_err(|_| Error::Unreadable)?;
-        let result = Self(connection);
-        result.check_id(&selected.id).await?;
-        Ok(result)
+        if address
+            .guid()
+            .is_some_and(|expected| expected != connection.server_guid().inner())
+        {
+            return Err(Error::Stale);
+        }
+        Ok(Self(connection, peer))
+    }
+
+    pub fn daemon_peer(&self) -> &DaemonPeer {
+        &self.1
+    }
+
+    pub fn read_daemon_generation(&self) -> Result<String, Error> {
+        process_image_generation(self.1.pid).map_err(|_| Error::Unreadable)
     }
 
     pub async fn check_id(&self, expected: &str) -> Result<(), Error> {
@@ -338,5 +393,23 @@ impl Bus {
     pub async fn set_text(&self, object: &Object, text: &str) -> Result<bool, Error> {
         self.object(object, EDITABLE, "SetTextContents", &(text,))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tcp_atspi_address_is_refused_before_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!(
+            "tcp:host=127.0.0.1,port={}",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::select! {
+            result = Bus::identify(&addr) => assert_eq!(result, Err(Error::Unreadable)),
+            accepted = listener.accept() => panic!("unexpected TCP connection: {accepted:?}"),
+        }
     }
 }

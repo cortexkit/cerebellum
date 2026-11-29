@@ -25,6 +25,7 @@ pub type Environment = BTreeMap<String, String>;
 pub struct AccessibilityBus {
     pub address: String,
     pub id: String,
+    pub daemon: crate::atspi::DaemonPeer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,14 +347,9 @@ async fn accessibility_bus(
         .await
         .map_err(|_| NoSupportedSession)?
     };
-    let bus = connect(&address).await.map_err(|_| NoSupportedSession)?;
-    let id: String = call(&bus, DBUS, DBUS_PATH, DBUS, "GetId", &())
+    crate::atspi::Bus::identify(&address)
         .await
-        .map_err(|_| NoSupportedSession)?;
-    if id.is_empty() {
-        return Err(NoSupportedSession);
-    }
-    Ok(AccessibilityBus { address, id })
+        .map_err(|_| NoSupportedSession)
 }
 
 #[cfg(test)]

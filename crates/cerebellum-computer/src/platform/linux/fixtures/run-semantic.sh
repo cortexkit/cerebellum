@@ -88,9 +88,13 @@ for kind in x11 wayland; do
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$dir/user-bus"
     export AT_SPI_BUS_ADDRESS="unix:path=$dir/a11y-bus"
     start "$dir/user-bus.log" dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS"
-    start "$dir/a11y-bus.log" dbus-daemon --session --nofork --address="$AT_SPI_BUS_ADDRESS"
+    start "$dir/a11y-bus.log" dbus-daemon --session --nofork --print-pid=1 --address="$AT_SPI_BUS_ADDRESS"
     await test -S "$dir/user-bus"
     await test -S "$dir/a11y-bus"
+    await test -s "$dir/a11y-bus.log"
+    IFS= read -r daemon_pid < "$dir/a11y-bus.log"
+    [[ $daemon_pid =~ ^[0-9]+$ ]]
+    export CK_SEMANTIC_DAEMON_PID=$daemon_pid
     unset DISPLAY WAYLAND_DISPLAY
     start "$dir/xvfb.log" bash -c 'exec Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$1"' _ "$dir/display"
     await test -s "$dir/display"
