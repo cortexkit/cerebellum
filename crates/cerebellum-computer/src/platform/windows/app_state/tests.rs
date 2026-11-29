@@ -2,6 +2,56 @@ use super::*;
 use crate::app_state::render::is_session_ending_title_for;
 
 #[test]
+fn windows_running_instances_refuse_a_blocked_sibling_of_the_same_principal() {
+    use crate::platform::windows::identity::RunningIdentity;
+
+    let live = LiveIdentity {
+        principal: Principal::Signed {
+            root: [0; 32],
+            cn: "Fixture".into(),
+            organization: String::new(),
+            program: "fixture.exe".into(),
+        },
+        image_path: r"C:\Fixture\fixture.exe".into(),
+        image_name: "fixture.exe".into(),
+        original_filename: None,
+        display_name: "Fixture".into(),
+        generation: 10,
+    };
+    let blocked = |app: &LiveIdentity| app.image_name == "Alfonso.exe";
+    let reading = |pid, identity| RunningIdentity {
+        pid,
+        identity,
+        window_count: 1,
+    };
+    let allowed = IdentityInventory {
+        apps: vec![reading(1, live.clone())],
+        ..Default::default()
+    };
+    let principal = live.principal.clone();
+    assert_eq!(
+        instances_for_principal(allowed, &principal, blocked)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut sibling = live.clone();
+    sibling.image_name = "Alfonso.exe".into();
+    let colliding = IdentityInventory {
+        apps: vec![reading(1, live), reading(2, sibling)],
+        ..Default::default()
+    };
+    assert!(
+        matches!(
+            instances_for_principal(colliding, &principal, blocked),
+            Err(AppStateReadError::Unreadable)
+        ),
+        "blocked instance made another instance appear unique"
+    );
+}
+
+#[test]
 fn native_client_initializes_on_a_windowless_mta() {
     assert!(WindowsAppStateSource::client_available());
 }

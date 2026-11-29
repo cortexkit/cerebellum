@@ -953,6 +953,9 @@ impl Default for OpenAppBounds {
 #[derive(Debug, Clone, Copy)]
 pub struct OpenedApp {
     pub pid: u32,
+    /// Generation of the proved window owner, not an unverified launch callback PID.
+    #[cfg(windows)]
+    pub windows_process_generation: Option<u64>,
     pub already_running: bool,
     pub has_window: bool,
     pub frontmost: bool,

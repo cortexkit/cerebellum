@@ -1,5 +1,5 @@
-//! Installed Windows applications and launch admission. The OS seam supplies
-//! shortcut, package, process and window facts; only this module binds them.
+//! Windows launch admission combines shortcut, image and window readings
+//! to select a classic executable and verify the window it opens.
 
 mod inventory;
 mod windows;
@@ -20,7 +20,7 @@ impl LaunchInventory {
         let fresh = self
             .fresh(app.clone(), Instant::now() + IDENTITY_BOUND)
             .ok_or(AppStateReadError::Unreadable)?;
-        let signed = !matches!(fresh.principal, Principal::Unsigned { .. });
+        let signed = matches!(fresh.principal, Principal::Signed { .. });
         Ok(BundleSignature {
             signed,
             ad_hoc: false,

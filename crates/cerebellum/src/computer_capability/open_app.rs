@@ -77,17 +77,15 @@ where
                 .await
                 .unwrap_or_default();
         let source = self.app_state_source.clone();
-        let apps = listed.apps.clone();
+        let inventory = listed.clone();
         let target = request.target.clone();
-        let resolved = tokio::task::spawn_blocking(move || resolve_installed(&target, &apps, &*source))
+        let resolved = tokio::task::spawn_blocking(move || resolve_installed(&target, &inventory, &*source))
             .await
             .unwrap_or_else(|_| Err(json!({"outcome":"launch_failed", "remedy":"Application inventory could not be checked; retry list_apps before opening the app"})));
         let mut reply = self
             .serve_installed_open_app(&request, &listed, resolved, context)
             .await;
-        // Unreadable bundles elsewhere do not invalidate a found target: its
-        // bytes still need a signer-bound grant naming that application. Disclose
-        // the inventory limit on both launches and inventory-backed refusals.
+        // Disclose the inventory limit on both launches and inventory-backed refusals.
         reply["installed_list"] = json!(if listed.complete {
             "complete"
         } else {
@@ -283,7 +281,9 @@ where
                 windows::foreground_change(
                     before,
                     restore_admitted,
-                    opened.as_ref().ok().map(|app| app.pid),
+                    opened.as_ref().ok().and_then(|app| {
+                        app.windows_process_generation.map(|start| (app.pid, start))
+                    }),
                     &launching.bundle_identity,
                     launch_work.deadline(),
                 )
@@ -513,16 +513,28 @@ pub(super) struct ResolvedInstalled {
     pub running: Option<ProcessGrant>,
 }
 
+fn no_installed_app(wanted: &str) -> Value {
+    json!({"outcome":"no_installed_app_named", "target":wanted, "remedy":"list_apps shows installed applications; use an exact name or app identity (a bundle id on macOS)"})
+}
+
 pub(super) fn resolve_installed(
     target: &str,
-    apps: &[InstalledApp],
+    listed: &InstalledApps,
     source: &dyn AppStateSource,
 ) -> Result<ResolvedInstalled, Value> {
-    #[cfg(windows)]
-    if apps.iter().any(|app| app.windows_entry.is_some()) {
-        return windows::resolve(target, apps, source);
-    }
     let wanted = target.trim();
+    let apps = listed.apps.as_slice();
+    #[cfg(windows)]
+    let apps = {
+        if !listed.complete {
+            return Err(no_installed_app(wanted));
+        }
+        let apps = windows::without_packages(apps);
+        if apps.iter().any(|app| app.windows_entry.is_some()) {
+            return windows::resolve(target, &apps, source);
+        }
+        apps
+    };
     let by_id: Vec<_> = apps
         .iter()
         .filter(|app| app.bundle_identity.eq_ignore_ascii_case(wanted))
@@ -539,9 +551,7 @@ pub(super) fn resolve_installed(
             app: (*app).clone(),
             running: None,
         }),
-        [] => Err(
-            json!({"outcome":"no_installed_app_named", "target":wanted, "remedy":"list_apps shows installed applications; use an exact name or app identity (a bundle id on macOS)"}),
-        ),
+        [] => Err(no_installed_app(wanted)),
         _ => {
             let same_bundle = matches.iter().all(|app| {
                 app.bundle_identity

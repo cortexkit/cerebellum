@@ -922,6 +922,8 @@ impl Desk {
             url_schemes_after_read: None,
             opened_urls: Vec::new(),
             opened: cerebellum_computer::app_state::source::OpenedApp {
+                #[cfg(windows)]
+                windows_process_generation: None,
                 pid: grant().pid,
                 already_running: false,
                 has_window: true,
@@ -1499,6 +1501,8 @@ impl AppStateSource for Desk {
         }
         state.observed_processes.push(process.clone());
         Ok(cerebellum_computer::app_state::source::OpenedApp {
+            #[cfg(windows)]
+            windows_process_generation: None,
             pid: process.pid,
             already_running: true,
             ..state.opened

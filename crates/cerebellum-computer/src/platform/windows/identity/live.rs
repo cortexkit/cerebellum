@@ -345,12 +345,6 @@ pub(in crate::platform::windows) fn installed_file_principal(
     Ok((principal, image.version.original_filename))
 }
 
-pub(in crate::platform::windows) fn installed_original_filename(
-    file: &LockedImageFile,
-) -> Result<Option<String>, IdentityError> {
-    Ok(read_image(file)?.version.original_filename)
-}
-
 fn image_name(path: &Path) -> Result<String, IdentityError> {
     path.file_name()
         .and_then(|name| name.to_str())

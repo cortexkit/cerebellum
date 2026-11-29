@@ -4,13 +4,12 @@ use super::super::{
         frame_proof, frame_target_pid, retained_identity, LiveIdentity, Principal, IDENTITY_BOUND,
     },
 };
-use super::inventory::{Fresh, InstallKind, LaunchInventory};
+use super::inventory::{Fresh, LaunchInventory};
 use crate::app_state::source::{InstalledApp, OpenAppBounds, OpenAppError, OpenedApp};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
-    activate_application, desktop_window_numbers, file_identity, process_parents,
-    retain_image_process, suspended_process, window_identity_facts, ImageMappingReading,
-    RetainedProcessHandle,
+    desktop_window_numbers, file_identity, process_parents, retain_image_process,
+    suspended_process, window_identity_facts, ImageMappingReading, RetainedProcessHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -38,52 +37,36 @@ fn may_target(process: &RetainedProcessHandle) -> bool {
         .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
 }
 
-fn start(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, OpenAppError> {
+fn dispatch<T>(
+    principal: &Principal,
+    start_classic: impl FnOnce() -> Result<T, OpenAppError>,
+) -> Result<T, OpenAppError> {
+    if !matches!(principal, Principal::Signed { .. }) {
+        return Err(OpenAppError::Failed);
+    }
+    start_classic()
+}
+
+fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, OpenAppError> {
     if !may_start() {
         return Err(OpenAppError::Failed);
     }
     if Instant::now() >= end {
         return Err(OpenAppError::TimedOut);
     }
-    match &fresh.kind {
-        InstallKind::Shortcut => {
-            let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
-            let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
-            if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
-            {
-                return Err(OpenAppError::IdentityMismatch);
-            }
-            if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
-                return Err(OpenAppError::Failed);
-            }
-            if Instant::now() >= end {
-                return Err(OpenAppError::TimedOut);
-            }
-            child.resume().map_err(launch_error)
-        }
-        InstallKind::Package {
-            registration,
-            application,
-        } => {
-            let pid = activate_application(&application.aumid).map_err(launch_error)?;
-            let process = retain_image_process(pid).map_err(|_| OpenAppError::IdentityMismatch)?;
-            if !package_matches(&process, &registration.full_name, &application.aumid)
-                || !may_target(&process)
-            {
-                return Err(OpenAppError::IdentityMismatch);
-            }
-            Ok(process)
-        }
+    let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
+    let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
+    if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
+    {
+        return Err(OpenAppError::IdentityMismatch);
     }
-}
-
-fn package_matches(process: &RetainedProcessHandle, full_name: &str, aumid: &str) -> bool {
-    process
-        .package_full_name()
-        .is_ok_and(|value| value.as_deref() == Some(full_name))
-        && process
-            .package_fields()
-            .is_ok_and(|value| value.is_some_and(|package| package.aumid == aumid))
+    if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
+        return Err(OpenAppError::Failed);
+    }
+    if Instant::now() >= end {
+        return Err(OpenAppError::TimedOut);
+    }
+    child.resume().map_err(launch_error)
 }
 
 pub(in crate::platform::windows) fn open(
@@ -101,14 +84,11 @@ pub(in crate::platform::windows) fn open(
     let fresh = inventory
         .fresh(app.clone(), process_end.min(began + IDENTITY_BOUND))
         .ok_or(OpenAppError::Failed)?;
-    if matches!(fresh.principal, Principal::Unsigned { .. }) {
-        return Err(OpenAppError::Failed);
-    }
     let previous: HashSet<_> = desktop_window_numbers()
         .map_err(launch_error)?
         .into_iter()
         .collect();
-    let launched = start(&fresh, process_end)?;
+    let launched = dispatch(&fresh.principal, || start_shortcut(&fresh, process_end))?;
     if Instant::now() >= process_end {
         return Err(OpenAppError::TimedOut);
     }
@@ -121,15 +101,17 @@ pub(in crate::platform::windows) fn open(
         frontmost: false,
         process_started_ms: (started - began).as_millis() as u64,
         first_window_ms: None,
+        windows_process_generation: None,
     };
     while Instant::now() < end && is_default_desktop() {
-        if let Some((owner, number)) =
+        if let Some((owner, number, generation)) =
             launched_window(&fresh, &launched, &previous, app_blocked, end)
         {
             opened.pid = owner.pid();
             opened.has_window = true;
             opened.frontmost = super::foreground_window() == Some(number);
             opened.first_window_ms = Some(began.elapsed().as_millis() as u64);
+            opened.windows_process_generation = Some(generation);
             return Ok(opened);
         }
         std::thread::sleep(POLL.min(end.saturating_duration_since(Instant::now())));
@@ -143,11 +125,8 @@ fn launched_window(
     previous: &HashSet<u32>,
     app_blocked: fn(&LiveIdentity) -> bool,
     end: Instant,
-) -> Option<(RetainedProcessHandle, u32)> {
-    let parents: HashMap<_, _> = match fresh.kind {
-        InstallKind::Shortcut => process_parents().ok()?.into_iter().collect(),
-        _ => HashMap::new(),
-    };
+) -> Option<(RetainedProcessHandle, u32, u64)> {
+    let parents: HashMap<_, _> = process_parents().ok()?.into_iter().collect();
     for number in desktop_window_numbers().ok()? {
         if Instant::now() >= end {
             break;
@@ -156,26 +135,13 @@ fn launched_window(
             let facts = window_identity_facts(number).ok()?;
             eligible_state(&facts).ok()??;
             let pid = frame_target_pid(&facts).ok()?;
-            // Only the activation service attests that it returned a running
-            // single-instance app. A Win32 stub's exit alone is not a handoff proof.
-            if previous.contains(&number)
-                && !(matches!(fresh.kind, InstallKind::Package { .. }) && pid == launched.pid())
-            {
+            // A Win32 stub's exit alone is not proof of a handoff to an existing window.
+            if previous.contains(&number) {
                 return None;
             }
             let owner = retain_image_process(pid).ok()?;
-            if !may_target(&owner) {
+            if !may_target(&owner) || !descendant(&owner, launched, &parents) {
                 return None;
-            }
-            match &fresh.kind {
-                InstallKind::Shortcut if !descendant(&owner, launched, &parents) => return None,
-                InstallKind::Package {
-                    registration,
-                    application,
-                } if !package_matches(&owner, &registration.full_name, &application.aumid) => {
-                    return None
-                }
-                _ => (),
             }
             let proof = frame_proof(&owner, pid, number).ok()??;
             let (owner, identity) =
@@ -191,7 +157,7 @@ fn launched_window(
             (is_default_desktop()
                 && may_target(&owner)
                 && frame_proof(&owner, pid, number).ok()?? == proof)
-                .then_some((owner, number))
+                .then_some((owner, number, identity.generation))
         })();
         if observed.is_some() {
             return observed;
@@ -270,6 +236,7 @@ pub(in crate::platform::windows) fn observe_running(
         frontmost: false,
         process_started_ms: 0,
         first_window_ms: None,
+        windows_process_generation: None,
     };
     let foreground = super::foreground_window();
     for number in desktop_window_numbers().map_err(launch_error)? {
@@ -281,6 +248,7 @@ pub(in crate::platform::windows) fn observe_running(
             && frame_proof(&owner, grant.pid, number).is_ok_and(|proof| proof.is_some())
         {
             opened.has_window = true;
+            opened.windows_process_generation = Some(live.generation);
             opened.frontmost |= foreground == Some(number);
         }
     }
@@ -288,4 +256,30 @@ pub(in crate::platform::windows) fn observe_running(
         return Err(OpenAppError::RunningChanged);
     }
     Ok(opened)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_launch_dispatch_refuses_packaged_principal_before_start() {
+        let package = Principal::Packaged {
+            family: "Fixture_publisher".into(),
+            application: "App".into(),
+        };
+        assert_eq!(
+            dispatch(&package, || panic!(
+                "packaged launch reached the start callback"
+            )),
+            Err::<(), _>(OpenAppError::Failed),
+        );
+        let classic = Principal::Signed {
+            root: [0; 32],
+            cn: "Fixture publisher".into(),
+            organization: String::new(),
+            program: "fixture.exe".into(),
+        };
+        assert_eq!(dispatch(&classic, || Ok(42)), Ok(42));
+    }
 }

@@ -1,4 +1,4 @@
-use super::acl_fixture::{set_acl, READ_EXECUTE};
+use super::acl_fixture::{set_acl, set_sddl, READ_EXECUTE};
 use super::*;
 use crate::pe_product::tests::fixture_versioned_image;
 use std::fs::{self, OpenOptions};
@@ -8,6 +8,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
+
+#[test]
+fn windows_namespace_withholds_on_nonempty_resource_policy() {
+    use super::acl_fixture::fixture_descriptor;
+
+    let empty = fixture_descriptor("D:(A;;FA;;;WD)").unwrap();
+    require_no_resource_policy(&empty).unwrap();
+    // A synthetic nonempty SACL tests the projected policy descriptor without
+    // changing the host's central policy or needing security privilege.
+    let nonempty = fixture_descriptor("D:(A;;FA;;;WD)S:(AU;SA;0x2;;;WD)").unwrap();
+    assert!(
+        require_no_resource_policy(&nonempty).is_err(),
+        "nonempty policy descriptor was admitted"
+    );
+}
 
 const APPLICATION: &str = "Application";
 const IMAGE: &str = r"Application\chrome.exe";
@@ -64,12 +79,16 @@ impl Fixture {
     }
 
     fn set(&self, relative: &str, rights: u32) {
-        let (_, handle) = self
+        set_acl(self.acl_handle(relative), &self.user, rights).unwrap();
+    }
+
+    fn acl_handle(&self, relative: &str) -> &File {
+        &self
             .acl_handles
             .iter()
             .find(|(path, _)| path == Path::new(relative))
-            .unwrap();
-        set_acl(handle, &self.user, rights).unwrap();
+            .unwrap()
+            .1
     }
 
     fn file(&mut self, relative: &str) {
@@ -92,6 +111,141 @@ impl Fixture {
         let image = HeldExecutable::open(&self.root.join(IMAGE)).unwrap();
         inspect_install(&image)
     }
+}
+
+#[test]
+fn windows_namespace_access_check_matches_native_file_and_directory_opens() {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+
+    struct Impersonating;
+    impl Drop for Impersonating {
+        fn drop(&mut self) {
+            // Reverting only changes the current test thread's security context.
+            assert_ne!(unsafe { RevertToSelf() }, 0);
+        }
+    }
+
+    let fixture = Fixture::with_version_dir(false);
+    let user = &fixture.user;
+    let token = impersonation_token().unwrap();
+    let compare = |case: &str, relative: &str, right, token: &OwnedHandle, expected| {
+        let path = fixture.root.join(relative);
+        let directory = path.is_dir();
+        let read = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .unwrap();
+        let predicted = namespace_access_check(token, &read, right).unwrap();
+        let actual = {
+            // Use the same subject as AccessCheck for one independent open.
+            assert_ne!(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) }, 0);
+            let _impersonating = Impersonating;
+            let mut options = OpenOptions::new();
+            options.access_mode(right).share_mode(SHARE_ALL);
+            if directory {
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+            match options.open(&path) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED as i32),
+                        "{case}: {error}"
+                    );
+                    false
+                }
+            }
+        };
+        assert_eq!(actual, expected, "unexpected real-open fixture: {case}");
+        assert_eq!(predicted, actual, "AccessCheck differs from open: {case}");
+    };
+    let set = |relative, sddl: &str| set_sddl(fixture.acl_handle(relative), sddl).unwrap();
+
+    set(APPLICATION, &format!("D:P(A;;FA;;;{user})(A;OICIIO;0x{READ_EXECUTE:x};;;{user})(A;CIIO;0x4;;;{user})(A;OIIO;0x{FILE_GENERIC_WRITE:x};;;CO)"));
+    // Create the file after setting the parent ACL so the kernel supplies the inherited ACEs.
+    let inherited = r"Application\inherited.txt";
+    let inherited_dir = r"Application\inherited-dir";
+    File::create(fixture.root.join(inherited)).unwrap();
+    fs::create_dir(fixture.root.join(inherited_dir)).unwrap();
+    compare(
+        "inherited file grant",
+        inherited,
+        FILE_READ_ATTRIBUTES,
+        &token,
+        true,
+    );
+    compare(
+        "inherited directory grant",
+        inherited_dir,
+        FILE_ADD_SUBDIRECTORY,
+        &token,
+        true,
+    );
+    compare(
+        "CREATOR OWNER substitution",
+        inherited,
+        FILE_WRITE_DATA,
+        &token,
+        true,
+    );
+
+    set(
+        IMAGE,
+        &format!("D:P(D;;0x2;;;AU)(A;;0x{READ_EXECUTE:x};;;{user})(A;;0x2;;;{user})"),
+    );
+    compare("deny before allow", IMAGE, FILE_WRITE_DATA, &token, false);
+    set(
+        IMAGE,
+        &format!("D:P(A;;0x{READ_EXECUTE:x};;;{user})(A;;0x2;;;{user})(D;;0x2;;;AU)"),
+    );
+    compare("allow before deny", IMAGE, FILE_WRITE_DATA, &token, true);
+
+    set(IMAGE, &format!("D:P(A;;0x{READ_EXECUTE:x};;;{user})"));
+    compare("owner implicit WRITE_DAC", IMAGE, WRITE_DAC, &token, true);
+    fixture.set(IMAGE, READ_EXECUTE);
+    compare(
+        "OWNER RIGHTS suppresses WRITE_DAC",
+        IMAGE,
+        WRITE_DAC,
+        &token,
+        false,
+    );
+
+    let deny_only = desktop_subject::tests::filter(true, false);
+    fixture.set(IMAGE, READ_EXECUTE | FILE_WRITE_DATA);
+    compare(
+        "user grant survives a deny-only group",
+        IMAGE,
+        FILE_WRITE_DATA,
+        &deny_only,
+        true,
+    );
+    set(
+        IMAGE,
+        &format!("D:P(A;;0x{READ_EXECUTE:x};;;{user})(A;;0x2;;;WD)"),
+    );
+    compare(
+        "deny-only group cannot grant",
+        IMAGE,
+        FILE_WRITE_DATA,
+        &deny_only,
+        false,
+    );
+    set(
+        IMAGE,
+        &format!("D:P(D;;0x2;;;WD)(A;;0x{READ_EXECUTE:x};;;{user})(A;;0x2;;;{user})"),
+    );
+    compare(
+        "deny-only group can deny",
+        IMAGE,
+        FILE_WRITE_DATA,
+        &deny_only,
+        false,
+    );
 }
 
 impl Drop for Fixture {
@@ -235,6 +389,15 @@ fn namespace_fixture() -> Fixture {
 }
 
 fn namespace_fact(fixture: &Fixture, token: &OwnedHandle, executable: bool) -> InstallWritability {
+    namespace_fact_with(fixture, token, executable, inspect_namespace_with)
+}
+
+fn namespace_fact_with(
+    fixture: &Fixture,
+    token: &OwnedHandle,
+    executable: bool,
+    inspect: fn(&OwnedHandle, &[File], &File, bool) -> InstallWritability,
+) -> InstallWritability {
     let open_directory = |component| {
         OpenOptions::new()
             .access_mode(READ_CONTROL)
@@ -245,7 +408,25 @@ fn namespace_fact(fixture: &Fixture, token: &OwnedHandle, executable: bool) -> I
     };
     let ancestors = [open_directory(PATH_ROOT), open_directory(APPLICATION)];
     let leaf = crate::lock_image_file(&fixture.root.join(IMAGE)).unwrap();
-    inspect_namespace_with(token, &ancestors, leaf.read_only_handle(), executable)
+    inspect(token, &ancestors, leaf.read_only_handle(), executable)
+}
+
+#[test]
+fn windows_image_and_catalog_namespace_reject_an_unbound_subject() {
+    let fixture = namespace_fixture();
+    fixture.set(IMAGE, READ_EXECUTE | FILE_WRITE_DATA);
+    let token = desktop_subject::tests::filter(true, false);
+    for executable in [true, false] {
+        assert_eq!(
+            namespace_fact(&fixture, &token, executable),
+            InstallWritability::Writable
+        );
+        assert_eq!(
+            namespace_fact_with(&fixture, &token, executable, inspect_namespace_as_desktop),
+            InstallWritability::Unknown,
+            "namespace rights accepted with an unbound subject"
+        );
+    }
 }
 
 #[test]

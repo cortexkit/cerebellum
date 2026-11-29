@@ -2,6 +2,7 @@ use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
 use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
 use serde_json::json;
+use std::borrow::Cow;
 use std::time::Instant;
 
 pub(super) fn consent_name(app: &InstalledApp) -> String {
@@ -33,13 +34,29 @@ pub(super) fn sample() -> BackgroundForeground {
 pub(super) fn foreground_change(
     before: BackgroundForeground,
     admitted: bool,
-    pid: Option<u32>,
+    process: Option<(u32, u64)>,
     principal: &str,
     deadline: Instant,
 ) -> Option<Fronting> {
     before
-        .after_launch(admitted, pid, principal, deadline)
+        .after_launch(
+            admitted,
+            process,
+            principal,
+            crate::computer_capability::windows_identity::blocked,
+            deadline,
+        )
         .map(Fronting::windows_background)
+}
+
+pub(super) fn without_packages(apps: &[InstalledApp]) -> Cow<'_, [InstalledApp]> {
+    let packaged =
+        |app: &InstalledApp| matches!(app.bundle_identity.parse(), Ok(Principal::Packaged { .. }));
+    if apps.iter().any(packaged) {
+        Cow::Owned(apps.iter().filter(|app| !packaged(app)).cloned().collect())
+    } else {
+        Cow::Borrowed(apps)
+    }
 }
 
 pub(super) fn resolve(

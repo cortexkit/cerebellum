@@ -420,7 +420,7 @@ where
                 tokio::task::spawn_blocking(move || {
                     let _permit = hold;
                     let listed = source.installed_apps(std::time::Duration::from_secs(1));
-                    super::open_app::resolve_installed(&target.target, &listed.apps, &*source)
+                    super::open_app::resolve_installed(&target.target, &listed, &*source)
                         .ok()
                         .map(|resolved| resolved.app.bundle_identity)
                 })
@@ -445,7 +445,7 @@ where
         tokio::task::spawn_blocking(move || {
             let _permit = hold;
             let listed = source.installed_apps(std::time::Duration::from_secs(1));
-            super::open_app::resolve_installed(&target, &listed.apps, &*source)
+            super::open_app::resolve_installed(&target, &listed, &*source)
                 .ok()
                 .map(|resolved| resolved.app.bundle_identity)
         })

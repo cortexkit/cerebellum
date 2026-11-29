@@ -366,6 +366,8 @@ mod computer {
             _: OpenAppBounds,
         ) -> Result<OpenedApp, cerebellum_computer::app_state::source::OpenAppError> {
             Ok(OpenedApp {
+                #[cfg(windows)]
+                windows_process_generation: None,
                 pid: 4300,
                 already_running: false,
                 has_window: true,
