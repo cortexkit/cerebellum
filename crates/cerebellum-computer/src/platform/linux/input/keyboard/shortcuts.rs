@@ -1,8 +1,12 @@
+use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use cerebellum_linux::desktop_entry::{read_system_helper, SystemHelperReading};
 use cerebellum_linux::identity::IdentityReader;
 use cerebellum_linux::session::Environment;
 
@@ -53,12 +57,15 @@ pub fn read_shortcuts(environment: &Environment, identity: Option<&IdentityReade
 
 fn read_gnome(environment: &Environment, identity: &IdentityReader) -> Option<Vec<Binding>> {
     const PROGRAM: &str = "/usr/bin/gsettings";
-    cerebellum_linux::desktop_entry::read_system_helper(identity, Path::new(PROGRAM)).ok()?;
+    let helper = read_system_helper(identity, Path::new(PROGRAM)).ok()?;
+    if !gsettings_readings_match(&helper) {
+        return None;
+    }
     let bus = environment.get("DBUS_SESSION_BUS_ADDRESS")?;
     let mut bindings = Vec::new();
     for (property, reason) in [("screensaver", super::LOCK_REASON), ("logout", "logout")] {
         // No shell, no caller-supplied program or arguments, no autolaunch bus.
-        let mut command = Command::new(PROGRAM);
+        let mut command = pinned_gsettings(&helper.file);
         command
             .env_clear()
             .env("LC_ALL", "C")
@@ -107,6 +114,45 @@ fn read_gnome(environment: &Environment, identity: &IdentityReader) -> Option<Ve
         parse_gnome(&text, reason, &mut bindings)?;
     }
     Some(bindings)
+}
+
+fn gsettings_readings_match(reading: &SystemHelperReading) -> bool {
+    let before = &reading.before;
+    let after = &reading.after;
+    reading
+        .resolved_path
+        .file_name()
+        .is_some_and(|name| name == "gsettings")
+        && !reading.resolved_path.starts_with("/snap")
+        && before.mode() & 0o111 != 0
+        && reading.magic == *b"\x7fELF"
+        && matches!(&reading.package, Ok(Some(package)) if package.expected_checksum == package.observed_checksum
+            && package.subject.split_once(':').is_some_and(|(kind, name)|
+                matches!(kind, "dpkg" | "rpm") && !name.eq_ignore_ascii_case("alfonso")))
+        && (
+            before.dev(),
+            before.ino(),
+            before.size(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) == (
+            after.dev(),
+            after.ino(),
+            after.size(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        )
+}
+
+fn pinned_gsettings(file: &File) -> Command {
+    // The kernel resolves the held descriptor before closing close-on-exec descriptors.
+    let mut command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    command.arg0("gsettings");
+    command
 }
 
 fn parse_gnome(text: &str, reason: &'static str, out: &mut Vec<Binding>) -> Option<()> {
@@ -273,6 +319,96 @@ fn parse_key(key: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsettings_policy_requires_the_expected_native_packaged_helper() {
+        use cerebellum_linux::desktop_entry::PackageReading;
+        use cerebellum_linux::identity::Refusal;
+        let package = |subject: &str, observed_checksum: &str| {
+            Ok(Some(PackageReading {
+                subject: subject.into(),
+                expected_checksum: "recorded".into(),
+                observed_checksum: observed_checksum.into(),
+            }))
+        };
+        let sample = || {
+            let file = File::open("/usr/bin/true").unwrap();
+            SystemHelperReading {
+                before: file.metadata().unwrap(),
+                after: file.metadata().unwrap(),
+                file,
+                resolved_path: PathBuf::from("/usr/bin/gsettings"),
+                magic: *b"\x7fELF",
+                package: package("dpkg:libglib2.0-bin", "recorded"),
+            }
+        };
+        assert!(gsettings_readings_match(&sample()));
+        for reading in [
+            SystemHelperReading {
+                resolved_path: "/usr/bin/alias".into(),
+                ..sample()
+            },
+            SystemHelperReading {
+                resolved_path: "/snap/foo/1/gsettings".into(),
+                ..sample()
+            },
+            SystemHelperReading {
+                magic: *b"#!sh",
+                ..sample()
+            },
+            SystemHelperReading {
+                before: std::fs::metadata("/proc/self/status").unwrap(),
+                ..sample()
+            },
+            SystemHelperReading {
+                package: Ok(None),
+                ..sample()
+            },
+            SystemHelperReading {
+                package: package("sha256:fixture", "recorded"),
+                ..sample()
+            },
+            SystemHelperReading {
+                package: package("rpm:alfonso", "recorded"),
+                ..sample()
+            },
+            SystemHelperReading {
+                package: package("dpkg:libglib2.0-bin", "mismatch"),
+                ..sample()
+            },
+            SystemHelperReading {
+                package: Err(Refusal::PackageChecksumUnavailable),
+                ..sample()
+            },
+            SystemHelperReading {
+                after: std::fs::metadata("/usr/bin/false").unwrap(),
+                ..sample()
+            },
+        ] {
+            assert!(!gsettings_readings_match(&reading));
+        }
+    }
+
+    #[test]
+    fn gsettings_command_runs_the_pinned_elf_after_path_replacement() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Path::new("/tmp").join(format!("ck-gsettings-pin-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let path = scratch.0.join("gsettings");
+        let replacement = scratch.0.join("next");
+        std::fs::copy("/usr/bin/true", &path).unwrap();
+        let pinned = File::open(&path).unwrap();
+        std::fs::copy("/usr/bin/false", &replacement).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(!Command::new(path).status().unwrap().success());
+        assert!(pinned_gsettings(&pinned).status().unwrap().success());
+    }
 
     #[test]
     fn both_desktop_formats_resolve_the_same_rebound_floor() {

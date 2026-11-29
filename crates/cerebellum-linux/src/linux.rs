@@ -122,7 +122,7 @@ pub fn process_generation(pid: u32) -> ProcessGenerationReading {
     )
 }
 
-fn process_generation_from_readings(
+pub(crate) fn process_generation_from_readings(
     boot_id: Result<String, io::Error>,
     stat: impl FnOnce() -> Result<String, io::Error>,
 ) -> ProcessGenerationReading {

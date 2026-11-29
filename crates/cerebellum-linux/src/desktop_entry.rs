@@ -380,10 +380,45 @@ fn snapshot(
     })
 }
 
-/// Read the helper's program identity at the supplied path under the system root.
-pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> Result<Program, LaunchRefusal> {
-    let root = open_path(Path::new("/")).map_err(|_| LaunchRefusal::Unsupported)?;
-    program_at(reader, &root, path)
+pub use super::packages::PackageReading;
+
+pub struct SystemHelperReading {
+    pub file: File,
+    pub resolved_path: PathBuf,
+    pub before: Metadata,
+    pub after: Metadata,
+    pub magic: [u8; 4],
+    pub package: Result<Option<PackageReading>, Refusal>,
+}
+
+/// Read a pinned helper and its package evidence through root-owned system paths.
+/// The caller decides whether these readings identify the helper it can run.
+pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> io::Result<SystemHelperReading> {
+    let root = open_path(Path::new("/"))?;
+    let leaf = walk(&root, path, true)?;
+    let resolved_path = fs::read_link(fd_path(&leaf))?;
+    let mut file = regular_read(&leaf)?;
+    let before = file.metadata()?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    let package = reader
+        .packages
+        .lock()
+        .map_err(|_| AppIdentityUnproven)
+        .and_then(|mut packages| {
+            packages.launch_package_reading(&root, path, &mut file, |file, key, algorithm| {
+                reader.digest(file, key, algorithm)
+            })
+        });
+    let after = file.metadata()?;
+    Ok(SystemHelperReading {
+        file,
+        resolved_path,
+        before,
+        after,
+        magic,
+        package,
+    })
 }
 
 fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {
@@ -579,7 +614,7 @@ mod tests {
         }
         let _cleanup = Cleanup(temp.clone());
         let root = open_path(&temp).unwrap();
-        let reader = IdentityReader::default();
+        let reader = IdentityReader::new().unwrap();
         let flatpak = [
             "/var/lib/flatpak/exports/share",
             "/user/share/flatpak/exports/share",

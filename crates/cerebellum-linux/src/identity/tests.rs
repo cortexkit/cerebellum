@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Scratch(pub(super) PathBuf);
 
+thread_local! {
+    pub(super) static BTRFS_FIXTURE_DEVICE: std::cell::Cell<Option<Device>> = const { std::cell::Cell::new(None) };
+}
+
 impl Scratch {
     pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -27,25 +31,79 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn identity_reader_requires_both_initial_namespace_id_maps() {
+    let initial = b"         0          0 4294967295\n";
+    assert!(IdentityReader::with_id_maps(initial, initial).is_ok());
+    for other in [
+        b"0 1000 1\n".as_slice(),
+        b"0 0 4294967294\n",
+        b"0 0 4294967295\n1 1000 1\n",
+        b"0\n0 4294967295\n",
+        b"",
+    ] {
+        assert!(matches!(
+            IdentityReader::with_id_maps(other, initial),
+            Err(AppIdentityUnproven)
+        ));
+        assert!(matches!(
+            IdentityReader::with_id_maps(initial, other),
+            Err(AppIdentityUnproven)
+        ));
+    }
+}
+
+#[test]
 fn flatpak_markers_refuse_before_the_executable_is_opened() {
     let scratch = Scratch::new();
     let root = scratch.0.join("root");
     fs::create_dir(&root).unwrap();
+    let root_fd = open_path(&root).unwrap();
+    let proc = ProcessDirectory {
+        pid: 1,
+        dir: open_path(&scratch.0).unwrap(),
+    };
     fs::write(scratch.0.join("cgroup"), b"0::/user.slice/ordinary.scope\n").unwrap();
-    assert_eq!(check_flatpak(&scratch.0, &root), Ok(()));
+    assert_eq!(check_flatpak(&proc, &root_fd), Ok(()));
     fs::write(
         root.join(".flatpak-info"),
         b"not trusted, only a refusal marker",
     )
     .unwrap();
-    assert_eq!(check_flatpak(&scratch.0, &root), Err(AppIdentityUnproven));
+    assert_eq!(check_flatpak(&proc, &root_fd), Err(AppIdentityUnproven));
     fs::remove_file(root.join(".flatpak-info")).unwrap();
     fs::write(
         scratch.0.join("cgroup"),
         b"0::/user.slice/app-flatpak-org.example.Fixture.scope\n",
     )
     .unwrap();
-    assert_eq!(check_flatpak(&scratch.0, &root), Err(AppIdentityUnproven));
+    assert_eq!(check_flatpak(&proc, &root_fd), Err(AppIdentityUnproven));
+}
+
+#[test]
+fn flatpak_markers_use_the_same_process_directory_as_generation() {
+    let scratch = Scratch::new();
+    let pid = std::process::id();
+    let slot = scratch.0.join(pid.to_string());
+    fs::create_dir_all(slot.join("root")).unwrap();
+    fs::copy("/proc/self/stat", slot.join("stat")).unwrap();
+    fs::write(
+        slot.join("cgroup"),
+        b"0::/app-flatpak-org.example.Fixture.scope\n",
+    )
+    .unwrap();
+    let proc = ProcessDirectory {
+        pid,
+        dir: open_path(&slot).unwrap(),
+    };
+    let generation = proc.generation().unwrap();
+    fs::rename(&slot, scratch.0.join("previous")).unwrap();
+    fs::create_dir_all(slot.join("root")).unwrap();
+    fs::write(slot.join("cgroup"), b"0::/ordinary.scope\n").unwrap();
+    let root = proc
+        .open_entry(c"root", libc::O_PATH | libc::O_DIRECTORY)
+        .unwrap();
+    assert_eq!(proc.generation(), Ok(generation));
+    assert_eq!(check_flatpak(&proc, &root), Err(AppIdentityUnproven));
 }
 
 #[test]
@@ -53,23 +111,25 @@ fn descriptor_hashes_the_original_file_and_never_rehashes_an_unchanged_key() {
     let scratch = Scratch::new();
     let path = scratch.0.join("fixture");
     fs::write(&path, b"abc").unwrap();
-    let reader = IdentityReader::default();
+    let reader = IdentityReader::new().unwrap();
     let mut first = File::open(&path).unwrap();
     let first_key = image_key(&first.metadata().unwrap());
-    let first_sum = reader
-        .digest(&mut first, first_key, Algorithm::Sha256)
-        .unwrap();
+    let hash = |file: &mut File, image| {
+        reader.digest_with_readings(
+            file,
+            image,
+            Algorithm::Sha256,
+            Some(CacheMountId::Unique(20)),
+            Some(7),
+        )
+    };
+    let first_sum = hash(&mut first, first_key).unwrap();
     assert_eq!(
         first_sum,
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     let mut unchanged = File::open(&path).unwrap();
-    assert_eq!(
-        reader
-            .digest(&mut unchanged, first_key, Algorithm::Sha256)
-            .unwrap(),
-        first_sum
-    );
+    assert_eq!(hash(&mut unchanged, first_key).unwrap(), first_sum);
     assert_eq!(unchanged.stream_position().unwrap(), 0);
     assert_eq!(reader.digests.lock().unwrap().hashes, 1);
     fs::write(scratch.0.join("replacement"), b"def").unwrap();
@@ -80,13 +140,76 @@ fn descriptor_hashes_the_original_file_and_never_rehashes_an_unchanged_key() {
     );
     let mut replacement = File::open(path).unwrap();
     let replacement_key = image_key(&replacement.metadata().unwrap());
-    assert_ne!(
-        reader
-            .digest(&mut replacement, replacement_key, Algorithm::Sha256)
-            .unwrap(),
-        first_sum
-    );
+    assert_ne!(hash(&mut replacement, replacement_key).unwrap(), first_sum);
     assert_eq!(reader.digests.lock().unwrap().hashes, 2);
+}
+
+#[test]
+fn digest_cache_does_not_alias_a_different_mount_or_inode_generation() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("fixture");
+    fs::write(&path, b"abc").unwrap();
+    let reader = IdentityReader::new().unwrap();
+    let mut file = File::open(path).unwrap();
+    let image = image_key(&file.metadata().unwrap());
+    for (mount, generation) in [
+        (CacheMountId::Unique(1), 2),
+        (CacheMountId::Unique(2), 2),
+        (CacheMountId::Unique(2), 3),
+        (CacheMountId::Legacy(2), 3),
+    ] {
+        reader
+            .digest_with_readings(
+                &mut file,
+                image,
+                Algorithm::Sha256,
+                Some(mount),
+                Some(generation),
+            )
+            .unwrap();
+    }
+    assert_eq!(reader.digests.lock().unwrap().hashes, 4);
+}
+
+#[test]
+fn digest_cache_is_bypassed_without_mount_id_or_inode_generation() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("fixture");
+    fs::write(&path, b"abc").unwrap();
+    let reader = IdentityReader::new().unwrap();
+    let mut file = File::open(path).unwrap();
+    let image = image_key(&file.metadata().unwrap());
+    for (mount, generation) in [(None, Some(2)), (Some(CacheMountId::Unique(2)), None)] {
+        for _ in 0..2 {
+            reader
+                .digest_with_readings(&mut file, image, Algorithm::Sha256, mount, generation)
+                .unwrap();
+        }
+    }
+    let cache = reader.digests.lock().unwrap();
+    assert_eq!(cache.hashes, 4);
+    assert!(cache.values.is_empty());
+}
+
+#[test]
+fn digest_mount_id_prefers_unique_and_falls_back_to_legacy() {
+    assert_eq!(
+        cache_mount_id_from(|_| Some(42)),
+        Some(CacheMountId::Unique(42))
+    );
+    assert_eq!(
+        cache_mount_id_from(|mask| (mask == libc::STATX_MNT_ID).then_some(42)),
+        Some(CacheMountId::Legacy(42))
+    );
+    assert_eq!(cache_mount_id_from(|_| None), None);
+}
+
+#[test]
+fn executable_path_with_zero_inode_is_unverifiable() {
+    assert_eq!(
+        Mapping::parse(b"100-200 r-xp 0 00:2f 0 /home/u/x.so").unwrap_err(),
+        ExecutableMappingUnverifiable
+    );
 }
 
 #[test]
@@ -147,10 +270,9 @@ fn mountinfo_records_use_ids_and_deny_non_block_filesystems_even_with_dev_source
     let fuse = Mount::parse(b"51 50 0:42 / /mnt/lib\\040test rw - fuseblk /dev/sda1 rw").unwrap();
     let snap =
         Mount::parse(b"52 50 7:2 / /snap/fixture/123 ro,nodev - squashfs /dev/loop2 ro").unwrap();
-    assert!(!overlay.trusted());
-    assert!(!fuse.trusted());
+    assert!(!overlay.trusted(&HashMap::new()));
+    assert!(!fuse.trusted(&HashMap::new()));
     assert_eq!(fuse.target, Path::new("/mnt/lib test"));
-    assert!(snap.trusted());
     let mut mounts = Mounts {
         namespace: File::open("/proc/self/ns/mnt").unwrap(),
         host: HashMap::from([(50, overlay)]),
@@ -161,6 +283,99 @@ fn mountinfo_records_use_ids_and_deny_non_block_filesystems_even_with_dev_source
     mounts.private.insert(52, snap);
     assert_eq!(mounts.record(52).unwrap().dev, (7, 2));
     assert_eq!(mounts.record(50).unwrap().fs_type, "overlay");
+}
+
+fn fixed_source() -> mount_source::BlockSource {
+    mount_source::BlockSource {
+        removable: false,
+        loop_backing: None,
+    }
+}
+
+#[test]
+fn mount_source_refuses_nosuid_even_on_a_fixed_disk() {
+    let mount = Mount::parse(b"50 1 8:1 / /mnt rw,nodev,nosuid - ext4 /dev/sda1 rw").unwrap();
+    assert!(!mount.trusted_source(&fixed_source(), false, |_| true));
+}
+
+#[test]
+fn mount_source_refuses_partition_of_a_removable_disk() {
+    let scratch = Scratch::new();
+    let disk = scratch.0.join("sda");
+    let part = disk.join("sda1");
+    fs::create_dir_all(&part).unwrap();
+    let mount = Mount::parse(b"50 1 8:1 / /mnt rw - ext4 /dev/sda1 rw").unwrap();
+    for (value, expected) in [(b"0\n", true), (b"1\n", false)] {
+        fs::write(disk.join("removable"), value).unwrap();
+        let source = mount_source::BlockSource::read_at(&part, &scratch.0).unwrap();
+        assert_eq!(mount.trusted_source(&source, false, |_| true), expected);
+    }
+}
+
+#[test]
+fn mount_source_refuses_non_snap_loops() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.0.join("loop0/loop")).unwrap();
+    fs::write(scratch.0.join("loop0/removable"), b"0\n").unwrap();
+    fs::write(
+        scratch.0.join("loop0/loop/backing_file"),
+        b"/home/u/disk.img\n",
+    )
+    .unwrap();
+    let source = mount_source::BlockSource::read_at(&scratch.0.join("loop0"), &scratch.0).unwrap();
+    let mount = Mount::parse(b"50 1 7:0 / /mnt ro - squashfs /dev/loop0 ro").unwrap();
+    assert!(
+        !mount.trusted_source(&source, false, |backing| mount.snap_loop(
+            (7, 0),
+            backing,
+            &HashMap::new(),
+            |_| true,
+        ))
+    );
+}
+
+fn snap_host_mounts() -> HashMap<u64, Mount> {
+    let canonical =
+        Mount::parse(b"51 1 7:0 / /snap/fixture/123 ro,nodev - squashfs /dev/loop0 ro").unwrap();
+    HashMap::from([(canonical.id, canonical)])
+}
+
+const SNAP_BACKING: &str = "/var/lib/snapd/snaps/fixture_123.snap";
+
+#[test]
+fn readonly_snap_alias_uses_the_proven_canonical_host_loop() {
+    let alias = Mount::parse(b"52 1 7:0 /usr /usr ro,nodev - squashfs /dev/loop0 ro").unwrap();
+    let host = snap_host_mounts();
+    assert!(
+        alias.snap_loop((7, 0), Path::new(SNAP_BACKING), &host, |mount| mount.id
+            == 51)
+    );
+    assert!(!alias.snap_loop((7, 0), Path::new(SNAP_BACKING), &host, |_| false));
+    assert!(
+        !alias.snap_loop((7, 0), Path::new("/home/u/fixture_123.snap"), &host, |_| {
+            true
+        })
+    );
+}
+
+#[test]
+fn snap_alias_without_a_matching_host_loop_is_refused() {
+    let alias = Mount::parse(b"52 1 7:1 /usr /usr ro,nodev - squashfs /dev/loop1 ro").unwrap();
+    assert!(
+        !alias.snap_loop((7, 1), Path::new(SNAP_BACKING), &snap_host_mounts(), |_| {
+            true
+        })
+    );
+}
+
+#[test]
+fn writable_alias_of_a_proven_snap_loop_is_refused() {
+    let alias = Mount::parse(b"52 1 7:0 /usr /usr rw,nodev - squashfs /dev/loop0 ro").unwrap();
+    assert!(
+        !alias.snap_loop((7, 0), Path::new(SNAP_BACKING), &snap_host_mounts(), |_| {
+            true
+        })
+    );
 }
 
 #[test]
@@ -321,7 +536,10 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
     );
 
     fs::create_dir_all("/mnt/dpkg/info").unwrap();
-    fs::write("/mnt/dpkg/status", b"").unwrap();
+    let write_status = |state| {
+        fs::write("/mnt/dpkg/status", format!("Package: ck-fixture\nStatus: install ok installed\nArchitecture: amd64\n\nPackage: coreutils-fixture\nStatus: {state}\nArchitecture: amd64\n")).unwrap()
+    };
+    write_status("install ok installed");
     fs::write(
         "/mnt/dpkg/info/ck-fixture:amd64.list",
         b"/mnt/trusted/ck-fixture\n",
@@ -343,7 +561,7 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
     checked(Command::new("mount").args(["--bind", "/mnt/dpkg", "/var/lib/dpkg"]));
     let _database = TestMount("/var/lib/dpkg");
 
-    let reader = IdentityReader::default();
+    let reader = IdentityReader::new().unwrap();
     let original = child_at(packaged, None);
     let proc = PathBuf::from(format!("/proc/{}", original.0.id()));
     let exe_mount = mount_id(&File::open(proc.join("exe")).unwrap()).unwrap();
@@ -353,6 +571,24 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
             .contains_key(&exe_mount),
         "the target has a private mount id"
     );
+    let records = Mount::read(Path::new("/proc/self/mountinfo")).unwrap();
+    let fixture_mount = records
+        .values()
+        .find(|mount| mount.target == Path::new("/mnt"))
+        .unwrap();
+    let fixture_device = fixture_mount
+        .source_device()
+        .expect("btrfs fixture block device");
+    assert!(mount_source::BlockSource::read(fixture_device)
+        .unwrap()
+        .loop_backing
+        .is_some());
+    assert!(!fixture_mount.trusted(&records));
+    assert_eq!(
+        reader.prove(original.0.id()),
+        Err(ExecutableMappingUnverifiable)
+    );
+    BTRFS_FIXTURE_DEVICE.set(Some(fixture_device));
     assert_eq!(
         reader.prove(original.0.id()).unwrap().subject,
         "dpkg:ck-fixture"
@@ -367,6 +603,9 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
         reader.prove(aliased.0.id()).unwrap().subject,
         "dpkg:coreutils-fixture"
     );
+    write_status("install ok unpacked");
+    assert_eq!(reader.prove(aliased.0.id()), Err(AppIdentityUnproven));
+    write_status("install ok installed");
 
     let tainted = child_at(packaged, Some(injected));
     let mappings = fs::read(format!("/proc/{}/maps", tainted.0.id())).unwrap();
@@ -422,4 +661,70 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
         reader.prove(upgraded.0.id()),
         Err(PackageChecksumUnavailable)
     );
+    BTRFS_FIXTURE_DEVICE.set(None);
+}
+
+#[test]
+#[ignore = "requires sudo, squashfs-tools and loop devices on GitHub-hosted Ubuntu"]
+fn native_snap_loop_requires_snapd_backing_and_suid_mount() {
+    require_hosted_runner();
+    const NAME: &str = "/snap/ck-identity-fixture";
+    const REV: &str = "/snap/ck-identity-fixture/123";
+    const BACKING: &str = "/var/lib/snapd/snaps/ck-identity-fixture_123.snap";
+    struct SnapFiles;
+    impl Drop for SnapFiles {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(BACKING);
+            let _ = fs::remove_dir_all(NAME);
+        }
+    }
+    fs::create_dir_all("/snap").unwrap();
+    fs::create_dir_all("/var/lib/snapd/snaps").unwrap();
+    assert!(!Path::new(BACKING).exists());
+    fs::create_dir(NAME).unwrap();
+    let _files = SnapFiles;
+    fs::create_dir(REV).unwrap();
+    symlink("123", Path::new(NAME).join("current")).unwrap();
+    let scratch = Scratch::new();
+    fs::copy("/usr/bin/sleep", scratch.0.join("fixture")).unwrap();
+    checked(
+        Command::new("mksquashfs")
+            .arg(&scratch.0)
+            .arg(BACKING)
+            .args(["-noappend", "-processors", "1"]),
+    );
+    checked(Command::new("mount").args(["-o", "loop,ro,nodev", BACKING, REV]));
+    let _mount = TestMount(REV);
+    let pid = ProcessDirectory::open(std::process::id()).unwrap();
+    let path = Path::new(REV).join("fixture");
+    let leaf = open_path(&path).unwrap();
+    let root = open_path(Path::new("/")).unwrap();
+    let mounts = Mounts::read(&pid).unwrap();
+    let mount = mounts.trusted_mount(&leaf).unwrap();
+    assert_eq!(
+        snap_subject(&root, &path, mount, &mounts.host).unwrap(),
+        "snap:ck-identity-fixture"
+    );
+    {
+        checked(Command::new("mount").args(["--bind", REV, "/mnt"]));
+        let _alias = TestMount("/mnt");
+        let alias = open_path(Path::new("/mnt/fixture")).unwrap();
+        let mounts = Mounts::read(&pid).unwrap();
+        assert_eq!(
+            mounts.trusted_mount(&alias).unwrap().target,
+            Path::new("/mnt")
+        );
+    }
+    std::os::unix::fs::chown(BACKING, Some(65534), None).unwrap();
+    assert!(matches!(
+        mounts.trusted_mount(&leaf),
+        Err(ExecutableMappingUnverifiable)
+    ));
+    std::os::unix::fs::chown(BACKING, Some(0), None).unwrap();
+    checked(Command::new("mount").args(["-o", "remount,ro,nodev,nosuid", REV]));
+    let mounts = Mounts::read(&pid).unwrap();
+    assert!(matches!(
+        mounts.trusted_mount(&leaf),
+        Err(ExecutableMappingUnverifiable)
+    ));
 }

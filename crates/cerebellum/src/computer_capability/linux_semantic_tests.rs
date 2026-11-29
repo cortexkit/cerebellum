@@ -97,7 +97,7 @@ fn rig_with(
         })
     });
     if native_proof {
-        session.identity = Some(Arc::default());
+        session.identity = Some(Arc::new(IdentityReader::new().unwrap()));
     } else {
         session.proof_for_test = Some(fixture_proof);
     }

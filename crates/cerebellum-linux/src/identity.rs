@@ -2,7 +2,7 @@
 //! peer credential source; this module does not discover desktop applications.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::size_of;
@@ -15,10 +15,12 @@ use std::sync::Mutex;
 use md5::Md5;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
-use crate::{process_generation, ProcessGeneration, ProcessGenerationReading};
+use crate::linux::process_generation_from_readings;
+use crate::{ProcessGeneration, ProcessGenerationReading};
 
 #[path = "desktop_entry.rs"]
 pub mod desktop_entry;
+mod mount_source;
 mod packages;
 #[cfg(test)]
 mod tests;
@@ -98,25 +100,50 @@ pub fn is_package_subject(subject: &str) -> bool {
 
 /// The desktop session owns these caches, so rebuilding a driver does not
 /// drop them. Each proof still checks procfs, paths, mounts and package records.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IdentityReader {
     digests: Mutex<DigestCache>,
     packages: Mutex<packages::Database>,
 }
 
 impl IdentityReader {
+    pub fn new() -> Result<Self, Refusal> {
+        let uid_map = fs::read("/proc/self/uid_map").map_err(|_| AppIdentityUnproven)?;
+        let gid_map = fs::read("/proc/self/gid_map").map_err(|_| AppIdentityUnproven)?;
+        Self::with_id_maps(&uid_map, &gid_map)
+    }
+
+    fn with_id_maps(uid_map: &[u8], gid_map: &[u8]) -> Result<Self, Refusal> {
+        for map in [uid_map, gid_map] {
+            if !map.strip_suffix(b"\n").is_some_and(|line| {
+                line.split(|byte| matches!(byte, b' ' | b'\t'))
+                    .filter(|field| !field.is_empty())
+                    .eq([b"0".as_slice(), b"0", b"4294967295"])
+            }) {
+                return Err(AppIdentityUnproven);
+            }
+        }
+        Ok(Self {
+            digests: Mutex::default(),
+            packages: Mutex::default(),
+        })
+    }
     pub fn reprove(
         &self,
         pid: u32,
         expected_generation: &str,
         subject: &str,
     ) -> Result<VerifiedApp, Refusal> {
-        let started = generation(pid)?;
-        let image = fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| StaleReference)?;
+        let proc = ProcessDirectory::open(pid)?;
+        let started = proc.generation()?;
+        let image = proc
+            .open_entry(c"exe", libc::O_PATH)
+            .and_then(|file| file.metadata())
+            .map_err(|_| StaleReference)?;
         if generation_evidence(started, image.dev(), image.ino()) != expected_generation {
             return Err(StaleReference);
         }
-        let app = self.prove(pid)?;
+        let app = self.prove_at(&proc, started)?;
         if app.generation_evidence() != expected_generation {
             return Err(StaleReference);
         }
@@ -131,24 +158,29 @@ impl IdentityReader {
     }
 
     pub fn prove(&self, pid: u32) -> Result<VerifiedApp, Refusal> {
-        let proc = PathBuf::from(format!("/proc/{pid}"));
-        let root_path = proc.join("root");
-        check_flatpak(&proc, &root_path)?;
+        let proc = ProcessDirectory::open(pid)?;
+        let started = proc.generation()?;
+        self.prove_at(&proc, started)
+    }
 
-        let started = generation(pid)?;
-        let exe_path = proc.join("exe");
-        let mut exe = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&exe_path)
+    fn prove_at(
+        &self,
+        proc: &ProcessDirectory,
+        started: ProcessGeneration,
+    ) -> Result<VerifiedApp, Refusal> {
+        let root = proc
+            .open_entry(c"root", libc::O_PATH | libc::O_DIRECTORY)
+            .map_err(|_| ExecutableMappingUnverifiable)?;
+        check_flatpak(proc, &root)?;
+        let mut exe = proc
+            .open_entry(c"exe", libc::O_RDONLY | libc::O_NONBLOCK)
             .map_err(|_| AppIdentityUnproven)?;
         let metadata = exe.metadata().map_err(|_| AppIdentityUnproven)?;
         let path = fs::read_link(fd_path(&exe)).map_err(|_| AppIdentityUnproven)?;
         let key = image_key(&metadata);
         check_exe(&path, &metadata)?;
 
-        let root = open_path(&root_path).map_err(|_| ExecutableMappingUnverifiable)?;
-        let mounts = Mounts::read(&proc)?;
+        let mounts = Mounts::read(proc)?;
         let leaf = walk(&root, &path, false).map_err(|_| ExecutableMappingUnverifiable)?;
         if !same_file(
             &metadata,
@@ -160,7 +192,9 @@ impl IdentityReader {
         if mount_id(&exe).map_err(|_| ExecutableMappingUnverifiable)? != exe_mount.id {
             return Err(ExecutableMappingUnverifiable);
         }
-        let mappings = fs::read(proc.join("maps")).map_err(|_| ExecutableMappingUnverifiable)?;
+        let mappings = proc
+            .read_entry(c"maps")
+            .map_err(|_| ExecutableMappingUnverifiable)?;
         for line in mappings
             .split(|b| *b == b'\n')
             .filter(|line| !line.is_empty())
@@ -200,20 +234,25 @@ impl IdentityReader {
             return Err(OperatorAppBlocked);
         }
 
-        let current = fs::metadata(&exe_path).map_err(|_| StaleReference)?;
+        let current = proc
+            .open_entry(c"exe", libc::O_PATH)
+            .and_then(|file| file.metadata())
+            .map_err(|_| StaleReference)?;
+        let current_root = proc
+            .open_entry(c"root", libc::O_PATH | libc::O_DIRECTORY)
+            .map_err(|_| StaleReference)?;
         if current.nlink() == 0 {
             return Err(ImageReplacedSinceLaunch);
         }
-        if generation(pid)? != started
+        if proc.generation()? != started
             || image_key(&current) != key
             || !same_file(
                 &root.metadata().map_err(|_| StaleReference)?,
-                &fs::metadata(&root_path).map_err(|_| StaleReference)?,
+                &current_root.metadata().map_err(|_| StaleReference)?,
             )
             || mount_id(&root).map_err(|_| StaleReference)?
-                != mount_id(&open_path(&root_path).map_err(|_| StaleReference)?)
-                    .map_err(|_| StaleReference)?
-            || !mounts.same_namespace(&proc)?
+                != mount_id(&current_root).map_err(|_| StaleReference)?
+            || !mounts.same_namespace(proc)?
         {
             return Err(StaleReference);
         }
@@ -229,11 +268,29 @@ impl IdentityReader {
     fn digest(
         &self,
         file: &mut File,
-        key: ImageKey,
+        image: ImageKey,
         algorithm: Algorithm,
     ) -> Result<String, Refusal> {
+        let mount = cache_mount_id(file);
+        let generation = inode_generation(file);
+        self.digest_with_readings(file, image, algorithm, mount, generation)
+    }
+
+    fn digest_with_readings(
+        &self,
+        file: &mut File,
+        image: ImageKey,
+        algorithm: Algorithm,
+        mount: Option<CacheMountId>,
+        generation: Option<u32>,
+    ) -> Result<String, Refusal> {
+        let key = mount.zip(generation).map(|(mount, generation)| DigestKey {
+            image,
+            mount,
+            generation,
+        });
         let mut cache = self.digests.lock().map_err(|_| AppIdentityUnproven)?;
-        if let Some(sum) = cache.values.get(&(key, algorithm)) {
+        if let Some(sum) = key.and_then(|key| cache.values.get(&(key, algorithm))) {
             return Ok(sum.clone());
         }
         file.seek(SeekFrom::Start(0))
@@ -246,13 +303,15 @@ impl IdentityReader {
             Algorithm::Sha512 => hash::<Sha512>(file),
         }
         .map_err(|_| AppIdentityUnproven)?;
-        if image_key(&file.metadata().map_err(|_| AppIdentityUnproven)?) != key {
+        if image_key(&file.metadata().map_err(|_| AppIdentityUnproven)?) != image {
             return Err(ImageReplacedSinceLaunch);
         }
-        if cache.values.len() >= 4096 {
-            cache.values.clear();
+        if let Some(key) = key {
+            if cache.values.len() >= 4096 {
+                cache.values.clear();
+            }
+            cache.values.insert((key, algorithm), sum.clone());
         }
-        cache.values.insert((key, algorithm), sum.clone());
         #[cfg(test)]
         {
             cache.hashes += 1;
@@ -261,17 +320,65 @@ impl IdentityReader {
     }
 }
 
-pub(crate) fn generation(pid: u32) -> Result<ProcessGeneration, Refusal> {
-    match process_generation(pid) {
-        ProcessGenerationReading::Started {
-            boot_id,
-            start_ticks,
-        } => Ok(ProcessGeneration {
-            pid,
-            boot_id,
-            start_ticks,
-        }),
-        _ => Err(StaleReference),
+pub(crate) fn process_image_generation(pid: u32) -> Result<String, Refusal> {
+    let proc = ProcessDirectory::open(pid)?;
+    let started = proc.generation()?;
+    let image = proc
+        .open_entry(c"exe", libc::O_PATH)
+        .and_then(|file| file.metadata())
+        .map_err(|_| StaleReference)?;
+    if image.nlink() == 0 || proc.generation()? != started {
+        return Err(StaleReference);
+    }
+    Ok(generation_evidence(started, image.dev(), image.ino()))
+}
+
+struct ProcessDirectory {
+    pid: u32,
+    dir: File,
+}
+
+impl ProcessDirectory {
+    fn open(pid: u32) -> Result<Self, Refusal> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(format!("/proc/{pid}"))
+            .map_err(|_| StaleReference)?;
+        Ok(Self { pid, dir })
+    }
+
+    fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        open_at(&self.dir, name, flags)
+    }
+
+    fn read_entry(&self, name: &CStr) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open_entry(name, libc::O_RDONLY)?
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn generation(&self) -> Result<ProcessGeneration, Refusal> {
+        match process_generation_from_readings(
+            fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            || {
+                let mut stat = String::new();
+                self.open_entry(c"stat", libc::O_RDONLY)?
+                    .read_to_string(&mut stat)?;
+                Ok(stat)
+            },
+        ) {
+            ProcessGenerationReading::Started {
+                boot_id,
+                start_ticks,
+            } => Ok(ProcessGeneration {
+                pid: self.pid,
+                boot_id,
+                start_ticks,
+            }),
+            _ => Err(StaleReference),
+        }
     }
 }
 
@@ -288,15 +395,17 @@ pub(crate) fn generation_evidence(
     format!("{boot}:{}:{exe_dev}:{exe_ino}", generation.start_ticks)
 }
 
-fn check_flatpak(proc: &Path, root: &Path) -> Result<(), Refusal> {
-    let cgroup = fs::read(proc.join("cgroup")).map_err(|_| AppIdentityUnproven)?;
+fn check_flatpak(proc: &ProcessDirectory, root: &File) -> Result<(), Refusal> {
+    let cgroup = proc
+        .read_entry(c"cgroup")
+        .map_err(|_| AppIdentityUnproven)?;
     if cgroup
         .split(|b| matches!(b, b'/' | b':'))
         .any(|part| part.starts_with(b"app-flatpak-"))
     {
         return Err(AppIdentityUnproven);
     }
-    match fs::symlink_metadata(root.join(".flatpak-info")) {
+    match open_at(root, c".flatpak-info", libc::O_PATH | libc::O_NOFOLLOW) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => Err(AppIdentityUnproven),
     }
@@ -415,9 +524,43 @@ fn image_key(metadata: &Metadata) -> ImageKey {
 
 #[derive(Debug, Default)]
 struct DigestCache {
-    values: HashMap<(ImageKey, Algorithm), String>,
+    values: HashMap<(DigestKey, Algorithm), String>,
     #[cfg(test)]
     hashes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DigestKey {
+    image: ImageKey,
+    mount: CacheMountId,
+    generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheMountId {
+    Unique(u64),
+    Legacy(u64),
+}
+
+fn cache_mount_id(file: &File) -> Option<CacheMountId> {
+    cache_mount_id_from(|mask| statx_mount_id(file, mask).ok())
+}
+
+fn cache_mount_id_from(mut read: impl FnMut(u32) -> Option<u64>) -> Option<CacheMountId> {
+    // Linux stat.h exposes this bit since 6.8; the pinned libc does not yet name it.
+    const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
+    read(STATX_MNT_ID_UNIQUE)
+        .map(CacheMountId::Unique)
+        .or_else(|| read(libc::STATX_MNT_ID).map(CacheMountId::Legacy))
+}
+
+fn inode_generation(file: &File) -> Option<u32> {
+    // FS_IOC_GETVERSION is _IOR('v', 1, long), but the kernel copies an int.
+    // SAFETY: The held fd and a writable integer are valid for this ioctl.
+    let request = 0x8000_7601 | ((size_of::<libc::c_long>() as libc::c_ulong) << 16);
+    let mut generation = 0u32;
+    (unsafe { libc::ioctl(file.as_raw_fd(), request as _, &mut generation) } == 0)
+        .then_some(generation)
 }
 
 fn hash<D: Digest + io::Write>(file: &mut File) -> io::Result<String>
@@ -450,6 +593,17 @@ fn open_path(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_PATH)
         .open(path)
+}
+
+fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: The directory and NUL-terminated path live across openat. Callers
+    // pass only flags that do not require a mode argument.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful openat returns a fresh descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn fd_path(file: &File) -> PathBuf {
@@ -598,6 +752,10 @@ fn parse_device(text: &[u8], radix: u32) -> Option<Device> {
 }
 
 fn mount_id(file: &File) -> io::Result<u64> {
+    statx_mount_id(file, libc::STATX_MNT_ID)
+}
+
+fn statx_mount_id(file: &File, mask: u32) -> io::Result<u64> {
     // SAFETY: statx fills initialized storage, with the empty path naming the held fd.
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
     if unsafe {
@@ -605,14 +763,14 @@ fn mount_id(file: &File) -> io::Result<u64> {
             file.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
+            mask,
             &mut stat,
         )
     } < 0
     {
         return Err(io::Error::last_os_error());
     }
-    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+    if stat.stx_mask & mask == 0 {
         return Err(invalid());
     }
     Ok(stat.stx_mnt_id)
@@ -654,10 +812,10 @@ impl<'a> Mapping<'a> {
             .and_then(|s| s.parse().ok())
             .ok_or(ExecutableMappingUnverifiable)?;
         let path = text[end..].trim_ascii_start();
-        if ino == 0 {
-            return Ok(None);
-        } // e.g. JIT pages, vDSO
-        if path.starts_with(b"/memfd:") || !path.starts_with(b"/") {
+        if ino == 0 && (path.is_empty() || (path.starts_with(b"[") && path.ends_with(b"]"))) {
+            return Ok(None); // e.g. JIT pages, vDSO
+        }
+        if ino == 0 || path.starts_with(b"/memfd:") || !path.starts_with(b"/") {
             return Err(ExecutableMappingUnverifiable);
         }
         if path.ends_with(b" (deleted)") {
@@ -698,15 +856,20 @@ impl<'a> Mapping<'a> {
 struct Mount {
     id: u64,
     dev: Device,
+    root: PathBuf,
     target: PathBuf,
     readonly: bool,
+    nosuid: bool,
     fs_type: String,
     source: PathBuf,
 }
 
 impl Mount {
     fn read(path: &Path) -> io::Result<HashMap<u64, Self>> {
-        let text = fs::read(path)?;
+        Self::records(&fs::read(path)?)
+    }
+
+    fn records(text: &[u8]) -> io::Result<HashMap<u64, Self>> {
         text.split(|b| *b == b'\n')
             .filter(|line| !line.is_empty())
             .map(|line| {
@@ -722,26 +885,26 @@ impl Mount {
         let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
         fields.next()?; // parent mount
         let dev = parse_device(fields.next()?, 10)?;
-        fields.next()?; // root within the filesystem
+        let root = mount_path(fields.next()?)?;
         let target = mount_path(fields.next()?)?;
-        let readonly = fields.next()?.split(|b| *b == b',').any(|opt| opt == b"ro");
+        let options = fields.next()?;
+        let has_option = |value: &[u8]| options.split(|b| *b == b',').any(|part| part == value);
         fields.find(|field| *field == b"-")?;
         let fs_type = std::str::from_utf8(fields.next()?).ok()?.to_owned();
         let source = mount_path(fields.next()?)?;
         Some(Self {
             id,
             dev,
+            root,
             target,
-            readonly,
+            readonly: has_option(b"ro"),
+            nosuid: has_option(b"nosuid"),
             fs_type,
             source,
         })
     }
 
-    fn trusted(&self) -> bool {
-        if self.fs_type == "squashfs" && self.readonly && self.target.starts_with("/snap") {
-            return true;
-        }
+    fn trusted(&self, host: &HashMap<u64, Self>) -> bool {
         if self.fs_type.starts_with("fuse")
             || matches!(
                 self.fs_type.as_str(),
@@ -750,43 +913,117 @@ impl Mount {
         {
             return false;
         }
+        let Some(dev) = self.source_device() else {
+            return false;
+        };
+        let Ok(source) = mount_source::BlockSource::read(dev) else {
+            return false;
+        };
+        #[cfg(not(test))]
+        let fixture = false;
+        #[cfg(test)]
+        let fixture = self.fs_type == "btrfs" && tests::BTRFS_FIXTURE_DEVICE.get() == Some(dev);
+        self.trusted_source(&source, fixture, |backing| {
+            self.snap_loop(dev, backing, host, |canonical| {
+                open_path(Path::new("/")).is_ok_and(|root| {
+                    canonical.source_device() == Some(dev)
+                        && walk(&root, backing, true)
+                            .and_then(|file| file.metadata())
+                            .is_ok_and(|meta| meta.is_file())
+                        && snap_current(&root, &canonical.target).is_ok()
+                })
+            })
+        })
+    }
+
+    fn trusted_source(
+        &self,
+        source: &mount_source::BlockSource,
+        fixture: bool,
+        snap_loop: impl FnOnce(&Path) -> bool,
+    ) -> bool {
+        (!self.nosuid || fixture)
+            && !source.removable
+            && source
+                .loop_backing
+                .as_deref()
+                .is_none_or(|backing| fixture || snap_loop(backing))
+    }
+
+    fn snap_loop(
+        &self,
+        dev: Device,
+        backing: &Path,
+        host: &HashMap<u64, Mount>,
+        protected_snap: impl Fn(&Mount) -> bool,
+    ) -> bool {
+        // A strict snap can bind its base snap elsewhere in its namespace.
+        // Prove the source against the canonical mount, not the local target.
+        self.dev == dev
+            && self.readonly
+            && self.fs_type == "squashfs"
+            && host.values().any(|canonical| {
+                canonical.dev == dev
+                    && canonical.root == Path::new("/")
+                    && canonical.readonly
+                    && !canonical.nosuid
+                    && canonical.fs_type == "squashfs"
+                    && canonical.snap_backing().as_deref() == Some(backing)
+                    && protected_snap(canonical)
+            })
+    }
+
+    fn snap_backing(&self) -> Option<PathBuf> {
+        let target = self.target.strip_prefix("/snap").ok()?;
+        let mut parts = target.components();
+        let (Some(Component::Normal(name)), Some(Component::Normal(revision)), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let name = name.to_str()?;
+        let revision = revision.to_str()?;
+        Some(Path::new("/var/lib/snapd/snaps").join(format!("{name}_{revision}.snap")))
+    }
+
+    fn source_device(&self) -> Option<Device> {
         if !self.source.starts_with("/dev")
             || self
                 .source
                 .components()
                 .any(|part| part == Component::ParentDir)
         {
-            return false;
+            return None;
         }
-        if fs::metadata(&self.source).is_ok_and(|meta| meta.file_type().is_block_device()) {
-            return true;
+        if let Ok(meta) = fs::metadata(&self.source) {
+            let backing_device = device(meta.rdev());
+            if meta.file_type().is_block_device() && (self.dev.0 == 0 || self.dev == backing_device)
+            {
+                return Some(backing_device);
+            }
+            return None;
         }
         // Some boot configurations put /dev/root in mountinfo without a
         // node of that name. Resolve that alias using the kernel's devtmpfs name.
         if self.source != Path::new("/dev/root") {
-            return false;
+            return None;
         }
         let (major, minor) = self.dev;
-        let Ok(uevent) = fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent"))
-        else {
-            return false;
-        };
-        let Some(name) = uevent
+        let uevent = fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent")).ok()?;
+        let name = uevent
             .lines()
-            .find_map(|line| line.strip_prefix("DEVNAME="))
-        else {
-            return false;
-        };
+            .find_map(|line| line.strip_prefix("DEVNAME="))?;
         let path = Path::new(name);
         if path.is_absolute()
             || path
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_)))
         {
-            return false;
+            return None;
         }
         fs::metadata(Path::new("/dev").join(path))
             .is_ok_and(|meta| meta.file_type().is_block_device() && device(meta.rdev()) == self.dev)
+            .then_some(self.dev)
     }
 }
 
@@ -819,13 +1056,16 @@ struct Mounts {
 }
 
 impl Mounts {
-    fn read(proc: &Path) -> Result<Self, Refusal> {
-        let namespace =
-            File::open(proc.join("ns/mnt")).map_err(|_| ExecutableMappingUnverifiable)?;
+    fn read(proc: &ProcessDirectory) -> Result<Self, Refusal> {
+        let namespace = proc
+            .open_entry(c"ns/mnt", libc::O_RDONLY)
+            .map_err(|_| ExecutableMappingUnverifiable)?;
         let host = Mount::read(Path::new("/proc/self/mountinfo"))
             .map_err(|_| ExecutableMappingUnverifiable)?;
         let private = if owned_mount_namespace(&namespace).unwrap_or(false) {
-            Mount::read(&proc.join("mountinfo")).map_err(|_| ExecutableMappingUnverifiable)?
+            proc.read_entry(c"mountinfo")
+                .and_then(|text| Mount::records(&text))
+                .map_err(|_| ExecutableMappingUnverifiable)?
         } else {
             HashMap::new()
         };
@@ -839,7 +1079,7 @@ impl Mounts {
     fn trusted_mount(&self, file: &File) -> Result<&Mount, Refusal> {
         let id = mount_id(file).map_err(|_| ExecutableMappingUnverifiable)?;
         self.record(id)
-            .filter(|mount| mount.trusted())
+            .filter(|mount| mount.trusted(&self.host))
             .ok_or(ExecutableMappingUnverifiable)
     }
 
@@ -847,9 +1087,12 @@ impl Mounts {
         self.host.get(&id).or_else(|| self.private.get(&id))
     }
 
-    fn same_namespace(&self, proc: &Path) -> Result<bool, Refusal> {
+    fn same_namespace(&self, proc: &ProcessDirectory) -> Result<bool, Refusal> {
         let ns = self.namespace.metadata().map_err(|_| StaleReference)?;
-        let current = fs::metadata(proc.join("ns/mnt")).map_err(|_| StaleReference)?;
+        let current = proc
+            .open_entry(c"ns/mnt", libc::O_PATH)
+            .and_then(|file| file.metadata())
+            .map_err(|_| StaleReference)?;
         Ok(same_file(&ns, &current))
     }
 }
@@ -885,27 +1128,47 @@ fn snap_subject(
         return Err(AppIdentityUnproven);
     };
     let name = name.to_str().ok_or(AppIdentityUnproven)?;
-    let snap = Path::new("/snap").join(name);
-    let revision_path = snap.join(revision);
-    if !mount.readonly || mount.fs_type != "squashfs" || !mount.target.starts_with("/snap") {
+    let revision_path = Path::new("/snap").join(name).join(revision);
+    snap_revision(root, &revision_path, mount, host)?;
+    Ok(format!("snap:{name}"))
+}
+
+fn snap_revision(
+    root: &File,
+    revision_path: &Path,
+    mount: &Mount,
+    host: &HashMap<u64, Mount>,
+) -> Result<(), Refusal> {
+    if !mount.readonly || mount.fs_type != "squashfs" || mount.target != revision_path {
         return Err(AppIdentityUnproven);
     }
-    let directory = walk(root, &snap, true).map_err(|_| AppIdentityUnproven)?;
+    snap_current(root, revision_path)?;
+    if !host.values().any(|host| {
+        host.target == revision_path
+            && host.dev == mount.dev
+            && host.root == mount.root
+            && host.source == mount.source
+            && host.readonly
+            && !host.nosuid
+            && host.fs_type == "squashfs"
+    }) {
+        return Err(ImageReplacedSinceLaunch);
+    }
+    Ok(())
+}
+
+fn snap_current(root: &File, revision_path: &Path) -> Result<(), Refusal> {
+    let snap = revision_path.parent().ok_or(AppIdentityUnproven)?;
+    let revision = revision_path.file_name().ok_or(AppIdentityUnproven)?;
+    let directory = walk(root, snap, true).map_err(|_| AppIdentityUnproven)?;
     let current =
         open_component(&directory, OsStr::new("current")).map_err(|_| ImageReplacedSinceLaunch)?;
     let meta = current.metadata().map_err(|_| AppIdentityUnproven)?;
     if !meta.file_type().is_symlink() || meta.uid() != 0 {
         return Err(AppIdentityUnproven);
     }
-    if link_contents(&current).map_err(|_| AppIdentityUnproven)? != Path::new(revision)
-        || !host.values().any(|host| {
-            host.target == revision_path
-                && host.dev == mount.dev
-                && host.readonly
-                && host.fs_type == "squashfs"
-        })
-    {
+    if link_contents(&current).map_err(|_| AppIdentityUnproven)? != Path::new(revision) {
         return Err(ImageReplacedSinceLaunch);
     }
-    Ok(format!("snap:{name}"))
+    Ok(())
 }
