@@ -59,6 +59,8 @@ pub mod windows_launch {
     pub mod generation;
     #[cfg(feature = "windows-browser-release")]
     pub(crate) mod launcher;
+    #[cfg(all(test, feature = "windows-browser-release"))]
+    pub(crate) mod real_browser_tests;
     #[cfg(feature = "windows-browser-release")]
     pub(crate) mod recovery;
     #[cfg(feature = "windows-browser-release")]

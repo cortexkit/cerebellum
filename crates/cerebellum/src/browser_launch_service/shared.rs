@@ -1,5 +1,15 @@
 use std::{ffi::OsString, path::Path};
 
+use cerebellum_core::identity::AcceptedBindFacts;
+use serde_json::{json, Value};
+
+use crate::browser_launch::AttestedLaunchError;
+use crate::browser_launch_readiness::AttestedReadinessError;
+use crate::profile::{BindFacts, StampedBindContext};
+
+#[path = "cdp_delegation.rs"]
+pub(crate) mod cdp_delegation;
+
 #[doc(hidden)]
 pub fn browser_launch_arguments(
     profile_directory: &Path,
@@ -74,5 +84,91 @@ fn path_switch(prefix: &str, directory: &Path) -> OsString {
         let mut argument = OsString::from(prefix);
         argument.push(directory);
         argument
+    }
+}
+
+pub(crate) fn stamped_context(accepted: &AcceptedBindFacts) -> Result<StampedBindContext, ()> {
+    StampedBindContext::validate(BindFacts {
+        principal: accepted
+            .principal
+            .as_ref()
+            .map(|principal| format!("{principal:?}"))
+            .unwrap_or_default(),
+        conversation_key: accepted.identity.conversation_key.clone(),
+        agent_project_id: accepted.identity.agent_project_id.clone(),
+        session_kind: Some(accepted.identity.session_kind.as_str().to_string()),
+        session_kind_attested: accepted.session_kind_attested,
+        profile_disposition: Some(accepted.identity.profile_disposition.as_str().to_string()),
+        effective_capability_scope: accepted
+            .effective_capability_scope
+            .clone()
+            .or(Some(vec!["*".to_string()])),
+        provenance: if accepted.agent_project_id_attested {
+            "daemon_attested_spec_a".to_string()
+        } else {
+            "compatibility_fallback".to_string()
+        },
+    })
+    .map_err(|_| ())
+}
+
+pub(crate) fn map_readiness_error(error: AttestedReadinessError) -> Value {
+    match error {
+        // Preserve the startup failure as well as the journal error so callers know why
+        // launch failed and that its record may remain open. Other cleanup stages keep
+        // their existing generic payload, which does not include the primary failure.
+        AttestedReadinessError::Readiness(
+            crate::browser_launch_readiness::LaunchReadinessError::CleanupFailed {
+                primary,
+                stage: crate::browser_launch_readiness::ReadinessCleanupStage::JournalFinalization,
+            },
+        ) => {
+            // Omitted rather than null when there is no startup failure to
+            // carry: the launch schema declares `primary` as an object only.
+            let mut refusal =
+                json!({"outcome": "internal_failure", "stage": "journal_finalization"});
+            if let Some(primary) = primary.and_then(|primary| serde_json::to_value(primary).ok()) {
+                refusal["primary"] = primary;
+            }
+            refusal
+        }
+        AttestedReadinessError::AttestedLaunch(
+            AttestedLaunchError::ExecutableIdentityMismatch {
+                claim_kind,
+                expected_identity,
+                observed_identity,
+            },
+        ) => json!({
+            "outcome": "executable_identity_mismatch",
+            "claim_kind": claim_kind,
+            "expected_identity": expected_identity,
+            "observed_identity": observed_identity,
+        }),
+        AttestedReadinessError::AttestedLaunch(AttestedLaunchError::PlatformRefused { error }) => {
+            error.refusal()
+        }
+        AttestedReadinessError::Readiness(
+            crate::browser_launch_readiness::LaunchReadinessError::ProfileStartupIndeterminate(
+                failure,
+            ),
+        ) => serde_json::to_value(failure).unwrap_or_else(|_| {
+            json!({
+                "outcome": "internal_failure",
+                "stage": "readiness_error_serialization",
+            })
+        }),
+        AttestedReadinessError::Readiness(
+            crate::browser_launch_readiness::LaunchReadinessError::CleanupFailed { .. },
+        )
+        | AttestedReadinessError::CleanupFailed { .. }
+        | AttestedReadinessError::AttestedLaunch(AttestedLaunchError::TerminationOrReapFailed) => {
+            json!({"outcome":"cleanup_failure","stage":"reap"})
+        }
+        // The error's Debug text is internal state and may name launch paths;
+        // the stage is what a caller can act on.
+        _ => json!({
+            "outcome": "internal_failure",
+            "stage": "readiness_error_mapping",
+        }),
     }
 }

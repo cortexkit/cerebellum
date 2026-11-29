@@ -18,6 +18,9 @@ use crate::profile_custody::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "windows-browser-release")]
+pub(crate) mod live_journal;
+
 /// Open and recover before publishing a Windows launch service. Both store
 /// openers are lazy so an unbound build cannot touch either store. The caller
 /// must serialize journal changes and hold custody coordination while opening
@@ -162,6 +165,35 @@ fn active_attempts<S: JournalStorage>(
         attempts.push(read_attempt(sequence, classification, &audit)?);
     }
     Ok(attempts)
+}
+
+#[cfg(feature = "windows-browser-release")]
+impl<S: JournalStorage> DurableLaunchJournal<S> {
+    /// An attachment can predate intent. Check all retained intents, not only
+    /// the active set: a terminal record is still evidence that spawn was possible.
+    pub(crate) fn windows_pre_intent(&self, holder: &str, attempt: Option<&str>) -> bool {
+        use cerebellum_core::journal::JournalError;
+        if !active_attempts(self).is_ok_and(|attempts| {
+            attempts
+                .iter()
+                .all(|attempt| !matches!(attempt.cut, Cut::Inconsistent))
+        }) {
+            return false;
+        }
+        (1..self.core.next_sequence()).all(|sequence| match self.read_attempt(sequence) {
+            Err(JournalError::ObligationUnknown) => true,
+            Err(_) => false,
+            Ok(audit) => {
+                refuse_newer_launch_record(sequence, &audit).is_ok()
+                    && serde_json::from_slice::<AuthorizedLaunchIntent>(&audit.descriptor_bytes)
+                        .is_ok_and(|intent| {
+                            valid_windows_bytes(&intent)
+                                && intent.holder_id != holder
+                                && Some(intent.launch_attempt_id.as_str()) != attempt
+                        })
+            }
+        })
+    }
 }
 
 fn read_attempt(

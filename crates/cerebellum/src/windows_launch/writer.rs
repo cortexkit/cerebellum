@@ -1,0 +1,191 @@
+//! Windows writers and startup share one coordination lock. A durable writer
+//! reads the journal only after locking, so no process can commit a stale copy.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+
+use cerebellum_core::{
+    journal::{BindingError, FilesystemJournalStorage, InMemoryJournalStorage},
+    private_fs::open_lock,
+};
+
+use crate::{
+    browser_config::BrowserConfig,
+    browser_launch::{
+        windows_recovery::{open_windows_startup, open_windows_startup_with_control},
+        AuthorizedLaunchIntent, BrowserLaunchRecoveryFailure as Failure, DurableLaunchJournal,
+        LAUNCH_JOURNAL_FILE_NAME,
+    },
+    browser_launch_shared::launch_journal_config,
+    profile::{HeldManagedRoot, ProfileLifecycle},
+    windows_launch::{
+        data_root,
+        recovery::{prove_orphan_gone, release_exact, CustodyLocks, WindowsOrphanProcessControl},
+    },
+    PlaneJournalStorage,
+};
+
+pub(super) type Journal = DurableLaunchJournal<PlaneJournalStorage>;
+
+pub(super) struct LaunchState {
+    profile_root: HeldManagedRoot,
+    journal: JournalStore,
+    pub(super) pending: Vec<AuthorizedLaunchIntent>,
+    _scratch: Option<ScratchHome>,
+}
+
+enum JournalStore {
+    Durable(DurableWriter),
+    Isolated(Box<Mutex<Journal>>),
+}
+
+struct DurableWriter {
+    journal_dir: HeldManagedRoot,
+}
+
+impl DurableWriter {
+    fn lock(&self, profile_root: &HeldManagedRoot) -> Result<fs::File, Failure> {
+        let file = open_lock(&profile_root.canonical_path().join("launch-journal.lock"))
+            .map_err(|_| Failure::JournalOpen)?;
+        file.lock().map_err(|_| Failure::JournalOpen)?;
+        Ok(file)
+    }
+
+    fn open(&self) -> Result<Journal, BindingError> {
+        let path = self
+            .journal_dir
+            .canonical_path()
+            .join(LAUNCH_JOURNAL_FILE_NAME);
+        let storage = FilesystemJournalStorage::prepare(path).map_err(BindingError::Storage)?;
+        DurableLaunchJournal::open(
+            launch_journal_config(),
+            PlaneJournalStorage::Filesystem(storage),
+        )
+    }
+}
+
+impl LaunchState {
+    pub(super) fn durable(home: &Path, config: &BrowserConfig) -> Result<Self, Failure> {
+        #[cfg(test)]
+        super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
+        let (profile_root, lifecycle) = open_profile_root(home)?;
+        let journal_dir = home.join("cortexkit").join("cerebellum").join("journal");
+        let writer = DurableWriter {
+            journal_dir: HeldManagedRoot::open_windows(&journal_dir, true)
+                .map_err(|_| Failure::JournalOpen)?,
+        };
+        let guard = writer.lock(&profile_root)?;
+        let mut control = WindowsOrphanProcessControl {
+            reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
+        };
+        let startup = open_windows_startup_with_control(
+            || writer.open(),
+            || {
+                CustodyLocks::open_filesystem(profile_root.canonical_path())
+                    .map_err(|_| Failure::JournalOpen)
+            },
+            |locks, intent| release_exact(locks, intent, &lifecycle),
+            |locks, intent, generation| prove_orphan_gone(locks, intent, generation, &mut control),
+        )?
+        .ok_or(Failure::JournalOpen)?;
+        drop(guard);
+        Ok(Self {
+            profile_root,
+            journal: JournalStore::Durable(writer),
+            pending: startup.pending,
+            _scratch: None,
+        })
+    }
+
+    pub(super) fn isolated() -> Result<Self, Failure> {
+        let scratch = ScratchHome::create()?;
+        let (profile_root, _) = open_profile_root(&scratch.path)?;
+        let startup = open_windows_startup(
+            || {
+                DurableLaunchJournal::open(
+                    launch_journal_config(),
+                    PlaneJournalStorage::InMemory(InMemoryJournalStorage::new()),
+                )
+            },
+            || Ok(()),
+            |_, _| Err(crate::browser_launch::OrphanProfileCustodyFailure),
+        )?
+        .ok_or(Failure::JournalOpen)?;
+        Ok(Self {
+            profile_root,
+            journal: JournalStore::Isolated(Box::new(Mutex::new(startup.journal))),
+            pending: startup.pending,
+            _scratch: Some(scratch),
+        })
+    }
+
+    pub(super) fn lifecycle(&self) -> Result<ProfileLifecycle, Failure> {
+        let root = HeldManagedRoot::open_windows(self.profile_root.canonical_path(), false)
+            .map_err(|_| Failure::JournalOpen)?;
+        data_root::open_profile_root(root).map_err(|_| Failure::JournalOpen)
+    }
+
+    pub(super) fn retain_scratch(&self) {
+        if let Some(scratch) = &self._scratch {
+            scratch.retain.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn with_journal<T>(
+        &self,
+        use_journal: impl FnOnce(&mut Journal) -> T,
+    ) -> Result<T, Failure> {
+        match &self.journal {
+            JournalStore::Durable(writer) => {
+                let _guard = writer.lock(&self.profile_root)?;
+                let mut journal = writer.open().map_err(|_| Failure::JournalOpen)?;
+                Ok(use_journal(&mut journal))
+            }
+            JournalStore::Isolated(journal) => {
+                let mut journal = journal.lock().map_err(|_| Failure::JournalOpen)?;
+                Ok(use_journal(&mut journal))
+            }
+        }
+    }
+}
+
+fn open_profile_root(home: &Path) -> Result<(HeldManagedRoot, ProfileLifecycle), Failure> {
+    let lifecycle = data_root::open_at_data_home(home)
+        .map_err(|_| Failure::JournalOpen)?
+        .ok_or(Failure::JournalOpen)?;
+    let held = HeldManagedRoot::open_windows(lifecycle.registry().root().canonical_path(), false)
+        .map_err(|_| Failure::JournalOpen)?;
+    Ok((held, lifecycle))
+}
+
+struct ScratchHome {
+    path: PathBuf,
+    retain: AtomicBool,
+}
+
+impl ScratchHome {
+    fn create() -> Result<Self, Failure> {
+        let temp = fs::canonicalize(std::env::temp_dir()).map_err(|_| Failure::JournalOpen)?;
+        let path = temp.join(super::live::new_attempt_id().map_err(|_| Failure::JournalOpen)?);
+        cerebellum_core::private_fs::create_dir(&path).map_err(|_| Failure::JournalOpen)?;
+        Ok(Self {
+            path,
+            retain: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        if !self.retain.load(Ordering::Relaxed) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}

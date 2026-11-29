@@ -668,6 +668,11 @@ pub struct ProfileCustodyClaim {
 }
 
 impl ProfileCustodyClaim {
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    pub(crate) fn supervisor(&self) -> SupervisorGeneration {
+        self.supervisor
+    }
+
     pub fn holder_id(&self) -> &HolderId {
         &self.holder_id
     }
@@ -796,7 +801,7 @@ where
             key,
             holder_id,
             #[cfg(windows)]
-            |_| Ok(None),
+            |_, _| Ok(None),
         )
     }
 
@@ -812,7 +817,7 @@ where
             cerebellum_core::journal::BindingError,
         >,
     ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
-        self.acquire_with_probe(key, holder_id, |installed| {
+        self.acquire_with_probe(key, holder_id, |installed, _| {
             crate::browser_launch::windows_recovery::no_intent_basis(
                 open_journal,
                 &installed.holder_id,
@@ -822,12 +827,32 @@ where
         })
     }
 
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    pub(crate) fn acquire_windows_recovering(
+        &mut self,
+        key: ProfileCustodyKey,
+        holder_id: HolderId,
+        prove: impl FnOnce(Option<&Path>, &HolderId, SupervisorGeneration, &dyn Fn() -> bool) -> bool,
+    ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+        self.acquire_with_probe(key, holder_id, |installed, still_gone| {
+            Ok((still_gone()
+                && prove(
+                    installed.profile_directory.as_deref(),
+                    &installed.holder_id,
+                    installed.supervisor(),
+                    still_gone,
+                ))
+            .then_some(crate::browser_launch::WindowsRecoveryBasis::NoIntentHolderGone))
+        })
+    }
+
     fn acquire_with_probe(
         &mut self,
         key: ProfileCustodyKey,
         holder_id: HolderId,
         #[cfg(windows)] prove: impl FnOnce(
             &ProfileCustodyLockRecord,
+            &dyn Fn() -> bool,
         ) -> Result<
             Option<crate::browser_launch::WindowsRecoveryBasis>,
             ProfileCustodyLockError,
@@ -893,7 +918,12 @@ where
                 .as_ref()
                 .filter(|r| r.generation_unit.is_some())
             {
-                let basis = prove(installed)?
+                let still_gone = || {
+                    installed.supervisor() != self.supervisor
+                        && self.liveness.observe(installed.supervisor())
+                            == SupervisorLiveness::NotLive
+                };
+                let basis = prove(installed, &still_gone)?
                     .ok_or(ProfileCustodyLockError::SupervisorLivenessUnavailable)?;
                 let reason = serde_json::to_value(basis).map_err(io::Error::other)?;
                 self.journal
@@ -1057,7 +1087,7 @@ where
     /// Release the recorded holder only if its supervisor generation is gone
     /// and its profile path matches. The caller coordinates journal writes and
     /// must already have proved that the browser cannot still use the profile.
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(test, windows, feature = "windows-browser-release"))]
     pub(crate) fn release_recovered_windows(
         &mut self,
         key: &ProfileCustodyKey,
@@ -1065,7 +1095,22 @@ where
         supervisor: SupervisorGeneration,
         canonical_profile_path: &Path,
     ) -> Result<(), ProfileCustodyLockError> {
+        self.release_recovered_windows_with(key, holder, supervisor, canonical_profile_path, |_| {
+            true
+        })
+    }
+
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    pub(crate) fn release_recovered_windows_with(
+        &mut self,
+        key: &ProfileCustodyKey,
+        holder: &str,
+        supervisor: SupervisorGeneration,
+        canonical_profile_path: &Path,
+        recover: impl FnOnce(&dyn Fn() -> bool) -> bool,
+    ) -> Result<(), ProfileCustodyLockError> {
         if supervisor.windows_filetime().is_none()
+            || supervisor == self.supervisor
             || self.liveness.observe(supervisor) != SupervisorLiveness::NotLive
         {
             return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
@@ -1087,7 +1132,9 @@ where
         {
             return Err(ProfileCustodyLockError::DirectoryMismatch);
         }
-        if self.liveness.observe(installed.supervisor()) != SupervisorLiveness::NotLive {
+        let still_gone =
+            || self.liveness.observe(installed.supervisor()) == SupervisorLiveness::NotLive;
+        if !still_gone() || !recover(&still_gone) {
             return Err(ProfileCustodyLockError::SupervisorLivenessUnavailable);
         }
         self.journal

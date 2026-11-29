@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_launch::AttestedLaunchError;
 use crate::browser_launch::{BrowserLaunchRecoveryFailure, LaunchRecordStage};
 use crate::browser_launch_readiness::{
     LaunchReadinessError, ProfileStartupCause, ProfileStartupIndeterminate, ReadinessCleanupStage,

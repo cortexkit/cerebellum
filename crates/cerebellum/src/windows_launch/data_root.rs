@@ -37,6 +37,10 @@ pub fn open_at_data_home(home: &Path) -> Result<Option<ProfileLifecycle>, DataRo
 fn open_browser_root(home: &Path) -> Result<ProfileLifecycle, DataRootError> {
     let root = home.join("cortexkit").join("cerebellum").join("browser");
     let root = HeldManagedRoot::open_windows(&root, true).map_err(RegistryError::from)?;
+    open_profile_root(root)
+}
+
+pub(crate) fn open_profile_root(root: HeldManagedRoot) -> Result<ProfileLifecycle, DataRootError> {
     ProfileLifecycle::from_windows_root(
         root,
         RegistryConfig {

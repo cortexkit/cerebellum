@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::windows::ffi::OsStrExt;
 
-use cerebellum_core::identity::{
-    AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
-};
+use cerebellum_core::identity::{ProfileDisposition, SessionKind};
 use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage};
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use cerebellum_windows::spawn::read_command_line_arguments;
@@ -66,80 +64,6 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut result = BTreeMap::new();
     walk(root, &mut result);
     result
-}
-
-fn accepted() -> AcceptedBindFacts {
-    AcceptedBindFacts {
-        identity: RouteIdentity {
-            witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
-            conversation_key: "fixture-conversation".into(),
-            agent_project_id: "fixture-project".into(),
-            session_kind: SessionKind::Primary,
-            profile_disposition: ProfileDisposition::Durable,
-            origin: Default::default(),
-        },
-        principal: None,
-        agent_project_id_attested: true,
-        acts_as_agent: true,
-        session_kind_attested: true,
-        control_operations: Vec::new(),
-        effective_capability_scope: None,
-        consumer_capabilities: Vec::new(),
-        surface: RouteSurface::Tools,
-        scope: None,
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        codemode_head: None,
-        flow_id: None,
-    }
-}
-
-#[test]
-fn windows_launch_production_refuses_before_discovery_custody_journal_or_spawn() {
-    use crate::browser_launch_service::DISCOVERY_ATTEMPTS;
-
-    let root = TestHome::new();
-    let missing = root.0.join("missing-discovery-root");
-    let roots = DiscoveryRoots::new(Some(missing.clone()), None, None);
-    let config = Planes::short_test_browser_config();
-    let discovery_attempts = DISCOVERY_ATTEMPTS.with(std::cell::Cell::get);
-    let (planes, _) = Planes::with_windows_browser_test_root(
-        std::sync::Arc::new(HealthState::new()),
-        config,
-        &root.0,
-        roots,
-        Vec::new(),
-    )
-    .unwrap();
-    let before = snapshot(&root.0);
-    assert!(!missing.exists());
-    let attempts = SPAWN_ATTEMPTS.with(std::cell::Cell::get);
-    let refusal = match planes
-        .launch_service
-        .as_ref()
-        .unwrap()
-        .launch(&accepted(), "not-launched")
-    {
-        Ok(_) => panic!("production launched without a bounded transport"),
-        Err(refusal) => refusal,
-    };
-    assert_eq!(refusal, PlatformLaunchError::ProcessControl.refusal());
-    assert_eq!(
-        DISCOVERY_ATTEMPTS.with(std::cell::Cell::get),
-        discovery_attempts
-    );
-    assert_eq!(SPAWN_ATTEMPTS.with(std::cell::Cell::get), attempts);
-    assert_eq!(snapshot(&root.0), before);
-    let journal = DurableLaunchJournal::open(
-        launch_journal_config(),
-        FilesystemJournalStorage::new(journal_path(&root.0)),
-    )
-    .unwrap();
-    assert!(journal.read_attempt(1).is_err());
-    let clear = planes
-        .management
-        .launch_recovery_registry()
-        .preview("fixture-project", None);
-    assert!(matches!(clear, Err(ClearRefusal::ProcessTableUnreadable)));
 }
 
 #[test]

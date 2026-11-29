@@ -2,43 +2,38 @@
 
 use std::ffi::OsString;
 use std::num::NonZeroU64;
+#[cfg(test)]
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
-use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage};
 use cerebellum_windows::spawn::LaunchEnvironment;
 use serde_json::{json, Value};
 
 use crate::browser_config::BrowserConfig;
-use crate::browser_launch::{
-    windows_recovery::{open_windows_startup, open_windows_startup_with_control, WindowsStartup},
-    BrowserLaunchRecoveryFailure as RecoveryFailure, DurableLaunchJournal,
-    OrphanProfileCustodyFailure, PlatformLaunchError, LAUNCH_JOURNAL_FILE_NAME,
-};
+use crate::browser_launch::{BrowserLaunchRecoveryFailure as RecoveryFailure, PlatformLaunchError};
 use crate::browser_launch_readiness::{
     AttestedReadinessError, FailedLaunchRollback, HandshakeClock, ReadyAttestedBrowser,
 };
 use crate::browser_session::{BrowserSessionLauncher, LaunchedBrowser, SessionCleanup};
 use crate::cdp::WindowsCdpPipe;
 use crate::launch_recovery::LaunchRecoveryRegistry;
-use crate::profile::HeldManagedRoot;
 use crate::windows_launch::{
-    data_root,
     discovery::{DiscoveryRoots, PreparedExecutable},
     launcher::{PreparedWindowsLaunch, ProfileLaunchInput},
-    recovery::{
-        prove_orphan_gone, release_exact, CustodyLocks, WindowsOrphanProcessControl,
-        WindowsRecoveryClear,
-    },
+    recovery::WindowsRecoveryClear,
     teardown::{LiveProcess, Released},
 };
-use crate::{JournalPersistence, PlaneJournalStorage};
+use crate::JournalPersistence;
+
+#[path = "live.rs"]
+mod live;
+#[path = "writer.rs"]
+mod writer;
 
 pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_config};
 
-type Startup = WindowsStartup<PlaneJournalStorage>;
+pub(crate) use live::reap_unpublished;
 
 #[cfg(test)]
 thread_local! {
@@ -47,7 +42,11 @@ thread_local! {
 }
 
 pub struct ProductionLaunchService {
-    startup: Result<Startup, RecoveryFailure>,
+    startup: Result<Arc<writer::LaunchState>, RecoveryFailure>,
+    pending_profiles: Mutex<Vec<live::ProfileCleanup>>,
+    #[cfg(test)]
+    pub(crate) test_trace:
+        Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>,
     // Launch inputs are read once; construction does not inspect discovery roots or images.
     config: BrowserConfig,
     roots: DiscoveryRoots,
@@ -63,21 +62,14 @@ impl ProductionLaunchService {
         let startup = match persistence {
             JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
                 .ok_or(RecoveryFailure::JournalOpen)
-                .and_then(|home| recover_at_data_home(&home, &config)),
-            JournalPersistence::Isolated => open_windows_startup(
-                || {
-                    DurableLaunchJournal::open(
-                        launch_journal_config(),
-                        PlaneJournalStorage::InMemory(InMemoryJournalStorage::new()),
-                    )
-                },
-                || Ok(()),
-                |_, _| Err(OrphanProfileCustodyFailure),
-            )
-            .and_then(|startup| startup.ok_or(RecoveryFailure::JournalOpen)),
+                .and_then(|home| writer::LaunchState::durable(&home, &config)),
+            JournalPersistence::Isolated => writer::LaunchState::isolated(),
         };
         let service = Self {
-            startup,
+            startup: startup.map(Arc::new),
+            pending_profiles: Mutex::default(),
+            #[cfg(test)]
+            test_trace: Mutex::default(),
             config,
             roots: DiscoveryRoots::from_environment(),
             environment: std::env::vars_os().collect(),
@@ -103,9 +95,11 @@ impl ProductionLaunchService {
         roots: DiscoveryRoots,
         environment: Vec<(OsString, OsString)>,
     ) -> Result<Self, RecoveryFailure> {
-        let startup = recover_at_data_home(home, &config)?;
+        let startup = writer::LaunchState::durable(home, &config)?;
         Ok(Self {
-            startup: Ok(startup),
+            startup: Ok(Arc::new(startup)),
+            pending_profiles: Mutex::default(),
+            test_trace: Mutex::default(),
             config,
             roots,
             environment,
@@ -121,10 +115,6 @@ impl ProductionLaunchService {
             .pending
     }
 
-    #[allow(
-        dead_code,
-        reason = "the live path needs bounded CDP before it can prepare Chrome"
-    )]
     pub(crate) fn prepare_executable(
         &self,
     ) -> Result<PreparedExecutable, crate::windows_launch::discovery::DiscoveryError> {
@@ -133,10 +123,6 @@ impl ProductionLaunchService {
         self.roots.prepare(&self.config)
     }
 
-    #[allow(
-        dead_code,
-        reason = "the live path needs bounded CDP before it can hold a profile"
-    )]
     pub(crate) fn prepare_barred(
         &self,
         executable: PreparedExecutable,
@@ -147,10 +133,6 @@ impl ProductionLaunchService {
         PreparedWindowsLaunch::prepare(executable, input, environment)
     }
 
-    #[allow(
-        dead_code,
-        reason = "public Windows launch does not yet acquire a profile or hand off a session"
-    )]
     pub(crate) fn launch_prepared(
         &self,
         prepared: PreparedWindowsLaunch,
@@ -162,10 +144,6 @@ impl ProductionLaunchService {
         prepared.launch_to_readiness(journal, deadline_ms, clock, rollback)
     }
 
-    #[allow(
-        dead_code,
-        reason = "public Windows launch does not yet hand off a session"
-    )]
     pub(crate) fn live_session(
         ready: ReadyAttestedBrowser<Released, WindowsCdpPipe>,
         cleanup: Box<dyn SessionCleanup>,
@@ -181,53 +159,25 @@ impl ProductionLaunchService {
 impl BrowserSessionLauncher for ProductionLaunchService {
     fn launch(
         &self,
-        _accepted: &AcceptedBindFacts,
+        accepted: &AcceptedBindFacts,
         _browser_session_id: &str,
     ) -> Result<LaunchedBrowser, Value> {
-        if self.startup.is_err() {
-            return Err(json!({
+        #[cfg(test)]
+        let _trace = crate::windows_launch::real_browser_tests::setup_trace(
+            self.test_trace.lock().unwrap().clone(),
+        );
+        let state = self.startup.as_ref().map_err(|_| {
+            json!({
                 "outcome": "internal_failure",
                 "stage": "startup_recovery",
                 "reason_code": "browser_launch_recovery_failed",
-            }));
-        }
-        // Do not prepare a profile or child until the session can own deadline-bounded CDP I/O.
-        Err(PlatformLaunchError::ProcessControl.refusal())
+            })
+        })?;
+        let executable = self.prepare_executable().map_err(live::discovery_refusal)?;
+        #[cfg(test)]
+        crate::windows_launch::real_browser_tests::mark("discovered");
+        state
+            .with_journal(|journal| self.launch_coordinated(state, journal, executable, accepted))
+            .map_err(|_| crate::browser_session::internal_failure_reply("launch_journal"))?
     }
-}
-
-fn recover_at_data_home(home: &Path, config: &BrowserConfig) -> Result<Startup, RecoveryFailure> {
-    #[cfg(test)]
-    STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
-    let lifecycle = data_root::open_at_data_home(home)
-        .ok()
-        .flatten()
-        .ok_or(RecoveryFailure::JournalOpen)?;
-    let profile_root = lifecycle.registry().root().canonical_path();
-    // Serialize the fresh journal read and its writeback across module processes.
-    // A future launch writer must take this same guard before opening its snapshot.
-    let guard = cerebellum_core::private_fs::open_lock(&profile_root.join("launch-journal.lock"))
-        .map_err(|_| RecoveryFailure::JournalOpen)?;
-    guard.lock().map_err(|_| RecoveryFailure::JournalOpen)?;
-    let journal_dir = home.join("cortexkit").join("cerebellum").join("journal");
-    let journal_dir = HeldManagedRoot::open_windows(&journal_dir, true)
-        .map_err(|_| RecoveryFailure::JournalOpen)?;
-    let journal_path = journal_dir.canonical_path().join(LAUNCH_JOURNAL_FILE_NAME);
-    let mut control = WindowsOrphanProcessControl {
-        reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
-    };
-    open_windows_startup_with_control(
-        || {
-            let storage = FilesystemJournalStorage::prepare(journal_path)
-                .map_err(cerebellum_core::journal::BindingError::Storage)?;
-            DurableLaunchJournal::open(
-                launch_journal_config(),
-                PlaneJournalStorage::Filesystem(storage),
-            )
-        },
-        || CustodyLocks::open_filesystem(profile_root).map_err(|_| RecoveryFailure::JournalOpen),
-        release_exact,
-        |locks, intent, generation| prove_orphan_gone(locks, intent, generation, &mut control),
-    )
-    .and_then(|startup| startup.ok_or(RecoveryFailure::JournalOpen))
 }

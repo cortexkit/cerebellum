@@ -10,7 +10,7 @@ use crate::browser::navigation::CdpNavigationDriver;
 use crate::browser_launch::PlatformLaunchError;
 use crate::browser_launch_readiness::{ChildExitStatus, HandshakeProcess, ReadyAttestedBrowser};
 use crate::browser_session::{
-    BrowserExitProbe, NavigationDriveError, OwnedBrowserProcess, ProcessControlFailure,
+    BrowserExitProbe, BrowserKiller, KillOutcome, OwnedBrowserProcess, ProcessControlFailure,
     ProcessControlStep,
 };
 use crate::cdp::WindowsCdpPipe;
@@ -164,7 +164,9 @@ impl LiveProcess {
             teardown_until: None,
             terminate_requested: false,
             #[cfg(test)]
-            trace: test_hooks::TraceOnDrop(test_hooks::LIVE_TRACE.take()),
+            trace: test_hooks::TraceOnDrop(test_hooks::LIVE_TRACE.take().or_else(|| {
+                super::real_browser_tests::current_trace().map(|trace| Arc::clone(&trace.events))
+            })),
             #[cfg(test)]
             timeout_fixture,
         }
@@ -174,6 +176,14 @@ impl LiveProcess {
         *self
             .teardown_until
             .get_or_insert_with(|| Instant::now() + self.policy.budget)
+    }
+
+    fn cdp_driver(&self) -> Option<&CdpNavigationDriver<WindowsCdpPipe>> {
+        Some(&self.driver)
+    }
+
+    fn cdp_driver_mut(&mut self) -> Option<&mut CdpNavigationDriver<WindowsCdpPipe>> {
+        Some(&mut self.driver)
     }
 }
 
@@ -189,17 +199,28 @@ impl BrowserExitProbe for RootExitProbe {
     }
 }
 
+struct JobShutdownKiller(Arc<DevToolsProcess>);
+
+impl BrowserKiller for JobShutdownKiller {
+    fn kill_exact_generation(&self) -> KillOutcome {
+        // The retained job handle names only the process family we created.
+        // Never signal by PID and never use the CDP owner to terminate the job.
+        match drain_job(&self.0) {
+            Ok(()) => KillOutcome::Dead,
+            Err(_) => KillOutcome::Refused,
+        }
+    }
+}
+
 impl OwnedBrowserProcess for LiveProcess {
     fn connection_readiness(&self) -> std::io::Result<Option<DevToolsReadiness>> {
         Ok(Some(self.readiness.clone()))
     }
 
-    fn service_connection(&mut self) -> Result<bool, NavigationDriveError> {
-        self.driver.service_connection()
-    }
+    crate::browser_launch_shared::cdp_delegation::delegate_cdp_operations!();
 
-    fn enable_connection_service(&mut self) {
-        self.driver.enable_connection_service();
+    fn shutdown_killer(&self) -> Option<Arc<dyn BrowserKiller>> {
+        Some(Arc::new(JobShutdownKiller(Arc::clone(&self.process))))
     }
 
     fn generation_matches(&self) -> bool {

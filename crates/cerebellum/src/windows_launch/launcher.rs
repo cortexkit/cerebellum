@@ -313,6 +313,8 @@ impl BarredLaunchProcess for WindowsBarredProcess {
         #[cfg(test)]
         let (command, response) = {
             RESUMES.with(|count| count.set(count.get() + 1));
+            super::real_browser_tests::mark("resumed");
+            super::real_browser_tests::observe_root(&process);
             if BREAK_RELEASED_PIPE.replace(false) {
                 let (broken_command, broken_response, reader, writer) = PreparedDevToolsPipe::new()
                     .expect("private pipe for the released failure fixture")

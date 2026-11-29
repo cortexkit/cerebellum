@@ -147,7 +147,7 @@ mod recovery_release {
         let journal = FilesystemProfileCustodyJournal::open(path.join(LOCK_DIRECTORY)).unwrap();
         let mut locks = ProfileCustodyLocks::open(
             &path,
-            supervisor,
+            SupervisorGeneration::from_windows_filetime(101, 10),
             journal,
             Liveness {
                 reads: Cell::new(0),

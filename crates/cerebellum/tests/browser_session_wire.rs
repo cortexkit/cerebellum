@@ -2929,17 +2929,7 @@ fn build_an_isolated_plane_with_a_launcher() {
         )))]
         assert!(planes.launch_service.is_none());
         #[cfg(all(windows, feature = "windows-browser-release"))]
-        {
-            // The Windows service recovers against its in-memory journal at
-            // construction. It refuses launch before discovery or profile
-            // custody until DevTools pipe writes can enforce a deadline.
-            // Require that refusal so a missing service cannot pass on an
-            // empty data home alone; the parent checks that no store was created.
-            assert!(planes.launch_service.is_some());
-            let reply = response_body(&planes, 1, "browser.launch", json!({})).await;
-            assert_eq!(reply["outcome"], "launch_refused", "{reply}");
-            assert_eq!(reply["reason_code"], "platform_launch_failed", "{reply}");
-        }
+        assert!(planes.launch_service.is_some());
         // The computer plane journals too; an isolated plane still serves it,
         // from memory.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2950,7 +2940,11 @@ fn build_an_isolated_plane_with_a_launcher() {
         );
     });
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, feature = "windows-browser-release")
+    ))]
     take_profile_custody_through_an_isolated_launch_service(&data_home);
 }
 
@@ -2962,23 +2956,35 @@ fn build_an_isolated_plane_with_a_launcher() {
 /// never be opened and an empty data home would prove nothing about them.
 /// The service is built directly because the plane holds it behind the
 /// launcher trait; `Planes` passes its persistence to this same constructor.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, feature = "windows-browser-release")
+))]
 fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path::Path) {
     use cerebellum_core::identity::{
         AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
     };
 
+    let config = cerebellum::browser_config::BrowserConfig {
+        executable_path: Some(std::env::current_exe().expect("the test binary is a file")),
+        expected_identity: Some("test.identity".into()),
+        launch_handshake_deadline_ms: 10_000,
+        termination_grace_period_ms: 1_000,
+        browser_idle_timeout_ms: 60_000,
+        browser_exit_observation_deadline_ms: 5_000,
+        navigation_settle_deadline_ms: 10_000,
+    };
+    #[cfg(unix)]
     let service = cerebellum::browser_launch_service::ProductionLaunchService::open(
-        cerebellum::browser_config::BrowserConfig {
-            executable_path: Some(std::env::current_exe().expect("the test binary is a file")),
-            expected_identity: Some("test.identity".into()),
-            launch_handshake_deadline_ms: 10_000,
-            termination_grace_period_ms: 1_000,
-            browser_idle_timeout_ms: 60_000,
-            browser_exit_observation_deadline_ms: 5_000,
-            navigation_settle_deadline_ms: 10_000,
-        },
+        config,
         cerebellum::JournalPersistence::Isolated,
+    );
+    #[cfg(windows)]
+    let service = cerebellum::browser_launch_service::ProductionLaunchService::open_publishing(
+        config,
+        cerebellum::JournalPersistence::Isolated,
+        &cerebellum::launch_recovery::LaunchRecoveryRegistry::default(),
     );
     let accepted = AcceptedBindFacts {
         identity: RouteIdentity {
