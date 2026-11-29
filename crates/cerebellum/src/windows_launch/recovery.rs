@@ -158,14 +158,26 @@ fn recorded_holder(
 pub(crate) fn release_exact(
     locks: &mut CustodyLocks,
     intent: &AuthorizedLaunchIntent,
+    lifecycle: &crate::profile::ProfileLifecycle,
 ) -> Result<(), OrphanProfileCustodyFailure> {
     let recorded = recorded_holder(intent)?;
     locks
-        .release_recovered_windows(
+        .release_recovered_windows_with(
             &recorded.key,
             recorded.holder,
             recorded.supervisor,
             &recorded.profile,
+            |still_gone| {
+                lifecycle
+                    .recover_windows_attachment(
+                        &recorded.profile,
+                        recorded.holder,
+                        recorded.supervisor,
+                        |attempt| attempt == intent.launch_attempt_id,
+                        still_gone,
+                    )
+                    .is_ok()
+            },
         )
         .map_err(|_| OrphanProfileCustodyFailure)
 }

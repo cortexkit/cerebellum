@@ -63,6 +63,57 @@ fn current_and_replaced() -> (SupervisorGeneration, SupervisorGeneration) {
 }
 
 #[cfg(feature = "windows-browser-release")]
+#[test]
+fn windows_attachment_pre_intent_requires_a_complete_read_without_either_id() {
+    let mut journal = open(InMemoryJournalStorage::new()).unwrap();
+    let (_, previous) = current_and_replaced();
+    let intent = request(previous).durable_intent();
+    let holder = intent.holder_id.as_str();
+    let attempt = intent.launch_attempt_id.as_str();
+    assert!(journal.windows_pre_intent(holder, Some(attempt)));
+    let mut handle = journal.record_intent(&intent).unwrap();
+    assert!(!journal.windows_pre_intent(holder, None));
+    assert!(!journal.windows_pre_intent("other-holder", Some(attempt)));
+    assert!(journal.windows_pre_intent("other-holder", Some("other-attempt")));
+    let generation = barred(intent.clone(), previous).generation;
+    journal.record_generation(&mut handle, &generation).unwrap();
+    assert!(
+        !journal.windows_pre_intent("other-holder", Some("other-attempt")),
+        "a partial record is not an affirmative absence"
+    );
+    assert!(journal.terminalize_recovered(handle.sequence()).is_some());
+    assert!(
+        !journal.windows_pre_intent(holder, Some(attempt)),
+        "a retained terminal intent still proves the attempt had an intent"
+    );
+}
+
+#[cfg(feature = "windows-browser-release")]
+#[test]
+fn windows_attachment_pre_intent_refuses_a_pruned_journal_sequence() {
+    use cerebellum_core::journal::JournalError;
+
+    let mut journal = open(InMemoryJournalStorage::new()).unwrap();
+    let (_, previous) = current_and_replaced();
+    let intent = request(previous).durable_intent();
+    let handle = journal.record_intent(&intent).unwrap();
+    assert!(journal.terminalize_recovered(handle.sequence()).is_some());
+    journal
+        .core
+        .retention_set(JournalConfig {
+            journal_retention_bytes: 1,
+            journal_max_entry_bytes: 1,
+        })
+        .unwrap();
+    assert!(handle.sequence() < journal.core.next_sequence());
+    assert!(matches!(
+        journal.read_attempt(handle.sequence()),
+        Err(JournalError::ObligationUnknown)
+    ));
+    assert!(!journal.windows_pre_intent(&intent.holder_id, Some(&intent.launch_attempt_id)));
+}
+
+#[cfg(feature = "windows-browser-release")]
 fn barred(intent: AuthorizedLaunchIntent, root: SupervisorGeneration) -> LaunchAttestationRecord {
     let (identifier, hash) = match &intent.verified_executable_identity {
         crate::browser_launch::VerifiedExecutableIdentity::CodeSignedFile {

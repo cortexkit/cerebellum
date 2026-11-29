@@ -1,0 +1,458 @@
+//! Compose verified launch, pinned profile custody and the live session owner.
+
+use std::{path::PathBuf, sync::Arc};
+
+use cerebellum_core::identity::{AcceptedBindFacts, ControlOperationRefusal, SessionKind};
+use cerebellum_windows::identity::checked_path_forms;
+use serde_json::{json, Value};
+
+use crate::{
+    browser_launch::{
+        windows_recovery::live_journal::SessionCommitment, AttestedLaunchError,
+        BrowserLaunchOutcome, HeldOpenedProfile, LaunchCleanupStage, LaunchProfile,
+        LaunchProfileIdentity, LaunchRouteIdentity, PlatformLaunchError, ProfileBoundLaunch,
+    },
+    browser_launch_readiness::{
+        AttestedReadinessError, FailedLaunchRollback, HandshakeProcess,
+        ProfileStartupIndeterminate, SystemHandshakeClock,
+    },
+    browser_launch_shared::{map_readiness_error, stamped_context},
+    browser_session::{
+        internal_failure_reply, BrowserSessionTerminalOutcome, CleanupStage, LaunchedBrowser,
+        SessionCleanup, SessionCleanupOutcome,
+    },
+    profile::{
+        DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileDisposition,
+        ProfileLifecycle,
+    },
+    profile_custody::{current_supervisor_generation, with_lease_holder, ProfileCustodyKey},
+    windows_launch::{
+        discovery::{DiscoveryError, PreparedExecutable},
+        launcher::ProfileLaunchInput,
+        recovery::CustodyLocks,
+    },
+};
+
+use super::{
+    writer::{Journal, LaunchState},
+    ProductionLaunchService,
+};
+
+impl ProductionLaunchService {
+    pub(super) fn launch_coordinated(
+        &self,
+        state: &Arc<LaunchState>,
+        journal: &mut Journal,
+        executable: PreparedExecutable,
+        accepted: &AcceptedBindFacts,
+    ) -> Result<LaunchedBrowser, Value> {
+        let attempt = new_attempt_id()?;
+        let mut profile = self.take_profile(state, journal, accepted, &attempt)?;
+        #[cfg(test)]
+        crate::windows_launch::real_browser_tests::mark("custody acquired");
+        let holder = profile.holder.clone();
+        let prepared = profile
+            .launch_input(accepted, &attempt)
+            .and_then(|input| self.prepare_barred(executable, input));
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(self.rollback_before_ready(state, profile, error.refusal())),
+        };
+        let ready = match self.launch_prepared(
+            prepared,
+            journal,
+            &mut SystemHandshakeClock,
+            &mut profile,
+        ) {
+            Ok(ready) => ready,
+            Err(error) => {
+                // A failed drain never calls rollback. Keep the profile pin
+                // and exact holder until this supervisor ends and recovery
+                // can evaluate the durable evidence.
+                if profile.held.is_some() || profile.rollback_failure.is_some() {
+                    state.retain_scratch();
+                    self.pending_profiles
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(profile);
+                } else if matches!(error, AttestedReadinessError::AttestedLaunch(_)) {
+                    journal
+                        .finish_windows_failed_launch(&holder, &attempt)
+                        .map_err(|_| internal_failure_reply("journal_finalization"))?;
+                }
+                return Err(map_readiness_error(error));
+            }
+        };
+        let Some(commitment) =
+            journal.windows_session_commitment(&ready.attestation.generation.intent)
+        else {
+            return Err(if ready.process.terminate_and_reap().is_ok() {
+                self.rollback_before_ready(
+                    state,
+                    profile,
+                    internal_failure_reply("journal_finalization"),
+                )
+            } else {
+                state.retain_scratch();
+                self.pending_profiles
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(profile);
+                json!({"outcome": "cleanup_failure", "stage": "reap"})
+            });
+        };
+        #[cfg(test)]
+        crate::windows_launch::real_browser_tests::mark("ready");
+        Ok(Self::live_session(
+            ready,
+            Box::new(LiveCleanup {
+                profile,
+                state: Arc::clone(state),
+                commitment,
+                outcome: None,
+                result: None,
+                #[cfg(test)]
+                trace: crate::windows_launch::real_browser_tests::current_trace(),
+            }),
+        ))
+    }
+
+    fn rollback_before_ready(
+        &self,
+        state: &LaunchState,
+        mut profile: ProfileCleanup,
+        refusal: Value,
+    ) -> Value {
+        let refusal = profile.rollback_or(refusal);
+        if profile.rollback_failure.is_some() {
+            state.retain_scratch();
+            self.pending_profiles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(profile);
+        }
+        refusal
+    }
+
+    /// Exercise the same profile acquisition and rollback without starting an image.
+    #[doc(hidden)]
+    pub fn take_and_return_profile_custody(
+        &self,
+        accepted: &AcceptedBindFacts,
+        _browser_session_id: &str,
+    ) -> Result<PathBuf, Value> {
+        let state = self
+            .startup
+            .as_ref()
+            .map_err(|_| internal_failure_reply("startup_recovery"))?;
+        let attempt = new_attempt_id()?;
+        state
+            .with_journal(|journal| {
+                let mut profile = self.take_profile(state, journal, accepted, &attempt)?;
+                let path = profile.directory.clone();
+                profile
+                    .rollback_once()
+                    .map_err(|_| internal_failure_reply("custody_release"))?;
+                Ok(path)
+            })
+            .map_err(|_| internal_failure_reply("launch_journal"))?
+    }
+
+    fn take_profile(
+        &self,
+        state: &LaunchState,
+        journal: &Journal,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+    ) -> Result<ProfileCleanup, Value> {
+        let no_profile = || json!({"outcome": "no_profile", "profile_disposition": "none"});
+        if accepted.agent_project_id_attested
+            && !accepted.acts_as_agent
+            && accepted.identity.session_kind == SessionKind::Primary
+        {
+            return Err(no_profile());
+        }
+        if accepted.identity.agent_project_id.is_empty() {
+            let refusal = ControlOperationRefusal::AgentProjectIdUnattested;
+            return Err(
+                json!({"outcome": "authorization_denied", "reason": refusal.reason_code(), "remedy": accepted.control_refusal_remedy(refusal)}),
+            );
+        }
+        let context =
+            stamped_context(accepted).map_err(|_| json!({"outcome": "authorization_denied"}))?;
+        let key = match context.profile_disposition() {
+            ProfileDisposition::Durable => ProfileCustodyKey::durable(context.agent_project_id()),
+            ProfileDisposition::Disposable => ProfileCustodyKey::disposable_route(
+                context.agent_project_id(),
+                context.conversation_key(),
+                attempt,
+            ),
+            ProfileDisposition::None => return Err(no_profile()),
+        };
+        let mut lifecycle = state
+            .lifecycle()
+            .map_err(|_| internal_failure_reply("profile_registry"))?;
+        let mut locks = CustodyLocks::open_filesystem(lifecycle.registry().root().canonical_path())
+            .map_err(
+                |_| json!({"outcome": "custody_locks_unavailable", "stage": "custody_locks"}),
+            )?;
+        let supervisor = current_supervisor_generation()
+            .map_err(|_| internal_failure_reply("custody_acquisition"))?;
+        let invocation = InvocationToken::from_trusted_invocation(format!("invocation-{attempt}"));
+        let reservation = JournalReservationHandle::from_recorded_reservation(
+            &invocation,
+            format!("reservation-{attempt}"),
+        );
+        let commitment = DispatchCommitmentToken::from_durable_commitment(
+            &invocation,
+            &reservation,
+            format!("commitment-{attempt}"),
+        );
+        let mut binding = ProfileBoundLaunch::new(&mut lifecycle, &mut locks)
+            .with_launch_timeout(self.config.launch_handshake_deadline_ms);
+        let holder = accepted
+            .flow_id
+            .as_ref()
+            .map_or_else(cortexkit_resource_busy::Holder::head, |id| {
+                cortexkit_resource_busy::Holder::flow(id.clone())
+            });
+        let prepared = with_lease_holder(holder, || {
+            binding.acquire_and_prepare_with(
+                key,
+                &invocation,
+                &reservation,
+                &context,
+                |lifecycle, locks, key, holder| {
+                    locks.acquire_windows_recovering(
+                        key,
+                        holder,
+                        |directory, old, supervisor, still_gone| {
+                            journal.windows_pre_intent(old.as_str(), None)
+                                && directory.is_none_or(|directory| {
+                                    lifecycle
+                                        .recover_windows_attachment(
+                                            directory,
+                                            old.as_str(),
+                                            supervisor,
+                                            |attempt| {
+                                                journal
+                                                    .windows_pre_intent(old.as_str(), Some(attempt))
+                                            },
+                                            still_gone,
+                                        )
+                                        .is_ok()
+                                })
+                        },
+                    )
+                },
+            )
+        })
+        .map_err(|outcome| retain_on_cleanup_failure(state, outcome))?;
+        let opened = binding
+            .launch_windows_prepared(prepared, &commitment, attempt)
+            .map_err(|outcome| retain_on_cleanup_failure(state, outcome))?;
+        let Some(uuid) = lifecycle
+            .current_open(context.conversation_key())
+            .profile_uuid
+        else {
+            ProfileBoundLaunch::new(&mut lifecycle, &mut locks)
+                .rollback_opened(opened)
+                .map_err(|outcome| retain_on_cleanup_failure(state, outcome))?;
+            return Err(internal_failure_reply("profile_uuid_lookup"));
+        };
+        Ok(ProfileCleanup {
+            directory: opened.profile_directory().to_owned(),
+            holder: opened.holder_id().as_str().to_owned(),
+            supervisor,
+            uuid,
+            lifecycle,
+            locks,
+            held: Some(opened),
+            rollback_failure: None,
+        })
+    }
+}
+
+fn retain_on_cleanup_failure(state: &LaunchState, outcome: BrowserLaunchOutcome) -> Value {
+    if matches!(outcome, BrowserLaunchOutcome::CleanupFailure { .. }) {
+        state.retain_scratch();
+    }
+    outcome.as_json()
+}
+
+pub(super) fn new_attempt_id() -> Result<String, Value> {
+    use std::fmt::Write;
+    let mut entropy = [0_u8; 16];
+    getrandom::getrandom(&mut entropy)
+        .map_err(|_| internal_failure_reply("custody_holder_mint"))?;
+    let mut id = "windows-launch-".to_string();
+    for byte in entropy {
+        let _ = write!(id, "{byte:02x}");
+    }
+    Ok(id)
+}
+
+pub(super) fn discovery_refusal(error: DiscoveryError) -> Value {
+    match error {
+        DiscoveryError::ExplicitMissing { path } => {
+            json!({"outcome": "executable_missing", "expected_path": path})
+        }
+        DiscoveryError::Exhausted { .. } => json!({"outcome": "executable_missing"}),
+        _ => json!({"outcome": "identity_unverifiable"}),
+    }
+}
+
+pub(super) struct ProfileCleanup {
+    directory: PathBuf,
+    holder: String,
+    supervisor: crate::profile_custody::SupervisorGeneration,
+    uuid: String,
+    lifecycle: ProfileLifecycle,
+    locks: CustodyLocks,
+    held: Option<HeldOpenedProfile>,
+    rollback_failure: Option<CleanupStage>,
+}
+
+impl ProfileCleanup {
+    fn launch_input(
+        &self,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+    ) -> Result<ProfileLaunchInput, PlatformLaunchError> {
+        let path = checked_path_forms(self.directory.as_os_str())
+            .map_err(|_| PlatformLaunchError::Spawn)?;
+        Ok(ProfileLaunchInput {
+            route: LaunchRouteIdentity {
+                principal: accepted
+                    .principal
+                    .as_ref()
+                    .map(|principal| format!("{principal:?}"))
+                    .unwrap_or_default(),
+                conversation_key: accepted.identity.conversation_key.clone(),
+                agent_project_id: accepted.identity.agent_project_id.clone(),
+                session_kind: accepted.identity.session_kind,
+            },
+            profile: LaunchProfileIdentity {
+                profile_uuid: self.uuid.clone(),
+                canonical_profile_path: Vec::new(),
+                disposition: LaunchProfile::Registry(accepted.identity.profile_disposition),
+            },
+            canonical_directory: self.directory.clone(),
+            working_directory: PathBuf::from(path.spawn()),
+            attempt_id: attempt.to_owned(),
+            holder_id: self.holder.clone(),
+            supervisor: self.supervisor,
+        })
+    }
+
+    fn rollback_or(&mut self, refusal: Value) -> Value {
+        self.rollback_once().map_or_else(
+            |stage| json!({"outcome": "cleanup_failure", "stage": stage.as_str()}),
+            |()| refusal,
+        )
+    }
+
+    fn rollback_once(&mut self) -> Result<(), CleanupStage> {
+        if let Some(stage) = self.rollback_failure {
+            return Err(stage);
+        }
+        let Some(held) = self.held.take() else {
+            return Ok(());
+        };
+        let result = ProfileBoundLaunch::new(&mut self.lifecycle, &mut self.locks)
+            .rollback_opened(held)
+            .map_err(|outcome| match outcome {
+                BrowserLaunchOutcome::CleanupFailure {
+                    stage: LaunchCleanupStage::DisposableDelete,
+                } => CleanupStage::DisposableDelete,
+                BrowserLaunchOutcome::CleanupFailure {
+                    stage: LaunchCleanupStage::RecordTerminalization,
+                } => CleanupStage::RecordTerminalization,
+                _ => CleanupStage::CustodyRelease,
+            });
+        self.rollback_failure = result.err();
+        result
+    }
+}
+
+impl FailedLaunchRollback for ProfileCleanup {
+    fn rollback(&mut self, _: &ProfileStartupIndeterminate) -> Result<(), PlatformLaunchError> {
+        self.rollback_once()
+            .map_err(|_| PlatformLaunchError::ProcessControl)
+    }
+
+    fn rollback_attested(&mut self, _: &AttestedLaunchError) -> Result<(), PlatformLaunchError> {
+        self.rollback_once()
+            .map_err(|_| PlatformLaunchError::ProcessControl)
+    }
+}
+
+struct LiveCleanup {
+    profile: ProfileCleanup,
+    state: Arc<LaunchState>,
+    commitment: SessionCommitment,
+    outcome: Option<BrowserSessionTerminalOutcome>,
+    result: Option<Result<SessionCleanupOutcome, CleanupStage>>,
+    #[cfg(test)]
+    trace: Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>,
+}
+
+pub(crate) fn reap_unpublished(mut browser: crate::browser_session::UnestablishedBrowser) -> Value {
+    // No connection owner started. Prove the job drained before touching the
+    // registry; if accounting fails, leave the durable claim for recovery.
+    if browser.process.wait_until_reaped().is_err() {
+        return json!({"outcome":"cleanup_failure", "stage":"reap"});
+    }
+    browser
+        .cleanup
+        .set_terminal_outcome(BrowserSessionTerminalOutcome::ConnectorFailure);
+    match browser.cleanup.after_reap() {
+        Ok(_) => json!({"outcome":"internal_failure"}),
+        Err(stage) => json!({"outcome":"cleanup_failure", "stage":stage.as_str()}),
+    }
+}
+
+impl SessionCleanup for LiveCleanup {
+    fn custody_holder_id(&self) -> Option<&str> {
+        Some(&self.profile.holder)
+    }
+
+    fn set_terminal_outcome(&mut self, outcome: BrowserSessionTerminalOutcome) {
+        self.outcome = Some(outcome);
+    }
+
+    fn after_reap(&mut self) -> Result<SessionCleanupOutcome, CleanupStage> {
+        if let Some(result) = self.result {
+            return result;
+        }
+        let outcome = self.outcome.ok_or(CleanupStage::RecordTerminalization)?;
+        let result = self
+            .state
+            .with_journal(|journal| {
+                self.profile.rollback_once()?;
+                journal
+                    .finish_windows_session(&self.commitment, outcome)
+                    .map_err(|_| CleanupStage::RecordTerminalization)?;
+                #[cfg(test)]
+                if let Some(trace) = &self.trace {
+                    trace
+                        .events
+                        .lock()
+                        .unwrap()
+                        .push("custody and journal settled");
+                }
+                Ok(SessionCleanupOutcome::Complete)
+            })
+            .map_err(|_| CleanupStage::RecordTerminalization)?;
+        self.result = Some(result);
+        result
+    }
+}
+
+impl Drop for LiveCleanup {
+    fn drop(&mut self) {
+        if self.profile.held.is_some() || self.profile.rollback_failure.is_some() {
+            self.state.retain_scratch();
+        }
+    }
+}

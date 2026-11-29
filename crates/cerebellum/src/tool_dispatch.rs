@@ -2433,14 +2433,39 @@ pub(super) async fn handle_browser_control(
                     cleanup,
                     executable_identity_checkpoints,
                 }) => {
-                    let Some((id, lease, cancelled)) = planes.sessions.establish_ready(
+                    #[cfg(not(all(windows, feature = "windows-browser-release")))]
+                    let established = planes.sessions.establish_ready(
                         &accepted.identity.conversation_key,
                         accepted.identity.profile_disposition,
                         config,
                         clock,
                         process,
                         cleanup,
-                    ) else {
+                    );
+                    #[cfg(all(windows, feature = "windows-browser-release"))]
+                    let established = match planes.sessions.try_establish_ready(
+                        &accepted.identity.conversation_key,
+                        accepted.identity.profile_disposition,
+                        config,
+                        clock,
+                        process,
+                        cleanup,
+                    ) {
+                        Ok(ready) => Some(ready),
+                        Err(browser) => {
+                            let refusal = tokio::task::spawn_blocking(move || {
+                                crate::browser_launch_service::reap_unpublished(browser)
+                            })
+                            .await
+                            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
+                            planes
+                                .sessions
+                                .abandon_launch_slot(&accepted.identity.conversation_key);
+                            planes.browser.end_context(&accepted.identity, false).await;
+                            return refusal;
+                        }
+                    };
+                    let Some((id, lease, cancelled)) = established else {
                         planes
                             .sessions
                             .abandon_launch_slot(&accepted.identity.conversation_key);

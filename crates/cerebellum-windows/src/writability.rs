@@ -40,6 +40,11 @@ const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const ENTRY_LIMIT: usize = 4096;
 
+#[cfg(any(test, feature = "spawn-test-fixtures"))]
+mod acl_fixture;
+#[cfg(feature = "spawn-test-fixtures")]
+pub use acl_fixture::InstallFixtureAcl;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallWritability {
     Writable,

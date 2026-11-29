@@ -4046,6 +4046,15 @@ impl ProfileLifecycle {
         prepared: PreparedOpen,
         token: &DispatchCommitmentToken,
     ) -> LaunchResult {
+        self.launch_prepared_context_with_identity(prepared, token, None)
+    }
+
+    fn launch_prepared_context_with_identity(
+        &mut self,
+        prepared: PreparedOpen,
+        token: &DispatchCommitmentToken,
+        identity: Option<(String, ProcessIdentity)>,
+    ) -> LaunchResult {
         if prepared.namespace != self.namespace {
             return LaunchResult::Closed(ProfileOutcome::InternalFailure {
                 reason_code: "prepared_launch_namespace_mismatch",
@@ -4115,36 +4124,30 @@ impl ProfileLifecycle {
             }
             PreparedKind::Creating(kind) => {
                 let project = state.project_id.clone();
+                let (attachment_id, process) = identity.unwrap_or_else(|| {
+                    (
+                        format!("attachment-{}", state.id),
+                        ProcessIdentity {
+                            pid: std::process::id(),
+                            start_token: format!("s8-{}", state.id),
+                        },
+                    )
+                });
+                let attach = |record: &mut RegistryRecord| {
+                    if record.profile_uuid != uuid {
+                        return Err(RegistryError::Conflict);
+                    }
+                    record.state = ProfileState::Attached;
+                    record.session_id = Some(state.conversation_key.clone());
+                    record.attachment_id = Some(attachment_id.clone());
+                    record.process = Some(process.clone());
+                    record.seal_state = SealState::Available;
+                    Ok(())
+                };
                 let updated = if kind == ProfileKind::Disposable {
-                    self.registry.update_record_by_uuid(&uuid, |record| {
-                        if record.profile_uuid != uuid {
-                            return Err(RegistryError::Conflict);
-                        }
-                        record.state = ProfileState::Attached;
-                        record.session_id = Some(state.conversation_key.clone());
-                        record.attachment_id = Some(format!("attachment-{}", state.id));
-                        record.process = Some(ProcessIdentity {
-                            pid: std::process::id(),
-                            start_token: format!("s8-{}", state.id),
-                        });
-                        record.seal_state = SealState::Available;
-                        Ok(())
-                    })
+                    self.registry.update_record_by_uuid(&uuid, attach)
                 } else {
-                    self.registry.update_record(&project, |record| {
-                        if record.profile_uuid != uuid {
-                            return Err(RegistryError::Conflict);
-                        }
-                        record.state = ProfileState::Attached;
-                        record.session_id = Some(state.conversation_key.clone());
-                        record.attachment_id = Some(format!("attachment-{}", state.id));
-                        record.process = Some(ProcessIdentity {
-                            pid: std::process::id(),
-                            start_token: format!("s8-{}", state.id),
-                        });
-                        record.seal_state = SealState::Available;
-                        Ok(())
-                    })
+                    self.registry.update_record(&project, attach)
                 };
                 if updated.is_err() {
                     return LaunchResult::Closed(ProfileOutcome::StorageUnavailable {
@@ -4855,3 +4858,5 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(windows, feature = "windows-browser-release"))]
+pub(crate) mod windows_attachment;

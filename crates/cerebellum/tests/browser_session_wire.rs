@@ -2917,7 +2917,11 @@ fn build_an_isolated_plane_with_a_launcher() {
             }),
             cerebellum::JournalPersistence::Isolated,
         );
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, feature = "windows-browser-release")
+        ))]
         assert!(
             planes.launch_service.is_some(),
             "the launcher wiring changed, so this no longer reaches the launch journal"
@@ -2928,20 +2932,6 @@ fn build_an_isolated_plane_with_a_launcher() {
             all(windows, feature = "windows-browser-release")
         )))]
         assert!(planes.launch_service.is_none());
-        #[cfg(all(windows, feature = "windows-browser-release"))]
-        {
-            // The Windows service recovers against its in-memory journal at
-            // construction. It refuses launch before discovery or profile
-            // custody until DevTools pipe writes can enforce a deadline.
-            // Require that refusal so a missing service cannot pass on an
-            // empty data home alone; the parent checks that no store was created.
-            assert!(planes.launch_service.is_some());
-            let reply = response_body(&planes, 1, "browser.launch", json!({})).await;
-            assert_eq!(reply["outcome"], "launch_refused", "{reply}");
-            assert_eq!(reply["reason_code"], "platform_launch_failed", "{reply}");
-        }
-        // The computer plane journals too; an isolated plane still serves it,
-        // from memory.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(
             planes.computer.is_ok(),
@@ -2950,35 +2940,45 @@ fn build_an_isolated_plane_with_a_launcher() {
         );
     });
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, feature = "windows-browser-release")
+    ))]
     take_profile_custody_through_an_isolated_launch_service(&data_home);
 }
 
-/// Open the profile registry and take custody through an isolated launch
-/// service, the way a launch does before it spawns a browser.
-///
-/// The plane's own launcher is never asked to launch here -- that needs a
-/// verified browser -- so without this the registry and custody locks would
-/// never be opened and an empty data home would prove nothing about them.
-/// The service is built directly because the plane holds it behind the
-/// launcher trait; `Planes` passes its persistence to this same constructor.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Build the same isolated launcher as the plane and exercise custody without
+/// spawning a browser, so the data-home check covers actual registry writes.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, feature = "windows-browser-release")
+))]
 fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path::Path) {
     use cerebellum_core::identity::{
         AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
     };
 
+    let config = cerebellum::browser_config::BrowserConfig {
+        executable_path: Some(std::env::current_exe().expect("the test binary is a file")),
+        expected_identity: Some("test.identity".into()),
+        launch_handshake_deadline_ms: 10_000,
+        termination_grace_period_ms: 1_000,
+        browser_idle_timeout_ms: 60_000,
+        browser_exit_observation_deadline_ms: 5_000,
+        navigation_settle_deadline_ms: 10_000,
+    };
+    #[cfg(unix)]
     let service = cerebellum::browser_launch_service::ProductionLaunchService::open(
-        cerebellum::browser_config::BrowserConfig {
-            executable_path: Some(std::env::current_exe().expect("the test binary is a file")),
-            expected_identity: Some("test.identity".into()),
-            launch_handshake_deadline_ms: 10_000,
-            termination_grace_period_ms: 1_000,
-            browser_idle_timeout_ms: 60_000,
-            browser_exit_observation_deadline_ms: 5_000,
-            navigation_settle_deadline_ms: 10_000,
-        },
+        config,
         cerebellum::JournalPersistence::Isolated,
+    );
+    #[cfg(windows)]
+    let service = cerebellum::browser_launch_service::ProductionLaunchService::open_publishing(
+        config,
+        cerebellum::JournalPersistence::Isolated,
+        &cerebellum::launch_recovery::LaunchRecoveryRegistry::default(),
     );
     let accepted = AcceptedBindFacts {
         identity: RouteIdentity {
@@ -3006,8 +3006,7 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
         codemode_head: None,
         scope: None,
     };
-    // It must succeed: a refusal before the registry opened would also leave
-    // the data home empty, and would pass the parent's check for nothing.
+    // A refusal before opening the registry would also leave the data home empty.
     let profile_directory = service
         .take_and_return_profile_custody(&accepted, "isolated-session")
         .expect("an isolated service takes and returns profile custody");
@@ -3017,8 +3016,7 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
         profile_directory.display(),
         data_home.display()
     );
-    // The private root goes with the service, so a test run leaves no
-    // profiles behind in the temporary directory either.
+    // The private root goes with the service.
     drop(service);
     assert!(
         !profile_directory.exists(),

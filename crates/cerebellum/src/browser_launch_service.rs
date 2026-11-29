@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::browser::navigation::{
-    BrowserScreenshotObservation, BrowserSnapshotObservation, CdpNavigationDriver,
-};
+use crate::browser::navigation::CdpNavigationDriver;
 use crate::browser::Tracker;
 use crate::browser_config::BrowserConfig;
 use crate::browser_crash_reports::CrashReportDirectory;
@@ -25,26 +23,28 @@ use crate::browser_launch::LinuxProcessLauncher;
 #[cfg(target_os = "macos")]
 use crate::browser_launch::MacOsProcessLauncher;
 use crate::browser_launch::{
-    recover_browser_launches, AttestedLaunchError, AttestedLaunchRequest, BrowserLaunchOutcome,
+    recover_browser_launches, AttestedLaunchRequest, BrowserLaunchOutcome,
     BrowserLaunchRecoveryFailure, BrowserProcessGeneration, DurableLaunchJournal,
     LaunchAttestationRecord, LaunchProfile, LaunchProfileIdentity, LaunchRouteIdentity,
     OrphanBrowserProcessControl, OrphanProcessControlFailure, OrphanProfileCustody,
     OrphanProfileCustodyFailure, ProfileBoundLaunch,
 };
+#[cfg(test)]
+use crate::browser_launch_readiness::AttestedReadinessError;
 use crate::browser_launch_readiness::{
-    launch_attested_to_readiness_with, AttestedReadinessError, HandshakeClock, UnixCdpPipe,
+    launch_attested_to_readiness_with, HandshakeClock, UnixCdpPipe,
 };
+use crate::browser_launch_shared::{map_readiness_error, stamped_context};
 use crate::browser_session::{
-    BrowserClickOutcome, BrowserClickPosition, BrowserExitProbe, BrowserInputEvent, BrowserKiller,
-    BrowserSessionLauncher, BrowserSessionTerminalOutcome, CleanupStage, ClickDriveError,
-    ClickPointDriveError, KillOutcome, LaunchedBrowser, NavigationDriveError, NavigationWait,
+    BrowserExitProbe, BrowserKiller, BrowserSessionLauncher, BrowserSessionTerminalOutcome,
+    CleanupStage, KillOutcome, LaunchedBrowser, NavigationDriveError, NavigationWait,
     OwnedBrowserProcess, ProcessControlFailure, ProcessControlStep, SessionCleanup,
     SessionCleanupOutcome,
 };
 use crate::cdp::{CdpFrameDecoder, CdpTransport};
 use crate::profile::{
-    BindFacts, DispatchCommitmentToken, InvocationToken, JournalReservationHandle,
-    ProfileLifecycle, RegistryConfig, RegistryError, StampedBindContext,
+    DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileLifecycle,
+    RegistryConfig, RegistryError,
 };
 #[cfg(target_os = "linux")]
 use crate::profile_custody::SupervisorLiveness;
@@ -54,7 +54,6 @@ use crate::profile_custody::{
     ProfileCustodyEventKind, ProfileCustodyJournal, ProfileCustodyKey, ProfileCustodyLocks,
     ProfileCustodyRelease, SupervisorGeneration, SupervisorLivenessProbe,
 };
-use crate::snapshot_store::{BackendNodeIdentity, SnapshotKind};
 
 type ProductionLaunchJournal = DurableLaunchJournal<crate::PlaneJournalStorage>;
 
@@ -1990,412 +1989,24 @@ fn platform_kill_exact_generation(generation: BrowserProcessGeneration) -> bool 
     .is_ok()
 }
 
-impl OwnedBrowserProcess for ProductionProcess {
-    fn connection_quiet_epoch(&self) -> u64 {
-        self.driver
-            .as_ref()
-            .map_or(0, |driver| driver.connection_quiet_epoch())
-    }
-    fn enable_connection_service(&mut self) {
-        if let Some(driver) = self.driver.as_mut() {
-            driver.enable_connection_service();
-        }
+impl ProductionProcess {
+    fn cdp_driver(&self) -> Option<&CdpNavigationDriver<UnixCdpPipe>> {
+        self.driver.as_ref()
     }
 
-    fn connection_metadata(&mut self) -> crate::browser::navigation::ConnectionMetadata {
-        self.driver
-            .as_ref()
-            .map(|driver| driver.connection_metadata())
-            .unwrap_or_default()
+    fn cdp_driver_mut(&mut self) -> Option<&mut CdpNavigationDriver<UnixCdpPipe>> {
+        self.driver.as_mut()
     }
+}
+
+impl OwnedBrowserProcess for ProductionProcess {
+    crate::browser_launch_shared::cdp_delegation::delegate_cdp_operations!();
+
     fn connection_readiness(&self) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
         self.driver
             .as_ref()
             .map_or(Ok(None), |driver| driver.connection_readiness())
     }
-
-    fn service_connection(&mut self) -> Result<bool, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .service_connection()
-    }
-    fn release_held_input(&mut self, deadline_ms: u64) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .release_held_input(deadline_ms)
-    }
-
-    fn present(&mut self, context_key: &str, deadline_ms: u64) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .present(context_key, deadline_ms)
-    }
-
-    fn cookie_names_for_origin(
-        &mut self,
-        context_key: &str,
-        origin: &str,
-        deadline_ms: u64,
-    ) -> Result<std::collections::BTreeSet<String>, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .cookie_names_for_origin(context_key, origin, deadline_ms)
-    }
-
-    fn main_frame_url(
-        &mut self,
-        context_key: &str,
-        deadline_ms: u64,
-    ) -> Result<String, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .main_frame_url(context_key, deadline_ms)
-    }
-
-    fn committed_document(
-        &mut self,
-        context_key: &str,
-        deadline_ms: u64,
-    ) -> Result<crate::snapshot_store::CommittedDocument, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .committed_document(context_key, deadline_ms)
-    }
-
-    fn has_credential_field(
-        &mut self,
-        context_key: &str,
-        deadline_ms: u64,
-    ) -> Result<bool, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .has_credential_field(context_key, deadline_ms)
-    }
-
-    fn navigate(
-        &mut self,
-        context_key: &str,
-        url: &str,
-        wait: NavigationWait,
-        deadline_ms: u64,
-        tracker: &mut Tracker,
-    ) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .navigate(context_key, url, wait, deadline_ms, tracker)
-    }
-
-    fn snapshot(
-        &mut self,
-        context_key: &str,
-        mode: SnapshotKind,
-        deadline_ms: u64,
-    ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .snapshot(context_key, mode, deadline_ms)
-    }
-
-    fn snapshot_subtree_classified(
-        &mut self,
-        context_key: &str,
-        mode: SnapshotKind,
-        reference: &crate::snapshot_store::RefRecord,
-        document_epoch: u64,
-        current_origin: &str,
-        deadline_ms: u64,
-    ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .snapshot_subtree_classified(
-                context_key,
-                mode,
-                reference,
-                document_epoch,
-                current_origin,
-                deadline_ms,
-            )
-    }
-
-    fn frame_documents(
-        &mut self,
-        context: &str,
-        deadline_ms: u64,
-    ) -> Result<Vec<crate::snapshot_store::FrameDocument>, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .frame_documents(context, deadline_ms)
-    }
-    fn set_read_frames(
-        &mut self,
-        frames: Vec<crate::snapshot_store::FrameDocument>,
-    ) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .set_read_frames(frames);
-        Ok(())
-    }
-    fn prepare_frame(
-        &mut self,
-        context: &str,
-        frame: &crate::snapshot_store::FrameDocument,
-        deadline_ms: u64,
-    ) -> Result<bool, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .prepare_frame(context, frame, deadline_ms)
-    }
-    fn point_frame_document(&mut self) -> Option<crate::snapshot_store::FrameDocument> {
-        self.driver
-            .as_ref()
-            .and_then(|driver| driver.point_frame_document())
-    }
-
-    fn snapshot_protected(
-        &mut self,
-        context: &str,
-        mode: SnapshotKind,
-        reference: Option<&crate::snapshot_store::RefRecord>,
-        epoch: u64,
-        origin: &str,
-        filled: &[crate::snapshot_store::BackendNodeIdentity],
-        deadline_ms: u64,
-    ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .snapshot_protected(context, mode, reference, epoch, origin, filled, deadline_ms)
-    }
-
-    fn snapshot_classified(
-        &mut self,
-        context_key: &str,
-        mode: SnapshotKind,
-        document_epoch: u64,
-        current_origin: &str,
-        deadline_ms: u64,
-    ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .snapshot_classified(
-                context_key,
-                mode,
-                document_epoch,
-                current_origin,
-                deadline_ms,
-            )
-    }
-
-    fn scroll(
-        &mut self,
-        context_key: &str,
-        target: &crate::browser_session::BrowserScrollTarget,
-        deadline_ms: u64,
-    ) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .scroll(context_key, target, deadline_ms)
-    }
-
-    fn screenshot(
-        &mut self,
-        context_key: &str,
-        document_epoch: u64,
-        deadline_ms: u64,
-        full: bool,
-        max_bytes: usize,
-    ) -> Result<BrowserScreenshotObservation, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .screenshot(context_key, document_epoch, deadline_ms, full, max_bytes)
-    }
-
-    fn classify_point(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        document_epoch: u64,
-        document_url: &str,
-        deadline_ms: u64,
-    ) -> Result<
-        Result<
-            crate::classification::NonTypeClassificationRecord,
-            crate::classification::ClassificationUnavailable,
-        >,
-        NavigationDriveError,
-    > {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .classify_point(
-                context_key,
-                position,
-                document_epoch,
-                document_url,
-                deadline_ms,
-            )
-    }
-
-    fn click_point_classified(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        document_epoch: u64,
-        document_url: &str,
-        expected: &crate::classification::NonTypeClassificationRecord,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-    ) -> Result<BrowserClickOutcome, ClickDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(ClickDriveError::Navigation(
-                NavigationDriveError::Unavailable,
-            ))?
-            .click_point_classified(
-                context_key,
-                position,
-                document_epoch,
-                document_url,
-                expected,
-                deadline_ms,
-                input_dispatched,
-            )
-    }
-
-    fn click_point(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-    ) -> Result<BrowserClickOutcome, ClickPointDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(ClickPointDriveError::Navigation(
-                NavigationDriveError::Unavailable,
-            ))?
-            .click_point(context_key, position, deadline_ms, input_dispatched)
-    }
-
-    fn click_classified(
-        &mut self,
-        context_key: &str,
-        identity: &BackendNodeIdentity,
-        document_epoch: u64,
-        current_origin: &str,
-        expected: Option<&crate::classification::NonTypeClassificationRecord>,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-    ) -> Result<BrowserClickOutcome, ClickDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(ClickDriveError::Navigation(
-                NavigationDriveError::Unavailable,
-            ))?
-            .click_classified(
-                context_key,
-                identity,
-                document_epoch,
-                current_origin,
-                expected,
-                deadline_ms,
-                input_dispatched,
-            )
-    }
-
-    fn press_key_classified(
-        &mut self,
-        context: &str,
-        target: &crate::browser::keys::KeyTarget,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-    ) -> Result<BrowserClickOutcome, ClickDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(ClickDriveError::Navigation(
-                NavigationDriveError::Unavailable,
-            ))?
-            .press_key_classified(context, target, deadline_ms, input_dispatched)
-    }
-
-    fn type_classified(
-        &mut self,
-        context_key: &str,
-        target: &crate::browser_type::TypeDispatch,
-        text: &str,
-        clear_first: bool,
-        deadline_ms: u64,
-    ) -> Result<crate::browser_type::BrowserTypeResult, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .type_classified(context_key, target, text, clear_first, deadline_ms)
-    }
-
-    fn check_fill_login(
-        &mut self,
-        context_key: &str,
-        dispatch: &crate::browser::fill::FillDispatch,
-        deadline_ms: u64,
-    ) -> Result<Option<&'static str>, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .check_fill_login(context_key, dispatch, deadline_ms)
-    }
-
-    fn fill_login(
-        &mut self,
-        context_key: &str,
-        dispatch: &crate::browser::fill::FillDispatch,
-        deadline_ms: u64,
-    ) -> Result<crate::browser::fill::FillOutcome, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .fill_login(context_key, dispatch, deadline_ms)
-    }
-
-    fn clear_filled(
-        &mut self,
-        context_key: &str,
-        fields: &[crate::browser::fill::FilledField],
-        deadline_ms: u64,
-    ) -> Result<(), NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .clear_filled(context_key, fields, deadline_ms)
-    }
-
-    fn filled_fields_state(
-        &mut self,
-        context_key: &str,
-        fields: &[crate::browser::fill::FilledField],
-        deadline_ms: u64,
-    ) -> Result<crate::browser::fill::FilledFieldsState, NavigationDriveError> {
-        self.driver
-            .as_mut()
-            .ok_or(NavigationDriveError::Unavailable)?
-            .filled_fields_state(context_key, fields, deadline_ms)
-    }
-
     fn generation_matches(&self) -> bool {
         self.process.as_ref().is_some_and(|process| {
             let generation = process.generation();
@@ -2810,92 +2421,6 @@ impl HandshakeClock for SystemLaunchClock {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
-    }
-}
-
-fn stamped_context(accepted: &AcceptedBindFacts) -> Result<StampedBindContext, ()> {
-    StampedBindContext::validate(BindFacts {
-        principal: accepted
-            .principal
-            .as_ref()
-            .map(|principal| format!("{principal:?}"))
-            .unwrap_or_default(),
-        conversation_key: accepted.identity.conversation_key.clone(),
-        agent_project_id: accepted.identity.agent_project_id.clone(),
-        session_kind: Some(accepted.identity.session_kind.as_str().to_string()),
-        session_kind_attested: accepted.session_kind_attested,
-        profile_disposition: Some(accepted.identity.profile_disposition.as_str().to_string()),
-        effective_capability_scope: accepted
-            .effective_capability_scope
-            .clone()
-            .or(Some(vec!["*".to_string()])),
-        provenance: if accepted.agent_project_id_attested {
-            "daemon_attested_spec_a".to_string()
-        } else {
-            "compatibility_fallback".to_string()
-        },
-    })
-    .map_err(|_| ())
-}
-
-fn map_readiness_error(error: AttestedReadinessError) -> Value {
-    match error {
-        // Preserve the startup failure as well as the journal error so callers know why
-        // launch failed and that its record may remain open. Other cleanup stages keep
-        // their existing generic payload, which does not include the primary failure.
-        AttestedReadinessError::Readiness(
-            crate::browser_launch_readiness::LaunchReadinessError::CleanupFailed {
-                primary,
-                stage: crate::browser_launch_readiness::ReadinessCleanupStage::JournalFinalization,
-            },
-        ) => {
-            // Omitted rather than null when there is no startup failure to
-            // carry: the launch schema declares `primary` as an object only.
-            let mut refusal =
-                json!({"outcome": "internal_failure", "stage": "journal_finalization"});
-            if let Some(primary) = primary.and_then(|primary| serde_json::to_value(primary).ok()) {
-                refusal["primary"] = primary;
-            }
-            refusal
-        }
-        AttestedReadinessError::AttestedLaunch(
-            AttestedLaunchError::ExecutableIdentityMismatch {
-                claim_kind,
-                expected_identity,
-                observed_identity,
-            },
-        ) => json!({
-            "outcome": "executable_identity_mismatch",
-            "claim_kind": claim_kind,
-            "expected_identity": expected_identity,
-            "observed_identity": observed_identity,
-        }),
-        AttestedReadinessError::AttestedLaunch(AttestedLaunchError::PlatformRefused { error }) => {
-            error.refusal()
-        }
-        AttestedReadinessError::Readiness(
-            crate::browser_launch_readiness::LaunchReadinessError::ProfileStartupIndeterminate(
-                failure,
-            ),
-        ) => serde_json::to_value(failure).unwrap_or_else(|_| {
-            json!({
-                "outcome": "internal_failure",
-                "stage": "readiness_error_serialization",
-            })
-        }),
-        AttestedReadinessError::Readiness(
-            crate::browser_launch_readiness::LaunchReadinessError::CleanupFailed { .. },
-        )
-        | AttestedReadinessError::CleanupFailed { .. }
-        | AttestedReadinessError::AttestedLaunch(AttestedLaunchError::TerminationOrReapFailed) => {
-            json!({"outcome":"cleanup_failure","stage":"reap"})
-        }
-        // The error's Debug text is internal state and may name launch paths;
-        // the stage is what a caller can act on.
-        _ => json!({
-            "outcome": "internal_failure",
-            "stage": "readiness_error_mapping",
-        }),
     }
 }
 
