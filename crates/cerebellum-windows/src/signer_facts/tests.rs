@@ -22,20 +22,42 @@ fn built_in_paths() -> Vec<(&'static str, PathBuf)> {
 
 #[test]
 fn windows_signer_reports_native_protected_path_diagnostics() {
-    use crate::image_namespace::diagnostics::trace_image;
-    use crate::writability::namespace_diagnostics::trace_token;
+    use crate::image_namespace::diagnostics::{filtered_writability, trace_image};
+    use crate::writability::namespace_diagnostics::{browser_impersonation_token, trace_token};
+    use crate::writability::InstallWritability::NotWritable;
 
     trace_token();
+    let filtered = browser_impersonation_token().expect("the browser's medium-integrity token");
+    let mut cmd_admitted = false;
     for (name, path) in built_in_paths() {
         if !path.try_exists().unwrap() {
             println!("protected-path {name}: missing");
             continue;
         }
-        match lock_image_file(&path) {
-            Ok(file) => trace_image(name, &file),
-            Err(error) => println!("protected-path {name}: open image: {error:?}"),
+        let file = lock_image_file(&path).unwrap();
+        let image_access = trace_image(name, &file, &filtered);
+        let namespace = file.device_namespace().unwrap();
+        let matches = namespace.catalog_matches().unwrap();
+        let mut protected_catalogs = true;
+        for (index, member) in matches.iter().enumerate() {
+            let catalog = member.catalog_namespace().unwrap();
+            let result = filtered_writability(&catalog, &filtered, false);
+            println!(
+                "protected-path {name} catalog {index}: current={:?} chrome-filtered={result:?}",
+                catalog.catalog_namespace_writability()
+            );
+            protected_catalogs &= result == NotWritable;
+        }
+        let admitted = image_access == Some(NotWritable) && protected_catalogs;
+        println!("protected-path {name}: chrome-filtered namespaces admitted={admitted}");
+        if name == "cmd.exe" {
+            cmd_admitted = admitted;
         }
     }
+    assert!(
+        cmd_admitted,
+        "filtered token could not admit System32 cmd.exe and its catalog paths"
+    );
 }
 
 #[test]

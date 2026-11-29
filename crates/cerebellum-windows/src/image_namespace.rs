@@ -3,7 +3,7 @@
 use crate::identity::{
     ambiguous_component, attribute_tag, check_attribute_kind, final_path, open_relative_component,
 };
-use crate::writability::{inspect_ancestors, inspect_image, ImageWritability, InstallWritability};
+use crate::writability::{inspect_image, inspect_namespace, ImageWritability, InstallWritability};
 use crate::{file_identity, LockedImageFile};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -200,8 +200,12 @@ impl ImageNamespace<'_> {
         })
     }
 
-    pub fn ancestor_writability(&self) -> InstallWritability {
-        inspect_ancestors(&self.ancestors)
+    pub fn executable_namespace_writability(&self) -> InstallWritability {
+        inspect_namespace(&self.ancestors, self.image.file(), true)
+    }
+
+    pub fn catalog_namespace_writability(&self) -> InstallWritability {
+        inspect_namespace(&self.ancestors, self.image.file(), false)
     }
 }
 

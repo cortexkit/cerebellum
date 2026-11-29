@@ -4,8 +4,8 @@ use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, Unreadabl
 use cerebellum_windows::writability::InstallWritability;
 use cerebellum_windows::{
     desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
-    AuthenticodeFacts, FileIdentity, ImageMappingReading, ImageNamespace, ImageVolume,
-    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    AuthenticodeFacts, FileIdentity, ImageMappingReading, ImageVolume, LockedImageFile,
+    ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 pub enum IdentityError {
     Deadline,
     ReadingUnavailable,
+    SessionWritable,
     ProcessChanged,
     ImageMappingStatus(i32),
     AuthenticodeStatus(i32),
@@ -268,22 +269,16 @@ fn read_fact<T>(value: std::io::Result<T>) -> Result<T, IdentityError> {
 
 fn require_signer_namespace(
     volume: &ImageVolume,
-    ancestors: InstallWritability,
+    writability: InstallWritability,
 ) -> Result<(), IdentityError> {
-    if !volume.fixed_local
-        || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS")
-        || ancestors != InstallWritability::NotWritable
-    {
+    if !volume.fixed_local || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS") {
         return Err(IdentityError::ReadingUnavailable);
     }
-    Ok(())
-}
-
-fn check_signer_namespace(namespace: &ImageNamespace<'_>) -> Result<(), IdentityError> {
-    require_signer_namespace(
-        &read_fact(namespace.volume())?,
-        namespace.ancestor_writability(),
-    )
+    match writability {
+        InstallWritability::NotWritable => Ok(()),
+        InstallWritability::Writable => Err(IdentityError::SessionWritable),
+        InstallWritability::Unknown => Err(IdentityError::ReadingUnavailable),
+    }
 }
 
 fn catalog_signer(
@@ -311,7 +306,10 @@ fn signer_facts(
     deadline: Instant,
 ) -> Result<Option<AuthenticodeFacts>, IdentityError> {
     let namespace = read_fact(file.device_namespace())?;
-    check_signer_namespace(&namespace)?;
+    require_signer_namespace(
+        &read_fact(namespace.volume())?,
+        namespace.executable_namespace_writability(),
+    )?;
     remaining(deadline)?;
     let embedded = read_fact(namespace.embedded_facts())?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
@@ -322,7 +320,10 @@ fn signer_facts(
     let signer = catalog_signer(matches.iter().map(|member| {
         remaining(deadline)?;
         let catalog = read_fact(member.catalog_namespace())?;
-        check_signer_namespace(&catalog)?;
+        require_signer_namespace(
+            &read_fact(catalog.volume())?,
+            catalog.catalog_namespace_writability(),
+        )?;
         remaining(deadline)?;
         read_fact(namespace.catalog_facts(member, &catalog))
     }))?;
@@ -653,8 +654,14 @@ mod tests {
             filesystem: "NTFS".into(),
         };
         assert!(require_signer_namespace(&volume, NotWritable).is_ok());
-        assert!(require_signer_namespace(&volume, Writable).is_err());
-        assert!(require_signer_namespace(&volume, Unknown).is_err());
+        assert!(matches!(
+            require_signer_namespace(&volume, Writable),
+            Err(IdentityError::SessionWritable)
+        ));
+        assert!(matches!(
+            require_signer_namespace(&volume, Unknown),
+            Err(IdentityError::ReadingUnavailable)
+        ));
         volume.fixed_local = false;
         assert!(require_signer_namespace(&volume, NotWritable).is_err());
         volume.fixed_local = true;

@@ -81,21 +81,59 @@ pub(crate) fn inspect_image(image: &File, directory: Option<&File>) -> ImageWrit
     }
 }
 
-pub(crate) fn inspect_ancestors(ancestors: &[File]) -> InstallWritability {
+const CHANGE_SECURITY: u32 = WRITE_DAC | WRITE_OWNER;
+const REDIRECT_CHILD: u32 = FILE_DELETE_CHILD | CHANGE_SECURITY;
+const REPLACE_COMPONENT: u32 = DELETE | CHANGE_SECURITY;
+const LOAD_DIRECTORY_ADDITIONS: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+
+pub(crate) fn inspect_namespace(
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
     let Ok(token) = impersonation_token() else {
         return InstallWritability::Unknown;
     };
+    inspect_namespace_with(&token, ancestors, leaf, executable)
+}
+
+fn inspect_namespace_with(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
     let mut probe = Probe { incomplete: false };
-    for directory in ancestors {
-        if probe.saw_grant(access_check(&token, directory, NAMESPACE_DIRECTORY_MASK)) {
+    for (index, directory) in ancestors.iter().enumerate() {
+        if probe.saw_grant(access_check(
+            token,
+            directory,
+            namespace_directory_mask(index, ancestors.len(), executable),
+        )) {
             return InstallWritability::Writable;
         }
+    }
+    if probe.saw_grant(access_check(token, leaf, IMAGE_FILE_MASK)) {
+        return InstallWritability::Writable;
     }
     if probe.incomplete {
         InstallWritability::Unknown
     } else {
         InstallWritability::NotWritable
     }
+}
+
+fn namespace_directory_mask(index: usize, count: usize, executable: bool) -> u32 {
+    let mut mask = REDIRECT_CHILD;
+    if index > 0 {
+        mask |= REPLACE_COMPONENT;
+    }
+    // Planting a DLL or an EXE-local redirection directory matters only where
+    // the loader looks beside the executable, not in an arbitrary ancestor.
+    if executable && index + 1 == count {
+        mask |= LOAD_DIRECTORY_ADDITIONS;
+    }
+    mask
 }
 
 fn reading(result: io::Result<bool>) -> InstallWritability {
@@ -219,6 +257,10 @@ fn impersonation_token() -> io::Result<OwnedHandle> {
     }
     // OpenProcessToken transferred a real handle.
     let primary = unsafe { OwnedHandle::from_raw_handle(primary) };
+    duplicate_impersonation_token(&primary)
+}
+
+fn duplicate_impersonation_token(primary: &OwnedHandle) -> io::Result<OwnedHandle> {
     let mut duplicate = null_mut();
     // AccessCheck requires an impersonation token but the thread need not impersonate it.
     if unsafe {

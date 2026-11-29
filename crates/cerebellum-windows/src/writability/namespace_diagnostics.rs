@@ -65,7 +65,23 @@ fn membership(token: &OwnedHandle, group: WELL_KNOWN_SID_TYPE) -> io::Result<boo
     Ok(member != 0)
 }
 
-pub(crate) fn trace_access(label: &str, ancestors: &[File], leaf: &File) {
+pub(crate) fn browser_impersonation_token() -> io::Result<OwnedHandle> {
+    match crate::spawn::test_browser_token()? {
+        Some(token) => duplicate_impersonation_token(&token),
+        None => impersonation_token(),
+    }
+}
+
+pub(crate) fn filtered_namespace_writability(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
+    inspect_namespace_with(token, ancestors, leaf, executable)
+}
+
+pub(crate) fn trace_access(label: &str, ancestors: &[File], leaf: &File, executable: bool) {
     let token = match impersonation_token() {
         Ok(token) => token,
         Err(error) => {
@@ -91,7 +107,7 @@ pub(crate) fn trace_access(label: &str, ancestors: &[File], leaf: &File) {
                 let mask = if index == ancestors.len() {
                     IMAGE_FILE_MASK
                 } else {
-                    NAMESPACE_DIRECTORY_MASK
+                    namespace_directory_mask(index, ancestors.len(), executable)
                 };
                 let matching = if access_status { granted & mask } else { 0 };
                 println!("path-acl {label} [{index}] {path:?}: AccessCheck={access_status} granted={granted:#010x} intersect={matching:#010x} rights={} sddl={sddl:?}", rights(matching));
