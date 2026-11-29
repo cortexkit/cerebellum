@@ -1,41 +1,44 @@
 //! Windows launch service construction and startup recovery.
 
-use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
+use cerebellum_core::identity::AcceptedBindFacts;
 use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage};
 use cerebellum_windows::spawn::LaunchEnvironment;
 use serde_json::{json, Value};
 
 use crate::browser_config::BrowserConfig;
 use crate::browser_launch::{
-    windows_recovery::{open_windows_startup, WindowsStartup},
-    AuthorizedLaunchIntent, BrowserLaunchRecoveryFailure as RecoveryFailure, DurableLaunchJournal,
-    LaunchProfile, OrphanProfileCustodyFailure, PlatformLaunchError, LAUNCH_JOURNAL_FILE_NAME,
+    windows_recovery::{open_windows_startup, open_windows_startup_with_control, WindowsStartup},
+    BrowserLaunchRecoveryFailure as RecoveryFailure, DurableLaunchJournal,
+    OrphanProfileCustodyFailure, PlatformLaunchError, LAUNCH_JOURNAL_FILE_NAME,
 };
-use crate::browser_session::{BrowserSessionLauncher, LaunchedBrowser};
-use crate::launch_recovery::{
-    ClearFailure, ClearPreview, ClearRefusal, LaunchRecoveryClearer, LaunchRecoveryRegistry,
+use crate::browser_launch_readiness::{
+    AttestedReadinessError, FailedLaunchRollback, HandshakeClock, ReadyAttestedBrowser,
 };
+use crate::browser_session::{BrowserSessionLauncher, LaunchedBrowser, SessionCleanup};
+use crate::cdp::WindowsCdpPipe;
+use crate::launch_recovery::LaunchRecoveryRegistry;
 use crate::profile::HeldManagedRoot;
-use crate::profile_custody::{
-    FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyKey,
-    ProfileCustodyLocks,
-};
 use crate::windows_launch::{
     data_root,
     discovery::{DiscoveryRoots, PreparedExecutable},
     launcher::{PreparedWindowsLaunch, ProfileLaunchInput},
+    recovery::{
+        prove_orphan_gone, release_exact, CustodyLocks, WindowsOrphanProcessControl,
+        WindowsRecoveryClear,
+    },
+    teardown::{LiveProcess, Released},
 };
 use crate::{JournalPersistence, PlaneJournalStorage};
 
 pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_config};
 
 type Startup = WindowsStartup<PlaneJournalStorage>;
-type CustodyLocks = ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLiveness>;
 
 #[cfg(test)]
 thread_local! {
@@ -60,7 +63,7 @@ impl ProductionLaunchService {
         let startup = match persistence {
             JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
                 .ok_or(RecoveryFailure::JournalOpen)
-                .and_then(|home| recover_at_data_home(&home)),
+                .and_then(|home| recover_at_data_home(&home, &config)),
             JournalPersistence::Isolated => open_windows_startup(
                 || {
                     DurableLaunchJournal::open(
@@ -84,7 +87,13 @@ impl ProductionLaunchService {
     }
 
     pub(crate) fn publish_recovery(&self, registry: &LaunchRecoveryRegistry) {
-        registry.publish(Arc::new(UnreadableWindowsProcessTable));
+        registry.publish(Arc::new(WindowsRecoveryClear {
+            pending: self
+                .startup
+                .as_ref()
+                .map_or_else(|_| Vec::new(), |startup| startup.pending.clone()),
+            configured_executable: self.config.executable_path.clone(),
+        }));
     }
 
     #[cfg(test)]
@@ -94,7 +103,7 @@ impl ProductionLaunchService {
         roots: DiscoveryRoots,
         environment: Vec<(OsString, OsString)>,
     ) -> Result<Self, RecoveryFailure> {
-        let startup = recover_at_data_home(home)?;
+        let startup = recover_at_data_home(home, &config)?;
         Ok(Self {
             startup: Ok(startup),
             config,
@@ -104,7 +113,7 @@ impl ProductionLaunchService {
     }
 
     #[cfg(test)]
-    pub(crate) fn pending_recovery(&self) -> &[AuthorizedLaunchIntent] {
+    pub(crate) fn pending_recovery(&self) -> &[crate::browser_launch::AuthorizedLaunchIntent] {
         &self
             .startup
             .as_ref()
@@ -137,6 +146,36 @@ impl ProductionLaunchService {
             .map_err(|_| PlatformLaunchError::Spawn)?;
         PreparedWindowsLaunch::prepare(executable, input, environment)
     }
+
+    #[allow(
+        dead_code,
+        reason = "public Windows launch does not yet acquire a profile or hand off a session"
+    )]
+    pub(crate) fn launch_prepared(
+        &self,
+        prepared: PreparedWindowsLaunch,
+        journal: &mut impl crate::browser_launch::LaunchJournalPort,
+        clock: &mut impl HandshakeClock,
+        rollback: &mut impl FailedLaunchRollback,
+    ) -> Result<ReadyAttestedBrowser<Released, WindowsCdpPipe>, AttestedReadinessError> {
+        let deadline_ms = NonZeroU64::new(self.config.launch_handshake_deadline_ms.max(1)).unwrap();
+        prepared.launch_to_readiness(journal, deadline_ms, clock, rollback)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "public Windows launch does not yet hand off a session"
+    )]
+    pub(crate) fn live_session(
+        ready: ReadyAttestedBrowser<Released, WindowsCdpPipe>,
+        cleanup: Box<dyn SessionCleanup>,
+    ) -> LaunchedBrowser {
+        LaunchedBrowser {
+            executable_identity_checkpoints: ready.attestation.executable_identity_checkpoints,
+            process: Box::new(LiveProcess::new(ready)),
+            cleanup,
+        }
+    }
 }
 
 impl BrowserSessionLauncher for ProductionLaunchService {
@@ -157,23 +196,7 @@ impl BrowserSessionLauncher for ProductionLaunchService {
     }
 }
 
-struct UnreadableWindowsProcessTable;
-
-impl LaunchRecoveryClearer for UnreadableWindowsProcessTable {
-    fn preview(
-        &self,
-        _agent_project_id: &str,
-        _sequence: Option<u64>,
-    ) -> Result<ClearPreview, ClearRefusal> {
-        Err(ClearRefusal::ProcessTableUnreadable)
-    }
-
-    fn clear(&self, _preview: &ClearPreview, _ask_id: &str) -> Result<(), ClearFailure> {
-        Err(ClearFailure::Refused(ClearRefusal::ProcessTableUnreadable))
-    }
-}
-
-fn recover_at_data_home(home: &Path) -> Result<Startup, RecoveryFailure> {
+fn recover_at_data_home(home: &Path, config: &BrowserConfig) -> Result<Startup, RecoveryFailure> {
     #[cfg(test)]
     STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
     let lifecycle = data_root::open_at_data_home(home)
@@ -190,7 +213,10 @@ fn recover_at_data_home(home: &Path) -> Result<Startup, RecoveryFailure> {
     let journal_dir = HeldManagedRoot::open_windows(&journal_dir, true)
         .map_err(|_| RecoveryFailure::JournalOpen)?;
     let journal_path = journal_dir.canonical_path().join(LAUNCH_JOURNAL_FILE_NAME);
-    open_windows_startup(
+    let mut control = WindowsOrphanProcessControl {
+        reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
+    };
+    open_windows_startup_with_control(
         || {
             let storage = FilesystemJournalStorage::prepare(journal_path)
                 .map_err(cerebellum_core::journal::BindingError::Storage)?;
@@ -201,46 +227,7 @@ fn recover_at_data_home(home: &Path) -> Result<Startup, RecoveryFailure> {
         },
         || CustodyLocks::open_filesystem(profile_root).map_err(|_| RecoveryFailure::JournalOpen),
         release_exact,
+        |locks, intent, generation| prove_orphan_gone(locks, intent, generation, &mut control),
     )
     .and_then(|startup| startup.ok_or(RecoveryFailure::JournalOpen))
-}
-
-fn release_exact(
-    locks: &mut CustodyLocks,
-    intent: &AuthorizedLaunchIntent,
-) -> Result<(), OrphanProfileCustodyFailure> {
-    let key = match intent.profile.disposition {
-        LaunchProfile::Registry(ProfileDisposition::Durable) => {
-            ProfileCustodyKey::durable(&intent.route.agent_project_id)
-        }
-        LaunchProfile::Registry(ProfileDisposition::Disposable) => {
-            ProfileCustodyKey::disposable_route(
-                &intent.route.agent_project_id,
-                &intent.route.conversation_key,
-                &intent.launch_attempt_id,
-            )
-        }
-        _ => return Err(OrphanProfileCustodyFailure),
-    };
-    let supervisor = intent
-        .supervisor_generation
-        .ok_or(OrphanProfileCustodyFailure)?;
-    let (pairs, remainder) = intent.profile.canonical_profile_path.as_chunks::<2>();
-    if pairs.is_empty() || !remainder.is_empty() {
-        return Err(OrphanProfileCustodyFailure);
-    }
-    let units = pairs
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .collect::<Vec<_>>();
-    let path = PathBuf::from(OsString::from_wide(&units));
-    let forms = cerebellum_windows::identity::checked_path_forms(path.as_os_str())
-        .map_err(|_| OrphanProfileCustodyFailure)?;
-    if OsStr::new(forms.stored()) != path.as_os_str() {
-        return Err(OrphanProfileCustodyFailure);
-    }
-    locks
-        .release_recovered_windows(&key, &intent.holder_id, supervisor, &path)
-        .map_err(|_| OrphanProfileCustodyFailure)
 }

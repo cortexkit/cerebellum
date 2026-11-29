@@ -1,13 +1,17 @@
 //! Creation-time and exit observations for browser custody.
 
 use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SYNCHRONIZE,
-    System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    System::Threading::{
+        GetCurrentProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    },
 };
 
 use crate::windows::{
-    creation_time, open_process_handle_with_access, ProcessAccessFailure, ProcessStartTime,
-    RetainedProcessHandle,
+    creation_time, open_process_handle_with_access, ProcessAccessFailure, ProcessHandleError,
+    ProcessStartTime, RetainedProcessHandle,
 };
 
 /// The raw creation `FILETIME` of this process, without opening it by PID.
@@ -27,6 +31,37 @@ pub enum ProcessGenerationLiveness {
 /// Prove absence, reuse or exit without signaling any process.
 pub fn observe_process_generation(pid: u32, creation_ticks: u64) -> ProcessGenerationLiveness {
     observe_with(pid, creation_ticks, open_process_handle_with_access)
+}
+
+/// Retain the same process object for creation-time reads, signaling and waits.
+pub fn retain_process_for_termination(
+    pid: u32,
+) -> Result<RetainedProcessHandle, ProcessHandleError> {
+    open_process_handle_with_access(
+        pid,
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+    )
+    .map_err(Into::into)
+}
+
+impl RetainedProcessHandle {
+    pub fn terminate(&self) -> std::io::Result<()> {
+        // SAFETY: This is the live retained handle, not a process ID or pseudo-handle.
+        if unsafe { TerminateProcess(self.raw_handle(), 1) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn wait_for_exit_signal(&self, timeout_ms: u32) -> std::io::Result<bool> {
+        // SAFETY: The process handle stays live until the wait returns.
+        match unsafe { WaitForSingleObject(self.raw_handle(), timeout_ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
 }
 
 trait ProcessEvidence {

@@ -430,6 +430,32 @@ pub trait ProcessTable {
     fn host_name(&self) -> Option<String>;
 }
 
+/// Windows cannot use the uid-based profile evidence reader to rule out use.
+#[cfg(all(windows, feature = "windows-browser-release"))]
+pub(crate) struct UnreadableWindowsProcessTable;
+
+#[cfg(all(windows, feature = "windows-browser-release"))]
+impl ProcessTable for UnreadableWindowsProcessTable {
+    fn this_user(&self) -> Option<u32> {
+        None
+    }
+    fn process_ids(&self) -> Result<Vec<u32>, Unreadable> {
+        Err(Unreadable)
+    }
+    fn users(&self, _: u32) -> ProcessFact<ProcessUsers> {
+        ProcessFact::Unreadable
+    }
+    fn arguments(&self, _: u32) -> ProcessFact<Vec<OsString>> {
+        ProcessFact::Unreadable
+    }
+    fn executable(&self, _: u32) -> Result<Option<PathBuf>, Unreadable> {
+        Err(Unreadable)
+    }
+    fn host_name(&self) -> Option<String> {
+        None
+    }
+}
+
 /// A compiler observed exec'ing from sccache to rustc refused argument reads
 /// with EIO and then EINVAL for 151 ms under load. Allow more than that measured
 /// transition, without letting many unreadable processes multiply the wait:

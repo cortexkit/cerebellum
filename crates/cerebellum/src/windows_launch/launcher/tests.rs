@@ -20,6 +20,8 @@ use crate::profile_custody::current_supervisor_generation;
 use crate::windows_launch::discovery::DiscoveryRoots;
 use crate::{HealthState, Planes};
 
+mod teardown;
+
 struct TestHome(PathBuf);
 
 impl TestHome {

@@ -37,6 +37,8 @@ use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 use crate::{DevToolsPipeReader, OverlappedPipe, PreparedDevToolsPipe, RetainedProcessHandle};
 
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+// From winnt.h; windows-sys does not expose the job message constants.
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 
 pub(super) fn with_spawn_lock<T>(create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     // A panic could have interrupted cleanup. Never open a new inheritance
@@ -615,6 +617,12 @@ impl DevToolsProcess {
         } else {
             Err(error)
         }
+    }
+
+    /// A zero-active packet for this job is a wakeup, not an accounting read.
+    pub fn wait_for_job_zero_notification(&self, timeout_ms: u32) -> io::Result<bool> {
+        self.next_job_message(timeout_ms)
+            .map(|message| message == Some(JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO))
     }
 }
 

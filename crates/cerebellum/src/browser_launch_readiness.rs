@@ -486,7 +486,39 @@ where
     C: HandshakeClock,
     R: FailedLaunchRollback,
 {
-    let released = match crate::browser_launch::launch_attested_with_release_clock(
+    launch_attested_to_readiness_with_pipe(
+        journal,
+        launcher,
+        request,
+        |_| pipe,
+        deadline_ms,
+        clock,
+        rollback,
+    )
+}
+
+/// Some launchers receive the parent pipe ends together with the released child.
+pub(crate) fn launch_attested_to_readiness_with_pipe<J, L, IO, C, R>(
+    journal: &mut J,
+    launcher: &mut L,
+    request: &AttestedLaunchRequest,
+    take_pipe: impl FnOnce(&mut <L::Process as BarredLaunchProcess>::Released) -> IO,
+    deadline_ms: NonZeroU64,
+    clock: &mut C,
+    rollback: &mut R,
+) -> Result<
+    ReadyAttestedBrowser<<L::Process as BarredLaunchProcess>::Released, IO>,
+    AttestedReadinessError,
+>
+where
+    J: LaunchJournalPort,
+    L: BarredProcessLauncher,
+    <L::Process as BarredLaunchProcess>::Released: HandshakeProcess,
+    IO: CdpPipeIo,
+    C: HandshakeClock,
+    R: FailedLaunchRollback,
+{
+    let mut released = match crate::browser_launch::launch_attested_with_release_clock(
         journal,
         launcher,
         request,
@@ -509,6 +541,7 @@ where
             return Err(AttestedReadinessError::AttestedLaunch(primary));
         }
     };
+    let pipe = take_pipe(&mut released.process);
     let result = complete_pipe_handshake(released, pipe, deadline_ms, clock, rollback);
     // Keep the journal attempt open unless the child was reaped and profile rollback
     // succeeded: recovery still owns unresolved process or profile cleanup.

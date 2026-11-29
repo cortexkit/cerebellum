@@ -121,9 +121,11 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
             && expression.starts_with(&[
                 "std", "::", "env", "::", "var_os", "(", "NONCE_LAUNCH_PROGRAM", ")",
             ]))
-        // The operator-script provider requires a ckdev- copy of this test
-        // executable; neither an arbitrary binary nor a browser is admitted.
-        || (path == "cerebellum/src/computer_capability/operator_confirm_tests.rs"
+        // These tests relaunch only a ckdev- copy of their own test executable,
+        // never an arbitrary binary or browser.
+        || (matches!(path,
+                "cerebellum/src/computer_capability/operator_confirm_tests.rs"
+                | "cerebellum/src/windows_launch/launcher/tests/teardown.rs")
             && expression.starts_with(&[
                 "cortexkit_test_support", "::", "ckdev_binary", "(",
                 "std", "::", "env", "::", "current_exe", "(", ")",
