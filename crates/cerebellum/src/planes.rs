@@ -146,39 +146,17 @@ impl Planes {
             journal,
             standing,
             signed_in,
-            #[cfg(all(test, windows, feature = "windows-browser-release"))]
-            None,
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            |config, persistence, registry| {
+                Arc::new(
+                    browser_launch_service::ProductionLaunchService::open_publishing(
+                        config,
+                        persistence,
+                        registry,
+                    ),
+                )
+            },
         )
-    }
-
-    #[cfg(all(test, windows, feature = "windows-browser-release"))]
-    pub(crate) fn with_windows_browser_test_root(
-        health: Arc<HealthState>,
-        config: BrowserConfig,
-        home: &std::path::Path,
-        roots: windows_launch::discovery::DiscoveryRoots,
-        environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-    ) -> Result<
-        (Self, Arc<browser_launch_service::ProductionLaunchService>),
-        browser_launch::BrowserLaunchRecoveryFailure,
-    > {
-        let service = Arc::new(
-            browser_launch_service::ProductionLaunchService::open_test_root(
-                config.clone(),
-                home,
-                roots,
-                environment,
-            )?,
-        );
-        let planes = Self::with_browser_state_impl(
-            health,
-            Some(config),
-            JournalPersistence::Isolated,
-            None,
-            None,
-            Some(Arc::clone(&service)),
-        );
-        Ok((planes, service))
     }
 
     fn with_browser_state_impl(
@@ -187,9 +165,13 @@ impl Planes {
         journal: JournalPersistence,
         standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
         signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
-        #[cfg(all(test, windows, feature = "windows-browser-release"))] fixture_service: Option<
-            Arc<browser_launch_service::ProductionLaunchService>,
-        >,
+        #[cfg(all(windows, feature = "windows-browser-release"))]
+        open_windows_launch: impl FnOnce(
+            BrowserConfig,
+            JournalPersistence,
+            &launch_recovery::LaunchRecoveryRegistry,
+        )
+            -> Arc<browser_launch_service::ProductionLaunchService>,
     ) -> Self {
         // The launch service picks its process launcher per platform and has
         // done since the Linux barrier landed. This wiring stayed macOS-only,
@@ -282,32 +264,11 @@ impl Planes {
                     service as Arc<dyn browser_session::BrowserSessionLauncher>
                 });
         #[cfg(all(windows, feature = "windows-browser-release"))]
-        let launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>> = {
-            let open = || {
-                browser_config.clone().map(|config| {
-                    Arc::new(
-                        browser_launch_service::ProductionLaunchService::open_publishing(
-                            config,
-                            journal,
-                            &management.launch_recovery_registry(),
-                        ),
-                    ) as Arc<dyn browser_session::BrowserSessionLauncher>
-                })
-            };
-            #[cfg(not(test))]
-            {
-                open()
-            }
-            #[cfg(test)]
-            {
-                if let Some(service) = fixture_service {
-                    service.publish_recovery(&management.launch_recovery_registry());
-                    Some(service)
-                } else {
-                    open()
-                }
-            }
-        };
+        let launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>> =
+            browser_config.clone().map(|config| {
+                open_windows_launch(config, journal, &management.launch_recovery_registry())
+                    as Arc<dyn browser_session::BrowserSessionLauncher>
+            });
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
@@ -598,5 +559,40 @@ impl Planes {
     /// `mint_image_handle`.
     pub fn image_handle_store(&self) -> &image_handles::ImageHandles {
         &self.image_handles
+    }
+}
+
+#[cfg(all(test, windows, feature = "windows-browser-release"))]
+impl Planes {
+    pub(crate) fn with_windows_browser_test_root(
+        health: Arc<HealthState>,
+        config: BrowserConfig,
+        home: &std::path::Path,
+        roots: windows_launch::discovery::DiscoveryRoots,
+        environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<
+        (Self, Arc<browser_launch_service::ProductionLaunchService>),
+        browser_launch::BrowserLaunchRecoveryFailure,
+    > {
+        let service = Arc::new(
+            browser_launch_service::ProductionLaunchService::open_test_root(
+                config.clone(),
+                home,
+                roots,
+                environment,
+            )?,
+        );
+        let planes = Self::with_browser_state_impl(
+            health,
+            Some(config),
+            JournalPersistence::Isolated,
+            None,
+            None,
+            |_, _, registry| {
+                service.publish_recovery(registry);
+                Arc::clone(&service)
+            },
+        );
+        Ok((planes, service))
     }
 }
