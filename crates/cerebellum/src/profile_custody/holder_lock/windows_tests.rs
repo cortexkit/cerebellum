@@ -117,3 +117,119 @@ fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_
         ProfileCustodyRelease::Released
     );
 }
+
+#[cfg(feature = "windows-browser-release")]
+mod recovery_release {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Liveness {
+        reads: Cell<usize>,
+        values: [SupervisorLiveness; 2],
+    }
+
+    impl SupervisorLivenessProbe for Liveness {
+        fn observe(&self, _generation: SupervisorGeneration) -> SupervisorLiveness {
+            let index = self.reads.get();
+            self.reads.set(index + 1);
+            self.values[index.min(1)]
+        }
+    }
+
+    fn exercise(
+        values: [SupervisorLiveness; 2],
+        change_generation: bool,
+        change_path: bool,
+    ) -> Result<(), ProfileCustodyLockError> {
+        let fixture = Scratch::new();
+        let path = fixture.0.canonicalize().unwrap();
+        let supervisor = SupervisorGeneration::from_windows_filetime(100, 10);
+        let journal = FilesystemProfileCustodyJournal::open(path.join(LOCK_DIRECTORY)).unwrap();
+        let mut locks = ProfileCustodyLocks::open(
+            &path,
+            supervisor,
+            journal,
+            Liveness {
+                reads: Cell::new(0),
+                values,
+            },
+        )
+        .unwrap();
+        let key = ProfileCustodyKey::durable("profile");
+        let holder = locks.mint_holder().unwrap();
+        let mut record = ProfileCustodyLockRecord::new(holder.clone(), supervisor);
+        record.profile_directory = Some(path.clone());
+        let destination = locks.root.join(key.filename());
+        install_record(&locks.root, &destination, &record).unwrap();
+        let original = fs::read(&destination).unwrap();
+        let expected_supervisor = if change_generation {
+            SupervisorGeneration::from_windows_filetime(100, 11)
+        } else {
+            supervisor
+        };
+        let expected_path = if change_path {
+            path.join("other")
+        } else {
+            path
+        };
+        let result = locks.release_recovered_windows(
+            &key,
+            holder.as_str(),
+            expected_supervisor,
+            &expected_path,
+        );
+        if result.is_err() {
+            assert_eq!(fs::read(&destination).unwrap(), original);
+        } else {
+            assert!(!destination.exists());
+            locks
+                .release_recovered_windows(
+                    &key,
+                    holder.as_str(),
+                    expected_supervisor,
+                    &expected_path,
+                )
+                .unwrap();
+        }
+        result
+    }
+
+    use SupervisorLiveness::{Live, NotLive};
+
+    #[test]
+    fn windows_recovery_release_refuses_live_holder() {
+        assert!(matches!(
+            exercise([Live, NotLive], false, false),
+            Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+        ));
+    }
+
+    #[test]
+    fn windows_recovery_release_refuses_generation_mismatch() {
+        assert!(matches!(
+            exercise([NotLive, NotLive], true, false),
+            Err(ProfileCustodyLockError::HolderMismatch)
+        ));
+    }
+
+    #[test]
+    fn windows_recovery_release_refuses_profile_path_mismatch() {
+        assert!(matches!(
+            exercise([NotLive, NotLive], false, true),
+            Err(ProfileCustodyLockError::DirectoryMismatch)
+        ));
+    }
+
+    #[test]
+    fn windows_recovery_release_rechecks_liveness_before_unlink() {
+        assert!(matches!(
+            exercise([NotLive, Live], false, false),
+            Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+        ));
+    }
+
+    #[test]
+    fn windows_recovery_release_is_exact_and_idempotent() {
+        exercise([NotLive, NotLive], false, false).unwrap();
+    }
+}

@@ -1,10 +1,38 @@
-//! On macOS, unit-test browser launches through this helper must use
+//! Unit-test browser launches through this helper normally use
 //! `--headless=new`, so Chrome opens no window on the person's screen. Headless
 //! Chrome still checks in as a foreground app and shows in the Dock while it
 //! runs, so keep real-browser tests opt-in (`#[ignore]`) rather than part of an
 //! ordinary test run.
 
 use std::ffi::OsString;
+
+#[cfg(all(windows, feature = "windows-browser-release"))]
+pub(crate) fn windows_headful_ci() -> bool {
+    std::env::var_os("CI").as_deref() == Some(std::ffi::OsStr::new("true"))
+        && std::env::var_os("CK_WINDOWS_BROWSER_HEADFUL_CI").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(all(windows, feature = "windows-browser-release"))]
+pub(crate) fn spawn_windows_barred(
+    spawn: cerebellum_windows::spawn::PreparedSpawn,
+    pipe: cerebellum_windows::PreparedDevToolsPipe,
+    attempt: std::num::NonZeroUsize,
+    arguments: &[OsString],
+    headful_ci: bool,
+) -> Result<
+    (
+        cerebellum_windows::spawn::DevToolsProcess,
+        std::fs::File,
+        cerebellum_windows::DevToolsPipeReader,
+    ),
+    cerebellum_windows::spawn::SpawnError,
+> {
+    if !headful_ci {
+        assert_headless(arguments);
+    }
+    spawn.spawn(pipe, attempt)
+}
 
 fn assert_headless(arguments: &[OsString]) {
     assert!(

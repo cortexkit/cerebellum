@@ -167,6 +167,8 @@ pub enum RegistrationError {
 fn forbidden_argument(argument: &str) -> bool {
     let lower = argument.to_ascii_lowercase();
     lower == "--no-proxy-server"
+        || lower == "--no-sandbox"
+        || lower.starts_with("--no-sandbox=")
         || lower == "--disable-proxy"
         || lower.starts_with("--proxy-bypass-list=") && lower.contains('*')
         || lower.starts_with("--proxy-server=direct://")
@@ -187,9 +189,84 @@ fn forbidden_argument(argument: &str) -> bool {
 /// Return whether a fully expanded argument vector contains a forbidden
 /// browser-owned or direct network path.
 pub fn arguments_are_quarantinable(arguments: &[String]) -> bool {
+    #[cfg(windows)]
+    if !windows_pipe_arguments_admitted(arguments) {
+        return false;
+    }
     arguments
         .iter()
         .all(|argument| !forbidden_argument(argument))
+}
+
+#[test]
+fn sandbox_disable_is_a_forbidden_argument() {
+    assert!(forbidden_argument("--no-sandbox"));
+    assert!(forbidden_argument("--no-sandbox=false"));
+    assert!(!forbidden_argument("--no-sandbox-extra"));
+}
+
+#[cfg(windows)]
+fn windows_pipe_arguments_admitted(arguments: &[String]) -> bool {
+    let mut pairs = 0;
+    for argument in arguments {
+        // Chromium also parses single-dash and slash aliases on Windows.
+        let Some(switch) = argument
+            .strip_prefix("--")
+            .or_else(|| argument.strip_prefix(['-', '/']))
+        else {
+            continue;
+        };
+        let name = switch.split_once('=').map_or(switch, |(name, _)| name);
+        if name.eq_ignore_ascii_case("no-sandbox") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("remote-debugging-io-pipes") {
+            if !argument.starts_with("--remote-debugging-io-pipes=") {
+                return false;
+            }
+            pairs += 1;
+        }
+    }
+    pairs == 1
+}
+
+#[cfg(all(test, windows))]
+mod windows_launch_argument_tests {
+    use super::arguments_are_quarantinable;
+
+    const PIPE: &str = "--remote-debugging-pipe";
+    const PAIR: &str = "--remote-debugging-io-pipes=40,44";
+
+    fn admits(arguments: &[&str]) -> bool {
+        arguments_are_quarantinable(
+            &arguments
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn windows_launch_quarantine_requires_exactly_one_io_pipes_switch() {
+        assert!(admits(&[PIPE, PAIR]));
+        assert!(!admits(&[PIPE]));
+        assert!(!admits(&[PIPE, PAIR, PAIR]));
+        assert!(!admits(&[PIPE, "--remote-debugging-io-pipes"]));
+        assert!(!admits(&[PIPE, PAIR, "/REMOTE-DEBUGGING-IO-PIPES=48,52"]));
+    }
+
+    #[test]
+    fn windows_launch_quarantine_refuses_no_sandbox() {
+        assert!(admits(&[PIPE, PAIR]));
+        for flag in [
+            "--no-sandbox",
+            "--no-sandbox=false",
+            "/NO-SANDBOX",
+            "-no-sandbox",
+        ] {
+            assert!(!admits(&[PIPE, PAIR, flag]), "admitted {flag}");
+        }
+    }
 }
 
 /// Admit a `browser.capture_login` launch vector only when it names exactly
@@ -650,14 +727,18 @@ mod proxy_pairing_tests {
     /// "these two subsystems are not yet paired", which no runtime state exposes.
     #[test]
     fn the_launch_vector_configures_no_proxy() {
-        let launch_service = include_str!("browser_launch_service.rs");
         // The vector is built from OsString literals, so the flag would appear
         // verbatim. Matching the flag rather than a value catches every form:
         // --proxy-server=..., --proxy-pac-url=..., --proxy-bypass-list=...
-        let configures_proxy = launch_service
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .any(|line| line.contains("--proxy"));
+        let configures_proxy = [
+            include_str!("browser_launch_service.rs"),
+            include_str!("browser_launch_service/shared.rs"),
+            include_str!("windows_launch/launcher.rs"),
+        ]
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .any(|line| line.contains("--proxy"));
         assert!(
             !configures_proxy,
             "the launch vector now configures a proxy: the bypass refusals in \

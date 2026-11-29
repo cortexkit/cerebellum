@@ -92,8 +92,20 @@ fn executable_and_ordered_arguments_are_verified_absolutely() {
         Err(RegistrationError::ExecutableMismatch)
     );
 
-    let safe = vec!["--proxy-server=connector".to_string()];
-    let unsafe_args = vec!["--proxy-bypass-list=*".to_string()];
+    let pipe_args = [
+        #[cfg(windows)]
+        "--remote-debugging-io-pipes=40,44",
+        "--remote-debugging-pipe",
+    ];
+    let args = |flag| {
+        pipe_args
+            .into_iter()
+            .chain([flag])
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let safe = args("--proxy-server=connector");
+    let unsafe_args = args("--proxy-bypass-list=*");
     assert!(cerebellum::manifest::custody::arguments_are_quarantinable(
         &safe
     ));

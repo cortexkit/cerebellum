@@ -5,7 +5,9 @@
 
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+#[cfg(any(target_os = "macos", test))]
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -116,275 +118,13 @@ impl<'de> Deserialize<'de> for LaunchProfile {
     }
 }
 
-/// Guarantee established for the executable selected by launch policy.
-///
-/// A code-signing claim is an authenticated assertion by the signer, while an
-/// image digest establishes only byte equality with a previously pinned image.
-/// Keeping those guarantees as distinct variants prevents a digest from being
-/// presented to a refusal caller as though it carried signing authenticity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "claim_kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ExecutableIdentityClaim {
-    CodeSigned {
-        signing_identifier: String,
-        unique_code_hash: String,
-    },
-    ImageDigest {
-        sha256: String,
-    },
-}
-
-impl ExecutableIdentityClaim {
-    pub const fn claim_kind(&self) -> &'static str {
-        match self {
-            Self::CodeSigned { .. } => "code_signed",
-            Self::ImageDigest { .. } => "image_digest",
-        }
-    }
-
-    /// Whether this observed claim satisfies the configured identity.
-    ///
-    /// Lives on the claim rather than at the verifier, so that each kind states
-    /// its own comparison and a kind added later must state one too. A match
-    /// written at a call site needs a catch-all, a catch-all answers `false`,
-    /// and `false` here means MISMATCH -- so an unhandled kind would be
-    /// reported as "the identity differed" when the truth is that nothing
-    /// compared it. That is the collapse this module has removed three times.
-    ///
-    /// Comparing a digest is not the same as producing one: Linux reads mapped
-    /// images and attests the first image whose digest matches the configured
-    /// identity. The configured digest must name the final binary: pinning a
-    /// wrapper's digest attests and releases that wrapper before it can exec
-    /// the real browser outside this barrier.
-    pub fn matches_configured(&self, expected: &str) -> bool {
-        match self {
-            Self::CodeSigned {
-                signing_identifier, ..
-            } => expected == signing_identifier || expected == self.display_identity(),
-            Self::ImageDigest { sha256 } => {
-                expected == sha256 || expected == self.display_identity()
-            }
-        }
-    }
-
-    /// Render the platform identity for human-readable logs.
-    pub fn display_identity(&self) -> String {
-        match self {
-            Self::CodeSigned {
-                signing_identifier,
-                unique_code_hash,
-            } => format!("identifier={signing_identifier};cdhash={unique_code_hash}"),
-            Self::ImageDigest { sha256 } => format!("sha256={sha256}"),
-        }
-    }
-}
-
-/// What was verified about the executable FILE before any process was created.
-///
-/// Deliberately not the same type as [`ExecutableIdentityClaim`], because the
-/// two answer different questions: a file on disk versus the image mapped into
-/// a running process. One macOS file can carry several signed architecture
-/// slices, each with its own code hash, and the kernel decides which slice a
-/// new process executes -- arm64e is reserved for platform binaries, and some
-/// chips run a further subtype of it. Predicting that choice here would be a
-/// copy of kernel policy that drifts without anyone noticing, so the pre-spawn
-/// read collects EVERY slice of the file and the after-exec check asks only
-/// whether the image that actually ran is one of them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "claim_kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum VerifiedExecutableIdentity {
-    /// Every signed slice of a code-signed file, read before spawn.
-    ///
-    /// The serialized tag stays `code_signed` and the hash field accepts the
-    /// single `unique_code_hash` string earlier records wrote, so a launch
-    /// journal written before this module read slices still decodes; such a
-    /// record simply verified one slice.
-    #[serde(rename = "code_signed")]
-    CodeSignedFile {
-        signing_identifier: String,
-        #[serde(
-            alias = "unique_code_hash",
-            deserialize_with = "deserialize_slice_code_hashes"
-        )]
-        slice_code_hashes: BTreeSet<String>,
-    },
-    /// Byte equality with a previously pinned image. A digest names one file's
-    /// exact bytes, so there is no per-slice question to ask.
-    ImageDigest { sha256: String },
-}
-
-/// Accept either the set this module writes or the single hash older records
-/// carry, so one stored shape does not have to be migrated to be readable.
-fn deserialize_slice_code_hashes<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrSeveral {
-        One(String),
-        Several(BTreeSet<String>),
-    }
-
-    Ok(match OneOrSeveral::deserialize(deserializer)? {
-        OneOrSeveral::One(hash) => BTreeSet::from([hash]),
-        OneOrSeveral::Several(hashes) => hashes,
-    })
-}
-
-impl VerifiedExecutableIdentity {
-    pub const fn claim_kind(&self) -> &'static str {
-        match self {
-            Self::CodeSignedFile { .. } => "code_signed",
-            Self::ImageDigest { .. } => "image_digest",
-        }
-    }
-
-    /// Whether the image a process actually executed is one of the slices this
-    /// file was verified to carry before spawn.
-    ///
-    /// Membership in the set read from THIS file, not signer equality: a file
-    /// swapped between the pre-spawn read and exec is signed by whoever
-    /// swapped it, and its code hashes are outside the set even when it keeps
-    /// the same signing identifier. Both halves are required, so neither an
-    /// unrelated program that happens to share a code hash nor a differently
-    /// signed image with a familiar identifier is admitted.
-    ///
-    /// The kind pairs are written out rather than ending in a catch-all,
-    /// because a catch-all answers `false`, `false` here means "the identity
-    /// differed", and a kind added later would be reported as a mismatch when
-    /// the truth is that nothing compared it.
-    pub fn admits(&self, executed: &ExecutableIdentityClaim) -> bool {
-        match (self, executed) {
-            (
-                Self::CodeSignedFile {
-                    signing_identifier,
-                    slice_code_hashes,
-                },
-                ExecutableIdentityClaim::CodeSigned {
-                    signing_identifier: executed_identifier,
-                    unique_code_hash,
-                },
-            ) => {
-                signing_identifier == executed_identifier
-                    && slice_code_hashes.contains(unique_code_hash)
-            }
-            (
-                Self::ImageDigest { sha256 },
-                ExecutableIdentityClaim::ImageDigest {
-                    sha256: executed_sha256,
-                },
-            ) => sha256 == executed_sha256,
-            (Self::CodeSignedFile { .. }, ExecutableIdentityClaim::ImageDigest { .. })
-            | (Self::ImageDigest { .. }, ExecutableIdentityClaim::CodeSigned { .. }) => false,
-        }
-    }
-
-    /// Whether this verified file satisfies the configured identity.
-    ///
-    /// Configuration pins a signer or a digest, never a slice: which slices a
-    /// signed file carries is a property of the build, and an operator who had
-    /// to list them would be re-pinning the browser on every universal update.
-    pub fn matches_configured(&self, expected: &str) -> bool {
-        match self {
-            Self::CodeSignedFile {
-                signing_identifier, ..
-            } => expected == signing_identifier || expected == self.display_identity(),
-            Self::ImageDigest { sha256 } => {
-                expected == sha256 || expected == self.display_identity()
-            }
-        }
-    }
-
-    /// Render the verified file identity for human-readable logs and refusals.
-    pub fn display_identity(&self) -> String {
-        match self {
-            Self::CodeSignedFile {
-                signing_identifier,
-                slice_code_hashes,
-            } => format!(
-                "identifier={signing_identifier};cdhashes={{{}}}",
-                slice_code_hashes
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Self::ImageDigest { sha256 } => format!("sha256={sha256}"),
-        }
-    }
-}
-
-/// One executable image observed during an identity walk.
-///
-/// The path is diagnostic context for a human reading a refusal; it is never
-/// part of identity and must not participate in any comparison.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutableIdentityRecord {
-    pub claim: ExecutableIdentityClaim,
-    pub path: Option<PathBuf>,
-}
-
-impl PartialEq for ExecutableIdentityRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.claim == other.claim
-    }
-}
-
-impl Eq for ExecutableIdentityRecord {}
-
-/// Completeness of an executable identity walk, independent of vector length.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "completeness", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ExecutableIdentityChain {
-    /// The walk ended at an image matching the configured identity.
-    WalkedToMatch { hops: Vec<ExecutableIdentityRecord> },
-    /// The walk stopped at its hop bound before finding a matching image.
-    StoppedAtHopLimit { hops: Vec<ExecutableIdentityRecord> },
-    /// No walk was performed; the platform supplied one post-exec attestation.
-    NoWalkPerformed {
-        attestation: ExecutableIdentityRecord,
-    },
-}
-
-impl ExecutableIdentityChain {
-    fn matched_claim(&self) -> Option<&ExecutableIdentityClaim> {
-        match self {
-            Self::WalkedToMatch { hops } => hops.last().map(|hop| &hop.claim),
-            Self::StoppedAtHopLimit { .. } => None,
-            Self::NoWalkPerformed { attestation } => Some(&attestation.claim),
-        }
-    }
-}
-
-/// Executable identity checks completed before returning a successful browser launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutableIdentityCheckpoints {
-    /// The configured executable's identity matched before spawning, and the
-    /// image mapped into the new process matched again before it could run.
-    BeforeSpawnAndAfterExec,
-    /// The executable image could not be identified before spawning, so only
-    /// the image mapped into the new process established identity before it ran.
-    AfterExecOnly,
-}
-
-/// Whether launch preparation established executable identity before spawning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreSpawnIdentityVerification {
-    Established,
-    Unavailable,
-}
-
-impl PreSpawnIdentityVerification {
-    fn completed_by_after_exec(self) -> ExecutableIdentityCheckpoints {
-        match self {
-            Self::Established => ExecutableIdentityCheckpoints::BeforeSpawnAndAfterExec,
-            Self::Unavailable => ExecutableIdentityCheckpoints::AfterExecOnly,
-        }
-    }
-}
+mod identity;
+#[cfg(all(windows, feature = "windows-browser-release"))]
+pub use identity::WindowsVerifiedExecutable;
+pub use identity::{
+    ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
+    ExecutableIdentityRecord, PreSpawnIdentityVerification, VerifiedExecutableIdentity,
+};
 
 mod journal_format;
 use journal_format::{refuse_newer_launch_record, windows_launch_descriptor};
@@ -937,11 +677,22 @@ pub enum PlatformLaunchError {
     ResponsibilityDisclaimUnavailable,
     ImageIdentity,
     ProcessControl,
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    WindowsImageMismatch,
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    WindowsDrainUnproven,
     PtraceUnavailable,
-    ExecChainUnresolved { chain: ExecutableIdentityChain },
+    ExecChainUnresolved {
+        chain: ExecutableIdentityChain,
+    },
     GenerationUnreadable,
-    UnexpectedStop { signal: i32 },
-    SignalStopLimitExceeded { last_signal: i32, limit: usize },
+    UnexpectedStop {
+        signal: i32,
+    },
+    SignalStopLimitExceeded {
+        last_signal: i32,
+        limit: usize,
+    },
 }
 
 impl PlatformLaunchError {
@@ -978,6 +729,10 @@ impl PlatformLaunchError {
                 "platform_launch_failed",
                 "inspect the platform launch failure and retry after correcting it".to_string(),
             ),
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            Self::WindowsImageMismatch | Self::WindowsDrainUnproven => {
+                return Self::ProcessControl.refusal();
+            }
         };
         serde_json::json!({
             "outcome": "launch_refused",
@@ -1051,6 +806,32 @@ where
     L: BarredProcessLauncher,
     F: FnMut() -> std::time::Instant,
 {
+    let (child, attestation) = commit_barred(journal, launcher, request)?;
+    let observed_executable_identity_chain = attestation.executable_identity_chain.clone();
+    let process = child.release().map_err(|error| match error {
+        PlatformLaunchError::PtraceUnavailable
+        | PlatformLaunchError::ExecChainUnresolved { .. }
+        | PlatformLaunchError::GenerationUnreadable => {
+            AttestedLaunchError::PlatformRefused { error }
+        }
+        #[cfg(all(windows, feature = "windows-browser-release"))]
+        PlatformLaunchError::WindowsDrainUnproven => AttestedLaunchError::TerminationOrReapFailed,
+        _ => AttestedLaunchError::ReleaseFailed,
+    })?;
+    Ok(ReleasedAttestedBrowser {
+        observed_executable_identity_chain,
+        attestation,
+        process,
+        released_at: released_at(),
+    })
+}
+
+/// Commit the attested child without releasing its process barrier.
+pub(crate) fn commit_barred<J: LaunchJournalPort, L: BarredProcessLauncher>(
+    journal: &mut J,
+    launcher: &mut L,
+    request: &AttestedLaunchRequest,
+) -> Result<(L::Process, LaunchAttestationRecord), AttestedLaunchError> {
     let intent = request.durable_intent();
     let mut handle =
         journal
@@ -1066,6 +847,16 @@ where
             | PlatformLaunchError::ExecChainUnresolved { .. }
             | PlatformLaunchError::GenerationUnreadable => {
                 AttestedLaunchError::PlatformRefused { error }
+            }
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            PlatformLaunchError::WindowsImageMismatch => {
+                AttestedLaunchError::ImageAttestationFailed {
+                    expected_identity: request.verified_executable_identity.display_identity(),
+                }
+            }
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            PlatformLaunchError::WindowsDrainUnproven => {
+                AttestedLaunchError::TerminationOrReapFailed
             }
             _ => AttestedLaunchError::SpawnFailed,
         })?;
@@ -1139,7 +930,7 @@ where
     let attestation = LaunchAttestationRecord {
         generation,
         observed_executable_identity: observed,
-        executable_identity_chain: observed_chain.clone(),
+        executable_identity_chain: observed_chain,
         executable_identity_checkpoints: request
             .pre_spawn_identity_verification
             .completed_by_after_exec(),
@@ -1156,24 +947,7 @@ where
         };
     }
 
-    let process = child.release().map_err(|error| {
-        if matches!(
-            error,
-            PlatformLaunchError::PtraceUnavailable
-                | PlatformLaunchError::ExecChainUnresolved { .. }
-                | PlatformLaunchError::GenerationUnreadable
-        ) {
-            AttestedLaunchError::PlatformRefused { error }
-        } else {
-            AttestedLaunchError::ReleaseFailed
-        }
-    })?;
-    Ok(ReleasedAttestedBrowser {
-        attestation,
-        observed_executable_identity_chain: observed_chain,
-        process,
-        released_at: released_at(),
-    })
+    Ok((child, attestation))
 }
 
 /// Codec for launch records carried as opaque bytes by the shared journal.
@@ -2882,6 +2656,145 @@ mod tests {
             intent.profile.canonical_profile_path,
             b"/Users/fixture/Library/Application Support/CortexKit/Profiles/fixture"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_identity_variants_keep_their_journal_bytes() {
+        let cases = [
+            (
+                VerifiedExecutableIdentity::CodeSignedFile {
+                    signing_identifier: "com.example.browser".into(),
+                    slice_code_hashes: BTreeSet::from(["a1b2".into()]),
+                },
+                ExecutableIdentityClaim::CodeSigned {
+                    signing_identifier: "com.example.browser".into(),
+                    unique_code_hash: "a1b2".into(),
+                },
+                r#"{"claim_kind":"code_signed","signing_identifier":"com.example.browser","slice_code_hashes":["a1b2"]}"#,
+                r#"{"claim_kind":"code_signed","signing_identifier":"com.example.browser","unique_code_hash":"a1b2"}"#,
+            ),
+            (
+                VerifiedExecutableIdentity::ImageDigest {
+                    sha256: "a1b2".into(),
+                },
+                ExecutableIdentityClaim::ImageDigest {
+                    sha256: "a1b2".into(),
+                },
+                r#"{"claim_kind":"image_digest","sha256":"a1b2"}"#,
+                r#"{"claim_kind":"image_digest","sha256":"a1b2"}"#,
+            ),
+        ];
+        for (expected, observed, expected_bytes, observed_bytes) in cases {
+            let storage = InMemoryJournalStorage::new();
+            let mut journal = reopened_dispatched_journal(storage.clone());
+            let mut intent = request().durable_intent();
+            intent.verified_executable_identity = expected.clone();
+            let mut handle = journal.record_intent(&intent).unwrap();
+            let generation = LaunchGenerationRecord {
+                intent,
+                process_generation: BrowserProcessGeneration {
+                    pid: 42,
+                    start_time_micros: 77,
+                    boot_id: None,
+                },
+            };
+            journal.record_generation(&mut handle, &generation).unwrap();
+            let attestation = LaunchAttestationRecord {
+                generation,
+                observed_executable_identity: observed.clone(),
+                executable_identity_chain: ExecutableIdentityChain::NoWalkPerformed {
+                    attestation: ExecutableIdentityRecord {
+                        claim: observed,
+                        path: None,
+                    },
+                },
+                executable_identity_checkpoints:
+                    ExecutableIdentityCheckpoints::BeforeSpawnAndAfterExec,
+            };
+            journal
+                .commit_attestation(&mut handle, &attestation)
+                .unwrap();
+            drop(journal);
+            let journal = reopened_dispatched_journal(storage);
+            let audit = journal.read_attempt(handle.sequence()).unwrap();
+            assert!(std::str::from_utf8(&audit.descriptor_bytes)
+                .unwrap()
+                .contains(expected_bytes));
+            let record = audit
+                .attachment_slots
+                .iter()
+                .find(|slot| slot.slot == ATTESTATION_SLOT)
+                .unwrap();
+            assert!(std::str::from_utf8(&record.opaque_bytes)
+                .unwrap()
+                .contains(observed_bytes));
+            assert_eq!(
+                serde_json::from_slice::<LaunchAttestationRecord>(&record.opaque_bytes).unwrap(),
+                attestation
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_recovery_refuses_windows_image_identity_as_an_invalid_intent() {
+        let storage = InMemoryJournalStorage::new();
+        let mut journal = reopened_dispatched_journal(storage.clone());
+        let intent = request().durable_intent();
+        let mut raw = serde_json::to_value(&intent).unwrap();
+        let root_certificate_sha256 = [1_u8; 32];
+        let image_sha256 = [2_u8; 32];
+        let file_id = [4_u8; 16];
+        raw["verified_executable_identity"] = serde_json::json!({
+            "claim_kind": "windows_image",
+            "canonical_image_path": r"\\?\C:\Chrome\chrome.exe",
+            "publisher": "Google LLC",
+            "root_certificate_sha256": root_certificate_sha256,
+            "image_sha256": image_sha256,
+            "volume_serial_number": 3,
+            "file_id": file_id,
+            "revocation_checked": true,
+            "token_elevated": false,
+            "skipped_candidates": [],
+            "install_writable_by_user": false,
+        });
+        assert!(
+            serde_json::from_value::<AuthorizedLaunchIntent>(raw.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("unknown variant `windows_image`")
+        );
+        let sequence = journal
+            .core
+            .reserve(
+                JournalIdentity {
+                    witness: cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(
+                    ),
+                    principal: intent.route.principal,
+                    conversation_key: intent.route.conversation_key,
+                    agent_project_id: intent.route.agent_project_id,
+                    session_kind: intent.route.session_kind,
+                    origin: Default::default(),
+                    computer_order: None,
+                },
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap()
+            .sequence();
+        drop(journal);
+        let mut journal = reopened_dispatched_journal(storage);
+        let events = Events::new();
+        let mut process = RecordingOrphanProcess::new(Ok(Some(77)), events.clone());
+        let mut custody = RecordingOrphanCustody::new(events);
+        assert_eq!(
+            recover_browser_launches(&mut journal, &mut process, &mut custody),
+            Err(BrowserLaunchRecoveryFailure::InvalidIntent { sequence })
+        );
+        assert_eq!(process.observation_calls, 0);
+        assert_eq!(process.termination_calls, 0);
+        assert!(custody.releases.is_empty());
+        assert!(custody.retains.is_empty());
     }
 
     fn dispatch_attempt(
@@ -5726,6 +5639,10 @@ mod launch_outcome_schema_tests {
             PlatformLaunchError::ResponsibilityDisclaimUnavailable,
             PlatformLaunchError::ImageIdentity,
             PlatformLaunchError::ProcessControl,
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            PlatformLaunchError::WindowsImageMismatch,
+            #[cfg(all(windows, feature = "windows-browser-release"))]
+            PlatformLaunchError::WindowsDrainUnproven,
             PlatformLaunchError::PtraceUnavailable,
             PlatformLaunchError::ExecChainUnresolved {
                 chain: ExecutableIdentityChain::StoppedAtHopLimit { hops: Vec::new() },
@@ -5750,6 +5667,9 @@ mod launch_outcome_schema_tests {
                 | PlatformLaunchError::GenerationUnreadable
                 | PlatformLaunchError::UnexpectedStop { .. }
                 | PlatformLaunchError::SignalStopLimitExceeded { .. } => {}
+                #[cfg(all(windows, feature = "windows-browser-release"))]
+                PlatformLaunchError::WindowsImageMismatch
+                | PlatformLaunchError::WindowsDrainUnproven => {}
             }
             let reply = error.refusal();
             assert_eq!(

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::{Child, Command};
@@ -14,7 +14,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+    LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
@@ -33,6 +33,7 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW,
 };
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use crate::{DevToolsPipeReader, PreparedDevToolsPipe, RetainedProcessHandle};
 
@@ -310,6 +311,34 @@ impl PreparedSpawn {
             _ => SpawnError::Create(error),
         })
     }
+}
+
+/// Read argv through Windows' parser. `line` does not include a terminator.
+pub fn read_command_line_arguments(line: &[u16]) -> io::Result<Vec<OsString>> {
+    if line.is_empty() || line.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let terminated: Vec<_> = line.iter().copied().chain([0]).collect();
+    let mut argc = 0;
+    // SAFETY: The input is terminated and argc is a writable output.
+    let argv = unsafe { CommandLineToArgvW(terminated.as_ptr(), &mut argc) };
+    if argv.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Windows returned argc pointers to terminated strings in one
+    // allocation, freed with LocalFree after copying the strings.
+    let arguments = unsafe {
+        let arguments = std::slice::from_raw_parts(argv, argc as usize)
+            .iter()
+            .map(|&item| {
+                let length = (0..).take_while(|&index| *item.add(index) != 0).count();
+                OsString::from_wide(std::slice::from_raw_parts(item, length))
+            })
+            .collect();
+        LocalFree(argv.cast());
+        arguments
+    };
+    Ok(arguments)
 }
 
 /// No process is returned or resumed after an unavailable job.
@@ -861,15 +890,13 @@ mod token {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::ffi::OsStringExt;
     use std::process::Stdio;
     use std::thread;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CompareObjectHandles, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS,
+        CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, CREATE_NO_WINDOW};
-    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     const WAIT_MS: u32 = 20_000;
     const FIXTURE: &str = "spawn::tests::windows_spawn_wrapped_child_fixture";
@@ -895,24 +922,7 @@ mod tests {
             LaunchEnvironment::from_source([]).unwrap(),
         )
         .unwrap();
-        let mut line = spawn.command_line().to_vec();
-        line.push(0);
-        let mut argc = 0;
-        // SAFETY: The line is NUL-terminated and argc is writable.
-        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
-        assert!(!argv.is_null());
-        // SAFETY: The returned allocation holds argc pointers to terminated strings.
-        let actual = unsafe {
-            let result = std::slice::from_raw_parts(argv, argc as usize)
-                .iter()
-                .map(|item| {
-                    let length = (0..).take_while(|&index| *item.add(index) != 0).count();
-                    OsString::from_wide(std::slice::from_raw_parts(*item, length))
-                })
-                .collect::<Vec<_>>();
-            LocalFree(argv.cast());
-            result
-        };
+        let actual = read_command_line_arguments(spawn.command_line()).unwrap();
         assert_eq!(
             actual,
             [image.as_os_str().to_owned()]

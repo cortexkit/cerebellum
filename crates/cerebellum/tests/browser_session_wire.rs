@@ -2755,12 +2755,14 @@ fn the_browser_surface_reporter_agrees_with_dispatch() {
 /// fails on the platform that regressed rather than only where it was written.
 #[tokio::test]
 async fn the_production_constructor_wires_a_launcher_on_every_platform_that_has_one() {
-    // A path that is a file, since the wiring filters on exactly that.
-    let executable = std::env::current_exe().expect("the test binary is a file");
+    // Unix wiring requires an existing executable. With windows-browser-release,
+    // Windows also wires the service when the config requests discovery.
+    let executable =
+        (!cfg!(windows)).then(|| std::env::current_exe().expect("the test binary is a file"));
     let planes = permission_support::planes(
         std::sync::Arc::new(cerebellum_core::health::HealthState::new()),
         Some(cerebellum::browser_config::BrowserConfig {
-            executable_path: Some(executable),
+            executable_path: executable,
             expected_identity: Some("test.identity".into()),
             launch_handshake_deadline_ms: 10_000,
             termination_grace_period_ms: 1_000,
@@ -2774,7 +2776,11 @@ async fn the_production_constructor_wires_a_launcher_on_every_platform_that_has_
     // Platforms with a process launcher must wire one. The list is the same one
     // the wiring itself uses, written out rather than derived from it, so
     // narrowing the wiring cannot silently narrow its own test.
-    let has_launcher = cfg!(target_os = "macos") || cfg!(target_os = "linux");
+    let has_launcher = cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, feature = "windows-browser-release")
+    ));
     assert_eq!(
         planes.launch_service.is_some(),
         has_launcher,
@@ -2911,13 +2917,29 @@ fn build_an_isolated_plane_with_a_launcher() {
             }),
             cerebellum::JournalPersistence::Isolated,
         );
-        // Without a launcher the launch journal is never opened, and an empty
-        // data home would say nothing about it.
-        assert_eq!(
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
             planes.launch_service.is_some(),
-            cfg!(target_os = "macos") || cfg!(target_os = "linux"),
             "the launcher wiring changed, so this no longer reaches the launch journal"
         );
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, feature = "windows-browser-release")
+        )))]
+        assert!(planes.launch_service.is_none());
+        #[cfg(all(windows, feature = "windows-browser-release"))]
+        {
+            // The Windows service recovers against its in-memory journal at
+            // construction. It refuses launch before discovery or profile
+            // custody until DevTools pipe writes can enforce a deadline.
+            // Require that refusal so a missing service cannot pass on an
+            // empty data home alone; the parent checks that no store was created.
+            assert!(planes.launch_service.is_some());
+            let reply = response_body(&planes, 1, "browser.launch", json!({})).await;
+            assert_eq!(reply["outcome"], "launch_refused", "{reply}");
+            assert_eq!(reply["reason_code"], "platform_launch_failed", "{reply}");
+        }
         // The computer plane journals too; an isolated plane still serves it,
         // from memory.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
