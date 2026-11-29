@@ -445,13 +445,13 @@ fn live_close(suppress_accounting: bool) {
 
 #[test]
 #[ignore = "requires installed native Chrome in headless mode"]
-fn windows_live_holder_closes_drains_and_joins_before_settling_custody() {
+fn windows_browser_real_live_holder_closes_drains_and_joins_before_settling_custody() {
     live_close(false);
 }
 
 #[test]
 #[ignore = "requires installed native Chrome in headless mode"]
-fn windows_status_reports_reap_failure_and_timeout_keeps_the_reservation() {
+fn windows_browser_real_status_reports_reap_failure_and_timeout_keeps_the_reservation() {
     live_close(true);
 }
 
@@ -500,11 +500,16 @@ impl Drop for KillHelper {
 
 fn start_helper(home: &Path, cut: &str) -> (KillHelper, u32) {
     let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
+    // A child test harness must not interrupt the parent's libtest result line.
+    let log_path = home.join("helper.log");
+    let log = File::create(&log_path).unwrap();
     let mut command = std::process::Command::new(&binary);
     command
         .args(["--exact", HELPER_TEST, "--ignored"])
         .env(HELPER_ROOT, home)
-        .env(HELPER_CUT, cut);
+        .env(HELPER_CUT, cut)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
     let mut helper = KillHelper(cerebellum_windows::spawn::spawn_command(&mut command).unwrap());
     let started = Instant::now();
     loop {
@@ -515,9 +520,14 @@ fn start_helper(home: &Path, cut: &str) -> (KillHelper, u32) {
         }
         assert!(
             helper.0.try_wait().unwrap().is_none(),
-            "helper exited at {cut}"
+            "helper exited at {cut}: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
         );
-        assert!(started.elapsed() < WAIT, "helper did not reach {cut}");
+        assert!(
+            started.elapsed() < WAIT,
+            "helper did not reach {cut}: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -551,7 +561,7 @@ fn windows_orphan_termination_leaves_a_different_generation_alive() {
 
 #[test]
 #[ignore = "requires installed native Chrome in headless mode"]
-fn windows_parent_death_at_barrier_and_release_recovers_for_the_second_owner() {
+fn windows_browser_real_parent_death_at_barrier_and_release_recovers_for_the_second_owner() {
     for cut in ["barred", "released"] {
         let home = TestHome::new();
         let (mut helper, pid) = start_helper(&home.0, cut);
