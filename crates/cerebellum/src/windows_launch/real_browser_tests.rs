@@ -397,6 +397,17 @@ fn assert_ok(reply: &Value) {
     assert_eq!(reply["outcome"], "ok", "{reply}");
 }
 
+fn assert_source_origin(reply: &Value, expected: &str) {
+    let actual = reply["source_origin"]
+        .as_str()
+        .expect("reply has a source origin");
+    assert_eq!(
+        crate::classification::canonical_origin_from_url(actual).as_deref(),
+        Some(expected),
+        "{reply}"
+    );
+}
+
 fn state_text(snapshot: &Value) -> &str {
     assert_ok(snapshot);
     snapshot["state_text"]
@@ -494,7 +505,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     assert_ok(&navigated);
     assert_eq!(navigated["url_final"], url);
     let initial = fixture.call("snapshot", json!({})).await;
-    assert_eq!(initial["source_origin"], origin);
+    assert_source_origin(&initial, &origin);
     assert_page(
         &initial,
         &[
@@ -563,7 +574,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     assert!(offset > 0, "{scroll_state}");
     let image = fixture.call("screenshot", json!({})).await;
     assert_ok(&image);
-    assert_eq!(image["source_origin"], origin);
+    assert_source_origin(&image, &origin);
     assert_eq!(image["document_epoch"], initial["document_epoch"]);
     assert_eq!(image["image"]["mime"], "image/png");
     assert!(image["image_width_px"].as_u64().is_some_and(|n| n > 0));
