@@ -294,7 +294,7 @@ impl AppCode for LinuxAppCode {
 pub struct PlatformResolver {
     timeout: Duration,
     #[cfg(target_os = "linux")]
-    linux_identity: Arc<cerebellum_linux::identity::IdentityReader>,
+    linux_identity: Option<Arc<cerebellum_linux::identity::IdentityReader>>,
 }
 
 impl PlatformResolver {
@@ -314,7 +314,9 @@ impl PlatformResolver {
         Self {
             timeout: Duration::from_secs(10),
             #[cfg(target_os = "linux")]
-            linux_identity: Arc::default(),
+            linux_identity: cerebellum_linux::identity::IdentityReader::new()
+                .ok()
+                .map(Arc::new),
         }
     }
 }
@@ -435,13 +437,14 @@ impl TargetResolver for PlatformResolver {
     #[cfg(target_os = "linux")]
     fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
         if Self::HAS_APP_IDENTITY_READER {
-            Arc::new(LinuxAppCode {
-                grant: grant.clone(),
-                reader: Arc::clone(&self.linux_identity),
-            })
-        } else {
-            Arc::new(NoIdentityReader)
+            if let Some(reader) = &self.linux_identity {
+                return Arc::new(LinuxAppCode {
+                    grant: grant.clone(),
+                    reader: Arc::clone(reader),
+                });
+            }
         }
+        Arc::new(NoIdentityReader)
     }
 
     // No enumerator exists for these platforms, so the answer is that the

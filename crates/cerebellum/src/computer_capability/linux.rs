@@ -70,7 +70,7 @@ pub(crate) fn plane(
     session.connect_x11 = true;
     session.capture_reviewed = reviews.bound(LinuxReleaseInputs::CAPTURE);
     if reviews.bound(LinuxReleaseInputs::IDENTITY) {
-        session.identity = Some(Arc::default());
+        session.identity = IdentityReader::new().ok().map(Arc::new);
     }
     let app_use_fronting = [
         LinuxReleaseInputs::IDENTITY,

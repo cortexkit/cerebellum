@@ -1099,17 +1099,14 @@ impl Connection {
     }
 
     pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {
-        use crate::identity::{generation, generation_evidence};
-        use std::os::unix::fs::MetadataExt;
+        use crate::identity::process_image_generation;
 
         let pid = self.owner_pid(window)?.ok_or(Error::Unreadable)?;
-        let read = || generation(pid).map_err(|_| Error::WindowGone);
-        let before = read()?;
-        let exe = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| Error::WindowGone)?;
-        if before != read()? || exe.nlink() == 0 || self.owner_pid(window)? != Some(pid) {
+        let generation = process_image_generation(pid).map_err(|_| Error::WindowGone)?;
+        if self.owner_pid(window)? != Some(pid) {
             return Err(Error::WindowGone);
         }
-        Ok((pid, generation_evidence(before, exe.dev(), exe.ino())))
+        Ok((pid, generation))
     }
 
     pub fn facts(&self, window: u32) -> Result<WindowFacts, Error> {

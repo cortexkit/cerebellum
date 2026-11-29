@@ -123,7 +123,7 @@ fn desktop() -> DesktopSession {
 
 fn launch_session(reading: Arc<Mutex<Option<DesktopSession>>>) -> LinuxSession {
     let mut session = LinuxSession::new(false, admitted());
-    session.identity = Some(Arc::default());
+    session.identity = Some(Arc::new(IdentityReader::new().unwrap()));
     session.read = Box::new(move || {
         let reading = reading.clone();
         Box::pin(async move {
@@ -238,7 +238,11 @@ fn fixture() -> Fixture {
         fs::Permissions::from_mode(0o777),
     )
     .unwrap();
-    fs::write("/mnt/ck-launch-fixture/dpkg/status", "").unwrap();
+    fs::write(
+        "/mnt/ck-launch-fixture/dpkg/status",
+        format!("Package: {ENTRY_PACKAGE}\nStatus: install ok installed\nArchitecture: all\n\nPackage: {PROGRAM_PACKAGE}\nStatus: install ok installed\nArchitecture: amd64\n"),
+    )
+    .unwrap();
     checked(Command::new("/usr/bin/mount").args([
         "--bind",
         "/mnt/ck-launch-fixture/dpkg",
@@ -555,7 +559,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
     fs::write(HELPER, format!("{}NoDisplay=true\n", entry_text(working))).unwrap();
     update_package(ENTRY_PACKAGE, &[ENTRY, HELPER]);
     let snapshot = desktop_entry::resolve(
-        &IdentityReader::default(),
+        &IdentityReader::new().unwrap(),
         &desktop().environment,
         &format!("dpkg:{PROGRAM_PACKAGE}"),
     );
@@ -620,7 +624,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
 
 fn edit_between_pre_spawn_check_and_exec_stop(working: &str) {
     let environment = desktop().environment;
-    let identity = IdentityReader::default();
+    let identity = IdentityReader::new().unwrap();
     let saved = format!("{PROGRAM}.saved");
     for scenario in 0..3 {
         let snapshot = desktop_entry::resolve(&identity, &environment, TARGET).unwrap();
