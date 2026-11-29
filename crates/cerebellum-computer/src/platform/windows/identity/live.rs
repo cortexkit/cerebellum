@@ -1,14 +1,15 @@
 use super::{shell_image, version::image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
+use cerebellum_windows::writability::InstallWritability;
 use cerebellum_windows::{
-    child_window_numbers, desktop_window_numbers, lock_image_file, retain_image_process,
-    window_identity_facts, windows_system_directory, AuthenticodeFacts, FileIdentity,
-    ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle,
+    desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
+    AuthenticodeFacts, CatalogAlgorithm, CatalogMatches, FileIdentity, ImageMappingReading,
+    ImageNamespace, ImageVolume, LockedImageFile, ProcessStartTime, RetainedProcessHandle,
     WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,25 +160,9 @@ fn read_identity(
         return Err(IdentityError::Shell);
     }
 
-    let package = process
-        .package_fields()
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
     let mut image = read_image(&file)?;
-    let principal = if let Some(package) = package {
-        let (family, application) = package
-            .aumid
-            .split_once('!')
-            .ok_or(IdentityError::ReadingUnavailable)?;
-        if family != package.family || application.is_empty() || application.contains('!') {
-            return Err(IdentityError::ReadingUnavailable);
-        }
-        Principal::Packaged {
-            family: package.family,
-            application: application.to_owned(),
-        }
-    } else {
-        file_principal(&file, &image_path, &image_name, &image, deadline)?
-    };
+    // Package metadata alone does not bind the AUMID to a sealed executable.
+    let principal = file_principal(&file, &image_name, &image, deadline)?;
     remaining(deadline)?;
     if mapped_id(process, &file)? != file_id || current_generation(process)? != generation {
         return Err(IdentityError::ProcessChanged);
@@ -234,21 +219,28 @@ fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
 
 fn file_principal(
     file: &LockedImageFile,
-    image_path: &Path,
     image_name: &str,
     image: &ReadImage,
     deadline: Instant,
 ) -> Result<Principal, IdentityError> {
     remaining(deadline)?;
+    let reading = signer_facts(file, deadline)?;
+    let principal = classic_principal(reading, image_name, image)?;
+    remaining(deadline)?;
+    Ok(principal)
+}
+
+fn classic_principal(
+    reading: Option<AuthenticodeFacts>,
+    image_name: &str,
+    image: &ReadImage,
+) -> Result<Principal, IdentityError> {
     let unsigned = || Principal::Unsigned {
         sha256: Sha256::digest(&image.bytes).into(),
         image_name: image_name.to_owned(),
     };
-    let principal = match file
-        .authenticode_facts(image_path)
-        .map_err(|_| IdentityError::ReadingUnavailable)?
-    {
-        AuthenticodeFacts::Signer(signer) => {
+    let principal = match reading {
+        Some(AuthenticodeFacts::Signer(signer)) => {
             if signer.common_name.is_empty() && signer.organization.is_empty() {
                 return Err(IdentityError::ReadingUnavailable);
             }
@@ -262,14 +254,73 @@ fn file_principal(
                 None => unsigned(),
             }
         }
-        AuthenticodeFacts::EmbeddedAndCatalogAbsent if !image.version.has_certificate_table => {
-            unsigned()
+        None if !image.version.has_certificate_table => unsigned(),
+        Some(AuthenticodeFacts::Status(status)) => {
+            return Err(IdentityError::AuthenticodeStatus(status))
         }
-        AuthenticodeFacts::Status(status) => return Err(IdentityError::AuthenticodeStatus(status)),
         _ => return Err(IdentityError::ReadingUnavailable),
     };
-    remaining(deadline)?;
     Ok(principal)
+}
+
+fn read_fact<T>(value: std::io::Result<T>) -> Result<T, IdentityError> {
+    value.map_err(|_| IdentityError::ReadingUnavailable)
+}
+
+fn require_signer_namespace(
+    volume: &ImageVolume,
+    ancestors: InstallWritability,
+) -> Result<(), IdentityError> {
+    if !volume.fixed_local
+        || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS")
+        || ancestors != InstallWritability::NotWritable
+    {
+        return Err(IdentityError::ReadingUnavailable);
+    }
+    Ok(())
+}
+
+fn check_signer_namespace(namespace: &ImageNamespace<'_>) -> Result<(), IdentityError> {
+    require_signer_namespace(
+        &read_fact(namespace.volume())?,
+        namespace.ancestor_writability(),
+    )
+}
+
+fn unique_catalog<T>(
+    modern: CatalogMatches<T>,
+    legacy: CatalogMatches<T>,
+) -> Result<Option<T>, IdentityError> {
+    use CatalogMatches::{None as Absent, One};
+    match (modern, legacy) {
+        (Absent, Absent) => Ok(None),
+        (One(member), Absent) | (Absent, One(member)) => Ok(Some(member)),
+        _ => Err(IdentityError::ReadingUnavailable),
+    }
+}
+
+fn signer_facts(
+    file: &LockedImageFile,
+    deadline: Instant,
+) -> Result<Option<AuthenticodeFacts>, IdentityError> {
+    let namespace = read_fact(file.device_namespace())?;
+    check_signer_namespace(&namespace)?;
+    remaining(deadline)?;
+    let embedded = read_fact(namespace.embedded_facts())?;
+    if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
+        return Ok(Some(embedded));
+    }
+    remaining(deadline)?;
+    let modern = read_fact(namespace.catalog_matches(CatalogAlgorithm::Sha256))?;
+    remaining(deadline)?;
+    let legacy = read_fact(namespace.catalog_matches(CatalogAlgorithm::Sha1))?;
+    let Some(member) = unique_catalog(modern, legacy)? else {
+        return Ok(None);
+    };
+    let catalog = read_fact(member.catalog_namespace())?;
+    check_signer_namespace(&catalog)?;
+    remaining(deadline)?;
+    read_fact(namespace.catalog_facts(&member, &catalog)).map(Some)
 }
 
 pub(in crate::platform::windows) fn installed_file_principal(
@@ -283,7 +334,7 @@ pub(in crate::platform::windows) fn installed_file_principal(
         return Err(IdentityError::Shell);
     }
     let image = read_image(file)?;
-    let principal = file_principal(file, final_path, &name, &image, deadline)?;
+    let principal = file_principal(file, &name, &image, deadline)?;
     Ok((principal, image.version.original_filename))
 }
 
@@ -303,21 +354,20 @@ fn image_name(path: &Path) -> Result<String, IdentityError> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrameProof {
     root: (u32, u32, u32),
-    host_generation: Option<u64>,
-    hosted: Option<(u32, u32, u32)>,
     process_generation: u64,
 }
 
 impl FrameProof {
     pub(crate) fn content_window_and_thread(&self) -> (u32, u32) {
-        let (window, _, thread) = self.hosted.unwrap_or(self.root);
+        let (window, _, thread) = self.root;
         (window, thread)
     }
 }
 
 pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
     if root.class == "ApplicationFrameWindow" {
-        frame_parts(root).map(|(_, child)| child.pid)
+        // A frame class and child HWNDs do not prove who owns the content.
+        Err(IdentityError::ReadingUnavailable)
     } else {
         Ok(root.pid)
     }
@@ -325,34 +375,6 @@ pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, Identi
 
 fn window_key(window: &WindowIdentityFacts) -> (u32, u32, u32) {
     (window.number, window.pid, window.tid)
-}
-
-fn frame_parts(root: &WindowIdentityFacts) -> Result<(u64, WindowIdentityFacts), IdentityError> {
-    let host = retain_image_process(root.pid).map_err(|_| IdentityError::ReadingUnavailable)?;
-    let generation = current_generation(&host)?;
-    let system = windows_system_directory().map_err(|_| IdentityError::ReadingUnavailable)?;
-    let host_file = lock_image_file(&system.join("ApplicationFrameHost.exe"))
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    // A process with the same basename is not the system frame host.
-    mapped_id(&host, &host_file)?;
-    let mut child = None;
-    for number in child_window_numbers(root.number) {
-        let facts = window_identity_facts(number).map_err(|_| IdentityError::ReadingUnavailable)?;
-        if facts.class == "Windows.UI.Core.CoreWindow"
-            && facts.pid != root.pid
-            && child.replace(facts).is_some()
-        {
-            return Err(IdentityError::ReadingUnavailable);
-        }
-    }
-    let now = window_identity_facts(root.number).map_err(|_| IdentityError::ReadingUnavailable)?;
-    if now.class != root.class
-        || window_key(root) != window_key(&now)
-        || current_generation(&host)? != generation
-    {
-        return Err(IdentityError::ProcessChanged);
-    }
-    Ok((generation, child.ok_or(IdentityError::ReadingUnavailable)?))
 }
 
 /// Bind an HWND to the caller's retained, still-live process. Re-read and
@@ -367,24 +389,14 @@ pub fn frame_proof(
     }
     let process_generation = current_generation(process)?;
     let root = window_identity_facts(number).map_err(|_| IdentityError::ReadingUnavailable)?;
-    let (host_generation, hosted) = if root.class == "ApplicationFrameWindow" {
-        let (generation, child) = frame_parts(&root)?;
-        if child.pid != pid {
-            return Ok(None);
-        }
-        (Some(generation), Some(window_key(&child)))
-    } else if root.pid == pid {
-        (None, None)
-    } else {
+    if frame_target_pid(&root)? != pid {
         return Ok(None);
-    };
+    }
     if current_generation(process)? != process_generation {
         return Err(IdentityError::ProcessChanged);
     }
     Ok(Some(FrameProof {
         root: window_key(&root),
-        host_generation,
-        hosted,
         process_generation,
     }))
 }
@@ -402,6 +414,17 @@ pub struct IdentityInventory {
     pub unreadable: Vec<String>,
     pub blocked: Vec<String>,
     pub unattributed_windows: usize,
+}
+
+impl IdentityInventory {
+    pub fn require_complete(&self) -> Result<(), UnreadableReason> {
+        if self.unattributed_windows > 0 {
+            return Err(UnreadableReason::PartialWindowList {
+                unreadable_owners: self.unattributed_windows,
+            });
+        }
+        Ok(())
+    }
 }
 
 pub fn identity_inventory(deadline: Instant) -> Result<IdentityInventory, IdentityError> {
@@ -434,7 +457,6 @@ fn read_inventory(
     }
     let mut inventory = IdentityInventory::default();
     let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    let mut frames = BTreeSet::new();
     for number in desktop_window_numbers().map_err(|_| IdentityError::ReadingUnavailable)? {
         remaining(deadline)?;
         let Ok(root) = window_identity_facts(number) else {
@@ -449,19 +471,9 @@ fn read_inventory(
                 continue;
             }
         }
-        let pid = if root.class == "ApplicationFrameWindow" {
-            match frame_parts(&root) {
-                Ok((_, child)) => {
-                    frames.insert(number);
-                    child.pid
-                }
-                Err(_) => {
-                    inventory.unattributed_windows += 1;
-                    continue;
-                }
-            }
-        } else {
-            root.pid
+        let Ok(pid) = frame_target_pid(&root) else {
+            inventory.unattributed_windows += 1;
+            continue;
         };
         windows.entry(pid).or_default().push(root);
     }
@@ -508,9 +520,9 @@ fn read_inventory(
             .filter(|root| {
                 let bound = window_identity_facts(root.number).is_ok_and(|now| {
                     window_key(&now) == window_key(root)
+                        && frame_target_pid(&now).is_ok_and(|now_pid| now_pid == pid)
                         && eligible_state(&now).is_ok_and(|s| s.is_some())
-                }) && (!frames.contains(&root.number)
-                    || frame_proof(&process, pid, root.number).is_ok_and(|proof| proof.is_some()));
+                });
                 frontmost |= bound && foreground == Some(root.number);
                 bound
             })
@@ -542,6 +554,9 @@ fn read_inventory(
 }
 
 pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -> TargetResolution {
+    if let Err(reason) = inventory.require_complete() {
+        return TargetResolution::Unreadable(reason);
+    }
     let matches: Vec<_> = inventory
         .apps
         .iter()
@@ -549,11 +564,6 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
         .collect();
     match matches.as_slice() {
         [app] => TargetResolution::Resolved(app.identity.grant(app.pid)),
-        [] if inventory.unattributed_windows > 0 => {
-            TargetResolution::Unreadable(UnreadableReason::PartialWindowList {
-                unreadable_owners: inventory.unattributed_windows,
-            })
-        }
         [] => TargetResolution::NotRunning,
         apps => TargetResolution::Ambiguous(
             apps.iter()
@@ -571,17 +581,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_unsigned_test_image_has_its_own_digest_and_path() {
-        let identity = live_identity(std::process::id(), Instant::now() + IDENTITY_BOUND).unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let expected: [u8; 32] = Sha256::digest(std::fs::read(&exe).unwrap()).into();
-        assert_eq!(identity.image_path.file_name(), exe.file_name());
-        assert_eq!(
-            identity.principal,
-            Principal::Unsigned {
-                sha256: expected,
-                image_name: exe.file_name().unwrap().to_str().unwrap().to_owned(),
-            }
+    fn windows_live_package_claims_do_not_bypass_classic_evidence() {
+        let source = include_str!("live.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            !source.contains(".package_fields("),
+            "live identity read a package claim"
         );
+        assert!(
+            !source.contains("Principal::Packaged"),
+            "live identity minted a package principal"
+        );
+        let image = ReadImage {
+            bytes: b"abc".to_vec(),
+            version: super::super::version::VersionFacts {
+                original_filename: Some("program.exe".into()),
+                description: None,
+                has_certificate_table: false,
+            },
+        };
+        assert_eq!(
+            classic_principal(None, "program.exe", &image).unwrap().to_string(),
+            "win-unsigned:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/program.exe"
+        );
+        let signer = cerebellum_windows::SignerFields {
+            common_name: "Test Signer".into(),
+            organization: "Test Org".into(),
+            root_der: b"root".to_vec(),
+        };
+        assert!(matches!(
+            classic_principal(Some(AuthenticodeFacts::Signer(signer)), "program.exe", &image),
+            Ok(Principal::Signed { program, .. }) if program == "program.exe"
+        ));
+        assert!(matches!(
+            classic_principal(Some(AuthenticodeFacts::Status(-1)), "program.exe", &image),
+            Err(IdentityError::AuthenticodeStatus(-1))
+        ));
+    }
+
+    #[test]
+    fn windows_hosted_frame_class_has_no_process_target() {
+        let mut facts = WindowIdentityFacts {
+            number: 10,
+            pid: 20,
+            tid: 30,
+            class: "RegularWindow".into(),
+            title: String::new(),
+            visible_style: true,
+        };
+        assert!(matches!(frame_target_pid(&facts), Ok(20)));
+        facts.class = "ApplicationFrameWindow".into();
+        assert!(matches!(
+            frame_target_pid(&facts),
+            Err(IdentityError::ReadingUnavailable)
+        ));
+    }
+
+    #[test]
+    fn windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_writes() {
+        use InstallWritability::{NotWritable, Unknown, Writable};
+        let mut volume = ImageVolume {
+            fixed_local: true,
+            filesystem: "NTFS".into(),
+        };
+        assert!(require_signer_namespace(&volume, NotWritable).is_ok());
+        assert!(require_signer_namespace(&volume, Writable).is_err());
+        assert!(require_signer_namespace(&volume, Unknown).is_err());
+        volume.fixed_local = false;
+        assert!(require_signer_namespace(&volume, NotWritable).is_err());
+        volume.fixed_local = true;
+        volume.filesystem = "FAT32".into();
+        assert!(require_signer_namespace(&volume, NotWritable).is_err());
+        volume.filesystem = "ReFS".into();
+        assert!(require_signer_namespace(&volume, NotWritable).is_ok());
+    }
+
+    #[test]
+    fn windows_signer_catalog_requires_at_most_one_match_across_algorithms() {
+        use CatalogMatches::{Multiple, None as Absent, One};
+        assert_eq!(unique_catalog::<u32>(Absent, Absent).unwrap(), None);
+        assert_eq!(unique_catalog(One(1), Absent).unwrap(), Some(1));
+        assert_eq!(unique_catalog(Absent, One(2)).unwrap(), Some(2));
+        assert!(unique_catalog(One(1), One(2)).is_err());
+        assert!(unique_catalog::<u32>(Multiple, Absent).is_err());
+        assert!(unique_catalog::<u32>(Absent, Multiple).is_err());
     }
 }

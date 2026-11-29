@@ -738,6 +738,9 @@ impl AppStateSource for WindowsAppStateSource {
             .map_err(|_| AppStateReadError::Unreadable)?;
         let inventory = identity_inventory(Instant::now() + IDENTITY_BOUND)
             .map_err(|_| AppStateReadError::Unreadable)?;
+        inventory
+            .require_complete()
+            .map_err(|_| AppStateReadError::Unreadable)?;
         Ok(inventory
             .apps
             .into_iter()

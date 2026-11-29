@@ -91,7 +91,7 @@ pub fn checked_path_forms(path: &OsStr) -> Result<PathForms, OpenExecutableError
     })
 }
 
-fn ambiguous_component(name: &str) -> bool {
+pub(crate) fn ambiguous_component(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name
@@ -209,6 +209,20 @@ impl HeldExecutable {
 }
 
 fn open_component(parent: &File, component: &str, directory: bool) -> io::Result<File> {
+    let (access, share) = if directory {
+        (DIRECTORY_ACCESS, SHARE_ALL)
+    } else {
+        (IMAGE_ACCESS, FILE_SHARE_READ)
+    };
+    open_relative_component(parent, component, access, share)
+}
+
+pub(crate) fn open_relative_component(
+    parent: &File,
+    component: &str,
+    access: u32,
+    share: u32,
+) -> io::Result<File> {
     let mut wide: Vec<u16> = component.encode_utf16().collect();
     let bytes = (wide.len() * size_of::<u16>()) as u16; // bounded by MAX_PATH
     let name = UNICODE_STRING {
@@ -225,11 +239,6 @@ fn open_component(parent: &File, component: &str, directory: bool) -> io::Result
     };
     let mut status = IO_STATUS_BLOCK::default();
     let mut handle = null_mut();
-    let (access, share) = if directory {
-        (DIRECTORY_ACCESS, SHARE_ALL)
-    } else {
-        (IMAGE_ACCESS, FILE_SHARE_READ)
-    };
     // The root handle is live and the name is one component. The kernel must
     // return a reparse point itself rather than follow its target.
     let result = unsafe {
@@ -257,7 +266,7 @@ fn open_component(parent: &File, component: &str, directory: bool) -> io::Result
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-fn check_attributes(file: &File, directory: bool) -> Result<(), OpenExecutableError> {
+pub(crate) fn check_attributes(file: &File, directory: bool) -> Result<(), OpenExecutableError> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     // FileAttributeTagInfo writes a FILE_ATTRIBUTE_TAG_INFO into the buffer.
     let ok = unsafe {
@@ -316,7 +325,7 @@ fn check_volume(root: &File) -> Result<(), OpenExecutableError> {
     Ok(())
 }
 
-fn final_path(file: &File, volume_mode: u32) -> io::Result<String> {
+pub(crate) fn final_path(file: &File, volume_mode: u32) -> io::Result<String> {
     let mut wide = [0; 32768];
     // The file is held and Windows gets a writable UTF-16 buffer.
     let len = unsafe {
@@ -334,7 +343,7 @@ fn final_path(file: &File, volume_mode: u32) -> io::Result<String> {
     }
 }
 
-fn ordinal_eq_ignore_case(a: &str, b: &str) -> bool {
+pub(crate) fn ordinal_eq_ignore_case(a: &str, b: &str) -> bool {
     let a: Vec<u16> = a.encode_utf16().collect();
     let b: Vec<u16> = b.encode_utf16().collect();
     // NT's ordinal case comparison doesn't use the operator's locale.

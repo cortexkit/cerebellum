@@ -234,3 +234,33 @@ fn windows_install_writability_checks_reparse_entry_not_target() {
     fixture.set(relative, READ_EXECUTE | WRITE_DAC);
     assert_eq!(fixture.measure(), InstallWritability::Writable);
 }
+
+#[test]
+fn windows_desktop_writability_reads_executable_and_direct_load_directory() {
+    const SIBLING: &str = r"Application\sibling.dll";
+    let mut fixture = Fixture::new();
+    fixture.file(SIBLING);
+    fixture.protect_directories();
+    let image = crate::lock_image_file(&fixture.root.join(IMAGE)).unwrap();
+    let reporting = |executable, load_directory| ImageWritability {
+        executable,
+        load_directory,
+    };
+    use InstallWritability::{NotWritable, Unknown, Writable};
+    assert_eq!(
+        image.image_writability(),
+        reporting(NotWritable, NotWritable)
+    );
+    fixture.set(IMAGE, READ_EXECUTE | FILE_WRITE_DATA);
+    assert_eq!(image.image_writability(), reporting(Writable, Writable));
+    fixture.set(IMAGE, READ_EXECUTE);
+    fixture.set(SIBLING, READ_EXECUTE | FILE_APPEND_DATA);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Writable));
+    fixture.set(SIBLING, READ_EXECUTE & !READ_CONTROL);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Unknown));
+    fixture.set(APPLICATION, READ_EXECUTE | FILE_DELETE_CHILD);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Writable));
+    fixture.set(SIBLING, READ_EXECUTE);
+    fixture.set(APPLICATION, READ_EXECUTE & !READ_CONTROL);
+    assert_eq!(image.image_writability(), reporting(NotWritable, Unknown));
+}

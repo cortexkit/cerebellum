@@ -30,7 +30,7 @@ extern "system" {
 }
 
 // This undocumented information class compares the supplied file object's
-// section with the retained process's image; it does not compare pathnames.
+// section with the retained process's image; it does not attest launch-time bytes.
 const PROCESS_IMAGE_FILE_MAPPING: i32 = 44;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,8 +45,12 @@ pub struct LockedImageFile(File);
 /// Open a file without sharing writes or deletes. Execute access is required
 /// by the kernel's image-mapping query; this operation never executes the file.
 pub fn lock_image_file(path: &Path) -> io::Result<LockedImageFile> {
+    lock_file(path, GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+}
+
+pub(crate) fn lock_file(path: &Path, access: u32) -> io::Result<LockedImageFile> {
     OpenOptions::new()
-        .access_mode(GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .map(LockedImageFile)

@@ -1,11 +1,19 @@
-use crate::LockedImageFile;
+use crate::{
+    identity::{final_path, ordinal_eq_ignore_case},
+    image_file_facts::lock_file,
+    ImageNamespace, LockedImageFile,
+};
+use std::ffi::OsString;
 use std::io;
 use std::mem::size_of;
-use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-use std::path::Path;
+use std::os::windows::{
+    ffi::{OsStrExt, OsStringExt},
+    io::AsRawHandle,
+};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::{GetLastError, SetLastError, ERROR_NOT_FOUND, TRUST_E_NOSIGNATURE},
+    Foundation::{GetLastError, SetLastError, ERROR_NOT_FOUND, GENERIC_READ, TRUST_E_NOSIGNATURE},
     Security::{
         Cryptography::{
             Catalog::{
@@ -17,55 +25,67 @@ use windows_sys::Win32::{
         },
         WinTrust::*,
     },
+    Storage::FileSystem::VOLUME_NAME_DOS,
 };
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SignerFields {
     pub common_name: String,
     pub organization: String,
     pub root_der: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum AuthenticodeFacts {
     Signer(SignerFields),
-    EmbeddedAndCatalogAbsent,
+    EmbeddedAbsent,
     Status(i32),
     SignerUnavailable,
 }
 
-impl LockedImageFile {
-    /// The Windows Authenticode provider's status and signer fields for this
-    /// handle. The provider is noninteractive, with cache-only revocation.
-    pub fn authenticode_facts(&self, path: &Path) -> io::Result<AuthenticodeFacts> {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        if path[..path.len() - 1].contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut embedded = WINTRUST_FILE_INFO {
-            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-            pcwszFilePath: path.as_ptr(),
-            hFile: self.file().as_raw_handle(),
-            pgKnownSubject: null_mut(),
-        };
-        let state = ProviderState::new(
-            WTD_CHOICE_FILE,
-            WINTRUST_DATA_0 {
-                pFile: &mut embedded,
-            },
-        );
-        match state.reading() {
-            AuthenticodeFacts::Status(TRUST_E_NOSIGNATURE) => {}
-            reading => return Ok(reading),
-        }
-        for algorithm in ["SHA256", "SHA1"] {
-            let admin = CatalogAdmin::open(algorithm)?;
-            if let Some(reading) = admin.member(self, &path)? {
-                return Ok(reading);
-            }
-        }
-        Ok(AuthenticodeFacts::EmbeddedAndCatalogAbsent)
+#[cfg(test)]
+mod tests;
+
+impl ImageNamespace<'_> {
+    /// The embedded Authenticode provider's status and signer fields.
+    pub fn embedded_facts(&self) -> io::Result<AuthenticodeFacts> {
+        embedded(self.image, &self.provider_path)
     }
+
+    pub fn catalog_matches(
+        &self,
+        algorithm: CatalogAlgorithm,
+    ) -> io::Result<CatalogMatches<CatalogMember<'_>>> {
+        catalog_matches(self.image, algorithm)
+    }
+}
+
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if path[..path.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path)
+}
+
+fn embedded(image: &LockedImageFile, path: &Path) -> io::Result<AuthenticodeFacts> {
+    let path = wide_path(path)?;
+    let mut embedded = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: path.as_ptr(),
+        hFile: image.file().as_raw_handle(),
+        pgKnownSubject: null_mut(),
+    };
+    let state = ProviderState::new(
+        WTD_CHOICE_FILE,
+        WINTRUST_DATA_0 {
+            pFile: &mut embedded,
+        },
+    );
+    Ok(match state.reading() {
+        AuthenticodeFacts::Status(TRUST_E_NOSIGNATURE) => AuthenticodeFacts::EmbeddedAbsent,
+        reading => reading,
+    })
 }
 
 struct ProviderState(WINTRUST_DATA);
@@ -169,6 +189,93 @@ fn name(cert: &CERT_CONTEXT, oid: &std::ffi::CStr) -> Option<String> {
     String::from_utf16(&value).ok()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum CatalogAlgorithm {
+    Sha256,
+    Sha1,
+}
+
+impl CatalogAlgorithm {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA256",
+            Self::Sha1 => "SHA1",
+        }
+    }
+
+    fn bytes(self) -> u32 {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha1 => 20,
+        }
+    }
+}
+
+pub enum CatalogMatches<T> {
+    None,
+    One(T),
+    Multiple,
+}
+
+pub struct CatalogMember<'a> {
+    admin: CatalogAdmin,
+    image: &'a LockedImageFile,
+    hash: Vec<u8>,
+    catalog: LockedImageFile,
+}
+
+impl CatalogMember<'_> {
+    pub fn catalog_namespace(&self) -> io::Result<ImageNamespace<'_>> {
+        self.catalog.device_namespace()
+    }
+}
+
+fn catalog_matches(
+    image: &LockedImageFile,
+    algorithm: CatalogAlgorithm,
+) -> io::Result<CatalogMatches<CatalogMember<'_>>> {
+    let admin = CatalogAdmin::open(algorithm)?;
+    let hash = admin.hash(image, algorithm)?;
+    let Some(first) = admin.next(&hash, None)? else {
+        return Ok(CatalogMatches::None);
+    };
+    let path = first.path()?;
+    if admin.next(&hash, Some(first))?.is_some() {
+        return Ok(CatalogMatches::Multiple);
+    }
+    let catalog = open_catalog(&path)?;
+    Ok(CatalogMatches::One(CatalogMember {
+        admin,
+        image,
+        hash,
+        catalog,
+    }))
+}
+
+fn open_catalog(path: &Path) -> io::Result<LockedImageFile> {
+    // The catalog database names the machine's DOS path, not one interpreted
+    // through the caller's local DOS-device map. Require the provider's normal
+    // absolute drive syntax before looking it up in the global map.
+    let path = path.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if !matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        || path[3..]
+            .split('\\')
+            .any(crate::identity::ambiguous_component)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let global = format!(r"\\?\GLOBALROOT\GLOBAL??\{path}");
+    let catalog = lock_file(Path::new(&global), GENERIC_READ)?;
+    let actual = final_path(catalog.file(), VOLUME_NAME_DOS)?;
+    // Do not substitute a different, even protected, catalog reached through
+    // a junction or alias in the database's stored locator.
+    if !ordinal_eq_ignore_case(&actual, &format!(r"\\?\{path}")) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(catalog)
+}
+
 struct CatalogAdmin(isize);
 
 impl Drop for CatalogAdmin {
@@ -187,9 +294,29 @@ impl Drop for Catalog<'_> {
     }
 }
 
+impl Catalog<'_> {
+    fn path(&self) -> io::Result<PathBuf> {
+        let mut info = CATALOG_INFO {
+            cbStruct: size_of::<CATALOG_INFO>() as u32,
+            wszCatalogFile: [0; 260],
+        };
+        // The catalog context supplies a terminated catalog filename.
+        if unsafe { CryptCATCatalogInfoFromContext(self.1, &mut info, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = info
+            .wszCatalogFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .filter(|&end| end != 0)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(OsString::from_wide(&info.wszCatalogFile[..end]).into())
+    }
+}
+
 impl CatalogAdmin {
-    fn open(algorithm: &str) -> io::Result<Self> {
-        let algorithm: Vec<u16> = algorithm.encode_utf16().chain([0]).collect();
+    fn open(algorithm: CatalogAlgorithm) -> io::Result<Self> {
+        let algorithm: Vec<u16> = algorithm.name().encode_utf16().chain([0]).collect();
         let mut handle = 0;
         // A null subsystem selects the system catalog; a null policy leaves
         // the explicit hash algorithm in effect.
@@ -202,17 +329,13 @@ impl CatalogAdmin {
         Ok(Self(handle))
     }
 
-    fn member(
-        &self,
-        image: &LockedImageFile,
-        path: &[u16],
-    ) -> io::Result<Option<AuthenticodeFacts>> {
+    fn hash(&self, image: &LockedImageFile, algorithm: CatalogAlgorithm) -> io::Result<Vec<u8>> {
         let file = image.file().as_raw_handle();
         let mut len = 0;
         // First ask the same provider for the required digest size.
         let sized =
             unsafe { CryptCATAdminCalcHashFromFileHandle2(self.0, file, &mut len, null_mut(), 0) };
-        if sized == 0 || !matches!(len, 20 | 32) {
+        if sized == 0 || len != algorithm.bytes() {
             return Err(io::Error::other("catalog digest size unavailable"));
         }
         let mut hash = vec![0; len as usize];
@@ -226,11 +349,24 @@ impl CatalogAdmin {
         if len as usize != hash.len() {
             return Err(io::Error::other("catalog digest size changed"));
         }
-        // Ask for the first containing catalog. A failed lookup other than the
-        // system's not-found status is not evidence of an unsigned image.
+        Ok(hash)
+    }
+
+    fn next(&self, hash: &[u8], previous: Option<Catalog<'_>>) -> io::Result<Option<Catalog<'_>>> {
+        let mut previous = previous.map(std::mem::ManuallyDrop::new);
+        // Enumeration takes over the preceding context. A context that is
+        // not passed back to the API is released by Catalog::drop instead.
         let entry = unsafe {
             SetLastError(0);
-            CryptCATAdminEnumCatalogFromHash(self.0, hash.as_ptr(), len, 0, null_mut())
+            CryptCATAdminEnumCatalogFromHash(
+                self.0,
+                hash.as_ptr(),
+                hash.len() as u32,
+                0,
+                previous
+                    .as_mut()
+                    .map_or(null_mut(), |previous| &mut previous.1),
+            )
         };
         if entry == 0 {
             let error = unsafe { GetLastError() };
@@ -240,41 +376,55 @@ impl CatalogAdmin {
                 Err(io::Error::from_raw_os_error(error as i32))
             };
         }
-        let entry = Catalog(self, entry);
-        let mut info = CATALOG_INFO {
-            cbStruct: size_of::<CATALOG_INFO>() as u32,
-            wszCatalogFile: [0; 260],
-        };
-        // The catalog context supplies a terminated catalog filename.
-        if unsafe { CryptCATCatalogInfoFromContext(entry.1, &mut info, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let tag: Vec<u16> = hash
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let mut member = WINTRUST_CATALOG_INFO {
-            cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
-            pcwszCatalogFilePath: info.wszCatalogFile.as_ptr(),
-            pcwszMemberTag: tag.as_ptr(),
-            pcwszMemberFilePath: path.as_ptr(),
-            hMemberFile: file,
-            pbCalculatedFileHash: hash.as_mut_ptr(),
-            cbCalculatedFileHash: len,
-            hCatAdmin: self.0,
-            ..Default::default()
-        };
-        Ok(Some(
-            ProviderState::new(
-                WTD_CHOICE_CATALOG,
-                WINTRUST_DATA_0 {
-                    pCatalog: &mut member,
-                },
-            )
-            .reading(),
-        ))
+        Ok(Some(Catalog(self, entry)))
     }
+}
+
+impl ImageNamespace<'_> {
+    pub fn catalog_facts(
+        &self,
+        member: &CatalogMember<'_>,
+        catalog: &ImageNamespace<'_>,
+    ) -> io::Result<AuthenticodeFacts> {
+        if !std::ptr::eq(self.image, member.image) || !std::ptr::eq(catalog.image, &member.catalog)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        catalog_facts(member, &self.provider_path, &catalog.provider_path)
+    }
+}
+
+fn catalog_facts(
+    member: &CatalogMember<'_>,
+    path: &Path,
+    catalog: &Path,
+) -> io::Result<AuthenticodeFacts> {
+    let path = wide_path(path)?;
+    let catalog = wide_path(catalog)?;
+    let mut hash = member.hash.clone();
+    let tag: Vec<u16> = hash
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut member = WINTRUST_CATALOG_INFO {
+        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        pcwszCatalogFilePath: catalog.as_ptr(),
+        pcwszMemberTag: tag.as_ptr(),
+        pcwszMemberFilePath: path.as_ptr(),
+        hMemberFile: member.image.file().as_raw_handle(),
+        pbCalculatedFileHash: hash.as_mut_ptr(),
+        cbCalculatedFileHash: hash.len() as u32,
+        hCatAdmin: member.admin.0,
+        ..Default::default()
+    };
+    Ok(ProviderState::new(
+        WTD_CHOICE_CATALOG,
+        WINTRUST_DATA_0 {
+            pCatalog: &mut member,
+        },
+    )
+    .reading())
 }

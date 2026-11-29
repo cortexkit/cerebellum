@@ -23,10 +23,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileFullDirectoryInfo, GetFileInformationByHandleEx, DELETE,
-    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_DELETE_CHILD, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
     READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -35,6 +36,8 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 const DIRECTORY_MASK: u32 =
     FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
 const FILE_MASK: u32 = FILE_WRITE_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
+const NAMESPACE_DIRECTORY_MASK: u32 = DIRECTORY_MASK | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+const IMAGE_FILE_MASK: u32 = FILE_MASK | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 // winnt.h: request the entire granted mask from AccessCheck.
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -45,6 +48,62 @@ pub enum InstallWritability {
     Writable,
     NotWritable,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageWritability {
+    pub executable: InstallWritability,
+    pub load_directory: InstallWritability,
+}
+
+pub(crate) fn inspect_image(image: &File, directory: Option<&File>) -> ImageWritability {
+    let Ok(token) = impersonation_token() else {
+        return ImageWritability {
+            executable: InstallWritability::Unknown,
+            load_directory: InstallWritability::Unknown,
+        };
+    };
+    let executable = reading(access_check(&token, image, IMAGE_FILE_MASK));
+    let load_directory = directory.map_or(InstallWritability::Unknown, |directory| {
+        let mut probe = Probe { incomplete: false };
+        if probe.directory_with_masks(&token, directory, NAMESPACE_DIRECTORY_MASK, IMAGE_FILE_MASK)
+        {
+            InstallWritability::Writable
+        } else if probe.incomplete {
+            InstallWritability::Unknown
+        } else {
+            InstallWritability::NotWritable
+        }
+    });
+    ImageWritability {
+        executable,
+        load_directory,
+    }
+}
+
+pub(crate) fn inspect_ancestors(ancestors: &[File]) -> InstallWritability {
+    let Ok(token) = impersonation_token() else {
+        return InstallWritability::Unknown;
+    };
+    let mut probe = Probe { incomplete: false };
+    for directory in ancestors {
+        if probe.saw_grant(access_check(&token, directory, NAMESPACE_DIRECTORY_MASK)) {
+            return InstallWritability::Writable;
+        }
+    }
+    if probe.incomplete {
+        InstallWritability::Unknown
+    } else {
+        InstallWritability::NotWritable
+    }
+}
+
+fn reading(result: io::Result<bool>) -> InstallWritability {
+    match result {
+        Ok(true) => InstallWritability::Writable,
+        Ok(false) => InstallWritability::NotWritable,
+        Err(_) => InstallWritability::Unknown,
+    }
 }
 
 /// Check the install beside the held executable, using the current process
@@ -108,11 +167,21 @@ impl Probe {
     }
 
     fn directory(&mut self, token: &OwnedHandle, directory: &File) -> bool {
+        self.directory_with_masks(token, directory, DIRECTORY_MASK, FILE_MASK)
+    }
+
+    fn directory_with_masks(
+        &mut self,
+        token: &OwnedHandle,
+        directory: &File,
+        directory_mask: u32,
+        file_mask: u32,
+    ) -> bool {
         // READ_CONTROL and list access are independent. A failure to list a
         // directory must not hide a granted right on the directory itself.
         if self.saw_grant(
             reopen(directory, READ_CONTROL)
-                .and_then(|file| access_check(token, &file, DIRECTORY_MASK)),
+                .and_then(|file| access_check(token, &file, directory_mask)),
         ) {
             return true;
         }
@@ -120,7 +189,7 @@ impl Probe {
             scan_entries(&listed, |name| {
                 self.saw_grant(
                     open_entry(directory, name, READ_CONTROL)
-                        .and_then(|file| access_check(token, &file, FILE_MASK)),
+                        .and_then(|file| access_check(token, &file, file_mask)),
                 )
             })
         });
