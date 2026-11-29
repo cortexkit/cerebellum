@@ -1,34 +1,50 @@
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
+use std::time::Instant;
 
-use cerebellum_windows::DevToolsPipeReader;
+use cerebellum_windows::{DevToolsPipeReader, DevToolsReadiness, OverlappedPipe};
 
 use crate::browser_launch_readiness::{CdpPipeIo, PipeRead};
 
-/// The parent ends of a Windows DevTools connection. The Windows runtime does
-/// not call this adapter or advertise browser tools.
+/// The overlapped parent ends of a Windows DevTools connection.
 pub struct WindowsCdpPipe {
-    command: File,
+    command: OverlappedPipe,
     response: DevToolsPipeReader,
 }
 
 impl WindowsCdpPipe {
-    pub fn new(command: File, response: DevToolsPipeReader) -> Self {
+    pub fn new(command: OverlappedPipe, response: DevToolsPipeReader) -> Self {
         Self { command, response }
+    }
+
+    pub fn readiness(&self) -> DevToolsReadiness {
+        self.response.readiness()
     }
 
     /// Recover exclusive ownership of each pipe end, so either can be closed
     /// without closing the other.
-    pub fn into_ends(self) -> (File, DevToolsPipeReader) {
+    pub fn into_ends(self) -> (OverlappedPipe, DevToolsPipeReader) {
         (self.command, self.response)
     }
 }
 
 impl CdpPipeIo for WindowsCdpPipe {
-    // Anonymous pipe writes are synchronous. Keep the trait's default refusal
-    // for deadline-bounded writes rather than risk blocking teardown.
     fn write_frame(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.command.write_all(bytes)
+        self.write_frame_until(bytes, Instant::now() + super::COMMAND_TIMEOUT)
+    }
+
+    fn write_frame_until(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        // Limit each Windows named-pipe transfer to the pipe quota.
+        // Every chunk shares the frame's original, absolute deadline.
+        for mut chunk in bytes.chunks(65_536) {
+            while !chunk.is_empty() {
+                let count = self.command.write(chunk, Some(deadline))?;
+                if count == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                chunk = &chunk[count..];
+            }
+        }
+        Ok(())
     }
 
     fn read(&mut self, destination: &mut [u8]) -> io::Result<PipeRead> {
@@ -40,6 +56,44 @@ impl CdpPipeIo for WindowsCdpPipe {
             Ok(count) => Ok(PipeRead::Bytes(count)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(PipeRead::WouldBlock),
             Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cerebellum_windows::PreparedDevToolsPipe;
+    use std::io::Write;
+    use std::time::Duration;
+
+    #[test]
+    fn windows_cdp_reads_buffered_bytes_then_reports_closed() {
+        let (command, response, _child_command, mut child_response) =
+            PreparedDevToolsPipe::new().unwrap().into_local_test_ends();
+        let mut pipe = WindowsCdpPipe::new(command, response);
+        assert!(matches!(pipe.read(&mut [0]).unwrap(), PipeRead::WouldBlock));
+        child_response.write_all(b"xy").unwrap();
+        drop(child_response);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for expected in *b"xy" {
+            let mut byte = [0];
+            loop {
+                match pipe.read(&mut byte).unwrap() {
+                    PipeRead::WouldBlock if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    PipeRead::Bytes(1) => break,
+                    other => panic!("expected buffered data, got {other:?}"),
+                }
+            }
+            assert_eq!(byte, [expected]);
+        }
+        // Closing a named pipe writer reports a broken pipe on ReadFile.
+        // Once normalized, EOF stays closed instead of arming a new read.
+        for _ in 0..2 {
+            assert!(matches!(pipe.read(&mut [0]).unwrap(), PipeRead::Closed));
         }
     }
 }

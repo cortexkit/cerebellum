@@ -595,8 +595,8 @@ pub trait OwnedBrowserProcess: Send {
     }
 
     /// Readiness for the session's sole connection owner, never a second reader.
-    #[cfg(unix)]
-    fn connection_readiness(&self) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    #[cfg(any(unix, windows))]
+    fn connection_readiness(&self) -> std::io::Result<Option<connection_worker::PipeReadiness>> {
         Ok(None)
     }
 
@@ -1801,7 +1801,7 @@ struct SessionCell {
     wake: Condvar,
     /// LD: the process, and with it the CDP pipe.
     driver: Mutex<Option<Box<dyn OwnedBrowserProcess>>>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     worker: OnceLock<connection_worker::ConnectionWorker>,
     handoff_poll_pending: AtomicBool,
     /// Set once when the browser is established and never changed, so
@@ -1824,7 +1824,7 @@ impl SessionCell {
         call: impl FnOnce(&mut dyn OwnedBrowserProcess) -> T + Send + 'static,
     ) -> Result<T, NavigationDriveError> {
         let _scope = DriveScope::enter(terminal, &self.watch);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(worker) = self.worker.get() {
             return worker.invoke(false, move |process| {
                 Ok::<_, NavigationDriveError>(call(process))
@@ -1876,7 +1876,7 @@ impl SessionCell {
             }),
             wake: Condvar::new(),
             driver: Mutex::new(None),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             worker: OnceLock::new(),
             handoff_poll_pending: AtomicBool::new(false),
             killer: OnceLock::new(),
@@ -1938,7 +1938,7 @@ pub struct BrowserSessions {
     /// detached worker until it really ends. Unset where no health is kept.
     health: Option<Arc<cerebellum_core::health::HealthState>>,
     /// Read only at session creation; an established pipe never changes owner.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     legacy_ownership: Arc<AtomicBool>,
 }
 
@@ -2023,7 +2023,7 @@ impl OperationGuard {
         refused: impl Fn(NavigationDriveError) -> E,
         call: impl FnOnce(&mut dyn OwnedBrowserProcess) -> Result<T, E>,
     ) -> Result<T, E> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(worker) = self.cell.worker.get() {
             let meta = self
                 .cell
@@ -2440,7 +2440,7 @@ impl BrowserSessions {
     /// Count-only observation for isolated live probes. The supplied clock runs
     /// on the owner thread; this performs no browser command or lease renewal.
     #[doc(hidden)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn connection_observation_for_test(
         &self,
         route: &str,
@@ -2458,7 +2458,7 @@ impl BrowserSessions {
             "longest_readable_streak_ns":metrics.longest_readable_streak_ns.load(Ordering::Relaxed)}))
     }
     #[doc(hidden)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn with_continuous_servicing(self, enabled: bool) -> Self {
         self.legacy_ownership.store(!enabled, Ordering::Release);
         self
@@ -2762,7 +2762,7 @@ impl BrowserSessions {
             drop(driver);
             return Err(UnestablishedBrowser { process, cleanup });
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let process = if !self.legacy_ownership.load(Ordering::Acquire) {
             let admission = Arc::downgrade(&cell);
             let failure = Arc::downgrade(&cell);
@@ -8442,7 +8442,7 @@ mod tests {
     }
 }
 #[doc(hidden)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod connection_worker;
 mod held_idle;
 pub(crate) use held_idle::IdleHold;

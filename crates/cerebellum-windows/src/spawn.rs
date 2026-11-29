@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
@@ -35,7 +34,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-use crate::{DevToolsPipeReader, PreparedDevToolsPipe, RetainedProcessHandle};
+use crate::{DevToolsPipeReader, OverlappedPipe, PreparedDevToolsPipe, RetainedProcessHandle};
 
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -213,7 +212,7 @@ impl PreparedSpawn {
         self,
         pipe: PreparedDevToolsPipe,
         attempt: NonZeroUsize,
-    ) -> Result<(DevToolsProcess, File, DevToolsPipeReader), SpawnError> {
+    ) -> Result<(DevToolsProcess, OverlappedPipe, DevToolsPipeReader), SpawnError> {
         self.spawn_inner(pipe, attempt, Job::new, || {})
     }
 
@@ -223,7 +222,7 @@ impl PreparedSpawn {
         attempt: NonZeroUsize,
         create_job: impl FnOnce(NonZeroUsize) -> io::Result<Job>,
         after_inheritable: impl FnOnce() -> G,
-    ) -> Result<(DevToolsProcess, File, DevToolsPipeReader), SpawnError> {
+    ) -> Result<(DevToolsProcess, OverlappedPipe, DevToolsPipeReader), SpawnError> {
         if !pipe.matches_arguments(&self.arguments) {
             return Err(SpawnError::Create(io::Error::new(
                 io::ErrorKind::InvalidInput,

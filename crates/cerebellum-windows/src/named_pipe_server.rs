@@ -31,11 +31,7 @@ pub fn create_named_pipe_instance(
     }
     let name: Vec<_> = name.encode_utf16().chain([0]).collect();
     let descriptor = PipeDescriptor::new(sids)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
+    let attributes = descriptor.non_inheritable_attributes();
     let access = PIPE_ACCESS_DUPLEX
         | FILE_FLAG_OVERLAPPED
         | if first {
@@ -72,10 +68,10 @@ pub fn create_named_pipe_instance(
     unsafe { NamedPipeServer::from_raw_handle(handle) }
 }
 
-struct PipeDescriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct PipeDescriptor(PSECURITY_DESCRIPTOR);
 
 impl PipeDescriptor {
-    fn new(sids: &[&str]) -> io::Result<Self> {
+    pub(crate) fn new(sids: &[&str]) -> io::Result<Self> {
         let mut sddl = String::from("D:P");
         for sid in sids {
             // Only numeric SID text may enter the expression, never SDDL
@@ -107,6 +103,14 @@ impl PipeDescriptor {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(descriptor))
+    }
+
+    pub(crate) fn non_inheritable_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
     }
 }
 

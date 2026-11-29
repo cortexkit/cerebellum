@@ -1,72 +1,54 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
+use crate::named_pipe::{named_pipe_client_pid, OverlappedPipe};
+use crate::named_pipe_server::PipeDescriptor;
 use crate::spawn::bool_result;
 
 use windows_sys::Win32::Foundation::{
-    SetHandleInformation, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 
-/// The read end of an anonymous pipe. There is only one protocol reader.
-pub struct DevToolsPipeReader(File);
+mod reader;
+pub use reader::{DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness};
 
-impl DevToolsPipeReader {
-    /// Read buffered bytes, report `WouldBlock` when idle, or return zero on EOF.
-    pub fn try_read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
-        if destination.is_empty() {
-            return Ok(0);
-        }
+#[cfg(test)]
+mod tests;
 
-        let mut available = 0;
-        // SAFETY: The file owns a live pipe handle; only `available` is an
-        // output. No other local reader can consume the bytes we count here.
-        let ok = unsafe {
-            PeekNamedPipe(
-                self.0.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
-                _ => Err(error),
-            };
-        }
-        if available == 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        let count = destination.len().min(available as usize);
-        self.0.read(&mut destination[..count])
-    }
-}
-
-/// Two anonymous pipes prepared without an inheritable end or a running child.
+/// Two private local pipes prepared without an inheritable end or a child.
+/// Only the parent handles are overlapped; Chromium uses synchronous I/O.
 pub struct PreparedDevToolsPipe {
     child: ChildPipeEnds,
-    command: File,
+    command: OverlappedPipe,
     response: DevToolsPipeReader,
 }
 
-pub(super) struct ChildPipeEnds(File, File);
+pub(super) struct ChildPipeEnds(OwnedHandle, OwnedHandle);
 
 impl PreparedDevToolsPipe {
     pub fn new() -> io::Result<Self> {
-        let (child_command, command) = anonymous_pipe()?;
-        let (response, child_response) = anonymous_pipe()?;
+        let user = crate::current_process_token_user_sid()?;
+        let descriptor = PipeDescriptor::new(&[&user, "S-1-5-18"])?;
+        let (command, child_command) = pipe_pair(&descriptor, Direction::Command)?;
+        let (response, child_response) = pipe_pair(&descriptor, Direction::Response)?;
         Ok(Self {
             child: ChildPipeEnds(child_command, child_response),
-            command,
-            response: DevToolsPipeReader(response),
+            command: OverlappedPipe::new(command),
+            response: DevToolsPipeReader::new(response)?,
         })
     }
 
@@ -103,8 +85,23 @@ impl PreparedDevToolsPipe {
         pipe == 1 && pair == 1
     }
 
-    pub(super) fn into_parts(self) -> (ChildPipeEnds, File, DevToolsPipeReader) {
+    pub(super) fn into_parts(self) -> (ChildPipeEnds, OverlappedPipe, DevToolsPipeReader) {
         (self.child, self.command, self.response)
+    }
+
+    /// Exercise the pipe with a synchronous peer in the test process.
+    #[cfg(feature = "spawn-test-fixtures")]
+    #[doc(hidden)]
+    pub fn into_local_test_ends(
+        self,
+    ) -> (
+        OverlappedPipe,
+        DevToolsPipeReader,
+        std::fs::File,
+        std::fs::File,
+    ) {
+        let ChildPipeEnds(input, output) = self.child;
+        (self.command, self.response, input.into(), output.into())
     }
 }
 
@@ -154,15 +151,110 @@ impl ChildPipeEnds {
     }
 }
 
-fn anonymous_pipe() -> io::Result<(File, File)> {
-    let (mut reader, mut writer) = (null_mut(), null_mut());
-    // SAFETY: Both outputs are writable; null security attributes make both
-    // pipe handles non-inheritable. Success transfers ownership of both ends.
-    unsafe {
-        bool_result(CreatePipe(&mut reader, &mut writer, null(), 0))?;
-        Ok((
-            File::from(OwnedHandle::from_raw_handle(reader)),
-            File::from(OwnedHandle::from_raw_handle(writer)),
-        ))
+#[derive(Clone, Copy)]
+enum Direction {
+    Command,
+    Response,
+}
+
+fn fresh_name() -> io::Result<Vec<u16>> {
+    let mut nonce = [0; 16];
+    // SAFETY: The system-preferred RNG needs no provider handle. The output
+    // points to exactly 16 writable bytes.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!("pipe name RNG: {status:#x}")));
     }
+    Ok(
+        format!(r"\\.\pipe\ck-devtools-{:032x}", u128::from_ne_bytes(nonce))
+            .encode_utf16()
+            .chain([0])
+            .collect(),
+    )
+}
+
+fn pipe_pair(
+    descriptor: &PipeDescriptor,
+    direction: Direction,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let name = fresh_name()?;
+    let server = create_server(&name, descriptor, direction, 1)?;
+    // CreateFile connects the client to the listening instance directly.
+    // If someone reached it first, opening our end fails. Never disconnect
+    // and retry a name: that would give a different peer a second chance.
+    let child = open_client(&name, direction)?;
+    require_client_process(&server, std::process::id())?;
+    Ok((server, child))
+}
+
+fn create_server(
+    name: &[u16],
+    descriptor: &PipeDescriptor,
+    direction: Direction,
+    instances: u32,
+) -> io::Result<OwnedHandle> {
+    let access = match direction {
+        Direction::Command => PIPE_ACCESS_OUTBOUND,
+        Direction::Response => PIPE_ACCESS_INBOUND,
+    };
+    let attributes = descriptor.non_inheritable_attributes();
+    // SAFETY: The terminated name and initialized security descriptor live
+    // through the call. Success transfers ownership of the server handle.
+    pipe_handle(unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            instances,
+            65_536,
+            65_536,
+            0,
+            &attributes,
+        )
+    })
+}
+
+fn open_client(name: &[u16], direction: Direction) -> io::Result<OwnedHandle> {
+    let access = match direction {
+        Direction::Command => GENERIC_READ,
+        Direction::Response => GENERIC_WRITE,
+    };
+    // SAFETY: The name is terminated; null security attributes keep the
+    // new synchronous child handle non-inheritable until the spawn lock.
+    pipe_handle(unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            0,
+            null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            null_mut(),
+        )
+    })
+}
+
+fn require_client_process(server: &OwnedHandle, expected: u32) -> io::Result<()> {
+    if named_pipe_client_pid(server.as_handle())? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected DevTools pipe client",
+        ));
+    }
+    Ok(())
+}
+
+fn pipe_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Both pipe constructors transfer a new owned handle on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }

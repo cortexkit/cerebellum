@@ -23,7 +23,7 @@ pub(crate) fn spawn_windows_barred(
 ) -> Result<
     (
         cerebellum_windows::spawn::DevToolsProcess,
-        std::fs::File,
+        cerebellum_windows::OverlappedPipe,
         cerebellum_windows::DevToolsPipeReader,
     ),
     cerebellum_windows::spawn::SpawnError,

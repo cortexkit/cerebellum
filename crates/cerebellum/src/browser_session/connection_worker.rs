@@ -1,11 +1,26 @@
 //! A session-local owner. Mailboxes carry operations, never protocol frames.
 
 use super::*;
-use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use cerebellum_windows::DevToolsMailboxWake;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
+
+#[cfg(unix)]
+pub type PipeReadiness = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type PipeReadiness = cerebellum_windows::DevToolsReadiness;
+
+#[cfg(unix)]
+type Readiness = AsyncFd<PipeReadiness>;
+#[cfg(windows)]
+struct Readiness {
+    pipe: PipeReadiness,
+    mailbox: Arc<DevToolsMailboxWake>,
+}
 
 type Job = Box<dyn FnOnce(&mut dyn OwnedBrowserProcess) + Send>;
 
@@ -30,6 +45,8 @@ struct Shared {
     admits: Arc<dyn Fn() -> bool + Send + Sync>,
     failure: Arc<dyn Fn() + Send + Sync>,
     readable_limit_ns: AtomicU64,
+    #[cfg(windows)]
+    mailbox: Arc<DevToolsMailboxWake>,
 }
 
 impl Shared {
@@ -37,6 +54,19 @@ impl Shared {
         if !self.failed.swap(true, Ordering::AcqRel) {
             (self.failure)();
         }
+    }
+
+    fn signal_mailbox(&self) {
+        #[cfg(windows)]
+        let _ = self.mailbox.signal();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // No Tokio waker is installed while the owner is in the native wait.
+        self.signal_mailbox();
     }
 }
 
@@ -66,8 +96,8 @@ impl ConnectionWorker {
         admits: Arc<dyn Fn() -> bool + Send + Sync>,
         failed: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, StartFailure> {
-        let fd = match process.connection_readiness() {
-            Ok(Some(fd)) => fd,
+        let pipe = match process.connection_readiness() {
+            Ok(Some(pipe)) => pipe,
             Ok(None) => return Err(StartFailure::Unsupported(process)),
             Err(_) => return Err(StartFailure::Unavailable(process)),
         };
@@ -78,6 +108,7 @@ impl ConnectionWorker {
             Ok(runtime) => runtime,
             Err(_) => return Err(StartFailure::Unavailable(process)),
         };
+        #[cfg(unix)]
         let readiness = {
             let _entered = runtime.enter();
             // Tokio 1.53.3 deprecated its safe constructors in favour of unsafe
@@ -85,10 +116,18 @@ impl ConnectionWorker {
             // AsyncFd takes ownership of an OwnedFd that is never replaced or
             // closed elsewhere. Retain the existing READABLE | WRITABLE interests.
             #[allow(deprecated)]
-            match AsyncFd::new(fd) {
+            match AsyncFd::new(pipe) {
                 Ok(readiness) => readiness,
                 Err(_) => return Err(StartFailure::Unavailable(process)),
             }
+        };
+        #[cfg(windows)]
+        let readiness = match DevToolsMailboxWake::new() {
+            Ok(mailbox) => Readiness {
+                pipe,
+                mailbox: Arc::new(mailbox),
+            },
+            Err(_) => return Err(StartFailure::Unavailable(process)),
         };
         let (jobs, mut rx) = mpsc::channel(1);
         let (control, mut controls) = mpsc::channel(1);
@@ -105,6 +144,8 @@ impl ConnectionWorker {
             admits,
             failure: Arc::clone(&failed),
             readable_limit_ns: AtomicU64::new(30_000_000_000),
+            #[cfg(windows)]
+            mailbox: Arc::clone(&readiness.mailbox),
         });
         // Retain custody if thread creation fails: the caller gets the original
         // process back, rather than dropping an unreaped browser in spawn's closure.
@@ -217,6 +258,7 @@ impl ConnectionWorker {
         } else {
             sender.blocking_send(job).map_err(|_| E::unavailable())?;
         }
+        self.0.signal_mailbox();
         // The caller retains its OperationGuard, lane and permits until the owner
         // acknowledges completion, including cancellation and paired input release.
         if control {
@@ -245,7 +287,7 @@ impl ConnectionWorker {
 
 async fn run(
     process: &mut dyn OwnedBrowserProcess,
-    readiness: AsyncFd<OwnedFd>,
+    readiness: Readiness,
     jobs: &mut mpsc::Receiver<Job>,
     controls: &mut mpsc::Receiver<Job>,
     shared: std::sync::Weak<Shared>,
@@ -325,6 +367,29 @@ async fn run(
                 continue;
             }
         }
+        #[cfg(windows)]
+        if !unhealthy {
+            // The auto-reset mailbox event can coalesce sends. Check both
+            // queues before parking so one signal never strands a second job.
+            if let Ok(job) = controls.try_recv().or_else(|_| jobs.try_recv()) {
+                run_job(process, job, &mut readable_since);
+                continue;
+            }
+            match readiness.pipe.wait(&readiness.mailbox) {
+                Ok(true) => {
+                    metrics.ready_wakes.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    unhealthy = true;
+                    if let Some(state) = shared.upgrade() {
+                        state.fail();
+                    }
+                }
+            }
+            continue;
+        }
+        #[cfg(unix)]
         tokio::select! {
             biased;
             job = controls.recv() => match job { Some(job) => run_job(process, job, &mut readable_since), None => break },
@@ -335,6 +400,12 @@ async fn run(
                     Err(_) => { unhealthy = true; if let Some(state) = shared.upgrade() { state.fail(); } }
                 }
             }
+        }
+        #[cfg(windows)]
+        tokio::select! {
+            biased;
+            job = controls.recv() => match job { Some(job) => run_job(process, job, &mut readable_since), None => break },
+            job = jobs.recv() => match job { Some(job) => run_job(process, job, &mut readable_since), None => break },
         }
     }
 }
@@ -463,6 +534,7 @@ impl ConnectionWorker {
                 let _ = tx.send(Reply::Done(result));
             }))
             .map_err(|_| E::unavailable())?;
+        self.0.signal_mailbox();
         let mut callback_panic = None;
         let result = loop {
             match rx.recv() {
@@ -492,9 +564,12 @@ impl ConnectionWorker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "connection_worker_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "connection_worker_windows_tests.rs"]
+mod windows_tests;
 
 impl OwnedBrowserProcess for ConnectionWorker {
     fn has_unjoined_connection_owner(&self) -> bool {
