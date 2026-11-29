@@ -36,6 +36,9 @@ pub mod browser_config;
 mod browser_consent;
 pub mod browser_crash_reports;
 pub mod browser_executable_identity;
+#[cfg(test)]
+#[path = "windows_launch/real_browser_tests/outline_refs.rs"]
+mod browser_fixture_outline_refs;
 mod browser_held;
 pub mod browser_launch;
 pub mod browser_launch_readiness;

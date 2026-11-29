@@ -454,13 +454,9 @@ async fn assert_page(fixture: &mut BrowserFixture, markers: &[&str]) {
     }
 }
 
-fn element_ref<'a>(snapshot: &'a Value, label: &str) -> &'a str {
-    state_text(snapshot)
-        .lines()
-        .find(|line| line.contains(label))
-        .and_then(|line| line.split_whitespace().next())
-        .filter(|reference| crate::snapshot_store::valid_ref(reference))
-        .unwrap_or_else(|| panic!("missing actionable ref for {label}: {snapshot}"))
+fn element_ref<'a>(snapshot: &'a Value, role: &str, label: &str) -> &'a str {
+    crate::browser_fixture_outline_refs::find_ref(state_text(snapshot), role, label)
+        .unwrap_or_else(|| panic!("missing actionable ref for {role} {label}: {snapshot}"))
 }
 
 fn screenshot_point(image: &Value, x_css: f64, y_css: f64) -> Value {
@@ -550,7 +546,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     .await;
     let initial = fixture.call("snapshot", json!({})).await;
     assert_source_origin(&initial, &origin);
-    let clicked = fixture.call("click", json!({"ref":element_ref(&initial, "button Toggle fixture"), "snapshot_id":initial["snapshot_id"], "intent":"change the fixture toggle", "severity":severity})).await;
+    let clicked = fixture.call("click", json!({"ref":element_ref(&initial, "button", "Toggle fixture"), "snapshot_id":initial["snapshot_id"], "intent":"change the fixture toggle", "severity":severity})).await;
     assert_ok(&clicked);
     assert_page(&mut fixture, &["fixture-toggle-on", "fixture-point-off"]).await;
 
@@ -569,7 +565,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     .await;
     let pointed = fixture.call("snapshot", json!({})).await;
 
-    let typed = fixture.call("type", json!({"ref":element_ref(&pointed, "textbox Fixture text"), "text":"typed-by-cerebellum", "snapshot_id":pointed["snapshot_id"]})).await;
+    let typed = fixture.call("type", json!({"ref":element_ref(&pointed, "textbox", "Fixture text"), "text":"typed-by-cerebellum", "snapshot_id":pointed["snapshot_id"]})).await;
     assert_ok(&typed);
     assert_page(
         &mut fixture,
@@ -577,7 +573,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     )
     .await;
     let typed = fixture.call("snapshot", json!({})).await;
-    let pressed = fixture.call("press_key", json!({"ref":element_ref(&typed, "textbox Fixture text"), "snapshot_id":typed["snapshot_id"], "key":"enter"})).await;
+    let pressed = fixture.call("press_key", json!({"ref":element_ref(&typed, "textbox", "Fixture text"), "snapshot_id":typed["snapshot_id"], "key":"enter"})).await;
     assert_ok(&pressed);
     assert_page(
         &mut fixture,
