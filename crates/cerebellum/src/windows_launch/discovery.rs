@@ -209,6 +209,16 @@ impl DiscoveryRoots {
         })
     }
 
+    /// Select the same candidate as launch would inspect, but just read its ACLs.
+    pub(crate) fn inspect_writability(
+        &self,
+        explicit: Option<&Path>,
+    ) -> Result<InstallWritability, DiscoveryError> {
+        let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
+        let (writability, _) = self.select(explicit, native, |held| Ok(inspect_install(&held)))?;
+        Ok(writability)
+    }
+
     fn select<T>(
         &self,
         explicit: Option<&Path>,

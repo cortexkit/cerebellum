@@ -63,6 +63,13 @@ impl InMemoryJournalStorage {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Open a disposable in-memory copy of a decoded journal.
+    pub fn from_snapshot(state: DurableState) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
 }
 
 impl JournalStorage for InMemoryJournalStorage {
@@ -190,25 +197,37 @@ impl FilesystemJournalStorage {
                 path: self.path.clone(),
                 source: io_diagnostic(source),
             })?;
+        let (state, migrated) = Self::decode_state(&self.path, &bytes)?;
+        if migrated {
+            // Rewrite only after the complete v1 state decoded. Atomic save keeps
+            // the old audit trail intact if migration cannot be committed.
+            self.save(&state)?;
+        }
+        Ok(state)
+    }
 
+    /// Decode bytes from an existing snapshot without writing a migration or raising a floor.
+    /// The path is diagnostic only; it is never opened here.
+    pub fn decode_snapshot(path: &Path, bytes: &[u8]) -> Result<DurableState, StorageError> {
+        Self::decode_state(path, bytes).map(|(state, _)| state)
+    }
+
+    fn decode_state(path: &Path, bytes: &[u8]) -> Result<(DurableState, bool), StorageError> {
+        let corrupt = |source| StorageError::Corrupt {
+            path: path.to_owned(),
+            source,
+        };
         let mut value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|source| StorageError::Corrupt {
-                path: self.path.clone(),
-                source: source.to_string(),
-            })?;
+            serde_json::from_slice(bytes).map_err(|source| corrupt(source.to_string()))?;
         let version = value
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| StorageError::Corrupt {
-                path: self.path.clone(),
-                source: "schema_version is missing or is not an unsigned integer".to_string(),
+            .ok_or_else(|| {
+                corrupt("schema_version is missing or is not an unsigned integer".into())
             })?;
         let migrated = version == LEGACY_JOURNAL_SCHEMA_VERSION;
         if migrated {
-            migrate_v1_byte_arrays(&mut value).map_err(|source| StorageError::Corrupt {
-                path: self.path.clone(),
-                source,
-            })?;
+            migrate_v1_byte_arrays(&mut value).map_err(&corrupt)?;
             value["schema_version"] = ORIGIN_JOURNAL_SCHEMA_VERSION.into();
         } else if ![
             PREVIOUS_JOURNAL_SCHEMA_VERSION,
@@ -218,27 +237,18 @@ impl FilesystemJournalStorage {
         .contains(&version)
         {
             return Err(StorageError::UnknownSchemaVersion {
-                path: self.path.clone(),
+                path: path.to_owned(),
                 found: version,
                 supported: JOURNAL_SCHEMA_VERSION,
             });
         }
         let mut state = serde_json::from_value::<StoredJournal>(value)
             .map(|stored| stored.state)
-            .map_err(|source| StorageError::Corrupt {
-                path: self.path.clone(),
-                source: source.to_string(),
-            })?;
+            .map_err(|source| corrupt(source.to_string()))?;
         if migrated {
-            refresh_migrated_accounting(&mut state).map_err(|source| StorageError::Corrupt {
-                path: self.path.clone(),
-                source,
-            })?;
-            // Rewrite only after the complete v1 state decoded. Atomic save keeps
-            // the old audit trail intact if migration cannot be committed.
-            self.save(&state)?;
+            refresh_migrated_accounting(&mut state).map_err(corrupt)?;
         }
-        Ok(state)
+        Ok((state, migrated))
     }
 }
 
@@ -1013,9 +1023,13 @@ mod tests {
         let path = directory.join("journal.json");
         fs::write(&path, V1_BYTES).expect("write exact pre-migration journal bytes");
 
+        let snapshot = FilesystemJournalStorage::decode_snapshot(&path, V1_BYTES)
+            .expect("decode the legacy snapshot without rewriting it");
+        assert_eq!(fs::read(&path).unwrap(), V1_BYTES);
         let state = FilesystemJournalStorage::new(&path)
             .load()
             .expect("load and migrate v1 journal");
+        assert_eq!(snapshot, state);
         assert_eq!(state.next_sequence, 2);
         let entry = state.entries.get(&1).expect("migrated terminal entry");
         let descriptor: serde_json::Value = serde_json::from_slice(&entry.invocation_descriptor)

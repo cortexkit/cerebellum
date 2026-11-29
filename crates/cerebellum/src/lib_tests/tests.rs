@@ -3861,7 +3861,19 @@ fn struck_gates_remain_recorded_and_are_not_evaluated() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
-    let historical = |manifest: Value| {
+    let historical = |mut manifest: Value| {
+        // Pin the one ordered addition; the previous full-byte digests still
+        // pin every field of the resulting predecessor.
+        let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        let index = provides
+            .iter()
+            .position(|capability| {
+                capability == cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY
+            })
+            .unwrap()
+            + 1;
+        assert_eq!(provides.remove(index), "doctor/v1");
+        assert!(!provides.iter().any(|capability| capability == "doctor/v1"));
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;

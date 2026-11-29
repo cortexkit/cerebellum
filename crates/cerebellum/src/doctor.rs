@@ -2,20 +2,27 @@
 //! `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, never from the user's home directory.
 
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{Evidence, Finding, FindingId, Fix, Severity};
+#[cfg(unix)]
 use rustix::fs::{open, Mode, OFlags};
+#[cfg(unix)]
 use serde::Deserialize;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::AppliedBrowser;
+#[cfg(windows)]
+mod windows;
 
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 const CONFIG_LIMIT: u64 = 1024 * 1024;
@@ -50,6 +57,8 @@ struct Doctor {
     config_path: PathBuf,
     #[cfg(target_os = "linux")]
     applied_path: PathBuf,
+    #[cfg(windows)]
+    data_home: PathBuf,
 }
 
 impl Doctor {
@@ -65,15 +74,18 @@ impl Doctor {
     }
 
     fn new(config_home: &Path, data_home: &Path) -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = data_home;
         Self {
             config_path: config_home.join("cortexkit/cerebellum.jsonc"),
             #[cfg(target_os = "linux")]
             applied_path: linux::applied_path(data_home),
+            #[cfg(windows)]
+            data_home: data_home.to_owned(),
         }
     }
 
+    #[cfg(unix)]
     fn check(&self) -> io::Result<Vec<Finding>> {
         let text = match read_text(&self.config_path, CONFIG_LIMIT) {
             Ok(text) => text,
@@ -85,13 +97,7 @@ impl Doctor {
             return Ok(vec![]);
         };
         if !path.is_file() {
-            return Ok(vec![finding(
-                "browser.executable_missing",
-                Severity::Warning,
-                "The configured browser program is missing; reinstall Chrome or clear the browser program setting.",
-                vec![],
-                Fix::none(false),
-            )]);
+            return Ok(vec![missing_executable()]);
         }
         #[cfg(target_os = "linux")]
         return Ok(linux::identity_finding(
@@ -127,6 +133,7 @@ impl Doctor {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default, Deserialize)]
 struct BrowserSettings {
     executable_path: Option<PathBuf>,
@@ -134,6 +141,7 @@ struct BrowserSettings {
     expected_identity: Option<String>,
 }
 
+#[cfg(unix)]
 impl BrowserSettings {
     fn parse(text: &str) -> io::Result<Self> {
         #[derive(Deserialize)]
@@ -157,6 +165,7 @@ impl BrowserSettings {
     }
 }
 
+#[cfg(unix)]
 fn open_regular(path: &Path) -> io::Result<File> {
     // Reject special files, and don't block on open if a FIFO races that check.
     if !std::fs::symlink_metadata(path)?.is_file() {
@@ -173,10 +182,12 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn read_text(path: &Path, limit: u64) -> io::Result<String> {
     read_open_text(&open_regular(path)?, limit)
 }
 
+#[cfg(unix)]
 fn read_open_text(file: &File, limit: u64) -> io::Result<String> {
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text)?;
@@ -195,6 +206,16 @@ fn finding(id: &str, level: Severity, summary: &str, evidence: Vec<Evidence>, fi
         fix,
     )
     .expect("valid doctor finding")
+}
+
+fn missing_executable() -> Finding {
+    finding(
+        "browser.executable_missing",
+        Severity::Warning,
+        "The configured browser program is missing; reinstall Chrome or clear the browser program setting.",
+        vec![],
+        Fix::none(false),
+    )
 }
 
 fn fix_failed() -> FixOutcome {

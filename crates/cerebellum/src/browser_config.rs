@@ -405,7 +405,9 @@ fn parse_expected_identity(value: Option<&Value>) -> Result<Option<String>, Brow
 }
 
 #[cfg(all(windows, feature = "windows-browser-release"))]
-fn parse_expected_identity(value: Option<&Value>) -> Result<Option<String>, BrowserConfigError> {
+pub(crate) fn parse_expected_identity(
+    value: Option<&Value>,
+) -> Result<Option<String>, BrowserConfigError> {
     if let Some(value) = value {
         let table = value.as_object().ok_or_else(|| BrowserConfigError {
             field: "browser.expected_identity".into(),
