@@ -213,7 +213,11 @@ pub(crate) async fn arrive(
     let plane = planes.computer.as_ref().ok()?;
     let (capability, conversation, position) = arrival_candidate(frame, planes)?;
     let session = plane.linux_session.as_ref()?;
-    if session.refusal(capability.capability()).await.is_some() {
+    if session
+        .arrival_refusal(capability.capability())
+        .await
+        .is_some()
+    {
         return None;
     }
     Some(plane.serializer.arrive(conversation, position))

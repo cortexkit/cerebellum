@@ -111,6 +111,7 @@ pub(crate) fn plane(
 // Arrival runs on the frame reader. Bound both contention for the latch and
 // all endpoint discovery, so a stalled local service cannot strand that loop.
 const SESSION_READ_LIMIT: Duration = Duration::from_millis(250);
+const DAEMON_PROOF_LIMIT: Duration = Duration::from_secs(5);
 
 type ReadResult = Result<SessionReading, session::NoSupportedSession>;
 type SessionReader = dyn Fn() -> Pin<Box<dyn Future<Output = ReadResult> + Send>> + Send + Sync;
@@ -118,6 +119,8 @@ type SessionReader = dyn Fn() -> Pin<Box<dyn Future<Output = ReadResult> + Send>
 type ScopePlacer = dyn Fn(ProcessGeneration) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>>
     + Send
     + Sync;
+#[cfg(test)]
+type DaemonProofForTest = dyn Fn(u32) -> Result<VerifiedApp, IdentityRefusal> + Send + Sync;
 
 #[cfg(test)]
 type TestReadBracket = dyn Fn(
@@ -305,6 +308,7 @@ fn facility_live(present: bool) -> PermissionLiveness {
 pub(super) struct LinuxSession {
     read: Box<SessionReader>,
     epoch: Mutex<Option<(Arc<Epoch>, bool)>>,
+    daemon_proof: Arc<Mutex<Option<atspi::DaemonPeer>>>,
     admitted: Arc<BTreeSet<String>>,
     identity: Option<Arc<IdentityReader>>,
     connect_x11: bool,
@@ -318,7 +322,7 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
-    daemon_proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
+    daemon_proof_for_test: Option<Arc<DaemonProofForTest>>,
     #[cfg(test)]
     trace_atspi_daemon_for_test: bool,
     #[cfg(test)]
@@ -573,6 +577,7 @@ impl LinuxSession {
                 })
             }),
             epoch: Mutex::new(None),
+            daemon_proof: Arc::default(),
             admitted,
             identity: None,
             connect_x11: false,
@@ -603,6 +608,128 @@ impl LinuxSession {
     async fn refresh_with_environment(
         &self,
     ) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
+        let discovered = self.discover().await?;
+        let (epoch, _, _) = &discovered;
+        let Some(bus) = &epoch.bus else {
+            return Ok(discovered);
+        };
+
+        let refusal = LinuxRefusal::NoSupportedSession;
+        let deadline = Instant::now() + DAEMON_PROOF_LIMIT;
+        // Proofs serialize separately from discovery, which also runs on the
+        // frame reader and must not wait for K1 or for another call's proof.
+        let (mut cache, waited) = match self.daemon_proof.clone().try_lock_owned() {
+            Ok(cache) => (cache, false),
+            Err(_) => (
+                timeout_at(deadline, self.daemon_proof.clone().lock_owned())
+                    .await
+                    .map_err(|_| refusal)?,
+                true,
+            ),
+        };
+        let peer = bus.daemon_peer();
+        let cold = cache.as_ref() != Some(peer);
+        if cold {
+            *cache = None;
+            let identity = self.identity.clone();
+            let bus = bus.clone();
+            #[cfg(test)]
+            let daemon_proof = self.daemon_proof_for_test.clone();
+            #[cfg(test)]
+            let trace = self.trace_atspi_daemon_for_test;
+            #[cfg(test)]
+            let before = Instant::now();
+            // Keep the proof lock in the worker so a timed-out proof cannot
+            // be followed by more workers while the original is still running.
+            let mut probe = tokio::task::spawn_blocking(move || {
+                let proof = prove_accessibility_daemon(
+                    &bus,
+                    |pid| {
+                        #[cfg(test)]
+                        if let Some(prove) = daemon_proof {
+                            return prove(pid);
+                        }
+                        identity
+                            .as_ref()
+                            .ok_or(IdentityRefusal::AppIdentityUnproven)?
+                            .prove(pid)
+                    },
+                    #[cfg(test)]
+                    |step| trace_atspi_daemon(trace, format_args!("{step}")),
+                );
+                #[cfg(test)]
+                trace_atspi_daemon(
+                    trace,
+                    format_args!(
+                        "proof worker finished for peer {:?} in {:?}: {proof:?}",
+                        bus.daemon_peer(),
+                        before.elapsed(),
+                    ),
+                );
+                (cache, proof)
+            });
+            let proved = timeout_at(deadline, &mut probe).await;
+            cache = match proved {
+                Ok(Ok((cache, Ok(_)))) => cache,
+                failure => {
+                    probe.abort();
+                    #[cfg(test)]
+                    self.trace_atspi_daemon(format_args!(
+                        "could not admit daemon after {:?}: {:?}",
+                        before.elapsed(),
+                        failure.as_ref().map(|r| r.as_ref().map(|(_, proof)| proof)),
+                    ));
+                    #[cfg(not(test))]
+                    let _ = failure;
+                    return Err(refusal);
+                }
+            };
+        }
+
+        let serial = epoch.serial;
+        // A session or its bus can change while K1 runs. Re-read the selection
+        // before installing a verdict; never use the replacement for this call.
+        let checked = if cold || waited {
+            timeout_at(deadline, self.discover())
+                .await
+                .map_err(|_| refusal)??
+        } else {
+            discovered
+        };
+        let latch = timeout_at(deadline, self.epoch.lock())
+            .await
+            .map_err(|_| refusal)?;
+        let Some((current, locked)) = latch
+            .as_ref()
+            .filter(|(current, _)| current.serial == serial && checked.0.serial == serial)
+        else {
+            #[cfg(test)]
+            self.trace_atspi_daemon(format_args!(
+                "session or AT-SPI epoch changed during daemon admission"
+            ));
+            return Err(LinuxRefusal::AccessibilityBusReplaced);
+        };
+        let bus = current.bus.as_ref().ok_or(refusal)?;
+        if !accessibility_daemon_generation_is_current(bus) {
+            *cache = None;
+            #[cfg(test)]
+            self.trace_atspi_daemon(format_args!(
+                "SO_PEERCRED UID or daemon generation changed before admission"
+            ));
+            return Err(refusal);
+        }
+        if Instant::now() >= deadline {
+            #[cfg(test)]
+            self.trace_atspi_daemon(format_args!("daemon admission deadline elapsed before the final epoch and generation check completed"));
+            return Err(refusal);
+        }
+        if cold {
+            *cache = Some(bus.daemon_peer().clone());
+        }
+        Ok((checked.0, *locked, checked.2))
+    }
+
+    async fn discover(&self) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
         let deadline = Instant::now() + SESSION_READ_LIMIT;
         let mut latch = timeout_at(deadline, self.epoch.lock())
             .await
@@ -694,55 +821,6 @@ impl LinuxSession {
             }
             (None, _) => None,
         };
-        if let Some(bus) = &bus {
-            let identity = self.identity.clone();
-            let bus = bus.clone();
-            #[cfg(test)]
-            let daemon_proof = self.daemon_proof_for_test;
-            #[cfg(test)]
-            let trace = self.trace_atspi_daemon_for_test;
-            #[cfg(test)]
-            let before = Instant::now();
-            let probe = tokio::task::spawn_blocking(move || {
-                let proof = prove_accessibility_daemon(
-                    &bus,
-                    |pid| {
-                        #[cfg(test)]
-                        if let Some(prove) = daemon_proof {
-                            return prove(pid);
-                        }
-                        identity
-                            .as_ref()
-                            .ok_or(IdentityRefusal::AppIdentityUnproven)?
-                            .prove(pid)
-                    },
-                    #[cfg(test)]
-                    |step| trace_atspi_daemon(trace, format_args!("{step}")),
-                );
-                #[cfg(test)]
-                if trace {
-                    trace_atspi_daemon(
-                        trace,
-                        format_args!(
-                            "proof worker finished for peer {:?} in {:?}: {proof:?}",
-                            bus.daemon_peer(),
-                            before.elapsed(),
-                        ),
-                    );
-                }
-                proof
-            });
-            let proved = timeout_at(deadline, probe).await;
-            if !matches!(proved, Ok(Ok(Ok(_)))) {
-                #[cfg(test)]
-                self.trace_atspi_daemon(format_args!(
-                    "could not admit daemon after {:?}: {proved:?}",
-                    before.elapsed(),
-                ));
-                *latch = None;
-                return Err(LinuxRefusal::NoSupportedSession);
-            }
-        }
         let epoch = previous
             .filter(|epoch| epoch.bus.is_some() == bus.is_some())
             .unwrap_or_else(|| {
@@ -784,9 +862,26 @@ impl LinuxSession {
             .map_err(|_| "launch_scope_unavailable")
     }
 
+    pub(super) async fn arrival_refusal(&self, capability: ComputerCapability) -> Option<Value> {
+        // Registering queue position is not authorization to use the candidate bus.
+        let candidate = self
+            .discover()
+            .await
+            .map(|(epoch, locked, _)| (epoch, locked));
+        self.session_refusal(capability, candidate)
+    }
+
     pub(super) async fn refusal(&self, capability: ComputerCapability) -> Option<Value> {
+        self.session_refusal(capability, self.refresh().await)
+    }
+
+    fn session_refusal(
+        &self,
+        capability: ComputerCapability,
+        session: Result<(Arc<Epoch>, bool), LinuxRefusal>,
+    ) -> Option<Value> {
         use ComputerCapability::*;
-        let (epoch, locked) = match self.refresh().await {
+        let (epoch, locked) = match session {
             Ok(state) => state,
             Err(reason) => return Some(reason.reply(capability)),
         };
@@ -834,6 +929,12 @@ impl LinuxSession {
             };
         Some(reason.reply(capability))
     }
+}
+
+fn accessibility_daemon_generation_is_current(bus: &atspi::Bus) -> bool {
+    let peer = bus.daemon_peer();
+    peer.uid == cerebellum_linux::bridge::read_effective_uid()
+        && bus.read_daemon_generation().ok().as_deref() == Some(peer.generation.as_str())
 }
 
 fn prove_accessibility_daemon(

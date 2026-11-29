@@ -103,7 +103,7 @@ fn rig_with(
         session.proof_for_test = Some(fixture_proof);
         // The portable build runner mounts its root nosuid and does not ship
         // the dbus-daemon package record. Native fixtures use the real proof.
-        session.daemon_proof_for_test = Some(fixture_proof);
+        session.daemon_proof_for_test = Some(Arc::new(fixture_proof));
     }
     configure(&mut session);
     let admitted = session.admitted.clone();
@@ -172,7 +172,7 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
         Environment::new(),
         false,
         |session| {
-            session.daemon_proof_for_test = Some(|pid| {
+            session.daemon_proof_for_test = Some(Arc::new(|pid| {
                 let fixture = fixture_proof(pid)?;
                 if fixture
                     .path
@@ -183,7 +183,7 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
                 } else {
                     IdentityReader::new()?.prove(pid)
                 }
-            });
+            }));
         },
     );
     let granted = wire_observing_consent(
@@ -204,6 +204,113 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
     desktop.lock().await.as_mut().unwrap().accessibility = Some(selected);
     let listed = wire(&planes, "list_apps", json!({})).await;
     assert_eq!(listed["reason"], "no_supported_session", "{listed}");
+}
+
+#[tokio::test]
+async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon() {
+    let first = TestAtspiBus::start().await;
+    let _editor = first.app("Cold fixture").await;
+    let proofs = Arc::new(AtomicUsize::new(0));
+    let count = proofs.clone();
+    let (planes, desktop) = rig_with(
+        SessionKind::Wayland,
+        first.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(SESSION_READ_LIMIT + Duration::from_millis(100));
+                fixture_proof(pid)
+            }));
+        },
+    );
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    assert!(session
+        .arrival_refusal(ComputerCapability::ListApps)
+        .await
+        .is_none());
+    assert_eq!(proofs.load(Ordering::SeqCst), 0);
+    let cold = wire(&planes, "list_apps", json!({})).await;
+    assert_eq!(cold["outcome"], "completed", "{cold}");
+    assert!(cold.to_string().contains("Cold fixture"), "{cold}");
+    assert_eq!(proofs.load(Ordering::SeqCst), 1);
+    let warm = wire(&planes, "list_apps", json!({})).await;
+    assert_eq!(warm["outcome"], "completed", "{warm}");
+    assert_eq!(proofs.load(Ordering::SeqCst), 1);
+
+    let replacement = TestAtspiBus::start().await;
+    let _editor = replacement.app("Replacement fixture").await;
+    desktop.lock().await.as_mut().unwrap().accessibility = Some(replacement.selected.clone());
+    let listed = wire(&planes, "list_apps", json!({})).await;
+    assert_eq!(listed["outcome"], "completed", "{listed}");
+    assert!(
+        listed.to_string().contains("Replacement fixture"),
+        "{listed}"
+    );
+    assert_eq!(proofs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn atspi_epoch_replacement_during_cold_proof_is_not_admitted() {
+    let first = TestAtspiBus::start().await;
+    let replacement = TestAtspiBus::start().await;
+    let _editor = replacement.app("Replacement fixture").await;
+    let (proof_started, started) = oneshot::channel();
+    let (resume, finish_proof) = std::sync::mpsc::channel();
+    let blocked = std::sync::Mutex::new(Some((proof_started, finish_proof)));
+    let (planes, desktop) = rig_with(
+        SessionKind::Wayland,
+        first.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                if let Some((proof_started, finish_proof)) = blocked.lock().unwrap().take() {
+                    proof_started.send(()).unwrap();
+                    finish_proof
+                        .recv_timeout(crate::test_support::HANG_GUARD)
+                        .unwrap();
+                }
+                fixture_proof(pid)
+            }));
+        },
+    );
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let change = async {
+        tokio::time::timeout(crate::test_support::HANG_GUARD, started)
+            .await
+            .unwrap()
+            .unwrap();
+        // Arrival is independent of the blocked proof and must still read the
+        // changed desktop while the serving call is waiting for K1.
+        desktop.lock().await.as_mut().unwrap().accessibility = Some(replacement.selected.clone());
+        assert!(session
+            .arrival_refusal(ComputerCapability::ListApps)
+            .await
+            .is_none());
+        resume.send(()).unwrap();
+    };
+    let (listed, ()) = tokio::join!(wire(&planes, "list_apps", json!({})), change);
+    assert_eq!(listed["reason"], "no_supported_session", "{listed}");
+    assert!(session.daemon_proof.lock().await.is_none());
+
+    let retry = wire(&planes, "list_apps", json!({})).await;
+    assert!(retry.to_string().contains("Replacement fixture"), "{retry}");
 }
 
 #[tokio::test]
@@ -671,6 +778,20 @@ async fn native_gtk_semantic_actions() {
         "GTK {kind:?} independent cold daemon proof: {:?}",
         started.elapsed()
     );
+    let started = Instant::now();
+    let warm = prove_accessibility_daemon(
+        &bus,
+        |pid| identity.prove(pid),
+        |step| {
+            println!("GTK {kind:?} independent warm daemon probe: {step}");
+        },
+    )
+    .unwrap();
+    println!(
+        "GTK {kind:?} independent K1 proof with warm reader: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(daemon, warm);
     wait_for_gtk_registry(&bus, kind).await;
     let (planes, _) = rig_with(kind, selected, true, Environment::new(), false, |session| {
         session.trace_atspi_daemon_for_test = true;
@@ -684,11 +805,26 @@ async fn native_gtk_semantic_actions() {
         assert_eq!(std::fs::read_to_string(&other_file).unwrap(), "1\t0\t\n");
     };
 
+    let started = Instant::now();
     let listed = wire(&planes, "list_apps", json!({})).await;
+    println!("GTK {kind:?} cold list_apps: {:?}", started.elapsed());
     let listed_text = listed.to_string();
     assert!(
         listed_text.contains("Semantic Target") && listed_text.contains("Semantic Other"),
         "both GTK fixtures registered but were not listed on {kind:?}: {listed}"
+    );
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let started = Instant::now();
+    assert!(session.refresh().await.is_ok());
+    println!(
+        "GTK {kind:?} discovery and cached daemon verdict: {:?}",
+        started.elapsed()
     );
     assert!(
         !listed.to_string().contains("Semantic Operator"),
