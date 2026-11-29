@@ -4,9 +4,8 @@ use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, Unreadabl
 use cerebellum_windows::writability::InstallWritability;
 use cerebellum_windows::{
     desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
-    AuthenticodeFacts, CatalogAlgorithm, CatalogMatches, FileIdentity, ImageMappingReading,
-    ImageNamespace, ImageVolume, LockedImageFile, ProcessStartTime, RetainedProcessHandle,
-    WindowIdentityFacts,
+    AuthenticodeFacts, FileIdentity, ImageMappingReading, ImageNamespace, ImageVolume,
+    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -287,16 +286,24 @@ fn check_signer_namespace(namespace: &ImageNamespace<'_>) -> Result<(), Identity
     )
 }
 
-fn unique_catalog<T>(
-    modern: CatalogMatches<T>,
-    legacy: CatalogMatches<T>,
-) -> Result<Option<T>, IdentityError> {
-    use CatalogMatches::{None as Absent, One};
-    match (modern, legacy) {
-        (Absent, Absent) => Ok(None),
-        (One(member), Absent) | (Absent, One(member)) => Ok(Some(member)),
-        _ => Err(IdentityError::ReadingUnavailable),
+fn catalog_signer(
+    readings: impl IntoIterator<Item = Result<AuthenticodeFacts, IdentityError>>,
+) -> Result<Option<SignerFields>, IdentityError> {
+    let mut agreed = None;
+    for reading in readings {
+        let signer = match reading? {
+            AuthenticodeFacts::Signer(signer) => signer,
+            AuthenticodeFacts::Status(status) => {
+                return Err(IdentityError::AuthenticodeStatus(status))
+            }
+            _ => return Err(IdentityError::ReadingUnavailable),
+        };
+        if agreed.as_ref().is_some_and(|previous| previous != &signer) {
+            return Err(IdentityError::ReadingUnavailable);
+        }
+        agreed = Some(signer);
     }
+    Ok(agreed)
 }
 
 fn signer_facts(
@@ -311,16 +318,15 @@ fn signer_facts(
         return Ok(Some(embedded));
     }
     remaining(deadline)?;
-    let modern = read_fact(namespace.catalog_matches(CatalogAlgorithm::Sha256))?;
-    remaining(deadline)?;
-    let legacy = read_fact(namespace.catalog_matches(CatalogAlgorithm::Sha1))?;
-    let Some(member) = unique_catalog(modern, legacy)? else {
-        return Ok(None);
-    };
-    let catalog = read_fact(member.catalog_namespace())?;
-    check_signer_namespace(&catalog)?;
-    remaining(deadline)?;
-    read_fact(namespace.catalog_facts(&member, &catalog)).map(Some)
+    let matches = read_fact(namespace.catalog_matches())?;
+    let signer = catalog_signer(matches.iter().map(|member| {
+        remaining(deadline)?;
+        let catalog = read_fact(member.catalog_namespace())?;
+        check_signer_namespace(&catalog)?;
+        remaining(deadline)?;
+        read_fact(namespace.catalog_facts(member, &catalog))
+    }))?;
+    Ok(signer.map(AuthenticodeFacts::Signer))
 }
 
 pub(in crate::platform::windows) fn installed_file_principal(
@@ -659,13 +665,102 @@ mod tests {
     }
 
     #[test]
-    fn windows_signer_catalog_requires_at_most_one_match_across_algorithms() {
-        use CatalogMatches::{Multiple, None as Absent, One};
-        assert_eq!(unique_catalog::<u32>(Absent, Absent).unwrap(), None);
-        assert_eq!(unique_catalog(One(1), Absent).unwrap(), Some(1));
-        assert_eq!(unique_catalog(Absent, One(2)).unwrap(), Some(2));
-        assert!(unique_catalog(One(1), One(2)).is_err());
-        assert!(unique_catalog::<u32>(Multiple, Absent).is_err());
-        assert!(unique_catalog::<u32>(Absent, Multiple).is_err());
+    fn windows_signer_catalog_accepts_distinct_catalogs_with_the_same_signer() {
+        assert_eq!(catalog_signer([]).unwrap(), None);
+        let agreed =
+            catalog_signer([Ok(catalog_fixture_signer()), Ok(catalog_fixture_signer())]).unwrap();
+        let AuthenticodeFacts::Signer(expected) = catalog_fixture_signer() else {
+            unreachable!();
+        };
+        assert_eq!(agreed, Some(expected));
+    }
+
+    fn catalog_fixture_signer() -> AuthenticodeFacts {
+        AuthenticodeFacts::Signer(SignerFields {
+            common_name: "Test Signer".into(),
+            organization: "Test Org".into(),
+            root_der: b"root".to_vec(),
+        })
+    }
+
+    #[test]
+    fn windows_signer_catalog_withholds_on_disagreement() {
+        for (cn, org, root) in [
+            ("Different", "Test Org", "root"),
+            ("Test Signer", "Different", "root"),
+            ("Test Signer", "Test Org", "different"),
+        ] {
+            let different = AuthenticodeFacts::Signer(SignerFields {
+                common_name: cn.into(),
+                organization: org.into(),
+                root_der: root.as_bytes().to_vec(),
+            });
+            assert!(
+                catalog_signer([Ok(catalog_fixture_signer()), Ok(different)]).is_err(),
+                "catalog signer disagreement was accepted: {cn}, {org}, {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_signer_catalog_withholds_on_an_unreadable_signer() {
+        for unreadable in [
+            Ok(AuthenticodeFacts::SignerUnavailable),
+            Ok(AuthenticodeFacts::Status(-1)),
+            Err(IdentityError::ReadingUnavailable),
+        ] {
+            assert!(
+                catalog_signer([Ok(catalog_fixture_signer()), unreadable]).is_err(),
+                "an unreadable catalog signer was ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_catalog_measures_built_in_signer_admission() {
+        let system = cerebellum_windows::windows_system_directory().unwrap();
+        let windows = system.parent().unwrap();
+        let mut measured = 0;
+        for (name, path) in [
+            ("notepad.exe", system.join("notepad.exe")),
+            ("explorer.exe", windows.join("explorer.exe")),
+            ("mspaint.exe", system.join("mspaint.exe")),
+            ("cmd.exe", system.join("cmd.exe")),
+            (
+                "SystemSettings.exe",
+                windows.join(r"ImmersiveControlPanel\SystemSettings.exe"),
+            ),
+            ("kernel32.dll", system.join("kernel32.dll")),
+            ("ntdll.dll", system.join("ntdll.dll")),
+        ] {
+            if !path.try_exists().unwrap() {
+                println!("catalog-admission {name}: missing");
+                continue;
+            }
+            let file = lock_image_file(&path).unwrap();
+            let namespace = file.device_namespace().unwrap();
+            let matches = namespace.catalog_matches().unwrap();
+            // Report catalog consensus separately from the protected-path
+            // decision, which also depends on the runner's directory rights.
+            let consensus = catalog_signer(matches.iter().map(|member| {
+                let catalog = read_fact(member.catalog_namespace())?;
+                read_fact(namespace.catalog_facts(member, &catalog))
+            }));
+            let catalog_admission = match consensus {
+                Ok(Some(_)) => "admitted",
+                Ok(None) => "no matches",
+                Err(_) => "withheld",
+            };
+            let full = signer_facts(&file, Instant::now() + IDENTITY_BOUND);
+            let full_signer = match full {
+                Ok(Some(AuthenticodeFacts::Signer(_))) => "admitted".into(),
+                Ok(Some(other)) => format!("withheld: {other:?}"),
+                Ok(None) => "no signer".into(),
+                Err(error) => format!("withheld: {error:?}"),
+            };
+            println!("catalog-admission {name}: distinct={}, consensus={catalog_admission}, protected-path={full_signer}", matches.len());
+            measured += 1;
+        }
+        assert!(measured > 0, "no built-in image fixtures were found");
     }
 }

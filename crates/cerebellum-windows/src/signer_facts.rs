@@ -1,8 +1,10 @@
 use crate::{
+    file_identity,
     identity::{final_path, ordinal_eq_ignore_case},
     image_file_facts::lock_file,
     ImageNamespace, LockedImageFile,
 };
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::mem::size_of;
@@ -12,6 +14,7 @@ use std::os::windows::{
 };
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use windows_sys::Win32::{
     Foundation::{GetLastError, SetLastError, ERROR_NOT_FOUND, GENERIC_READ, TRUST_E_NOSIGNATURE},
     Security::{
@@ -52,11 +55,13 @@ impl ImageNamespace<'_> {
         embedded(self.image, &self.provider_path)
     }
 
-    pub fn catalog_matches(
-        &self,
-        algorithm: CatalogAlgorithm,
-    ) -> io::Result<CatalogMatches<CatalogMember<'_>>> {
-        catalog_matches(self.image, algorithm)
+    /// Retain every distinct catalog that contains the image. A catalog found
+    /// by both hashes keeps its SHA-256 membership reading.
+    pub fn catalog_matches(&self) -> io::Result<Vec<CatalogMember<'_>>> {
+        catalog_matches(
+            self.image,
+            &[CatalogAlgorithm::Sha256, CatalogAlgorithm::Sha1],
+        )
     }
 }
 
@@ -190,7 +195,7 @@ fn name(cert: &CERT_CONTEXT, oid: &std::ffi::CStr) -> Option<String> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum CatalogAlgorithm {
+enum CatalogAlgorithm {
     Sha256,
     Sha1,
 }
@@ -211,16 +216,10 @@ impl CatalogAlgorithm {
     }
 }
 
-pub enum CatalogMatches<T> {
-    None,
-    One(T),
-    Multiple,
-}
-
 pub struct CatalogMember<'a> {
-    admin: CatalogAdmin,
+    admin: Rc<CatalogAdmin>,
     image: &'a LockedImageFile,
-    hash: Vec<u8>,
+    hash: Rc<[u8]>,
     catalog: LockedImageFile,
 }
 
@@ -230,26 +229,37 @@ impl CatalogMember<'_> {
     }
 }
 
-fn catalog_matches(
-    image: &LockedImageFile,
-    algorithm: CatalogAlgorithm,
-) -> io::Result<CatalogMatches<CatalogMember<'_>>> {
-    let admin = CatalogAdmin::open(algorithm)?;
-    let hash = admin.hash(image, algorithm)?;
-    let Some(first) = admin.next(&hash, None)? else {
-        return Ok(CatalogMatches::None);
-    };
-    let path = first.path()?;
-    if admin.next(&hash, Some(first))?.is_some() {
-        return Ok(CatalogMatches::Multiple);
+fn catalog_matches<'a>(
+    image: &'a LockedImageFile,
+    algorithms: &[CatalogAlgorithm],
+) -> io::Result<Vec<CatalogMember<'a>>> {
+    const MAX_CATALOG_ENTRIES: usize = 128;
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+    for &algorithm in algorithms {
+        let admin = Rc::new(CatalogAdmin::open(algorithm)?);
+        let hash: Rc<[u8]> = admin.hash(image, algorithm)?.into();
+        let mut current = admin.next(&hash, None)?;
+        let mut count = 0;
+        while let Some(entry) = current {
+            count += 1;
+            // A truncated enumeration cannot establish that all signers agree.
+            if count > MAX_CATALOG_ENTRIES {
+                return Err(io::Error::other("catalog enumeration exceeded its bound"));
+            }
+            let catalog = open_catalog(&entry.path()?)?;
+            if seen.insert(file_identity(catalog.file())?) {
+                matches.push(CatalogMember {
+                    admin: Rc::clone(&admin),
+                    image,
+                    hash: Rc::clone(&hash),
+                    catalog,
+                });
+            }
+            current = admin.next(&hash, Some(entry))?;
+        }
     }
-    let catalog = open_catalog(&path)?;
-    Ok(CatalogMatches::One(CatalogMember {
-        admin,
-        image,
-        hash,
-        catalog,
-    }))
+    Ok(matches)
 }
 
 fn open_catalog(path: &Path) -> io::Result<LockedImageFile> {
@@ -401,7 +411,7 @@ fn catalog_facts(
 ) -> io::Result<AuthenticodeFacts> {
     let path = wide_path(path)?;
     let catalog = wide_path(catalog)?;
-    let mut hash = member.hash.clone();
+    let mut hash = member.hash.to_vec();
     let tag: Vec<u16> = hash
         .iter()
         .map(|byte| format!("{byte:02X}"))

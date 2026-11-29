@@ -28,21 +28,23 @@ fn windows_catalog_no_match_and_sha1_digest_are_reported_natively() {
         let hash = admin.hash(&image, algorithm).unwrap();
         assert_eq!(hash.len(), expected_bytes, "{algorithm:?}");
         assert!(
-            matches!(catalog_matches(&image, algorithm), Ok(CatalogMatches::None)),
+            catalog_matches(&image, &[algorithm]).is_ok_and(|matches| matches.is_empty()),
             "{algorithm:?}: unsigned test image did not report ERROR_NOT_FOUND"
         );
     }
 }
 
 #[test]
-fn windows_catalog_selects_the_first_os_match_and_measures_built_in_apps() {
-    let mut saw_match = false;
+fn windows_catalog_enumerates_all_matches_and_deduplicates_by_held_file_id() {
+    let mut saw_shared_catalog = false;
     for (name, path) in built_in_paths() {
         if !path.try_exists().unwrap() {
             println!("catalog-count {name}: missing");
             continue;
         }
         let file = lock_image_file(&path).unwrap();
+        let mut expected_unique = Vec::new();
+        let mut raw_matches = 0;
         for algorithm in ALGORITHMS {
             let admin = CatalogAdmin::open(algorithm).unwrap();
             let hash = admin.hash(&file, algorithm).unwrap();
@@ -70,26 +72,32 @@ fn windows_catalog_selects_the_first_os_match_and_measures_built_in_apps() {
                     count <= 128,
                     "catalog enumeration did not end for {name}, {algorithm:?}"
                 );
+                let catalog = open_catalog(&entry.path().unwrap()).unwrap();
+                let id = file_identity(catalog.file()).unwrap();
+                if !expected_unique.contains(&id) {
+                    expected_unique.push(id);
+                }
                 current = admin.next(&hash, Some(entry)).unwrap();
             }
             println!("catalog-count {name} {algorithm:?}: {count}");
             assert_eq!(count > 0, expected.is_some());
-            match (count, catalog_matches(&file, algorithm).unwrap()) {
-                (0, CatalogMatches::None) | (2.., CatalogMatches::Multiple) => (),
-                (1, CatalogMatches::One(member)) => {
-                    let first_path = expected.unwrap();
-                    let first = open_catalog(&first_path).unwrap();
-                    assert_eq!(
-                        crate::file_identity(first.file()).unwrap(),
-                        crate::file_identity(member.catalog.file()).unwrap()
-                    );
-                }
-                _ => panic!("incorrect match cardinality for {name}, {algorithm:?}: {count}"),
-            }
-            saw_match |= count != 0;
+            raw_matches += count;
         }
+        let deduplicated: Vec<_> = file
+            .device_namespace()
+            .unwrap()
+            .catalog_matches()
+            .unwrap()
+            .iter()
+            .map(|member| file_identity(member.catalog.file()).unwrap())
+            .collect();
+        assert_eq!(deduplicated, expected_unique, "catalog file IDs for {name}");
+        saw_shared_catalog |= raw_matches > expected_unique.len();
     }
-    assert!(saw_match, "no installed catalog fixture was found");
+    assert!(
+        saw_shared_catalog,
+        "no installed catalog matched both algorithms"
+    );
 }
 
 #[test]
@@ -153,28 +161,27 @@ fn windows_catalog_wintrust_status_follows_member_handle_not_path() {
         let image = lock_image_file(&path).unwrap();
         let namespace = image.device_namespace().unwrap();
         for algorithm in ALGORITHMS {
-            let CatalogMatches::One(member) = namespace.catalog_matches(algorithm).unwrap() else {
-                continue;
-            };
-            let catalog = member.catalog_namespace().unwrap();
-            let normal = namespace.catalog_facts(&member, &catalog).unwrap();
-            let crossed = catalog_facts(
-                &member,
-                &plain_namespace.provider_path,
-                &catalog.provider_path,
-            )
-            .unwrap();
-            assert_eq!(normal, crossed, "catalog provider changed its decision with another file's path: {path:?}, {algorithm:?}");
-            println!(
-                "catalog binding {path:?} {algorithm:?}: {}",
-                status(&normal)
-            );
-            tried += 1;
+            for member in catalog_matches(&image, &[algorithm]).unwrap() {
+                let catalog = member.catalog_namespace().unwrap();
+                let normal = namespace.catalog_facts(&member, &catalog).unwrap();
+                let crossed = catalog_facts(
+                    &member,
+                    &plain_namespace.provider_path,
+                    &catalog.provider_path,
+                )
+                .unwrap();
+                assert_eq!(normal, crossed, "catalog provider changed its decision with another file's path: {path:?}, {algorithm:?}");
+                println!(
+                    "catalog binding {path:?} {algorithm:?}: {}",
+                    status(&normal)
+                );
+                tried += 1;
+            }
         }
     }
     assert!(
         tried > 0,
-        "no unambiguous installed catalog fixture for either algorithm"
+        "no installed catalog fixture for either algorithm"
     );
 }
 

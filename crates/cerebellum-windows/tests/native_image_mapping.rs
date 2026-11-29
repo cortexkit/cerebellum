@@ -129,11 +129,12 @@ fn windows_image_mapping_observes_an_in_place_write_to_a_running_image() {
 
     // This is an ordinary append to the owned fixture. Do not hold a locking
     // file handle during it: the observation must be about the image section.
-    let written = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .append(true)
         .share_mode(0x7) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
         .open(&original)
-        .and_then(|mut file| file.write_all(b"owned fixture append"));
+        .and_then(|mut file| file.write_all(b"owned fixture append"))
+        .expect("a running image allowed a same-object append on the reviewed hosts");
     let locked = lock_image_file(&original).unwrap();
     assert_eq!(
         cerebellum_windows::file_identity(locked.read_only_handle()).unwrap(),
@@ -141,22 +142,10 @@ fn windows_image_mapping_observes_an_in_place_write_to_a_running_image() {
     );
     let after = fs::read(&original).unwrap();
     let mapping = process.image_mapping(&locked).unwrap();
-    match written {
-        Ok(()) => {
-            assert_eq!(
-                after.strip_prefix(before.as_slice()),
-                Some(b"owned fixture append".as_slice())
-            );
-            println!("same-object append permitted; class 44 after append: {mapping:?}");
-        }
-        Err(error) => {
-            assert!(
-                matches!(error.raw_os_error(), Some(5 | 32 | 1224)),
-                "unexpected write failure: {error}"
-            );
-            assert_eq!(after, before);
-            assert_eq!(mapping, ImageMappingReading::SameFile(identity));
-            println!("same-object append refused by Windows: {error}");
-        }
-    }
+    assert_eq!(
+        after.strip_prefix(before.as_slice()),
+        Some(b"owned fixture append".as_slice())
+    );
+    assert_eq!(mapping, ImageMappingReading::SameFile(identity));
+    println!("same-object append permitted; class 44 after append: {mapping:?}");
 }

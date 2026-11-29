@@ -142,9 +142,7 @@ pub use process_readings::system_time_100ns;
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
 #[cfg(windows)]
-pub use signer_facts::{
-    AuthenticodeFacts, CatalogAlgorithm, CatalogMatches, CatalogMember, SignerFields,
-};
+pub use signer_facts::{AuthenticodeFacts, CatalogMember, SignerFields};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(target_os = "windows")]
