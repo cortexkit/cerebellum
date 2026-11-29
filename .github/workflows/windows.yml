@@ -27,7 +27,6 @@ jobs:
             chrome_msi: https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise_arm64.msi
     env:
       CARGO_TERM_COLOR: never
-      CK_WINDOWS_BROWSER_HEADFUL_CI: '1'
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -71,9 +70,6 @@ jobs:
             $reader.Dispose()
           }
           Write-Host "Verified Chrome $((Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion), PE Machine $machine"
-          if ($env:CI -ne 'true' -or $env:CK_WINDOWS_BROWSER_HEADFUL_CI -ne '1') {
-            throw 'The CI-only headful browser gate is missing'
-          }
           "CK_WINDOWS_BROWSER_CHROME=$chrome" >> $env:GITHUB_ENV
 
       - name: Key unbound workspace tests
@@ -93,9 +89,6 @@ jobs:
         run: |
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
             throw 'Native Chrome is required even before real-browser cases are added'
-          }
-          if ($env:CI -ne 'true' -or $env:CK_WINDOWS_BROWSER_HEADFUL_CI -ne '1') {
-            throw 'The CI-only headful browser gate is missing'
           }
           $prefixes = @{ real = 'windows_browser_real_'; headful = 'windows_browser_headful_' }
           $expected = @{}
@@ -120,13 +113,16 @@ jobs:
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
             if ($prefixes.ContainsKey($phase)) {
-              $headfulGate = $env:CK_WINDOWS_BROWSER_HEADFUL_CI
               try {
-                if ($phase -eq 'real') { Remove-Item Env:CK_WINDOWS_BROWSER_HEADFUL_CI }
+                $env:CK_WINDOWS_BROWSER_HEADFUL_CI = $null
+                if ($phase -eq 'headful') {
+                  if ($env:CI -cne 'true') { throw 'The headful browser phase requires CI=true' }
+                  $env:CK_WINDOWS_BROWSER_HEADFUL_CI = '1'
+                }
                 ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum', '--lib', '--features', 'windows-browser-release', $prefixes[$phase]) | Tee-Object $log
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } finally {
-                $env:CK_WINDOWS_BROWSER_HEADFUL_CI = $headfulGate
+                $env:CK_WINDOWS_BROWSER_HEADFUL_CI = $null
               }
             }
             $passed = @(foreach ($line in Get-Content -LiteralPath $log) {

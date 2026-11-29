@@ -234,6 +234,11 @@ fn bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
 }
 
 fn check_barred_vector(headful: bool) {
+    assert_eq!(
+        crate::test_browser::windows_headful_ci(),
+        headful,
+        "only the CI headful phase may enable CK_WINDOWS_BROWSER_HEADFUL_CI"
+    );
     let root = TestHome::new();
     let (prepared, _held, profile) = prepare_real(&root);
     assert_eq!(prepared.launcher.headful_ci, headful);
