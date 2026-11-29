@@ -244,6 +244,12 @@ impl Drop for SecurityDescriptor {
 }
 
 fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
+    let descriptor = security_descriptor(file)?;
+    let (granted, access_status) = maximum_allowed(token, &descriptor)?;
+    Ok(access_status && granted & mask != 0)
+}
+
+fn security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
     let mut descriptor = null_mut();
     // AccessCheck requires owner and group SIDs as well as the DACL. Request
     // one allocation containing all three; the individual output pointers are optional.
@@ -262,7 +268,13 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    let descriptor = SecurityDescriptor(descriptor);
+    Ok(SecurityDescriptor(descriptor))
+}
+
+fn maximum_allowed(
+    token: &OwnedHandle,
+    descriptor: &SecurityDescriptor,
+) -> io::Result<(u32, bool)> {
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -289,7 +301,7 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
             )
         } != 0
         {
-            return Ok(access_status != 0 && granted & mask != 0);
+            return Ok((granted, access_status != 0));
         }
         let error = io::Error::last_os_error();
         let required = (len as usize).div_ceil(size_of::<PRIVILEGE_SET>());
@@ -301,6 +313,9 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
         privileges.resize(required, PRIVILEGE_SET::default());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod namespace_diagnostics;
 
 fn reopen(file: &File, access: u32) -> io::Result<File> {
     // An empty relative name reopens the held directory itself. Listing uses

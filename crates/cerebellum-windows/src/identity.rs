@@ -266,7 +266,12 @@ pub(crate) fn open_relative_component(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-pub(crate) fn check_attributes(file: &File, directory: bool) -> Result<(), OpenExecutableError> {
+fn check_attributes(file: &File, directory: bool) -> Result<(), OpenExecutableError> {
+    let tag = attribute_tag(file).map_err(|_| OpenExecutableError::UnstablePath)?;
+    check_attribute_kind(tag, directory)
+}
+
+pub(crate) fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     // FileAttributeTagInfo writes a FILE_ATTRIBUTE_TAG_INFO into the buffer.
     let ok = unsafe {
@@ -278,8 +283,15 @@ pub(crate) fn check_attributes(file: &File, directory: bool) -> Result<(), OpenE
         )
     };
     if ok == 0 {
-        return Err(OpenExecutableError::UnstablePath);
+        return Err(io::Error::last_os_error());
     }
+    Ok(tag)
+}
+
+pub(crate) fn check_attribute_kind(
+    tag: FILE_ATTRIBUTE_TAG_INFO,
+    directory: bool,
+) -> Result<(), OpenExecutableError> {
     if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(OpenExecutableError::ReparsePoint);
     }

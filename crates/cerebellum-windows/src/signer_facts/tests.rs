@@ -21,6 +21,24 @@ fn built_in_paths() -> Vec<(&'static str, PathBuf)> {
 }
 
 #[test]
+fn windows_signer_reports_native_protected_path_diagnostics() {
+    use crate::image_namespace::diagnostics::trace_image;
+    use crate::writability::namespace_diagnostics::trace_token;
+
+    trace_token();
+    for (name, path) in built_in_paths() {
+        if !path.try_exists().unwrap() {
+            println!("protected-path {name}: missing");
+            continue;
+        }
+        match lock_image_file(&path) {
+            Ok(file) => trace_image(name, &file),
+            Err(error) => println!("protected-path {name}: open image: {error:?}"),
+        }
+    }
+}
+
+#[test]
 fn windows_catalog_no_match_and_sha1_digest_are_reported_natively() {
     let image = lock_image_file(&std::env::current_exe().unwrap()).unwrap();
     for (algorithm, expected_bytes) in ALGORITHMS.into_iter().zip([32, 20]) {

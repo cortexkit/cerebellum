@@ -1,6 +1,8 @@
 //! Read the device namespace of a retained image, without traversing reparses.
 
-use crate::identity::{ambiguous_component, check_attributes, final_path, open_relative_component};
+use crate::identity::{
+    ambiguous_component, attribute_tag, check_attribute_kind, final_path, open_relative_component,
+};
 use crate::writability::{inspect_ancestors, inspect_image, ImageWritability, InstallWritability};
 use crate::{file_identity, LockedImageFile};
 use std::fs::{File, OpenOptions};
@@ -47,21 +49,36 @@ impl LockedImageFile {
     /// Walk the normalized path of the held file from its global device root.
     /// The walked leaf must name the same file as the original handle.
     pub fn device_namespace(&self) -> io::Result<ImageNamespace<'_>> {
-        let native = final_path(self.file(), VOLUME_NAME_NT)?;
-        let (device, mut names) = native_components(&native)?;
+        self.read_device_namespace(|_, _, _| {})
+    }
+
+    fn read_device_namespace(
+        &self,
+        mut observe_error: impl FnMut(&str, &str, &io::Error),
+    ) -> io::Result<ImageNamespace<'_>> {
+        let native = final_path(self.file(), VOLUME_NAME_NT)
+            .inspect_err(|error| observe_error("held image final NT path", "", error))?;
+        let (device, mut names) = native_components(&native)
+            .inspect_err(|error| observe_error("final NT path shape", &native, error))?;
+        let root_name = format!("{GLOBAL_ROOT}\\Device\\{device}\\");
         let root = OpenOptions::new()
             .access_mode(DIRECTORY_ACCESS)
             .share_mode(DIRECTORY_SHARE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(format!("{GLOBAL_ROOT}\\Device\\{device}\\"))?;
-        check_attributes(&root, true).map_err(|_| invalid())?;
+            .open(&root_name)
+            .inspect_err(|error| observe_error("open device root", &root_name, error))?;
+        namespace_attributes(&root, true)
+            .inspect_err(|error| observe_error("root attributes/reparse", &root_name, error))?;
         let mut ancestors = vec![root];
         while let Some(name) = names.next() {
             let parent = ancestors.last().expect("the device root is retained");
             if names.peek().is_some() {
                 let directory =
-                    open_relative_component(parent, name, DIRECTORY_ACCESS, DIRECTORY_SHARE)?;
-                check_attributes(&directory, true).map_err(|_| invalid())?;
+                    open_relative_component(parent, name, DIRECTORY_ACCESS, DIRECTORY_SHARE)
+                        .inspect_err(|error| observe_error("open ancestor", name, error))?;
+                namespace_attributes(&directory, true).inspect_err(|error| {
+                    observe_error("ancestor attributes/reparse", name, error)
+                })?;
                 ancestors.push(directory);
             } else {
                 let leaf = open_relative_component(
@@ -69,12 +86,21 @@ impl LockedImageFile {
                     name,
                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                     FILE_SHARE_READ,
-                )?;
-                check_attributes(&leaf, false).map_err(|_| invalid())?;
-                if file_identity(&leaf)? != file_identity(self.file())?
-                    || final_path(&leaf, VOLUME_NAME_NT)? != native
+                )
+                .inspect_err(|error| observe_error("open leaf", name, error))?;
+                namespace_attributes(&leaf, false)
+                    .inspect_err(|error| observe_error("leaf attributes/reparse", name, error))?;
+                if file_identity(&leaf)
+                    .inspect_err(|error| observe_error("leaf file ID", name, error))?
+                    != file_identity(self.file())
+                        .inspect_err(|error| observe_error("held image file ID", name, error))?
+                    || final_path(&leaf, VOLUME_NAME_NT)
+                        .inspect_err(|error| observe_error("leaf final NT path", name, error))?
+                        != native
                 {
-                    return Err(invalid());
+                    let error = invalid();
+                    observe_error("walked leaf differs from held file", name, &error);
+                    return Err(error);
                 }
                 return Ok(ImageNamespace {
                     image: self,
@@ -83,7 +109,9 @@ impl LockedImageFile {
                 });
             }
         }
-        Err(invalid())
+        let error = invalid();
+        observe_error("no file component", &native, &error);
+        Err(error)
     }
 
     /// Measure the executable and the direct contents of its load directory
@@ -96,6 +124,19 @@ impl LockedImageFile {
             namespace.as_ref().and_then(|n| n.ancestors.last()),
         )
     }
+}
+
+fn namespace_attributes(file: &File, directory: bool) -> io::Result<()> {
+    let tag = attribute_tag(file)?;
+    check_attribute_kind(tag, directory).map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{reason:?}; attributes={:#x} reparse_tag={:#x}",
+                tag.FileAttributes, tag.ReparseTag
+            ),
+        )
+    })
 }
 
 fn native_components(
@@ -118,6 +159,13 @@ fn native_components(
 
 impl ImageNamespace<'_> {
     pub fn volume(&self) -> io::Result<ImageVolume> {
+        self.read_volume(|_, _| {})
+    }
+
+    fn read_volume(
+        &self,
+        mut observe_error: impl FnMut(&str, &io::Error),
+    ) -> io::Result<ImageVolume> {
         let mut filesystem = [0; 32];
         let root = &self.ancestors[0];
         // The root is held and the optional outputs are null; only the filesystem name is read.
@@ -134,14 +182,17 @@ impl ImageNamespace<'_> {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            observe_error("GetVolumeInformationByHandleW", &error);
+            return Err(error);
         }
         let len = filesystem
             .iter()
             .position(|&ch| ch == 0)
             .ok_or_else(invalid)?;
         let filesystem = String::from_utf16(&filesystem[..len]).map_err(io::Error::other)?;
-        let device = device_information(root)?;
+        let device = device_information(root)
+            .inspect_err(|error| observe_error("NtQueryVolumeInformationFile", error))?;
         Ok(ImageVolume {
             fixed_local: device.device_type == FILE_DEVICE_DISK
                 && device.characteristics & (FILE_REMOVABLE_MEDIA | FILE_REMOTE_DEVICE) == 0,
@@ -153,6 +204,9 @@ impl ImageNamespace<'_> {
         inspect_ancestors(&self.ancestors)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod diagnostics;
 
 // FILE_FS_DEVICE_INFORMATION and device characteristics from WDK ntifs.h.
 const FILE_DEVICE_DISK: u32 = 7;
