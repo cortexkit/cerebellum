@@ -227,7 +227,7 @@ impl FilesystemJournalStorage {
             })?;
         let migrated = version == LEGACY_JOURNAL_SCHEMA_VERSION;
         if migrated {
-            migrate_v1_byte_arrays(&mut value).map_err(&corrupt)?;
+            migrate_v1_byte_arrays(&mut value).map_err(corrupt)?;
             value["schema_version"] = ORIGIN_JOURNAL_SCHEMA_VERSION.into();
         } else if ![
             PREVIOUS_JOURNAL_SCHEMA_VERSION,
