@@ -307,20 +307,27 @@ async fn open_app_ambiguous_name_lists_candidates_without_launching() {
     for complete in [true, false] {
         desk.state().installed.complete = complete;
         let (reply, questions) = wire(&planes, "open_app", json!({"target":"Editor"})).await;
+        assert_eq!(
+            reply["installed_list"],
+            if complete { "complete" } else { "partial" }
+        );
+        assert_eq!(questions, 0);
+        assert!(desk.state().opens.is_empty());
+        #[cfg(windows)]
+        if !complete {
+            // Windows cannot report candidate ambiguity from an incomplete scan.
+            assert_eq!(reply["outcome"], "no_installed_app_named", "{reply}");
+            assert!(reply.get("candidates").is_none(), "{reply}");
+            continue;
+        }
         assert_eq!(reply["outcome"], "ambiguous_app", "{reply}");
         let remedy = reply["remedy"].as_str().unwrap();
         assert!(remedy.contains("Use a unique app identity"));
         assert!(remedy.contains("/Applications/Editor.app"));
         assert_eq!(
-            reply["installed_list"],
-            if complete { "complete" } else { "partial" }
-        );
-        assert_eq!(
             reply["candidates"],
             json!([{"name":"Editor","bundle_identity":"com.one.Editor"},{"name":"Editor","bundle_identity":"com.two.Editor"}])
         );
-        assert_eq!(questions, 0);
-        assert!(desk.state().opens.is_empty());
     }
 }
 
