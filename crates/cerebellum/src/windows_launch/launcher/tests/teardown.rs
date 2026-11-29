@@ -156,7 +156,10 @@ fn prepare_with_image(
 
 fn held_test_image(path: &Path) -> PreparedExecutable {
     use crate::windows_launch::discovery::VerifiedSignature;
-    let held = cerebellum_windows::identity::HeldExecutable::open(path).unwrap();
+    // Windows TEMP can contain an 8.3 alias. Use the test copy's final name so
+    // the production identity walk can compare it without relaxing the check.
+    let path = fs::canonicalize(path).expect("resolve the copied test executable's final path");
+    let held = cerebellum_windows::identity::HeldExecutable::open(&path).unwrap();
     let image_id = cerebellum_windows::file_identity(held.image()).unwrap();
     // The fixture supplies the pre-spawn identity claim. The production
     // suspended launcher still reads the actual mapped image and compares it.
