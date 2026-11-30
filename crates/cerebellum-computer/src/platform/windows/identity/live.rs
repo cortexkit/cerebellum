@@ -21,9 +21,8 @@ pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 mod console_logon;
 use console_logon::ConsoleLogon;
 
-// The held-context test is registered, but it has not yet demonstrated
-// catalog membership and chain verification on both x64 and Arm64 Windows.
-// Do not consume catalog signers without those native results.
+// Do not consume catalog signers until the held-byte and WinTrust leaf
+// binding passes the native cases on both x64 and Arm64 Windows.
 const HELD_CATALOG_PROVEN: bool = false;
 
 #[derive(Debug)]

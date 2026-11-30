@@ -3,6 +3,10 @@ use crate::lock_image_file;
 use std::fs;
 
 mod held_catalog_probe;
+mod hybrid_catalog;
+mod legacy_catalog;
+
+use legacy_catalog::{catalog_with, CatalogContext};
 
 const ALGORITHMS: [CatalogAlgorithm; 2] = [CatalogAlgorithm::Sha256, CatalogAlgorithm::Sha1];
 
@@ -114,6 +118,10 @@ fn windows_wintrust_verifies_a_catalog_with_namespace_handles_held() {
 
 #[test]
 fn windows_wintrust_ignores_pc_catalog_context_for_membership() {
+    assert!(
+        !include_str!("../signer_facts.rs").contains("pcCatalogContext"),
+        "only the test provider may supply a catalog context"
+    );
     let system = crate::windows_system_directory().unwrap();
     for member_name in ["cmd.exe", "notepad.exe"] {
         let image = lock_image_file(&system.join(member_name)).unwrap();
@@ -127,14 +135,15 @@ fn windows_wintrust_ignores_pc_catalog_context_for_membership() {
         let (other_name, wrong_context) = unrelated_catalog(member_name, &ids);
         for member in matches {
             let catalog = member.catalog_namespace().unwrap();
-            let correct = namespace
-                .catalog_facts(&member, &catalog)
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "{member_name} CTL/provider read: {err} ({:?})",
-                        err.raw_os_error()
-                    )
-                });
+            let context = CatalogContext::from_file(&member.catalog).unwrap();
+            let correct = catalog_with(
+                &member,
+                &namespace.provider_path,
+                &catalog.provider_path,
+                Some(&context),
+                ProviderState::reading,
+            )
+            .unwrap();
             // Compare only the catalog input selection; both verification
             // calls use the same provider flags and signer projection.
             let named = catalog_with(
@@ -404,8 +413,15 @@ fn windows_catalog_wintrust_status_follows_member_handle_not_path() {
         for algorithm in ALGORITHMS {
             for member in catalog_matches(&image, &[algorithm]).unwrap() {
                 let catalog = member.catalog_namespace().unwrap();
-                let normal = namespace.catalog_facts(&member, &catalog).unwrap();
                 let context = CatalogContext::from_file(&member.catalog).unwrap();
+                let normal = catalog_with(
+                    &member,
+                    &namespace.provider_path,
+                    &catalog.provider_path,
+                    Some(&context),
+                    ProviderState::reading,
+                )
+                .unwrap();
                 let crossed = catalog_with(
                     &member,
                     &plain_namespace.provider_path,

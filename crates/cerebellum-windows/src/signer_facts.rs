@@ -10,7 +10,6 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
-    fs::FileExt,
     io::AsRawHandle,
 };
 use std::path::{Path, PathBuf};
@@ -25,14 +24,14 @@ use windows_sys::Win32::{
                 CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
                 CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
             },
-            CertFreeCTLContext, CertGetNameStringW, CryptQueryObject, CERT_CONTEXT,
-            CERT_NAME_ATTR_TYPE, CERT_QUERY_CONTENT_FLAG_CTL, CERT_QUERY_FORMAT_FLAG_BINARY,
-            CERT_QUERY_OBJECT_BLOB, CRYPT_INTEGER_BLOB, CTL_CONTEXT,
+            CertGetNameStringW, CERT_CHAIN_CONTEXT, CERT_CONTEXT, CERT_NAME_ATTR_TYPE,
         },
         WinTrust::*,
     },
     Storage::FileSystem::VOLUME_NAME_DOS,
 };
+
+mod catalog_bytes;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SignerFields {
@@ -202,22 +201,33 @@ fn read_signer(state: &WINTRUST_DATA) -> Option<SignerFields> {
             .as_ref()?
             .pCert
             .as_ref()?;
-        let last = signer.as_ref()?.csCertChain.checked_sub(1)?;
-        let root = WTHelperGetProvCertFromChain(signer, last).as_ref()?;
-        if root.fTrustedRoot == 0 {
-            return None;
-        }
-        let root = root.pCert.as_ref()?;
-        if root.pbCertEncoded.is_null() || root.cbCertEncoded == 0 {
-            return None;
-        }
-        Some(SignerFields {
-            common_name: name(leaf, c"2.5.4.3")?,
-            organization: name(leaf, c"2.5.4.10")?,
-            root_der: std::slice::from_raw_parts(root.pbCertEncoded, root.cbCertEncoded as usize)
-                .to_vec(),
-        })
+        signer_fields(signer.as_ref()?, leaf)
     }
+}
+
+fn signer_fields(signer: &CRYPT_PROVIDER_SGNR, leaf: &CERT_CONTEXT) -> Option<SignerFields> {
+    let last = signer.csCertChain.checked_sub(1)?;
+    // The signer and its certificates are live until the provider closes.
+    let root = unsafe {
+        WTHelperGetProvCertFromChain(std::ptr::from_ref(signer).cast_mut(), last).as_ref()?
+    };
+    if root.fTrustedRoot == 0 {
+        return None;
+    }
+    let root = unsafe { root.pCert.as_ref()? };
+    Some(SignerFields {
+        common_name: name(leaf, c"2.5.4.3")?,
+        organization: name(leaf, c"2.5.4.10")?,
+        root_der: certificate_der(root)?.to_vec(),
+    })
+}
+
+fn certificate_der(cert: &CERT_CONTEXT) -> Option<&[u8]> {
+    if cert.pbCertEncoded.is_null() || cert.cbCertEncoded == 0 {
+        return None;
+    }
+    // The returned slice borrows the encoded bytes from the live certificate.
+    Some(unsafe { std::slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize) })
 }
 
 fn microsoft_root(state: ProviderState) -> MicrosoftRootFacts {
@@ -235,14 +245,18 @@ fn microsoft_root(state: ProviderState) -> MicrosoftRootFacts {
         let Some(chain) = chain else {
             return MicrosoftRootFacts::Unavailable;
         };
-        match crate::browser_image::trust::microsoft_root_status(chain) {
-            Ok(microsoft_root) => MicrosoftRootFacts::Chain {
-                errors: chain.TrustStatus.dwErrorStatus,
-                microsoft_root,
-            },
-            Err(_) => MicrosoftRootFacts::Unavailable,
-        }
+        project_microsoft_root(chain)
     })
+}
+
+fn project_microsoft_root(chain: &CERT_CHAIN_CONTEXT) -> MicrosoftRootFacts {
+    match crate::browser_image::trust::microsoft_root_status(chain) {
+        Ok(microsoft_root) => MicrosoftRootFacts::Chain {
+            errors: chain.TrustStatus.dwErrorStatus,
+            microsoft_root,
+        },
+        Err(_) => MicrosoftRootFacts::Unavailable,
+    }
 }
 
 fn name(cert: &CERT_CONTEXT, oid: &std::ffi::CStr) -> Option<String> {
@@ -261,7 +275,7 @@ fn name(cert: &CERT_CONTEXT, oid: &std::ffi::CStr) -> Option<String> {
     String::from_utf16(&value).ok()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CatalogAlgorithm {
     Sha256,
     Sha1,
@@ -284,8 +298,10 @@ impl CatalogAlgorithm {
 }
 
 pub struct CatalogMember<'a> {
+    #[cfg(test)]
     admin: Rc<CatalogAdmin>,
     image: &'a LockedImageFile,
+    #[cfg(test)]
     hash: Rc<[u8]>,
     catalog: LockedImageFile,
 }
@@ -317,8 +333,10 @@ fn catalog_matches<'a>(
             let catalog = open_catalog(&entry.path()?)?;
             if seen.insert(file_identity(catalog.file())?) {
                 matches.push(CatalogMember {
+                    #[cfg(test)]
                     admin: Rc::clone(&admin),
                     image,
+                    #[cfg(test)]
                     hash: Rc::clone(&hash),
                     catalog,
                 });
@@ -463,7 +481,15 @@ impl ImageNamespace<'_> {
         member: &CatalogMember<'_>,
         catalog: &ImageNamespace<'_>,
     ) -> io::Result<AuthenticodeFacts> {
-        self.catalog_with(member, catalog, ProviderState::reading)
+        Ok(
+            match self.catalog_with(member, catalog, |signer| {
+                signer_fields(signer.primary, signer.leaf)
+            })? {
+                CatalogReading::Value(fields) => AuthenticodeFacts::Signer(fields),
+                CatalogReading::Status(code) => AuthenticodeFacts::Status(code),
+                CatalogReading::Unavailable => AuthenticodeFacts::SignerUnavailable,
+            },
+        )
     }
 
     pub fn catalog_microsoft_root(
@@ -471,126 +497,128 @@ impl ImageNamespace<'_> {
         member: &CatalogMember<'_>,
         catalog: &ImageNamespace<'_>,
     ) -> io::Result<MicrosoftRootFacts> {
-        self.catalog_with(member, catalog, microsoft_root)
+        Ok(
+            match self.catalog_with(member, catalog, |signer| {
+                Some(project_microsoft_root(signer.chain))
+            })? {
+                CatalogReading::Value(facts) => facts,
+                CatalogReading::Status(code) => MicrosoftRootFacts::Status(code),
+                CatalogReading::Unavailable => MicrosoftRootFacts::Unavailable,
+            },
+        )
     }
 
     fn catalog_with<T>(
         &self,
         member: &CatalogMember<'_>,
         catalog: &ImageNamespace<'_>,
-        read: impl FnOnce(ProviderState) -> T,
-    ) -> io::Result<T> {
+        project: impl FnOnce(BoundSigner<'_>) -> Option<T>,
+    ) -> io::Result<CatalogReading<T>> {
         if !std::ptr::eq(self.image, member.image) || !std::ptr::eq(catalog.image, &member.catalog)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // Keep the namespace checks independent of the provider input. The
-        // catalog context below is built from the original held file.
         catalog.recheck_provider_file()?;
-        let context = CatalogContext::from_file(&member.catalog)?;
-        let facts = catalog_with(
-            member,
-            &self.provider_path,
-            &catalog.provider_path,
-            Some(&context),
-            read,
-        );
+        let bytes = catalog_bytes::read_catalog(member.catalog.file())?;
+        let reading = catalog_from_bytes(member.image, &catalog.provider_path, &bytes, project)?;
         catalog.recheck_provider_file()?;
-        facts
+        Ok(reading)
     }
 }
 
-struct CatalogContext(*mut CTL_CONTEXT);
-
-impl Drop for CatalogContext {
-    fn drop(&mut self) {
-        // CryptQueryObject returned one reference to this CTL context.
-        unsafe { CertFreeCTLContext(self.0) };
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum CatalogReading<T> {
+    Value(T),
+    Status(i32),
+    Unavailable,
 }
 
-impl CatalogContext {
-    fn from_file(file: &LockedImageFile) -> io::Result<Self> {
-        const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
-        let file = file.file();
-        let length = file.metadata()?.len();
-        if !(1..=MAX_CATALOG_BYTES).contains(&length) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = vec![0; length as usize];
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let count = file.seek_read(&mut bytes[offset..], offset as u64)?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            offset += count;
-        }
-        let blob = CRYPT_INTEGER_BLOB {
-            cbData: length as u32,
-            pbData: bytes.as_mut_ptr(),
-        };
-        let mut context = null_mut();
-        // Only a binary CTL is requested. The returned reference owns its
-        // encoded bytes and outlives the input blob and WinTrust's state.
-        if unsafe {
-            CryptQueryObject(
-                CERT_QUERY_OBJECT_BLOB,
-                (&blob as *const CRYPT_INTEGER_BLOB).cast(),
-                CERT_QUERY_CONTENT_FLAG_CTL,
-                CERT_QUERY_FORMAT_FLAG_BINARY,
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut context,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if context.is_null() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Self(context.cast()))
-    }
+fn catalog_from_bytes<T>(
+    member: &LockedImageFile,
+    catalog_path: &Path,
+    bytes: &[u8],
+    project: impl FnOnce(BoundSigner<'_>) -> Option<T>,
+) -> io::Result<CatalogReading<T>> {
+    let proof = catalog_bytes::prove(bytes, member)?;
+    let catalog_path = wide_path(catalog_path)?;
+    let mut digest = proof.digest;
+    let tag = member_tag(&digest);
+    let mut input = WINTRUST_CATALOG_INFO {
+        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        pcwszCatalogFilePath: catalog_path.as_ptr(),
+        pcwszMemberTag: tag.as_ptr(),
+        pcwszMemberFilePath: null(),
+        hMemberFile: member.file().as_raw_handle(),
+        pbCalculatedFileHash: digest.as_mut_ptr(),
+        cbCalculatedFileHash: digest.len() as u32,
+        hCatAdmin: proof.admin.0,
+        ..Default::default()
+    };
+    // WinTrust alone decides catalog trust and timestamp validity. It sees
+    // only a handle for the member and the digest found in the held list.
+    let state = ProviderState::new(
+        WTD_CHOICE_CATALOG,
+        WINTRUST_DATA_0 {
+            pCatalog: &mut input,
+        },
+    );
+    Ok(state.read_with(CatalogReading::Status, |state| {
+        bound_primary_signer(state, &proof.leaf_der)
+            .and_then(project)
+            .map_or(CatalogReading::Unavailable, CatalogReading::Value)
+    }))
 }
 
-fn catalog_with<T>(
-    member: &CatalogMember<'_>,
-    path: &Path,
-    catalog: &Path,
-    context: Option<&CatalogContext>,
-    read: impl FnOnce(ProviderState) -> T,
-) -> io::Result<T> {
-    let path = wide_path(path)?;
-    let catalog = wide_path(catalog)?;
-    let mut hash = member.hash.to_vec();
-    let tag: Vec<u16> = hash
+fn member_tag(digest: &[u8]) -> Vec<u16> {
+    digest
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>()
         .encode_utf16()
         .chain([0])
-        .collect();
-    let mut member = WINTRUST_CATALOG_INFO {
-        cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
-        pcwszCatalogFilePath: catalog.as_ptr(),
-        pcwszMemberTag: tag.as_ptr(),
-        pcwszMemberFilePath: path.as_ptr(),
-        hMemberFile: member.image.file().as_raw_handle(),
-        pbCalculatedFileHash: hash.as_mut_ptr(),
-        cbCalculatedFileHash: hash.len() as u32,
-        pcCatalogContext: context.map_or(null_mut(), |context| context.0),
-        hCatAdmin: member.admin.0,
-        ..Default::default()
+        .collect()
+}
+
+struct BoundSigner<'a> {
+    primary: &'a CRYPT_PROVIDER_SGNR,
+    leaf: &'a CERT_CONTEXT,
+    chain: &'a CERT_CHAIN_CONTEXT,
+}
+
+fn bound_primary_signer<'a>(state: &'a WINTRUST_DATA, expected: &[u8]) -> Option<BoundSigner<'a>> {
+    // Require a unique provider primary signer. Its timestamp countersigners
+    // are separate and cannot be the source of either leaf or projection.
+    let (primary, chain, leaf) = unsafe {
+        let data = WTHelperProvDataFromStateData(state.hWVTStateData).as_ref()?;
+        if data.csSigners != 1 {
+            return None;
+        }
+        let primary = data.pasSigners.as_ref()?;
+        let chain = primary.pChainContext.as_ref()?;
+        if chain.cChain == 0 {
+            return None;
+        }
+        let signer_chain = (*chain.rgpChain.as_ref()?).as_ref()?;
+        if signer_chain.cElement == 0 {
+            return None;
+        }
+        let leaf = (*signer_chain.rgpElement.as_ref()?)
+            .as_ref()?
+            .pCertContext
+            .as_ref()?;
+        (primary, chain, leaf)
     };
-    Ok(read(ProviderState::new(
-        WTD_CHOICE_CATALOG,
-        WINTRUST_DATA_0 {
-            pCatalog: &mut member,
-        },
-    )))
+    let actual = certificate_der(leaf)?;
+    if !same_leaf_der(expected, actual) {
+        return None;
+    }
+    Some(BoundSigner {
+        primary,
+        leaf,
+        chain,
+    })
+}
+
+fn same_leaf_der(expected: &[u8], actual: &[u8]) -> bool {
+    expected == actual
 }

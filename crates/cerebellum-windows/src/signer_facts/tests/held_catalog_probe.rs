@@ -3,6 +3,7 @@
 use super::*;
 use std::ffi::CStr;
 use std::fmt::Write as _;
+use std::os::windows::fs::FileExt;
 use windows_sys::core::{GUID, PCSTR};
 use windows_sys::Win32::Security::Cryptography::{
     CertCloseStore, CertCreateCTLContext, CertFindCertificateInStore, CertFreeCertificateChain,
@@ -117,7 +118,10 @@ fn read_once(held: &LockedImageFile) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn unrelated_bytes(name: &str, ids: &HashSet<crate::FileIdentity>) -> (&'static str, Vec<u8>) {
+pub(super) fn unrelated_bytes(
+    name: &str,
+    ids: &HashSet<crate::FileIdentity>,
+) -> (&'static str, Vec<u8>) {
     for (other_name, path) in built_in_paths() {
         if other_name == name || !path.try_exists().unwrap() {
             continue;
@@ -538,7 +542,7 @@ fn oid_text(oid: *const std::ffi::c_char) -> Option<String> {
     )
 }
 
-fn signature_byte(bytes: &[u8]) -> io::Result<usize> {
+pub(super) fn signature_byte(bytes: &[u8]) -> io::Result<usize> {
     let message = Message::decode(bytes)?;
     let info = message.param(CMSG_SIGNER_INFO_PARAM, 0, size_of::<CMSG_SIGNER_INFO>())?;
     // Select signer zero only to locate one test mutation. The measurement
