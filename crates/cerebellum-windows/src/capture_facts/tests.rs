@@ -103,6 +103,10 @@ impl Drop for Fixture {
 #[test]
 #[ignore = "requires a split-token medium-integrity Windows console, Default input desktop and WGC"]
 fn wgc_captures_and_encodes_fresh_frames_then_tears_down() {
+    crate::test_desktop::with_window_fixture(exercise_wgc_capture);
+}
+
+fn exercise_wgc_capture() {
     assert!(matches!(
         crate::current_session_provenance(),
         crate::SessionProvenance::Console { .. }
@@ -164,6 +168,10 @@ fn github_hosted_affinity_and_wgc_measurement() {
     {
         return;
     }
+    crate::test_desktop::with_window_fixture(exercise_affinity_and_wgc_measurement);
+}
+
+fn exercise_affinity_and_wgc_measurement() {
     let log = |message: std::fmt::Arguments<'_>| {
         use std::io::Write;
         // The workflow captures normal libtest output even on success.

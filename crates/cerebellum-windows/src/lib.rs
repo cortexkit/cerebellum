@@ -59,6 +59,8 @@ mod session;
 mod signer_facts;
 #[cfg(windows)]
 pub mod spawn;
+#[cfg(test)]
+mod test_desktop;
 #[cfg(target_os = "windows")]
 mod token_facts;
 #[cfg(windows)]

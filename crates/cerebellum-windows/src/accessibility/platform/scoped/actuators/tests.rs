@@ -196,6 +196,6 @@ fn github_hosted_scoped_uia_actuates_only_owned_controls() {
         && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
         && std::env::var("RUNNER_ARCH").as_deref() == Ok("X64")
     {
-        exercise_owned_controls();
+        crate::test_desktop::with_window_fixture(exercise_owned_controls);
     }
 }
