@@ -154,7 +154,8 @@ jobs:
                   # Capture and fill share the short-lived loopback HTTPS listener.
                   $captureFixture = ./scripts/windows-capture-login-fixture.ps1 -Mode Start
                 }
-                ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum', '--lib', $prefixes[$phase]) | Tee-Object $log
+                # cerebellum-windows holds the installed-Chrome signature readings.
+                ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum', '-p', 'cerebellum-windows', '--lib', $prefixes[$phase]) | Tee-Object $log
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } finally {
                 if ($null -ne $captureFixture) { Remove-Job -Job $captureFixture -Force }

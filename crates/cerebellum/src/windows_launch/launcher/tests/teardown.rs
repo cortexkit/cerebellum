@@ -176,6 +176,7 @@ fn held_test_image(path: &Path) -> PreparedExecutable {
         image_id,
         token_elevated: false,
         install_writable_by_user: InstallWritability::Unknown,
+        machine_install_bypassed: false,
         skipped: Vec::new(),
     }
 }

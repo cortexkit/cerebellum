@@ -37,6 +37,8 @@ mod image_file_facts;
 mod image_namespace;
 #[cfg(windows)]
 mod input_facts;
+#[cfg(all(windows, any(test, feature = "spawn-test-fixtures")))]
+mod junction_fixture;
 #[cfg(windows)]
 mod launch_facts;
 #[cfg(windows)]
@@ -127,11 +129,14 @@ pub use input_facts::{
     absolute_mouse_probe, async_key_down, input_tick, post_input, InputHooks, RawInputEvent,
     RawInputPost,
 };
+#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+pub use junction_fixture::create_test_junction;
 #[cfg(windows)]
 pub use launch_facts::{
-    activate_application, last_input_tick, package_applications, process_parents, read_shortcut,
-    registered_packages, start_menu_directories, suspended_process, PackageApplication,
-    RegisteredPackage, ShortcutFields, SuspendedProcess,
+    activate_application, last_input_tick, package_applications, process_parents,
+    program_files_and_local_app_data_directories, read_shortcut, registered_packages,
+    start_menu_directories, suspended_process, PackageApplication, RegisteredPackage,
+    ShortcutFields, SuspendedProcess,
 };
 #[cfg(all(windows, feature = "bridge-test-identities"))]
 pub use named_pipe::create_test_pipe_instance_default_security;

@@ -79,6 +79,12 @@ impl ProductionLaunchService {
         #[cfg(test)]
         crate::windows_launch::real_browser_tests::mark("custody acquired");
         let holder = profile.holder.clone();
+        if guard_profile(profile.directory()).is_err() {
+            let refusal = BrowserLaunchOutcome::ProfileStorageUnavailable {
+                reason_code: "profile_opened_directory_unavailable",
+            };
+            return Err(self.rollback_before_ready(state, profile, refusal.as_json()));
+        }
         let prepared = profile
             .launch_input(accepted, attempt)
             .and_then(|input| self.prepare_barred(executable, input));
@@ -351,6 +357,14 @@ pub(super) fn new_attempt_id() -> Result<String, Value> {
         let _ = write!(id, "{byte:02x}");
     }
     Ok(id)
+}
+
+/// Before every Windows launch, refuse a profile that a same-user program has
+/// seeded with links, then turn off password saving in it. Both run while the
+/// profile is held and before the launch is prepared.
+fn guard_profile(profile: &std::path::Path) -> Result<(), super::profile_guard::ProfileGuardError> {
+    super::profile_guard::check_profile_reparse_points(profile)?;
+    super::profile_guard::disable_password_saving(profile)
 }
 
 pub(super) fn discovery_refusal(error: DiscoveryError) -> Value {

@@ -976,3 +976,6 @@ pub fn publish_record(
 
 #[cfg(test)]
 mod tests;
+
+mod entries;
+pub use entries::{read_directory_entries, replace_file_no_follow, DirectoryEntryReading};

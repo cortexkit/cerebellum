@@ -13,6 +13,14 @@ pub(super) const INSTALL_UNKNOWN: Definition = Definition {
     severity: Severity::Warning,
     summary: "Couldn't check whether programs running as you can change your Chrome install.",
 };
+/// A protected Chrome is installed for everyone under Program Files, but the
+/// Chrome agents launch is a different file.
+pub(super) const MACHINE_INSTALL_BYPASSED: Definition = Definition {
+    id: "browser.machine_install_bypassed",
+    severity: Severity::Warning,
+    summary: MACHINE_INSTALL_BYPASSED_SUMMARY,
+};
+pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "Your agents use a different Chrome from the one installed for everyone on this computer, so they don't get that install's protection against tampering.";
 pub(super) const TEARDOWN_PENDING: Definition = Definition {
     id: "browser.teardown_pending",
     severity: Severity::Warning,

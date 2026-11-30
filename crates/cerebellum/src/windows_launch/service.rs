@@ -31,6 +31,8 @@ use crate::JournalPersistence;
 pub(crate) mod capture;
 #[path = "live.rs"]
 mod live;
+#[path = "profile_guard.rs"]
+mod profile_guard;
 #[path = "writer.rs"]
 mod writer;
 
@@ -83,7 +85,7 @@ impl ProductionLaunchService {
             pending_profiles: Mutex::default(),
             _test_trace: TestTrace::default(),
             config,
-            roots: DiscoveryRoots::from_environment(),
+            roots: DiscoveryRoots::from_known_folders(),
             environment,
             capture_root,
         };

@@ -7,7 +7,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Programs, SHGetKnownFolderPath,
+    FOLDERID_CommonPrograms, FOLDERID_LocalAppData, FOLDERID_ProgramFiles,
+    FOLDERID_ProgramFilesX86, FOLDERID_Programs, SHGetKnownFolderPath,
 };
 
 const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
@@ -20,9 +21,23 @@ pub fn start_menu_directories() -> [io::Result<PathBuf>; 2] {
     [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(known_folder_path)
 }
 
+/// Read Program Files, Program Files (x86) and the user's local application
+/// data folder, in that order, from the shell's known-folder table. Unlike the
+/// `ProgramFiles` and `LOCALAPPDATA` environment variables, these readings do
+/// not come from the process environment block.
+pub fn program_files_and_local_app_data_directories() -> [io::Result<PathBuf>; 3] {
+    [
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_LocalAppData,
+    ]
+    .map(known_folder_path)
+}
+
 pub(crate) fn known_folder_path(id: &GUID) -> io::Result<PathBuf> {
     // A null token requests the folder for the current user. The default
-    // flags neither create the folder nor skip checking that it exists.
+    // flags neither create the folder nor skip checking that it exists. The
+    // returned CoTaskMem string is owned and freed by TaskString.
     let path = TaskString::read(|out| unsafe { SHGetKnownFolderPath(id, 0, null_mut(), out) })?;
     Ok(PathBuf::from(OsString::from_wide(path.units())))
 }

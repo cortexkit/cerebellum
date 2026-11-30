@@ -8,7 +8,10 @@ pub use packages::{
     package_applications, registered_packages, PackageApplication, RegisteredPackage,
 };
 pub(crate) use shell::known_folder_path;
-pub use shell::{activate_application, read_shortcut, start_menu_directories, ShortcutFields};
+pub use shell::{
+    activate_application, program_files_and_local_app_data_directories, read_shortcut,
+    start_menu_directories, ShortcutFields,
+};
 
 use crate::RetainedProcessHandle;
 use std::io;

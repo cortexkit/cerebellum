@@ -28,8 +28,8 @@ impl Doctor {
         let mut findings = Vec::new();
         if let Some(config) = read_optional(&self.config_path, CONFIG_LIMIT)? {
             if let Some(settings) = BrowserSettings::parse(&config)? {
-                findings.extend(install_finding(
-                    &DiscoveryRoots::from_environment(),
+                findings.extend(install_findings(
+                    &DiscoveryRoots::from_known_folders(),
                     settings.executable_path.as_deref(),
                 ));
             }
@@ -66,13 +66,23 @@ impl BrowserSettings {
     }
 }
 
-fn install_finding(roots: &DiscoveryRoots, explicit: Option<&Path>) -> Option<Finding> {
-    Some(match roots.inspect_writability(explicit) {
-        Ok(InstallWritability::Writable) => manifest::INSTALL_WRITABLE.finding(),
-        Ok(InstallWritability::NotWritable) | Err(DiscoveryError::Exhausted { .. }) => return None,
-        Err(DiscoveryError::ExplicitMissing { .. }) => missing_executable(),
-        Ok(InstallWritability::Unknown) | Err(_) => manifest::INSTALL_UNKNOWN.finding(),
-    })
+fn install_findings(roots: &DiscoveryRoots, explicit: Option<&Path>) -> Vec<Finding> {
+    let inspection = match roots.inspect_writability(explicit) {
+        Ok(inspection) => inspection,
+        Err(DiscoveryError::Exhausted { .. }) => return vec![],
+        Err(DiscoveryError::ExplicitMissing { .. }) => return vec![missing_executable()],
+        Err(_) => return vec![manifest::INSTALL_UNKNOWN.finding()],
+    };
+    let mut findings = Vec::new();
+    match inspection.writability {
+        InstallWritability::Writable => findings.push(manifest::INSTALL_WRITABLE.finding()),
+        InstallWritability::Unknown => findings.push(manifest::INSTALL_UNKNOWN.finding()),
+        InstallWritability::NotWritable => {}
+    }
+    if inspection.machine_install_bypassed {
+        findings.push(manifest::MACHINE_INSTALL_BYPASSED.finding());
+    }
+    findings
 }
 
 fn teardown_findings(home: &Path) -> io::Result<Vec<Finding>> {
@@ -143,6 +153,20 @@ fn unavailable_supervisor_is_not_reported_as_pending() {
     assert_eq!(
         finding.summary(),
         "Couldn't tell whether a Chrome window started for your agents is still in use."
+    );
+    assert!(finding.evidence().is_empty());
+    assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
+}
+
+#[cfg(test)]
+#[test]
+fn bypassed_machine_install_is_a_warning_with_the_reviewed_summary() {
+    let finding = manifest::MACHINE_INSTALL_BYPASSED.finding();
+    assert_eq!(finding.id().as_str(), "browser.machine_install_bypassed");
+    assert_eq!(finding.severity(), cortexkit_doctor::Severity::Warning);
+    assert_eq!(
+        finding.summary(),
+        manifest::MACHINE_INSTALL_BYPASSED_SUMMARY
     );
     assert!(finding.evidence().is_empty());
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);

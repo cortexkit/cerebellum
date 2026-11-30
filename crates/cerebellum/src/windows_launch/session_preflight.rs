@@ -28,7 +28,7 @@ fn require_session<DirectoryId: Eq>(
     }
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 impl WindowsSessionUnavailable {
     fn refusal(self) -> serde_json::Value {
         serde_json::json!({
@@ -39,7 +39,7 @@ impl WindowsSessionUnavailable {
     }
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(super) fn require_current_session(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<(), serde_json::Value> {
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(require_session(signed_in()), Ok(()));
     }
 
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     #[test]
     #[ignore = "requires an interactive Windows runner with a loaded user profile"]
     fn windows_browser_real_hosted_runner_has_a_usable_launch_session() {

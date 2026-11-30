@@ -141,6 +141,7 @@ impl PreparedWindowsLaunch {
                         InstallWritability::NotWritable => Some(false),
                         InstallWritability::Unknown => None,
                     },
+                    machine_install_bypassed: executable.machine_install_bypassed,
                 },
             ),
             pre_spawn_identity_verification: PreSpawnIdentityVerification::Established,
@@ -252,7 +253,10 @@ impl BarredProcessLauncher for WindowsLauncher {
         let attempt = attempt_key()?;
         // The launch pipeline stores the verified image and exact arguments
         // in the journal before allowing process creation.
-        record_committed_install_writability(executable.install_writable_by_user);
+        record_committed_install_writability(
+            executable.install_writable_by_user,
+            executable.machine_install_bypassed,
+        );
         #[cfg(not(test))]
         let spawn_result = spawn.spawn(pipe, attempt);
         #[cfg(test)]

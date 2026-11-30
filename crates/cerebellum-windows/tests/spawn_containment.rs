@@ -228,7 +228,10 @@ fn windows_spawn_last_job_handle_kills_a_member_that_ignores_eof() {
 }
 
 #[test]
-fn windows_spawn_browser_token_can_open_itself_for_sandboxing() {
+// This proves only that a child spawned with the browser token can open its
+// own token with full access, which Chrome's sandbox setup needs. It does not
+// start Chrome or read a renderer's integrity level.
+fn windows_spawned_child_can_open_its_own_token_with_full_access() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new();
     let (spawn, pipe) = f.prepared(Some("probe-broker-token"));
