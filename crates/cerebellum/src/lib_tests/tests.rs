@@ -244,7 +244,7 @@ async fn withheld_actions_are_refused_by_the_adapter_too() {
     assert_eq!(refusal(&[]).await, "tool_disabled");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn folded_management_actions_match_the_management_route_on_the_same_bind() {
     let cases = [
@@ -328,13 +328,17 @@ async fn folded_management_actions_match_the_management_route_on_the_same_bind()
         handle_management_request(management_frame, &tx, &facts, &planes)
             .await
             .unwrap();
-        let flat_reply: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
-        let management_reply: Value =
-            serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
+        let flat_frame = rx.recv().await.unwrap();
+        let management_frame = rx.recv().await.unwrap();
+        let flat_reply: Value = serde_json::from_slice(&flat_frame.body).unwrap();
+        let management_reply: Value = serde_json::from_slice(&management_frame.body).unwrap();
         assert_eq!(flat_reply, management_reply, "{action} diverged");
         if action == "import_login" {
-            assert_eq!(flat_reply["outcome"], "consent_unavailable");
-            assert_eq!(flat_reply["detail"]["reason"], "no_agent_session");
+            let expected = br#"{"detail":{"reason":"no_agent_session","remedy":"call from the agent session that needs the permission; it can raise the card"},"domains_matched":[],"outcome":"consent_unavailable","remedy":"call from the agent session that needs the permission; it can raise the card"}"#;
+            assert_eq!(flat_frame.header.ty, FrameType::Response);
+            assert_eq!(management_frame.header.ty, FrameType::Response);
+            assert_eq!(&flat_frame.body[..], expected);
+            assert_eq!(&management_frame.body[..], expected);
         }
     }
 }
@@ -455,10 +459,10 @@ use subc_protocol::Principal;
 /// property of the desk it runs on.
 struct NothingRunning;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct OneRunning;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl management::TargetResolver for OneRunning {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         TargetResolution::Resolved(cerebellum_computer::platform::ProcessGrant {

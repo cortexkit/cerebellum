@@ -12,7 +12,7 @@ use cerebellum_core::journal::FilesystemJournalStorage;
 use cerebellum_windows::profile_fs::{path_order, HeldRoot, OpenError};
 use cerebellum_windows::spawn::capture_command;
 use cerebellum_windows::writability::InstallFixtureAcl;
-use cortexkit_doctor::{CheckOutput, FixClass};
+use cortexkit_doctor::{CheckOutput, FixClass, Severity};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -23,8 +23,23 @@ use std::process::{Command, Output};
 mod support;
 
 const PRODUCER_ROOT: &str = "CK_TEST_WINDOWS_DOCTOR_PRODUCER_ROOT";
-const WRITABLE: &str = "browser.install_writable";
-const PENDING: &str = "browser.teardown_pending";
+type ExpectedFinding = (&'static str, &'static str);
+const WRITABLE: ExpectedFinding = (
+    "browser.install_writable",
+    "Chrome is installed in a folder that programs running as you can change, so the Chrome your agents use can't be checked for tampering.",
+);
+const UNKNOWN: ExpectedFinding = (
+    "browser.install_writability_unknown",
+    "Couldn't check whether programs running as you can change your Chrome install.",
+);
+const PENDING: ExpectedFinding = (
+    "browser.teardown_pending",
+    "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
+);
+const MISSING: ExpectedFinding = (
+    "browser.executable_missing",
+    "The configured browser program is missing; reinstall Chrome or clear the browser program setting.",
+);
 
 struct Home(PathBuf);
 
@@ -68,18 +83,20 @@ fn doctor(home: &Path, args: &[&str]) -> Output {
     capture_command(&mut command).unwrap()
 }
 
-fn check(home: &Path, expected: &[&str]) {
+fn check(home: &Path, expected: &[ExpectedFinding]) {
     let out = doctor(home, &["check", "--json"]);
     assert!(out.status.success(), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     let checked = CheckOutput::decode(&out.stdout).unwrap();
-    let mut ids = Vec::new();
+    let mut findings = Vec::new();
     for finding in checked.findings() {
         assert_eq!(finding.fix().class(), FixClass::None);
-        ids.push(finding.id().as_str());
+        assert_eq!(finding.severity(), Severity::Warning);
+        assert!(finding.evidence().is_empty());
+        findings.push((finding.id().as_str(), finding.summary()));
     }
-    ids.sort_unstable();
-    assert_eq!(ids, expected);
+    findings.sort_unstable();
+    assert_eq!(findings, expected);
 }
 
 fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -205,12 +222,12 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
         serde_json::to_vec(&serde_json::json!({"browser": {"executable_path": exe}})).unwrap(),
     )
     .unwrap();
-    check(&home.0, &["browser.install_writability_unknown", PENDING]);
+    check(&home.0, &[UNKNOWN, PENDING]);
     assert_eq!(snapshot(&data), before);
     drop((file_acl, directory_acl));
 
     fs::remove_file(&exe).unwrap();
-    check(&home.0, &["browser.executable_missing", PENDING]);
+    check(&home.0, &[MISSING, PENDING]);
     fs::remove_file(&config).unwrap();
     check(&home.0, &[PENDING]);
     assert_eq!(snapshot(&data), before);

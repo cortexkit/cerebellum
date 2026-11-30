@@ -140,5 +140,10 @@ fn unavailable_supervisor_is_not_reported_as_pending() {
     };
     assert_eq!(finding.id().as_str(), "browser.teardown_status_unknown");
     assert_eq!(finding.severity(), cortexkit_doctor::Severity::Info);
+    assert_eq!(
+        finding.summary(),
+        "Couldn't tell whether a Chrome window started for your agents is still in use."
+    );
+    assert!(finding.evidence().is_empty());
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
 }
