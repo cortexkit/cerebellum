@@ -231,10 +231,15 @@ pub(super) fn identity_finding(
     evidence.push(launcher);
     evidence.push(ref_evidence("previous_digest", pin));
     let id = FindingId::new(IDENTITY_CHANGED).expect("fixed doctor id");
-    let fix = Fix::safe(
+    // Risky under doctor/v1: re-pinning widens what Cerebellum trusts, even
+    // though nothing is deleted, and a safe fix may never widen trust.
+    let fix = Fix::risky(
         &id,
         false,
-        vec!["Pin the Chrome program now installed as the agent browser.".to_owned()],
+        vec![
+            "Trusts the Chrome program now installed in place of the one Cerebellum pinned."
+                .to_owned(),
+        ],
         10_000,
     )
     .expect("valid browser re-pin plan");

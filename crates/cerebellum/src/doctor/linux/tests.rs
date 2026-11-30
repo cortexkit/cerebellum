@@ -79,7 +79,7 @@ impl Fixture {
         )
         .unwrap()
         .finding;
-        assert_eq!(finding.fix().class(), FixClass::Safe);
+        assert_eq!(finding.fix().class(), FixClass::Risky);
         finding
     }
 }
