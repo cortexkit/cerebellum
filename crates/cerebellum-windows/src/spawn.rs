@@ -13,14 +13,15 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
@@ -35,6 +36,29 @@ use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletion
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use crate::{DevToolsPipeReader, OverlappedPipe, PreparedDevToolsPipe, RetainedProcessHandle};
+
+pub use windows_sys::Win32::System::Threading::{
+    PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, THREAD_TERMINATE,
+};
+
+mod security;
+
+/// Open a new process handle with the requested Win32 access mask.
+pub fn open_process_with_access(
+    pid: u32,
+    access: u32,
+) -> Result<RetainedProcessHandle, crate::ProcessHandleError> {
+    crate::windows::open_process_handle_with_access(pid, access).map_err(Into::into)
+}
+
+impl RetainedProcessHandle {
+    /// Read the token's integrity level identifier and enabled Administrators bit.
+    pub fn token_integrity_and_administrators(&self) -> io::Result<(u32, bool)> {
+        token::process_readings(self.raw_handle())
+    }
+}
 
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 // From winnt.h; windows-sys does not expose the job message constants.
@@ -168,6 +192,7 @@ pub struct PreparedSpawn {
     directory: Vec<u16>,
     command_line: Vec<u16>,
     arguments: Vec<OsString>,
+    security: Option<(String, String)>,
     environment: LaunchEnvironment,
 }
 
@@ -202,12 +227,19 @@ impl PreparedSpawn {
             directory,
             command_line,
             arguments: arguments.to_vec(),
+            security: None,
             environment,
         })
     }
 
     pub fn command_line(&self) -> &[u16] {
         &self.command_line
+    }
+
+    /// Apply caller-supplied security descriptor text to the process and thread.
+    pub fn with_security(mut self, process: String, thread: String) -> Self {
+        self.security = Some((process, thread));
+        self
     }
 
     pub fn spawn(
@@ -233,10 +265,21 @@ impl PreparedSpawn {
         }
         let job = create_job(attempt).map_err(SpawnError::JobUnavailable)?;
         let token = token::browser_token().map_err(SpawnError::Create)?;
+        let security = self
+            .security
+            .map(|(process, thread)| {
+                Ok::<_, io::Error>((
+                    security::Descriptor::new(&process)?,
+                    security::Descriptor::new(&thread)?,
+                ))
+            })
+            .transpose()
+            .map_err(SpawnError::Create)?;
         let mut command_line = self.command_line;
         command_line.push(0);
         // The pipe transfers ownership of the child ends into this closure.
         // Their destructor runs on every exit, before the mutex is released.
+        let process_security = security.as_ref();
         let result = with_spawn_lock(move || {
             let (child, writer, reader) = pipe.into_parts();
             let handles = child.make_inheritable()?;
@@ -249,22 +292,31 @@ impl PreparedSpawn {
             startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
             startup.lpAttributeList = attributes.as_ptr();
             let mut process = PROCESS_INFORMATION::default();
+            let security_attrs = process_security.map(|(process, thread)| {
+                (
+                    process.non_inheritable_attributes(),
+                    thread.non_inheritable_attributes(),
+                )
+            });
+            let (process_attrs, thread_attrs) = security_attrs
+                .as_ref()
+                .map_or((null(), null()), |(process, thread)| (process, thread));
             let flags = CREATE_SUSPENDED
                 | EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
                 | CREATE_NO_WINDOW;
             // SAFETY: The image and directory are terminated, the command line
             // can be modified, and the environment has its double terminator.
-            // The attribute arrays, token and inheritable handles are all live.
-            // Null process/thread security creates non-inheritable handles.
+            // The descriptors, attribute arrays, token and inheritable handles
+            // are all live. Neither returned handle is inheritable.
             unsafe {
                 let ok = match &token {
                     Some(token) => CreateProcessAsUserW(
                         token.as_raw_handle(),
                         self.image.as_ptr(),
                         command_line.as_mut_ptr(),
-                        null(),
-                        null(),
+                        process_attrs,
+                        thread_attrs,
                         1,
                         flags,
                         self.environment.block.as_ptr().cast(),
@@ -275,8 +327,8 @@ impl PreparedSpawn {
                     None => CreateProcessW(
                         self.image.as_ptr(),
                         command_line.as_mut_ptr(),
-                        null(),
-                        null(),
+                        process_attrs,
+                        thread_attrs,
                         1,
                         flags,
                         self.environment.block.as_ptr().cast(),
@@ -532,9 +584,20 @@ impl DevToolsProcess {
         &self.process
     }
 
+    /// Set the suspended child's primary token default DACL before release.
+    pub fn set_token_default_dacl(&self, descriptor: &str) -> io::Result<()> {
+        if self.thread.is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let descriptor = security::Descriptor::new(descriptor)?;
+        // The token object already exists. This sets the default for future
+        // objects without changing the token object's own DACL.
+        token::set_child_default_dacl(self.process.raw_handle(), descriptor.dacl()?)
+    }
+
     /// Read the root token's integrity RID and whether Administrators is enabled.
     pub fn token_integrity_and_administrators(&self) -> io::Result<(u32, bool)> {
-        token::process_readings(self.process.raw_handle())
+        self.process.token_integrity_and_administrators()
     }
 
     /// Release only after the caller has compared the barred process image to
@@ -593,6 +656,55 @@ impl DevToolsProcess {
         Ok(accounting.ActiveProcesses)
     }
 
+    /// Take a PID snapshot through the retained job handle.
+    pub fn job_process_ids(&self) -> io::Result<Vec<u32>> {
+        const HEADER: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let mut capacity = 32;
+        for _ in 0..8 {
+            let bytes = HEADER + capacity * size_of::<usize>();
+            let mut storage = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
+            let info = storage
+                .as_mut_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            // SAFETY: The job is live and the buffer is aligned and large enough
+            // for the process-list header and `capacity` pointer-sized IDs.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.handle.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    info.cast(),
+                    bytes.try_into().map_err(io::Error::other)?,
+                    null_mut(),
+                )
+            };
+            // SAFETY: The header is in the initialized aligned buffer, even
+            // if the kernel did not fill it.
+            let (assigned, listed) = unsafe {
+                (
+                    (*info).NumberOfAssignedProcesses as usize,
+                    (*info).NumberOfProcessIdsInList as usize,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    return Err(error);
+                }
+                capacity = capacity.saturating_mul(2).max(assigned);
+                continue;
+            }
+            if listed > capacity || assigned != listed {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let start = HEADER / size_of::<usize>();
+            return storage[start..start + listed]
+                .iter()
+                .map(|&pid| u32::try_from(pid).map_err(io::Error::other))
+                .collect();
+        }
+        Err(io::Error::from_raw_os_error(ERROR_MORE_DATA as i32))
+    }
+
     /// Wait for a notification from this attempt. Job messages are hints;
     /// query the accounting information even if a packet is missing.
     pub fn next_job_message(&self, timeout_ms: u32) -> io::Result<Option<u32>> {
@@ -635,17 +747,17 @@ mod token {
     };
     use std::mem::offset_of;
     use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ,
+        ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, LUID,
     };
     use windows_sys::Win32::Security::{
         AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetLengthSid,
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
-        SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid, ACCESS_ALLOWED_ACE, ACL,
-        ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
-        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-        WELL_KNOWN_SID_TYPE,
+        SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenStatistics,
+        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
+        SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+        TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TOKEN_STATISTICS, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     };
     use windows_sys::Win32::System::SystemServices::{
         SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_ENABLED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID,
@@ -711,7 +823,7 @@ mod token {
                 size_of::<TOKEN_MANDATORY_LABEL>() as u32 + label.sid.len,
             ))?;
         }
-        set_broker_default_dacl(&restricted)?;
+        set_token_object_bootstrap_dacl(&restricted)?;
         let (integrity, enabled) = readings(&restricted, administrators.as_ptr())?;
         if integrity != SECURITY_MANDATORY_MEDIUM_RID as u32 || enabled {
             return Err(io::Error::other(
@@ -721,7 +833,7 @@ mod token {
         Ok(Some(restricted))
     }
 
-    fn set_broker_default_dacl(restricted: &OwnedHandle) -> io::Result<()> {
+    fn set_token_object_bootstrap_dacl(restricted: &OwnedHandle) -> io::Result<()> {
         // Windows uses TokenDefaultDacl for the new process's token object,
         // not the descriptor of the token passed to CreateProcessAsUserW.
         // Chromium needs to reopen its own token to create sandbox tokens.
@@ -763,15 +875,45 @@ mod token {
                 for (sid, rights) in entries {
                     bool_result(AddAccessAllowedAce(acl, ACL_REVISION, rights, sid))?;
                 }
-                let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
-                bool_result(SetTokenInformation(
-                    restricted.as_raw_handle(),
-                    TokenDefaultDacl,
-                    (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
-                    size_of::<TOKEN_DEFAULT_DACL>() as u32,
-                ))
+                set_default_dacl(restricted, acl)
             }
         })?
+    }
+
+    pub(super) fn set_child_default_dacl(process: HANDLE, acl: *mut ACL) -> io::Result<()> {
+        let child = open_token(process, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
+        // SAFETY: GetCurrentProcess returns a live pseudo-handle.
+        let parent = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+        let child_id = token_id(&child)?;
+        let parent_id = token_id(&parent)?;
+        if (child_id.HighPart, child_id.LowPart) == (parent_id.HighPart, parent_id.LowPart) {
+            return Err(io::Error::other(
+                "child and supervisor share a primary token",
+            ));
+        }
+        set_default_dacl(&child, acl)
+    }
+
+    fn token_id(token: &OwnedHandle) -> io::Result<LUID> {
+        let (statistics, bytes) = token_information(token, TokenStatistics)?;
+        if bytes < size_of::<TOKEN_STATISTICS>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: The pointer-aligned buffer contains the checked statistics header.
+        Ok(unsafe { (*statistics.as_ptr().cast::<TOKEN_STATISTICS>()).TokenId })
+    }
+
+    fn set_default_dacl(token: &OwnedHandle, acl: *mut ACL) -> io::Result<()> {
+        let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+        // SAFETY: The ACL and the token are live. Windows copies the ACL.
+        unsafe {
+            bool_result(SetTokenInformation(
+                token.as_raw_handle(),
+                TokenDefaultDacl,
+                (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                size_of::<TOKEN_DEFAULT_DACL>() as u32,
+            ))
+        }
     }
 
     #[repr(C)]

@@ -306,7 +306,10 @@ fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
 
 #[test]
 fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
-    use crate::browser_launch::{VerifiedLaunchVector, WindowsRecoveryBasis};
+    use crate::browser_launch::{
+        ExecutableIdentityCheckpoints, LaunchGenerationRecord, VerifiedLaunchVector,
+        WindowsRecoveryBasis,
+    };
     use crate::browser_launch_service::STARTUP_RECOVERIES;
     use crate::profile_custody::{
         FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyAcquisition,
@@ -336,7 +339,18 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
         )
         .unwrap()
     };
-    let mut record = |generation, name: &str| {
+    let (_helper, helper_pid) = teardown::start_helper(&home.0, "orphan-control");
+    let helper = cerebellum_windows::retain_process_handle_for_image(helper_pid).unwrap();
+    let ProcessStartTime::Started(helper_ticks) = helper.creation_time() else {
+        panic!("the helper generation must be readable");
+    };
+    let helper_image =
+        cerebellum_windows::identity::read_process_image_identity(helper.as_handle())
+            .expect("the helper image must be readable");
+    let mut wrong_file_id = helper_image.file_id();
+    wrong_file_id[0] ^= 1;
+
+    let mut record = |generation, name: &str, process_generation| {
         let mut owner = owner(generation);
         let key = ProfileCustodyKey::durable(name);
         let holder = owner.mint_holder().unwrap();
@@ -372,8 +386,8 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
                     publisher: "Google LLC".into(),
                     root_certificate_sha256: [1; 32],
                     image_sha256: [2; 32],
-                    volume_serial_number: 3,
-                    file_id: [4; 16],
+                    volume_serial_number: helper_image.volume_serial_number(),
+                    file_id: wrong_file_id,
                     revocation_checked: true,
                     token_elevated: false,
                     skipped_candidates: Vec::new(),
@@ -383,12 +397,49 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
             launch_vector: vector,
             supervisor_generation: Some(generation),
         };
-        let sequence = journal.record_intent(&intent).unwrap().sequence();
+        let mut handle = journal.record_intent(&intent).unwrap();
+        if let Some(process_generation) = process_generation {
+            let generation = LaunchGenerationRecord {
+                intent,
+                process_generation,
+            };
+            let claim = ExecutableIdentityClaim::WindowsImage {
+                publisher: "Google LLC".into(),
+                image_sha256: [2; 32],
+                volume_serial_number: helper_image.volume_serial_number(),
+                file_id: wrong_file_id,
+            };
+            journal.record_generation(&mut handle, &generation).unwrap();
+            journal
+                .commit_attestation(
+                    &mut handle,
+                    &LaunchAttestationRecord {
+                        generation,
+                        observed_executable_identity: claim.clone(),
+                        executable_identity_chain: ExecutableIdentityChain::NoWalkPerformed {
+                            attestation: ExecutableIdentityRecord { claim, path: None },
+                        },
+                        executable_identity_checkpoints:
+                            ExecutableIdentityCheckpoints::BeforeSpawnAndAfterExec,
+                    },
+                )
+                .unwrap();
+        }
+        let sequence = handle.sequence();
         (sequence, claim)
     };
-    let (dead_attempt, dead_claim) = record(dead, "dead");
-    let (live_attempt, live_claim) = record(current, "live");
+    let (dead_attempt, dead_claim) = record(dead, "dead", None);
+    let (live_attempt, live_claim) = record(current, "live", None);
+    let (mismatch_attempt, mismatch_claim) = record(
+        dead,
+        "image-mismatch",
+        Some(BrowserProcessGeneration::from_windows_filetime(
+            helper_pid,
+            helper_ticks,
+        )),
+    );
     let before = journal.read_attempt(live_attempt).unwrap();
+    let mismatch_before = journal.read_attempt(mismatch_attempt).unwrap();
     drop(journal);
     let count = STARTUP_RECOVERIES.with(std::cell::Cell::get);
     let (planes, service) = Planes::with_windows_browser_test_root(
@@ -400,10 +451,18 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
     )
     .unwrap();
     assert_eq!(STARTUP_RECOVERIES.with(std::cell::Cell::get), count + 1);
-    let [pending] = service.pending_recovery() else {
-        panic!("only the live reservation should be pending")
-    };
-    assert_eq!(pending.holder_id, live_claim.holder_id().as_str());
+    assert!(
+        !helper.exit_signaled().unwrap(),
+        "recovery killed a process with a mismatched image"
+    );
+    let pending = service.pending_recovery();
+    assert_eq!(pending.len(), 2);
+    assert!(pending
+        .iter()
+        .any(|intent| intent.holder_id == live_claim.holder_id().as_str()));
+    assert!(pending
+        .iter()
+        .any(|intent| intent.holder_id == mismatch_claim.holder_id().as_str()));
     let journal = DurableLaunchJournal::open(
         launch_journal_config(),
         FilesystemJournalStorage::new(journal_path),
@@ -414,6 +473,10 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
         .unwrap()
         .is_none());
     assert_eq!(journal.read_attempt(live_attempt).unwrap(), before);
+    assert_eq!(
+        journal.read_attempt(mismatch_attempt).unwrap(),
+        mismatch_before
+    );
     let recovered = journal.read_attempt(dead_attempt).unwrap();
     let proof = recovered
         .attachment_slots
@@ -428,5 +491,6 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
     let owner = owner(current);
     assert!(owner.verify_exact_holder(&dead_claim).is_err());
     owner.verify_exact_holder(&live_claim).unwrap();
+    owner.verify_exact_holder(&mismatch_claim).unwrap();
     assert!(planes.launch_service.is_some());
 }

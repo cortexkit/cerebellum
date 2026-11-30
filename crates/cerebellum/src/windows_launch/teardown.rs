@@ -157,6 +157,8 @@ impl LiveProcess {
         let readiness = ready.pipe.readiness();
         let process = Arc::new(ready.process.process);
         #[cfg(test)]
+        super::real_browser_tests::observe_live_process(&process);
+        #[cfg(test)]
         let timeout_fixture = test_hooks::LIVE_TIMEOUT_FIXTURE.take().inspect(|fixture| {
             fixture.retain_job(Arc::clone(&process));
         });

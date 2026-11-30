@@ -116,6 +116,12 @@ jobs:
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
             throw 'Native Chrome is required even before real-browser cases are added'
           }
+          $cargoWorkspace = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CK_WINDOWS_CEREBELLUM_FIXTURE = Join-Path $cargoWorkspace.target_directory 'debug\ck-cerebellum.exe'
+          if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_CEREBELLUM_FIXTURE -PathType Leaf)) {
+            throw 'The bound workspace tests must build the production ck-cerebellum.exe'
+          }
           $prefixes = @{ real = 'windows_browser_real_'; headful = 'windows_browser_headful_' }
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {

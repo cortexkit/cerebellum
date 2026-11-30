@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 const BRIDGE_PROCESS_TEST: &str = "cerebellum/src/user_browser_bridge/linux/tests/process.rs";
 const WINDOWS_LAUNCH_TEST: &str =
     "cerebellum/src/computer_capability/windows_app_state_tests/launch.rs";
+const WINDOWS_PROCESS_SECURITY_TEST: &str =
+    "cerebellum/src/windows_launch/real_browser_tests/process_security.rs";
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
 const X11_DECODER_SPAWN: &str = r#"
@@ -102,6 +104,10 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
         // Offline CLI inspection launches the module fixture, never a browser.
         || (path == "cerebellum/tests/manifest_flag.rs"
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum-manifest"]))
+        // The ACL proof starts the CI-built module; its registration pipe never
+        // acknowledges HELLO, so the browser service is not started.
+        || (path == WINDOWS_PROCESS_SECURITY_TEST && name == "binary"
+            && expression.starts_with(&["stage_production_binary", "(", "exe", ")", "?", ";"]))
         // `ck-cerebellum doctor` reads files and prints a document; it never
         // launches a browser.
         || (matches!(path, "cerebellum/tests/doctor.rs" | "cerebellum/tests/doctor_windows.rs")
@@ -768,6 +774,21 @@ fn only_the_reviewed_windows_unrelated_fixture_spawn_is_allowed() {
         assert_ne!(source, planted, "control did not mutate {old}");
         assert_eq!(violations(path, &planted).len(), 1, "missed {new}");
     }
+}
+
+#[test]
+fn only_the_staged_windows_module_is_allowed_for_the_process_security_proof() {
+    let source = r#"
+        let binary = stage_production_binary(exe)?;
+        let command = Command::new(&binary);
+    "#;
+    assert!(violations(WINDOWS_PROCESS_SECURITY_TEST, source).is_empty());
+    assert_eq!(violations("cerebellum/tests/other.rs", source).len(), 1);
+    let unrelated = source.replace("stage_production_binary(exe)?", "chrome");
+    assert_eq!(
+        violations(WINDOWS_PROCESS_SECURITY_TEST, &unrelated).len(),
+        1
+    );
 }
 
 #[test]

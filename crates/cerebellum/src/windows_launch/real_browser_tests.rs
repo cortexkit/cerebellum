@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use cerebellum_core::{
@@ -37,6 +37,7 @@ pub(crate) use startup_diagnostics::{
 pub(crate) struct LaunchTrace {
     pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
     root_token: Mutex<Option<(u32, bool)>>,
+    live_process: Mutex<Weak<DevToolsProcess>>,
     startup: startup_diagnostics::StartupDiagnostics,
 }
 
@@ -71,6 +72,12 @@ pub(crate) fn observe_root(process: &DevToolsProcess) {
         *trace.root_token.lock().unwrap() = process.token_integrity_and_administrators().ok();
     }
     startup_diagnostics::observe_root(process);
+}
+
+pub(crate) fn observe_live_process(process: &Arc<DevToolsProcess>) {
+    if let Some(trace) = current_trace() {
+        *trace.live_process.lock().unwrap() = Arc::downgrade(process);
+    }
 }
 
 struct TestHome(PathBuf);
@@ -129,6 +136,7 @@ mod capture_tests;
 #[path = "fill.rs"]
 mod fill;
 mod present_tests;
+mod process_security;
 
 struct BrowserFixture {
     planes: Planes,

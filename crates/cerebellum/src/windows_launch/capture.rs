@@ -16,7 +16,7 @@ use crate::{
     browser::Tracker,
     browser_launch::{
         AuthorizedLaunchIntent, BrowserProcessGeneration, BrowserProcessLiveness,
-        OrphanBrowserProcessControl, OrphanProfileCustodyFailure,
+        OrphanProfileCustodyFailure,
     },
     browser_launch_shared::stamped_context,
     browser_session::{
@@ -32,7 +32,7 @@ use crate::{
     profile_custody::{GenerationObservation, ProfileCustodyKey, SupervisorGeneration},
     windows_launch::{
         data_root,
-        recovery::{canonical_profile_path, CustodyLocks},
+        recovery::{canonical_profile_path, CustodyLocks, WindowsOrphanProcessControl},
         teardown::LiveProcess,
     },
     Value,
@@ -216,7 +216,7 @@ pub(super) fn recover_process(
     root: Option<&Path>,
     intent: &AuthorizedLaunchIntent,
     generation: BrowserProcessGeneration,
-    control: &mut impl OrphanBrowserProcessControl,
+    control: &WindowsOrphanProcessControl,
 ) -> bool {
     match control.observe_generation(generation) {
         GenerationObservation::Absent => return true,
@@ -233,7 +233,11 @@ pub(super) fn recover_process(
             &intent.holder_id,
             target.supervisor,
             &target.directory,
-            || control.terminate_and_reap(generation).is_ok(),
+            || {
+                control
+                    .terminate_and_reap(&intent.verified_executable_identity, generation)
+                    .is_ok()
+            },
         )
         .unwrap_or(false)
 }

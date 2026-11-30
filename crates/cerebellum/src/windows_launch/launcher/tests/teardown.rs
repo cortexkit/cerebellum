@@ -523,7 +523,7 @@ fn windows_parent_death_helper() {
     }
 }
 
-struct KillHelper(std::process::Child);
+pub(super) struct KillHelper(std::process::Child);
 impl Drop for KillHelper {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -531,7 +531,7 @@ impl Drop for KillHelper {
     }
 }
 
-fn start_helper(home: &Path, cut: &str) -> (KillHelper, u32) {
+pub(super) fn start_helper(home: &Path, cut: &str) -> (KillHelper, u32) {
     let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
     // A child test harness must not interrupt the parent's libtest result line.
     let log_path = home.join("helper.log");
@@ -567,7 +567,6 @@ fn start_helper(home: &Path, cut: &str) -> (KillHelper, u32) {
 
 #[test]
 fn windows_orphan_termination_leaves_a_different_generation_alive() {
-    use crate::browser_launch::OrphanBrowserProcessControl;
     use crate::windows_launch::recovery::WindowsOrphanProcessControl;
 
     let home = TestHome::new();
@@ -576,20 +575,43 @@ fn windows_orphan_termination_leaves_a_different_generation_alive() {
     let ProcessStartTime::Started(ticks) = observed.creation_time() else {
         panic!("fixture generation could not be read");
     };
-    let mut control = WindowsOrphanProcessControl {
+    let control = WindowsOrphanProcessControl {
         reap_deadline: WAIT,
     };
+    let expected = orphan_fixture_identity(&observed);
     control
-        .terminate_and_reap(BrowserProcessGeneration::from_windows_filetime(
-            pid,
-            ticks + 1,
-        ))
+        .terminate_and_reap(
+            &VerifiedExecutableIdentity::WindowsImage(expected.clone()),
+            BrowserProcessGeneration::from_windows_filetime(pid, ticks + 1),
+        )
         .unwrap();
     assert!(!observed.exit_signaled().unwrap());
     control
-        .terminate_and_reap(BrowserProcessGeneration::from_windows_filetime(pid, ticks))
+        .terminate_and_reap(
+            &VerifiedExecutableIdentity::WindowsImage(expected),
+            BrowserProcessGeneration::from_windows_filetime(pid, ticks),
+        )
         .unwrap();
     assert!(observed.exit_signaled().unwrap());
+}
+
+fn orphan_fixture_identity(
+    process: &cerebellum_windows::RetainedProcessHandle,
+) -> WindowsVerifiedExecutable {
+    let image = cerebellum_windows::identity::read_process_image_identity(process.as_handle())
+        .expect("read helper image from its retained process handle");
+    WindowsVerifiedExecutable {
+        canonical_image_path: PathBuf::from(r"\\?\C:\fixture\chrome.exe"),
+        publisher: "Google LLC".into(),
+        root_certificate_sha256: [1; 32],
+        image_sha256: [2; 32],
+        volume_serial_number: image.volume_serial_number(),
+        file_id: image.file_id(),
+        revocation_checked: true,
+        token_elevated: false,
+        skipped_candidates: Vec::new(),
+        install_writable_by_user: Some(false),
+    }
 }
 
 #[test]
