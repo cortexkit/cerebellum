@@ -27,13 +27,15 @@ impl Drop for Scratch {
 }
 
 fn open_root(path: &Path, create: bool) -> Result<HeldRoot, OpenError> {
-    HeldRoot::open(path, create, |requested, observed| {
-        if same_path(requested, observed) || same_path(&read_long_path(requested)?, observed) {
-            Ok(())
-        } else {
-            Err(OpenError::Unstable)
-        }
-    })
+    HeldRoot::open(path, create, require_matching_path)
+}
+
+fn require_matching_path(requested: &str, observed: &str) -> Result<(), OpenError> {
+    if same_path(requested, observed) || same_path(&read_long_path(requested)?, observed) {
+        Ok(())
+    } else {
+        Err(OpenError::Unstable)
+    }
 }
 
 #[test]
@@ -251,6 +253,13 @@ fn windows_profile_opens_a_short_name_root() {
     }
     let held = open_root(&short, false).expect("open the existing directory by its short name");
     assert_eq!(held.path(), fs::canonicalize(&path).unwrap());
+    let security_root = HeldRoot::open_for_security_read(&short, false, require_matching_path)
+        .expect("open the short-name directory with READ_CONTROL");
+    assert_eq!(security_root.path(), held.path());
+    assert_eq!(
+        security_root.owner_and_dacl().unwrap(),
+        security_text(&path).trim_end_matches('\0')
+    );
     let held = open_root(&short.join("new").join("browser"), true)
         .expect("create a directory below a short-name ancestor");
     assert_eq!(

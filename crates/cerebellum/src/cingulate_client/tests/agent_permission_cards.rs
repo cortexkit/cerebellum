@@ -164,15 +164,38 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
             }
         }
         let bytes = format!("{}\n", serde_json::to_string_pretty(&card.params).unwrap());
-        if write {
-            std::fs::write(dir.join(&name), &bytes).unwrap();
+        let shared_path = dir.join(&name);
+        let windows_capture = uses_windows_capture_golden(card.kind);
+        let windows_head = dir.join("head-login-capture-windows-release.json");
+        let is_head_capture = name == "head-login-capture.json";
+        if write && !windows_capture {
+            std::fs::write(&shared_path, &bytes).unwrap();
+        } else if write && is_head_capture {
+            std::fs::write(&windows_head, &bytes).unwrap();
         }
-        assert_eq!(
-            std::fs::read_to_string(dir.join(&name)).unwrap(),
-            bytes,
-            "{name}"
-        );
-        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
+        let shared = std::fs::read_to_string(shared_path).unwrap();
+        let expected = if windows_capture {
+            let windows = std::fs::read_to_string(&windows_head).unwrap();
+            if is_head_capture {
+                windows
+            } else {
+                // The worker and single-use exports share the Browser fact,
+                // but every other field is still pinned by their original files.
+                let mut params: Value = serde_json::from_str(&shared).unwrap();
+                let windows: Value = serde_json::from_str(&windows).unwrap();
+                assert_eq!(params["facts"][1]["label"], "Browser");
+                assert_eq!(windows["facts"][1]["label"], "Browser");
+                params["facts"][1]["value"] = windows["facts"][1]["value"].clone();
+                format!("{}\n", serde_json::to_string_pretty(&params).unwrap())
+            }
+        } else {
+            shared.clone()
+        };
+        assert_eq!(expected, bytes, "{name}");
+        sums.push_str(&format!(
+            "{:x}  {name}\n",
+            Sha256::digest(shared.as_bytes())
+        ));
     }
     if write {
         std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();

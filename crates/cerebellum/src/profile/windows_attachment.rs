@@ -12,6 +12,23 @@ const TAG: &str = "windows-launch-v1";
 
 #[cfg(feature = "windows-browser-release")]
 impl super::HeldManagedRoot {
+    pub(crate) fn open_windows_for_security_read(
+        path: &Path,
+        create_missing: bool,
+    ) -> Result<Self, super::RootError> {
+        let native = super::windows_fs::HeldRoot::open_for_security_read(
+            path,
+            create_missing,
+            super::require_windows_root_path,
+        )?;
+        let identity = native.read_identity()?;
+        Ok(Self {
+            path: native.path().to_owned(),
+            native,
+            identity,
+        })
+    }
+
     pub(crate) fn windows_owner_and_dacl(&self) -> std::io::Result<String> {
         self.native.owner_and_dacl()
     }

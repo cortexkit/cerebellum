@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_core::{identity::AcceptedBindFacts, private_fs};
+use cerebellum_core::identity::AcceptedBindFacts;
 use cerebellum_windows::profile_fs::private_directory_descriptor;
 
 use crate::{
@@ -71,11 +71,23 @@ pub(super) fn open_lifecycle(root: &Path) -> io::Result<ProfileLifecycle> {
 }
 
 fn checked_root(root: &Path) -> io::Result<HeldManagedRoot> {
-    let held = HeldManagedRoot::open_windows(root, false).map_err(|error| match error {
-        RootError::Io(error) => error,
-        _ => io::Error::new(io::ErrorKind::PermissionDenied, error),
+    open_checked_root(root, false)
+}
+
+fn open_checked_root(root: &Path, create_missing: bool) -> io::Result<HeldManagedRoot> {
+    let held =
+        HeldManagedRoot::open_windows_for_security_read(root, create_missing).map_err(|error| {
+            match error {
+                RootError::Io(error) => error,
+                _ => io::Error::new(io::ErrorKind::PermissionDenied, error),
+            }
+        })?;
+    let actual = held.windows_owner_and_dacl().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read the owner and access list: {error}"),
+        )
     })?;
-    let actual = held.windows_owner_and_dacl()?;
     let expected = private_directory_descriptor()?;
     if descriptor_parts(&actual) != descriptor_parts(&expected) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -104,21 +116,23 @@ impl CaptureFs for WindowsCaptureFs {
     }
 
     fn prepare_root(&self, root: &Path) -> io::Result<()> {
+        fn at(stage: &str, error: io::Error) -> io::Error {
+            io::Error::new(error.kind(), format!("{stage}: {error}"))
+        }
         let temp = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let _temp = HeldManagedRoot::open_windows(temp, false).map_err(io::Error::other)?;
-        match private_fs::create_dir(root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        let held = checked_root(root)?;
+        let temp = HeldManagedRoot::open_windows(temp, false)
+            .map_err(|error| at("open the temporary parent", io::Error::other(error)))?;
+        let root = temp
+            .canonical_path()
+            .join(root.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        // The temporary parent is already pinned. The handle-relative creator
+        // gives a missing leaf the required owner and SYSTEM access list at
+        // creation, without changing the access list of an existing directory.
+        let held = open_checked_root(&root, true)
+            .map_err(|error| at("prepare the private capture root", error))?;
         let profiles = held.canonical_path().join("profiles");
-        match private_fs::create_dir(&profiles) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        checked_root(&profiles)?;
+        open_checked_root(&profiles, true)
+            .map_err(|error| at("prepare the private profiles directory", error))?;
         Ok(())
     }
 
@@ -493,8 +507,25 @@ mod tests {
             "an existing root needs an explicit protected DACL"
         );
         fs::remove_dir(&root).unwrap();
-        WindowsCaptureFs.prepare_root(&root).unwrap();
-        assert!(open_lifecycle(&root).is_ok());
+        let canonical_root = fs::canonicalize(&temp)
+            .unwrap()
+            .join(crate::login_capture::CAPTURE_ROOT_NAME);
+        cerebellum_core::private_fs::create_dir(&canonical_root)
+            .expect("create a protected user-only fixture without a SYSTEM entry");
+        assert!(
+            WindowsCaptureFs.prepare_root(&root).is_err(),
+            "a protected access list without the SYSTEM entry is not the capture access list"
+        );
+        fs::remove_dir(&root).unwrap();
+        WindowsCaptureFs
+            .prepare_root(&root)
+            .expect("create and validate the protected capture layout");
+        let lifecycle = open_lifecycle(&root).expect("open the protected capture registry");
+        assert_eq!(
+            lifecycle.registry().root().canonical_path(),
+            fs::canonicalize(&root).unwrap()
+        );
+        drop(lifecycle);
         let profiles = root.join("profiles");
         fs::remove_dir(&profiles).unwrap();
         fs::create_dir(&profiles).unwrap();
