@@ -54,6 +54,9 @@ pub mod browser_launch_service;
 ))]
 #[path = "browser_launch_service/shared.rs"]
 mod browser_launch_shared;
+#[cfg(any(test, all(windows, feature = "windows-browser-release")))]
+#[path = "windows_launch/session_preflight.rs"]
+mod windows_session_preflight;
 #[cfg(windows)]
 pub mod windows_launch {
     pub mod data_root;

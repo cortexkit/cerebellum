@@ -20,6 +20,8 @@ mod accessibility;
 #[cfg(windows)]
 mod browser_image;
 #[cfg(windows)]
+mod browser_session_facts;
+#[cfg(windows)]
 mod capture_facts;
 #[cfg(windows)]
 mod devtools_pipe;
@@ -94,6 +96,11 @@ pub use browser_image::{
     read_product_names, read_program_files_directory, read_system_directory, AuthenticodeReading,
     ImageReadError, MicrosoftRootReading, OpenedMachineDirectory, OpenedProcessImage,
     ProgramFilesDirectory, SignatureReading, SignerSubject,
+};
+#[cfg(windows)]
+pub use browser_session_facts::{
+    current_local_app_data_path, current_process_session_connection, SessionConnection,
+    SESSION_STATE_ACTIVE,
 };
 #[cfg(windows)]
 pub use capture_facts::{
