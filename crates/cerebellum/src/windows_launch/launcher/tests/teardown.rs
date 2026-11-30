@@ -612,6 +612,7 @@ fn orphan_fixture_identity(
         token_elevated: false,
         skipped_candidates: Vec::new(),
         install_writable_by_user: Some(false),
+        machine_install_bypassed: false,
     }
 }
 

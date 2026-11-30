@@ -97,6 +97,11 @@ mod consent_card;
 pub mod consent_drain;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
+// The doctor library is a plain Windows dependency so that the review key, an
+// environment variable read by build.rs, can switch the Windows doctor on
+// without a Cargo feature. Builds without the key compile no doctor code.
+#[cfg(all(windows, not(windows_agent_browser_reviewed)))]
+use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
 mod channel_route;
 #[cfg(all(test, unix))]
