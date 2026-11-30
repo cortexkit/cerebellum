@@ -18,7 +18,7 @@ the daemon before a granting choice can be offered.
 | `head-website-public-in-advance.json` | `worker-website-public-in-advance.json` | Public site and all-sites choices, asked ahead |
 | `head-user-browser-site.json` | `worker-user-browser-site.json` | Person's Chrome, sign-in site only |
 | `head-user-browser-public.json` | `worker-user-browser-public.json` | Person's Chrome, public site only |
-| `head-user-browser-ordinary.json` | `worker-user-browser-ordinary.json` | Person's Chrome, read request granting reading, clicking and typing |
+| `head-user-browser-ordinary.json` | `worker-user-browser-ordinary.json` | Person's Chrome, read request granting ordinary use through reversible changes |
 | `head-login-import.json` | `worker-login-import.json` | Login import, no capability marker |
 | `head-login-capture.json` | `worker-login-capture.json` | Login capture, no capability marker |
 | `head-login-import-single-use.json` | `worker-login-import-single-use.json` | Login import, single-use feature |

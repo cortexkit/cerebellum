@@ -989,6 +989,7 @@ pub(crate) fn site_question_with_choices(
     use crate::consent_card::*;
     let tier = site_grant_tier(tier);
     let hazard_names: Vec<&str> = hazards.iter().map(|hazard| hazard.as_str()).collect();
+    let hazard_detail = site_hazard_detail(hazards);
     let mut facts = vec![
         Fact::new("Browser", "Your own Chrome, signed in as you"),
         Fact::new("Site", origin),
@@ -1033,8 +1034,8 @@ pub(crate) fn site_question_with_choices(
                 ],
                 Severity::new(tier, false, false),
             );
-            if tier == authorization::COMPOSE && hazards.is_empty() {
-                option.with_detail("Covers reading, clicking and typing on this site; submitting forms and credential or financial actions still need approval.")
+            if let Some(detail) = &hazard_detail {
+                option.with_detail(detail)
             } else {
                 option
             }
@@ -1063,6 +1064,27 @@ pub(crate) fn site_question_with_choices(
     .render()
 }
 
+fn site_hazard_detail(hazards: &BTreeSet<HazardClass>) -> Option<String> {
+    let sensitive_forms = match (
+        hazards.contains(&HazardClass::CredentialFormSubmit),
+        hazards.contains(&HazardClass::FinancialFormSubmit),
+    ) {
+        (true, true) => Some("sign-in and payment forms"),
+        (true, false) => Some("sign-in forms"),
+        (false, true) => Some("payment forms"),
+        (false, false) => None,
+    };
+    let unverified_forms = hazards
+        .contains(&HazardClass::UnverifiedFormContents)
+        .then_some("forms it can't fully check");
+    let forms = [sensitive_forms, unverified_forms]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    (!forms.is_empty())
+        .then(|| format!("Up to filling in forms, including {}.", forms.join(" and ")))
+}
+
 fn site_hazard_words(hazard: &str) -> &'static str {
     match hazard {
         "credential_form_submit" => "submitting sign-in forms",
@@ -1072,10 +1094,10 @@ fn site_hazard_words(hazard: &str) -> &'static str {
     }
 }
 
-/// A durable site answer covers reading, clicking and typing even when a read
-/// raised the card. More consequential actions still need a higher ceiling.
+/// Both site answers cover reversible changes even when a read raised the
+/// card. Lasting changes need a higher ceiling; hazards are granted separately.
 fn site_grant_tier(tier: u8) -> u8 {
-    tier.max(authorization::COMPOSE)
+    tier.max(authorization::MUTATE_REVERSIBLE)
 }
 
 /// The refusal when the site card ended without an answer, or could not be
@@ -1960,6 +1982,22 @@ struct InvocationGrant {
     once: bool,
 }
 
+fn site_demand_hazards(
+    severity: Severity,
+    mut hazards: BTreeSet<HazardClass>,
+) -> BTreeSet<HazardClass> {
+    // A declaration or a sensitive target can raise severity even without a
+    // classified form submit. A site answer stores hazards and derives its
+    // flags from them, so disclose those risks before asking for the answer.
+    if severity.credential {
+        hazards.insert(HazardClass::CredentialFormSubmit);
+    }
+    if severity.financial {
+        hazards.insert(HazardClass::FinancialFormSubmit);
+    }
+    hazards
+}
+
 impl InvocationGrant {
     fn covers(&self, origin: &str, severity: Severity, hazards: &BTreeSet<HazardClass>) -> bool {
         if self
@@ -2007,9 +2045,10 @@ impl Context<'_> {
         hazards: &BTreeSet<HazardClass>,
         once: Option<&InvocationGrant>,
     ) -> bool {
+        let hazards = site_demand_hazards(severity, hazards.clone());
         if let Some(grant) = once {
             if grant.authorizing_row.is_some() {
-                return grant.covers(origin, severity, hazards);
+                return grant.covers(origin, severity, &hazards);
             }
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
@@ -2021,7 +2060,7 @@ impl Context<'_> {
                             target: crate::agent_grants::BrowserTarget::UserBrowser,
                             origin: origin.into(),
                             severity,
-                            hazards: hazards.clone(),
+                            hazards,
                         },
                     )
                 })
@@ -2030,11 +2069,11 @@ impl Context<'_> {
                     true
                 });
         }
-        once.is_some_and(|grant| grant.covers(origin, severity, hazards))
+        once.is_some_and(|grant| grant.covers(origin, severity, &hazards))
             || (!crate::permission_scope::is_worker(self.facts)
                 && self
                     .target()
-                    .covers(self.agent(), origin, severity, hazards))
+                    .covers(self.agent(), origin, severity, &hazards))
     }
 
     async fn authorize(
@@ -2047,7 +2086,7 @@ impl Context<'_> {
             authorizing_row: None,
             origin: origin.into(),
             severity,
-            hazards,
+            hazards: site_demand_hazards(severity, hazards),
             once: false,
         };
         if severity.tier > 4 {

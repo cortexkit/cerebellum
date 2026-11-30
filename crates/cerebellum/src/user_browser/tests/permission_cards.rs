@@ -11,6 +11,68 @@ fn ask(tier: u8, hazards: Value, origin: &str) -> Value {
     json!({"browser":"user","action":"open_grant","origins":[origin],"hazards":hazards,"severity_tier":tier})
 }
 
+#[test]
+fn site_card_uses_plain_capability_and_hazard_words() {
+    const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
+    let hazards = BTreeSet::from(HazardClass::ALL);
+    for (tier, expected) in [
+        (authorization::COMPOSE, REVERSIBLE),
+        (authorization::MUTATE_REVERSIBLE, REVERSIBLE),
+        (authorization::MUTATE_DURABLE, "It can open and read pages there and click ordinary buttons and links. It can also submit forms that make lasting changes, such as posting, saving or sending something"),
+    ] {
+        let card = site_question("https://example.com", tier, &hazards, true);
+        let facts = card["params"]["facts"].as_array().unwrap();
+        assert_eq!(facts[0], json!({"label":"Browser", "value":"Your own Chrome, signed in as you"}));
+        assert_eq!(facts[1], json!({"label":"Site", "value":"https://example.com"}));
+        assert_eq!(facts[2], json!({"label":"Can", "value":expected}));
+        assert_eq!(facts[3], json!({"label":"Includes", "value":"submitting sign-in forms; submitting payment forms; submitting forms it can't fully check"}));
+        assert_eq!(facts.len(), 4);
+        assert!(facts.iter().all(|fact| {
+            let value = fact["value"].as_str().unwrap();
+            !value.contains("other sites") && !value.contains("those sites")
+        }));
+    }
+    let card = site_question(
+        "https://example.com",
+        authorization::COMPOSE,
+        &BTreeSet::new(),
+        true,
+    );
+    assert_eq!(card["params"]["facts"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn unknown_site_hazard_never_displays_the_token() {
+    assert_eq!(
+        site_hazard_words("unknown_hazard"),
+        "other sensitive actions"
+    );
+}
+
+#[test]
+fn site_grant_option_details_name_every_disclosed_form_risk() {
+    use HazardClass::*;
+
+    for (hazards, detail) in [
+        (&[][..], "Up to filling in forms and other changes that can be undone."),
+        (&[CredentialFormSubmit][..], "Up to filling in forms, including sign-in forms."),
+        (&[FinancialFormSubmit][..], "Up to filling in forms, including payment forms."),
+        (&[CredentialFormSubmit, FinancialFormSubmit][..], "Up to filling in forms, including sign-in and payment forms."),
+        (&[UnverifiedFormContents][..], "Up to filling in forms, including forms it can't fully check."),
+        (&[CredentialFormSubmit, UnverifiedFormContents][..], "Up to filling in forms, including sign-in forms and forms it can't fully check."),
+        (&[FinancialFormSubmit, UnverifiedFormContents][..], "Up to filling in forms, including payment forms and forms it can't fully check."),
+        (&HazardClass::ALL[..], "Up to filling in forms, including sign-in and payment forms and forms it can't fully check."),
+    ] {
+        let card = site_question("https://example.com", 3, &hazards.iter().copied().collect(), true);
+        let options = card["params"]["options"].as_array().unwrap();
+        let grants: Vec<_> = options.iter().filter(|choice| choice["effect"] == "grant").collect();
+        assert_eq!(grants.len(), 2);
+        for grant in grants {
+            assert_eq!(grant["detail"], detail, "{hazards:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn default_isolated_planes_record_user_browser_answers_in_unified_store() {
     let fixture = Fixture::with_stores(None, None, false);
@@ -41,7 +103,7 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     assert_eq!(row.machine_uuid, "isolated-plane");
     assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
     assert_eq!(row.card_ref.as_deref(), Some("el_site_1"));
-    assert_eq!(row.max_level, 2);
+    assert_eq!(row.max_level, 3);
     assert!(row.hazards.is_empty());
 }
 
@@ -236,10 +298,11 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
     assert_eq!(cards.len(), 1);
     let first = rows(&fixture).remove(0);
     assert_eq!(first.expires_at_ms, Some(1_801_000));
+    assert_eq!(first.max_level, 3);
     let (reply, cards) = fixture
         .call(
             1,
-            ask(3, json!([]), "https://example.com:8443"),
+            ask(4, json!([]), "https://example.com:8443"),
             "allow_origin_always",
         )
         .await;
@@ -250,7 +313,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
     assert_eq!(upgraded[0].id, first.id);
     assert_eq!(upgraded[0].browser_target, Some(BrowserTarget::UserBrowser));
     assert_eq!(upgraded[0].expires_at_ms, None);
-    assert_eq!(upgraded[0].max_level, 3);
+    assert_eq!(upgraded[0].max_level, 4);
     // Shorten the upgraded site's lifetime in place; permanent authority must
     // not remain usable after the replacement's expiry.
     let mut replacement = upgraded[0].clone();
@@ -844,7 +907,7 @@ async fn late_read_site_answer_covers_click_without_another_card() {
     let fixture = late_site_answer("allow_30m", 1).await;
     let granted = rows(&fixture);
     assert_eq!(granted.len(), 1);
-    assert_eq!(granted[0].max_level, 2);
+    assert_eq!(granted[0].max_level, 3);
     assert_eq!(granted[0].card_ref.as_deref(), Some("el_late_site"));
     assert_eq!(granted[0].browser_target, Some(BrowserTarget::UserBrowser));
     assert_eq!(
@@ -879,7 +942,7 @@ async fn late_always_read_answer_grants_ordinary_site_use() {
     let granted = rows(&fixture);
     assert_eq!(granted.len(), 1);
     assert_eq!(granted[0].expires_at_ms, None);
-    assert_eq!(granted[0].max_level, 2);
+    assert_eq!(granted[0].max_level, 3);
     let holder = &granted[0].holder;
     assert!(fixture
         .planes
@@ -890,7 +953,7 @@ async fn late_always_read_answer_grants_ordinary_site_use() {
             crate::agent_grants::GrantDemand::Browser {
                 target: BrowserTarget::UserBrowser,
                 origin: "https://example.com".into(),
-                severity: Severity::new(2, false, false),
+                severity: Severity::new(3, false, false),
                 hazards: BTreeSet::new(),
             }
         )
@@ -910,20 +973,19 @@ async fn in_call_read_site_answers_cover_clicks_and_typing() {
         let (snapshot, cards) = fixture.snapshot(1, &tab, decision).await;
         assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
         assert_eq!(cards.len(), 1);
-        assert_eq!(rows(&fixture)[0].max_level, 2);
-        assert_eq!(cards[0]["scope"]["severity_tier"], 2);
+        assert_eq!(rows(&fixture)[0].max_level, 3);
+        assert_eq!(cards[0]["scope"]["severity_tier"], 3);
         assert_eq!(
             cards[0]["options"][0]["label"],
             "Allow on example.com for 30 minutes"
         );
-        assert_eq!(cards[0]["options"][0]["detail"], "Covers reading, clicking and typing on this site; submitting forms and credential or financial actions still need approval.");
-        let (clicked, cards) = fixture
-            .call(
-                1,
-                click(&tab, &snapshot, &reference(&snapshot, "Go")),
-                "deny",
-            )
-            .await;
+        assert_eq!(
+            cards[0]["options"][0]["detail"],
+            "Up to filling in forms and other changes that can be undone."
+        );
+        let mut reversible_click = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+        reversible_click["severity"]["tier"] = json!(3);
+        let (clicked, cards) = fixture.call(1, reversible_click, "deny").await;
         assert_eq!(clicked["outcome"], "ok", "{clicked}");
         assert!(cards.is_empty());
         let (typed, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot, "Message"),"text":"ordinary site use","clear_first":true}), "deny").await;
@@ -933,8 +995,83 @@ async fn in_call_read_site_answers_cover_clicks_and_typing() {
 }
 
 #[tokio::test]
-async fn ordinary_read_site_grant_still_asks_for_tier_three_actions_and_submits() {
-    for form_submit in [false, true] {
+async fn ordinary_form_fill_needs_no_card_after_always_read_answer() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        let mut capture = dom(false, false, false, false);
+        capture["nodes"][3]["parentId"] = json!(7);
+        capture["nodes"].as_array_mut().unwrap().push(json!({
+            "nodeId":7,"parentId":2,"backendNodeId":7,"nodeType":1,
+            "nodeName":"FORM","localName":"form","attributes":[]
+        }));
+        state.dom_override = Some(capture);
+    }
+    let tab = fixture.claim(1).await;
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["scope"]["severity_tier"], 3);
+    assert_eq!(cards[0]["scope"]["hazards"], json!([]));
+
+    let (typed, cards) = fixture
+        .call(
+            1,
+            json!({
+                "browser":"user","action":"type","tab":tab,
+                "ref":reference(&snapshot, "Message"),"text":"A message","clear_first":true
+            }),
+            "deny",
+        )
+        .await;
+    assert_eq!(typed["outcome"], "ok", "{typed}");
+    assert!(cards.is_empty());
+    assert_eq!(
+        fixture.state.lock().unwrap().inputs,
+        ["DOM.focus", "Input.insertText"]
+    );
+}
+
+#[tokio::test]
+async fn financial_submit_declared_by_caller_needs_only_one_site_card() {
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().top_level_only = true;
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+
+    // A script-driven payment button need not look like a form submit in HTML.
+    // The caller can still declare the financial risk of activating it.
+    let mut submit = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+    submit["intent"] = json!("submit payment");
+    submit["severity"] = json!({"tier":3,"credential":false,"financial":true});
+    let (first, cards) = fixture.call(1, submit.clone(), "allow_origin_always").await;
+    assert_eq!(cards.len(), 1);
+    let (retry, repeated_cards) = fixture.call(1, submit, "deny").await;
+    assert!(
+        repeated_cards.is_empty(),
+        "the first always answer did not cover the retry: first={first}, retry={retry}"
+    );
+    assert_eq!(first["outcome"], "ok", "{first}");
+    assert_eq!(retry["outcome"], "ok", "{retry}");
+    assert_eq!(retry["input_dispatched"], true);
+    assert_eq!(
+        cards[0]["scope"]["hazards"],
+        json!(["financial_form_submit"])
+    );
+    assert!(rows(&fixture)
+        .iter()
+        .any(|row| { row.max_level == 3 && row.hazards == [HazardClass::FinancialFormSubmit] }));
+}
+
+#[tokio::test]
+async fn ordinary_read_site_grant_still_asks_for_hazards_and_lasting_submits() {
+    for (form_submit, hazard) in [
+        (false, Some(HazardClass::FinancialFormSubmit)),
+        (false, Some(HazardClass::CredentialFormSubmit)),
+        (true, None),
+    ] {
         let fixture = Fixture::new();
         {
             let mut state = fixture.state.lock().unwrap();
@@ -947,26 +1084,25 @@ async fn ordinary_read_site_grant_still_asks_for_tier_three_actions_and_submits(
         assert_eq!(cards.len(), 1);
         let mut action = click(&tab, &snapshot, &reference(&snapshot, "Go"));
         action["severity"]["tier"] = json!(3);
-        action["intent"] = json!(if form_submit {
-            "submit fixture form"
-        } else {
-            "perform tier-three fixture action"
-        });
+        action["severity"]["financial"] = json!(hazard == Some(HazardClass::FinancialFormSubmit));
+        action["severity"]["credential"] = json!(hazard == Some(HazardClass::CredentialFormSubmit));
         let (reply, cards) = fixture.call(1, action, "deny").await;
         assert_eq!(reply["reason"], "consent_declined", "{reply}");
         assert_eq!(cards.len(), 1);
-        // A form owner's submit keeps its existing tier-four floor even when
-        // the form has no credential or payment controls to disclose. An
-        // ordinary target declared at tier three asks at exactly tier three.
+        // A native submit still needs tier four even when the form has no
+        // sensitive controls. A risk declared at tier three still needs its hazard.
         assert_eq!(
             cards[0]["scope"]["severity_tier"],
             if form_submit { 4 } else { 3 }
         );
-        assert_eq!(cards[0]["scope"]["hazards"], json!([]));
+        assert_eq!(
+            cards[0]["scope"]["hazards"],
+            json!(hazard.into_iter().collect::<Vec<_>>())
+        );
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
         let granted = rows(&fixture);
         assert_eq!(granted.len(), 1);
-        assert_eq!(granted[0].max_level, 2);
+        assert_eq!(granted[0].max_level, 3);
         for hazard in [
             HazardClass::CredentialFormSubmit,
             HazardClass::FinancialFormSubmit,

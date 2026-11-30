@@ -12,7 +12,7 @@
     },
     {
       "label": "Can",
-      "value": "It can open and read pages there and click ordinary buttons and links"
+      "value": "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards"
     }
   ],
   "kind": "consent",
@@ -21,7 +21,7 @@
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Covers reading, clicking and typing on this site; submitting forms and credential or financial actions still need approval.",
+      "detail": "Up to filling in forms and other changes that can be undone.",
       "effect": "grant",
       "id": "allow_30m",
       "label": "Allow on example.com for 30 minutes"
@@ -40,7 +40,7 @@
     "origins": [
       "https://example.com"
     ],
-    "severity_tier": 2
+    "severity_tier": 3
   },
   "target": {
     "kind": "site",
