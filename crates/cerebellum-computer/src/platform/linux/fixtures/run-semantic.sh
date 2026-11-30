@@ -44,8 +44,12 @@ start() {
     children+=("$!")
 }
 
+# Each readiness wait gets 30 s. On 30 Nov a hosted runner's Xvfb, started
+# right after the step's large package install, had compiled its keymap but
+# not reported its display after 10 s; the same fixture is ready in about a
+# second otherwise. A wait that never succeeds still fails the step.
 await() {
-    for _ in {1..100}; do
+    for _ in {1..300}; do
         if "$@"; then return 0; fi
         sleep 0.1
     done
