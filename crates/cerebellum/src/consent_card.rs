@@ -1151,7 +1151,12 @@ mod every_card_kind {
             json!({"credential_domain": "ollama.com", "account": "work"}),
         );
         assert_login_card_life("capture_login", &card);
-        assert_golden("login-capture.json", params);
+        let golden = if cfg!(all(windows, feature = "windows-browser-release")) {
+            "login-capture-windows-release.json"
+        } else {
+            "login-capture.json"
+        };
+        assert_golden(golden, params);
     }
 
     /// Late login approval authorizes a matching retry, with or without the
