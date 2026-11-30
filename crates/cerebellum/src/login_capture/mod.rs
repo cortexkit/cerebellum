@@ -482,6 +482,11 @@ pub struct ResidueEntry {
 
 /// Every file-system effect of a capture.
 pub trait CaptureFs: Send + Sync {
+    /// The launcher creates, pins and removes the profile through its registry.
+    fn registry_manages_profile(&self) -> bool {
+        false
+    }
+
     /// Create the capture root as a private (0700) directory if absent; refuse
     /// a symlink or non-directory in its place.
     fn prepare_root(&self, root: &Path) -> io::Result<()>;
@@ -895,9 +900,13 @@ pub struct CaptureEnv {
 impl CaptureEnv {
     /// The host this module runs on.
     pub fn production(drive_deadline_ms: u64) -> Self {
+        Self::production_with_root(drive_deadline_ms, production_root())
+    }
+
+    pub(crate) fn production_with_root(drive_deadline_ms: u64, root: Option<PathBuf>) -> Self {
         Self {
             platform_supported: cfg!(target_os = "macos"),
-            root: production_root(),
+            root,
             exclusion: Arc::new(Tmutil::default()),
             fs: Arc::new(HostFs),
             handoff_duration: Duration::from_millis(crate::browser_session::HANDOFF_DURATION_MS),
@@ -1091,6 +1100,11 @@ impl CaptureModule {
     /// `capture_residue_present`: the module logs nothing, so that refusal is
     /// the report.
     pub fn sweep_at_startup(&self) {
+        if self.env.fs.registry_manages_profile() {
+            // A directory may still be held by a different supervisor. Only
+            // coordinated journal recovery can dispose of it.
+            return;
+        }
         let Some(root) = self.env.root.clone() else {
             return;
         };
@@ -1333,43 +1347,58 @@ impl CaptureModule {
 
         // Placement: proven on every capture, because a person can change
         // Time Machine settings between two of them.
-        let tool = self.env.exclusion.tool_name();
-        let not_excluded = |reason: &str| {
-            // A tool that did not answer says nothing about the exclusion, so
-            // the caller is not sent to fix one that may already be in place.
-            let remedy = match reason {
+        let registry_manages_profile = self.env.fs.registry_manages_profile();
+        if registry_manages_profile {
+            let fs = Arc::clone(&self.env.fs);
+            let checked_root = root.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || fs.prepare_root(&checked_root)).await,
+                Ok(Ok(()))
+            ) {
+                return record.refused(
+                    "capture_launch_failed",
+                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
+                );
+            }
+        } else {
+            let tool = self.env.exclusion.tool_name();
+            let not_excluded = |reason: &str| {
+                // A tool that did not answer says nothing about the exclusion, so
+                // the caller is not sent to fix one that may already be in place.
+                let remedy = match reason {
                 "timed_out" => format!("{tool} did not answer in time; nothing was captured. Retry; if it keeps happening, check {tool} on this computer"),
                 _ => format!("make {tool} report {} as excluded, then retry", root.display()),
             };
-            json!({
-                "tool": tool,
-                "path": root.display().to_string(),
-                "reason": reason,
-                "remedy": remedy,
+                json!({
+                    "tool": tool,
+                    "path": root.display().to_string(),
+                    "reason": reason,
+                    "remedy": remedy,
+                })
+            };
+            // Each step below can run `tmutil` for seconds, so the sequence runs
+            // on the blocking pool rather than holding an async worker.
+            let (fs, exclusion, probe_root) = (
+                Arc::clone(&self.env.fs),
+                Arc::clone(&self.env.exclusion),
+                root.clone(),
+            );
+            let proved = tokio::task::spawn_blocking(move || {
+                prove_excluded(fs.as_ref(), exclusion.as_ref(), &probe_root)
             })
-        };
-        // Each step below can run `tmutil` for seconds, so the sequence runs
-        // on the blocking pool rather than holding an async worker.
-        let (fs, exclusion, probe_root) = (
-            Arc::clone(&self.env.fs),
-            Arc::clone(&self.env.exclusion),
-            root.clone(),
-        );
-        let proved = tokio::task::spawn_blocking(move || {
-            prove_excluded(fs.as_ref(), exclusion.as_ref(), &probe_root)
-        })
-        .await;
-        match proved {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                return record.refused("capture_location_not_excluded", not_excluded(reason))
-            }
-            // A check that did not finish proved nothing.
-            Err(_) => {
-                return record.refused(
-                    "capture_location_not_excluded",
-                    not_excluded(ToolError::Failed.as_str()),
-                )
+            .await;
+            match proved {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    return record.refused("capture_location_not_excluded", not_excluded(reason))
+                }
+                // A check that did not finish proved nothing.
+                Err(_) => {
+                    return record.refused(
+                        "capture_location_not_excluded",
+                        not_excluded(ToolError::Failed.as_str()),
+                    )
+                }
             }
         }
         if (call.cancelled)() {
@@ -1377,15 +1406,21 @@ impl CaptureModule {
         }
 
         let capture_id = new_capture_id();
+        let profile_parent = if registry_manages_profile {
+            root.join("profiles")
+        } else {
+            root.clone()
+        };
         let placement = CapturePlacement {
             root: root.clone(),
-            profile_directory: root.join(format!("profile-{capture_id}")),
+            profile_directory: profile_parent.join(format!("profile-{capture_id}")),
         };
-        if self
-            .env
-            .fs
-            .create_profile_dir(&placement.profile_directory)
-            .is_err()
+        if !registry_manages_profile
+            && self
+                .env
+                .fs
+                .create_profile_dir(&placement.profile_directory)
+                .is_err()
         {
             return record.refused(
                 "capture_launch_failed",
@@ -1549,7 +1584,7 @@ impl CaptureModule {
                 "capture_profile_not_deleted",
                 json!({
                     "path": placement.profile_directory.display().to_string(),
-                    "remedy": format!("remove {}, then capture again", placement.profile_directory.display()),
+                    "remedy": capture_cleanup_remedy(registry_manages_profile, || format!("remove {}, then capture again", placement.profile_directory.display())),
                 }),
             );
         }
@@ -1578,7 +1613,7 @@ impl CaptureModule {
                 return Some(json!({
                     "path": root.display().to_string(),
                     "reason": "capture_directory_unreadable",
-                    "remedy": format!("make {} readable or remove it, then retry", root.display()),
+                    "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("make {} readable or remove it, then retry", root.display())),
                 }))
             }
         };
@@ -1592,7 +1627,7 @@ impl CaptureModule {
             .cloned();
         let mut refusal = json!({
             "path": path,
-            "remedy": format!("remove {path}, then retry the capture"),
+            "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("remove {path}, then retry the capture")),
         });
         if let (Some(failure), Some(object)) = (failure, refusal.as_object_mut()) {
             object.insert(
@@ -1840,6 +1875,17 @@ impl CaptureModule {
         browser: Option<Box<dyn CaptureBrowser>>,
         placement: &CapturePlacement,
     ) -> Disposal {
+        if self.env.fs.registry_manages_profile() {
+            let deleted = match browser {
+                Some(browser) => matches!(
+                    on_browser(browser, |browser| browser.close()).await.1,
+                    Some(Ok(()))
+                ),
+                None => std::fs::symlink_metadata(&placement.profile_directory)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            };
+            return Disposal { deleted };
+        }
         if let Some(browser) = browser {
             let _ = on_browser(browser, |browser| browser.close()).await;
         }
@@ -1850,6 +1896,17 @@ impl CaptureModule {
             true,
         );
         Disposal { deleted }
+    }
+}
+
+fn capture_cleanup_remedy(
+    registry_manages_profile: bool,
+    otherwise: impl FnOnce() -> String,
+) -> String {
+    if registry_manages_profile {
+        "Close the sign-in browser window if it is still open. The leftover folder is removed automatically the next time Browser and Computer Use starts; do not delete it while that browser may still be using it.".into()
+    } else {
+        otherwise()
     }
 }
 
@@ -2040,6 +2097,12 @@ const CAPTURE_CONSENT_URGENCY: crate::consent_card::Urgency = crate::consent_car
 pub fn consent_question(request: &CaptureRequest) -> Value {
     use crate::consent_card::*;
     let site = &request.credential_domain;
+    const BROWSER_FACT: &str =
+        "Sign in in a new, empty browser window; your own browser is not touched";
+    #[cfg(all(windows, feature = "windows-browser-release"))]
+    let browser_fact = format!("{BROWSER_FACT}. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
+    #[cfg(not(all(windows, feature = "windows-browser-release")))]
+    let browser_fact = BROWSER_FACT;
     ConsentCard {
         title: "Save a login".into(),
         prompt: format!("Save your {site} login for the agent?"),
@@ -2049,10 +2112,7 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
         },
         facts: vec![
             Fact::new("Account", &request.account),
-            Fact::new(
-                "Browser",
-                "Sign in in a new, empty browser window; your own browser is not touched",
-            ),
+            Fact::new("Browser", browser_fact),
             Fact::new("Storage", "Your CortexKit login store."),
             Fact::new(
                 "Other browsers",

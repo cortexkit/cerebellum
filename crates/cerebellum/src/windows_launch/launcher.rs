@@ -82,6 +82,19 @@ impl PreparedWindowsLaunch {
         if !crate::custody::arguments_are_quarantinable(&exact_text) {
             return Err(PlatformLaunchError::Spawn);
         }
+        if input.profile.disposition == crate::browser_launch::LaunchProfile::Capture {
+            let expected = input
+                .working_directory
+                .to_str()
+                .ok_or(PlatformLaunchError::Spawn)?;
+            let mut directories = exact_text.iter().filter_map(|arg| {
+                arg.strip_prefix("--user-data-dir=")
+                    .or_else(|| (arg == "--user-data-dir").then_some(""))
+            });
+            if (directories.next(), directories.next()) != (Some(expected), None) {
+                return Err(PlatformLaunchError::Spawn);
+            }
+        }
 
         let entries = environment.entries().to_vec();
         let spawn = PreparedSpawn::new(

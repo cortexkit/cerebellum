@@ -425,6 +425,7 @@ pub(crate) struct BrowserScript {
     /// Cookies CDP returns for the fetch URL, in order.
     pub(crate) cookies: Vec<(String, String)>,
     pub(crate) launch_refusal: Option<String>,
+    pub(crate) close_fails: bool,
     /// Verification results in order; the last repeats once the rest are
     /// used.
     pub(crate) verifications: Vec<ScriptedVerification>,
@@ -446,6 +447,7 @@ impl Default for BrowserScript {
                 ("csrf".to_string(), "t0k3n".to_string()),
             ],
             launch_refusal: None,
+            close_fails: false,
             verifications: vec![ScriptedVerification::works()],
             cookie_names_churn: false,
         }
@@ -657,7 +659,11 @@ impl CaptureBrowser for FakeBrowser {
             self.closed = true;
             self.events.push("browser_closed");
         }
-        Ok(())
+        if self.script.close_fails {
+            Err(CaptureDriveError)
+        } else {
+            Ok(())
+        }
     }
 }
 

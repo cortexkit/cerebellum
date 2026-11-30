@@ -766,6 +766,108 @@ fn the_question_names_the_site_account_and_login_store() {
     assert!(!question.to_string().contains("insula"), "{question}");
 }
 
+#[test]
+fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
+    let mut expected = json!({"params": {
+        "kind": "consent", "title": "Save a login",
+        "prompt": "Save your ollama.com login for the agent?",
+        "target": {"kind": "site", "label": "ollama.com"},
+        "facts": [
+            {"label": "Account", "value": "work"},
+            {"label": "Browser", "value": "Sign in in a new, empty browser window; your own browser is not touched"},
+            {"label": "Storage", "value": "Your CortexKit login store."},
+            {"label": "Other browsers", "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."},
+        ],
+        "options": [
+            {"id": "allow", "label": "Allow", "effect": "grant"},
+            {"id": "deny", "label": "Don't allow", "effect": "decline"},
+        ],
+        "default": "deny", "on_expiry": "deny", "urgency": "high",
+        "scope": {"credential_domain": "ollama.com", "account": "work"},
+        "expires_in_ms": 1800000, "material_damage": true, "late_execution": "execute"
+    }});
+    if cfg!(all(windows, feature = "windows-browser-release")) {
+        expected["params"]["facts"][1]["value"] = json!("Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
+    }
+    assert_eq!(
+        serde_json::to_vec(&consent_question(&ollama())).unwrap(),
+        serde_json::to_vec(&expected).unwrap(),
+    );
+}
+
+struct RegistryCaptureFs(Arc<super::test_support::FakeFs>);
+
+impl CaptureFs for RegistryCaptureFs {
+    fn registry_manages_profile(&self) -> bool {
+        true
+    }
+    fn prepare_root(&self, path: &Path) -> io::Result<()> {
+        self.0.prepare_root(path)
+    }
+    fn residue(&self, path: &Path) -> io::Result<Vec<ResidueEntry>> {
+        self.0.residue(path)
+    }
+    fn create_profile_dir(&self, _: &Path) -> io::Result<()> {
+        panic!("only registry custody may create the profile")
+    }
+    fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
+        panic!("the module may not delete a registry-owned profile")
+    }
+    fn remove_file(&self, _: &Path) -> io::Result<()> {
+        panic!("the module may not sweep a registry-owned root")
+    }
+}
+
+const WINDOWS_CLEANUP_REMEDY: &str = "Close the sign-in browser window if it is still open. The leftover folder is removed automatically the next time Browser and Computer Use starts; do not delete it while that browser may still be using it.";
+
+#[tokio::test]
+async fn registry_capture_dispose_failure_never_deletes_or_deposits() {
+    let fs = Arc::new(super::test_support::FakeFs::new(Default::default()));
+    let fixture = fixture_with(|env| env.fs = Arc::new(RegistryCaptureFs(Arc::clone(&fs))));
+    fixture.launcher.script.lock().unwrap().close_fails = true;
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_profile_not_deleted");
+    assert_eq!(outcome.reply["remedy"], WINDOWS_CLEANUP_REMEDY);
+    assert_eq!(fixture.vault.calls(), 0);
+    assert!(fixture.events.contains_prefix("browser_closed"));
+}
+
+#[tokio::test]
+async fn registry_capture_startup_skips_blanket_sweep_and_reports_residue() {
+    let fs = Arc::new(super::test_support::FakeFs::new(Default::default()));
+    let fixture = fixture_with(|env| env.fs = Arc::new(RegistryCaptureFs(Arc::clone(&fs))));
+    let leftover = Path::new(ROOT).join("profile-still-held");
+    fs.plant(&leftover, FakeEntry::Dir);
+    fixture.module.sweep_at_startup();
+    assert!(fs.exists(&leftover));
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_residue_present");
+    assert_eq!(outcome.reply["remedy"], WINDOWS_CLEANUP_REMEDY);
+    assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn non_registry_capture_cleanup_keeps_the_existing_replies() {
+    let fixture = fixture();
+    fixture
+        .fs
+        .directories_undeletable
+        .store(true, Ordering::SeqCst);
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_profile_not_deleted");
+    let path = outcome.reply["path"].as_str().unwrap();
+    assert_eq!(
+        outcome.reply["remedy"],
+        format!("remove {path}, then capture again")
+    );
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_residue_present");
+    assert_eq!(
+        outcome.reply["remedy"],
+        format!("remove {path}, then retry the capture")
+    );
+}
+
 /// The deposit names the card the person approved by the id Cingulate raised
 /// it under; the vault binds that id into its audit row.
 #[tokio::test]

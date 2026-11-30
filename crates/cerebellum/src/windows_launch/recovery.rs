@@ -108,7 +108,7 @@ struct RecordedHolder<'a> {
     profile: PathBuf,
 }
 
-fn canonical_profile_path(
+pub(crate) fn canonical_profile_path(
     intent: &AuthorizedLaunchIntent,
 ) -> Result<PathBuf, OrphanProfileCustodyFailure> {
     let (pairs, remainder) = intent.profile.canonical_profile_path.as_chunks::<2>();

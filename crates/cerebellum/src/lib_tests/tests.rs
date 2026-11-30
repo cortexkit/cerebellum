@@ -1912,7 +1912,7 @@ impl ScriptedConsent {
     }
 
     /// The person answers `choice` while the call holds card `id`.
-    fn answered_in_call(&self, id: &str, choice: &str) -> &Self {
+    pub(super) fn answered_in_call(&self, id: &str, choice: &str) -> &Self {
         self.script.then(
             cingulate_client::wire::CONSENT_AWAIT,
             cingulate_client::Reply::Result(
@@ -1992,7 +1992,7 @@ pub(super) fn late_answer(id: &str, choice: &str) -> Value {
 
 /// Consent uses Cingulate's card service, not the incoming request route;
 /// that route receives only the initial reply, not the later settlement.
-async fn capture_initial_reply(
+pub(super) async fn capture_initial_reply(
     planes: &Planes,
     writer: &mpsc::Sender<Frame>,
     rx: &mut mpsc::Receiver<Frame>,
@@ -3563,7 +3563,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
     assert_eq!(body["code"], "unsupported_surface", "{body}");
 }
 
-fn bind_identity_for_test() -> subc_protocol::BindIdentity {
+pub(super) fn bind_identity_for_test() -> subc_protocol::BindIdentity {
     subc_protocol::BindIdentity::new("test", "test-session".to_string())
 }
 

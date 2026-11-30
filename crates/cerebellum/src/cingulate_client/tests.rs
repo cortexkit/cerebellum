@@ -505,8 +505,12 @@ fn no_card_carries_a_next_step() {
     }
 }
 
-/// Each kind's request, pinned as the exact bytes sent. `SHA256SUMS` beside
-/// the files pins each file. Run with
+fn uses_windows_capture_golden(kind: CardKind) -> bool {
+    cfg!(all(windows, feature = "windows-browser-release")) && kind == CardKind::LoginCapture
+}
+
+/// Each kind's request, pinned as the exact bytes sent. `SHA256SUMS` pins
+/// the shared files; key-bound Windows compares to its own login capture file. Run with
 /// `CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS=1` to rewrite them after a
 /// deliberate change to a card.
 #[test]
@@ -524,16 +528,29 @@ fn every_card_kind_matches_its_golden() {
             "{}\n",
             serde_json::to_string_pretty(&request.params).unwrap()
         );
-        let path = std::path::Path::new(DIR).join(name);
+        let golden_name = if uses_windows_capture_golden(kind) {
+            "login-capture-windows-release.json"
+        } else {
+            name
+        };
+        let path = std::path::Path::new(DIR).join(golden_name);
         if write {
             std::fs::create_dir_all(DIR).unwrap();
             std::fs::write(&path, &rendered).unwrap();
         }
         let pinned = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("{name}: {error}\nrendered:\n{rendered}"));
-        assert_eq!(pinned, rendered, "{name}: the card changed from its golden");
+            .unwrap_or_else(|error| panic!("{golden_name}: {error}\nrendered:\n{rendered}"));
+        assert_eq!(
+            pinned, rendered,
+            "{golden_name}: the card changed from its golden"
+        );
+        let shared = if golden_name == name {
+            pinned
+        } else {
+            std::fs::read_to_string(std::path::Path::new(DIR).join(name)).unwrap()
+        };
         use sha2::{Digest, Sha256};
-        let digest: String = Sha256::digest(pinned.as_bytes())
+        let digest: String = Sha256::digest(shared.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();

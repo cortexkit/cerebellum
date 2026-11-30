@@ -189,6 +189,10 @@ impl LiveProcess {
     fn cdp_driver_mut(&mut self) -> Option<&mut CdpNavigationDriver<WindowsCdpPipe>> {
         Some(&mut self.driver)
     }
+
+    pub(crate) fn capture_driver(&mut self) -> &mut CdpNavigationDriver<WindowsCdpPipe> {
+        &mut self.driver
+    }
 }
 
 struct RootExitProbe(Arc<DevToolsProcess>);

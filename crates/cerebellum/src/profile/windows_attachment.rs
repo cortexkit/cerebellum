@@ -10,6 +10,30 @@ use crate::profile_custody::SupervisorGeneration;
 
 const TAG: &str = "windows-launch-v1";
 
+#[cfg(feature = "windows-browser-release")]
+impl super::HeldManagedRoot {
+    pub(crate) fn open_windows_for_security_read(
+        path: &Path,
+        create_missing: bool,
+    ) -> Result<Self, super::RootError> {
+        let native = super::windows_fs::HeldRoot::open_for_security_read(
+            path,
+            create_missing,
+            super::require_windows_root_path,
+        )?;
+        let identity = native.read_identity()?;
+        Ok(Self {
+            path: native.path().to_owned(),
+            native,
+            identity,
+        })
+    }
+
+    pub(crate) fn windows_owner_and_dacl(&self) -> std::io::Result<String> {
+        self.native.owner_and_dacl()
+    }
+}
+
 pub(crate) struct WindowsAttachment {
     pub(crate) id: String,
     pub(crate) process: ProcessIdentity,
@@ -51,6 +75,83 @@ fn parse<'a>(id: &'a str, process: &ProcessIdentity) -> Option<(&'a str, &'a str
 }
 
 impl ProfileLifecycle {
+    #[cfg(feature = "windows-browser-release")]
+    pub(crate) fn prepare_windows_capture(
+        &mut self,
+        invocation: &super::InvocationToken,
+        reservation: &super::JournalReservationHandle,
+        context: &super::StampedBindContext,
+        capture_id: &str,
+    ) -> super::PrepareResult {
+        if invocation.id != reservation.invocation_id {
+            return super::PrepareResult::Closed(super::ProfileOutcome::InternalFailure {
+                reason_code: "invocation_reservation_mismatch",
+            });
+        }
+        if !self.registry.artifact_enabled() || !valid_id(capture_id) {
+            return self.closed_storage(
+                super::FailureOrigin::RegistryOrStorage,
+                "profile_disposable_creation_failed",
+            );
+        }
+        self.prepare_disposable(
+            invocation,
+            reservation,
+            context,
+            Some(format!("profiles/profile-{capture_id}")),
+        )
+    }
+
+    /// The caller has checked the journal and holds the lock for the exact dead
+    /// holder. The recorded file identity must still match the directory before
+    /// removal; a different directory at the same path is not ours.
+    #[cfg(feature = "windows-browser-release")]
+    pub(crate) fn delete_recovered_windows_capture(
+        &mut self,
+        directory: &Path,
+        uuid: &str,
+        holder: &str,
+        attempt: &str,
+        supervisor: SupervisorGeneration,
+        still_gone: &dyn Fn() -> bool,
+    ) -> Result<(), RegistryError> {
+        let _slot = self.registry.acquire_slot_lock()?;
+        let record = self.registry.read_document()?.and_then(|document| {
+            document
+                .records
+                .into_values()
+                .find(|record| record.profile_uuid == uuid)
+        });
+        let Some(record) = record else {
+            return match std::fs::symlink_metadata(directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(RegistryError::Conflict),
+            };
+        };
+        let (stored_holder, stored_attempt, pid, ticks) = record
+            .attachment_id
+            .as_deref()
+            .zip(record.process.as_ref())
+            .and_then(|(id, process)| parse(id, process))
+            .ok_or(RegistryError::Conflict)?;
+        if record.kind != ProfileKind::Disposable
+            || !matches!(
+                record.state,
+                ProfileState::Attached | ProfileState::DeletionFailed
+            )
+            || stored_holder != holder
+            || stored_attempt != attempt
+            || pid != supervisor.pid
+            || supervisor.windows_filetime() != Some(ticks)
+            || self.registry.open_pinned_profile(&record, false)?.path() != directory
+            || !still_gone()
+        {
+            return Err(RegistryError::Conflict);
+        }
+        self.remove_windows_disposable_locked(&record)
+            .map_err(|_| RegistryError::Conflict)
+    }
+
     pub(crate) fn launch_windows_context(
         &mut self,
         prepared: PreparedOpen,

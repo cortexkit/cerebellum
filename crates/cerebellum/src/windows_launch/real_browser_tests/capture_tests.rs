@@ -1,0 +1,113 @@
+use std::{fs::OpenOptions, time::Duration};
+
+use super::*;
+use crate::{
+    browser_launch::LaunchProfile,
+    login_capture::test_support::{fixture as vault_fixture, SharedFakeVault},
+    tests::{bind_identity_for_test, capture_initial_reply, capture_late, ScriptedConsent},
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the hosted Windows headful phase, native Chrome and the isolated HTTPS fixture"]
+async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+    assert!(!sign_in.exists());
+
+    let home = TestHome::new();
+    let local = home.0.join("LocalAppData");
+    cerebellum_core::private_fs::create_dir(&local).unwrap();
+    cerebellum_core::private_fs::create_dir(&local.join("Temp")).unwrap();
+    let mut environment: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| !name.to_string_lossy().eq_ignore_ascii_case("LOCALAPPDATA"))
+        .collect();
+    environment.push(("LOCALAPPDATA".into(), local.into_os_string()));
+    let (planes, service) = Planes::with_windows_browser_test_root(
+        Arc::new(HealthState::new()),
+        explicit_config(),
+        &home.0,
+        DiscoveryRoots::new(None, None, None),
+        environment,
+    )
+    .unwrap();
+    let trace = Arc::new(LaunchTrace::default());
+    *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
+    let cingulate = ScriptedConsent::new();
+    cingulate
+        .raises("el_windows_capture_fixture")
+        .answered_in_call("el_windows_capture_fixture", "allow");
+    planes.routes.insert_for_test(
+        4,
+        1,
+        AcceptedBindFacts::from_bind(
+            &bind_identity_for_test(),
+            crate::session_caller_principal_for_test(),
+            Some(&json!({
+                "agentProjectId":"test-project", "sessionKind":"primary",
+                "effectiveCapabilityScope":["*"], "browserControlOperations":["browser.capture_login"],
+            })),
+            None,
+            &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+        ),
+    );
+    let planes = cingulate.wire(planes, 4, 1);
+    let vault = vault_fixture().vault;
+    planes
+        .capture
+        .set_vault(Arc::new(SharedFakeVault(Arc::clone(&vault))));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let reply = capture_initial_reply(
+        &planes,
+        &tx,
+        &mut rx,
+        501,
+        json!({
+            "browser":"own", "credential_domain":"127.0.0.1", "account":"synthetic",
+            "login_url":"https://127.0.0.1/login", "fetch_url":"https://127.0.0.1/fetch",
+        }),
+    )
+    .await;
+    assert_eq!(reply["outcome"], "capture_pending", "{reply}");
+    let record = open_journal(&home.0).read_attempt(1).unwrap();
+    assert_eq!(record.lifecycle, LifecycleState::Dispatched);
+    let intent: AuthorizedLaunchIntent = serde_json::from_slice(&record.descriptor_bytes).unwrap();
+    assert_eq!(intent.profile.disposition, LaunchProfile::Capture);
+    let profile = profile_path(&intent);
+    assert!(profile.starts_with(service.capture_root().unwrap().join("profiles")));
+    assert!(profile.is_dir());
+    assert_eq!(vault.calls(), 0);
+    // Let the first poll observe the fixture's credential field before the
+    // synthetic page completes sign-in. No keyboard or person's login is used.
+    tokio::time::sleep(Duration::from_millis(
+        2 * crate::browser_session::HANDOFF_POLL_INTERVAL_MS,
+    ))
+    .await;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sign_in)
+        .unwrap();
+    let late = capture_late(&planes, 501).await;
+    assert_eq!(late["result"]["outcome"], "captured", "{late}");
+    assert_eq!(vault.calls(), 1);
+    assert_eq!(
+        vault.request_params()[0]["cookie"],
+        "ck_fixture=synthetic-capture-login"
+    );
+    assert_eq!(
+        vault.request_params()[0]["consent_ref"],
+        "el_windows_capture_fixture"
+    );
+    assert!(!late.to_string().contains("synthetic-capture-login"));
+    assert!(!profile.exists(), "the deposit must follow disposal");
+    assert_ne!(
+        open_journal(&home.0).read_attempt(1).unwrap().lifecycle,
+        LifecycleState::Dispatched
+    );
+    let events = trace.events.lock().unwrap();
+    let at = |name| events.iter().position(|event| *event == name).unwrap();
+    assert!(at("job zero active") < at("connection dropped"));
+    assert!(at("connection dropped") < at("custody and journal settled"));
+}

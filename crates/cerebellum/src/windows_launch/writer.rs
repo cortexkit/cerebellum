@@ -72,7 +72,11 @@ impl DurableWriter {
 }
 
 impl LaunchState {
-    pub(super) fn durable(home: &Path, config: &BrowserConfig) -> Result<Self, Failure> {
+    pub(super) fn durable(
+        home: &Path,
+        config: &BrowserConfig,
+        capture_root: Option<&Path>,
+    ) -> Result<Self, Failure> {
         #[cfg(test)]
         super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
         let (profile_root, lifecycle) = open_profile_root(home)?;
@@ -91,8 +95,18 @@ impl LaunchState {
                 CustodyLocks::open_filesystem(profile_root.canonical_path())
                     .map_err(|_| Failure::JournalOpen)
             },
-            |locks, intent| release_exact(locks, intent, &lifecycle),
-            |locks, intent, generation| prove_orphan_gone(locks, intent, generation, &mut control),
+            |locks, intent| match intent.profile.disposition {
+                crate::browser_launch::LaunchProfile::Capture => {
+                    super::capture::recover_profile(capture_root, intent)
+                }
+                _ => release_exact(locks, intent, &lifecycle),
+            },
+            |locks, intent, generation| match intent.profile.disposition {
+                crate::browser_launch::LaunchProfile::Capture => {
+                    super::capture::recover_process(capture_root, intent, generation, &mut control)
+                }
+                _ => prove_orphan_gone(locks, intent, generation, &mut control),
+            },
         )?
         .ok_or(Failure::JournalOpen)?;
         drop(guard);

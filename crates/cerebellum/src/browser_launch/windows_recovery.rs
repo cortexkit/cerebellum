@@ -72,9 +72,15 @@ pub(crate) fn open_windows_startup_with_control<S: JournalStorage, C>(
         if attempt.clear.is_none() {
             persist_basis(&mut journal, &attempt, basis)?;
         }
-        release(&mut custody, &attempt.intent).map_err(|_| Failure::ProfileCustodyRelease {
-            sequence: attempt.sequence,
-        })?;
+        if release(&mut custody, &attempt.intent).is_err() {
+            if attempt.intent.profile.disposition == LaunchProfile::Capture {
+                pending.push(attempt.intent);
+                continue;
+            }
+            return Err(Failure::ProfileCustodyRelease {
+                sequence: attempt.sequence,
+            });
+        }
         journal
             .core
             .recover_record_preserving_cancelled_evidence(attempt.sequence)
@@ -224,7 +230,6 @@ fn read_attempt(
         .ok_or_else(invalid)?;
     if audit.codec_id != LAUNCH_CODEC_VERSION
         || intent.format_version != LAUNCH_CODEC_VERSION
-        || !matches!(intent.profile.disposition, LaunchProfile::Registry(_))
         || intent.holder_id.is_empty()
         || intent.launch_attempt_id.is_empty()
         || !valid_windows_bytes(&intent)

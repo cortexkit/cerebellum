@@ -2270,7 +2270,6 @@ fn prepare_module(
                     &planes.management.launch_recovery_registry(),
                 ),
             );
-            #[cfg(unix)]
             planes.capture.set_launcher(service.clone());
             planes.launch_service =
                 Some(service as Arc<dyn browser_session::BrowserSessionLauncher>);

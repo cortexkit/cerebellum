@@ -28,8 +28,9 @@ use windows_sys::Win32::{
     Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
     Security::{
         Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -131,6 +132,30 @@ impl HeldRoot {
         create_missing: bool,
         require_path: impl Fn(&str, &str) -> Result<(), OpenError>,
     ) -> Result<Self, OpenError> {
+        Self::open_with_leaf_access(path, create_missing, require_path, WALK_ACCESS)
+    }
+
+    /// Acquire READ_CONTROL on the last component during the no-follow walk.
+    /// Missing directories, if allowed, are created with the private descriptor.
+    pub fn open_for_security_read(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(&str, &str) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        Self::open_with_leaf_access(
+            path,
+            create_missing,
+            require_path,
+            WALK_ACCESS | READ_CONTROL,
+        )
+    }
+
+    fn open_with_leaf_access(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(&str, &str) -> Result<(), OpenError>,
+        leaf_access: u32,
+    ) -> Result<Self, OpenError> {
         let input = path.to_str().ok_or(OpenError::Unstable)?;
         if input.starts_with("\\\\") && !input.starts_with("\\\\?\\")
             || input
@@ -141,11 +166,20 @@ impl HeldRoot {
         }
         let paths = checked_path_forms(path.as_os_str()).map_err(|_| OpenError::Unstable)?;
         let root_name = wide_z(OsStr::new(&paths.stored()[..7]))?;
+        let mut names = paths.spawn()[3..]
+            .split('\\')
+            .filter(|name| !name.is_empty())
+            .peekable();
+        let drive_access = if names.peek().is_none() {
+            leaf_access
+        } else {
+            WALK_ACCESS
+        };
         // The only path opened by name is the drive root, never an ancestor below it.
         let handle = unsafe {
             CreateFileW(
                 root_name.as_ptr(),
-                WALK_ACCESS,
+                drive_access,
                 SHARE_HELD,
                 null(),
                 OPEN_EXISTING,
@@ -162,13 +196,14 @@ impl HeldRoot {
         let mut expected = paths.stored()[..7].to_owned();
         require_path(&expected, &final_path(&drive)?)?;
         let mut chain = vec![drive];
-        for name in paths.spawn()[3..]
-            .split('\\')
-            .filter(|name| !name.is_empty())
-        {
+        while let Some(name) = names.next() {
             let parent = chain.last().expect("drive root is held");
-            let directory =
-                open_or_create_dir(parent, OsStr::new(name), WALK_ACCESS, create_missing)?;
+            let access = if names.peek().is_none() {
+                leaf_access
+            } else {
+                WALK_ACCESS
+            };
+            let directory = open_or_create_dir(parent, OsStr::new(name), access, create_missing)?;
             if !expected.ends_with('\\') {
                 expected.push('\\');
             }
@@ -194,6 +229,24 @@ impl HeldRoot {
 
     pub fn read_identity(&self) -> Result<FileIdentity, OpenError> {
         Ok(file_identity(self.file())?)
+    }
+
+    /// Read the owner and DACL on a root opened with `open_for_security_read`.
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        let mut descriptor = null_mut();
+        win32_result(unsafe {
+            GetSecurityInfo(
+                self.file().as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        })?;
+        Descriptor(descriptor).owner_and_dacl()
     }
 
     fn profile_parent<'a>(
@@ -647,7 +700,41 @@ fn private_descriptor() -> io::Result<Descriptor> {
     Descriptor::new(&format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))
 }
 
+/// Render the profile creation descriptor in the same form as the Windows owner and DACL reading.
+pub fn private_directory_descriptor() -> io::Result<String> {
+    private_descriptor()?.owner_and_dacl()
+}
+
 impl Descriptor {
+    fn owner_and_dacl(&self) -> io::Result<String> {
+        let mut text = null_mut();
+        let mut length = 0;
+        if unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                self.0,
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if text.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Copy the returned buffer before freeing the allocation.
+        let units = unsafe { std::slice::from_raw_parts(text, length as usize) };
+        let end = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        let rendered = String::from_utf16(&units[..end]);
+        unsafe { LocalFree(text.cast()) };
+        rendered.map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
     fn new(sddl: &str) -> io::Result<Self> {
         let wide = wide_z(OsStr::new(sddl))?;
         let mut descriptor = null_mut();

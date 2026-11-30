@@ -125,6 +125,8 @@ fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
         .unwrap()
 }
 
+mod capture_tests;
+
 struct BrowserFixture {
     planes: Planes,
     trace: Arc<LaunchTrace>,
