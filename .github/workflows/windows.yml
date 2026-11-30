@@ -72,6 +72,23 @@ jobs:
           Write-Host "Verified Chrome $((Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion), PE Machine $machine"
           "CK_WINDOWS_BROWSER_CHROME=$chrome" >> $env:GITHUB_ENV
 
+      # A fresh hosted runner scans Chrome's files on its first start, which has
+      # taken from 7 s to over 30 s (30 Nov, with no output from Chrome).
+      # The tests below time Chrome against the product's own launch limits, so
+      # start it once here, untimed by any test, and print how long it took.
+      - name: Start Chrome once before the timed tests
+        run: |
+          $warmProfile = Join-Path $env:RUNNER_TEMP 'chrome-warm-profile'
+          $started = [Diagnostics.Stopwatch]::StartNew()
+          $warm = Start-Process -FilePath $env:CK_WINDOWS_BROWSER_CHROME -PassThru -WindowStyle Hidden `
+            -ArgumentList @('--headless=new', '--no-first-run', "--user-data-dir=$warmProfile", '--dump-dom', 'about:blank')
+          if (-not $warm.WaitForExit(180000)) {
+            Stop-Process -Id $warm.Id -Force
+            throw "Chrome's first start did not finish within 180 s"
+          }
+          Write-Host "Chrome's first start took $([int]$started.Elapsed.TotalMilliseconds) ms (exit $($warm.ExitCode))"
+          Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Key unbound workspace tests
         run: |
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
