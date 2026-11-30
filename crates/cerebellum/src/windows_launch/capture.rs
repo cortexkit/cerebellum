@@ -392,7 +392,13 @@ impl CaptureBrowser for WindowsCaptureBrowser {
     }
 
     fn present(&mut self, deadline_ms: u64) -> Result<(), CaptureDriveError> {
-        drive(self.process()?.present(CONTEXT, deadline_ms))
+        // Capture hands off its own temporary Chrome over CDP. It does not
+        // require the native foreground verification used by browser.present.
+        drive(
+            self.process()?
+                .capture_driver()
+                .present(CONTEXT, deadline_ms),
+        )
     }
 
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError> {

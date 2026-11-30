@@ -3069,13 +3069,9 @@ async fn present_with_opaque_origin_does_not_front_browser() {
     .unwrap();
     let reply = rx.recv().await.expect("a refusal");
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    if cfg!(windows) {
-        assert_eq!(body["code"], "browser_action_not_supported", "{body}");
-    } else {
-        assert_eq!(body["outcome"], "invalid_request", "{body}");
-        assert_eq!(body["detail"]["field"], "origin", "{body}");
-        assert_eq!(body["detail"]["reason_code"], "invalid_origin", "{body}");
-    }
+    assert_eq!(body["outcome"], "invalid_request", "{body}");
+    assert_eq!(body["detail"]["field"], "origin", "{body}");
+    assert_eq!(body["detail"]["reason_code"], "invalid_origin", "{body}");
     assert!(rx.try_recv().is_err(), "an elicitation frame was sent");
     assert!(
         launcher.effects.lock().unwrap().is_empty(),

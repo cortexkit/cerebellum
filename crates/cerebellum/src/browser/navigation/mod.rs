@@ -8,6 +8,7 @@ mod frames;
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;
+mod present;
 mod scroll;
 mod service;
 #[cfg(test)]
@@ -468,59 +469,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
 
     pub fn last_snapshot_timings(&self) -> Option<&SnapshotTimings> {
         self.last_snapshot_timings.as_ref()
-    }
-
-    pub fn present(
-        &mut self,
-        context_key: &str,
-        deadline_ms: u64,
-    ) -> Result<(), NavigationDriveError> {
-        let mut clock = SystemNavigationClock;
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, &mut clock)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-
-        let fronted = self.command_response(
-            "Page.bringToFront",
-            None,
-            Some(attachment.session_id),
-            deadline,
-            None,
-            None,
-            &mut clock,
-        )?;
-        if let Some(error) = fronted.error {
-            return Err(NavigationDriveError::CommandFailed {
-                error_text: cdp_error_text(error),
-            });
-        }
-
-        // Page.bringToFront selects the tab inside Chrome. On macOS the window
-        // server may still keep another application's window above Chrome, so
-        // activate the owning target as the second, browser-wide nudge.
-        let mut params = Map::new();
-        params.insert("targetId".into(), Value::String(attachment.target_id));
-        let activated = self.command_response(
-            "Target.activateTarget",
-            Some(params),
-            None,
-            deadline,
-            None,
-            None,
-            &mut clock,
-        )?;
-        if let Some(error) = activated.error {
-            return Err(NavigationDriveError::CommandFailed {
-                error_text: cdp_error_text(error),
-            });
-        }
-        Ok(())
     }
 
     pub fn cookie_names_for_origin(

@@ -25,7 +25,9 @@ const IMPORT_BLOCKED_BY_CHROME: Refusal = Refusal {
 // Keep flat and legacy calls behind the same row, so a withheld action cannot
 // reach its backend by switching API surfaces.
 const OWN_ACTIONS: &[(&str, &str, Refusal)] = &[
+    #[cfg(not(feature = "windows-browser-release"))]
     ("present", management::PRESENT, ACTION_WITHHELD),
+    #[cfg(not(feature = "windows-browser-release"))]
     ("resume", management::RESUME, ACTION_WITHHELD),
     #[cfg(not(feature = "windows-browser-release"))]
     ("fill_login", browser::fill::FILL_LOGIN, ACTION_WITHHELD),
@@ -47,8 +49,8 @@ pub(super) fn tool_refusal(name: &str, arguments: &Value) -> Option<&'static Ref
 }
 
 pub(super) fn tool_dispatch_refusal(name: &str, arguments: &Value) -> Option<&'static Refusal> {
-    // Present, resume and import still run the management route's
-    // authorization checks. That dispatcher refuses them before any backend call.
+    // Let management aliases run the management route's authorization checks
+    // before consulting the table there.
     tool_refusal_for(name, arguments, |legacy| {
         legacy == browser::fill::FILL_LOGIN
     })
@@ -138,6 +140,8 @@ mod tests {
             (2, "launch", "user"),
             (3, "import_login", "own"),
             (4, "fill_login", "own"),
+            (5, "present", "own"),
+            (6, "resume", "own"),
         ] {
             let (kind, reply) = tool(
                 &planes,
@@ -151,15 +155,21 @@ mod tests {
         }
         let (kind, reply) = tool(
             &planes,
-            5,
+            7,
             browser::fill::FILL_LOGIN,
             json!({"secret":"fixture"}),
         )
         .await;
         assert_eq!(kind, FrameType::Error);
         assert_eq!(reply["code"], "capability_not_admitted", "{reply}");
-        let (kind, reply) = management_call(&planes, 6, management::IMPORT_LOGIN, json!({})).await;
-        assert_refused(kind, &reply, "browser_action_not_supported");
+        for (corr, method) in [
+            (8, management::IMPORT_LOGIN),
+            (9, management::PRESENT),
+            (10, management::RESUME),
+        ] {
+            let (kind, reply) = management_call(&planes, corr, method, json!({})).await;
+            assert_refused(kind, &reply, "browser_action_not_supported");
+        }
     }
 
     fn assert_refused(kind: FrameType, reply: &Value, code: &str) {
@@ -256,36 +266,23 @@ mod tests {
     #[tokio::test]
     async fn windows_browser_bound_withheld_table_never_dispatches() {
         let planes = Planes::new(Arc::new(HealthState::new()));
-        let expected = ["present", "resume", "import_login"];
         assert_eq!(
             OWN_ACTIONS
                 .iter()
-                .map(|(action, _, _)| *action)
+                .map(|(action, method, _)| (*action, *method))
                 .collect::<Vec<_>>(),
-            expected
+            [("import_login", management::IMPORT_LOGIN)]
         );
-        for (index, action) in expected.into_iter().enumerate() {
-            let (kind, reply) = tool(
-                &planes,
-                index as u64 + 1,
-                flat_tools::BROWSER_USE,
-                json!({"action":action,"browser":"own"}),
-            )
-            .await;
-            if action == "import_login" {
-                assert_import_refused(kind, &reply);
-            } else {
-                assert_refused(kind, &reply, "browser_action_not_supported");
-            }
-        }
-        for (index, (_, method, _)) in OWN_ACTIONS.iter().enumerate() {
-            let (kind, reply) = management_call(&planes, index as u64 + 4, method, json!({})).await;
-            if *method == management::IMPORT_LOGIN {
-                assert_import_refused(kind, &reply);
-            } else {
-                assert_refused(kind, &reply, "browser_action_not_supported");
-            }
-        }
+        let (kind, reply) = tool(
+            &planes,
+            1,
+            flat_tools::BROWSER_USE,
+            json!({"action":"import_login", "browser":"own"}),
+        )
+        .await;
+        assert_import_refused(kind, &reply);
+        let (kind, reply) = management_call(&planes, 2, management::IMPORT_LOGIN, json!({})).await;
+        assert_import_refused(kind, &reply);
     }
 
     #[cfg(feature = "windows-browser-release")]

@@ -2,6 +2,15 @@
 
 macro_rules! delegate_cdp_operations {
     () => {
+        fn present(&mut self, context_key: &str, deadline_ms: u64) -> Result<(), crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut()
+                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .present(context_key, deadline_ms)
+        }
+
+        $crate::browser_launch_shared::cdp_delegation::delegate_cdp_operations!(@without_present);
+    };
+    (@without_present) => {
         fn connection_quiet_epoch(&self) -> u64 {
             self.cdp_driver()
                 .map_or(0, |driver| driver.connection_quiet_epoch())
@@ -26,12 +35,6 @@ macro_rules! delegate_cdp_operations {
             self.cdp_driver_mut()
                 .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
                 .release_held_input(deadline_ms)
-        }
-
-        fn present(&mut self, context_key: &str, deadline_ms: u64) -> Result<(), crate::browser_session::NavigationDriveError> {
-            self.cdp_driver_mut()
-                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
-                .present(context_key, deadline_ms)
         }
 
         fn cookie_names_for_origin(

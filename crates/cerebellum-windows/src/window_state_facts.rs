@@ -10,9 +10,9 @@ use windows_sys::Win32::{
     },
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetShellWindow, GetTopWindow,
-        GetWindow, GetWindowLongW, GetWindowThreadProcessId, SetForegroundWindow, GA_ROOT,
-        GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT,
+        FlashWindowEx, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetShellWindow,
+        GetTopWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, SetForegroundWindow,
+        FLASHWINFO, FLASHW_TRAY, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT,
     },
 };
 
@@ -116,6 +116,20 @@ pub fn foreground_window_number() -> Option<u32> {
 pub fn set_foreground_window(number: u32) -> bool {
     // SAFETY: The HWND is an opaque value; the function borrows no memory.
     unsafe { SetForegroundWindow(number as usize as HWND) != 0 }
+}
+
+/// Request a bounded taskbar flash without activating the window. The Win32
+/// return value is the prior caption state, not the success of the request.
+pub fn flash_taskbar_button(number: u32) {
+    let info = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd: number as usize as HWND,
+        dwFlags: FLASHW_TRAY,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // SAFETY: The HWND is an opaque value and the sized structure lives through the call.
+    unsafe { FlashWindowEx(&info) };
 }
 
 pub fn root_window_number(window: u32) -> Option<u32> {
