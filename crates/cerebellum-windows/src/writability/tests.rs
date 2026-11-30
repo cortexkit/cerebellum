@@ -40,7 +40,7 @@ fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
     let token = impersonation_token().unwrap();
     assert_eq!(
         inspect_namespace_with(&token, &[], &held, true),
-        InstallWritability::NotWritable
+        Some(false)
     );
 
     let attribute = fixture_descriptor(r#"S:(RA;;;;;WD;("Cerebellum.Test",TS,0,"probe"))"#)
@@ -73,7 +73,7 @@ fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
     );
     assert_eq!(
         inspect_namespace_with(&token, &[], &held, true),
-        InstallWritability::Unknown,
+        None,
         "a native resource attribute did not withhold"
     );
 }
@@ -117,7 +117,7 @@ fn windows_namespace_withholds_when_security_information_is_unreadable() {
     );
     assert_eq!(
         inspect_namespace_with(&token, &[], &held, true),
-        InstallWritability::Unknown,
+        None,
         "an unreadable namespace request did not withhold"
     );
 }
@@ -487,7 +487,14 @@ fn namespace_fixture() -> Fixture {
 }
 
 fn namespace_fact(fixture: &Fixture, token: &OwnedHandle, executable: bool) -> InstallWritability {
-    namespace_fact_with(fixture, token, executable, inspect_namespace_with)
+    namespace_fact_with(
+        fixture,
+        token,
+        executable,
+        |token, ancestors, leaf, executable| {
+            namespace_grant_reading(inspect_namespace_with(token, ancestors, leaf, executable))
+        },
+    )
 }
 
 fn namespace_fact_with(

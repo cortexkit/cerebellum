@@ -1,5 +1,6 @@
 use super::*;
 use crate::writability::namespace_diagnostics::{filtered_namespace_writability, trace_access};
+use crate::writability::InstallWritability;
 use std::os::windows::io::OwnedHandle;
 
 pub(crate) fn filtered_writability(
@@ -47,7 +48,9 @@ pub(crate) fn trace_image(
         }
         Err(error) => println!("protected-path {label}: volume reading unavailable: {error:?}"),
     }
-    let elevated = namespace.executable_namespace_writability(&DesktopAclToken::current().unwrap());
+    let elevated = namespace
+        .executable_namespace_access(&DesktopAclToken::current().unwrap())
+        .measured_writability();
     let filtered_result = filtered_writability(&namespace, filtered, true);
     println!("protected-path {label}: current={elevated:?} chrome-filtered={filtered_result:?}");
     trace_access(label, &namespace.ancestors, file.file(), true);

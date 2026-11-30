@@ -170,13 +170,13 @@ impl DesktopAclToken {
         read_token(self.0.as_raw_handle())
     }
 
-    pub(crate) fn namespace_writability(
+    pub(crate) fn namespace_access_facts(
         &self,
         ancestors: &[File],
         leaf: &File,
         executable: bool,
-    ) -> InstallWritability {
-        namespace_with_privilege_floor(&self.0, ancestors, leaf, executable)
+    ) -> NamespaceAccessFacts {
+        namespace_access_facts(&self.0, ancestors, leaf, executable)
     }
 }
 

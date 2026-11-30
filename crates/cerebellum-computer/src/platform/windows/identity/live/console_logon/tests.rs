@@ -38,7 +38,18 @@ fn windows_console_logon_refuses_mismatched_token_facts() {
     subject.groups.reverse();
     assert!(require_logon(&[1], 4, &subject, &witness, &[4]).is_ok());
     subject.groups[0].1 = SE_GROUP_USE_FOR_DENY_ONLY;
-    assert!(require_logon(&[1], 4, &subject, &witness, &[4]).is_ok());
+    assert!(
+        require_logon(&[1], 4, &subject, &witness, &[4]).is_err(),
+        "console proof accepted: deny-only evaluated Administrators against enabled witness"
+    );
+    assert!(require_logon(&[1], 4, &witness, &subject, &[4]).is_ok());
+    assert!(require_logon(&[1], 4, &subject, &subject, &[4]).is_ok());
+    let mut disabled = witness.clone();
+    disabled.groups[2].1 = 0;
+    assert!(
+        require_logon(&[1], 4, &disabled, &subject, &[4]).is_err(),
+        "console proof accepted: disabled evaluated Administrators against deny-only witness"
+    );
 
     type Mutate = fn(&mut DesktopTokenFacts, &mut DesktopTokenFacts);
     let cases: &[(&str, Mutate)] = &[
@@ -135,7 +146,7 @@ fn windows_console_logon_requires_the_input_desktops_system_explorer() {
         "a non-Explorer shell was accepted without the mapped file"
     );
     assert!(
-        require_explorer_image(true, Path::new(r"C:\other\explorer.exe"), system).is_err(),
+        require_explorer_image(true, Path::new(r"\\?\C:\other\explorer.exe"), system).is_err(),
         "Explorer outside the system path was accepted"
     );
     assert!(require_microsoft_root(MicrosoftRootFacts::Chain {
@@ -161,6 +172,19 @@ fn windows_console_logon_requires_the_input_desktops_system_explorer() {
             "a non-Microsoft or invalid chain was accepted"
         );
     }
+}
+
+#[test]
+fn windows_explorer_witness_accepts_system_path_case_difference() {
+    assert!(
+        require_explorer_image(
+            true,
+            Path::new(r"\\?\C:\Windows\explorer.exe"),
+            Path::new(r"\\?\C:\WINDOWS\explorer.exe"),
+        )
+        .is_ok(),
+        "Explorer was refused when only the system path case differed"
+    );
 }
 
 #[test]
@@ -299,27 +323,79 @@ fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
 }
 
 #[test]
+fn windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_writes() {
+    use NamespaceWritability::{NotWritable, Unknown, Writable};
+    let mut volume = ImageVolume {
+        fixed_local: true,
+        filesystem: "NTFS".into(),
+    };
+    assert!(require_signer_namespace(&volume, NotWritable).is_ok());
+    assert!(matches!(
+        require_signer_namespace(&volume, Writable),
+        Err(IdentityError::SessionWritable)
+    ));
+    assert!(matches!(
+        require_signer_namespace(&volume, Unknown),
+        Err(IdentityError::ReadingUnavailable)
+    ));
+    volume.fixed_local = false;
+    assert!(require_signer_namespace(&volume, NotWritable).is_err());
+    volume.fixed_local = true;
+    volume.filesystem = "FAT32".into();
+    assert!(require_signer_namespace(&volume, NotWritable).is_err());
+    volume.filesystem = "ReFS".into();
+    assert!(require_signer_namespace(&volume, NotWritable).is_ok());
+}
+
+#[test]
+fn windows_namespace_verdict_stays_private_to_console_logon() {
+    let console = include_str!("../console_logon.rs");
+    let live = include_str!("../../live.rs");
+    // Rust privacy keeps verdict variants out of any sibling or parent module.
+    assert!(
+        console
+            .lines()
+            .any(|line| line == "enum NamespaceWritability {"),
+        "the namespace verdict must be private to console_logon"
+    );
+    assert!(
+        !live.contains("NamespaceWritability") && !live.contains("InstallWritability"),
+        "live identity must not construct a namespace verdict outside console_logon"
+    );
+}
+
+#[test]
 fn windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings() {
-    use InstallWritability::{NotWritable, Unknown, Writable};
+    use NamespaceWritability::{NotWritable, Unknown, Writable};
+    let access = |dacl_grants_write, evaluated_ownership_privilege| NamespaceAccessFacts {
+        dacl_grants_write,
+        evaluated_ownership_privilege,
+    };
+    let decide = ConsoleLogon::namespace_ownership_floor;
+    let denied = || access(Some(false), Some(false));
+    assert_eq!(decide(denied(), Some(false), Some(false)), NotWritable);
     assert_eq!(
-        namespace_ownership_floor(NotWritable, Some(false), Some(false)),
-        NotWritable
+        decide(access(None, Some(false)), Some(false), Some(false)),
+        Unknown,
+        "an incomplete namespace access reading was accepted as a denial"
     );
     for sample in [Some(true), None] {
         assert_eq!(
-            namespace_ownership_floor(NotWritable, Some(false), sample),
+            decide(denied(), Some(false), sample),
             Unknown,
             "DACL denial was accepted with witness ownership privilege present or unreadable"
         );
         assert_eq!(
-            namespace_ownership_floor(NotWritable, sample, Some(false)),
+            decide(denied(), sample, Some(false)),
             Unknown,
             "DACL denial was accepted with evaluated ownership privilege present or unreadable"
         );
         assert_eq!(
-            namespace_ownership_floor(Writable, sample, sample),
-            Writable
+            decide(access(Some(false), sample), Some(false), Some(false)),
+            Unknown,
+            "DACL denial was accepted with live ownership privilege present or unreadable"
         );
+        assert_eq!(decide(access(Some(true), None), sample, sample), Writable);
     }
 }
 
@@ -350,6 +426,7 @@ fn windows_console_logon_measures_the_native_runner_subject() {
             verdict.is_err(),
             "the elevated runner is not a positive console-logon witness"
         );
+        println!("NOT VERIFIED: elevated runner, Explorer witness proof not exercised");
         return;
     }
     verdict.expect("an unelevated runner subject must match its shell");
@@ -359,12 +436,7 @@ fn windows_console_logon_measures_the_native_runner_subject() {
     let system = cerebellum_windows::windows_system_directory().unwrap();
     let image = lock_image_file(&system.join("cmd.exe")).unwrap();
     let namespace = image.device_namespace().unwrap();
-    let writability =
-        proof.namespace_reading(namespace.executable_namespace_writability(proof.token()));
+    proof.require_executable_namespace(&namespace).unwrap();
     proof.recheck().unwrap();
-    assert_eq!(
-        writability,
-        cerebellum_windows::writability::InstallWritability::NotWritable
-    );
     println!("console-logon: runner's unelevated logon and system Explorer proved");
 }

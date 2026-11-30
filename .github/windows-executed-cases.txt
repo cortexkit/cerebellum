@@ -2,7 +2,7 @@
 # and browser assertions exist. Real-browser and headful phases use distinct prefixes.
 unbound platform::windows::identity::live::tests::windows_live_package_claims_do_not_bypass_classic_evidence
 unbound platform::windows::identity::live::tests::windows_hosted_frame_class_has_no_process_target
-unbound platform::windows::identity::live::tests::windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_writes
+unbound platform::windows::identity::live::console_logon::tests::windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_writes
 unbound platform::windows::identity::live::tests::windows_signer_catalog_accepts_distinct_catalogs_with_the_same_signer
 unbound platform::windows::identity::live::tests::windows_signer_catalog_withholds_on_disagreement
 unbound platform::windows::identity::live::tests::windows_signer_catalog_withholds_on_an_unreadable_signer
@@ -49,6 +49,7 @@ unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_does_not_sub
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_wrong_usage_oid
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_two_message_signers
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_requires_equal_leaves_in_full
+unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_a_different_wintrust_leaf
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_wintrust_failure_after_byte_proof
 unbound signer_facts::catalog_bytes::tests::windows_catalog_subject_algorithm_keeps_sha1_explicit
 unbound signer_facts::catalog_bytes::tests::windows_hybrid_catalog_refuses_short_reads_and_size_changes
@@ -61,6 +62,8 @@ unbound platform::windows::identity::live::console_logon::tests::windows_console
 unbound platform::windows::identity::live::console_logon::tests::windows_identity_withholds_unproven_catalog_context
 unbound platform::windows::identity::live::console_logon::tests::windows_identity_never_consumes_the_observed_catalog_context_as_proof
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings
+unbound platform::windows::identity::live::console_logon::tests::windows_namespace_verdict_stays_private_to_console_logon
+unbound platform::windows::identity::live::console_logon::tests::windows_explorer_witness_accepts_system_path_case_difference
 unbound platform::windows::identity::live::console_logon::tests::windows_explorer_witness_allows_only_the_cache_offline_chain_bits
 unbound writability::desktop_subject::tests::windows_desktop_token_reads_sized_session_logon_and_groups
 unbound writability::desktop_subject::tests::windows_desktop_token_does_not_use_a_failed_length_query_as_evidence
