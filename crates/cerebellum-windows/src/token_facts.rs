@@ -10,7 +10,7 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TokenElevation,
     TokenElevationType as TOKEN_ELEVATION_TYPE_CLASS, TokenElevationTypeDefault,
-    TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenUser,
+    TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenUser, PSID,
     TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -114,12 +114,16 @@ fn token_user_sid(token: Token) -> io::Result<String> {
     if (written as usize) < size_of::<TOKEN_USER>() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    // A successful TokenUser query initialized the header and SID in `data`.
+    unsafe { sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+/// # Safety
+/// `sid` must point to a live SID for the duration of this call.
+pub(crate) unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
-    // SAFETY: A successful TokenUser query initialized the header and SID;
     // text is writable and receives a system-allocated NUL-terminated string.
-    if unsafe { ConvertSidToStringSidW((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) }
-        == 0
-    {
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: text is the live, NUL-terminated allocation returned above.

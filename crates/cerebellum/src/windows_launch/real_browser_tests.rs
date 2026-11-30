@@ -145,18 +145,34 @@ impl BrowserFixture {
         roots: DiscoveryRoots,
         session_kind: &str,
     ) -> Self {
+        // Chrome needs the account's real shell folders. Cerebellum's data home
+        // and Chrome's user-data-dir still come from the explicit fixture root.
+        Self::with_environment(
+            home,
+            config,
+            roots,
+            session_kind,
+            std::env::vars_os().collect(),
+        )
+    }
+
+    fn with_environment(
+        home: TestHome,
+        config: BrowserConfig,
+        roots: DiscoveryRoots,
+        session_kind: &str,
+        environment: Vec<(OsString, OsString)>,
+    ) -> Self {
         use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
         let ambient_data = ambient_data::AmbientDataHome::capture();
         let discovery_before = DISCOVERY_ATTEMPTS.get();
         let recovery_before = STARTUP_RECOVERIES.get();
-        // Chrome needs the account's real shell folders. Cerebellum's data home
-        // and Chrome's user-data-dir still come from the explicit fixture root.
         let (planes, service) = Planes::with_windows_browser_test_root(
             Arc::new(HealthState::new()),
             config,
             &home.0,
             roots,
-            std::env::vars_os().collect(),
+            environment,
         )
         .unwrap();
         assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery_before);
@@ -284,6 +300,54 @@ impl BrowserFixture {
             "{events:?}"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires native installed Chrome; runs under the Windows CI real-browser phase"]
+async fn windows_browser_real_refuses_missing_local_app_data_before_launch_effects() {
+    use cerebellum_core::journal::JournalError;
+
+    let environment = std::env::vars_os()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("LOCALAPPDATA"))
+        .collect();
+    let mut fixture = BrowserFixture::with_environment(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+        environment,
+    );
+    let custody = fixture
+        .home
+        .0
+        .join("cortexkit/cerebellum/browser/.ck-browser-profile-custody");
+    let custody_entries = || {
+        custody.is_dir().then(|| {
+            fs::read_dir(&custody)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+    };
+    let before = custody_entries();
+
+    let reply = fixture.call("launch", json!({})).await;
+    assert_eq!(reply["outcome"], "launch_refused", "{reply}");
+    assert_eq!(
+        reply["reason_code"], "windows_session_unavailable",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["remedy"],
+        "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session."
+    );
+    // The first trace event is discovery; custody and process creation come later.
+    assert!(fixture.trace.events.lock().unwrap().is_empty());
+    assert_eq!(custody_entries(), before);
+    assert!(matches!(
+        open_journal(&fixture.home.0).read_attempt(1),
+        Err(JournalError::ObligationUnknown)
+    ));
 }
 
 #[tokio::test]

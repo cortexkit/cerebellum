@@ -1,7 +1,7 @@
 //! Handle-relative primitives for a browser profile on a local Windows volume.
 
 use crate::identity::checked_path_forms;
-use crate::{current_process_token_user_sid, file_identity, FileIdentity};
+use crate::{current_process_token_user_sid, file_identity, token_facts::sid_text, FileIdentity};
 use std::cmp::Ordering;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
@@ -34,6 +34,7 @@ use windows_sys::Win32::{
         },
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
     },
     Storage::FileSystem::*,
     System::IO::IO_STATUS_BLOCK,
@@ -233,12 +234,25 @@ impl HeldRoot {
 
     /// Read the owner and DACL on a root opened with `open_for_security_read`.
     pub fn owner_and_dacl(&self) -> io::Result<String> {
+        self.security_descriptor(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?
+            .owner_and_dacl()
+    }
+
+    /// Read the owner SID on a root opened with `open_for_security_read`.
+    pub fn owner_sid(&self) -> io::Result<String> {
+        let descriptor = self.security_descriptor(OWNER_SECURITY_INFORMATION)?;
+        // The returned SID points into `descriptor`, which stays live here.
+        unsafe { sid_text(descriptor.owner()?) }
+    }
+
+    fn security_descriptor(&self, information: u32) -> io::Result<Descriptor> {
         let mut descriptor = null_mut();
+        // The returned descriptor owns the requested security fields.
         win32_result(unsafe {
             GetSecurityInfo(
                 self.file().as_raw_handle(),
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                information,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -246,7 +260,7 @@ impl HeldRoot {
                 &mut descriptor,
             )
         })?;
-        Descriptor(descriptor).owner_and_dacl()
+        Ok(Descriptor(descriptor))
     }
 
     fn profile_parent<'a>(
@@ -690,7 +704,7 @@ struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
-        // The SDDL converter allocated this descriptor with LocalAlloc.
+        // GetSecurityInfo and the SDDL converter allocate with LocalAlloc.
         unsafe { LocalFree(self.0) };
     }
 }
@@ -778,7 +792,7 @@ impl Descriptor {
         })
     }
 
-    fn apply_owner(&self, file: &File) -> io::Result<()> {
+    fn owner(&self) -> io::Result<PSID> {
         let mut owner = null_mut();
         let mut defaulted = 0;
         // The returned owner SID points into the live descriptor.
@@ -787,6 +801,11 @@ impl Descriptor {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok(owner)
+    }
+
+    fn apply_owner(&self, file: &File) -> io::Result<()> {
+        let owner = self.owner()?;
         win32_result(unsafe {
             SetSecurityInfo(
                 file.as_raw_handle(),

@@ -17,10 +17,14 @@ const ACTIVATION_MANAGER: GUID = GUID::from_u128(0x45ba127d_10a8_46ea_8ab7_56ea9
 const IACTIVATION_MANAGER: GUID = GUID::from_u128(0x2e941141_7f97_4756_ba1d_9decde894a3d);
 
 pub fn start_menu_directories() -> [io::Result<PathBuf>; 2] {
-    [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(|id| {
-        let path = TaskString::read(|out| unsafe { SHGetKnownFolderPath(id, 0, null_mut(), out) })?;
-        Ok(PathBuf::from(OsString::from_wide(path.units())))
-    })
+    [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(known_folder_path)
+}
+
+pub(crate) fn known_folder_path(id: &GUID) -> io::Result<PathBuf> {
+    // A null token requests the folder for the current user. The default
+    // flags neither create the folder nor skip checking that it exists.
+    let path = TaskString::read(|out| unsafe { SHGetKnownFolderPath(id, 0, null_mut(), out) })?;
+    Ok(PathBuf::from(OsString::from_wide(path.units())))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

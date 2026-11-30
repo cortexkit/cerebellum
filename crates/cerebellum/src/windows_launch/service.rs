@@ -181,6 +181,7 @@ impl BrowserSessionLauncher for ProductionLaunchService {
         let _trace = crate::windows_launch::real_browser_tests::setup_trace(
             self._test_trace.lock().unwrap().clone(),
         );
+        crate::windows_session_preflight::require_current_session(&self.environment)?;
         let state = self.startup.as_ref().map_err(|_| {
             json!({
                 "outcome": "internal_failure",
