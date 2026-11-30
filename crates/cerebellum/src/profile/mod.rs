@@ -3392,40 +3392,7 @@ impl ProfileLifecycle {
                 reason_code: "no_session",
             }),
             ProfileDisposition::Disposable => {
-                let uuid = match self.create_disposable(context) {
-                    Ok((uuid, _held)) => {
-                        #[cfg(windows)]
-                        self.held_profiles.insert(uuid.clone(), _held);
-                        uuid
-                    }
-                    Err(_) => {
-                        return self.closed_storage(
-                            FailureOrigin::RegistryOrStorage,
-                            "profile_disposable_creation_failed",
-                        )
-                    }
-                };
-                let id = self.next();
-                self.prepared.insert(
-                    id,
-                    PreparedState {
-                        id,
-                        invocation_id: invocation.id.clone(),
-                        reservation_id: reservation.id.clone(),
-                        context_fingerprint: context.fingerprint(),
-                        conversation_key: conversation,
-                        project_id: context.agent_project_id().to_string(),
-                        kind: PreparedKind::Creating(ProfileKind::Disposable),
-                        freshly_created: true,
-                        profile_uuid: Some(uuid),
-                        profile_name: None,
-                        terminal: None,
-                    },
-                );
-                PrepareResult::Prepared(PreparedOpen {
-                    namespace: self.namespace,
-                    id,
-                })
+                self.prepare_disposable(invocation, reservation, context, None)
             }
             ProfileDisposition::Durable => {
                 self.prepare_durable(invocation, reservation, context, conversation)
@@ -3623,12 +3590,56 @@ impl ProfileLifecycle {
         })
     }
 
+    fn prepare_disposable(
+        &mut self,
+        invocation: &InvocationToken,
+        reservation: &JournalReservationHandle,
+        context: &StampedBindContext,
+        target: Option<String>,
+    ) -> PrepareResult {
+        let uuid = match self.create_disposable(context, target) {
+            Ok((uuid, _held)) => {
+                #[cfg(windows)]
+                self.held_profiles.insert(uuid.clone(), _held);
+                uuid
+            }
+            Err(_) => {
+                return self.closed_storage(
+                    FailureOrigin::RegistryOrStorage,
+                    "profile_disposable_creation_failed",
+                )
+            }
+        };
+        let id = self.next();
+        self.prepared.insert(
+            id,
+            PreparedState {
+                id,
+                invocation_id: invocation.id.clone(),
+                reservation_id: reservation.id.clone(),
+                context_fingerprint: context.fingerprint(),
+                conversation_key: context.conversation_key().to_string(),
+                project_id: context.agent_project_id().to_string(),
+                kind: PreparedKind::Creating(ProfileKind::Disposable),
+                freshly_created: true,
+                profile_uuid: Some(uuid),
+                profile_name: None,
+                terminal: None,
+            },
+        );
+        PrepareResult::Prepared(PreparedOpen {
+            namespace: self.namespace,
+            id,
+        })
+    }
+
     fn create_disposable(
         &self,
         context: &StampedBindContext,
+        target: Option<String>,
     ) -> Result<(String, CreationHold), RegistryError> {
         let uuid = self.registry.new_uuid(context, ProfileKind::Disposable)?;
-        let target = format!("profiles/{uuid}");
+        let target = target.unwrap_or_else(|| format!("profiles/{uuid}"));
         let _lock = self.registry.acquire_slot_lock()?;
         #[cfg(not(windows))]
         if self.registry.profile_target(&target, false).is_ok() {

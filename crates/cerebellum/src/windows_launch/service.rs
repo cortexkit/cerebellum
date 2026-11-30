@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::num::NonZeroU64;
 #[cfg(test)]
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
@@ -26,6 +27,8 @@ use crate::windows_launch::{
 };
 use crate::JournalPersistence;
 
+#[path = "capture.rs"]
+pub(crate) mod capture;
 #[path = "live.rs"]
 mod live;
 #[path = "writer.rs"]
@@ -54,6 +57,7 @@ pub struct ProductionLaunchService {
     config: BrowserConfig,
     roots: DiscoveryRoots,
     environment: Vec<(OsString, OsString)>,
+    capture_root: Option<PathBuf>,
 }
 
 impl ProductionLaunchService {
@@ -62,10 +66,16 @@ impl ProductionLaunchService {
         persistence: JournalPersistence,
         registry: &LaunchRecoveryRegistry,
     ) -> Self {
+        let environment: Vec<_> = std::env::vars_os().collect();
+        let capture_root = (persistence == JournalPersistence::Durable)
+            .then(|| capture::root_from_environment(&environment))
+            .flatten();
         let startup = match persistence {
             JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
                 .ok_or(RecoveryFailure::JournalOpen)
-                .and_then(|home| writer::LaunchState::durable(&home, &config)),
+                .and_then(|home| {
+                    writer::LaunchState::durable(&home, &config, capture_root.as_deref())
+                }),
             JournalPersistence::Isolated => writer::LaunchState::isolated(),
         };
         let service = Self {
@@ -74,7 +84,8 @@ impl ProductionLaunchService {
             _test_trace: TestTrace::default(),
             config,
             roots: DiscoveryRoots::from_environment(),
-            environment: std::env::vars_os().collect(),
+            environment,
+            capture_root,
         };
         service.publish_recovery(registry);
         service
@@ -97,7 +108,8 @@ impl ProductionLaunchService {
         roots: DiscoveryRoots,
         environment: Vec<(OsString, OsString)>,
     ) -> Result<Self, RecoveryFailure> {
-        let startup = writer::LaunchState::durable(home, &config)?;
+        let capture_root = capture::root_from_environment(&environment);
+        let startup = writer::LaunchState::durable(home, &config, capture_root.as_deref())?;
         Ok(Self {
             startup: Ok(Arc::new(startup)),
             pending_profiles: Mutex::default(),
@@ -105,6 +117,7 @@ impl ProductionLaunchService {
             config,
             roots,
             environment,
+            capture_root,
         })
     }
 

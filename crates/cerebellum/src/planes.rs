@@ -181,12 +181,12 @@ impl Planes {
         // Platforms without a launcher still get None: ProductionLaunchService
         // resolves one at construction, so this cannot advertise a launch it
         // cannot perform.
+        let capture_deadline = browser_config
+            .as_ref()
+            .map_or(30_000, |config| config.navigation_settle_deadline_ms);
+        #[cfg(not(all(windows, feature = "windows-browser-release")))]
         let capture = Arc::new(login_capture::CaptureModule::new(
-            login_capture::CaptureEnv::production(
-                browser_config
-                    .as_ref()
-                    .map_or(30_000, |config| config.navigation_settle_deadline_ms),
-            ),
+            login_capture::CaptureEnv::production(capture_deadline),
         ));
         // Built before the launch service, which publishes what its startup
         // recovery kept into this plane's registry.
@@ -264,11 +264,22 @@ impl Planes {
                     service as Arc<dyn browser_session::BrowserSessionLauncher>
                 });
         #[cfg(all(windows, feature = "windows-browser-release"))]
-        let launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>> =
-            browser_config.clone().map(|config| {
+        let (launch_service, capture) = {
+            let service = browser_config.clone().map(|config| {
                 open_windows_launch(config, journal, &management.launch_recovery_registry())
-                    as Arc<dyn browser_session::BrowserSessionLauncher>
             });
+            let capture = Arc::new(login_capture::CaptureModule::new(
+                browser_launch_service::capture::capture_env(
+                    capture_deadline,
+                    service.as_ref().and_then(|service| service.capture_root()),
+                ),
+            ));
+            let launch_service = service.map(|service| {
+                capture.set_launcher(service.clone());
+                service as Arc<dyn browser_session::BrowserSessionLauncher>
+            });
+            (launch_service, capture)
+        };
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",

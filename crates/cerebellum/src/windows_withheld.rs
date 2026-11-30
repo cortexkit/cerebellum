@@ -22,7 +22,6 @@ const ACTION_WITHHELD: Refusal = Refusal {
 const OWN_ACTIONS: &[(&str, &str, Refusal)] = &[
     ("present", management::PRESENT, ACTION_WITHHELD),
     ("resume", management::RESUME, ACTION_WITHHELD),
-    ("capture_login", management::CAPTURE_LOGIN, ACTION_WITHHELD),
     ("fill_login", browser::fill::FILL_LOGIN, ACTION_WITHHELD),
     ("import_login", management::IMPORT_LOGIN, ACTION_WITHHELD),
 ];
@@ -32,7 +31,7 @@ pub(super) fn tool_refusal(name: &str, arguments: &Value) -> Option<&'static Ref
 }
 
 pub(super) fn tool_dispatch_refusal(name: &str, arguments: &Value) -> Option<&'static Refusal> {
-    // Present, resume, capture and import still run the management route's
+    // Present, resume and import still run the management route's
     // authorization checks. That dispatcher refuses them before any backend call.
     tool_refusal_for(name, arguments, |legacy| {
         legacy == browser::fill::FILL_LOGIN
@@ -195,13 +194,7 @@ mod tests {
     #[tokio::test]
     async fn windows_browser_bound_withheld_table_never_dispatches() {
         let planes = Planes::new(Arc::new(HealthState::new()));
-        let expected = [
-            "present",
-            "resume",
-            "capture_login",
-            "fill_login",
-            "import_login",
-        ];
+        let expected = ["present", "resume", "fill_login", "import_login"];
         assert_eq!(
             OWN_ACTIONS
                 .iter()

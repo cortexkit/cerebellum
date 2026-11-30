@@ -28,8 +28,9 @@ use windows_sys::Win32::{
     Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
     Security::{
         Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -194,6 +195,36 @@ impl HeldRoot {
 
     pub fn read_identity(&self) -> Result<FileIdentity, OpenError> {
         Ok(file_identity(self.file())?)
+    }
+
+    /// Read the owner and DACL without following a pathname after opening the root.
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        let handle = unsafe {
+            ReOpenFile(
+                self.file().as_raw_handle(),
+                READ_CONTROL,
+                SHARE_HELD,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        let mut descriptor = null_mut();
+        win32_result(unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        })?;
+        Descriptor(descriptor).owner_and_dacl()
     }
 
     fn profile_parent<'a>(
@@ -647,7 +678,37 @@ fn private_descriptor() -> io::Result<Descriptor> {
     Descriptor::new(&format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))
 }
 
+/// Render the profile creation descriptor in the same form as the Windows owner and DACL reading.
+pub fn private_directory_descriptor() -> io::Result<String> {
+    private_descriptor()?.owner_and_dacl()
+}
+
 impl Descriptor {
+    fn owner_and_dacl(&self) -> io::Result<String> {
+        let mut text = null_mut();
+        let mut length = 0;
+        if unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                self.0,
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if text.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Copy the returned buffer before freeing the allocation.
+        let units = unsafe { std::slice::from_raw_parts(text, length as usize) };
+        let rendered = String::from_utf16(units.strip_suffix(&[0]).unwrap_or(units));
+        unsafe { LocalFree(text.cast()) };
+        rendered.map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
     fn new(sddl: &str) -> io::Result<Self> {
         let wide = wide_z(OsStr::new(sddl))?;
         let mut descriptor = null_mut();

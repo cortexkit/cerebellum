@@ -146,6 +146,71 @@ impl Drop for Attached {
     }
 }
 
+#[cfg(feature = "windows-browser-release")]
+#[test]
+fn windows_capture_recovery_requires_attachment_holder_and_directory_identity() {
+    let mut fixture = Attached::new();
+    let lifecycle = fixture.lifecycle.as_mut().unwrap();
+    let context = StampedBindContext::validate(BindFacts {
+        principal: "direct:agent".into(),
+        conversation_key: "capture-conversation".into(),
+        agent_project_id: "capture-project".into(),
+        session_kind: Some("primary".into()),
+        session_kind_attested: true,
+        profile_disposition: Some("durable".into()),
+        effective_capability_scope: Some(vec!["browser.capture_login".into()]),
+        provenance: "daemon_attested_spec_a".into(),
+    })
+    .unwrap();
+    let (uuid, held) = lifecycle
+        .create_disposable(&context, Some("profiles/profile-a1".into()))
+        .unwrap();
+    let directory = held.path().to_owned();
+    let attachment =
+        WindowsAttachment::new("capture-holder", "capture-a1", supervisor(42)).unwrap();
+    lifecycle
+        .registry
+        .update_record_by_uuid(&uuid, |record| {
+            record.state = ProfileState::Attached;
+            record.attachment_id = Some(attachment.id.clone());
+            record.process = Some(attachment.process.clone());
+            Ok(())
+        })
+        .unwrap();
+    drop(held);
+    let mut recover = |holder, attempt, generation, gone| {
+        lifecycle.delete_recovered_windows_capture(
+            &directory,
+            &uuid,
+            holder,
+            attempt,
+            generation,
+            &|| gone,
+        )
+    };
+    assert!(recover("different-holder", "capture-a1", supervisor(42), true).is_err());
+    assert!(recover("capture-holder", "capture-a2", supervisor(42), true).is_err());
+    assert!(recover("capture-holder", "capture-a1", supervisor(43), true).is_err());
+    assert!(recover("capture-holder", "capture-a1", supervisor(42), false).is_err());
+    let original = directory.with_file_name("original-a1");
+    fs::rename(&directory, &original).unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("replacement"), b"unchanged").unwrap();
+    assert!(recover("capture-holder", "capture-a1", supervisor(42), true).is_err());
+    assert_eq!(
+        fs::read(directory.join("replacement")).unwrap(),
+        b"unchanged"
+    );
+    fs::remove_dir_all(&directory).unwrap();
+    fs::rename(original, &directory).unwrap();
+    recover("capture-holder", "capture-a1", supervisor(42), true).unwrap();
+    assert!(!directory.exists());
+    assert!(
+        fixture.directory.exists(),
+        "capture cleanup must not touch the other profile"
+    );
+}
+
 #[test]
 fn windows_profile_attachment_requires_the_exact_holder_attempt_and_filetime() {
     let fixture = Attached::new();

@@ -14,7 +14,7 @@ use crate::{
     },
     browser_launch_readiness::{
         AttestedReadinessError, FailedLaunchRollback, HandshakeProcess,
-        ProfileStartupIndeterminate, SystemHandshakeClock,
+        ProfileStartupIndeterminate, ReadyAttestedBrowser, SystemHandshakeClock,
     },
     browser_launch_shared::{map_readiness_error, stamped_context},
     browser_session::{
@@ -23,15 +23,23 @@ use crate::{
     },
     profile::{
         DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileDisposition,
-        ProfileLifecycle,
+        ProfileLifecycle, StampedBindContext,
     },
     profile_custody::{current_supervisor_generation, with_lease_holder, ProfileCustodyKey},
     windows_launch::{
         discovery::{DiscoveryError, PreparedExecutable},
         launcher::ProfileLaunchInput,
         recovery::CustodyLocks,
+        teardown::Released,
     },
 };
+
+pub(super) struct ProfileScope<'a> {
+    pub lifecycle: ProfileLifecycle,
+    pub key: ProfileCustodyKey,
+    pub context: &'a StampedBindContext,
+    pub capture_id: Option<&'a str>,
+}
 
 use super::{
     writer::{Journal, LaunchState},
@@ -47,12 +55,32 @@ impl ProductionLaunchService {
         accepted: &AcceptedBindFacts,
     ) -> Result<LaunchedBrowser, Value> {
         let attempt = new_attempt_id()?;
-        let mut profile = self.take_profile(state, journal, accepted, &attempt)?;
+        let profile = self.take_profile(state, journal, accepted, &attempt)?;
+        let (ready, cleanup) =
+            self.launch_held(state, journal, executable, accepted, &attempt, profile)?;
+        Ok(Self::live_session(ready, Box::new(cleanup)))
+    }
+
+    pub(super) fn launch_held(
+        &self,
+        state: &Arc<LaunchState>,
+        journal: &mut Journal,
+        executable: PreparedExecutable,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+        mut profile: ProfileCleanup,
+    ) -> Result<
+        (
+            ReadyAttestedBrowser<Released, crate::cdp::WindowsCdpPipe>,
+            LiveCleanup,
+        ),
+        Value,
+    > {
         #[cfg(test)]
         crate::windows_launch::real_browser_tests::mark("custody acquired");
         let holder = profile.holder.clone();
         let prepared = profile
-            .launch_input(accepted, &attempt)
+            .launch_input(accepted, attempt)
             .and_then(|input| self.prepare_barred(executable, input));
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -77,7 +105,7 @@ impl ProductionLaunchService {
                         .push(profile);
                 } else if matches!(error, AttestedReadinessError::AttestedLaunch(_)) {
                     journal
-                        .finish_windows_failed_launch(&holder, &attempt)
+                        .finish_windows_failed_launch(&holder, attempt)
                         .map_err(|_| internal_failure_reply("journal_finalization"))?;
                 }
                 return Err(map_readiness_error(error));
@@ -103,9 +131,9 @@ impl ProductionLaunchService {
         };
         #[cfg(test)]
         crate::windows_launch::real_browser_tests::mark("ready");
-        Ok(Self::live_session(
+        Ok((
             ready,
-            Box::new(LiveCleanup {
+            LiveCleanup {
                 profile,
                 state: Arc::clone(state),
                 commitment,
@@ -113,11 +141,11 @@ impl ProductionLaunchService {
                 result: None,
                 #[cfg(test)]
                 trace: crate::windows_launch::real_browser_tests::current_trace(),
-            }),
+            },
         ))
     }
 
-    fn rollback_before_ready(
+    pub(super) fn rollback_before_ready(
         &self,
         state: &LaunchState,
         mut profile: ProfileCleanup,
@@ -189,9 +217,37 @@ impl ProductionLaunchService {
             ),
             ProfileDisposition::None => return Err(no_profile()),
         };
-        let mut lifecycle = state
+        let lifecycle = state
             .lifecycle()
             .map_err(|_| internal_failure_reply("profile_registry"))?;
+        self.take_bound_profile(
+            state,
+            journal,
+            accepted,
+            attempt,
+            ProfileScope {
+                lifecycle,
+                key,
+                context: &context,
+                capture_id: None,
+            },
+        )
+    }
+
+    pub(super) fn take_bound_profile(
+        &self,
+        state: &LaunchState,
+        journal: &Journal,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+        scope: ProfileScope<'_>,
+    ) -> Result<ProfileCleanup, Value> {
+        let ProfileScope {
+            mut lifecycle,
+            key,
+            context,
+            capture_id,
+        } = scope;
         let mut locks = CustodyLocks::open_filesystem(lifecycle.registry().root().canonical_path())
             .map_err(
                 |_| json!({"outcome": "custody_locks_unavailable", "stage": "custody_locks"}),
@@ -217,17 +273,15 @@ impl ProductionLaunchService {
                 cortexkit_resource_busy::Holder::flow(id.clone())
             });
         let prepared = with_lease_holder(holder, || {
-            binding.acquire_and_prepare_with(
+            binding.acquire_and_prepare_by(
                 key,
-                &invocation,
-                &reservation,
-                &context,
                 |lifecycle, locks, key, holder| {
                     locks.acquire_windows_recovering(
                         key,
                         holder,
                         |directory, old, supervisor, still_gone| {
-                            journal.windows_pre_intent(old.as_str(), None)
+                            capture_id.is_none()
+                                && journal.windows_pre_intent(old.as_str(), None)
                                 && directory.is_none_or(|directory| {
                                     lifecycle
                                         .recover_windows_attachment(
@@ -244,6 +298,12 @@ impl ProductionLaunchService {
                                 })
                         },
                     )
+                },
+                |lifecycle| match capture_id {
+                    Some(id) => {
+                        lifecycle.prepare_windows_capture(&invocation, &reservation, context, id)
+                    }
+                    None => lifecycle.prepare_context_open(&invocation, &reservation, context),
                 },
             )
         })
@@ -269,6 +329,7 @@ impl ProductionLaunchService {
             locks,
             held: Some(opened),
             rollback_failure: None,
+            capture: capture_id.is_some(),
         })
     }
 }
@@ -311,9 +372,14 @@ pub(super) struct ProfileCleanup {
     locks: CustodyLocks,
     held: Option<HeldOpenedProfile>,
     rollback_failure: Option<CleanupStage>,
+    capture: bool,
 }
 
 impl ProfileCleanup {
+    pub(super) fn directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+
     fn launch_input(
         &self,
         accepted: &AcceptedBindFacts,
@@ -335,7 +401,11 @@ impl ProfileCleanup {
             profile: LaunchProfileIdentity {
                 profile_uuid: self.uuid.clone(),
                 canonical_profile_path: Vec::new(),
-                disposition: LaunchProfile::Registry(accepted.identity.profile_disposition),
+                disposition: if self.capture {
+                    LaunchProfile::Capture
+                } else {
+                    LaunchProfile::Registry(accepted.identity.profile_disposition)
+                },
             },
             canonical_directory: self.directory.clone(),
             working_directory: PathBuf::from(path.spawn()),
@@ -387,7 +457,7 @@ impl FailedLaunchRollback for ProfileCleanup {
     }
 }
 
-struct LiveCleanup {
+pub(super) struct LiveCleanup {
     profile: ProfileCleanup,
     state: Arc<LaunchState>,
     commitment: SessionCommitment,

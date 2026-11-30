@@ -144,6 +144,25 @@ where
             crate::profile_custody::ProfileCustodyLockError,
         >,
     ) -> Result<HeldPreparedProfile, BrowserLaunchOutcome> {
+        self.acquire_and_prepare_by(key, acquire, |lifecycle| {
+            lifecycle.prepare_context_open(invocation, reservation, context)
+        })
+    }
+
+    pub(crate) fn acquire_and_prepare_by(
+        &mut self,
+        key: ProfileCustodyKey,
+        acquire: impl FnOnce(
+            &ProfileLifecycle,
+            &mut ProfileCustodyLocks<J, P>,
+            ProfileCustodyKey,
+            HolderId,
+        ) -> Result<
+            ProfileCustodyAcquisition,
+            crate::profile_custody::ProfileCustodyLockError,
+        >,
+        prepare: impl FnOnce(&mut ProfileLifecycle) -> PrepareResult,
+    ) -> Result<HeldPreparedProfile, BrowserLaunchOutcome> {
         let holder_id =
             self.locks
                 .mint_holder()
@@ -173,10 +192,7 @@ where
                 std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
             );
         }
-        let prepared = match self
-            .lifecycle
-            .prepare_context_open(invocation, reservation, context)
-        {
+        let prepared = match prepare(self.lifecycle) {
             PrepareResult::Prepared(prepared) => prepared,
             PrepareResult::Closed(outcome) => {
                 let primary = map_profile_outcome(outcome);
