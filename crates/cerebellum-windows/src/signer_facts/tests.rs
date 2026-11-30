@@ -2,6 +2,12 @@ use super::*;
 use crate::lock_image_file;
 use std::fs;
 
+mod held_catalog_probe;
+mod hybrid_catalog;
+mod legacy_catalog;
+
+use legacy_catalog::{catalog_with, CatalogContext};
+
 const ALGORITHMS: [CatalogAlgorithm; 2] = [CatalogAlgorithm::Sha256, CatalogAlgorithm::Sha1];
 
 struct Scratch(PathBuf);
@@ -110,6 +116,101 @@ fn windows_wintrust_verifies_a_catalog_with_namespace_handles_held() {
     }
 }
 
+#[test]
+fn windows_wintrust_ignores_pc_catalog_context_for_membership() {
+    assert!(
+        !include_str!("../signer_facts.rs").contains("pcCatalogContext"),
+        "only the test provider may supply a catalog context"
+    );
+    let system = crate::windows_system_directory().unwrap();
+    for member_name in ["cmd.exe", "notepad.exe"] {
+        let image = lock_image_file(&system.join(member_name)).unwrap();
+        let namespace = image.device_namespace().unwrap();
+        let matches = namespace.catalog_matches().unwrap();
+        assert!(!matches.is_empty(), "{member_name}: no indexed catalog");
+        let ids: HashSet<_> = matches
+            .iter()
+            .map(|m| file_identity(m.catalog.file()).unwrap())
+            .collect();
+        let (other_name, wrong_context) = unrelated_catalog(member_name, &ids);
+        for member in matches {
+            let catalog = member.catalog_namespace().unwrap();
+            let context = CatalogContext::from_file(&member.catalog).unwrap();
+            let correct = catalog_with(
+                &member,
+                &namespace.provider_path,
+                &catalog.provider_path,
+                Some(&context),
+                ProviderState::reading,
+            )
+            .unwrap();
+            // Compare only the catalog input selection; both verification
+            // calls use the same provider flags and signer projection.
+            let named = catalog_with(
+                &member,
+                &namespace.provider_path,
+                &catalog.provider_path,
+                None,
+                ProviderState::reading,
+            )
+            .unwrap();
+            // Keep the correct filename while supplying an unrelated certificate trust list.
+            // A matching signer demonstrates that the context does not bind membership.
+            let crossed = catalog_with(
+                &member,
+                &namespace.provider_path,
+                &catalog.provider_path,
+                Some(&wrong_context),
+                ProviderState::reading,
+            )
+            .unwrap();
+            println!(
+                "held catalog {member_name}: correct={}, by name={}, crossed with {other_name}={}",
+                status(&correct),
+                status(&named),
+                status(&crossed)
+            );
+            assert!(
+                matches!(correct, AuthenticodeFacts::Signer(_)),
+                "WinTrust did not verify the held catalog's membership and chain: {correct:?}"
+            );
+            assert!(
+                correct == named,
+                "the held and named catalog signer readings differ"
+            );
+            assert!(
+                crossed == named,
+                "WinTrust no longer returns the named catalog's signer with an unrelated CTL: {}",
+                status(&crossed)
+            );
+        }
+    }
+}
+
+fn unrelated_catalog(
+    member_name: &str,
+    ids: &HashSet<crate::FileIdentity>,
+) -> (&'static str, CatalogContext) {
+    for (other_name, path) in built_in_paths() {
+        if other_name == member_name || !path.try_exists().unwrap() {
+            continue;
+        }
+        let other = lock_image_file(&path).unwrap();
+        let other_namespace = other.device_namespace().unwrap();
+        let members = other_namespace.catalog_matches().unwrap();
+        if let Some(wrong) = members
+            .iter()
+            .find(|m| !ids.contains(&file_identity(m.catalog.file()).unwrap()))
+        {
+            let context = CatalogContext::from_file(&wrong.catalog).unwrap_or_else(|err| {
+                panic!("{other_name} CTL decode: {err} ({:?})", err.raw_os_error())
+            });
+            return (other_name, context);
+        }
+    }
+    panic!("{member_name}: the built-in fixtures must include an unrelated catalog");
+}
+
 fn built_in_paths() -> Vec<(&'static str, PathBuf)> {
     let system = crate::windows_system_directory().unwrap();
     let windows = system.parent().unwrap();
@@ -151,7 +252,9 @@ fn windows_signer_reports_native_protected_path_diagnostics() {
             let result = filtered_writability(&catalog, &filtered, false);
             println!(
                 "protected-path {name} catalog {index}: current={:?} chrome-filtered={result:?}",
-                catalog.catalog_namespace_writability()
+                catalog.catalog_namespace_writability(
+                    &crate::writability::DesktopAclToken::current().unwrap()
+                )
             );
             protected_catalogs &= result == NotWritable;
         }
@@ -310,11 +413,21 @@ fn windows_catalog_wintrust_status_follows_member_handle_not_path() {
         for algorithm in ALGORITHMS {
             for member in catalog_matches(&image, &[algorithm]).unwrap() {
                 let catalog = member.catalog_namespace().unwrap();
-                let normal = namespace.catalog_facts(&member, &catalog).unwrap();
-                let crossed = catalog_facts(
+                let context = CatalogContext::from_file(&member.catalog).unwrap();
+                let normal = catalog_with(
+                    &member,
+                    &namespace.provider_path,
+                    &catalog.provider_path,
+                    Some(&context),
+                    ProviderState::reading,
+                )
+                .unwrap();
+                let crossed = catalog_with(
                     &member,
                     &plain_namespace.provider_path,
                     &catalog.provider_path,
+                    Some(&context),
+                    ProviderState::reading,
                 )
                 .unwrap();
                 assert_eq!(normal, crossed, "catalog provider changed its decision with another file's path: {path:?}, {algorithm:?}");

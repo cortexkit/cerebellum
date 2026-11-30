@@ -9,6 +9,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
+mod resource_attribute;
+
 #[test]
 fn windows_namespace_withholds_on_nonempty_resource_policy() {
     use super::acl_fixture::fixture_descriptor;
@@ -21,6 +23,102 @@ fn windows_namespace_withholds_on_nonempty_resource_policy() {
     assert!(
         require_no_resource_policy(&nonempty).is_err(),
         "nonempty policy descriptor was admitted"
+    );
+}
+
+#[test]
+fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
+    use super::acl_fixture::fixture_descriptor;
+    use windows_sys::Win32::System::SystemServices::SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE;
+
+    let fixture = Fixture::new();
+    let held = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(SHARE_ALL)
+        .open(fixture.root.join(IMAGE))
+        .unwrap();
+    let token = impersonation_token().unwrap();
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::NotWritable
+    );
+
+    let attribute = fixture_descriptor(r#"S:(RA;;;;;WD;("Cerebellum.Test",TS,0,"probe"))"#)
+        .unwrap_or_else(|error| {
+            panic!(
+                "resource attribute SDDL: {error} ({:?})",
+                error.raw_os_error()
+            )
+        });
+    // The read-only handle and AccessCheck token are acquired before granting
+    // temporary access to a separate setup handle.
+    fixture.set(IMAGE, READ_EXECUTE | WRITE_DAC | WRITE_OWNER);
+    let setup = resource_attribute::install(&fixture.root.join(IMAGE), &attribute);
+    fixture.set(IMAGE, READ_EXECUTE);
+    setup.unwrap_or_else(|error| panic!("could not install the resource attribute: {error}"));
+    assert!(!access_check(&token, &held, IMAGE_FILE_MASK).unwrap());
+
+    // A scope-only read shows whether Windows returns the attribute even
+    // when the query omits the resource-attribute flag.
+    let scope_only =
+        read_security_descriptor(&held, DACL_SUBJECT_INFORMATION | SCOPE_SECURITY_INFORMATION)
+            .map(|descriptor| sacl_ace_types(&descriptor));
+    println!("resource-attribute GetSecurityInfo scope-only ACE types: {scope_only:?}");
+    let types = sacl_ace_types(&namespace_security_descriptor(&held).unwrap());
+    println!("resource-attribute GetSecurityInfo namespace ACE types: {types:?}");
+    assert_eq!(
+        types.first(),
+        Some(&SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE),
+        "the namespace GetSecurityInfo request omitted the installed resource attribute"
+    );
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::Unknown,
+        "a native resource attribute did not withhold"
+    );
+}
+
+fn sacl_ace_types(descriptor: &SecurityDescriptor) -> Vec<u32> {
+    let mut acl = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    // The returned ACL and its ACEs borrow from the live descriptor.
+    assert_ne!(
+        unsafe { GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut acl, &mut defaulted) },
+        0
+    );
+    if present == 0 || acl.is_null() {
+        return Vec::new();
+    }
+    (0..u32::from(unsafe { (*acl).AceCount }))
+        .map(|index| {
+            let mut ace = null_mut();
+            assert_ne!(unsafe { GetAce(acl, index, &mut ace) }, 0);
+            assert!(!ace.is_null());
+            u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType })
+        })
+        .collect()
+}
+
+#[test]
+fn windows_namespace_withholds_when_security_information_is_unreadable() {
+    let fixture = Fixture::new();
+    let held = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(fixture.root.join(IMAGE))
+        .unwrap();
+    let token = impersonation_token().unwrap();
+    let error = namespace_security_descriptor(&held)
+        .err()
+        .expect("handle lacks READ_CONTROL");
+    println!(
+        "resource-attribute GetSecurityInfo on unreadable handle: {:?}",
+        error.raw_os_error()
+    );
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::Unknown,
+        "an unreadable namespace request did not withhold"
     );
 }
 

@@ -108,8 +108,8 @@ pub use file_identity::{file_identity, FileIdentity};
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
 #[cfg(windows)]
 pub use image_file_facts::{
-    lock_image_file, retain_image_process, ImageMappingReading, LockedImageFile,
-    ProcessPackageFields,
+    lock_image_file, retain_image_process, system_windows_directory, ImageMappingReading,
+    LockedImageFile, ProcessPackageFields,
 };
 #[cfg(windows)]
 pub use image_namespace::{ImageNamespace, ImageVolume};
@@ -142,7 +142,7 @@ pub use process_readings::system_time_100ns;
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
 #[cfg(windows)]
-pub use signer_facts::{AuthenticodeFacts, CatalogMember, SignerFields};
+pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(target_os = "windows")]
@@ -158,8 +158,8 @@ pub use window_identity_facts::{
 #[cfg(windows)]
 pub use window_state_facts::{
     desktop_z_order, foreground_window_number, gui_thread_windows, input_desktop_name,
-    root_window_number, set_foreground_window, window_owner, window_state_facts, GuiThreadWindows,
-    WindowStateFacts,
+    root_window_number, set_foreground_window, shell_window_facts, window_owner,
+    window_state_facts, GuiThreadWindows, ShellWindowFacts, WindowStateFacts,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{

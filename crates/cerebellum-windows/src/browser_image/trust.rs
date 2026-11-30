@@ -366,7 +366,7 @@ impl Drop for TrustSession {
     }
 }
 
-fn microsoft_root_status(chain: &CERT_CHAIN_CONTEXT) -> Result<u32, ImageReadError> {
+pub(crate) fn microsoft_root_status(chain: &CERT_CHAIN_CONTEXT) -> Result<u32, ImageReadError> {
     let params = CERT_CHAIN_POLICY_PARA {
         cbSize: size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
         ..Default::default()
