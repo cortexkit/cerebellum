@@ -1,7 +1,8 @@
 //! Account, group and privilege readings for the desktop ACL subject.
 
 use super::*;
-use windows_sys::Win32::Foundation::{HANDLE, LUID};
+use std::ffi::c_void;
+use windows_sys::Win32::Foundation::{ERROR_BAD_LENGTH, HANDLE, LUID};
 #[cfg(test)]
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::{
@@ -197,7 +198,7 @@ fn build_id(id: LUID) -> (u32, i32) {
 }
 
 fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
-    let stats = token_data(token, TokenStatistics)?.value::<TOKEN_STATISTICS>()?;
+    let stats = token_value::<TOKEN_STATISTICS>(token, TokenStatistics)?;
     let user = token_data(token, TokenUser)?;
     let user_sid = sid_bytes(user.value::<TOKEN_USER>()?.User.Sid)?;
     let data = token_data(token, TokenGroups)?;
@@ -206,14 +207,11 @@ fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
         .iter()
         .map(|group| Ok((sid_bytes(group.Sid)?, group.Attributes)))
         .collect::<io::Result<Vec<_>>>()?;
-    let session = token_data(token, TokenSessionId)?.value::<u32>()?;
-    let elevated = token_data(token, TokenElevation)?
-        .value::<TOKEN_ELEVATION>()?
-        .TokenIsElevated
-        != 0;
+    let session = token_value::<u32>(token, TokenSessionId)?;
+    let elevated = token_value::<TOKEN_ELEVATION>(token, TokenElevation)?.TokenIsElevated != 0;
     let restricted = unsafe { IsTokenRestricted(token) } != 0;
     let ownership_privilege = ownership_privilege(token).ok();
-    let after = token_data(token, TokenStatistics)?.value::<TOKEN_STATISTICS>()?;
+    let after = token_value::<TOKEN_STATISTICS>(token, TokenStatistics)?;
     if build_id(stats.ModifiedId) != build_id(after.ModifiedId) {
         return Err(refused());
     }
@@ -228,6 +226,30 @@ fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
         token_id: build_id(stats.TokenId),
         modified_id: build_id(stats.ModifiedId),
     })
+}
+
+fn token_value<T: Default>(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<T> {
+    let mut value = T::default();
+    let len = size_of::<T>() as u32;
+    let mut written = 0;
+    // The fixed-size classes have documented layouts. Query their exact
+    // buffers directly rather than depending on their null-buffer behavior.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            (&mut value as *mut T).cast(),
+            len,
+            &mut written,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if written != len {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 fn sid_bytes(sid: PSID) -> io::Result<Vec<u8>> {
@@ -357,24 +379,34 @@ impl TokenData {
 }
 
 fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<TokenData> {
+    sized_token_data(|buffer, bytes, written| {
+        // The first call passes null with length zero; the second supplies the
+        // aligned, bounded buffer allocated for the reported length.
+        if unsafe { GetTokenInformation(token, class, buffer, bytes, written) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn sized_token_data(
+    mut query: impl FnMut(*mut c_void, u32, &mut u32) -> io::Result<()>,
+) -> io::Result<TokenData> {
     let mut bytes = 0;
-    // A null buffer asks the system for the size of its variable-length result.
-    let sized = unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut bytes) };
-    let error = io::Error::last_os_error();
-    if sized != 0 || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+    let error = query(null_mut(), 0, &mut bytes).err().ok_or_else(invalid)?;
+    // A length error from the sizing call is useful only if Windows supplies
+    // a bounded size. It is not a successful token reading.
+    if !matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_INSUFFICIENT_BUFFER | ERROR_BAD_LENGTH)
+    ) || !(4..=1024 * 1024).contains(&bytes)
+    {
         return Err(error);
-    }
-    if !(4..=1024 * 1024).contains(&bytes) {
-        return Err(invalid());
     }
     let mut words = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
     let mut written = 0;
-    // Pointer-aligned storage has space for the complete native result.
-    if unsafe { GetTokenInformation(token, class, words.as_mut_ptr().cast(), bytes, &mut written) }
-        == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    query(words.as_mut_ptr().cast(), bytes, &mut written)?;
     if written > bytes {
         return Err(invalid());
     }

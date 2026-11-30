@@ -1,6 +1,9 @@
 //! Bind the token used for namespace ACL reads to the active desktop's logon.
 
 use super::{current_generation, read_fact, remaining, require_catalog_context, IdentityError};
+use cerebellum_windows::image_status::{
+    CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+};
 use cerebellum_windows::writability::{
     administrators_sid, console_account_facts, ConsoleAccountFacts, DesktopAclToken,
     DesktopTokenFacts, InstallWritability, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT,
@@ -180,11 +183,15 @@ fn require_explorer_image(
 }
 
 fn require_microsoft_root(reading: MicrosoftRootFacts) -> Result<(), IdentityError> {
+    // WinTrust already reported success. As in the bridge's cached-revocation
+    // rule, missing cache data is the only permitted primary-chain error.
+    const OFFLINE_BITS: u32 =
+        CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
     match reading {
         MicrosoftRootFacts::Chain {
-            errors: 0,
-            microsoft_root: 0,
-        } => Ok(()),
+            errors,
+            microsoft_root,
+        } if microsoft_root == 0 && errors & !OFFLINE_BITS == 0 => Ok(()),
         MicrosoftRootFacts::Status(code) => Err(IdentityError::AuthenticodeStatus(code)),
         _ => Err(IdentityError::ReadingUnavailable),
     }

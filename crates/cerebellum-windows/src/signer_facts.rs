@@ -492,7 +492,7 @@ impl ImageNamespace<'_> {
             member,
             &self.provider_path,
             &catalog.provider_path,
-            &context,
+            Some(&context),
             read,
         );
         catalog.recheck_provider_file()?;
@@ -562,7 +562,7 @@ fn catalog_with<T>(
     member: &CatalogMember<'_>,
     path: &Path,
     catalog: &Path,
-    context: &CatalogContext,
+    context: Option<&CatalogContext>,
     read: impl FnOnce(ProviderState) -> T,
 ) -> io::Result<T> {
     let path = wide_path(path)?;
@@ -583,7 +583,7 @@ fn catalog_with<T>(
         hMemberFile: member.image.file().as_raw_handle(),
         pbCalculatedFileHash: hash.as_mut_ptr(),
         cbCalculatedFileHash: hash.len() as u32,
-        pcCatalogContext: context.0,
+        pcCatalogContext: context.map_or(null_mut(), |context| context.0),
         hCatAdmin: member.admin.0,
         ..Default::default()
     };

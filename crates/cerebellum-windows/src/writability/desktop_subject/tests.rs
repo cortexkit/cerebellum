@@ -116,3 +116,85 @@ fn windows_namespace_dacl_denial_withholds_for_either_ownership_privilege() {
         Writable
     );
 }
+
+#[test]
+fn windows_desktop_token_reads_sized_session_logon_and_groups() {
+    let evaluated = DesktopAclToken::current().unwrap();
+    for (name, class) in [
+        ("TokenStatistics", TokenStatistics),
+        ("TokenUser", TokenUser),
+        ("TokenGroups", TokenGroups),
+        ("TokenSessionId", TokenSessionId),
+        ("TokenElevation", TokenElevation),
+        ("TokenPrivileges", TokenPrivileges),
+    ] {
+        // The old path probed every class with a null buffer. Record which
+        // class returns a length error on this host, without logging any data.
+        let mut bytes = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                evaluated.0.as_raw_handle(),
+                class,
+                null_mut(),
+                0,
+                &mut bytes,
+            )
+        };
+        let sizing_status = (ok == 0)
+            .then(io::Error::last_os_error)
+            .and_then(|error| error.raw_os_error());
+        println!(
+            "desktop ACL duplicate {name}: null/zero sizing status={:?}, bytes={bytes}",
+            sizing_status
+        );
+        if sizing_status == Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            println!(
+                "desktop ACL duplicate {name}: sized data query={:?}",
+                token_data(evaluated.0.as_raw_handle(), class).map(drop)
+            );
+        }
+    }
+    let facts = evaluated.facts().expect("read the desktop ACL duplicate");
+    assert!(!facts.user_sid.is_empty());
+    assert!(!facts.groups.is_empty());
+}
+
+#[test]
+fn windows_desktop_token_does_not_use_a_failed_length_query_as_evidence() {
+    let bad_length = || io::Error::from_raw_os_error(ERROR_BAD_LENGTH as i32);
+    let read = sized_token_data(|buffer, capacity, written| {
+        *written = 4;
+        if buffer.is_null() {
+            assert_eq!(capacity, 0);
+            return Err(bad_length());
+        }
+        assert_eq!(capacity, 4, "allocate exactly the reported byte count");
+        // The test writer supplies one properly aligned u32.
+        unsafe { *buffer.cast::<u32>() = 42 };
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read.value::<u32>().unwrap(), 42);
+
+    let failed_read = sized_token_data(|_, _, written| {
+        *written = 4;
+        Err(bad_length())
+    });
+    assert_eq!(
+        failed_read.err().and_then(|error| error.raw_os_error()),
+        Some(ERROR_BAD_LENGTH as i32),
+        "a failed data read must not become token evidence"
+    );
+
+    let no_size = sized_token_data(|buffer, _, _| {
+        assert!(
+            buffer.is_null(),
+            "a length error without a usable size cannot proceed to the data read"
+        );
+        Err(bad_length())
+    });
+    assert_eq!(
+        no_size.err().and_then(|error| error.raw_os_error()),
+        Some(ERROR_BAD_LENGTH as i32)
+    );
+}

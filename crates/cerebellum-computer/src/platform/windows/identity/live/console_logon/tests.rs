@@ -164,6 +164,49 @@ fn windows_console_logon_requires_the_input_desktops_system_explorer() {
 }
 
 #[test]
+fn windows_explorer_witness_allows_only_the_cache_offline_chain_bits() {
+    use cerebellum_windows::image_status::{
+        CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_REVOKED, CERT_TRUST_IS_UNTRUSTED_ROOT,
+    };
+
+    let offline = CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
+    let reading = |errors| MicrosoftRootFacts::Chain {
+        errors,
+        microsoft_root: 0,
+    };
+    for allowed in [
+        0,
+        CERT_TRUST_IS_OFFLINE_REVOCATION,
+        CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+        offline,
+    ] {
+        assert!(
+            require_microsoft_root(reading(allowed)).is_ok(),
+            "cached-revocation status {allowed:#010x} was refused"
+        );
+    }
+    for (name, bit) in [
+        ("revoked", CERT_TRUST_IS_REVOKED),
+        ("untrusted root", CERT_TRUST_IS_UNTRUSTED_ROOT),
+        ("not time-valid", CERT_TRUST_IS_NOT_TIME_VALID),
+    ] {
+        assert!(
+            require_microsoft_root(reading(offline | bit)).is_err(),
+            "accepted a {name} chain with cache-offline bits"
+        );
+    }
+    for bit in (0..u32::BITS)
+        .map(|bit| 1u32 << bit)
+        .filter(|bit| bit & offline == 0)
+    {
+        assert!(
+            require_microsoft_root(reading(offline | bit)).is_err(),
+            "accepted unrelated chain status {bit:#010x}"
+        );
+    }
+}
+
+#[test]
 fn windows_console_logon_refuses_a_changed_generation_after_access_check() {
     let before = Sample {
         account: ConsoleAccountFacts {

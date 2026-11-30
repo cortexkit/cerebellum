@@ -126,34 +126,49 @@ fn windows_wintrust_uses_the_held_catalog_context() {
         for member in matches {
             let catalog = member.catalog_namespace().unwrap();
             let correct = namespace
-                .catalog_microsoft_root(&member, &catalog)
+                .catalog_facts(&member, &catalog)
                 .unwrap_or_else(|err| {
                     panic!(
                         "{member_name} CTL/provider read: {err} ({:?})",
                         err.raw_os_error()
                     )
                 });
+            // Compare only the catalog input selection; both verification
+            // calls use the same provider flags and signer projection.
+            let named = catalog_with(
+                &member,
+                &namespace.provider_path,
+                &catalog.provider_path,
+                None,
+                ProviderState::reading,
+            )
+            .unwrap();
             // Leave the correct catalog's filename in WinTrust's inputs. If
             // WinTrust reads by name and ignores the CTL this control succeeds.
             let crossed = catalog_with(
                 &member,
                 &namespace.provider_path,
                 &catalog.provider_path,
-                &wrong_context,
-                microsoft_root,
+                Some(&wrong_context),
+                ProviderState::reading,
             )
             .unwrap();
-            println!("held catalog {member_name}: correct={correct:?}, crossed with {other_name}={crossed:?}");
-            assert_eq!(
-                correct,
-                MicrosoftRootFacts::Chain {
-                    errors: 0,
-                    microsoft_root: 0
-                },
-                "WinTrust did not verify the held catalog's membership and chain"
+            println!(
+                "held catalog {member_name}: correct={}, by name={}, crossed with {other_name}={}",
+                status(&correct),
+                status(&named),
+                status(&crossed)
             );
             assert!(
-                matches!(crossed, MicrosoftRootFacts::Status(code) if code != 0),
+                matches!(correct, AuthenticodeFacts::Signer(_)),
+                "WinTrust did not verify the held catalog's membership and chain: {correct:?}"
+            );
+            assert!(
+                correct == named,
+                "the held and named catalog signer readings differ"
+            );
+            assert!(
+                matches!(crossed, AuthenticodeFacts::Status(code) if code != 0),
                 "WinTrust accepted the member with another catalog's context: {crossed:?}"
             );
         }
@@ -392,7 +407,7 @@ fn windows_catalog_wintrust_status_follows_member_handle_not_path() {
                     &member,
                     &plain_namespace.provider_path,
                     &catalog.provider_path,
-                    &context,
+                    Some(&context),
                     ProviderState::reading,
                 )
                 .unwrap();

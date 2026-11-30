@@ -49,6 +49,9 @@ unbound platform::windows::identity::live::console_logon::tests::windows_console
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_measures_the_native_runner_subject
 unbound platform::windows::identity::live::console_logon::tests::windows_identity_withholds_unproven_catalog_context
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings
+unbound platform::windows::identity::live::console_logon::tests::windows_explorer_witness_allows_only_the_cache_offline_chain_bits
+unbound writability::desktop_subject::tests::windows_desktop_token_reads_sized_session_logon_and_groups
+unbound writability::desktop_subject::tests::windows_desktop_token_does_not_use_a_failed_length_query_as_evidence
 unbound computer_capability::open_app_tests::open_app_unsigned_and_ad_hoc_bundles_refuse_before_consent
 unbound computer_capability::open_app_tests::open_app_partial_inventory_missing_match_discloses_unreadable_part
 unbound tool_provider::windows_browser_unbound_catalog_pin
