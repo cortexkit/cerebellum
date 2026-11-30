@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::{engine::general_purpose, Engine as _};
 use cortexkit_role_tool_provider::{call::SchemaPin, catalog::schema_digest};
 use zeroize::Zeroizing;
 
@@ -73,13 +74,86 @@ fn answer(card_id: &str, request_id: &str, decision: &str) -> Value {
 }
 
 fn assert_private(bytes: &[u8], surface: &str) {
-    for secret in [USERNAME, PASSWORD] {
-        assert!(
-            !bytes
+    let contains_secret = |bytes: &[u8]| {
+        [USERNAME, PASSWORD].iter().any(|secret| {
+            bytes
                 .windows(secret.len())
-                .any(|window| window == secret.as_bytes()),
-            "credential material escaped through {surface}"
+                .any(|window| window == secret.as_bytes())
+        })
+    };
+    let unescaped = unescape_ascii(bytes);
+    let encoded_leak = unescaped
+        // Split at '=' so both padding and query-string key separators are skipped.
+        .split(|byte| !byte.is_ascii_alphanumeric() && !b"+/-_".contains(byte))
+        .filter(|token| token.len() >= USERNAME.len())
+        .any(|token| {
+            [
+                general_purpose::STANDARD_NO_PAD,
+                general_purpose::URL_SAFE_NO_PAD,
+            ]
+            .iter()
+            .filter_map(|engine| engine.decode(token).ok())
+            .any(|decoded| contains_secret(&decoded))
+        });
+    assert!(
+        !contains_secret(bytes) && !contains_secret(&unescaped) && !encoded_leak,
+        "credential material escaped through {surface}"
+    );
+}
+
+fn unescape_ascii(mut bytes: &[u8]) -> Vec<u8> {
+    // Wire frames include binary headers, so decode JSON and percent escapes
+    // without requiring the entire buffer to be valid UTF-8 or JSON.
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        let escaped = bytes
+            .strip_prefix(b"\\u00")
+            .or_else(|| bytes.strip_prefix(b"%"));
+        if let Some((hex, tail)) = escaped.and_then(|part| part.split_at_checked(2)) {
+            if hex.iter().all(u8::is_ascii_hexdigit) {
+                let value = u8::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap();
+                decoded.push(value);
+                bytes = tail;
+                continue;
+            }
+        }
+        decoded.push(byte);
+        bytes = rest;
+    }
+    decoded
+}
+
+#[test]
+fn windows_browser_bound_fill_scanner_detects_planted_credentials() {
+    assert_private(b"\xff\0{\"outcome\":\"ok\"}", "clean control");
+    for secret in [USERNAME, PASSWORD] {
+        let escaped = format!(r#""\u{:04x}{}""#, secret.as_bytes()[0], &secret[1..]);
+        assert_eq!(serde_json::from_str::<String>(&escaped).unwrap(), secret);
+        let percent = format!(
+            "%{:02X}%{:02x}{}",
+            secret.as_bytes()[0],
+            secret.as_bytes()[1],
+            &secret[2..]
         );
+        let standard = general_purpose::STANDARD.encode(secret);
+        let url_safe = general_purpose::URL_SAFE_NO_PAD.encode(format!("\u{ffff}:{secret}"));
+        for (form, planted) in [
+            ("verbatim", secret.to_owned()),
+            ("JSON unicode escape", escaped),
+            ("percent escape", percent),
+            ("base64", standard),
+            ("base64url", url_safe),
+        ] {
+            let mut wire = b"\xff\0".to_vec();
+            wire.extend_from_slice(planted.as_bytes());
+            let Err(panic) = std::panic::catch_unwind(|| assert_private(&wire, form)) else {
+                panic!("the leak scanner missed the planted {form} credential");
+            };
+            assert_eq!(
+                panic.downcast_ref::<String>(),
+                Some(&format!("credential material escaped through {form}"))
+            );
+        }
     }
 }
 
@@ -369,6 +443,7 @@ async fn assert_test_records(
     calls: &InMemoryCallRecordStorage,
     successful_key: &str,
 ) {
+    // The journal export joins the original serialized record lines.
     let journal = fixture.planes.browser.journal_export_for_test().await;
     assert_private(journal.as_bytes(), "browser journal");
     let fills: Vec<Value> = journal
@@ -386,6 +461,8 @@ async fn assert_test_records(
     assert_private(&records, "call records");
     assert!(String::from_utf8(records).unwrap().contains(successful_key));
 
+    // This hook clones the production DisplayWrite before the event publisher
+    // serializes it. Scan the same body value, not the stored record envelope.
     let display = fixture.planes.routes.display.recorded();
     assert!(display.iter().any(|entry| {
         entry.call_key == successful_key
