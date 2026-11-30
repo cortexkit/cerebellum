@@ -501,6 +501,8 @@ async fn send_principal_denied(
 ///   just end the process (see [`sigterm_listener_state`]);
 /// - `computerGrantStore`, whether the operator's "always allow" app grants are
 ///   in force, or withheld because their store could not be read;
+/// - on Unix, `profileRegistryUnlockFailures`, how often the kernel refused
+///   to unlock the browser profile registry slot since this process started;
 /// - `openAppLaunchHistory`, whether optional timing history is available or
 ///   launches are using default waits after a read or write failure;
 /// - `hardwareInputObserver`, whether the
@@ -536,6 +538,11 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         metrics.insert(
             "lateFrontingJournalFailures".into(),
             json!(computer_capability::late_fronting_journal_failures()),
+        );
+        #[cfg(unix)]
+        metrics.insert(
+            "profileRegistryUnlockFailures".into(),
+            json!(crate::profile::registry_unlock_failures()),
         );
         #[cfg(target_os = "linux")]
         metrics.insert(

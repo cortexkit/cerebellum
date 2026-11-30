@@ -4987,7 +4987,7 @@ mod orphan_recovery_tests {
             );
             assert!(!fixture.record_is_active());
             assert_eq!(lock_count(&fixture.root), 0);
-            assert!(fixture.launch("after-clear").is_ok());
+            fixture.launch("after-clear").expect("launch after clear");
             let (reply, _) = fixture
                 .plane
                 .open_launch_recovery_clear(PROJECT, None, true)

@@ -1805,17 +1805,33 @@ fn document_payload(document: &RegistryDocument) -> Value {
 }
 
 /// The managed root's registry slot, held until dropped. The sentinel is
-/// removed first, so an older build can take the slot again; the kernel lock
-/// is released last, when the file field is dropped.
+/// removed before releasing the kernel lock, so an older build can take the
+/// slot again.
 #[derive(Debug)]
 pub struct RegistryLock {
-    sentinel: PathBuf,
+    sentinel: Option<PathBuf>,
     _kernel_lock: File,
 }
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sentinel);
+        if let Some(sentinel) = &self.sentinel {
+            let _ = fs::remove_file(sentinel);
+        }
+        // Closing our descriptor alone leaves the flock held if a child
+        // inherited the same open file description and has not exec'd yet.
+        #[cfg(unix)]
+        if self._kernel_lock.unlock().is_err() {
+            REGISTRY_UNLOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+#[cfg(unix)]
+static REGISTRY_UNLOCK_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+pub(crate) fn registry_unlock_failures() -> u64 {
+    REGISTRY_UNLOCK_FAILURES.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2089,6 +2105,10 @@ impl ProfileRegistry {
             Err(fs::TryLockError::WouldBlock) => return Err(contention()),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        let mut slot = RegistryLock {
+            sentinel: None,
+            _kernel_lock: kernel_lock,
+        };
         let sentinel = self.lock_path()?;
         let staged = self
             .root
@@ -2115,10 +2135,8 @@ impl ProfileRegistry {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(RegistryLock {
-            sentinel,
-            _kernel_lock: kernel_lock,
-        })
+        slot.sentinel = Some(sentinel);
+        Ok(slot)
     }
 
     #[cfg(not(windows))]
