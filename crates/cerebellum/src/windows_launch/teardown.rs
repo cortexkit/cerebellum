@@ -220,12 +220,23 @@ impl BrowserKiller for JobShutdownKiller {
     }
 }
 
+#[path = "present.rs"]
+mod present;
+
 impl OwnedBrowserProcess for LiveProcess {
     fn connection_readiness(&self) -> std::io::Result<Option<DevToolsReadiness>> {
         Ok(Some(self.readiness.clone()))
     }
 
-    crate::browser_launch_shared::cdp_delegation::delegate_cdp_operations!();
+    crate::browser_launch_shared::cdp_delegation::delegate_cdp_operations!(@without_present);
+
+    fn present(
+        &mut self,
+        context_key: &str,
+        deadline_ms: u64,
+    ) -> Result<(), crate::browser_session::NavigationDriveError> {
+        self.present_window(context_key, deadline_ms)
+    }
 
     fn shutdown_killer(&self) -> Option<Arc<dyn BrowserKiller>> {
         Some(Arc::new(JobShutdownKiller(Arc::clone(&self.process))))

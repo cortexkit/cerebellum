@@ -110,4 +110,5 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     let at = |name| events.iter().position(|event| *event == name).unwrap();
     assert!(at("job zero active") < at("connection dropped"));
     assert!(at("connection dropped") < at("custody and journal settled"));
+    std::fs::remove_file(sign_in).unwrap();
 }

@@ -157,9 +157,9 @@ pub use window_identity_facts::{
 };
 #[cfg(windows)]
 pub use window_state_facts::{
-    desktop_z_order, foreground_window_number, gui_thread_windows, input_desktop_name,
-    root_window_number, set_foreground_window, shell_window_facts, window_owner,
-    window_state_facts, GuiThreadWindows, ShellWindowFacts, WindowStateFacts,
+    desktop_z_order, flash_taskbar_button, foreground_window_number, gui_thread_windows,
+    input_desktop_name, root_window_number, set_foreground_window, shell_window_facts,
+    window_owner, window_state_facts, GuiThreadWindows, ShellWindowFacts, WindowStateFacts,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{

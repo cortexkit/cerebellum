@@ -128,6 +128,7 @@ fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
 mod capture_tests;
 #[path = "fill.rs"]
 mod fill;
+mod present_tests;
 
 struct BrowserFixture {
     planes: Planes,
@@ -189,7 +190,7 @@ impl BrowserFixture {
                 "agentProjectId":"windows-fixture-project",
                 "sessionKind":session_kind,
                 "effectiveCapabilityScope":["*"],
-                "browserControlOperations":["browser.launch", "browser.status", "browser.close"],
+                "browserControlOperations":["browser.launch", "browser.status", "browser.close", "browser.present", "browser.resume"],
             })), None, &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
         ).with_scope(Some(scope)));
         Self {
