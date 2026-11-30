@@ -24,7 +24,7 @@ members = [
 [workspace.dependencies]
 subc-protocol = "=0.37.2"
 subc-transport = "=0.18.0"
-subc-os = { version = "=0.1.39", features = ["tokio"] }
+subc-os = { version = "=0.1.58", features = ["tokio"] }
 # Test-only in-process daemon and client control types.
 subc-control = "=0.41.0"
 subc-daemon = "=0.49.0"

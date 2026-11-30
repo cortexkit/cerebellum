@@ -29,8 +29,11 @@ use crate::cdp::WindowsCdpPipe;
 use crate::profile_custody::SupervisorGeneration;
 
 use super::discovery::{PreparedExecutable, Revocation};
+#[path = "process_dacl.rs"]
+mod process_dacl;
 use super::teardown::{drain_failure, drain_job, Released};
 use super::writability::{record_committed_install_writability, InstallWritability};
+use process_dacl::browser_descriptors;
 
 #[cfg(test)]
 thread_local! {
@@ -104,6 +107,8 @@ impl PreparedWindowsLaunch {
             environment,
         )
         .map_err(|_| PlatformLaunchError::Spawn)?;
+        let (process_dacl, thread_dacl) = browser_descriptors()?;
+        let spawn = spawn.with_security(process_dacl.clone(), thread_dacl);
         #[cfg(test)]
         super::real_browser_tests::observe_invocation(
             &input.canonical_directory,
@@ -152,6 +157,7 @@ impl PreparedWindowsLaunch {
                     spawn,
                     pipe,
                     executable,
+                    process_dacl,
                 }),
                 #[cfg(test)]
                 headful_ci,
@@ -209,6 +215,7 @@ struct Prepared {
     spawn: PreparedSpawn,
     pipe: PreparedDevToolsPipe,
     executable: PreparedExecutable,
+    process_dacl: String,
 }
 
 struct WindowsLauncher {
@@ -240,6 +247,7 @@ impl BarredProcessLauncher for WindowsLauncher {
             spawn,
             pipe,
             executable,
+            process_dacl,
         } = self.prepared.take().ok_or(PlatformLaunchError::Spawn)?;
         let attempt = attempt_key()?;
         // The launch pipeline stores the verified image and exact arguments
@@ -259,6 +267,9 @@ impl BarredProcessLauncher for WindowsLauncher {
             )
         };
         let (process, command, response) = spawn_result.map_err(|_| PlatformLaunchError::Spawn)?;
+        process
+            .set_token_default_dacl(&process_dacl)
+            .map_err(|_| drain_failure(&process, PlatformLaunchError::Spawn))?;
         let generation = match process.process().creation_time() {
             ProcessStartTime::Started(ticks) => {
                 BrowserProcessGeneration::from_windows_filetime(process.pid(), ticks)

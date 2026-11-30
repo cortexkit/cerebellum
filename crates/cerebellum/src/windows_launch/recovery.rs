@@ -2,18 +2,20 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsHandle;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use cerebellum_core::identity::ProfileDisposition;
+use cerebellum_windows::identity::read_process_image_identity;
 use cerebellum_windows::process::{
     observe_process_generation, retain_process_for_termination, ProcessGenerationLiveness,
 };
-use cerebellum_windows::{process_start_time, ProcessHandleError, ProcessStartTime};
+use cerebellum_windows::{ProcessHandleError, ProcessStartTime};
 
 use crate::browser_launch::{
-    AuthorizedLaunchIntent, BrowserProcessGeneration, LaunchProfile, OrphanBrowserProcessControl,
-    OrphanProcessControlFailure, OrphanProfileCustodyFailure,
+    AuthorizedLaunchIntent, BrowserProcessGeneration, LaunchProfile, OrphanProcessControlFailure,
+    OrphanProfileCustodyFailure, VerifiedExecutableIdentity,
 };
 use crate::launch_recovery::{
     read_profile_evidence, ClearFailure, ClearPreview, ClearRefusal, LaunchRecoveryClearer,
@@ -31,20 +33,9 @@ pub(crate) struct WindowsOrphanProcessControl {
     pub(crate) reap_deadline: Duration,
 }
 
-impl OrphanBrowserProcessControl for WindowsOrphanProcessControl {
-    fn observed_start_time_micros(
-        &mut self,
-        pid: u32,
-    ) -> Result<Option<u64>, OrphanProcessControlFailure> {
-        match process_start_time(pid) {
-            ProcessStartTime::Started(ticks) => Ok(Some(ticks)),
-            ProcessStartTime::NoSuchProcess => Ok(None),
-            _ => Err(OrphanProcessControlFailure),
-        }
-    }
-
-    fn observe_generation(
-        &mut self,
+impl WindowsOrphanProcessControl {
+    pub(crate) fn observe_generation(
+        &self,
         generation: BrowserProcessGeneration,
     ) -> GenerationObservation {
         let Some(ticks) = generation.windows_filetime() else {
@@ -60,8 +51,9 @@ impl OrphanBrowserProcessControl for WindowsOrphanProcessControl {
         }
     }
 
-    fn terminate_and_reap(
-        &mut self,
+    pub(crate) fn terminate_and_reap(
+        &self,
+        expected: &VerifiedExecutableIdentity,
         generation: BrowserProcessGeneration,
     ) -> Result<(), OrphanProcessControlFailure> {
         let ticks = generation
@@ -84,8 +76,18 @@ impl OrphanBrowserProcessControl for WindowsOrphanProcessControl {
             ProcessStartTime::Started(_) => {}
             _ => return Err(OrphanProcessControlFailure),
         }
-        // Never reopen by PID after the creation-time comparison. On a failed
-        // signal, only an already signaled wait on this handle proves exit.
+        let VerifiedExecutableIdentity::WindowsImage(expected) = expected else {
+            return Err(OrphanProcessControlFailure);
+        };
+        let image = read_process_image_identity(handle.as_handle())
+            .map_err(|_| OrphanProcessControlFailure)?;
+        if image.volume_serial_number() != expected.volume_serial_number
+            || image.file_id() != expected.file_id
+        {
+            return Err(OrphanProcessControlFailure);
+        }
+        // The image and creation time were read from this same process handle.
+        // On a failed signal, only a signaled wait on the handle proves exit.
         let wait_ms = if handle.terminate().is_ok() {
             self.reap_deadline
                 .as_millis()
@@ -186,7 +188,7 @@ pub(crate) fn prove_orphan_gone(
     locks: &CustodyLocks,
     intent: &AuthorizedLaunchIntent,
     generation: BrowserProcessGeneration,
-    control: &mut impl OrphanBrowserProcessControl,
+    control: &WindowsOrphanProcessControl,
 ) -> bool {
     match control.observe_generation(generation) {
         GenerationObservation::Absent => return true,
@@ -202,7 +204,11 @@ pub(crate) fn prove_orphan_gone(
             recorded.holder,
             recorded.supervisor,
             &recorded.profile,
-            || control.terminate_and_reap(generation).is_ok(),
+            || {
+                control
+                    .terminate_and_reap(&intent.verified_executable_identity, generation)
+                    .is_ok()
+            },
         )
         .unwrap_or(false)
 }

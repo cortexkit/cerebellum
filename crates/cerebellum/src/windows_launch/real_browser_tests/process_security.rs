@@ -1,0 +1,306 @@
+use super::*;
+use cerebellum_windows::spawn::{
+    open_process_with_access, read_command_line_arguments, LaunchEnvironment, PreparedSpawn,
+    PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+};
+use cerebellum_windows::{PreparedDevToolsPipe, ProcessHandleError};
+use std::{
+    io,
+    num::NonZeroUsize,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const HELPER: &str = "windows_launch::real_browser_tests::process_security::process_access_helper";
+const REQUEST: &str = "process-access-request.json";
+const RESPONSE: &str = "process-access-response.json";
+const WAIT_MS: u32 = 30_000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Request {
+    Chrome(u32),
+    Production(PathBuf),
+    Sibling(u32),
+}
+
+#[tokio::test]
+#[ignore = "requires native installed Chrome; runs in the Windows CI real-browser phase"]
+async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_renderers() {
+    assert!(!crate::test_browser::windows_headful_ci());
+    let page = FixturePage::new();
+    let origin = page.origin();
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    fixture.allow_page(&origin).await;
+    let session = fixture.launch("durable").await;
+    let url = format!("{origin}/security-test");
+    let navigated = fixture
+        .call(
+            "navigate",
+            json!({
+                "url":url, "wait":"settle", "intent":"load the fixture page",
+                "severity":{"tier":4,"credential":false,"financial":false},
+            }),
+        )
+        .await;
+    assert_ok(&navigated);
+    assert_eq!(navigated["url_final"], url);
+    let snapshot = read_marker(&mut fixture, "fixture-toggle-off").await;
+    marker_line(observed_page_text(&snapshot).1, "fixture-toggle-off");
+
+    let process = fixture
+        .trace
+        .live_process
+        .lock()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let probe = run_medium_helper(Request::Chrome(process.pid()));
+    let renderers = check_renderers(&process);
+    drop(process);
+    fixture.close(&session, 1).await;
+    probe.unwrap_or_else(|error| panic!("Chrome process access: {error}"));
+    renderers.unwrap_or_else(|error| panic!("renderer sandbox: {error}"));
+}
+
+fn check_renderers(process: &DevToolsProcess) -> Result<(), String> {
+    let pids = process
+        .job_process_ids()
+        .map_err(|error| error.to_string())?;
+    let mut readings = Vec::new();
+    for &pid in &pids {
+        let Ok(member) = cerebellum_windows::retain_process_handle_for_image(pid) else {
+            // Job membership is a snapshot. Ignore only a PID no longer in it.
+            if !process
+                .job_process_ids()
+                .map_err(|error| error.to_string())?
+                .contains(&pid)
+            {
+                continue;
+            }
+            return Err(format!(
+                "could not open live job member {pid}; job PIDs {pids:?}"
+            ));
+        };
+        let line = match member.command_line_utf16() {
+            Ok(line) => line,
+            Err(_) if matches!(member.exit_signaled(), Ok(true)) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "command line for job member {pid}: {error}; job PIDs {pids:?}"
+                ))
+            }
+        };
+        if line.is_empty() {
+            return Err(format!(
+                "empty command line for job member {pid}; job PIDs {pids:?}"
+            ));
+        }
+        let args = read_command_line_arguments(&line).map_err(|error| error.to_string())?;
+        if args.iter().any(|arg| arg == "--type=renderer") {
+            let (rid, _) = member
+                .token_integrity_and_administrators()
+                .map_err(|error| format!("integrity for renderer {pid}: {error}"))?;
+            readings.push((pid, rid));
+        }
+    }
+    if readings.is_empty() || readings.iter().any(|&(_, rid)| rid > 0x1000) {
+        return Err(format!("expected one or more renderers, all low or untrusted; (PID, RID) {readings:?}; job PIDs {pids:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native production binary built by Windows CI"]
+fn windows_browser_real_production_entry_restricts_dup_handle() {
+    let exe = std::env::var_os("CK_WINDOWS_CEREBELLUM_FIXTURE")
+        .expect("CI must supply the built production ck-cerebellum");
+    run_medium_helper(Request::Production(exe.into())).unwrap();
+}
+
+fn run_medium_helper(request: Request) -> Result<(), String> {
+    let home = TestHome::new();
+    fs::write(home.0.join(REQUEST), serde_json::to_vec(&request).unwrap()).unwrap();
+    let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
+    let binary = fs::canonicalize(binary).unwrap();
+    let image = cerebellum_windows::identity::checked_path_forms(binary.as_os_str()).unwrap();
+    let directory = cerebellum_windows::identity::checked_path_forms(home.0.as_os_str()).unwrap();
+    let pipe = PreparedDevToolsPipe::new().unwrap();
+    // The launcher needs a pipe pair; libtest treats the switches after `--`
+    // as extra nonmatching filters, not as options. Only HELPER runs.
+    let mut args = helper_args();
+    args.extend([
+        "--".into(),
+        "--remote-debugging-pipe".into(),
+        pipe.handle_argument(),
+    ]);
+    let env = LaunchEnvironment::from_source(std::env::vars_os()).unwrap();
+    let prepared = PreparedSpawn::new(
+        Path::new(image.spawn()),
+        &args,
+        Path::new(directory.spawn()),
+        env,
+    )
+    .unwrap();
+    let (mut helper, _, _) = prepared.spawn(pipe, NonZeroUsize::MIN).unwrap();
+    assert_eq!(
+        helper.token_integrity_and_administrators().unwrap(),
+        (0x2000, false)
+    );
+    assert_eq!(
+        helper.process().token_user_sid().unwrap(),
+        cerebellum_windows::current_process_token_user_sid().unwrap()
+    );
+    helper.resume().unwrap();
+    if helper.wait(WAIT_MS).unwrap() != Some(0) {
+        return Err("the medium-integrity helper did not exit successfully".into());
+    }
+    read_response(&home.0)
+}
+
+fn helper_args() -> Vec<OsString> {
+    ["--exact", HELPER, "--ignored"].map(OsString::from).into()
+}
+
+#[test]
+#[ignore = "private child of the Windows process access proof"]
+fn process_access_helper() {
+    let home = std::env::current_dir().unwrap();
+    let Ok(bytes) = fs::read(home.join(REQUEST)) else {
+        return;
+    };
+    let reply = match serde_json::from_slice::<Request>(&bytes).unwrap() {
+        Request::Chrome(pid) => check_access(pid, true),
+        Request::Production(exe) => check_production(&home, exe).map_err(|error| error.to_string()),
+        Request::Sibling(pid) => check_access(pid, false),
+    };
+    fs::write(home.join(RESPONSE), serde_json::to_vec(&reply).unwrap()).unwrap();
+}
+
+fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
+    let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+    for (name, mask) in [
+        ("SYNCHRONIZE", PROCESS_SYNCHRONIZE),
+        ("daemon rights", rights),
+    ] {
+        let opened = open_process_with_access(pid, mask)
+            .map_err(|error| format!("OpenProcess({name}) for {pid}: {error:?}"))?;
+        if !matches!(opened.exit_signaled(), Ok(false)) {
+            return Err(format!(
+                "expected a live target when opening {pid} with {name}"
+            ));
+        }
+    }
+    open_process_with_access(pid, PROCESS_TERMINATE)
+        .map_err(|error| format!("OpenProcess(PROCESS_TERMINATE) for {pid}: {error:?}"))?;
+    let blocked = [
+        ("PROCESS_DUP_HANDLE", PROCESS_DUP_HANDLE),
+        ("PROCESS_VM_WRITE", PROCESS_VM_WRITE),
+        ("PROCESS_VM_READ", PROCESS_VM_READ),
+        ("PROCESS_CREATE_THREAD", PROCESS_CREATE_THREAD),
+    ];
+    let mut failures = Vec::new();
+    for (name, mask) in blocked
+        .into_iter()
+        .take(if chrome { blocked.len() } else { 1 })
+    {
+        match open_process_with_access(pid, mask) {
+            Err(ProcessHandleError::AccessDenied) => {}
+            other => failures.push(format!(
+                "OpenProcess({name}) for {pid}: expected access denied, got {other:?}"
+            )),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn read_response(home: &Path) -> Result<(), String> {
+    let bytes =
+        fs::read(home.join(RESPONSE)).map_err(|error| format!("no helper response: {error}"))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("invalid helper response: {error}"))?
+}
+
+fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
+    use subc_os::registration_channel::{RegistrationPipe, DAEMON_PID_ENV, REGISTRATION_PIPE_ENV};
+
+    let pipe = RegistrationPipe::new()?;
+    let binary = stage_production_binary(exe)?;
+    let mut command = Command::new(&binary);
+    command
+        .env(REGISTRATION_PIPE_ENV, pipe.name())
+        .env(DAEMON_PID_ENV, std::process::id().to_string())
+        .env("XDG_DATA_HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .args([
+            OsStr::new("--subc"),
+            home.join("unused-connection-file").as_os_str(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let module = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
+    // Connecting proves main passed its first operation. By withholding the
+    // registration acknowledgement we keep it waiting before browser startup.
+    let _registration = pipe.accept(module.0.id(), Instant::now() + Duration::from_secs(15))?;
+
+    let sibling_home = home.join("sibling");
+    fs::create_dir(&sibling_home)?;
+    fs::write(
+        sibling_home.join(REQUEST),
+        serde_json::to_vec(&Request::Sibling(module.0.id()))?,
+    )?;
+    // This helper already runs from a relocated test executable.
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(helper_args())
+        .current_dir(&sibling_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sibling = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = sibling.0.try_wait()? {
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "sibling access probe exited: {status}"
+                )));
+            }
+            return read_response(&sibling_home).map_err(io::Error::other);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("sibling access probe timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stage_production_binary(exe: PathBuf) -> io::Result<PathBuf> {
+    if !exe.is_absolute() || exe.file_name() != Some(OsStr::new("ck-cerebellum.exe")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the CI-built ck-cerebellum.exe",
+        ));
+    }
+    Ok(cortexkit_test_support::ckdev_binary(exe))
+}
+
+struct ReapChild(Child);
+
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}

@@ -86,7 +86,7 @@ impl LaunchState {
                 .map_err(|_| Failure::JournalOpen)?,
         };
         let guard = writer.lock(&profile_root)?;
-        let mut control = WindowsOrphanProcessControl {
+        let control = WindowsOrphanProcessControl {
             reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
         };
         let startup = open_windows_startup_with_control(
@@ -103,9 +103,9 @@ impl LaunchState {
             },
             |locks, intent, generation| match intent.profile.disposition {
                 crate::browser_launch::LaunchProfile::Capture => {
-                    super::capture::recover_process(capture_root, intent, generation, &mut control)
+                    super::capture::recover_process(capture_root, intent, generation, &control)
                 }
-                _ => prove_orphan_gone(locks, intent, generation, &mut control),
+                _ => prove_orphan_gone(locks, intent, generation, &control),
             },
         )?
         .ok_or(Failure::JournalOpen)?;

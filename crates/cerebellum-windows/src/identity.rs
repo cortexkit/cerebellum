@@ -377,8 +377,8 @@ pub fn native_pe_machine() -> io::Result<u16> {
     Ok(native)
 }
 
-/// Read the identity of the image path reported on the same process handle
-/// returned by creation. The caller must keep the originally opened image held.
+/// Read the file identity at the native image path reported for a held process.
+/// Launch callers hold the original image independently so its path is stable.
 pub fn read_process_image_identity(process: BorrowedHandle<'_>) -> io::Result<crate::FileIdentity> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
