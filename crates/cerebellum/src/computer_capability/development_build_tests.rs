@@ -1,12 +1,12 @@
-//! Development builds of the operator's desktop app, served through the plane.
+//! The desktop app's review build as exercised through computer-use actions.
 //!
 //! Only the agents in `DEV_BUILD_DRIVERS` may drive a development build, and
 //! they do so with no card: the call is admitted as if an "always" app grant
 //! were held, and nothing is stored. Every other agent, and every other kind
-//! of caller acting for a driver, is refused it. The released app and iPhone
-//! Mirroring stay refused for the drivers too, as does any application that
-//! might be the released app because part of its identity cannot be read or
-//! its signature belongs to the release team.
+//! of caller acting for a driver, is refused it. The daily app, the released
+//! app and iPhone Mirroring stay refused for the drivers too. A review build
+//! is also refused if part of its identity cannot be read or if its signature
+//! belongs to the release team.
 //!
 //! The `serve_as` helper calls with a carrier that has no answers queued and
 //! checks that no question was sent: an admitted call that asked one would
@@ -59,22 +59,24 @@ struct App {
     signature: Result<AppIdentity, AppIdentityUnreadable>,
 }
 
-/// The development-build fixture; its process is signed ad hoc.
-const DEV: &str = "dev.cortexkit.alfonso";
+/// The review build; its process is signed ad hoc.
+const DEV: &str = "dev.cortexkit.alfonso.review";
 const DEV_PID: u32 = 7101;
+/// The person's daily build, with the same executable and ad-hoc signing.
+const DAILY: &str = "dev.cortexkit.alfonso";
 /// The released app's identifier, running the development executable with
 /// an ad-hoc signature: the identifier alone refuses it.
 const RELEASED_BY_ID: &str = "io.cortexkit.alfonso.desktop";
-/// An ordinary identifier running the development executable, signed by the
+/// A review identifier running the development executable, signed by the
 /// release team: the signature alone refuses it.
-const RELEASED_BY_SIGNATURE: &str = "com.example.Signed";
+const RELEASED_BY_SIGNATURE: &str = "dev.cortexkit.alfonso.review.signed";
 /// An ordinary identifier, signed ad hoc, running the released executable:
 /// the executable alone refuses it.
 const RELEASED_BY_EXECUTABLE: &str = "com.example.Renamed";
 /// A development identifier carrying the release team's signature.
-const DEV_RELEASE_SIGNED: &str = "dev.cortexkit.alfonso.preview";
+const DEV_RELEASE_SIGNED: &str = "dev.cortexkit.alfonso.review.preview";
 /// A development identifier whose process carries no signature at all.
-const DEV_UNSIGNED: &str = "dev.cortexkit.alfonso.unsigned";
+const DEV_UNSIGNED: &str = "dev.cortexkit.alfonso.review.unsigned";
 /// iPhone Mirroring.
 const MIRRORING: &str = "com.apple.ScreenContinuity";
 /// An application whose executable cannot be read, running under a name
@@ -176,6 +178,13 @@ fn apps() -> Vec<App> {
             }),
         ),
         app(UNIDENTIFIED, 7108, "Alfonso Nightly", None, Ok(ad_hoc())),
+        app(
+            DAILY,
+            7110,
+            "Alfonso Daily",
+            Some("alfonso-desktop"),
+            Ok(ad_hoc()),
+        ),
     ]
 }
 
@@ -748,6 +757,26 @@ fn ckdesk_is_the_one_development_build_driver() {
             "{driver} is not a real agent id"
         );
     }
+}
+
+#[tokio::test]
+async fn review_build_driver_cannot_use_the_ad_hoc_daily_app() {
+    let rig = rig();
+    assert_target_refused(&rig, &head(CKDESK), DAILY).await;
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn review_build_is_admitted_only_with_the_matching_executable() {
+    let mut rig = rig();
+    let ckdesk = head(CKDESK);
+    let read = rig
+        .serve_as(&ckdesk, "computer.read_state", json!({"target": DEV}))
+        .await;
+    assert_eq!(read["outcome"], "completed", "{read}");
+
+    rig.plane.process_executable = Arc::new(|_| Ok("other-program".into()));
+    assert_target_refused(&rig, &ckdesk, DEV).await;
 }
 
 #[cfg(not(windows))]

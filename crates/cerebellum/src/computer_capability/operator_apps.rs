@@ -16,14 +16,15 @@
 //! # Development builds
 //!
 //! One exception is compiled in too. The agents in [`DEV_BUILD_DRIVERS`],
-//! which develop the desktop app, may drive its development builds:
-//! the identities marked [`Class::DevelopmentBuild`], running with a
-//! signature that can be read and is not the released app's (Team ID
-//! [`RELEASE_TEAM_ID`]). For those agents such a build is admitted as if an
-//! "always" app grant were held for it: no card is shown and no grant is
-//! stored, and every other check of the action still runs. Every other agent
-//! is refused a development build as before. The released app and iPhone
-//! Mirroring stay refused for every agent.
+//! which develop the desktop app, may drive its review copy:
+//! `dev.cortexkit.alfonso.review` and identifiers under it, running the
+//! `alfonso-desktop` executable with a signature that can be read and is not
+//! the released app's (Team ID [`RELEASE_TEAM_ID`]). For those agents the
+//! review copy is admitted as if an "always" app grant were held for it: no
+//! card is shown, no grant is stored, and every other check of the action
+//! still runs. Every other agent is refused the review copy. The person's
+//! daily app (`dev.cortexkit.alfonso`), the released app and iPhone Mirroring
+//! are refused for every agent.
 //!
 //! The exemption keys on the caller's admitted head identity, the same
 //! `agent_project_id` grants are held under, which the route's accepted bind
@@ -37,10 +38,10 @@
 //! the executable its process runs, is in [`OPERATOR_APPS`]. Both are read
 //! from the same process identity the grant path reads: the [`ProcessGrant`]
 //! that names a pid, its bundle identity and its start time. Bundle
-//! identities are self-declared, which is acceptable here: any application
-//! claiming one of these identities is refused, so a false claim can only
-//! fail closed. A development build is admitted only when both its bundle
-//! identity and its executable can be read, and its signature too.
+//! identities are self-declared, so an exemption requires more than a bundle
+//! match. The bundle identity must match the review entry, the executable
+//! must be readable and match, and the signature must pass the release check.
+//! The executable name alone never qualifies an app for the exemption.
 //!
 //! When the bundle identity or the executable cannot be read, the application
 //! is refused only if one of its titles names Alfonso: the name the caller
@@ -74,7 +75,7 @@ use crate::CancelHandle;
 /// `authorization_denied`.
 pub(crate) const OPERATOR_APP_BLOCKED: &str = "operator_app_blocked";
 
-/// The agents that may drive desktop development builds, identified by the
+/// The agents that may drive desktop review builds, identified by the
 /// same agent identity used for grants. Only the app's development agent is
 /// admitted.
 pub(crate) const DEV_BUILD_DRIVERS: &[&str] = &["agent_16013c86"];
@@ -97,11 +98,11 @@ enum Identity {
 /// Who may use an application an entry names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// No agent: the released desktop app, and iPhone Mirroring.
+    /// No agent: for example, the daily app, the released app and iPhone Mirroring.
     Always,
-    /// A development build of the desktop app, which only the agents
-    /// in [`DEV_BUILD_DRIVERS`] may use, and only while it is not signed as
-    /// the released app.
+    /// An identity of the desktop review build, which only the agents in
+    /// [`DEV_BUILD_DRIVERS`] may use when both identities match and the build
+    /// is not signed as the released app.
     DevelopmentBuild,
 }
 
@@ -121,17 +122,23 @@ struct OperatorApp {
 }
 
 /// The applications every `computer_use` action refuses, apart from the
-/// development builds [`DEV_BUILD_DRIVERS`] may use. All comparisons ignore
+/// review builds [`DEV_BUILD_DRIVERS`] may use. All comparisons ignore
 /// ASCII case: bundle identifiers are case-insensitive to macOS's
 /// LaunchServices and file names are case-insensitive on Windows, and a
 /// lower-case spelling of one of these names is still that app on Linux.
 ///
-/// Keep these entries in sync with the identities of the released app and
-/// its development builds.
+/// Keep these entries in sync with the identities of the daily app, release
+/// and review copy.
 const OPERATOR_APPS: &[OperatorApp] = &[
-    // The current desktop development build.
+    // The person's daily app, including builds signed ad hoc.
     OperatorApp {
         identity: Identity::BundleIdentity("dev.cortexkit.alfonso"),
+        class: Class::Always,
+        platform: "macos",
+    },
+    // Only the review copy and its children are exemptible.
+    OperatorApp {
+        identity: Identity::BundleIdentity("dev.cortexkit.alfonso.review"),
         class: Class::DevelopmentBuild,
         platform: "macos",
     },
@@ -147,7 +154,7 @@ const OPERATOR_APPS: &[OperatorApp] = &[
         class: Class::Always,
         platform: "macos",
     },
-    // The development build's executable, inside the desktop app bundle.
+    // Shared by the review and daily builds; never enough for exemption alone.
     OperatorApp {
         identity: Identity::Executable("alfonso-desktop"),
         class: Class::DevelopmentBuild,
@@ -173,11 +180,16 @@ const OPERATOR_APPS: &[OperatorApp] = &[
 
 /// Which class of [`OPERATOR_APPS`] `identity`, a bundle identity or an
 /// executable name or path, belongs to, or `None` when it is none of them.
-/// An identity that matches entries of both classes is [`Class::Always`].
+/// The longest matching bundle identity wins, regardless of entry order.
+/// A matching [`Class::Always`] executable still overrides a bundle match.
 /// Both kinds are matched against every identity string, since a target on
 /// Windows names an executable where a target on macOS names a bundle
 /// identity.
 fn identity_class(identity: &str) -> Option<Class> {
+    matching_operator_app(identity, OPERATOR_APPS).map(|app| app.class)
+}
+
+fn matching_operator_app<'a>(identity: &str, apps: &'a [OperatorApp]) -> Option<&'a OperatorApp> {
     let identity = identity.trim();
     use cerebellum_computer::platform::windows_principal::Principal;
     let principal = identity.parse::<Principal>().ok();
@@ -185,22 +197,29 @@ fn identity_class(identity: &str) -> Option<Class> {
         Some(principal) => principal.executable().unwrap_or(""),
         None => identity.rsplit(['/', '\\']).next().unwrap_or(identity),
     };
-    let mut matched = OPERATOR_APPS.iter().filter(|app| match app.identity {
-        Identity::BundleIdentity(blocked) => {
-            identity.eq_ignore_ascii_case(blocked)
+    let bundle = apps
+        .iter()
+        .filter_map(|app| {
+            let Identity::BundleIdentity(blocked) = app.identity else {
+                return None;
+            };
+            (identity.eq_ignore_ascii_case(blocked)
                 || (identity
                     .get(..blocked.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(blocked))
-                    && identity.as_bytes().get(blocked.len()) == Some(&b'.'))
-        }
-        Identity::Executable(blocked) => file_name.eq_ignore_ascii_case(blocked),
-    });
-    let first = matched.next()?.class;
-    Some(if matched.any(|app| app.class == Class::Always) {
-        Class::Always
-    } else {
-        first
-    })
+                    && identity.as_bytes().get(blocked.len()) == Some(&b'.')))
+            .then_some((blocked.len(), app))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, app)| app);
+    let executable = apps
+        .iter()
+        .filter(|app| matches!(app.identity, Identity::Executable(blocked) if file_name.eq_ignore_ascii_case(blocked)))
+        .max_by_key(|app| app.class == Class::Always);
+    match executable {
+        Some(app) if app.class == Class::Always => Some(app),
+        _ => bundle.or(executable),
+    }
 }
 
 /// Whether `identity`, a bundle identity or an executable name or path, is
@@ -308,7 +327,7 @@ fn development_signature_check(
     }
 }
 
-/// Read the development-build checks without admitting an action or storing a grant.
+/// Read the review-build checks without admitting an action or storing a grant.
 ///
 /// This diagnostic deliberately reads both signature results, even if identity
 /// reading fails, so a host probe can distinguish the failing checks. It does not
@@ -421,12 +440,13 @@ impl Sighting {
     }
 
     fn verdict(&self) -> Verdict {
-        let classes: Vec<Class> = [&self.bundle_identity, &self.executable]
-            .into_iter()
-            .flatten()
-            .filter_map(|identity| identity_class(identity))
-            .collect();
-        if classes.contains(&Class::Always) {
+        let matches = [&self.bundle_identity, &self.executable].map(|identity| {
+            identity
+                .as_deref()
+                .and_then(|identity| matching_operator_app(identity, OPERATOR_APPS))
+        });
+        let classes = matches.map(|app| app.map(|app| app.class));
+        if classes.contains(&Some(Class::Always)) {
             return Verdict::Blocked;
         }
         let partly_unreadable = self.bundle_identity.is_none() || self.executable.is_none();
@@ -438,14 +458,25 @@ impl Sighting {
         {
             return Verdict::Blocked;
         }
-        if classes.contains(&Class::DevelopmentBuild) {
-            // A development build counts only when nothing about it is
-            // unknown: part of it unread could be the released app.
-            return if partly_unreadable {
-                Verdict::Blocked
-            } else {
-                Verdict::DevelopmentBuild
-            };
+        if matches!(
+            matches,
+            [
+                Some(OperatorApp {
+                    identity: Identity::BundleIdentity(_),
+                    class: Class::DevelopmentBuild,
+                    ..
+                }),
+                Some(OperatorApp {
+                    identity: Identity::Executable(_),
+                    class: Class::DevelopmentBuild,
+                    ..
+                }),
+            ]
+        ) {
+            return Verdict::DevelopmentBuild;
+        }
+        if classes.contains(&Some(Class::DevelopmentBuild)) {
+            return Verdict::Blocked;
         }
         Verdict::Ordinary
     }
@@ -1306,6 +1337,74 @@ mod tests {
             "",
         ] {
             assert!(!identity_blocked(identity), "{identity}");
+        }
+    }
+
+    #[test]
+    fn review_build_prefix_covers_only_the_identity_and_dot_delimited_children() {
+        let identities = [
+            "dev.cortexkit.alfonso.review",
+            "DEV.CortexKit.Alfonso.Review.helper",
+            "dev.cortexkit.alfonso.reviewer",
+            "dev.cortexkit.alfonsox",
+        ];
+        assert_eq!(
+            identities.map(identity_class),
+            [
+                Some(Class::DevelopmentBuild),
+                Some(Class::DevelopmentBuild),
+                Some(Class::Always),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn review_build_longest_matching_bundle_wins_in_either_entry_order() {
+        // Exercise the same overlap even if the compiled set changes.
+        let parent = OperatorApp {
+            identity: Identity::BundleIdentity("dev.cortexkit.alfonso"),
+            class: Class::Always,
+            platform: "macos",
+        };
+        let child = OperatorApp {
+            identity: Identity::BundleIdentity("dev.cortexkit.alfonso.review"),
+            class: Class::DevelopmentBuild,
+            platform: "macos",
+        };
+        let mut reversed: Vec<_> = OPERATOR_APPS.to_vec();
+        reversed.reverse();
+        for (identity, expected) in [
+            ("dev.cortexkit.alfonso", Class::Always),
+            (
+                "dev.cortexkit.alfonso.review.helper",
+                Class::DevelopmentBuild,
+            ),
+        ] {
+            for entries in [[parent, child], [child, parent]] {
+                assert_eq!(
+                    matching_operator_app(identity, &entries).map(|app| app.class),
+                    Some(expected),
+                    "{identity} in {entries:?}"
+                );
+            }
+            assert_eq!(
+                identity_class(identity),
+                matching_operator_app(identity, &reversed).map(|app| app.class),
+                "{identity}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_build_executable_without_a_review_bundle_is_blocked() {
+        for bundle in ["dev.cortexkit.alfonsox", "alfonso-desktop"] {
+            let sighting = Sighting {
+                bundle_identity: Some(bundle.into()),
+                executable: Some("alfonso-desktop".into()),
+                titles: Vec::new(),
+            };
+            assert_eq!(sighting.verdict(), Verdict::Blocked, "{bundle}");
         }
     }
 

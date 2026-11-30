@@ -35,7 +35,7 @@ use support::computer::{
     ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
 };
 
-/// The desktop app, running under its development identifier.
+/// The person's daily desktop app, whose bundle identity is always refused.
 const ALFONSO: &str = "dev.cortexkit.alfonso";
 const ALFONSO_PID: u32 = 7001;
 /// An application whose bundle identity is nothing special but whose
@@ -283,6 +283,7 @@ async fn a_target_named_by_app_identity_is_refused_by_every_named_row() {
     for target in [
         ALFONSO,
         "dev.cortexkit.alfonso.helper",
+        "dev.cortexkit.alfonso.review",
         "io.cortexkit.alfonso.desktop",
         MIRRORING,
     ] {
