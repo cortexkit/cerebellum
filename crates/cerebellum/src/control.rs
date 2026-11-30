@@ -514,6 +514,11 @@ async fn send_principal_denied(
 ///   wall-clock milliseconds, or `null`). Such a lock has no time bound: it
 ///   is released only when that release settles, so a nonzero count that
 ///   stays is a stuck release, and no app is brought forward meanwhile.
+/// - on Windows with the agent browser built in, the launch counts that show
+///   the weaker Chrome install guarantee is in force (see
+///   `windows_launch::writability::insert_health_metrics`):
+///   `browserInstallWritableLaunches`, `browserInstallWritabilityUnknownLaunches`
+///   and `browserMachineInstallBypassedLaunches`;
 /// - `pictureReadsPastLifetime`, fronted picture reads that outlived their
 ///   lifetime (`PICTURE_READ_LIFETIME_MS`) and had their fronting lock
 ///   released as for a timed-out read: how many have still not returned
@@ -549,6 +554,8 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "desktopReaperWaitFailures".into(),
             json!(cerebellum_linux::desktop_reaper_wait_failures()),
         );
+        #[cfg(all(windows, feature = "windows-browser-release"))]
+        crate::windows_launch::writability::insert_health_metrics(metrics);
         metrics.insert(
             "windowImageWithholding".into(),
             computer_capability::image_withholding::image_withholding_counts(),

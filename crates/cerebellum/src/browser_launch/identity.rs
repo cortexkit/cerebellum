@@ -129,6 +129,11 @@ pub struct WindowsVerifiedExecutable {
     pub skipped_candidates: Vec<crate::windows_launch::discovery::SkippedCandidate>,
     /// A null reading means the access checks could not reach a conclusion.
     pub install_writable_by_user: Option<bool>,
+    /// A machine-wide Chrome this user can't change was present under Program
+    /// Files, and the launch used a different file. Written only when true,
+    /// so records without it keep the encoding they had before this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machine_install_bypassed: bool,
 }
 
 /// Accept either the set this module writes or the single hash older records

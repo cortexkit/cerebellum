@@ -778,10 +778,39 @@ fn protect_install(
     acl
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstallHealthCounts {
+    writable: u64,
+    unknown: u64,
+    bypassed: u64,
+}
+
+/// Read the install launch counts where an operator sees them: in health.
+fn install_health_counts() -> InstallHealthCounts {
+    let subc_protocol::session::ModuleControlResponse::HealthCheck {
+        metrics: Some(metrics),
+        ..
+    } = crate::with_process_gauges(HealthState::new().report())
+    else {
+        panic!("health reports metrics");
+    };
+    let count = |name: &str| {
+        metrics[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("health has no {name} count"))
+    };
+    InstallHealthCounts {
+        writable: count("browserInstallWritableLaunches"),
+        unknown: count("browserInstallWritabilityUnknownLaunches"),
+        bypassed: count("browserMachineInstallBypassedLaunches"),
+    }
+}
+
+mod guard_tests;
+
 #[tokio::test]
 #[ignore = "requires native Chrome in a test-owned protected Windows install copy"]
 async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
-    use super::writability::install_writability_counts;
     assert!(!crate::test_browser::windows_headful_ci());
     let home = TestHome::new();
     let application = home.0.join("install/Application");
@@ -803,7 +832,7 @@ async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
         .expect("installed Chrome carries its versioned DLL");
     assert_ne!(dll_path.parent(), Some(application.as_path()));
     let (_, unreadable) = acl.iter().find(|(path, _)| *path == sentinel).unwrap();
-    let before = install_writability_counts();
+    let before = install_health_counts();
     for (sequence, expected) in [(1, Some(false)), (2, Some(true)), (3, None)] {
         if sequence == 2 {
             dll.add_write_data().unwrap();
@@ -827,9 +856,13 @@ async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
         assert_eq!(verified_image(&intent).install_writable_by_user, expected);
         fixture.close(session, sequence).await;
     }
-    let after = install_writability_counts();
+    let after = install_health_counts();
     assert_eq!(after.writable, before.writable + 1);
     assert_eq!(after.unknown, before.unknown + 1);
+    assert_eq!(
+        after.bypassed, before.bypassed,
+        "there is no machine-wide root"
+    );
     // Restoration uses the same WRITE_DAC handles that predate protection.
     unreadable.read_execute().unwrap();
     drop(acl);

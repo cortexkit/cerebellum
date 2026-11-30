@@ -32,6 +32,10 @@ const UNKNOWN: ExpectedFinding = (
     "browser.install_writability_unknown",
     "Couldn't check whether programs running as you can change your Chrome install.",
 );
+const BYPASSED: ExpectedFinding = (
+    "browser.machine_install_bypassed",
+    "Your agents use a different Chrome from the one installed for everyone on this computer, so they don't get that install's protection against tampering.",
+);
 const PENDING: ExpectedFinding = (
     "browser.teardown_pending",
     "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
@@ -69,7 +73,9 @@ fn doctor(home: &Path, args: &[&str]) -> Output {
         cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-cerebellum")),
     );
     let mut command = Command::new(&binary);
-    // Only the child receives these roots; none resolve to the runner's stores.
+    // Only the child receives these roots; none resolve to the runner's
+    // stores. Discovery must ignore the three folder variables: it reads the
+    // shell's known folders, so the runner's Program Files Chrome stays visible.
     command
         .env_clear()
         .envs(std::env::var_os("SystemRoot").map(|value| ("SystemRoot", value)))
@@ -160,10 +166,12 @@ fn windows_doctor_producer() {
     .unwrap();
     let mut journal = DurableLaunchJournal::open(launch_journal_config(), storage).unwrap();
     journal.record_intent(&intent).unwrap();
-    check(&home, &[WRITABLE]);
+    check(&home, &[WRITABLE, BYPASSED]);
     // Exit with the real durable reservation still held. No recovery is run here.
 }
 
+/// Runs where the Windows browser workflow has installed Chrome for all users
+/// under Program Files, so the per-user fixture selected below bypasses it.
 #[test]
 fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     let home = Home::new();
@@ -174,7 +182,11 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     fs::create_dir_all(&application).unwrap();
     fs::write(
         &config,
-        br#"{"browser":{"expected_identity":{"windows_publisher":"Google LLC"}}}"#,
+        serde_json::to_vec(&serde_json::json!({"browser": {
+            "expected_identity": {"windows_publisher": "Google LLC"},
+            "executable_path": exe,
+        }}))
+        .unwrap(),
     )
     .unwrap();
 
@@ -208,7 +220,7 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     assert!(before
         .keys()
         .any(|path| path.ends_with("custody-events.jsonl")));
-    check(&home.0, &[WRITABLE, PENDING]);
+    check(&home.0, &[WRITABLE, BYPASSED, PENDING]);
     assert_eq!(snapshot(&data), before);
 
     // Inspect the same file by its explicit path after tightening the ACLs.
@@ -222,12 +234,14 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
         serde_json::to_vec(&serde_json::json!({"browser": {"executable_path": exe}})).unwrap(),
     )
     .unwrap();
-    check(&home.0, &[UNKNOWN, PENDING]);
+    check(&home.0, &[UNKNOWN, BYPASSED, PENDING]);
     assert_eq!(snapshot(&data), before);
     drop((file_acl, directory_acl));
 
     fs::remove_file(&exe).unwrap();
     check(&home.0, &[MISSING, PENDING]);
+    // Without a configured path, discovery selects the protected Program
+    // Files Chrome itself, which is neither writable nor bypassed.
     fs::remove_file(&config).unwrap();
     check(&home.0, &[PENDING]);
     assert_eq!(snapshot(&data), before);

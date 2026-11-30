@@ -91,19 +91,25 @@ fn windows_launch_refuses_working_directory_different_from_journalled_profile() 
     assert!(check_working_directory(stripped, stripped).is_err());
 }
 
-fn prepare_real(
-    root: &TestHome,
-) -> (
+fn installed_chrome() -> PathBuf {
+    std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+        .expect("installed Chrome fixture")
+        .into()
+}
+
+type PreparedReal = (
     PreparedWindowsLaunch,
     HeldRoot,
     cerebellum_windows::profile_fs::HeldProfile,
-) {
+);
+
+fn prepare_real(root: &TestHome) -> PreparedReal {
+    prepare_real_image(root, installed_chrome())
+}
+
+fn prepare_real_image(root: &TestHome, image: PathBuf) -> PreparedReal {
     let mut config = Planes::short_test_browser_config();
-    config.executable_path = Some(
-        std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
-            .expect("installed Chrome fixture")
-            .into(),
-    );
+    config.executable_path = Some(image);
     let (_, service) = Planes::with_windows_browser_test_root(
         std::sync::Arc::new(HealthState::new()),
         config,
@@ -157,6 +163,52 @@ fn prepare_real(
 
 fn bytes(arg: &std::ffi::OsStr) -> Vec<u8> {
     arg.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn windows_image_record_without_a_bypass_keeps_its_earlier_encoding() {
+    let record = WindowsVerifiedExecutable {
+        canonical_image_path: PathBuf::from(r"C:\Chrome\chrome.exe"),
+        publisher: "Google LLC".into(),
+        root_certificate_sha256: [1; 32],
+        image_sha256: [2; 32],
+        volume_serial_number: 3,
+        file_id: [4; 16],
+        revocation_checked: true,
+        token_elevated: false,
+        skipped_candidates: Vec::new(),
+        install_writable_by_user: Some(false),
+        machine_install_bypassed: false,
+    };
+    let array = |value: &str, len| vec![value; len].join(",");
+    // The encoding launch records had before the bypass fact existed.
+    let earlier = format!(
+        r#"{{"canonical_image_path":"C:\\Chrome\\chrome.exe","publisher":"Google LLC","root_certificate_sha256":[{}],"image_sha256":[{}],"volume_serial_number":3,"file_id":[{}],"revocation_checked":true,"token_elevated":false,"skipped_candidates":[],"install_writable_by_user":false}}"#,
+        array("1", 32),
+        array("2", 32),
+        array("4", 16),
+    );
+    assert_eq!(serde_json::to_string(&record).unwrap(), earlier);
+    assert_eq!(
+        serde_json::from_str::<WindowsVerifiedExecutable>(&earlier).unwrap(),
+        record
+    );
+    let bypassed = WindowsVerifiedExecutable {
+        machine_install_bypassed: true,
+        ..record
+    };
+    let encoded = serde_json::to_string(&bypassed).unwrap();
+    assert_eq!(
+        encoded,
+        format!(
+            "{},\"machine_install_bypassed\":true}}",
+            &earlier[..earlier.len() - 1]
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<WindowsVerifiedExecutable>(&encoded).unwrap(),
+        bypassed
+    );
 }
 
 fn check_barred_vector(headful: bool) {
@@ -305,6 +357,46 @@ fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
 }
 
 #[test]
+#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+fn windows_browser_real_barred_image_through_a_hard_link_refuses_before_attestation() {
+    // A test-owned copy of signed Chrome and a hard link to it: the same file
+    // id under a different path, as a planted name for the same image gives.
+    let images = TestHome::new();
+    let original = images.0.join("chrome.exe");
+    let link = images.0.join("linked-chrome.exe");
+    fs::copy(installed_chrome(), &original).unwrap();
+    fs::hard_link(&original, &link).unwrap();
+    let (root, other_root) = (TestHome::new(), TestHome::new());
+    let (mut through_link, _held, _profile) = prepare_real_image(&root, link);
+    let (mut held_original, _other_held, _other_profile) =
+        prepare_real_image(&other_root, original);
+    // Spawn through the link while the launch holds and compares against the
+    // original name. Everything the file id check sees still agrees.
+    std::mem::swap(
+        &mut through_link.launcher.prepared.as_mut().unwrap().executable,
+        &mut held_original.launcher.prepared.as_mut().unwrap().executable,
+    );
+    let executable = &through_link.launcher.prepared.as_ref().unwrap().executable;
+    let VerifiedExecutableIdentity::WindowsImage(claim) =
+        &through_link.request.verified_executable_identity
+    else {
+        panic!("Windows fixture must have a Windows image identity");
+    };
+    assert_eq!(executable.image_id.file_id(), claim.file_id);
+    assert_eq!(
+        executable.image_id.volume_serial_number(),
+        claim.volume_serial_number
+    );
+    let mut journal =
+        DurableLaunchJournal::open(launch_journal_config(), InMemoryJournalStorage::new()).unwrap();
+    assert!(matches!(
+        through_link.commit_barred(&mut journal),
+        Err(AttestedLaunchError::ImageAttestationFailed { .. })
+    ));
+    assert!(journal.read_attempt(1).unwrap().attachment_slots.is_empty());
+}
+
+#[test]
 fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
     use crate::browser_launch::{VerifiedLaunchVector, WindowsRecoveryBasis};
     use crate::browser_launch_service::STARTUP_RECOVERIES;
@@ -378,6 +470,7 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
                     token_elevated: false,
                     skipped_candidates: Vec::new(),
                     install_writable_by_user: Some(false),
+                    machine_install_bypassed: false,
                 },
             ),
             launch_vector: vector,

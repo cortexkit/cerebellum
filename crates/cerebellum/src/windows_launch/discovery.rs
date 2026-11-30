@@ -2,10 +2,10 @@
 
 use super::writability::{inspect_install, InstallWritability};
 use cerebellum_windows::identity::{
-    checked_path_forms, native_pe_machine, read_process_image_identity, HeldExecutable,
-    OpenExecutableError, SignatureStatus, CERT_E_REVOKED, CERT_TRUST_IS_OFFLINE_REVOCATION,
-    CERT_TRUST_IS_REVOKED, CERT_TRUST_REVOCATION_STATUS_UNKNOWN, CRYPT_E_REVOCATION_OFFLINE,
-    CRYPT_E_REVOKED, TRUST_E_BAD_DIGEST,
+    checked_path_forms, native_pe_machine, ordinal_eq_ignore_case, read_process_image,
+    HeldExecutable, OpenExecutableError, ProcessImageReading, SignatureStatus, CERT_E_REVOKED,
+    CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+    CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED, TRUST_E_BAD_DIGEST,
 };
 use cerebellum_windows::{current_process_token_facts, file_identity, FileIdentity};
 use sha2::{Digest, Sha256};
@@ -15,6 +15,8 @@ use std::os::windows::io::BorrowedHandle;
 use std::path::{Path, PathBuf};
 
 pub const CHROME_PUBLISHER: &str = "Google LLC";
+/// Where Chrome's installer puts the executable below each discovery root.
+const CHROME_BELOW_ROOT: &str = r"Google\Chrome\Application\chrome.exe";
 const CHROME_ROOTS: &[[u8; 32]] = &[
     // DigiCert Assured ID Root CA: Chrome's WinTrust chain on both architectures
     // in GitHub Windows browser workflow run 46107810699.
@@ -121,29 +123,62 @@ pub struct PreparedExecutable {
     pub image_id: FileIdentity,
     pub token_elevated: bool,
     pub install_writable_by_user: InstallWritability,
+    /// A machine-wide Chrome that this user can't change exists under Program
+    /// Files, and the selected image is a different file. The launch still
+    /// proceeds; this is recorded so the weaker choice is visible.
+    pub machine_install_bypassed: bool,
     pub skipped: Vec<SkippedCandidate>,
 }
 
+/// What doctor reads about the image a launch would select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallInspection {
+    pub writability: InstallWritability,
+    pub machine_install_bypassed: bool,
+}
+
 impl PreparedExecutable {
-    /// Read the suspended child's image identity without reopening it by process ID.
+    /// Read the suspended child's image without reopening it by process ID,
+    /// and require both the same file and the same path as the held image.
+    /// A hard link or a redirected name maps the same file from another
+    /// directory, where the loader would look for different DLLs.
     /// Keep `held` alive through the subsequent ResumeThread call.
     pub fn compare_spawn_image(
         &self,
         process: BorrowedHandle<'_>,
     ) -> Result<FileIdentity, IdentityCheck> {
-        compare_file_id(self.image_id, read_process_image_identity(process))
+        compare_spawn_reading(
+            self.image_id,
+            self.held.read_native_image_path(),
+            read_process_image(process),
+        )
     }
 }
 
-fn compare_file_id(
-    expected: FileIdentity,
-    actual: io::Result<FileIdentity>,
+fn compare_spawn_reading(
+    expected_id: FileIdentity,
+    expected_path: io::Result<String>,
+    actual: io::Result<ProcessImageReading>,
 ) -> Result<FileIdentity, IdentityCheck> {
     let actual = actual.map_err(|_| IdentityCheck::ImageMismatch)?;
-    if actual != expected {
+    let expected_path = expected_path.map_err(|_| IdentityCheck::ImageMismatch)?;
+    if actual.identity != expected_id
+        || !ordinal_eq_ignore_case(actual.native_path.as_ref(), expected_path.as_ref())
+    {
         return Err(IdentityCheck::ImageMismatch);
     }
-    Ok(actual)
+    Ok(actual.identity)
+}
+
+/// A machine-wide install counts as bypassed only when it is a different file
+/// from the selected image and this user can't change it.
+fn machine_install_bypassed(
+    selected: FileIdentity,
+    machine: Option<(FileIdentity, InstallWritability)>,
+) -> bool {
+    machine.is_some_and(|(machine, writability)| {
+        machine != selected && writability == InstallWritability::NotWritable
+    })
 }
 
 impl DiscoveryRoots {
@@ -161,18 +196,14 @@ impl DiscoveryRoots {
         }
     }
 
-    /// Take this snapshot when constructing the launch service, not on launch.
-    pub fn from_environment() -> Self {
-        let root = |name| {
-            std::env::var_os(name)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        };
-        Self::new(
-            root("ProgramFiles"),
-            root("ProgramFiles(x86)"),
-            root("LOCALAPPDATA"),
-        )
+    /// Read the roots from the shell's known-folder table, not from environment
+    /// variables, which a same-user program can set for the next start. Take
+    /// this snapshot when constructing the launch service, not on launch.
+    pub fn from_known_folders() -> Self {
+        let [program_files, program_files_x86, local_app_data] =
+            cerebellum_windows::program_files_and_local_app_data_directories()
+                .map(|root| root.ok().filter(|path| !path.as_os_str().is_empty()));
+        Self::new(program_files, program_files_x86, local_app_data)
     }
 
     pub fn prepare(
@@ -197,6 +228,7 @@ impl DiscoveryRoots {
             .ok_or(DiscoveryError::TokenElevationUnavailable)?
             .elevated;
         let install_writable_by_user = inspect_install(&held);
+        let machine_install_bypassed = self.machine_install_bypassed(image_id, native);
         Ok(PreparedExecutable {
             held,
             publisher: publisher.to_owned(),
@@ -205,6 +237,7 @@ impl DiscoveryRoots {
             image_id,
             token_elevated,
             install_writable_by_user,
+            machine_install_bypassed,
             skipped,
         })
     }
@@ -213,10 +246,33 @@ impl DiscoveryRoots {
     pub(crate) fn inspect_writability(
         &self,
         explicit: Option<&Path>,
-    ) -> Result<InstallWritability, DiscoveryError> {
+    ) -> Result<InstallInspection, DiscoveryError> {
         let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
-        let (writability, _) = self.select(explicit, native, |held| Ok(inspect_install(&held)))?;
-        Ok(writability)
+        let (inspection, _) = self.select(explicit, native, |held| {
+            let image_id = file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
+            Ok(InstallInspection {
+                writability: inspect_install(&held),
+                machine_install_bypassed: self.machine_install_bypassed(image_id, native),
+            })
+        })?;
+        Ok(inspection)
+    }
+
+    /// Look for Chrome under the Program Files roots, in discovery order, and
+    /// report whether the first one present for this machine is a protected
+    /// install other than `selected`.
+    fn machine_install_bypassed(&self, selected: FileIdentity, native: u16) -> bool {
+        let machine = self
+            .roots
+            .iter()
+            .filter(|(kind, _)| kind != &RootKind::LocalAppData)
+            .filter_map(|(_, root)| root.as_ref())
+            .find_map(|root| open_candidate(&root.join(CHROME_BELOW_ROOT), native).ok())
+            .and_then(|held| {
+                let id = file_identity(held.image()).ok()?;
+                Some((id, inspect_install(&held)))
+            });
+        machine_install_bypassed(selected, machine)
     }
 
     fn select<T>(
@@ -259,7 +315,7 @@ impl DiscoveryRoots {
             // Joining a verbatim path can erase dot components; reject ambiguous roots first.
             checked_path_forms(root.as_os_str())
                 .map_err(|_| refusal(root.clone(), IdentityCheck::PathUnstable))?;
-            let path = root.join(r"Google\Chrome\Application\chrome.exe");
+            let path = root.join(CHROME_BELOW_ROOT);
             match open(&path) {
                 Ok(held) => {
                     return read(held)
@@ -401,10 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn windows_chrome_signature_is_checked_against_root_table() {
-        let Some(path) = std::env::var_os("CK_WINDOWS_BROWSER_CHROME") else {
-            return;
-        };
+    #[ignore = "requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
+    fn windows_browser_real_chrome_signature_is_checked_against_root_table() {
+        let path = std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+            .expect("the real-browser phase must name installed Chrome");
         let fixture = Scratch::new();
         let roots = fixture.roots();
         let per_user = chrome_path(&fixture.0.join("user"));
@@ -743,12 +799,81 @@ mod tests {
         let second = fixture.0.join("second.exe");
         fixture_pe(&first, 0x8664);
         fixture_pe(&second, 0x8664);
-        let expected = file_identity(HeldExecutable::open(&first).unwrap().image()).unwrap();
+        let held = HeldExecutable::open(&first).unwrap();
+        let expected = file_identity(held.image()).unwrap();
         let observed = file_identity(HeldExecutable::open(&second).unwrap().image()).unwrap();
-        assert_eq!(compare_file_id(expected, Ok(expected)), Ok(expected));
+        let path = || held.read_native_image_path();
+        let reading = |identity| {
+            Ok(ProcessImageReading {
+                native_path: held.read_native_image_path().unwrap(),
+                identity,
+            })
+        };
         assert_eq!(
-            compare_file_id(expected, Ok(observed)),
+            compare_spawn_reading(expected, path(), reading(expected)),
+            Ok(expected)
+        );
+        assert_eq!(
+            compare_spawn_reading(expected, path(), reading(observed)),
             Err(IdentityCheck::ImageMismatch)
         );
+    }
+
+    #[test]
+    fn windows_barred_image_through_a_hard_link_is_a_mismatch() {
+        let fixture = Scratch::new();
+        let original = fixture.0.join("original.exe");
+        let link = fixture.0.join("elsewhere.exe");
+        fixture_pe(&original, 0x8664);
+        fs::hard_link(&original, &link).expect("create a test-owned hard link");
+        let held = HeldExecutable::open(&original).unwrap();
+        let through_link = HeldExecutable::open(&link).unwrap();
+        let identity = file_identity(held.image()).unwrap();
+        assert_eq!(
+            file_identity(through_link.image()).unwrap(),
+            identity,
+            "a hard link is the same file"
+        );
+        let via_link = Ok(ProcessImageReading {
+            native_path: through_link.read_native_image_path().unwrap(),
+            identity,
+        });
+        assert_eq!(
+            compare_spawn_reading(identity, held.read_native_image_path(), via_link),
+            Err(IdentityCheck::ImageMismatch)
+        );
+        let mut same_name_other_case = held.read_native_image_path().unwrap();
+        same_name_other_case.make_ascii_uppercase();
+        let via_original = Ok(ProcessImageReading {
+            native_path: same_name_other_case,
+            identity,
+        });
+        assert_eq!(
+            compare_spawn_reading(identity, held.read_native_image_path(), via_original),
+            Ok(identity),
+            "Windows names compare without regard to case"
+        );
+    }
+
+    #[test]
+    fn windows_machine_install_counts_as_bypassed_only_when_protected_and_different() {
+        let fixture = Scratch::new();
+        let [a, b] = ["a.exe", "b.exe"].map(|name| {
+            let path = fixture.0.join(name);
+            fixture_pe(&path, 0x8664);
+            file_identity(HeldExecutable::open(&path).unwrap().image()).unwrap()
+        });
+        assert!(machine_install_bypassed(
+            a,
+            Some((b, InstallWritability::NotWritable))
+        ));
+        assert!(!machine_install_bypassed(
+            a,
+            Some((a, InstallWritability::NotWritable))
+        ));
+        for writability in [InstallWritability::Writable, InstallWritability::Unknown] {
+            assert!(!machine_install_bypassed(a, Some((b, writability))));
+        }
+        assert!(!machine_install_bypassed(a, None));
     }
 }

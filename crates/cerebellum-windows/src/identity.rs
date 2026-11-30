@@ -142,6 +142,13 @@ impl HeldExecutable {
         &self.image
     }
 
+    /// Read the NT device path (`\Device\HarddiskVolumeN\...`) of the name
+    /// this handle was opened through, in the same form that
+    /// [`read_process_image`] reports for a created process.
+    pub fn read_native_image_path(&self) -> io::Result<String> {
+        final_path(&self.image, VOLUME_NAME_NT)
+    }
+
     pub(crate) fn install_directory(&self) -> &File {
         self.ancestors.last().expect("the drive root is retained")
     }
@@ -377,9 +384,19 @@ pub fn native_pe_machine() -> io::Result<u16> {
     Ok(native)
 }
 
-/// Read the identity of the image path reported on the same process handle
-/// returned by creation. The caller must keep the originally opened image held.
-pub fn read_process_image_identity(process: BorrowedHandle<'_>) -> io::Result<crate::FileIdentity> {
+/// The image a process was created from, as reported on that process's handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessImageReading {
+    /// `QueryFullProcessImageNameW(PROCESS_NAME_NATIVE)`: the NT device path
+    /// (`\Device\HarddiskVolumeN\...`) of the name the image was mapped through.
+    pub native_path: String,
+    pub identity: crate::FileIdentity,
+}
+
+/// Read the image path reported on the same process handle returned by
+/// creation, and the identity of the file at that path. The caller must keep
+/// the originally opened image held.
+pub fn read_process_image(process: BorrowedHandle<'_>) -> io::Result<ProcessImageReading> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     // The caller retains the live process object and the buffer is writable.
@@ -406,7 +423,10 @@ pub fn read_process_image_identity(process: BorrowedHandle<'_>) -> io::Result<cr
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(format!("\\\\?\\GLOBALROOT{native}"))?;
     check_attributes(&file, false).map_err(|_| io::ErrorKind::InvalidData)?;
-    crate::file_identity(&file)
+    Ok(ProcessImageReading {
+        identity: crate::file_identity(&file)?,
+        native_path: native,
+    })
 }
 
 use std::ffi::CStr;
@@ -746,7 +766,41 @@ mod tests {
                 OpenExecutableError::ReparsePoint
             );
         }
+        let junction = fixture.0.join("junction-alias");
+        crate::junction_fixture::create_test_junction(&junction, real)
+            .expect("create test directory junction");
+        assert_eq!(
+            fs::read_dir(junction.join("Application")).unwrap().count(),
+            1,
+            "the junction resolves by name to the real directory"
+        );
+        assert_eq!(
+            HeldExecutable::open(&junction.join(r"Application\chrome.exe")).unwrap_err(),
+            OpenExecutableError::ReparsePoint
+        );
         HeldExecutable::open(&image).expect("the actual file is not a reparse point");
+    }
+
+    #[test]
+    fn windows_held_image_refuses_a_writer_with_a_sharing_violation() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let fixture = Scratch::new();
+        let image = fixture.image("Application");
+        let open_writer = || {
+            OpenOptions::new()
+                .access_mode(FILE_WRITE_DATA)
+                .share_mode(SHARE_ALL)
+                .open(&image)
+        };
+        drop(open_writer().expect("an unheld image can be opened for writing"));
+        let held = HeldExecutable::open(&image).expect("hold the image");
+        assert_eq!(
+            open_writer().unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "the held image must not share write access"
+        );
+        drop(held);
+        drop(open_writer().expect("writable again once the hold ends"));
     }
 
     #[test]
@@ -814,20 +868,21 @@ mod tests {
         let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
         let image = std::env::current_exe().unwrap();
         let file = File::open(image).unwrap();
-        assert_eq!(
-            read_process_image_identity(process).unwrap(),
-            crate::file_identity(&file).unwrap()
+        let reading = read_process_image(process).unwrap();
+        assert_eq!(reading.identity, crate::file_identity(&file).unwrap());
+        let held_path = final_path(&file, VOLUME_NAME_NT).unwrap();
+        assert!(
+            ordinal_eq_ignore_case(reading.native_path.as_ref(), held_path.as_ref()),
+            "{:?} != {held_path:?}",
+            reading.native_path
         );
     }
 
     #[test]
-    fn windows_installed_chrome_chain() {
-        let path = match std::env::var_os("CK_WINDOWS_BROWSER_CHROME") {
-            Some(path) => path,
-            // The standard test workflow has no installed-Chrome prerequisite.
-            // The browser workflow checks and exports the path before running cargo.
-            None => return,
-        };
+    #[ignore = "requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
+    fn windows_browser_real_installed_chrome_chain() {
+        let path = std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+            .expect("the real-browser phase must name installed Chrome");
         let held = HeldExecutable::open(Path::new(&path)).expect("open installed Chrome");
         held.with_signature_state(|state, provider| {
             let chain = state.chain().expect("provider did not supply its chain");
@@ -859,10 +914,12 @@ mod tests {
     }
 
     #[test]
-    fn windows_machine_root_store_reports_self_signed_g4() {
-        if std::env::var_os("CK_WINDOWS_BROWSER_CHROME").is_none() {
-            return;
-        }
+    #[ignore = "requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
+    fn windows_browser_real_machine_root_store_reports_self_signed_g4() {
+        assert!(
+            std::env::var_os("CK_WINDOWS_BROWSER_CHROME").is_some(),
+            "the real-browser phase must name installed Chrome"
+        );
         let root: Vec<u16> = "Root".encode_utf16().chain([0]).collect();
         // Open the machine's existing Root store read-only, with no user store or network lookup.
         let handle = unsafe {

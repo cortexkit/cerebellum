@@ -7,7 +7,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Programs, SHGetKnownFolderPath,
+    FOLDERID_CommonPrograms, FOLDERID_LocalAppData, FOLDERID_ProgramFiles,
+    FOLDERID_ProgramFilesX86, FOLDERID_Programs, SHGetKnownFolderPath,
 };
 
 const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
@@ -17,10 +18,27 @@ const ACTIVATION_MANAGER: GUID = GUID::from_u128(0x45ba127d_10a8_46ea_8ab7_56ea9
 const IACTIVATION_MANAGER: GUID = GUID::from_u128(0x2e941141_7f97_4756_ba1d_9decde894a3d);
 
 pub fn start_menu_directories() -> [io::Result<PathBuf>; 2] {
-    [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(|id| {
-        let path = TaskString::read(|out| unsafe { SHGetKnownFolderPath(id, 0, null_mut(), out) })?;
-        Ok(PathBuf::from(OsString::from_wide(path.units())))
-    })
+    [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(known_folder)
+}
+
+/// Read Program Files, Program Files (x86) and the user's local application
+/// data folder, in that order, from the shell's known-folder table. Unlike the
+/// `ProgramFiles` and `LOCALAPPDATA` environment variables, these readings do
+/// not come from the process environment block.
+pub fn program_files_and_local_app_data_directories() -> [io::Result<PathBuf>; 3] {
+    [
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_LocalAppData,
+    ]
+    .map(known_folder)
+}
+
+fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+    // The folder id is a static GUID, there is no access token, and the
+    // returned CoTaskMem string is owned and freed by TaskString.
+    let path = TaskString::read(|out| unsafe { SHGetKnownFolderPath(id, 0, null_mut(), out) })?;
+    Ok(PathBuf::from(OsString::from_wide(path.units())))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
