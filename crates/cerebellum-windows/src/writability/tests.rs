@@ -9,6 +9,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
+mod resource_attribute;
+
 #[test]
 fn windows_namespace_withholds_on_nonempty_resource_policy() {
     use super::acl_fixture::fixture_descriptor;
@@ -27,7 +29,6 @@ fn windows_namespace_withholds_on_nonempty_resource_policy() {
 #[test]
 fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
     use super::acl_fixture::fixture_descriptor;
-    use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
     use windows_sys::Win32::System::SystemServices::SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE;
 
     let fixture = Fixture::new();
@@ -49,30 +50,13 @@ fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
                 error.raw_os_error()
             )
         });
-    let mut sacl = null_mut();
-    let (mut present, mut defaulted) = (0, 0);
-    // The RA-only descriptor owns the input ACL for the attempted write.
-    assert_ne!(
-        unsafe { GetSecurityDescriptorSacl(attribute.0, &mut present, &mut sacl, &mut defaulted) },
-        0
-    );
-    assert!(present != 0 && !sacl.is_null());
-    let status = unsafe {
-        SetSecurityInfo(
-            fixture.acl_handle(IMAGE).as_raw_handle(),
-            SE_FILE_OBJECT,
-            ATTRIBUTE_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            null(),
-            sacl,
-        )
-    };
-    println!("resource-attribute SetSecurityInfo: {status} ({status:#010x})");
-    assert_eq!(
-        status, 0,
-        "SetSecurityInfo could not install the resource attribute: {status} ({status:#010x})"
-    );
+    // The read-only handle and AccessCheck token are acquired before granting
+    // temporary access to a separate setup handle.
+    fixture.set(IMAGE, READ_EXECUTE | WRITE_DAC | WRITE_OWNER);
+    let setup = resource_attribute::install(&fixture.root.join(IMAGE), &attribute);
+    fixture.set(IMAGE, READ_EXECUTE);
+    setup.unwrap_or_else(|error| panic!("could not install the resource attribute: {error}"));
+    assert!(!access_check(&token, &held, IMAGE_FILE_MASK).unwrap());
 
     // A scope-only read shows whether Windows returns the attribute even
     // when the query omits the resource-attribute flag.
