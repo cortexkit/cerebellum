@@ -162,8 +162,11 @@ jobs:
             echo 'Skipping desktop fixtures outside GitHub-hosted Ubuntu.'
             exit 0
           fi
+          # The GTK packages are about 100 MB. A slow Azure mirror (about 400 kB/s,
+          # seen 30 Nov) needs over 90 s, so the install gets 5 minutes; the step
+          # limit still bounds a stuck mirror.
           timeout 90s sudo -n apt-get update -q
-          timeout 90s sudo -n apt-get install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
+          timeout 300s sudo -n apt-get install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
           bash crates/cerebellum-computer/src/platform/linux/fixtures/run-semantic.sh
 
       - name: Native X11 window pictures
@@ -175,7 +178,7 @@ jobs:
             echo 'Skipping X11 pictures outside GitHub-hosted Ubuntu.'
             exit 0
           fi
-          timeout 90s sudo -n apt-get install -qy --no-install-recommends xvfb xauth libjpeg-dev
+          timeout 180s sudo -n apt-get install -qy --no-install-recommends xvfb xauth libjpeg-dev
           bash crates/cerebellum-computer/src/platform/linux/fixtures/run-picture.sh
 
       - name: Native X11 keyboard and fronting safety
