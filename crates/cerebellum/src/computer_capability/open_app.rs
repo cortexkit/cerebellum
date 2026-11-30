@@ -106,7 +106,8 @@ where
             Err(mut reply) => {
                 if !listed.complete && reply["outcome"] == "no_installed_app_named" {
                     #[cfg(target_os = "windows")]
-                    let remedy = "the installed inventory is incomplete; retry list_apps, or use the exact name or app identity of an app it shows";
+                    let remedy =
+                        "the installed list is incomplete; retry list_apps, then open_app again";
                     #[cfg(not(target_os = "windows"))]
                     let remedy = "the application may be in the unreadable part of the installed inventory; restore access and retry, or use the exact name or app identity (a bundle id on macOS) of an app shown by list_apps";
                     reply["remedy"] = json!(remedy);
@@ -148,7 +149,7 @@ where
             .and_then(Result::ok);
         let Some(identity) = identity else {
             #[cfg(target_os = "windows")]
-            let remedy = "On Windows, open_app requires an installed app with a verified publisher and program identity or a verified package identity";
+            let remedy = "On Windows, open_app requires an installed app with a verified publisher and program identity";
             #[cfg(not(target_os = "windows"))]
             let remedy = "On macOS, the installed application must carry a valid, non-ad-hoc signature before it can be launched";
             return json!({"outcome":"consent_unavailable", "detail":{"reason":"app_identity_unreadable","grant":"app","grant_label":app.name}, "remedy":remedy});

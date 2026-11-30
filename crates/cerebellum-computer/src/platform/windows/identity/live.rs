@@ -18,6 +18,14 @@ use std::time::{Duration, Instant};
 const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
+mod console_logon;
+use console_logon::ConsoleLogon;
+
+// The held-context test is registered, but it has not yet demonstrated
+// catalog membership and chain verification on both x64 and Arm64 Windows.
+// Do not consume catalog signers without those native results.
+const HELD_CATALOG_PROVEN: bool = false;
+
 #[derive(Debug)]
 pub enum IdentityError {
     Deadline,
@@ -305,10 +313,35 @@ fn signer_facts(
     file: &LockedImageFile,
     deadline: Instant,
 ) -> Result<Option<AuthenticodeFacts>, IdentityError> {
+    let logon = ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?;
+    let facts = signer_facts_with_logon(file, deadline, &logon)?;
+    facts_after_console_recheck(facts, || logon.recheck())
+}
+
+fn facts_after_console_recheck<T>(
+    facts: T,
+    reread: impl FnOnce() -> Result<(), IdentityError>,
+) -> Result<T, IdentityError> {
+    reread()?;
+    Ok(facts)
+}
+
+fn require_catalog_context(has_matches: bool, proven: bool) -> Result<(), IdentityError> {
+    if has_matches && !proven {
+        return Err(IdentityError::ReadingUnavailable);
+    }
+    Ok(())
+}
+
+fn signer_facts_with_logon(
+    file: &LockedImageFile,
+    deadline: Instant,
+    logon: &ConsoleLogon,
+) -> Result<Option<AuthenticodeFacts>, IdentityError> {
     let namespace = read_fact(file.device_namespace())?;
     require_signer_namespace(
         &read_fact(namespace.volume())?,
-        namespace.executable_namespace_writability(),
+        logon.namespace_reading(namespace.executable_namespace_writability(logon.token())),
     )?;
     remaining(deadline)?;
     let embedded = read_fact(namespace.embedded_facts())?;
@@ -317,12 +350,13 @@ fn signer_facts(
     }
     remaining(deadline)?;
     let matches = read_fact(namespace.catalog_matches())?;
+    require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
     let signer = catalog_signer(matches.iter().map(|member| {
         remaining(deadline)?;
         let catalog = read_fact(member.catalog_namespace())?;
         require_signer_namespace(
             &read_fact(catalog.volume())?,
-            catalog.catalog_namespace_writability(),
+            logon.namespace_reading(catalog.catalog_namespace_writability(logon.token())),
         )?;
         remaining(deadline)?;
         read_fact(namespace.catalog_facts(member, &catalog))

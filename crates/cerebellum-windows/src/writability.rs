@@ -50,6 +50,11 @@ mod acl_fixture;
 mod desktop_subject;
 #[cfg(feature = "spawn-test-fixtures")]
 pub use acl_fixture::InstallFixtureAcl;
+pub use desktop_subject::{
+    administrators_sid, console_account_facts, ConsoleAccountFacts, DesktopAclToken,
+    DesktopTokenFacts, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_LOGON_ID,
+    SE_GROUP_USE_FOR_DENY_ONLY,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallWritability {
@@ -94,17 +99,7 @@ const REDIRECT_CHILD: u32 = FILE_DELETE_CHILD | CHANGE_SECURITY;
 const REPLACE_COMPONENT: u32 = DELETE | CHANGE_SECURITY;
 const LOAD_DIRECTORY_ADDITIONS: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
 
-pub(crate) fn inspect_namespace(
-    ancestors: &[File],
-    leaf: &File,
-    executable: bool,
-) -> InstallWritability {
-    let Ok(token) = impersonation_token() else {
-        return InstallWritability::Unknown;
-    };
-    inspect_namespace_as_desktop(&token, ancestors, leaf, executable)
-}
-
+#[cfg(test)]
 fn inspect_namespace_as_desktop(
     token: &OwnedHandle,
     ancestors: &[File],
@@ -114,6 +109,15 @@ fn inspect_namespace_as_desktop(
     if desktop_subject::check_account(token).is_err() {
         return InstallWritability::Unknown;
     }
+    namespace_with_privilege_floor(token, ancestors, leaf, executable)
+}
+
+fn namespace_with_privilege_floor(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    executable: bool,
+) -> InstallWritability {
     namespace_privilege_floor(
         inspect_namespace_with(token, ancestors, leaf, executable),
         || desktop_subject::has_ownership_privilege(token),
@@ -330,10 +334,7 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
 }
 
 fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
-    let descriptor = read_security_descriptor(
-        file,
-        DACL_SUBJECT_INFORMATION | SCOPE_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
-    )?;
+    let descriptor = namespace_security_descriptor(file)?;
     require_no_resource_policy(&descriptor)?;
     let mut present = 0;
     let mut dacl = null_mut();
@@ -364,6 +365,13 @@ fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Re
     }
     let (granted, access_status) = maximum_allowed(token, &descriptor)?;
     Ok(access_status && granted & mask != 0)
+}
+
+fn namespace_security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {
+    read_security_descriptor(
+        file,
+        DACL_SUBJECT_INFORMATION | SCOPE_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
+    )
 }
 
 fn require_no_resource_policy(descriptor: &SecurityDescriptor) -> io::Result<()> {

@@ -13,6 +13,7 @@ use windows_sys::Win32::{
         FileSystem::{GetFinalPathNameByHandleW, FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
         Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName},
     },
+    System::SystemInformation::GetSystemWindowsDirectoryW,
     System::Threading::{
         GetProcessId, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_INFORMATION,
     },
@@ -46,6 +47,20 @@ pub struct LockedImageFile(File);
 /// by the kernel's image-mapping query; this operation never executes the file.
 pub fn lock_image_file(path: &Path) -> io::Result<LockedImageFile> {
     lock_file(path, GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+}
+
+/// Read the machine Windows-directory locator without using the process environment.
+pub fn system_windows_directory() -> io::Result<PathBuf> {
+    let mut path = vec![0; 32768];
+    // Supply a writable buffer in UTF-16 code units.
+    let len = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= path.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
 pub(crate) fn lock_file(path: &Path, access: u32) -> io::Result<LockedImageFile> {

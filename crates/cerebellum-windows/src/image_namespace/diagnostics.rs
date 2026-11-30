@@ -47,7 +47,7 @@ pub(crate) fn trace_image(
         }
         Err(error) => println!("protected-path {label}: volume reading unavailable: {error:?}"),
     }
-    let elevated = namespace.executable_namespace_writability();
+    let elevated = namespace.executable_namespace_writability(&DesktopAclToken::current().unwrap());
     let filtered_result = filtered_writability(&namespace, filtered, true);
     println!("protected-path {label}: current={elevated:?} chrome-filtered={filtered_result:?}");
     trace_access(label, &namespace.ancestors, file.file(), true);

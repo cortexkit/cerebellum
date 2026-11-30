@@ -2,17 +2,25 @@
 
 use super::*;
 use windows_sys::Win32::Foundation::{HANDLE, LUID};
+#[cfg(test)]
+use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, EqualSid, GetTokenInformation, IsTokenRestricted, IsValidSid,
-    LookupAccountNameW, LookupPrivilegeValueW, SidTypeUser, TokenGroups, TokenPrivileges,
-    TokenUser, WinBuiltinAdministratorsSid, LUID_AND_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-    SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_USER,
+    CreateWellKnownSid, GetLengthSid, GetTokenInformation, IsTokenRestricted, IsValidSid,
+    LookupAccountNameW, LookupPrivilegeValueW, SidTypeUser, TokenElevation, TokenGroups,
+    TokenPrivileges, TokenSessionId, TokenStatistics, TokenUser, WinBuiltinAdministratorsSid,
+    LUID_AND_ATTRIBUTES, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_STATISTICS, TOKEN_USER,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSDomainName, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
     WTSUserName, WTS_INFO_CLASS,
 };
-use windows_sys::Win32::System::SystemServices::SE_GROUP_USE_FOR_DENY_ONLY;
+use windows_sys::Win32::System::SystemServices;
+
+pub const SE_GROUP_ENABLED: u32 = SystemServices::SE_GROUP_ENABLED as u32;
+pub const SE_GROUP_ENABLED_BY_DEFAULT: u32 = SystemServices::SE_GROUP_ENABLED_BY_DEFAULT as u32;
+pub const SE_GROUP_LOGON_ID: u32 = SystemServices::SE_GROUP_LOGON_ID as u32;
+pub const SE_GROUP_USE_FOR_DENY_ONLY: u32 = SystemServices::SE_GROUP_USE_FOR_DENY_ONLY as u32;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -22,6 +30,7 @@ fn refused() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
+#[cfg(test)]
 pub(super) fn check_account(token: &OwnedHandle) -> io::Result<()> {
     let token = token.as_raw_handle();
     // The handle has TOKEN_QUERY and stays live for all the token readings.
@@ -52,7 +61,7 @@ pub(super) fn check_account(token: &OwnedHandle) -> io::Result<()> {
     }
     let data = token_data(token, TokenGroups)?;
     for group in data.entries::<SID_AND_ATTRIBUTES>(offset_of!(TOKEN_GROUPS, Groups))? {
-        if group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 != 0
+        if group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0
             && (group.Sid.is_null()
                 || unsafe {
                     IsValidSid(group.Sid) == 0
@@ -71,6 +80,7 @@ pub(super) fn check_account(token: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn check_user(token: HANDLE, console_sid: &[u32]) -> io::Result<()> {
     let data = token_data(token, TokenUser)?;
     if data.bytes < size_of::<TOKEN_USER>() {
@@ -87,6 +97,149 @@ fn check_user(token: HANDLE, console_sid: &[u32]) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleAccountFacts {
+    pub session: u32,
+    pub user_sid: Vec<u8>,
+    pub account_name: Vec<u16>,
+}
+
+pub fn console_account_facts() -> io::Result<ConsoleAccountFacts> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == u32::MAX {
+        return Err(refused());
+    }
+    let name = account_name(session)?;
+    let mut sid = lookup_user(&name)?;
+    let user_sid = sid_bytes(sid.as_mut_ptr().cast())?;
+    if unsafe { WTSGetActiveConsoleSessionId() } != session
+        || account_name(session)? != name
+        || unsafe { WTSGetActiveConsoleSessionId() } != session
+    {
+        return Err(refused());
+    }
+    Ok(ConsoleAccountFacts {
+        session,
+        user_sid,
+        account_name: name,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopTokenFacts {
+    pub session: u32,
+    pub authentication_id: (u32, i32),
+    pub user_sid: Vec<u8>,
+    pub groups: Vec<(Vec<u8>, u32)>,
+    pub elevated: bool,
+    pub restricted: bool,
+    pub ownership_privilege: Option<bool>,
+    pub token_id: (u32, i32),
+    pub modified_id: (u32, i32),
+}
+
+pub fn administrators_sid() -> io::Result<Vec<u8>> {
+    let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+    let mut length = size_of_val(&sid) as u32;
+    // The output storage is aligned and large enough for the well-known SID.
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    sid_bytes(sid.as_mut_ptr().cast())
+}
+
+pub struct DesktopAclToken(OwnedHandle);
+
+impl DesktopAclToken {
+    pub fn current() -> io::Result<Self> {
+        impersonation_token().map(Self)
+    }
+
+    pub fn facts(&self) -> io::Result<DesktopTokenFacts> {
+        read_token(self.0.as_raw_handle())
+    }
+
+    pub(crate) fn namespace_writability(
+        &self,
+        ancestors: &[File],
+        leaf: &File,
+        executable: bool,
+    ) -> InstallWritability {
+        namespace_with_privilege_floor(&self.0, ancestors, leaf, executable)
+    }
+}
+
+impl crate::RetainedProcessHandle {
+    pub fn primary_desktop_token_facts(&self) -> io::Result<DesktopTokenFacts> {
+        let mut token = null_mut();
+        // This queries the primary token of the retained process, not the
+        // current thread or a token obtained from a numeric session ID.
+        if unsafe { OpenProcessToken(self.raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        read_token(token.as_raw_handle())
+    }
+}
+
+fn build_id(id: LUID) -> (u32, i32) {
+    (id.LowPart, id.HighPart)
+}
+
+fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
+    let stats = token_data(token, TokenStatistics)?.value::<TOKEN_STATISTICS>()?;
+    let user = token_data(token, TokenUser)?;
+    let user_sid = sid_bytes(user.value::<TOKEN_USER>()?.User.Sid)?;
+    let data = token_data(token, TokenGroups)?;
+    let groups = data
+        .entries::<SID_AND_ATTRIBUTES>(offset_of!(TOKEN_GROUPS, Groups))?
+        .iter()
+        .map(|group| Ok((sid_bytes(group.Sid)?, group.Attributes)))
+        .collect::<io::Result<Vec<_>>>()?;
+    let session = token_data(token, TokenSessionId)?.value::<u32>()?;
+    let elevated = token_data(token, TokenElevation)?
+        .value::<TOKEN_ELEVATION>()?
+        .TokenIsElevated
+        != 0;
+    let restricted = unsafe { IsTokenRestricted(token) } != 0;
+    let ownership_privilege = ownership_privilege(token).ok();
+    let after = token_data(token, TokenStatistics)?.value::<TOKEN_STATISTICS>()?;
+    if build_id(stats.ModifiedId) != build_id(after.ModifiedId) {
+        return Err(refused());
+    }
+    Ok(DesktopTokenFacts {
+        session,
+        authentication_id: build_id(stats.AuthenticationId),
+        user_sid,
+        groups,
+        elevated,
+        restricted,
+        ownership_privilege,
+        token_id: build_id(stats.TokenId),
+        modified_id: build_id(stats.ModifiedId),
+    })
+}
+
+fn sid_bytes(sid: PSID) -> io::Result<Vec<u8>> {
+    // Each caller keeps the SID storage live while Windows checks its length.
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(invalid());
+    }
+    let len = unsafe { GetLengthSid(sid) };
+    if !(1..=SECURITY_MAX_SID_SIZE).contains(&len) {
+        return Err(invalid());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(sid.cast(), len as usize) }.to_vec())
 }
 
 fn account_name(session: u32) -> io::Result<Vec<u16>> {
@@ -177,6 +330,15 @@ struct TokenData {
 }
 
 impl TokenData {
+    fn value<T: Copy>(&self) -> io::Result<T> {
+        if self.bytes < size_of::<T>() {
+            return Err(invalid());
+        }
+        // The validated prefix holds the aligned fixed fields; TokenUser also
+        // includes the SID bytes after its fixed header.
+        Ok(unsafe { *self.words.as_ptr().cast::<T>() })
+    }
+
     fn entries<T>(&self, offset: usize) -> io::Result<&[T]> {
         if self.bytes < offset || self.bytes < size_of::<u32>() {
             return Err(invalid());
@@ -223,7 +385,11 @@ fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Token
 }
 
 pub(super) fn has_ownership_privilege(token: &OwnedHandle) -> io::Result<bool> {
-    let data = token_data(token.as_raw_handle(), TokenPrivileges)?;
+    ownership_privilege(token.as_raw_handle())
+}
+
+fn ownership_privilege(token: HANDLE) -> io::Result<bool> {
+    let data = token_data(token, TokenPrivileges)?;
     let entries = data.entries::<LUID_AND_ATTRIBUTES>(offset_of!(TOKEN_PRIVILEGES, Privileges))?;
     ownership_privilege_in(entries)
 }

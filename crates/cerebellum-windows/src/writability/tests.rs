@@ -24,6 +24,107 @@ fn windows_namespace_withholds_on_nonempty_resource_policy() {
     );
 }
 
+#[test]
+fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
+    use super::acl_fixture::fixture_descriptor;
+    use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+    use windows_sys::Win32::System::SystemServices::SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE;
+
+    let fixture = Fixture::new();
+    let held = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(SHARE_ALL)
+        .open(fixture.root.join(IMAGE))
+        .unwrap();
+    let token = impersonation_token().unwrap();
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::NotWritable
+    );
+
+    let attribute = fixture_descriptor(r#"S:(RA;;;;;WD;("Cerebellum.Test",TS,0,"probe"))"#)
+        .unwrap_or_else(|error| {
+            panic!(
+                "resource attribute SDDL: {error} ({:?})",
+                error.raw_os_error()
+            )
+        });
+    let mut sacl = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    // The RA-only descriptor owns the input ACL for the attempted write.
+    assert_ne!(
+        unsafe { GetSecurityDescriptorSacl(attribute.0, &mut present, &mut sacl, &mut defaulted) },
+        0
+    );
+    assert!(present != 0 && !sacl.is_null());
+    let status = unsafe {
+        SetSecurityInfo(
+            fixture.acl_handle(IMAGE).as_raw_handle(),
+            SE_FILE_OBJECT,
+            ATTRIBUTE_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null(),
+            sacl,
+        )
+    };
+    println!("resource-attribute SetSecurityInfo: {status} ({status:#010x})");
+    if status != 0 {
+        // This run did not prove the nonempty-policy path. Preserve Windows's
+        // status for the hosted evidence instead of falling back to a fake ACE.
+        return;
+    }
+
+    let descriptor = namespace_security_descriptor(&held).unwrap();
+    let mut actual = null_mut();
+    assert_ne!(
+        unsafe {
+            GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut actual, &mut defaulted)
+        },
+        0
+    );
+    let mut ace = null_mut();
+    assert!(
+        present != 0
+            && !actual.is_null()
+            && unsafe { GetAce(actual, 0, &mut ace) } != 0
+            && !ace.is_null(),
+        "the namespace GetSecurityInfo request omitted the installed resource attribute"
+    );
+    assert_eq!(
+        u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }),
+        SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+    );
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::Unknown,
+        "a native resource attribute did not withhold"
+    );
+}
+
+#[test]
+fn windows_namespace_withholds_when_security_information_is_unreadable() {
+    let fixture = Fixture::new();
+    let held = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(fixture.root.join(IMAGE))
+        .unwrap();
+    let token = impersonation_token().unwrap();
+    let error = namespace_security_descriptor(&held)
+        .err()
+        .expect("handle lacks READ_CONTROL");
+    println!(
+        "resource-attribute GetSecurityInfo on unreadable handle: {:?}",
+        error.raw_os_error()
+    );
+    assert_eq!(
+        inspect_namespace_with(&token, &[], &held, true),
+        InstallWritability::Unknown,
+        "an unreadable namespace request did not withhold"
+    );
+}
+
 const APPLICATION: &str = "Application";
 const IMAGE: &str = r"Application\chrome.exe";
 const VERSION: &str = r"Application\143.1.55.706";

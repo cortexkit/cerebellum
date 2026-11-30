@@ -279,7 +279,7 @@ async fn open_app_unsigned_and_ad_hoc_bundles_refuse_before_consent() {
         assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
         assert_eq!(reply["detail"]["reason"], "app_identity_unreadable");
         #[cfg(target_os = "windows")]
-        assert_eq!(reply["remedy"], "On Windows, open_app requires an installed app with a verified publisher and program identity or a verified package identity");
+        assert_eq!(reply["remedy"], "On Windows, open_app requires an installed app with a verified publisher and program identity");
         #[cfg(target_os = "macos")]
         assert_eq!(reply["remedy"], "On macOS, the installed application must carry a valid, non-ad-hoc signature before it can be launched");
         assert_eq!(questions, 0);
@@ -843,7 +843,10 @@ async fn open_app_partial_inventory_missing_match_discloses_unreadable_part() {
             assert!(remedy.contains("app identity (a bundle id on macOS)"));
         } else {
             #[cfg(target_os = "windows")]
-            assert_eq!(remedy, "the installed inventory is incomplete; retry list_apps, or use the exact name or app identity of an app it shows");
+            assert_eq!(
+                remedy,
+                "the installed list is incomplete; retry list_apps, then open_app again"
+            );
             #[cfg(target_os = "macos")]
             assert_eq!(remedy, "the application may be in the unreadable part of the installed inventory; restore access and retry, or use the exact name or app identity (a bundle id on macOS) of an app shown by list_apps");
         }

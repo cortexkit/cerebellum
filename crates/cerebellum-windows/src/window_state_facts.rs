@@ -5,13 +5,14 @@ use windows_sys::Win32::{
     Foundation::{GetLastError, SetLastError, HWND, RECT},
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
     System::StationsAndDesktops::{
-        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS, HDESK,
-        UOI_NAME,
+        CloseDesktop, GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW,
+        OpenInputDesktop, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
     },
+    System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow, GetWindow,
-        GetWindowLongW, GetWindowThreadProcessId, SetForegroundWindow, GA_ROOT, GUITHREADINFO,
-        GWL_EXSTYLE, GW_HWNDNEXT,
+        GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetShellWindow, GetTopWindow,
+        GetWindow, GetWindowLongW, GetWindowThreadProcessId, SetForegroundWindow, GA_ROOT,
+        GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT,
     },
 };
 
@@ -154,12 +155,55 @@ pub fn input_desktop_name() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let desktop = Desktop(desktop);
+    object_name(desktop.0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellWindowFacts {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub tid: u32,
+    pub station: String,
+    pub input_desktop: String,
+    pub thread_desktop: String,
+    pub shell_desktop: String,
+}
+
+pub fn shell_window_facts() -> io::Result<Option<ShellWindowFacts>> {
+    let input_desktop = input_desktop_name()?;
+    // Read the shell registered on the caller's desktop, then report the
+    // desktops involved so the caller can compare them to the input desktop.
+    let hwnd = unsafe { GetShellWindow() };
+    if hwnd.is_null() {
+        return Ok(None);
+    }
+    let mut pid = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if tid == 0 || pid == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(ShellWindowFacts {
+        hwnd: hwnd as usize,
+        pid,
+        tid,
+        // These calls borrow handles owned by the process or thread.
+        station: object_name(unsafe { GetProcessWindowStation() })?,
+        input_desktop,
+        thread_desktop: object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })?,
+        shell_desktop: object_name(unsafe { GetThreadDesktop(tid) })?,
+    }))
+}
+
+fn object_name(object: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+    if object.is_null() {
+        return Err(io::Error::last_os_error());
+    }
     let mut name = [0_u16; 256];
     let mut bytes = 0;
     // SAFETY: The buffer size is given in bytes and the size output is writable.
     if unsafe {
         GetUserObjectInformationW(
-            desktop.0,
+            object,
             UOI_NAME,
             name.as_mut_ptr().cast(),
             size_of::<[u16; 256]>() as u32,

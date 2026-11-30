@@ -1,0 +1,299 @@
+use super::*;
+use std::time::Duration;
+
+fn token_facts() -> DesktopTokenFacts {
+    DesktopTokenFacts {
+        session: 4,
+        authentication_id: (11, 0),
+        user_sid: vec![1],
+        groups: vec![
+            (vec![2], SE_GROUP_LOGON_ID | SE_GROUP_ENABLED),
+            (vec![3], SE_GROUP_ENABLED),
+            (vec![4], SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT),
+        ],
+        elevated: false,
+        restricted: false,
+        ownership_privilege: Some(false),
+        token_id: (12, 0),
+        modified_id: (13, 0),
+    }
+}
+
+fn shell_facts() -> ShellWindowFacts {
+    ShellWindowFacts {
+        hwnd: 12,
+        pid: 13,
+        tid: 14,
+        station: "WinSta0".into(),
+        input_desktop: "Default".into(),
+        thread_desktop: "Default".into(),
+        shell_desktop: "Default".into(),
+    }
+}
+
+#[test]
+fn windows_console_logon_refuses_mismatched_token_facts() {
+    let witness = token_facts();
+    let mut subject = witness.clone();
+    subject.groups.reverse();
+    assert!(require_logon(&[1], 4, &subject, &witness, &[4]).is_ok());
+    subject.groups[0].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+    assert!(require_logon(&[1], 4, &subject, &witness, &[4]).is_ok());
+
+    type Mutate = fn(&mut DesktopTokenFacts, &mut DesktopTokenFacts);
+    let cases: &[(&str, Mutate)] = &[
+        ("different evaluated account", |e, _| e.user_sid = vec![9]),
+        ("different witness account", |_, w| w.user_sid = vec![9]),
+        ("different evaluated session", |e, _| e.session = 5),
+        ("different witness session", |_, w| w.session = 5),
+        ("different authentication LUID", |e, _| {
+            e.authentication_id.0 += 1
+        }),
+        ("elevated witness", |_, w| w.elevated = true),
+        ("restricted witness", |_, w| w.restricted = true),
+        ("restricted evaluated token", |e, _| e.restricted = true),
+        ("different logon SID", |e, _| e.groups[0].0 = vec![9]),
+        ("different logon group attributes", |e, _| {
+            e.groups[0].1 ^= SE_GROUP_ENABLED
+        }),
+        ("missing logon SID", |e, w| {
+            e.groups.remove(0);
+            w.groups.remove(0);
+        }),
+        ("multiple logon SIDs", |e, w| {
+            e.groups[1].1 |= SE_GROUP_LOGON_ID;
+            w.groups[1].1 |= SE_GROUP_LOGON_ID;
+        }),
+        ("different group set", |e, _| e.groups[1].0 = vec![9]),
+        ("different ordinary group attributes", |e, _| {
+            e.groups[1].1 = 0
+        }),
+        ("extra deny-only group", |e, w| {
+            e.groups[1].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+            w.groups[1].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+        }),
+        ("duplicate group SID", |e, w| {
+            e.groups.push(e.groups[1].clone());
+            w.groups.push(w.groups[1].clone());
+        }),
+        ("non-filtered Administrators difference", |e, _| {
+            e.groups[2].1 = 0
+        }),
+        (
+            "different Administrators attributes beyond filtering",
+            |e, _| e.groups[2].1 = SE_GROUP_USE_FOR_DENY_ONLY | 1,
+        ),
+    ];
+    for (name, mutate) in cases {
+        let mut evaluated = token_facts();
+        let mut witness = token_facts();
+        mutate(&mut evaluated, &mut witness);
+        assert!(
+            require_logon(&[1], 4, &evaluated, &witness, &[4]).is_err(),
+            "console proof accepted: {name}"
+        );
+    }
+}
+
+#[test]
+fn windows_console_logon_requires_the_input_desktops_system_explorer() {
+    assert!(require_input_shell(Some(shell_facts())).is_ok());
+    assert!(require_input_shell(None).is_err(), "no shell was accepted");
+    let shell = shell_facts();
+    for (name, facts) in [
+        (
+            "non-interactive station",
+            ShellWindowFacts {
+                station: "Service".into(),
+                ..shell.clone()
+            },
+        ),
+        (
+            "non-input calling desktop",
+            ShellWindowFacts {
+                thread_desktop: "Other".into(),
+                ..shell.clone()
+            },
+        ),
+        (
+            "non-input shell desktop",
+            ShellWindowFacts {
+                shell_desktop: "Other".into(),
+                ..shell
+            },
+        ),
+    ] {
+        assert!(
+            require_input_shell(Some(facts)).is_err(),
+            "console proof accepted: {name}"
+        );
+    }
+    let system = Path::new(r"\\?\C:\Windows\explorer.exe");
+    assert!(require_explorer_image(true, system, system).is_ok());
+    assert!(
+        require_explorer_image(false, system, system).is_err(),
+        "a non-Explorer shell was accepted without the mapped file"
+    );
+    assert!(
+        require_explorer_image(true, Path::new(r"C:\other\explorer.exe"), system).is_err(),
+        "Explorer outside the system path was accepted"
+    );
+    assert!(require_microsoft_root(MicrosoftRootFacts::Chain {
+        errors: 0,
+        microsoft_root: 0
+    })
+    .is_ok());
+    for chain in [
+        MicrosoftRootFacts::Chain {
+            errors: 1,
+            microsoft_root: 0,
+        },
+        MicrosoftRootFacts::Chain {
+            errors: 0,
+            microsoft_root: 1,
+        },
+        MicrosoftRootFacts::Status(1),
+        MicrosoftRootFacts::Unavailable,
+        MicrosoftRootFacts::EmbeddedAbsent,
+    ] {
+        assert!(
+            require_microsoft_root(chain).is_err(),
+            "a non-Microsoft or invalid chain was accepted"
+        );
+    }
+}
+
+#[test]
+fn windows_console_logon_refuses_a_changed_generation_after_access_check() {
+    let before = Sample {
+        account: ConsoleAccountFacts {
+            session: 4,
+            user_sid: vec![1],
+            account_name: "PC\\user".encode_utf16().collect(),
+        },
+        shell: shell_facts(),
+        generation: 9,
+        evaluated: token_facts(),
+        witness: token_facts(),
+    };
+    assert!(require_stable_logon(&before, &before).is_ok());
+    type Mutate = fn(&mut Sample);
+    let cases: &[(&str, Mutate)] = &[
+        ("restarted shell", |sample| sample.generation += 1),
+        ("different shell window", |sample| sample.shell.hwnd += 1),
+        ("different console session", |sample| {
+            sample.account.session += 1
+        }),
+        ("different evaluated session", |sample| {
+            sample.evaluated.session += 1
+        }),
+        ("different witness LUID", |sample| {
+            sample.witness.authentication_id.0 += 1
+        }),
+        ("modified witness token", |sample| {
+            sample.witness.modified_id.0 += 1
+        }),
+    ];
+    for (name, mutate) in cases {
+        let mut after = before.clone();
+        mutate(&mut after);
+        assert!(
+            require_stable_logon(&before, &after).is_err(),
+            "console recheck accepted: {name}"
+        );
+    }
+    assert!(
+        super::super::facts_after_console_recheck((), || Err(IdentityError::ProcessChanged))
+            .is_err(),
+        "successful ACL evidence escaped a failed console recheck"
+    );
+}
+
+#[test]
+fn windows_identity_withholds_unproven_catalog_context() {
+    assert!(
+        require_catalog_context(true, super::super::HELD_CATALOG_PROVEN).is_err(),
+        "catalog context was enabled before native evidence"
+    );
+    assert!(
+        require_catalog_context(false, false).is_ok(),
+        "absence of catalog matches is not a trust reading"
+    );
+    assert!(require_catalog_context(true, true).is_ok());
+}
+
+#[test]
+fn windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings() {
+    use InstallWritability::{NotWritable, Unknown, Writable};
+    assert_eq!(
+        namespace_ownership_floor(NotWritable, Some(false), Some(false)),
+        NotWritable
+    );
+    for sample in [Some(true), None] {
+        assert_eq!(
+            namespace_ownership_floor(NotWritable, Some(false), sample),
+            Unknown,
+            "DACL denial was accepted with witness ownership privilege present or unreadable"
+        );
+        assert_eq!(
+            namespace_ownership_floor(NotWritable, sample, Some(false)),
+            Unknown,
+            "DACL denial was accepted with evaluated ownership privilege present or unreadable"
+        );
+        assert_eq!(
+            namespace_ownership_floor(Writable, sample, sample),
+            Writable
+        );
+    }
+}
+
+#[test]
+fn windows_console_logon_measures_the_native_runner_subject() {
+    let shell = match require_input_shell(
+        shell_window_facts().expect("read the input desktop and shell"),
+    ) {
+        Ok(shell) => shell,
+        Err(error) => {
+            println!("console-logon: no shell on the current input desktop: {error:?}");
+            return;
+        }
+    };
+    let process = retain_image_process(shell.pid).unwrap();
+    let account = console_account_facts().unwrap();
+    let evaluated = DesktopAclToken::current().unwrap().facts().unwrap();
+    let witness = process.primary_desktop_token_facts().unwrap();
+    println!("console-logon: console session={}, evaluated session={}, shell session={}, evaluated elevated={}, shell elevated={}, shell restricted={}, same authentication LUID={}",
+        account.session, evaluated.session, witness.session, evaluated.elevated, witness.elevated,
+        witness.restricted, evaluated.authentication_id == witness.authentication_id);
+    let verdict = require_logon(
+        &account.user_sid,
+        account.session,
+        &evaluated,
+        &witness,
+        &administrators_sid().unwrap(),
+    );
+    if witness.elevated
+        || (evaluated.elevated && evaluated.authentication_id != witness.authentication_id)
+    {
+        assert!(
+            verdict.is_err(),
+            "the elevated runner is not a positive console-logon witness"
+        );
+        return;
+    }
+    verdict.expect("an unelevated runner subject must match its shell");
+    // Exercise the candidate with the production comparators; catalog evidence
+    // is enabled only for this diagnostic, not for the live identity route.
+    let proof = ConsoleLogon::read(Instant::now() + Duration::from_secs(20), true).unwrap();
+    let system = cerebellum_windows::windows_system_directory().unwrap();
+    let image = lock_image_file(&system.join("cmd.exe")).unwrap();
+    let namespace = image.device_namespace().unwrap();
+    let writability =
+        proof.namespace_reading(namespace.executable_namespace_writability(proof.token()));
+    proof.recheck().unwrap();
+    assert_eq!(
+        writability,
+        cerebellum_windows::writability::InstallWritability::NotWritable
+    );
+    println!("console-logon: runner's unelevated logon and system Explorer proved");
+}
