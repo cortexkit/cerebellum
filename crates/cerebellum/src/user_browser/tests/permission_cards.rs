@@ -73,6 +73,19 @@ fn site_grant_option_details_name_every_disclosed_form_risk() {
     }
 }
 
+#[test]
+fn a_lasting_changes_card_keeps_saying_lasting_changes_when_it_names_a_form_risk() {
+    let hazards = [HazardClass::FinancialFormSubmit].into_iter().collect();
+    let card = site_question("https://example.com", 4, &hazards, true);
+    let options = card["params"]["options"].as_array().unwrap();
+    for grant in options.iter().filter(|choice| choice["effect"] == "grant") {
+        assert_eq!(
+            grant["detail"],
+            "Up to making lasting changes, including payment forms."
+        );
+    }
+}
+
 #[tokio::test]
 async fn default_isolated_planes_record_user_browser_answers_in_unified_store() {
     let fixture = Fixture::with_stores(None, None, false);

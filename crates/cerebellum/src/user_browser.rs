@@ -989,7 +989,7 @@ pub(crate) fn site_question_with_choices(
     use crate::consent_card::*;
     let tier = site_grant_tier(tier);
     let hazard_names: Vec<&str> = hazards.iter().map(|hazard| hazard.as_str()).collect();
-    let hazard_detail = site_hazard_detail(hazards);
+    let hazard_detail = site_hazard_detail(tier, hazards);
     let mut facts = vec![
         Fact::new("Browser", "Your own Chrome, signed in as you"),
         Fact::new("Site", origin),
@@ -1064,7 +1064,10 @@ pub(crate) fn site_question_with_choices(
     .render()
 }
 
-fn site_hazard_detail(hazards: &BTreeSet<HazardClass>) -> Option<String> {
+/// The option's main line when the card carries hazards: the ceiling's own
+/// words plus the sensitive forms, so the person sees them without opening
+/// Details. A lasting-changes card keeps saying lasting changes.
+fn site_hazard_detail(tier: u8, hazards: &BTreeSet<HazardClass>) -> Option<String> {
     let sensitive_forms = match (
         hazards.contains(&HazardClass::CredentialFormSubmit),
         hazards.contains(&HazardClass::FinancialFormSubmit),
@@ -1081,8 +1084,12 @@ fn site_hazard_detail(hazards: &BTreeSet<HazardClass>) -> Option<String> {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    (!forms.is_empty())
-        .then(|| format!("Up to filling in forms, including {}.", forms.join(" and ")))
+    let reach = if tier >= authorization::MUTATE_DURABLE {
+        "Up to making lasting changes"
+    } else {
+        "Up to filling in forms"
+    };
+    (!forms.is_empty()).then(|| format!("{reach}, including {}.", forms.join(" and ")))
 }
 
 fn site_hazard_words(hazard: &str) -> &'static str {
