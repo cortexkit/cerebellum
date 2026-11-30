@@ -126,6 +126,8 @@ fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
 }
 
 mod capture_tests;
+#[path = "fill.rs"]
+mod fill;
 
 struct BrowserFixture {
     planes: Planes,

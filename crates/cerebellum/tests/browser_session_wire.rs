@@ -6825,12 +6825,6 @@ async fn a_fill_login_on_a_quarantined_session_is_a_target_busy_result() {
     .await
     .unwrap();
     let refused = frame_for(&mut rx, 802).await;
-    if cfg!(windows) {
-        assert_eq!(refused.header.ty, FrameType::Error);
-        assert_eq!(body(&refused)["code"], "browser_action_not_supported");
-        assert_eq!(launcher.effects.lock().unwrap().len(), effects_before);
-        return;
-    }
     assert_eq!(
         refused.header.ty,
         FrameType::Response,

@@ -1,0 +1,476 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::{engine::general_purpose, Engine as _};
+use cortexkit_role_tool_provider::{call::SchemaPin, catalog::schema_digest};
+use zeroize::Zeroizing;
+
+use super::{assert_ok, element_ref, explicit_config, state_text, BrowserFixture, TestHome};
+use crate::browser::fill::{
+    Approval, LoginMaterial, LoginMaterialSource, SecretUseAnswer, SecretUseRequest, SourceFuture,
+};
+use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
+use crate::journal::call_records::{CallRecords, InMemoryCallRecordStorage};
+use crate::tests::ScriptedConsent;
+use crate::windows_launch::discovery::DiscoveryRoots;
+use crate::{flat_tools, json, Arc, Flags, Frame, FrameType, Priority, Value};
+
+const ORIGIN: &str = "https://127.0.0.1";
+const USERNAME: &str = "windows-fixture@example.test";
+const PASSWORD: &str = "ck-windows-fill-fixture-only-4f90baf5";
+const LOGIN: &str = "fixture-login-with-approval";
+const DECLINED_LOGIN: &str = "fixture-login-declined";
+const OTHER_ORIGIN_LOGIN: &str = "fixture-login-for-a-different-site";
+const OTHER_ORIGIN: &str = "https://not-the-fixture.example.test";
+const APPROVED_REQUEST: &str = "01HF7YAT000000000001";
+const DECLINED_REQUEST: &str = "01HF7YAT000000000002";
+const STATEMENT: &str = "eyJsb2dpbiI6IndvcmstbG9naW4ifQ";
+
+#[derive(Default)]
+struct Vault {
+    requests: Mutex<Vec<Value>>,
+    approved: AtomicBool,
+}
+
+impl LoginMaterialSource for Vault {
+    fn secret_use(&self, request: &SecretUseRequest) -> SourceFuture<'_> {
+        self.requests.lock().unwrap().push(request.params());
+        let approval = |request_id: &str| {
+            SecretUseAnswer::ApprovalRequired(Approval {
+                request_id: request_id.into(),
+                statement_b64url: STATEMENT.into(),
+                expires_at_ms: 4_102_444_800_000,
+            })
+        };
+        let answer = match (request.name.as_str(), request.origin.as_str()) {
+            (LOGIN, ORIGIN) if self.approved.load(Ordering::SeqCst) => released(),
+            (LOGIN, ORIGIN) => approval(APPROVED_REQUEST),
+            (DECLINED_LOGIN, ORIGIN) => approval(DECLINED_REQUEST),
+            (OTHER_ORIGIN_LOGIN, OTHER_ORIGIN) => released(),
+            _ => SecretUseAnswer::Refused,
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn released() -> SecretUseAnswer {
+    SecretUseAnswer::Released(LoginMaterial {
+        username: Zeroizing::new(USERNAME.into()),
+        password: Zeroizing::new(PASSWORD.into()),
+        totp: None,
+    })
+}
+
+fn answer(card_id: &str, request_id: &str, decision: &str) -> Value {
+    let mut approval =
+        json!({"decision": decision, "items": [{"request_id": request_id, "decision": decision}]});
+    if decision == "allow" {
+        approval["duration"] = json!("hour");
+        approval["envelope_sha256"] =
+            json!("7bcd68a3ec5698ad9c9d11e0efa1d67ef7e7aa6ee18c56d963d5f6b18014f180");
+    }
+    json!({"elicitation_id": card_id, "state": "answered", "secret_use_answer": approval})
+}
+
+fn assert_private(bytes: &[u8], surface: &str) {
+    let contains_secret = |bytes: &[u8]| {
+        [USERNAME, PASSWORD].iter().any(|secret| {
+            bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        })
+    };
+    let unescaped = unescape_ascii(bytes);
+    let encoded_leak = unescaped
+        // Split at '=' so both padding and query-string key separators are skipped.
+        .split(|byte| !byte.is_ascii_alphanumeric() && !b"+/-_".contains(byte))
+        .filter(|token| token.len() >= USERNAME.len())
+        .any(|token| {
+            [
+                general_purpose::STANDARD_NO_PAD,
+                general_purpose::URL_SAFE_NO_PAD,
+            ]
+            .iter()
+            .filter_map(|engine| engine.decode(token).ok())
+            .any(|decoded| contains_secret(&decoded))
+        });
+    assert!(
+        !contains_secret(bytes) && !contains_secret(&unescaped) && !encoded_leak,
+        "credential material escaped through {surface}"
+    );
+}
+
+fn unescape_ascii(mut bytes: &[u8]) -> Vec<u8> {
+    // Wire frames include binary headers, so decode JSON and percent escapes
+    // without requiring the entire buffer to be valid UTF-8 or JSON.
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        let escaped = bytes
+            .strip_prefix(b"\\u00")
+            .or_else(|| bytes.strip_prefix(b"%"));
+        if let Some((hex, tail)) = escaped.and_then(|part| part.split_at_checked(2)) {
+            if hex.iter().all(u8::is_ascii_hexdigit) {
+                let value = u8::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap();
+                decoded.push(value);
+                bytes = tail;
+                continue;
+            }
+        }
+        decoded.push(byte);
+        bytes = rest;
+    }
+    decoded
+}
+
+#[test]
+fn windows_browser_bound_fill_scanner_detects_planted_credentials() {
+    assert_private(b"\xff\0{\"outcome\":\"ok\"}", "clean control");
+    for secret in [USERNAME, PASSWORD] {
+        let escaped = format!(r#""\u{:04x}{}""#, secret.as_bytes()[0], &secret[1..]);
+        assert_eq!(serde_json::from_str::<String>(&escaped).unwrap(), secret);
+        let percent = format!(
+            "%{:02X}%{:02x}{}",
+            secret.as_bytes()[0],
+            secret.as_bytes()[1],
+            &secret[2..]
+        );
+        let standard = general_purpose::STANDARD.encode(secret);
+        let url_safe = general_purpose::URL_SAFE_NO_PAD.encode(format!("\u{ffff}:{secret}"));
+        for (form, planted) in [
+            ("verbatim", secret.to_owned()),
+            ("JSON unicode escape", escaped),
+            ("percent escape", percent),
+            ("base64", standard),
+            ("base64url", url_safe),
+        ] {
+            let mut wire = b"\xff\0".to_vec();
+            wire.extend_from_slice(planted.as_bytes());
+            let Err(panic) = std::panic::catch_unwind(|| assert_private(&wire, form)) else {
+                panic!("the leak scanner missed the planted {form} credential");
+            };
+            assert_eq!(
+                panic.downcast_ref::<String>(),
+                Some(&format!("credential material escaped through {form}"))
+            );
+        }
+    }
+}
+
+fn schema_pin() -> String {
+    let names = crate::tool_provider::browser_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>();
+    let tool = flat_tools::browser_tool(&names).unwrap();
+    SchemaPin::new(tool.name, schema_digest(&tool.schema).unwrap(), 1)
+        .encode()
+        .unwrap()
+}
+
+fn call_key(corr: u64) -> String {
+    format!("pf:windows-fixture-{corr}")
+}
+
+async fn call(fixture: &mut BrowserFixture, pin: &str, action: &str, mut args: Value) -> Value {
+    fixture.corr += 1;
+    args["browser"] = json!("own");
+    args["action"] = json!(action);
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        10,
+        1,
+        fixture.corr,
+        serde_json::to_vec(&json!({
+            "name": flat_tools::BROWSER_USE,
+            "arguments": args,
+            "call_key": call_key(fixture.corr),
+            "schema_pin": pin,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    assert!(Box::pin(crate::handle_frame(frame, &tx, &fixture.planes))
+        .await
+        .unwrap());
+    drop(tx);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        crate::egress::drain_writer(&mut bytes, rx, Arc::clone(&fixture.planes.egress_deadlines)),
+    )
+    .await
+    .expect("fixture call and reply flush finish")
+    .unwrap();
+    assert_private(&bytes, action);
+    let mut wire = bytes.as_slice();
+    let reply = subc_transport::read_frame(&mut wire)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(wire.is_empty(), "one terminal reply for {action}");
+    assert_eq!(reply.header.corr, fixture.corr);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response, "{action}: {body}");
+    body.get("structuredContent")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or(body)
+}
+
+fn arguments(snapshot: &Value, username: &str, secret: &str) -> Value {
+    json!({
+        "snapshot_id": snapshot["snapshot_id"],
+        "username_ref": element_ref(snapshot, "textbox", username),
+        "password_ref": element_ref(snapshot, "textbox", "Owner password"),
+        "secret": secret,
+    })
+}
+
+async fn inspect_fields(fixture: &mut BrowserFixture, pin: &str, expected: &str) -> Value {
+    let snapshot = call(fixture, pin, "snapshot", json!({})).await;
+    let clicked = call(
+        fixture,
+        pin,
+        "click",
+        json!({
+            "ref": element_ref(&snapshot, "button", "Inspect fixture fields"),
+            "snapshot_id": snapshot["snapshot_id"],
+            "intent": "read the synthetic fixture's field check",
+            "severity": {"tier":2, "credential":false, "financial":false},
+        }),
+    )
+    .await;
+    assert_ok(&clicked);
+    // The positive check waits for Web Crypto to hash the entered password.
+    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = call(fixture, pin, "snapshot", json!({})).await;
+        let text = state_text(&snapshot);
+        if text.contains(expected) {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "missing {expected}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_uses_only_the_approved_owner_frame() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    let vault = Arc::new(Vault::default());
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(vault.clone())),
+    );
+    let cingulate = ScriptedConsent::new();
+    fixture.planes = fixture.planes.with_cingulate(
+        Arc::new(Arc::clone(&cingulate.script)),
+        Arc::new(cingulate.store()),
+    );
+    let calls = InMemoryCallRecordStorage::new();
+    fixture.planes.calls = Arc::new(CallRecords::open(Box::new(calls.clone()), 0));
+    assert!(fixture
+        .planes
+        .calls
+        .display
+        .set(Arc::downgrade(&fixture.planes.routes.display))
+        .is_ok());
+    let pin = schema_pin();
+
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let navigated = call(
+        &mut fixture,
+        &pin,
+        "navigate",
+        json!({
+            "url": format!("{ORIGIN}/fill"), "wait": "settle",
+            "intent": "open the synthetic login fixture",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        }),
+    )
+    .await;
+    assert_ok(&navigated);
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Fixture fields empty 1").await;
+    let mismatch = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        arguments(&snapshot, "Outer username", LOGIN),
+    )
+    .await;
+    assert_eq!(
+        mismatch["detail"]["reason_code"], "not_in_the_password_form",
+        "{mismatch}"
+    );
+    assert!(vault.requests.lock().unwrap().is_empty());
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Fixture fields empty 2").await;
+    let mismatch = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        arguments(&snapshot, "Owner username", OTHER_ORIGIN_LOGIN),
+    )
+    .await;
+    assert_eq!(
+        mismatch["detail"]["reason_code"], "login_unavailable",
+        "{mismatch}"
+    );
+    assert!(cingulate.cards().is_empty());
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Fixture fields empty 3").await;
+    cingulate.raises("el_windows_fill_declined").script.then(
+        CONSENT_AWAIT,
+        Reply::Result(answer(
+            "el_windows_fill_declined",
+            DECLINED_REQUEST,
+            "decline",
+        )),
+    );
+    let declined = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        arguments(&snapshot, "Owner username", DECLINED_LOGIN),
+    )
+    .await;
+    assert_eq!(declined["outcome"], "authorization_denied", "{declined}");
+    assert_eq!(declined["detail"]["decision"], "declined", "{declined}");
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Fixture fields empty 4").await;
+    let (called, waiting) = tokio::sync::oneshot::channel();
+    let (approve, reply) = tokio::sync::oneshot::channel();
+    cingulate
+        .raises("el_windows_fill_approved")
+        .script
+        .then(CONSENT_AWAIT, Reply::Controlled { called, reply });
+    let (filled, ()) = tokio::join!(
+        call(
+            &mut fixture,
+            &pin,
+            "fill_login",
+            arguments(&snapshot, "Owner username", LOGIN),
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(30), waiting)
+                .await
+                .expect("the approved call asks the person")
+                .unwrap();
+            vault.approved.store(true, Ordering::SeqCst);
+            approve
+                .send(answer(
+                    "el_windows_fill_approved",
+                    APPROVED_REQUEST,
+                    "allow",
+                ))
+                .unwrap();
+        },
+    );
+    let successful_key = call_key(fixture.corr);
+    assert_ok(&filled);
+    assert_eq!(filled["origin"], ORIGIN);
+    assert_eq!(filled["filled"], json!(["username", "password"]));
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Fixture owner fields only 5").await;
+    assert!(state_text(&snapshot).contains("Fixture echo: [filled password]"));
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+
+    assert_approval_requests(&vault, &cingulate);
+    assert_test_records(&fixture, &calls, &successful_key).await;
+}
+
+fn assert_approval_requests(vault: &Vault, cingulate: &ScriptedConsent) {
+    let requests = vault.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (request, login) in requests
+        .iter()
+        .zip([OTHER_ORIGIN_LOGIN, DECLINED_LOGIN, LOGIN, LOGIN])
+    {
+        assert_eq!(request["name"], login);
+        assert_eq!(request["target"], json!({"origin": ORIGIN}));
+        assert_eq!(request["coverage"], "scope");
+        assert!(request["stamp"].is_object());
+    }
+    let cards = cingulate.cards();
+    assert_eq!(cards.len(), 2);
+    for (card, request_id) in cards.iter().zip([DECLINED_REQUEST, APPROVED_REQUEST]) {
+        assert_eq!(card["kind"], "secret_use");
+        assert_eq!(
+            card["secret_use"]["items"],
+            json!([{"request_id": request_id, "statement_b64url": STATEMENT}]),
+        );
+        assert_private(card.to_string().as_bytes(), "consent card");
+    }
+}
+
+async fn assert_test_records(
+    fixture: &BrowserFixture,
+    calls: &InMemoryCallRecordStorage,
+    successful_key: &str,
+) {
+    // The journal export joins the original serialized record lines.
+    let journal = fixture.planes.browser.journal_export_for_test().await;
+    assert_private(journal.as_bytes(), "browser journal");
+    let fills: Vec<Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["capability"] == "browser.fill_login")
+        .collect();
+    assert_eq!(fills.len(), 4);
+    assert_eq!(
+        fills.last().unwrap()["payload"],
+        json!({"outcome": "ok", "origin": ORIGIN, "filled": ["username", "password"]}),
+    );
+
+    let records = calls.contents().expect("the calls wrote records");
+    assert_private(&records, "call records");
+    assert!(String::from_utf8(records).unwrap().contains(successful_key));
+
+    // This hook clones the production DisplayWrite before the event publisher
+    // serializes it. Scan the same body value, not the stored record envelope.
+    let display = fixture.planes.routes.display.recorded();
+    assert!(display.iter().any(|entry| {
+        entry.call_key == successful_key
+            && entry.body["plane"] == "browser"
+            && entry.body["action"] == "fill_login"
+            && entry.body["outcome"] == "success"
+    }));
+    for entry in display.iter() {
+        assert_private(&serde_json::to_vec(&entry.body).unwrap(), "display record");
+    }
+}
