@@ -14,6 +14,14 @@ const CHILD: &str = "windows::fixture_entry";
 const FIRST_PROBE: &str = "first-probe";
 const CHROME_TIMEOUT_OBSERVATION: Duration = Duration::from_secs(45);
 
+// How long the fixture waits for Chrome to write its DevToolsActivePort file.
+// A fresh hosted runner's first Chrome start is slow, and the follow-up watch
+// below tells a slow start from a hang: run 46447606277 (30 Nov) saw a cold
+// start reach readiness at 25.5 s with Chrome running throughout, after earlier
+// cold starts of 7 s. Later starts take 0.2-0.5 s. This is a fixture wait, not
+// the product's launch deadline, which stays a setting.
+const CHROME_START_LIMIT: Duration = Duration::from_secs(60);
+
 // A cold Windows catalog and trust cache can delay the first parent check.
 // Run 46108328089 measured 53.7 ms for the cmd catalog hash, 271.2 ms for
 // CryptCATAdminEnumCatalogFromHash, and 50.8 ms and 203.3 ms for the two
@@ -347,10 +355,12 @@ fn try_start_chrome(
     })?;
     let mut browser = Browser(Running(child));
     let pid = browser.0 .0.id();
-    let ready = poll_until_ready(|| match browser.0 .0.try_wait() {
-        Ok(None) => marker.exists().then_some(Ok(())),
-        Ok(Some(status)) => Some(Err(format!("Chrome exited before readiness: {status}"))),
-        Err(error) => Some(Err(format!("could not query Chrome process: {error}"))),
+    let ready = poll_until(Instant::now() + CHROME_START_LIMIT, || {
+        match browser.0 .0.try_wait() {
+            Ok(None) => marker.exists().then_some(Ok(())),
+            Ok(Some(status)) => Some(Err(format!("Chrome exited before readiness: {status}"))),
+            Err(error) => Some(Err(format!("could not query Chrome process: {error}"))),
+        }
     });
     let readiness_checked_at = Instant::now();
     let elapsed = readiness_checked_at.duration_since(started);
@@ -365,7 +375,7 @@ fn try_start_chrome(
         }
         Some(Err(reason)) => reason,
         None => format!(
-            "timed out waiting for Chrome's disposable profile (limit {READY_LIMIT:?}); Chrome is {}",
+            "timed out waiting for Chrome's disposable profile (limit {CHROME_START_LIMIT:?}); Chrome is {}",
             chrome_process_status(browser.0 .0.try_wait())
         ),
     };
