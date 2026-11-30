@@ -1,5 +1,6 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Start', 'Serve', 'RemoveTrust')][string]$Mode
+    [Parameter(Mandatory)][ValidateSet('Start', 'Serve', 'RemoveTrust')][string]$Mode,
+    [string]$SourcePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,7 @@ function Read-Thumbprint($record) {
 
 switch ($Mode) {
     Start {
+        $source = Join-Path $PSScriptRoot 'windows-capture-login-https.cs'
         New-Item -ItemType Directory -Path $directory | Out-Null
         $expires = (Get-Date).AddMinutes(30)
         $nonce = [Guid]::NewGuid().ToString('N')
@@ -43,13 +45,14 @@ switch ($Mode) {
         Export-Certificate -Cert $ca -FilePath $caFile | Out-Null
         Import-Certificate -FilePath $caFile -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
         $env:CK_WINDOWS_CAPTURE_SIGN_IN = $signIn
-        $job = Start-Job -FilePath $PSCommandPath -ArgumentList 'Serve'
+        # A file-backed job executes the script text without its script directory.
+        $job = Start-Job -FilePath $PSCommandPath -ArgumentList @('Serve', $source)
         try {
             $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while (-not (Test-Path -LiteralPath $ready -PathType Leaf)) {
                 if ($job.State -in 'Completed', 'Failed', 'Stopped' -or [DateTime]::UtcNow -ge $deadline) {
-                    Receive-Job $job
-                    throw 'The capture-login HTTPS listener did not start'
+                    Receive-Job -Job $job -ErrorAction Continue | Out-Host
+                    throw "The capture-login HTTPS listener did not become ready (job state: $($job.State))"
                 }
                 Start-Sleep -Milliseconds 100
             }
@@ -60,9 +63,12 @@ switch ($Mode) {
         }
     }
     Serve {
+        if ([string]::IsNullOrWhiteSpace($SourcePath) -or -not [IO.Path]::IsPathFullyQualified($SourcePath)) {
+            throw 'The capture-login HTTPS listener requires an absolute source path'
+        }
         $thumbprint = Read-Thumbprint $leafRecord
         $leaf = Get-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint"
-        Add-Type -Path (Join-Path $PSScriptRoot 'windows-capture-login-https.cs')
+        Add-Type -LiteralPath $SourcePath
         [CaptureLoginHttpsFixture]::Run($leaf, $ready, $signIn)
     }
     RemoveTrust {
