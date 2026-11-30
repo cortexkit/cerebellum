@@ -17,6 +17,11 @@ const ACTION_WITHHELD: Refusal = Refusal {
     message: "This browser action is not available in this build yet. Call browser_use with browser:\"own\" and action:\"status\" to check the agent's browser; do not retry the unavailable action.",
 };
 
+const IMPORT_BLOCKED_BY_CHROME: Refusal = Refusal {
+    code: "login_import_blocked_by_chrome",
+    message: "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the agent's browser instead.",
+};
+
 // Keep flat and legacy calls behind the same row, so a withheld action cannot
 // reach its backend by switching API surfaces.
 const OWN_ACTIONS: &[(&str, &str, Refusal)] = &[
@@ -24,7 +29,17 @@ const OWN_ACTIONS: &[(&str, &str, Refusal)] = &[
     ("resume", management::RESUME, ACTION_WITHHELD),
     ("capture_login", management::CAPTURE_LOGIN, ACTION_WITHHELD),
     ("fill_login", browser::fill::FILL_LOGIN, ACTION_WITHHELD),
-    ("import_login", management::IMPORT_LOGIN, ACTION_WITHHELD),
+    (
+        "import_login",
+        management::IMPORT_LOGIN,
+        // The management alias still refuses direct calls when
+        // `windows-browser-release` is off. Keep the generic refusal then.
+        if cfg!(feature = "windows-browser-release") {
+            IMPORT_BLOCKED_BY_CHROME
+        } else {
+            ACTION_WITHHELD
+        },
+    ),
 ];
 
 pub(super) fn tool_refusal(name: &str, arguments: &Value) -> Option<&'static Refusal> {
@@ -118,20 +133,25 @@ mod tests {
         let planes = Planes::new(Arc::new(HealthState::new()));
         assert!(planes.browser_config.is_some());
         assert!(!planes.browser_admitted());
-        for (corr, target) in [(1, "own"), (2, "user")] {
+        for (corr, action, target) in [
+            (1, "launch", "own"),
+            (2, "launch", "user"),
+            (3, "import_login", "own"),
+        ] {
             let (kind, reply) = tool(
                 &planes,
                 corr,
                 flat_tools::BROWSER_USE,
-                json!({"action":"launch","browser":target}),
+                json!({"action":action,"browser":target}),
             )
             .await;
             assert_eq!(kind, FrameType::Error);
             assert_eq!(reply["code"], "tool_disabled", "{reply}");
         }
+        let (kind, reply) = management_call(&planes, 4, management::IMPORT_LOGIN, json!({})).await;
+        assert_refused(kind, &reply, "browser_action_not_supported");
     }
 
-    #[cfg(feature = "windows-browser-release")]
     fn assert_refused(kind: FrameType, reply: &Value, code: &str) {
         assert_eq!(kind, FrameType::Error, "{reply}");
         assert_eq!(reply["code"], code, "{reply}");
@@ -145,6 +165,16 @@ mod tests {
     }
 
     #[cfg(feature = "windows-browser-release")]
+    fn assert_import_refused(kind: FrameType, reply: &Value) {
+        assert_eq!(kind, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "login_import_blocked_by_chrome", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the agent's browser instead.",
+            "{reply}"
+        );
+    }
+
     async fn management_call(
         planes: &Planes,
         corr: u64,
@@ -192,6 +222,27 @@ mod tests {
     }
 
     #[cfg(feature = "windows-browser-release")]
+    #[test]
+    fn windows_browser_bound_import_keeps_tool_definition_bytes() {
+        let names = crate::tool_provider::browser_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        let definition = flat_tools::browser_tool(&names).unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "name": definition.name,
+            "description": definition.description,
+            "input_schema": definition.schema,
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::manifest::sha256_hex(&bytes),
+            "1f33b4c3d9a05107374be1cadc3454099d72b9140d5de831cd77eb66759dce01",
+            "the release-bound Windows browser_use definition must match the frozen definition"
+        );
+    }
+
+    #[cfg(feature = "windows-browser-release")]
     #[tokio::test]
     async fn windows_browser_bound_withheld_table_never_dispatches() {
         let planes = Planes::new(Arc::new(HealthState::new()));
@@ -217,7 +268,11 @@ mod tests {
                 json!({"action":action,"browser":"own"}),
             )
             .await;
-            assert_refused(kind, &reply, "browser_action_not_supported");
+            if action == "import_login" {
+                assert_import_refused(kind, &reply);
+            } else {
+                assert_refused(kind, &reply, "browser_action_not_supported");
+            }
         }
         let (kind, reply) = tool(
             &planes,
@@ -234,7 +289,11 @@ mod tests {
             .enumerate()
         {
             let (kind, reply) = management_call(&planes, index as u64 + 7, method, json!({})).await;
-            assert_refused(kind, &reply, "browser_action_not_supported");
+            if *method == management::IMPORT_LOGIN {
+                assert_import_refused(kind, &reply);
+            } else {
+                assert_refused(kind, &reply, "browser_action_not_supported");
+            }
         }
     }
 
@@ -283,7 +342,7 @@ mod tests {
             json!({"action":"import_login", "browser":"own", "origin":origin}),
         )
         .await;
-        assert_refused(kind, &flat_reply, "browser_action_not_supported");
+        assert_import_refused(kind, &flat_reply);
         let (kind, management_reply) = management_call(
             &planes,
             2,
@@ -291,7 +350,7 @@ mod tests {
             json!({"origin":origin}),
         )
         .await;
-        assert_refused(kind, &management_reply, "browser_action_not_supported");
+        assert_import_refused(kind, &management_reply);
         assert_eq!(flat_reply["message"], management_reply["message"]);
         drop(lock);
         assert_eq!(fs::read(&store).unwrap(), contents);

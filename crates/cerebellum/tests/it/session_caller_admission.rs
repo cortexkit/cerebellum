@@ -563,10 +563,10 @@ async fn an_unscoped_session_route_cannot_raise_login_cards() {
         let reply: Value = serde_json::from_slice(&frames[0].body).unwrap();
         if cfg!(windows) {
             assert_eq!(frames[0].header.ty, FrameType::Error);
-            let expected = if capture && !cfg!(feature = "windows-browser-release") {
-                "tool_disabled"
-            } else {
-                "browser_action_not_supported"
+            let expected = match (method, cfg!(feature = "windows-browser-release")) {
+                ("browser.import_login", true) => "login_import_blocked_by_chrome",
+                ("browser.capture_login", false) => "tool_disabled",
+                _ => "browser_action_not_supported",
             };
             assert_eq!(reply["code"], expected, "{method}: {reply}");
         } else {

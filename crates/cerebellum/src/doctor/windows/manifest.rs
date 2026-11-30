@@ -6,23 +6,22 @@ use cortexkit_doctor::{Finding, Fix, Severity};
 pub(super) const INSTALL_WRITABLE: Definition = Definition {
     id: "browser.install_writable",
     severity: Severity::Warning,
-    summary: "The browser install is writable by the account running the agent.",
+    summary: "Chrome is installed in a folder that programs running as you can change, so the Chrome your agents use can't be checked for tampering.",
 };
 pub(super) const INSTALL_UNKNOWN: Definition = Definition {
     id: "browser.install_writability_unknown",
     severity: Severity::Warning,
-    summary:
-        "The browser install could not be checked for writability by the account running the agent.",
+    summary: "Couldn't check whether programs running as you can change your Chrome install.",
 };
 pub(super) const TEARDOWN_PENDING: Definition = Definition {
     id: "browser.teardown_pending",
     severity: Severity::Warning,
-    summary: "A browser launch reservation still awaits teardown confirmation after its supervisor exited.",
+    summary: "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
 };
 pub(super) const TEARDOWN_UNKNOWN: Definition = Definition {
     id: "browser.teardown_status_unknown",
     severity: Severity::Info,
-    summary: "A browser launch reservation may be live or awaiting teardown; its supervisor could not be checked.",
+    summary: "Couldn't tell whether a Chrome window started for your agents is still in use.",
 };
 
 pub(super) struct Definition {
