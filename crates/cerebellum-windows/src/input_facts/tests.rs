@@ -102,6 +102,9 @@ impl Drop for RestorePointer {
 
 const TAG: usize = 0xC3B1_5A09;
 const MOUSE_CONTROL_TAG: usize = TAG ^ 1;
+// Hook shutdown does not join the pump. A retiring hook must not swallow the
+// other fixture's probe after it acquires the desktop lock.
+const PHYSICAL_MOVE_TAG: usize = TAG ^ 2;
 const WAIT: Duration = Duration::from_secs(2);
 const PROBE_BOUND: Duration = Duration::from_millis(30);
 
@@ -203,6 +206,10 @@ fn github_hosted_absolute_mouse_probe_echoes_but_relative_zero_move_does_not() {
     {
         return;
     }
+    crate::test_desktop::with_window_fixture(exercise_absolute_mouse_probe);
+}
+
+fn exercise_absolute_mouse_probe() {
     use std::io::Write;
     assert_eq!(crate::input_desktop_name().as_deref().unwrap(), "Default");
     let window = Receiver::new();
@@ -315,6 +322,10 @@ fn github_hosted_absolute_move_reports_the_owned_physical_point() {
     {
         return;
     }
+    crate::test_desktop::with_window_fixture(exercise_absolute_move);
+}
+
+fn exercise_absolute_move() {
     assert_eq!(crate::input_desktop_name().unwrap(), "Default");
     let window = Receiver::new();
     let hwnd = window.0 as usize as u32;
@@ -336,7 +347,7 @@ fn github_hosted_absolute_move_reports_the_owned_physical_point() {
     let (report, events) = mpsc::sync_channel(1);
     let _hooks = InputHooks::start(None, WAIT, move |event| {
         if let RawInputEvent::Mouse {
-            tag: MOUSE_CONTROL_TAG,
+            tag: PHYSICAL_MOVE_TAG,
             message: WM_MOUSEMOVE,
             point,
             injected: true,
@@ -354,7 +365,7 @@ fn github_hosted_absolute_move_reports_the_owned_physical_point() {
     assert_eq!(foreground_window_number(), Some(hwnd));
     assert_eq!(
         post_input(
-            MOUSE_CONTROL_TAG,
+            PHYSICAL_MOVE_TAG,
             &[RawInputPost::AbsoluteMouseMove {
                 x: absolute(target.x, left, width),
                 y: absolute(target.y, top, height),
