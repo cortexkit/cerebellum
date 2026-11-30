@@ -2,6 +2,8 @@ use super::*;
 use crate::lock_image_file;
 use std::fs;
 
+mod held_catalog_probe;
+
 const ALGORITHMS: [CatalogAlgorithm; 2] = [CatalogAlgorithm::Sha256, CatalogAlgorithm::Sha1];
 
 struct Scratch(PathBuf);
@@ -111,7 +113,7 @@ fn windows_wintrust_verifies_a_catalog_with_namespace_handles_held() {
 }
 
 #[test]
-fn windows_wintrust_uses_the_held_catalog_context() {
+fn windows_wintrust_ignores_pc_catalog_context_for_membership() {
     let system = crate::windows_system_directory().unwrap();
     for member_name in ["cmd.exe", "notepad.exe"] {
         let image = lock_image_file(&system.join(member_name)).unwrap();
@@ -143,8 +145,8 @@ fn windows_wintrust_uses_the_held_catalog_context() {
                 ProviderState::reading,
             )
             .unwrap();
-            // Leave the correct catalog's filename in WinTrust's inputs. If
-            // WinTrust reads by name and ignores the CTL this control succeeds.
+            // Keep the correct filename while supplying an unrelated certificate trust list.
+            // A matching signer demonstrates that the context does not bind membership.
             let crossed = catalog_with(
                 &member,
                 &namespace.provider_path,
@@ -168,8 +170,9 @@ fn windows_wintrust_uses_the_held_catalog_context() {
                 "the held and named catalog signer readings differ"
             );
             assert!(
-                matches!(crossed, AuthenticodeFacts::Status(code) if code != 0),
-                "WinTrust accepted the member with another catalog's context: {crossed:?}"
+                crossed == named,
+                "WinTrust no longer returns the named catalog's signer with an unrelated CTL: {}",
+                status(&crossed)
             );
         }
     }

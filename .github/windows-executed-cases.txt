@@ -40,7 +40,8 @@ unbound writability::tests::windows_namespace_withholds_on_nonempty_resource_pol
 unbound signer_facts::tests::windows_held_catalog_blocks_rename_and_replacement
 unbound signer_facts::tests::windows_catalog_provider_path_must_name_the_walked_file
 unbound signer_facts::tests::windows_wintrust_verifies_a_catalog_with_namespace_handles_held
-unbound signer_facts::tests::windows_wintrust_uses_the_held_catalog_context
+unbound signer_facts::tests::windows_wintrust_ignores_pc_catalog_context_for_membership
+unbound signer_facts::tests::held_catalog_probe::windows_measures_catalog_byte_routes
 unbound writability::tests::windows_namespace_reads_a_native_resource_attribute_and_withholds
 unbound writability::tests::windows_namespace_withholds_when_security_information_is_unreadable
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_refuses_mismatched_token_facts
@@ -48,6 +49,7 @@ unbound platform::windows::identity::live::console_logon::tests::windows_console
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_refuses_a_changed_generation_after_access_check
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_measures_the_native_runner_subject
 unbound platform::windows::identity::live::console_logon::tests::windows_identity_withholds_unproven_catalog_context
+unbound platform::windows::identity::live::console_logon::tests::windows_identity_never_consumes_the_observed_catalog_context_as_proof
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings
 unbound platform::windows::identity::live::console_logon::tests::windows_explorer_witness_allows_only_the_cache_offline_chain_bits
 unbound writability::desktop_subject::tests::windows_desktop_token_reads_sized_session_logon_and_groups

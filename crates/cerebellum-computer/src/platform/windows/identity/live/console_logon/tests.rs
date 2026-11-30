@@ -266,6 +266,39 @@ fn windows_identity_withholds_unproven_catalog_context() {
 }
 
 #[test]
+fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
+    let live = include_str!("../../live.rs");
+    let shell = include_str!("../console_logon.rs");
+    assert!(live.contains("const HELD_CATALOG_PROVEN: bool = false;"));
+    assert!(live.contains("ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?"));
+    let live = live.split_once("fn signer_facts_with_logon(").unwrap().1;
+    let shell = shell.split_once("fn explorer_signature(").unwrap().1;
+    for (source, proof_gate, provider_read) in [
+        (
+            live,
+            "require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;",
+            "namespace.catalog_facts(member, &catalog)",
+        ),
+        (
+            shell,
+            "require_catalog_context(!matches.is_empty(), catalog_proven)?;",
+            "namespace.catalog_microsoft_root(&member, &catalog)",
+        ),
+    ] {
+        let gate = source
+            .find(proof_gate)
+            .expect("catalog proof gate must exist");
+        let provider = source
+            .find(provider_read)
+            .expect("catalog provider call must exist");
+        assert!(
+            gate < provider,
+            "catalog provider reading escaped its proof gate"
+        );
+    }
+}
+
+#[test]
 fn windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings() {
     use InstallWritability::{NotWritable, Unknown, Writable};
     assert_eq!(
