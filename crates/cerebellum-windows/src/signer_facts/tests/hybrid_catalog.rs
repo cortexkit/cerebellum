@@ -163,6 +163,73 @@ fn windows_hybrid_catalog_requires_equal_leaves_in_full() {
 }
 
 #[test]
+fn windows_hybrid_catalog_refuses_a_different_wintrust_leaf() {
+    let system = crate::windows_system_directory().unwrap();
+    let image = lock_image_file(&system.join("cmd.exe")).unwrap();
+    let namespace = image.device_namespace().unwrap();
+    let members = namespace.catalog_matches().unwrap();
+    assert!(!members.is_empty(), "cmd.exe must have an indexed catalog");
+    let mut catalogs = Vec::new();
+    for member in &members {
+        let catalog = member.catalog_namespace().unwrap();
+        let bytes = catalog_bytes::read_catalog(member.catalog.file()).unwrap();
+        let proof = catalog_bytes::prove(&bytes, &image).unwrap();
+        let hash = crate::identity::hash_der(&proof.leaf_der).unwrap();
+        println!(
+            "hybrid catalog cmd.exe: {} leaf DER SHA-256={}",
+            catalog.provider_path.display(),
+            hash.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        catalogs.push((catalog, proof));
+    }
+
+    // A crossed catalog must verify the same digest, not fail for a different
+    // hash algorithm before reaching the provider-leaf comparison.
+    let crossed = catalogs.iter().enumerate().find_map(|(x, (_, held))| {
+        (x + 1..catalogs.len())
+            .find(|&y| {
+                let provider = &catalogs[y].1;
+                held.digest == provider.digest && held.leaf_der != provider.leaf_der
+            })
+            .map(|y| (x, y))
+    });
+    let result = if let Some((x, y)) = crossed {
+        let (provider, proof) = catalogs.swap_remove(y);
+        let held = &catalogs[x].0;
+        println!(
+            "hybrid catalog cmd.exe: held={}, provider={}",
+            held.provider_path.display(),
+            provider.provider_path.display()
+        );
+        assert_eq!(
+            catalog_from_proof(&image, &provider.provider_path, proof, |_| Some(())).unwrap(),
+            CatalogReading::Value(()),
+            "provider catalog must pass with its own leaf"
+        );
+        let bytes = catalog_bytes::read_catalog(held.image.file()).unwrap();
+        catalog_from_bytes(&image, &provider.provider_path, &bytes, |_| Some(())).unwrap()
+    } else {
+        println!("hybrid catalog cmd.exe: no same-digest catalog pair with different leaves; substituting only the expected DER");
+        let (catalog, mut proof) = catalogs.swap_remove(0);
+        let bytes = catalog_bytes::read_catalog(catalog.image.file()).unwrap();
+        assert_eq!(
+            catalog_from_bytes(&image, &catalog.provider_path, &bytes, |_| Some(())).unwrap(),
+            CatalogReading::Value(()),
+            "WinTrust must supply a bindable signer before testing a different expected leaf"
+        );
+        proof.leaf_der[0] ^= 1;
+        catalog_from_proof(&image, &catalog.provider_path, proof, |_| Some(())).unwrap()
+    };
+    assert_eq!(
+        result,
+        CatalogReading::Unavailable,
+        "a different WinTrust leaf escaped the provider-leaf comparison"
+    );
+}
+
+#[test]
 fn windows_hybrid_catalog_refuses_wintrust_failure_after_byte_proof() {
     with_cmd_catalog(|image, _, bytes| {
         let proof = catalog_bytes::prove(bytes, image).expect("the byte proof must pass first");

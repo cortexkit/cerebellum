@@ -69,6 +69,27 @@ pub struct ImageWritability {
     pub load_directory: InstallWritability,
 }
 
+/// Access observations for one token, without any claim about the console logon.
+#[derive(Debug)]
+pub struct NamespaceAccessFacts {
+    /// Whether the ACL checks found any of the requested namespace write rights.
+    /// `None` means no grant was observed but a check was incomplete.
+    pub dacl_grants_write: Option<bool>,
+    /// Read on the evaluated token after a complete denial. `None` means the
+    /// privilege reading was unavailable or not needed for the access check.
+    pub evaluated_ownership_privilege: Option<bool>,
+}
+
+#[cfg(test)]
+impl NamespaceAccessFacts {
+    pub(crate) fn measured_writability(self) -> InstallWritability {
+        namespace_privilege_floor(namespace_grant_reading(self.dacl_grants_write), || {
+            self.evaluated_ownership_privilege
+                .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        })
+    }
+}
+
 pub(crate) fn inspect_image(image: &File, directory: Option<&File>) -> ImageWritability {
     let Ok(token) = impersonation_token() else {
         return ImageWritability {
@@ -109,21 +130,28 @@ fn inspect_namespace_as_desktop(
     if desktop_subject::check_account(token).is_err() {
         return InstallWritability::Unknown;
     }
-    namespace_with_privilege_floor(token, ancestors, leaf, executable)
+    namespace_access_facts(token, ancestors, leaf, executable).measured_writability()
 }
 
-fn namespace_with_privilege_floor(
+fn namespace_access_facts(
     token: &OwnedHandle,
     ancestors: &[File],
     leaf: &File,
     executable: bool,
-) -> InstallWritability {
-    namespace_privilege_floor(
-        inspect_namespace_with(token, ancestors, leaf, executable),
-        || desktop_subject::has_ownership_privilege(token),
-    )
+) -> NamespaceAccessFacts {
+    let dacl_grants_write = inspect_namespace_with(token, ancestors, leaf, executable);
+    let evaluated_ownership_privilege = if dacl_grants_write == Some(false) {
+        desktop_subject::has_ownership_privilege(token).ok()
+    } else {
+        None
+    };
+    NamespaceAccessFacts {
+        dacl_grants_write,
+        evaluated_ownership_privilege,
+    }
 }
 
+#[cfg(test)]
 fn namespace_privilege_floor(
     dacl: InstallWritability,
     has_privilege: impl FnOnce() -> io::Result<bool>,
@@ -141,7 +169,7 @@ fn inspect_namespace_with(
     ancestors: &[File],
     leaf: &File,
     executable: bool,
-) -> InstallWritability {
+) -> Option<bool> {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
         if probe.saw_grant(namespace_access_check(
@@ -149,16 +177,21 @@ fn inspect_namespace_with(
             directory,
             namespace_directory_mask(index, ancestors.len(), executable),
         )) {
-            return InstallWritability::Writable;
+            return Some(true);
         }
     }
     if probe.saw_grant(namespace_access_check(token, leaf, IMAGE_FILE_MASK)) {
-        return InstallWritability::Writable;
+        return Some(true);
     }
-    if probe.incomplete {
-        InstallWritability::Unknown
-    } else {
-        InstallWritability::NotWritable
+    (!probe.incomplete).then_some(false)
+}
+
+#[cfg(test)]
+fn namespace_grant_reading(grants_write: Option<bool>) -> InstallWritability {
+    match grants_write {
+        Some(true) => InstallWritability::Writable,
+        Some(false) => InstallWritability::NotWritable,
+        None => InstallWritability::Unknown,
     }
 }
 

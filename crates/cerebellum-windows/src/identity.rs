@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::{
+    ffi::OsStrExt,
     fs::OpenOptionsExt,
     io::{AsRawHandle, BorrowedHandle, FromRawHandle},
 };
@@ -194,7 +195,7 @@ impl HeldExecutable {
                 continue;
             }
             let actual = final_path(&file, VOLUME_NAME_DOS).map_err(|_| refuse)?;
-            if !ordinal_eq_ignore_case(&requested.stored, &actual) {
+            if !ordinal_eq_ignore_case(requested.stored.as_ref(), actual.as_ref()) {
                 return Err(refuse);
             }
             let paths = checked_path_forms(OsStr::new(&actual))?;
@@ -355,10 +356,11 @@ pub(crate) fn final_path(file: &File, volume_mode: u32) -> io::Result<String> {
     }
 }
 
-pub(crate) fn ordinal_eq_ignore_case(a: &str, b: &str) -> bool {
-    let a: Vec<u16> = a.encode_utf16().collect();
-    let b: Vec<u16> = b.encode_utf16().collect();
-    // NT's ordinal case comparison doesn't use the operator's locale.
+/// Read Windows' ordinal case-insensitive equality without a lossy path conversion.
+pub fn ordinal_eq_ignore_case(a: &OsStr, b: &OsStr) -> bool {
+    let a: Vec<u16> = a.encode_wide().collect();
+    let b: Vec<u16> = b.encode_wide().collect();
+    // Both buffers are read only for their supplied lengths.
     unsafe {
         CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
             == CSTR_EQUAL
@@ -602,7 +604,7 @@ fn cert_hash(cert: &CERT_CONTEXT) -> Option<[u8; 32]> {
     hash_der(unsafe { std::slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize) })
 }
 
-fn hash_der(der: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn hash_der(der: &[u8]) -> Option<[u8; 32]> {
     let mut hash = [0; 32];
     let mut len = hash.len() as u32;
     // The input is live and the writable output can accommodate a SHA-256 digest.

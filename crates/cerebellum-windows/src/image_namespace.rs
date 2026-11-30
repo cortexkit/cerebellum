@@ -3,7 +3,7 @@
 use crate::identity::{
     ambiguous_component, attribute_tag, check_attribute_kind, final_path, open_relative_component,
 };
-use crate::writability::{inspect_image, DesktopAclToken, ImageWritability, InstallWritability};
+use crate::writability::{inspect_image, DesktopAclToken, ImageWritability, NamespaceAccessFacts};
 use crate::{file_identity, LockedImageFile};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -216,12 +216,12 @@ impl ImageNamespace<'_> {
         })
     }
 
-    pub fn executable_namespace_writability(&self, token: &DesktopAclToken) -> InstallWritability {
-        token.namespace_writability(&self.ancestors, self.image.file(), true)
+    pub fn executable_namespace_access(&self, token: &DesktopAclToken) -> NamespaceAccessFacts {
+        token.namespace_access_facts(&self.ancestors, self.image.file(), true)
     }
 
-    pub fn catalog_namespace_writability(&self, token: &DesktopAclToken) -> InstallWritability {
-        token.namespace_writability(&self.ancestors, self.image.file(), false)
+    pub fn catalog_namespace_access(&self, token: &DesktopAclToken) -> NamespaceAccessFacts {
+        token.namespace_access_facts(&self.ancestors, self.image.file(), false)
     }
 }
 

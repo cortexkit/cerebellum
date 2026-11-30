@@ -1,11 +1,10 @@
 use super::{shell_image, version::image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
-use cerebellum_windows::writability::InstallWritability;
 use cerebellum_windows::{
     desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
-    AuthenticodeFacts, FileIdentity, ImageMappingReading, ImageVolume, LockedImageFile,
-    ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
+    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -274,20 +273,6 @@ fn read_fact<T>(value: std::io::Result<T>) -> Result<T, IdentityError> {
     value.map_err(|_| IdentityError::ReadingUnavailable)
 }
 
-fn require_signer_namespace(
-    volume: &ImageVolume,
-    writability: InstallWritability,
-) -> Result<(), IdentityError> {
-    if !volume.fixed_local || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS") {
-        return Err(IdentityError::ReadingUnavailable);
-    }
-    match writability {
-        InstallWritability::NotWritable => Ok(()),
-        InstallWritability::Writable => Err(IdentityError::SessionWritable),
-        InstallWritability::Unknown => Err(IdentityError::ReadingUnavailable),
-    }
-}
-
 fn catalog_signer(
     readings: impl IntoIterator<Item = Result<AuthenticodeFacts, IdentityError>>,
 ) -> Result<Option<SignerFields>, IdentityError> {
@@ -338,10 +323,7 @@ fn signer_facts_with_logon(
     logon: &ConsoleLogon,
 ) -> Result<Option<AuthenticodeFacts>, IdentityError> {
     let namespace = read_fact(file.device_namespace())?;
-    require_signer_namespace(
-        &read_fact(namespace.volume())?,
-        logon.namespace_reading(namespace.executable_namespace_writability(logon.token())),
-    )?;
+    logon.require_executable_namespace(&namespace)?;
     remaining(deadline)?;
     let embedded = read_fact(namespace.embedded_facts())?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
@@ -353,10 +335,7 @@ fn signer_facts_with_logon(
     let signer = catalog_signer(matches.iter().map(|member| {
         remaining(deadline)?;
         let catalog = read_fact(member.catalog_namespace())?;
-        require_signer_namespace(
-            &read_fact(catalog.volume())?,
-            logon.namespace_reading(catalog.catalog_namespace_writability(logon.token())),
-        )?;
+        logon.require_catalog_namespace(&catalog)?;
         remaining(deadline)?;
         read_fact(namespace.catalog_facts(member, &catalog))
     }))?;
@@ -671,31 +650,6 @@ mod tests {
             frame_target_pid(&facts),
             Err(IdentityError::ReadingUnavailable)
         ));
-    }
-
-    #[test]
-    fn windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_writes() {
-        use InstallWritability::{NotWritable, Unknown, Writable};
-        let mut volume = ImageVolume {
-            fixed_local: true,
-            filesystem: "NTFS".into(),
-        };
-        assert!(require_signer_namespace(&volume, NotWritable).is_ok());
-        assert!(matches!(
-            require_signer_namespace(&volume, Writable),
-            Err(IdentityError::SessionWritable)
-        ));
-        assert!(matches!(
-            require_signer_namespace(&volume, Unknown),
-            Err(IdentityError::ReadingUnavailable)
-        ));
-        volume.fixed_local = false;
-        assert!(require_signer_namespace(&volume, NotWritable).is_err());
-        volume.fixed_local = true;
-        volume.filesystem = "FAT32".into();
-        assert!(require_signer_namespace(&volume, NotWritable).is_err());
-        volume.filesystem = "ReFS".into();
-        assert!(require_signer_namespace(&volume, NotWritable).is_ok());
     }
 
     #[test]

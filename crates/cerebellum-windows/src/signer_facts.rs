@@ -365,7 +365,7 @@ fn open_catalog(path: &Path) -> io::Result<LockedImageFile> {
     let actual = final_path(catalog.file(), VOLUME_NAME_DOS)?;
     // Do not substitute a different, even protected, catalog reached through
     // a junction or alias in the database's stored locator.
-    if !ordinal_eq_ignore_case(&actual, &format!(r"\\?\{path}")) {
+    if !ordinal_eq_ignore_case(actual.as_ref(), format!(r"\\?\{path}").as_ref()) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(catalog)
@@ -540,6 +540,15 @@ fn catalog_from_bytes<T>(
     project: impl FnOnce(BoundSigner<'_>) -> Option<T>,
 ) -> io::Result<CatalogReading<T>> {
     let proof = catalog_bytes::prove(bytes, member)?;
+    catalog_from_proof(member, catalog_path, proof, project)
+}
+
+fn catalog_from_proof<T>(
+    member: &LockedImageFile,
+    catalog_path: &Path,
+    proof: catalog_bytes::CatalogProof,
+    project: impl FnOnce(BoundSigner<'_>) -> Option<T>,
+) -> io::Result<CatalogReading<T>> {
     let catalog_path = wide_path(catalog_path)?;
     let mut digest = proof.digest;
     let tag = member_tag(&digest);

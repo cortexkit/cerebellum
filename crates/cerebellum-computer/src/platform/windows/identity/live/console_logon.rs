@@ -1,17 +1,19 @@
 //! Bind the token used for namespace ACL reads to the active desktop's logon.
 
 use super::{current_generation, read_fact, remaining, require_catalog_context, IdentityError};
+use cerebellum_windows::identity::ordinal_eq_ignore_case;
 use cerebellum_windows::image_status::{
     CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
 };
 use cerebellum_windows::writability::{
     administrators_sid, console_account_facts, ConsoleAccountFacts, DesktopAclToken,
-    DesktopTokenFacts, InstallWritability, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT,
+    DesktopTokenFacts, NamespaceAccessFacts, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT,
     SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
 };
 use cerebellum_windows::{
     lock_image_file, retain_image_process, shell_window_facts, system_windows_directory,
-    ImageMappingReading, MicrosoftRootFacts, RetainedProcessHandle, ShellWindowFacts,
+    ImageMappingReading, ImageNamespace, ImageVolume, MicrosoftRootFacts, RetainedProcessHandle,
+    ShellWindowFacts,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,6 +33,13 @@ pub(super) struct ConsoleLogon {
     token: DesktopAclToken,
     process: RetainedProcessHandle,
     sample: Sample,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamespaceWritability {
+    Writable,
+    NotWritable,
+    Unknown,
 }
 
 impl ConsoleLogon {
@@ -67,16 +76,52 @@ impl ConsoleLogon {
         Ok(logon)
     }
 
-    pub(super) fn token(&self) -> &DesktopAclToken {
-        &self.token
+    pub(super) fn require_executable_namespace(
+        &self,
+        namespace: &ImageNamespace<'_>,
+    ) -> Result<(), IdentityError> {
+        require_signer_namespace(
+            &read_fact(namespace.volume())?,
+            self.namespace_reading(namespace.executable_namespace_access(&self.token)),
+        )
     }
 
-    pub(super) fn namespace_reading(&self, dacl: InstallWritability) -> InstallWritability {
-        namespace_ownership_floor(
-            dacl,
+    pub(super) fn require_catalog_namespace(
+        &self,
+        namespace: &ImageNamespace<'_>,
+    ) -> Result<(), IdentityError> {
+        require_signer_namespace(
+            &read_fact(namespace.volume())?,
+            self.namespace_reading(namespace.catalog_namespace_access(&self.token)),
+        )
+    }
+
+    fn namespace_reading(&self, access: NamespaceAccessFacts) -> NamespaceWritability {
+        Self::namespace_ownership_floor(
+            access,
             self.sample.evaluated.ownership_privilege,
             self.sample.witness.ownership_privilege,
         )
+    }
+
+    fn namespace_ownership_floor(
+        access: NamespaceAccessFacts,
+        evaluated: Option<bool>,
+        witness: Option<bool>,
+    ) -> NamespaceWritability {
+        match access.dacl_grants_write {
+            Some(true) => NamespaceWritability::Writable,
+            // Even a disabled ownership privilege permits changing an owner or
+            // DACL. The evaluated token and shell sample need independent reads.
+            Some(false)
+                if access.evaluated_ownership_privilege == Some(false)
+                    && evaluated == Some(false)
+                    && witness == Some(false) =>
+            {
+                NamespaceWritability::NotWritable
+            }
+            _ => NamespaceWritability::Unknown,
+        }
     }
 
     pub(super) fn recheck(&self) -> Result<(), IdentityError> {
@@ -98,19 +143,18 @@ impl ConsoleLogon {
     }
 }
 
-fn namespace_ownership_floor(
-    dacl: InstallWritability,
-    evaluated: Option<bool>,
-    witness: Option<bool>,
-) -> InstallWritability {
-    // A filtered token can lack an ownership privilege that the shell still
-    // holds, so an ordinary denial on the evaluated token is not enough.
-    if dacl == InstallWritability::NotWritable
-        && (evaluated != Some(false) || witness != Some(false))
-    {
-        return InstallWritability::Unknown;
+fn require_signer_namespace(
+    volume: &ImageVolume,
+    writability: NamespaceWritability,
+) -> Result<(), IdentityError> {
+    if !volume.fixed_local || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS") {
+        return Err(IdentityError::ReadingUnavailable);
     }
-    dacl
+    match writability {
+        NamespaceWritability::NotWritable => Ok(()),
+        NamespaceWritability::Writable => Err(IdentityError::SessionWritable),
+        NamespaceWritability::Unknown => Err(IdentityError::ReadingUnavailable),
+    }
 }
 
 fn require_input_shell(shell: Option<ShellWindowFacts>) -> Result<ShellWindowFacts, IdentityError> {
@@ -176,7 +220,7 @@ fn require_explorer_image(
     if !mapped {
         return Err(IdentityError::ReadingUnavailable);
     }
-    if actual.as_os_str() != expected.as_os_str() {
+    if !ordinal_eq_ignore_case(actual.as_os_str(), expected.as_os_str()) {
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(())
@@ -294,10 +338,11 @@ fn groups_match(
         && evaluated.iter().all(|(&sid, &left)| {
             witness.get(sid).is_some_and(|&right| {
                 left == right
+                    // The evaluated token must not lose grants available to the witness.
                     || (sid == admins
-                        && ((left & SE_GROUP_USE_FOR_DENY_ONLY == 0 && filtered(left) == right)
-                            || (right & SE_GROUP_USE_FOR_DENY_ONLY == 0
-                                && filtered(right) == left)))
+                        && left & SE_GROUP_ENABLED != 0
+                        && left & SE_GROUP_USE_FOR_DENY_ONLY == 0
+                        && filtered(left) == right)
             })
         })
 }

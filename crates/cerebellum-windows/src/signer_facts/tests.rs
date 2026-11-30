@@ -252,9 +252,11 @@ fn windows_signer_reports_native_protected_path_diagnostics() {
             let result = filtered_writability(&catalog, &filtered, false);
             println!(
                 "protected-path {name} catalog {index}: current={:?} chrome-filtered={result:?}",
-                catalog.catalog_namespace_writability(
-                    &crate::writability::DesktopAclToken::current().unwrap()
-                )
+                catalog
+                    .catalog_namespace_access(
+                        &crate::writability::DesktopAclToken::current().unwrap()
+                    )
+                    .measured_writability()
             );
             protected_catalogs &= result == NotWritable;
         }
