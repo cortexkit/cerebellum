@@ -561,9 +561,9 @@ async fn an_unscoped_session_route_cannot_raise_login_cards() {
         let frames = frames_for(&planes, route_request(80, body)).await;
         assert_eq!(frames.len(), 1, "no reverse question frame");
         let reply: Value = serde_json::from_slice(&frames[0].body).unwrap();
-        if cfg!(windows) {
+        if cfg!(windows) && (!capture || !cfg!(feature = "windows-browser-release")) {
             assert_eq!(frames[0].header.ty, FrameType::Error);
-            let expected = if capture && !cfg!(feature = "windows-browser-release") {
+            let expected = if capture {
                 "tool_disabled"
             } else {
                 "browser_action_not_supported"
