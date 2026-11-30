@@ -325,15 +325,10 @@ fn windows_console_logon_dacl_denial_requires_both_ownership_privilege_readings(
 
 #[test]
 fn windows_console_logon_measures_the_native_runner_subject() {
-    let shell = match require_input_shell(
-        shell_window_facts().expect("read the input desktop and shell"),
-    ) {
-        Ok(shell) => shell,
-        Err(error) => {
-            println!("console-logon: no shell on the current input desktop: {error:?}");
-            return;
-        }
-    };
+    let observed = shell_window_facts().expect("read the input desktop and shell");
+    let shell = require_input_shell(observed.clone()).unwrap_or_else(|error| {
+        panic!("console-logon: no shell on the current input desktop: {error:?}; shell reading={observed:?}")
+    });
     let process = retain_image_process(shell.pid).unwrap();
     let account = console_account_facts().unwrap();
     let evaluated = DesktopAclToken::current().unwrap().facts().unwrap();

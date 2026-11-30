@@ -69,37 +69,50 @@ fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
         )
     };
     println!("resource-attribute SetSecurityInfo: {status} ({status:#010x})");
-    if status != 0 {
-        // This run did not prove the nonempty-policy path. Preserve Windows's
-        // status for the hosted evidence instead of falling back to a fake ACE.
-        return;
-    }
-
-    let descriptor = namespace_security_descriptor(&held).unwrap();
-    let mut actual = null_mut();
-    assert_ne!(
-        unsafe {
-            GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut actual, &mut defaulted)
-        },
-        0
-    );
-    let mut ace = null_mut();
-    assert!(
-        present != 0
-            && !actual.is_null()
-            && unsafe { GetAce(actual, 0, &mut ace) } != 0
-            && !ace.is_null(),
-        "the namespace GetSecurityInfo request omitted the installed resource attribute"
-    );
     assert_eq!(
-        u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }),
-        SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+        status, 0,
+        "SetSecurityInfo could not install the resource attribute: {status} ({status:#010x})"
+    );
+
+    // A scope-only read shows whether Windows returns the attribute even
+    // when the query omits the resource-attribute flag.
+    let scope_only =
+        read_security_descriptor(&held, DACL_SUBJECT_INFORMATION | SCOPE_SECURITY_INFORMATION)
+            .map(|descriptor| sacl_ace_types(&descriptor));
+    println!("resource-attribute GetSecurityInfo scope-only ACE types: {scope_only:?}");
+    let types = sacl_ace_types(&namespace_security_descriptor(&held).unwrap());
+    println!("resource-attribute GetSecurityInfo namespace ACE types: {types:?}");
+    assert_eq!(
+        types.first(),
+        Some(&SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE),
+        "the namespace GetSecurityInfo request omitted the installed resource attribute"
     );
     assert_eq!(
         inspect_namespace_with(&token, &[], &held, true),
         InstallWritability::Unknown,
         "a native resource attribute did not withhold"
     );
+}
+
+fn sacl_ace_types(descriptor: &SecurityDescriptor) -> Vec<u32> {
+    let mut acl = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    // The returned ACL and its ACEs borrow from the live descriptor.
+    assert_ne!(
+        unsafe { GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut acl, &mut defaulted) },
+        0
+    );
+    if present == 0 || acl.is_null() {
+        return Vec::new();
+    }
+    (0..u32::from(unsafe { (*acl).AceCount }))
+        .map(|index| {
+            let mut ace = null_mut();
+            assert_ne!(unsafe { GetAce(acl, index, &mut ace) }, 0);
+            assert!(!ace.is_null());
+            u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType })
+        })
+        .collect()
 }
 
 #[test]
