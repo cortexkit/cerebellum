@@ -2433,7 +2433,7 @@ pub(super) async fn handle_browser_control(
                     cleanup,
                     executable_identity_checkpoints,
                 }) => {
-                    #[cfg(not(all(windows, feature = "windows-browser-release")))]
+                    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
                     let established = planes.sessions.establish_ready(
                         &accepted.identity.conversation_key,
                         accepted.identity.profile_disposition,
@@ -2442,7 +2442,7 @@ pub(super) async fn handle_browser_control(
                         process,
                         cleanup,
                     );
-                    #[cfg(all(windows, feature = "windows-browser-release"))]
+                    #[cfg(all(windows, windows_agent_browser_reviewed))]
                     let established = match planes.sessions.try_establish_ready(
                         &accepted.identity.conversation_key,
                         accepted.identity.profile_disposition,

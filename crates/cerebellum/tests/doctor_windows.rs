@@ -1,4 +1,4 @@
-#![cfg(all(windows, feature = "windows-browser-release"))]
+#![cfg(all(windows, windows_agent_browser_reviewed))]
 
 use cerebellum::browser_launch::{
     AuthorizedLaunchIntent, DurableLaunchJournal, LaunchJournalPort, VerifiedLaunchVector,

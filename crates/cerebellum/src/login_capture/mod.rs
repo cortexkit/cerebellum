@@ -2099,9 +2099,9 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
     let site = &request.credential_domain;
     const BROWSER_FACT: &str =
         "Sign in in a new, empty browser window; your own browser is not touched";
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     let browser_fact = format!("{BROWSER_FACT}. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
-    #[cfg(not(all(windows, feature = "windows-browser-release")))]
+    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let browser_fact = BROWSER_FACT;
     ConsentCard {
         title: "Save a login".into(),

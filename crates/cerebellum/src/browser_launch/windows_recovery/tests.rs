@@ -3,12 +3,12 @@ use crate::browser_launch::{
     AttestedLaunchRequest, LaunchJournalPort, PreSpawnIdentityVerification,
     WindowsLaunchJournalInput,
 };
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 use crate::browser_launch::{
     ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
     ExecutableIdentityRecord, OrphanProfileCustodyFailure,
 };
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 use cerebellum_core::journal::StorageError;
 use cerebellum_core::journal::{DurableState, InMemoryJournalStorage, JournalConfig};
 use std::cell::Cell;
@@ -62,7 +62,7 @@ fn current_and_replaced() -> (SupervisorGeneration, SupervisorGeneration) {
     (current, replaced)
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_attachment_pre_intent_requires_a_complete_read_without_either_id() {
     let mut journal = open(InMemoryJournalStorage::new()).unwrap();
@@ -88,7 +88,7 @@ fn windows_attachment_pre_intent_requires_a_complete_read_without_either_id() {
     );
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_attachment_pre_intent_refuses_a_pruned_journal_sequence() {
     use cerebellum_core::journal::JournalError;
@@ -113,7 +113,7 @@ fn windows_attachment_pre_intent_refuses_a_pruned_journal_sequence() {
     assert!(!journal.windows_pre_intent(&intent.holder_id, Some(&intent.launch_attempt_id)));
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 fn barred(intent: AuthorizedLaunchIntent, root: SupervisorGeneration) -> LaunchAttestationRecord {
     let (identifier, hash) = match &intent.verified_executable_identity {
         crate::browser_launch::VerifiedExecutableIdentity::CodeSignedFile {
@@ -193,7 +193,7 @@ fn windows_launch_vector_round_trips_quoted_non_ascii_and_unpaired_units() {
     assert_eq!(units(&reopened.profile.canonical_profile_path), path_units);
 }
 
-#[cfg(not(feature = "windows-browser-release"))]
+#[cfg(not(windows_agent_browser_reviewed))]
 #[test]
 fn windows_browser_unbound_startup_opens_neither_launch_store() {
     assert!(!crate::browser_build_admits());
@@ -230,7 +230,7 @@ fn windows_browser_unbound_startup_opens_neither_launch_store() {
         .is_some());
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 fn run(
     storage: &InMemoryJournalStorage,
     release: impl FnMut(&mut (), &AuthorizedLaunchIntent) -> Result<(), OrphanProfileCustodyFailure>,
@@ -240,7 +240,7 @@ fn run(
         .unwrap()
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 fn basis_for(storage: &InMemoryJournalStorage, sequence: u64) -> Option<Basis> {
     let audit = open(storage.clone())
         .unwrap()
@@ -253,7 +253,7 @@ fn basis_for(storage: &InMemoryJournalStorage, sequence: u64) -> Option<Basis> {
     })
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_startup_keeps_current_codec_records_until_their_basis_is_proven() {
     let (live, gone) = current_and_replaced();
@@ -318,7 +318,7 @@ fn windows_startup_keeps_current_codec_records_until_their_basis_is_proven() {
     }
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_startup_keeps_partial_and_unreadable_attachments_locked() {
     let (_, gone) = current_and_replaced();
@@ -353,11 +353,11 @@ fn windows_startup_keeps_partial_and_unreadable_attachments_locked() {
     }
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[derive(Clone)]
 struct Unreadable;
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 impl JournalStorage for Unreadable {
     fn load(&self) -> Result<DurableState, StorageError> {
         Err(StorageError::LockPoisoned {
@@ -376,7 +376,7 @@ impl JournalStorage for Unreadable {
     }
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_no_intent_basis_needs_absence_in_a_complete_read_and_a_dead_holder() {
     let (live, gone) = current_and_replaced();
@@ -419,7 +419,7 @@ fn windows_no_intent_basis_needs_absence_in_a_complete_read_and_a_dead_holder() 
     ));
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_startup_refuses_newer_writer_without_consuming_intent() {
     let (_, gone) = current_and_replaced();

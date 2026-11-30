@@ -2805,7 +2805,7 @@ async fn browser_use_fill_login_refuses_the_persons_browser() {
         let reply = rx.recv().await.unwrap();
         assert_eq!(reply.header.ty, FrameType::Error);
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        let expected = if cfg!(feature = "windows-browser-release") {
+        let expected = if cfg!(windows_agent_browser_reviewed) {
             "user_browser_not_supported"
         } else {
             "tool_disabled"

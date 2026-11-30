@@ -506,7 +506,7 @@ fn no_card_carries_a_next_step() {
 }
 
 fn uses_windows_capture_golden(kind: CardKind) -> bool {
-    cfg!(all(windows, feature = "windows-browser-release")) && kind == CardKind::LoginCapture
+    cfg!(all(windows, windows_agent_browser_reviewed)) && kind == CardKind::LoginCapture
 }
 
 /// Each kind's request, pinned as the exact bytes sent. `SHA256SUMS` pins

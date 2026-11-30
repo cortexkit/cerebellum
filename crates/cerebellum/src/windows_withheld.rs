@@ -25,18 +25,18 @@ const IMPORT_BLOCKED_BY_CHROME: Refusal = Refusal {
 // Keep flat and legacy calls behind the same row, so a withheld action cannot
 // reach its backend by switching API surfaces.
 const OWN_ACTIONS: &[(&str, &str, Refusal)] = &[
-    #[cfg(not(feature = "windows-browser-release"))]
+    #[cfg(not(windows_agent_browser_reviewed))]
     ("present", management::PRESENT, ACTION_WITHHELD),
-    #[cfg(not(feature = "windows-browser-release"))]
+    #[cfg(not(windows_agent_browser_reviewed))]
     ("resume", management::RESUME, ACTION_WITHHELD),
-    #[cfg(not(feature = "windows-browser-release"))]
+    #[cfg(not(windows_agent_browser_reviewed))]
     ("fill_login", browser::fill::FILL_LOGIN, ACTION_WITHHELD),
     (
         "import_login",
         management::IMPORT_LOGIN,
         // The management alias still refuses direct calls when
-        // `windows-browser-release` is off. Keep the generic refusal then.
-        if cfg!(feature = "windows-browser-release") {
+        // the Windows agent browser review is unbound. Keep the generic refusal then.
+        if cfg!(windows_agent_browser_reviewed) {
             IMPORT_BLOCKED_BY_CHROME
         } else {
             ACTION_WITHHELD
@@ -129,7 +129,7 @@ mod tests {
         )
     }
 
-    #[cfg(not(feature = "windows-browser-release"))]
+    #[cfg(not(windows_agent_browser_reviewed))]
     #[tokio::test]
     async fn windows_browser_unbound_direct_calls_stay_out_of_backend() {
         let planes = Planes::new(Arc::new(HealthState::new()));
@@ -184,7 +184,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     fn assert_import_refused(kind: FrameType, reply: &Value) {
         assert_eq!(kind, FrameType::Error, "{reply}");
         assert_eq!(reply["code"], "login_import_blocked_by_chrome", "{reply}");
@@ -224,7 +224,7 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[tokio::test]
     async fn windows_browser_bound_refuses_user_before_the_bridge() {
         let planes = Planes::new(Arc::new(HealthState::new()));
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(reply["browser"], "user", "{reply}");
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[test]
     fn windows_browser_bound_import_keeps_tool_definition_bytes() {
         let names = crate::tool_provider::browser_tools()
@@ -262,7 +262,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[tokio::test]
     async fn windows_browser_bound_withheld_table_never_dispatches() {
         let planes = Planes::new(Arc::new(HealthState::new()));
@@ -285,7 +285,7 @@ mod tests {
         assert_import_refused(kind, &reply);
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     async fn assert_import_store_withheld(contents: &[u8], lock_store: bool) {
         use crate::windows_launch::discovery::DiscoveryRoots;
         use std::fs::{self, File, OpenOptions};
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(fs::read(&store).unwrap(), contents);
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[tokio::test]
     async fn windows_browser_bound_import_refuses_mixed_store() {
         // The dispatcher must refuse before SQLite could parse the source.
@@ -352,7 +352,7 @@ mod tests {
         assert_import_store_withheld(b"v10-fictional-row\nv20-fictional-row", false).await;
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[tokio::test]
     async fn windows_browser_bound_import_refuses_locked_store() {
         assert_import_store_withheld(b"v10-fictional-row", true).await;

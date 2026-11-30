@@ -146,7 +146,7 @@ impl Planes {
             journal,
             standing,
             signed_in,
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             |config, persistence, registry| {
                 Arc::new(
                     browser_launch_service::ProductionLaunchService::open_publishing(
@@ -165,13 +165,14 @@ impl Planes {
         journal: JournalPersistence,
         standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
         signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
-        #[cfg(all(windows, feature = "windows-browser-release"))]
-        open_windows_launch: impl FnOnce(
+        #[cfg(all(windows, windows_agent_browser_reviewed))] open_windows_launch: impl FnOnce(
             BrowserConfig,
             JournalPersistence,
             &launch_recovery::LaunchRecoveryRegistry,
         )
-            -> Arc<browser_launch_service::ProductionLaunchService>,
+            -> Arc<
+            browser_launch_service::ProductionLaunchService,
+        >,
     ) -> Self {
         // The launch service picks its process launcher per platform and has
         // done since the Linux barrier landed. This wiring stayed macOS-only,
@@ -184,7 +185,7 @@ impl Planes {
         let capture_deadline = browser_config
             .as_ref()
             .map_or(30_000, |config| config.navigation_settle_deadline_ms);
-        #[cfg(not(all(windows, feature = "windows-browser-release")))]
+        #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
         let capture = Arc::new(login_capture::CaptureModule::new(
             login_capture::CaptureEnv::production(capture_deadline),
         ));
@@ -263,7 +264,7 @@ impl Planes {
                     capture.set_launcher(service.clone());
                     service as Arc<dyn browser_session::BrowserSessionLauncher>
                 });
-        #[cfg(all(windows, feature = "windows-browser-release"))]
+        #[cfg(all(windows, windows_agent_browser_reviewed))]
         let (launch_service, capture) = {
             let service = browser_config.clone().map(|config| {
                 open_windows_launch(config, journal, &management.launch_recovery_registry())
@@ -283,7 +284,7 @@ impl Planes {
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
-            all(windows, feature = "windows-browser-release")
+            all(windows, windows_agent_browser_reviewed)
         )))]
         let launch_service = None;
         let sessions = browser_session::BrowserSessions::default()
@@ -573,7 +574,7 @@ impl Planes {
     }
 }
 
-#[cfg(all(test, windows, feature = "windows-browser-release"))]
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
 impl Planes {
     pub(crate) fn with_windows_browser_test_root(
         health: Arc<HealthState>,

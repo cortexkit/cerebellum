@@ -8,8 +8,6 @@ description = "The ck-cerebellum subc module: Spec A — wire-v2 registration, i
 
 [features]
 default = []
-# Keep Windows browser admission out of default builds until native review is complete.
-windows-browser-release = ["dep:cortexkit-doctor"]
 # Enables the in-memory identity-resolution observer for conformance tests only.
 # Production builds leave this feature disabled, so no observer code is emitted.
 # Forwards to the substrate crate, which owns the observer now that identity
@@ -105,7 +103,7 @@ cerebellum-linux = { path = "../cerebellum-linux" }
 
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
-cortexkit-doctor = { version = "=0.4.0", optional = true }
+cortexkit-doctor = "=0.4.0"
 
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }

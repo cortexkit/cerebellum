@@ -668,7 +668,7 @@ pub struct ProfileCustodyClaim {
 }
 
 impl ProfileCustodyClaim {
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn supervisor(&self) -> SupervisorGeneration {
         self.supervisor
     }
@@ -827,7 +827,7 @@ where
         })
     }
 
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn acquire_windows_recovering(
         &mut self,
         key: ProfileCustodyKey,
@@ -1087,7 +1087,7 @@ where
     /// Release the recorded holder only if its supervisor generation is gone
     /// and its profile path matches. The caller coordinates journal writes and
     /// must already have proved that the browser cannot still use the profile.
-    #[cfg(all(test, windows, feature = "windows-browser-release"))]
+    #[cfg(all(test, windows, windows_agent_browser_reviewed))]
     pub(crate) fn release_recovered_windows(
         &mut self,
         key: &ProfileCustodyKey,
@@ -1100,7 +1100,7 @@ where
         })
     }
 
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn release_recovered_windows_with(
         &mut self,
         key: &ProfileCustodyKey,
@@ -1150,7 +1150,7 @@ where
 
     /// While custody is coordinated, act only on the dead, exact installed
     /// holder. A missing claim never authorizes signaling a browser.
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn with_dead_windows_holder<T>(
         &self,
         key: &ProfileCustodyKey,

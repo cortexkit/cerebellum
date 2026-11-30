@@ -241,7 +241,7 @@ where
         })
     }
 
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn launch_windows_prepared(
         &mut self,
         held: HeldPreparedProfile,

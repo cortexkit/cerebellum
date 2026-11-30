@@ -18,7 +18,7 @@ use crate::profile_custody::{
 };
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 pub(crate) mod live_journal;
 
 /// Open and recover before publishing a Windows launch service. Both store
@@ -178,7 +178,7 @@ fn active_attempts<S: JournalStorage>(
     Ok(attempts)
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 pub(crate) fn active_supervisors<S: JournalStorage>(
     journal: &DurableLaunchJournal<S>,
 ) -> Result<impl Iterator<Item = SupervisorGeneration>, Failure> {
@@ -187,7 +187,7 @@ pub(crate) fn active_supervisors<S: JournalStorage>(
         .map(|attempt| attempt.holder))
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 impl<S: JournalStorage> DurableLaunchJournal<S> {
     /// An attachment can predate intent. Check all retained intents, not only
     /// the active set: a terminal record is still evidence that spawn was possible.

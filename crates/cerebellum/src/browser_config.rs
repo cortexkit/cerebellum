@@ -15,9 +15,9 @@ pub(crate) const MAX_ACTION_DEADLINE_MS: u64 = 30_000;
 pub(crate) const MAX_LAUNCH_DEADLINE_MS: u64 = MAX_ACTION_DEADLINE_MS;
 pub(crate) const MAX_TERMINATION_DEADLINE_MS: u64 = 5_000;
 pub(crate) const WINDOWS_DISCOVERS_CHROME: bool =
-    cfg!(all(windows, feature = "windows-browser-release"));
+    cfg!(all(windows, windows_agent_browser_reviewed));
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) use crate::windows_launch::discovery::CHROME_PUBLISHER;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,7 +390,7 @@ fn parse_browser(value: &Value) -> Result<BrowserConfig, BrowserConfigError> {
     })
 }
 
-#[cfg(not(all(windows, feature = "windows-browser-release")))]
+#[cfg(not(all(windows, windows_agent_browser_reviewed)))]
 fn parse_expected_identity(value: Option<&Value>) -> Result<Option<String>, BrowserConfigError> {
     Ok(match value {
         None => None,
@@ -404,7 +404,7 @@ fn parse_expected_identity(value: Option<&Value>) -> Result<Option<String>, Brow
     })
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) fn parse_expected_identity(
     value: Option<&Value>,
 ) -> Result<Option<String>, BrowserConfigError> {

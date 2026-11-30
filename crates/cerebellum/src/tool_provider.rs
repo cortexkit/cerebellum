@@ -193,7 +193,7 @@ fn catalog(arguments: &Map<String, Value>, planes: &Planes) -> Result<Value, Err
     }
 }
 
-#[cfg(all(test, windows, not(feature = "windows-browser-release")))]
+#[cfg(all(test, windows, not(windows_agent_browser_reviewed)))]
 #[test]
 fn windows_browser_unbound_catalog_pin() {
     let config = browser_config::parse_browser_config(

@@ -23,7 +23,7 @@ fn print_manifest() {
 }
 
 fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
-    #[cfg(any(unix, all(windows, feature = "windows-browser-release")))]
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     {
         let mut args = std::env::args_os().skip(1);
         if args.next().is_some_and(|arg| arg == "doctor") {

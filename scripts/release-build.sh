@@ -294,6 +294,8 @@ readonly ATTESTATIONS=(
   # Chrome handoff on Linux and Windows, each unbound until SUBC reviews it.
   CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION
   CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
+  # Windows agent browser, independent of Chrome handoff.
+  CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
   # The public half of the release key the Chrome helper and cerebellum use to
   # recognise each other's signed binaries. Not a secret, but unbound until
   # the release workflow signs with the vault key, so no build trusts a
@@ -310,6 +312,10 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ATTENDANCE_CONTRACT_OWNER
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
 )
+
+# Keep the Windows agent browser out of release and rehearsal builds. SUBC
+# mints the revision after reviewing the Windows agent browser for release.
+unset CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 
 # A misspelled export sets a variable the compiler never reads, so the gate it
 # was meant to satisfy reports a missing input and the capability is withheld.

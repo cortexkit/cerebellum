@@ -146,7 +146,7 @@ impl Drop for Attached {
     }
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_capture_recovery_requires_attachment_holder_and_directory_identity() {
     let mut fixture = Attached::new();

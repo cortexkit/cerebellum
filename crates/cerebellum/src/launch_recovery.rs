@@ -431,10 +431,10 @@ pub trait ProcessTable {
 }
 
 /// Windows cannot use the uid-based profile evidence reader to rule out use.
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) struct UnreadableWindowsProcessTable;
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 impl ProcessTable for UnreadableWindowsProcessTable {
     fn this_user(&self) -> Option<u32> {
         None

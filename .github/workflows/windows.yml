@@ -91,18 +91,27 @@ jobs:
 
       - name: Key unbound workspace tests
         run: |
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Key unbound workspace clippy
-        run: cargo clippy --locked --workspace --all-targets
+        run: |
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
+          cargo clippy --locked --workspace --all-targets
 
       - name: Key bound workspace tests
+        env:
+          CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
-          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum/windows-browser-release,cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
+          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check executed Windows browser cases
+        env:
+          CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
             throw 'Native Chrome is required even before real-browser cases are added'
@@ -139,7 +148,7 @@ jobs:
                   # Capture and fill share the short-lived loopback HTTPS listener.
                   $captureFixture = ./scripts/windows-capture-login-fixture.ps1 -Mode Start
                 }
-                ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum', '--lib', '--features', 'windows-browser-release', $prefixes[$phase]) | Tee-Object $log
+                ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum', '--lib', $prefixes[$phase]) | Tee-Object $log
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } finally {
                 if ($null -ne $captureFixture) { Remove-Job -Job $captureFixture -Force }
@@ -171,7 +180,9 @@ jobs:
       - name: Key bound workspace clippy
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-spawn-clippy
-        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum/windows-browser-release,cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
+          CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
 
       - name: Reject a direct spawn in the Clippy fixture
         env:

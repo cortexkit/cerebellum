@@ -73,7 +73,7 @@ impl SessionCleanup for Cleanup {
     }
 }
 
-const UNBOUND_WINDOWS: bool = cfg!(all(windows, not(feature = "windows-browser-release")));
+const UNBOUND_WINDOWS: bool = cfg!(all(windows, not(windows_agent_browser_reviewed)));
 const UNBOUND_WINDOWS_REPLY: &str = r#"{"code":"tool_disabled","message":"browser_use is disabled since this session started","detail":{"tool":"browser_use"}}"#;
 
 async fn reply(args: Value, ready: bool) -> Vec<u8> {

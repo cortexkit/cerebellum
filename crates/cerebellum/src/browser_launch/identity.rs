@@ -19,7 +19,7 @@ pub enum ExecutableIdentityClaim {
     ImageDigest {
         sha256: String,
     },
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsImage {
         publisher: String,
         image_sha256: [u8; 32],
@@ -33,7 +33,7 @@ impl ExecutableIdentityClaim {
         match self {
             Self::CodeSigned { .. } => "code_signed",
             Self::ImageDigest { .. } => "image_digest",
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage { .. } => "windows_image",
         }
     }
@@ -59,7 +59,7 @@ impl ExecutableIdentityClaim {
             Self::ImageDigest { sha256 } => {
                 expected == sha256 || expected == self.display_identity()
             }
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage { publisher, .. } => expected == publisher,
         }
     }
@@ -72,7 +72,7 @@ impl ExecutableIdentityClaim {
                 unique_code_hash,
             } => format!("identifier={signing_identifier};cdhash={unique_code_hash}"),
             Self::ImageDigest { sha256 } => format!("sha256={sha256}"),
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage { publisher, .. } => publisher.clone(),
         }
     }
@@ -110,11 +110,11 @@ pub enum VerifiedExecutableIdentity {
     /// Byte equality with a previously pinned image. A digest names one file's
     /// exact bytes, so there is no per-slice question to ask.
     ImageDigest { sha256: String },
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsImage(WindowsVerifiedExecutable),
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsVerifiedExecutable {
@@ -155,7 +155,7 @@ impl VerifiedExecutableIdentity {
         match self {
             Self::CodeSignedFile { .. } => "code_signed",
             Self::ImageDigest { .. } => "image_digest",
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage(_) => "windows_image",
         }
     }
@@ -197,7 +197,7 @@ impl VerifiedExecutableIdentity {
             ) => sha256 == executed_sha256,
             (Self::CodeSignedFile { .. }, ExecutableIdentityClaim::ImageDigest { .. })
             | (Self::ImageDigest { .. }, ExecutableIdentityClaim::CodeSigned { .. }) => false,
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             (
                 Self::WindowsImage(verified),
                 ExecutableIdentityClaim::WindowsImage {
@@ -212,7 +212,7 @@ impl VerifiedExecutableIdentity {
                     && verified.volume_serial_number == *volume_serial_number
                     && verified.file_id == *file_id
             }
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             (
                 Self::WindowsImage(_),
                 ExecutableIdentityClaim::CodeSigned { .. }
@@ -238,7 +238,7 @@ impl VerifiedExecutableIdentity {
             Self::ImageDigest { sha256 } => {
                 expected == sha256 || expected == self.display_identity()
             }
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage(verified) => expected == verified.publisher,
         }
     }
@@ -258,7 +258,7 @@ impl VerifiedExecutableIdentity {
                     .join(",")
             ),
             Self::ImageDigest { sha256 } => format!("sha256={sha256}"),
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImage(verified) => verified.publisher.clone(),
         }
     }

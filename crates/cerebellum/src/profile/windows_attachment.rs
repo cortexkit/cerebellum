@@ -10,7 +10,7 @@ use crate::profile_custody::SupervisorGeneration;
 
 const TAG: &str = "windows-launch-v1";
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 impl super::HeldManagedRoot {
     pub(crate) fn open_windows_for_security_read(
         path: &Path,
@@ -75,7 +75,7 @@ fn parse<'a>(id: &'a str, process: &ProcessIdentity) -> Option<(&'a str, &'a str
 }
 
 impl ProfileLifecycle {
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) fn prepare_windows_capture(
         &mut self,
         invocation: &super::InvocationToken,
@@ -105,7 +105,7 @@ impl ProfileLifecycle {
     /// The caller has checked the journal and holds the lock for the exact dead
     /// holder. The recorded file identity must still match the directory before
     /// removal; a different directory at the same path is not ours.
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) fn delete_recovered_windows_capture(
         &mut self,
         directory: &Path,

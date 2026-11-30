@@ -278,7 +278,7 @@ fn effective_app_use_tracks_delivery_status() {
     }
 }
 
-#[cfg(not(all(windows, feature = "windows-browser-release")))]
+#[cfg(not(all(windows, windows_agent_browser_reviewed)))]
 #[test]
 fn invalid_browser_pairing_refuses_the_whole_unstamped_view() {
     let mut view = defaults(ConfigStatus::Unstamped);
@@ -290,7 +290,7 @@ fn invalid_browser_pairing_refuses_the_whole_unstamped_view() {
         .contains("required when browser.executable_path is set"));
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 #[test]
 fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discovery() {
     let review = |browser: Value| review_text(&json!({"browser": browser}).to_string(), None);

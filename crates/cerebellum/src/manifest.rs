@@ -494,7 +494,7 @@ fn build_with_browser_config_and_provenance(
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_string(),
-                #[cfg(any(unix, all(windows, feature = "windows-browser-release")))]
+                #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
                 "doctor/v1".to_owned(),
             ]
             .into_iter()
@@ -980,7 +980,7 @@ mod tests {
                 .count(),
             usize::from(cfg!(any(
                 unix,
-                all(windows, feature = "windows-browser-release")
+                all(windows, windows_agent_browser_reviewed)
             )))
         );
     }

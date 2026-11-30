@@ -1151,7 +1151,7 @@ mod every_card_kind {
             json!({"credential_domain": "ollama.com", "account": "work"}),
         );
         assert_login_card_life("capture_login", &card);
-        let golden = if cfg!(all(windows, feature = "windows-browser-release")) {
+        let golden = if cfg!(all(windows, windows_agent_browser_reviewed)) {
             "login-capture-windows-release.json"
         } else {
             "login-capture.json"

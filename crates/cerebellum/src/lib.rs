@@ -44,31 +44,31 @@ pub mod browser_launch;
 pub mod browser_launch_readiness;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod browser_launch_service;
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 #[path = "windows_launch/service.rs"]
 pub mod browser_launch_service;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
-    all(windows, feature = "windows-browser-release")
+    all(windows, windows_agent_browser_reviewed)
 ))]
 #[path = "browser_launch_service/shared.rs"]
 mod browser_launch_shared;
 #[cfg(windows)]
 pub mod windows_launch {
     pub mod data_root;
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub mod discovery;
     pub mod generation;
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) mod launcher;
-    #[cfg(all(test, feature = "windows-browser-release"))]
+    #[cfg(all(test, windows_agent_browser_reviewed))]
     pub(crate) mod real_browser_tests;
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) mod recovery;
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) mod teardown;
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     pub mod writability;
 }
 mod browser_queue;
@@ -92,7 +92,7 @@ pub mod computer_grants;
 pub mod connector_evidence;
 mod consent_card;
 pub mod consent_drain;
-#[cfg(any(unix, all(windows, feature = "windows-browser-release")))]
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
 // Executable fixtures assert Unix modes and inode reuse.
 mod channel_route;
@@ -1096,12 +1096,13 @@ fn compose_hello_manifest(
 }
 
 fn browser_build_admits() -> bool {
-    cfg!(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, feature = "windows-browser-release"),
-    ))
+    cfg!(any(target_os = "macos", target_os = "linux"))
+        || (cfg!(all(windows, windows_agent_browser_reviewed))
+            && WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty()))
 }
+
+const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
+    option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
 #[cfg(windows)]
 mod windows_withheld;
@@ -2255,7 +2256,7 @@ fn prepare_module(
     #[cfg(any(
         target_os = "macos",
         target_os = "linux",
-        all(windows, feature = "windows-browser-release")
+        all(windows, windows_agent_browser_reviewed)
     ))]
     if planes.launch_service.is_none() {
         if let Some(browser) = browser_config.clone() {

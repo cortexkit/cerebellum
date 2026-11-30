@@ -95,9 +95,9 @@ fn scope_admission_nondelegating_routes_do_not_read_or_offer_standing_grants() {
 
 /// The build script names exactly the attestations the compiler reads.
 ///
-/// The names live in two places: `option_env!` calls here, and exports in
-/// the release build script. Nothing else connects them, so a misspelling
-/// in either sets or reads a variable the other does not know.
+/// Compare the `option_env!` calls in the module source with the names in
+/// the release build script. A misspelling in either can set or read a
+/// variable the other does not know.
 ///
 /// It fails CLOSED, which is what makes it worth a test: the build
 /// succeeds, the capability is silently withheld, and the gate report
@@ -129,10 +129,11 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
         .collect();
 
     assert!(read_here.contains("CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION"));
+    assert!(read_here.contains("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION"));
     assert_eq!(
         read_here.len(),
-        21,
-        "expected twenty-one attestations, found {read_here:?}"
+        22,
+        "expected twenty-two attestations, found {read_here:?}"
     );
 
     for name in &read_here {
@@ -142,6 +143,14 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
              so a release cannot bind it"
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_agent_browser_review_binding_matches_compiled_modules() {
+    let reviewed = WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty());
+    assert_eq!(cfg!(windows_agent_browser_reviewed), reviewed);
+    assert_eq!(browser_build_admits(), reviewed);
 }
 
 #[test]

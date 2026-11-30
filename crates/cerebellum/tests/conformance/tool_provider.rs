@@ -2,7 +2,7 @@
 //! route binds. A separate test checks catalog bytes through the real daemon.
 
 #![cfg_attr(
-    all(windows, not(feature = "windows-browser-release")),
+    all(windows, not(windows_agent_browser_reviewed)),
     allow(
         dead_code,
         unused_imports,
@@ -303,7 +303,7 @@ impl ToolProviderSubject for Subject {
 }
 
 #[tokio::test]
-#[cfg(any(not(windows), feature = "windows-browser-release"))] // Drives a browser, unavailable without the Windows feature.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn tool_provider_role_conforms_on_production_handler() {
     let root = live_daemon_directory(0);
     let planes = Subject.spawn(&root).await.unwrap();
@@ -486,18 +486,18 @@ async fn live_daemon_catalog_admits_the_agent_browser_only_with_the_windows_key(
         .expect("the daemon must report the tool provider");
     assert_eq!(
         tools.iter().any(|tool| tool.name == "browser_use"),
-        cfg!(feature = "windows-browser-release")
+        cfg!(windows_agent_browser_reviewed)
     );
     assert_eq!(
         tools.iter().any(|tool| tool.name.starts_with("browser.")),
-        cfg!(feature = "windows-browser-release")
+        cfg!(windows_agent_browser_reviewed)
     );
     drop(client);
     daemon.stop();
 }
 
 #[tokio::test]
-#[cfg(any(not(windows), feature = "windows-browser-release"))] // Drives a browser, unavailable without the Windows feature.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn tool_result_v1_requires_route_reader_declaration() {
     let root = live_daemon_directory(0);
     let planes = Subject.spawn(&root).await.unwrap();

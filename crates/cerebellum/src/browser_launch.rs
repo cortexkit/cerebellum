@@ -121,7 +121,7 @@ impl<'de> Deserialize<'de> for LaunchProfile {
 }
 
 mod identity;
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub use identity::WindowsVerifiedExecutable;
 pub use identity::{
     ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
@@ -679,9 +679,9 @@ pub enum PlatformLaunchError {
     ResponsibilityDisclaimUnavailable,
     ImageIdentity,
     ProcessControl,
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsImageMismatch,
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsDrainUnproven,
     PtraceUnavailable,
     ExecChainUnresolved {
@@ -731,7 +731,7 @@ impl PlatformLaunchError {
                 "platform_launch_failed",
                 "inspect the platform launch failure and retry after correcting it".to_string(),
             ),
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             Self::WindowsImageMismatch | Self::WindowsDrainUnproven => {
                 return Self::ProcessControl.refusal();
             }
@@ -816,7 +816,7 @@ where
         | PlatformLaunchError::GenerationUnreadable => {
             AttestedLaunchError::PlatformRefused { error }
         }
-        #[cfg(all(windows, feature = "windows-browser-release"))]
+        #[cfg(all(windows, windows_agent_browser_reviewed))]
         PlatformLaunchError::WindowsDrainUnproven => AttestedLaunchError::TerminationOrReapFailed,
         _ => AttestedLaunchError::ReleaseFailed,
     })?;
@@ -850,13 +850,13 @@ pub(crate) fn commit_barred<J: LaunchJournalPort, L: BarredProcessLauncher>(
             | PlatformLaunchError::GenerationUnreadable => {
                 AttestedLaunchError::PlatformRefused { error }
             }
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsImageMismatch => {
                 AttestedLaunchError::ImageAttestationFailed {
                     expected_identity: request.verified_executable_identity.display_identity(),
                 }
             }
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsDrainUnproven => {
                 AttestedLaunchError::TerminationOrReapFailed
             }
@@ -1490,7 +1490,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
         };
         let bytes = serde_json::to_vec(intent).map_err(|_| CoreJournalError::CodecFailed)?;
         self.core.reserve(identity, bytes).map(|reservation| {
-            #[cfg(all(test, windows, feature = "windows-browser-release"))]
+            #[cfg(all(test, windows, windows_agent_browser_reviewed))]
             crate::windows_launch::real_browser_tests::mark("durable intent");
             LaunchIntentHandle {
                 reservation,
@@ -1543,7 +1543,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
             record.generation.intent.launch_attempt_id.clone(),
             commitment,
         );
-        #[cfg(all(test, windows, feature = "windows-browser-release"))]
+        #[cfg(all(test, windows, windows_agent_browser_reviewed))]
         crate::windows_launch::real_browser_tests::mark("barred commitment");
         Ok(())
     }
@@ -5236,9 +5236,9 @@ mod launch_outcome_schema_tests {
             PlatformLaunchError::ResponsibilityDisclaimUnavailable,
             PlatformLaunchError::ImageIdentity,
             PlatformLaunchError::ProcessControl,
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsImageMismatch,
-            #[cfg(all(windows, feature = "windows-browser-release"))]
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsDrainUnproven,
             PlatformLaunchError::PtraceUnavailable,
             PlatformLaunchError::ExecChainUnresolved {
@@ -5264,7 +5264,7 @@ mod launch_outcome_schema_tests {
                 | PlatformLaunchError::GenerationUnreadable
                 | PlatformLaunchError::UnexpectedStop { .. }
                 | PlatformLaunchError::SignalStopLimitExceeded { .. } => {}
-                #[cfg(all(windows, feature = "windows-browser-release"))]
+                #[cfg(all(windows, windows_agent_browser_reviewed))]
                 PlatformLaunchError::WindowsImageMismatch
                 | PlatformLaunchError::WindowsDrainUnproven => {}
             }

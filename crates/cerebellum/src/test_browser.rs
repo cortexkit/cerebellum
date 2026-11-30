@@ -6,14 +6,14 @@
 
 use std::ffi::OsString;
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) fn windows_headful_ci() -> bool {
     std::env::var_os("CI").as_deref() == Some(std::ffi::OsStr::new("true"))
         && std::env::var_os("CK_WINDOWS_BROWSER_HEADFUL_CI").as_deref()
             == Some(std::ffi::OsStr::new("1"))
 }
 
-#[cfg(all(windows, feature = "windows-browser-release"))]
+#[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) fn spawn_windows_barred(
     spawn: cerebellum_windows::spawn::PreparedSpawn,
     pipe: cerebellum_windows::PreparedDevToolsPipe,

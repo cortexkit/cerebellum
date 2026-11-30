@@ -192,7 +192,7 @@ fn browser_advertisement_depends_on_the_build_not_configuration() {
         cfg!(any(
             target_os = "macos",
             target_os = "linux",
-            all(windows, feature = "windows-browser-release"),
+            all(windows, windows_agent_browser_reviewed),
         )),
         "browser advertisement follows the build's enabled browser support"
     );

@@ -64,12 +64,12 @@ fn schema_declaration() -> Value {
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field("string", "How the agent uses apps", "Whether the agent works in apps from the background or brings them to the front. Bringing apps to the front needs your confirmation on this computer.", json!("background"), Live);
     app_use["enum"] = json!(AppUse::ALLOWED);
-    #[cfg(not(all(windows, feature = "windows-browser-release")))]
+    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let (executable_path, expected_identity) = (
         field("string", "Browser program", "Full path to the browser program the agent uses. Leave empty to turn the agent browser off; a path also needs the expected identity.", json!(""), ModuleRestart),
         field("string", "Expected browser identity", "The signature the browser program must carry before the agent starts it. Leave empty when no browser program is set.", json!(""), ModuleRestart),
     );
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     let (executable_path, expected_identity) = {
         let publisher = browser_config::CHROME_PUBLISHER;
         let mut identity = field(

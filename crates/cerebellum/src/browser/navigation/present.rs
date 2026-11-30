@@ -18,7 +18,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         self.activate_page(attachment, deadline, &mut clock)
     }
 
-    #[cfg(all(windows, feature = "windows-browser-release"))]
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn present_windowed(
         &mut self,
         context_key: &str,

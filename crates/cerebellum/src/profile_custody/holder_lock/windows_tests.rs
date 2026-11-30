@@ -1,7 +1,7 @@
 use super::*;
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 use crate::browser_launch::{DurableLaunchJournal, WindowsRecoveryBasis};
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 use cerebellum_core::journal::{BindingError, InMemoryJournalStorage, JournalConfig};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,7 +62,7 @@ fn windows_holder_publication_reconciles_both_ambiguous_renames() {
     );
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 #[test]
 fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_basis() {
     let fixture = Scratch::new();
@@ -118,7 +118,7 @@ fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_
     );
 }
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 mod recovery_release {
     use super::*;
     use std::cell::Cell;

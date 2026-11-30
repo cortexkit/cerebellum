@@ -13,6 +13,8 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    bind_windows_agent_browser_review();
+
     // Rebuild when the checked-out commit moves. Without these, a rebuild after
     // a commit can reuse the cached crate and report the previous rev -- the
     // exact staleness this exists to catch, produced by the catcher.
@@ -67,6 +69,18 @@ fn main() {
         "cargo:rustc-env=CEREBELLUM_BUILD_TREE={}",
         if dirty { "dirty" } else { "clean" }
     );
+}
+
+fn bind_windows_agent_browser_review() {
+    const KEY: &str = "CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
+    // Keep the Windows launcher and its test hooks out of builds without a review.
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some()
+        && std::env::var(KEY).is_ok_and(|revision| !revision.trim().is_empty())
+    {
+        println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
+    }
 }
 
 /// One trimmed line of git output, or `None` when git fails or prints nothing.

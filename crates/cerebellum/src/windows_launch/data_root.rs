@@ -3,7 +3,7 @@
 use crate::profile::{HeldManagedRoot, ProfileLifecycle, RegistryConfig, RegistryError};
 use std::path::Path;
 
-#[cfg(feature = "windows-browser-release")]
+#[cfg(windows_agent_browser_reviewed)]
 pub(crate) fn launch_journal_dir(home: &Path) -> std::path::PathBuf {
     home.join("cortexkit").join("cerebellum").join("journal")
 }
@@ -63,7 +63,7 @@ pub(crate) fn open_profile_root(root: HeldManagedRoot) -> Result<ProfileLifecycl
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "windows-browser-release"))]
+    #[cfg(not(windows_agent_browser_reviewed))]
     #[test]
     fn windows_unbound_profile_opener_never_touches_the_data_home() {
         let home = std::env::temp_dir().join(format!("ck-no-profile-open-{}", std::process::id()));
@@ -72,7 +72,7 @@ mod tests {
         assert!(!home.exists());
     }
 
-    #[cfg(feature = "windows-browser-release")]
+    #[cfg(windows_agent_browser_reviewed)]
     #[test]
     fn windows_profile_opener_creates_only_below_the_checked_data_home() {
         use std::fs;
