@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use cerebellum_windows::{
-    desktop_window_numbers, flash_taskbar_button, foreground_window_number, set_foreground_window,
-    spawn::DevToolsProcess, window_identity_facts, window_owner, window_state_facts,
+    desktop_window_numbers, foreground_window_number, spawn::DevToolsProcess,
+    window_identity_facts, window_owner, window_state_facts,
 };
 
 use crate::browser_session::NavigationDriveError;
@@ -31,7 +31,7 @@ impl LiveProcess {
 
         // This is the same one-shot request used by desktop control. A success
         // return is not proof: Windows may process activation asynchronously.
-        let _ = set_foreground_window(window.number);
+        let _ = cerebellum_windows::set_foreground_window(window.number);
         let settle = deadline.min(Instant::now() + FOREGROUND_SETTLE);
         loop {
             if window.is_foreground_of(&self.process) {
@@ -47,7 +47,7 @@ impl LiveProcess {
         if !window.still_owned_by(&self.process) {
             return Err(NavigationDriveError::StateUnavailable);
         }
-        flash_taskbar_button(window.number);
+        cerebellum_windows::flash_taskbar_button(window.number);
         #[cfg(test)]
         self.trace.mark("browser taskbar flash requested");
         Err(NavigationDriveError::CommandFailed {

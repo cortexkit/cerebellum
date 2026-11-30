@@ -1,9 +1,62 @@
 //! Background browser actions must not raise Chrome over the person's work.
 //! Only the explicit present handoff may front its page.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use crate::support::source_scan;
+
+const CDP_PRESENT: &str = "browser/navigation/present.rs";
+const WINDOWS_PRESENT: &str = "windows_launch/present.rs";
+const WINDOWS_PROCESS: &str = "windows_launch/teardown.rs";
+
+const BRING_TO_FRONT: &str = "\"Page.bringToFront\"";
+const ACTIVATE_TARGET: &str = "\"Target.activateTarget\"";
+const SET_WINDOW_BOUNDS: &str = "\"Browser.setWindowBounds\"";
+const SET_FOREGROUND: &str = "set_foreground_window";
+const FLASH_TASKBAR: &str = "flash_taskbar_button";
+
+const FRONTING: &[&str] = &[
+    BRING_TO_FRONT,
+    ACTIVATE_TARGET,
+    SET_WINDOW_BOUNDS,
+    SET_FOREGROUND,
+    FLASH_TASKBAR,
+    "SetForegroundWindow",
+    "FlashWindowEx",
+    "activate_page",
+    "present_windowed",
+    "present_window",
+];
+
+// Keep the operations and the calls into their private helpers in the same
+// handoff. A helper's name also occurs in its own declaration.
+const HANDOFF: &[(&str, &str, &[&str])] = &[
+    (CDP_PRESENT, "pub fn present(", &["activate_page"]),
+    (
+        CDP_PRESENT,
+        "pub(crate) fn present_windowed(",
+        &["present_windowed", SET_WINDOW_BOUNDS, "activate_page"],
+    ),
+    (
+        CDP_PRESENT,
+        "fn activate_page(",
+        &["activate_page", BRING_TO_FRONT, ACTIVATE_TARGET],
+    ),
+    (WINDOWS_PROCESS, "fn present(", &["present_window"]),
+    (
+        WINDOWS_PRESENT,
+        "pub(super) fn present_window(",
+        &[
+            "present_window",
+            "present_windowed",
+            SET_FOREGROUND,
+            FLASH_TASKBAR,
+        ],
+    ),
+];
 
 fn production_sources(root: &Path) -> Vec<PathBuf> {
     let mut directories = vec![root.to_path_buf()];
@@ -21,7 +74,56 @@ fn production_sources(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn outside_present(relative: &str, source: &str) -> Vec<usize> {
+fn handoff_range(relative: &str, code: &str, signature: &str) -> Range<usize> {
+    let mut definitions = code.match_indices(signature);
+    let (definition, _) = definitions
+        .next()
+        .unwrap_or_else(|| panic!("missing present handoff function {signature} in {relative}"));
+    assert!(
+        definitions.next().is_none(),
+        "expected exactly one {signature} in {relative}"
+    );
+    let start = code[..definition].chars().count();
+    let mut depth = 0;
+    let end = code[definition..]
+        .chars()
+        .enumerate()
+        .skip_while(|(_, character)| *character != '{')
+        .find(|(_, character)| {
+            match character {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+        .expect("present handoff function must have a body")
+        .0;
+    start..start + end + 1
+}
+
+fn occurrences<'a>(
+    shipped: &'a str,
+    code: &'a str,
+    marker: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    let literal = marker.starts_with('"');
+    let view = if literal { shipped } else { code };
+    let identifier = |c: char| c.is_alphanumeric() || c == '_';
+    view.match_indices(marker)
+        .filter(move |&(byte, _)| {
+            // Guard Rust references and renamed imports as well as direct calls.
+            literal
+                || (!view[..byte].chars().next_back().is_some_and(identifier)
+                    && !view[byte + marker.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(identifier))
+        })
+        .map(|(byte, _)| view[..byte].chars().count())
+}
+
+fn outside_present(relative: &str, source: &str) -> (usize, Vec<(usize, &'static str)>) {
     // Retain literals for the command scan, but exclude test-only code. The
     // code-only view locates braces without counting JavaScript or comments.
     let mut lines = vec![String::new(); source.lines().count() + 1];
@@ -30,59 +132,50 @@ fn outside_present(relative: &str, source: &str) -> Vec<usize> {
     }
     let shipped = lines.join("\n");
     let code = source_scan::shipped_code(&shipped);
-    let code_chars: Vec<char> = code.chars().collect();
-    let allowed = if relative == "browser/navigation/mod.rs" {
-        assert_eq!(
-            code.matches("pub fn present(").count(),
-            1,
-            "the scan must locate exactly one production present handoff"
-        );
-        let byte_start = code.find("pub fn present(").unwrap();
-        let start = code[..byte_start].chars().count();
-        let body = start
-            + code_chars[start..]
-                .iter()
-                .position(|character| *character == '{')
-                .unwrap();
-        let mut depth = 0;
-        let end = (body..code_chars.len())
-            .find(|index| {
-                match code_chars[*index] {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-                depth == 0
-            })
-            .expect("present body ends");
-        let handoff: String = shipped.chars().skip(body).take(end - body + 1).collect();
-        assert!(
-            handoff.contains("\"Page.bringToFront\""),
-            "the allowed handoff must contain the real fronting command"
-        );
-        Some(start..end + 1)
-    } else {
-        None
-    };
+    let allowed: Vec<_> = HANDOFF
+        .iter()
+        .filter(|(file, _, _)| *file == relative)
+        .map(|(_, signature, markers)| (handoff_range(relative, &code, signature), *markers))
+        .collect();
     let characters: Vec<char> = shipped.chars().collect();
-    let command: Vec<char> = "Page.bringToFront".chars().collect();
-    characters
-        .windows(command.len())
-        .enumerate()
-        .filter(|(index, window)| {
-            *window == command.as_slice()
-                && !allowed
-                    .as_ref()
-                    .is_some_and(|allowed| allowed.contains(index))
-        })
-        .map(|(index, _)| {
-            characters[..index]
+    let mut violations = Vec::new();
+    for &marker in FRONTING {
+        let positions: Vec<_> = occurrences(&shipped, &code, marker).collect();
+        for (area, markers) in &allowed {
+            if markers.contains(&marker) {
+                assert_eq!(
+                    positions
+                        .iter()
+                        .filter(|index| area.contains(index))
+                        .count(),
+                    1,
+                    "expected exactly one {marker} in the designated handoff body in {relative}"
+                );
+            }
+        }
+        for index in positions {
+            if allowed
+                .iter()
+                .any(|(area, markers)| area.contains(&index) && markers.contains(&marker))
+            {
+                continue;
+            }
+            let line = characters[..index]
                 .iter()
                 .filter(|character| **character == '\n')
                 .count()
-                + 1
-        })
-        .collect()
+                + 1;
+            if relative == "budgets.rs"
+                && marker == ACTIVATE_TARGET
+                && lines[line - 1].trim() == "(\"Target.activateTarget\", CDP_STEP_MS, 1),"
+            {
+                continue; // Budget metadata names the step but doesn't dispatch it.
+            }
+            violations.push((line, marker));
+        }
+    }
+    violations.sort_unstable();
+    (allowed.len(), violations)
 }
 
 #[test]
@@ -104,39 +197,68 @@ fn browser_only_present_fronts() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if relative == "browser/navigation/mod.rs" {
-            handoffs += 1;
-        }
         let source = std::fs::read_to_string(file).expect("read browser production source");
+        let (functions, found) = outside_present(&relative, &source);
+        handoffs += functions;
         violations.extend(
-            outside_present(&relative, &source)
+            found
                 .into_iter()
-                .map(|line| format!("{relative}:{line}")),
+                .map(|(line, marker)| format!("{relative}:{line}: {marker}")),
         );
     }
     println!("scanned {scanned} production source files for unauthorized browser fronting");
     assert_eq!(
-        handoffs, 1,
-        "the production present implementation was scanned"
+        handoffs,
+        HANDOFF.len(),
+        "every part of the production present handoff must be scanned"
     );
     assert!(
         violations.is_empty(),
-        "only browser.present may front Chrome; unexpected Page.bringToFront at {violations:?}"
+        "only the present handoff may front Chrome; unexpected fronting at {violations:?}"
     );
 }
 
 #[test]
 fn browser_focus_scanner_sees_planted_fronting() {
-    let source = "pub fn present() { command(\"Page.bringToFront\"); }\nfn type_field() { command(\"Page.bringToFront\"); }\n#[cfg(test)] mod tests { fn fixture() { command(\"Page.bringToFront\"); } }";
+    let source = r#"pub fn present() { activate_page(); }
+pub(crate) fn present_windowed() { command("Browser.setWindowBounds"); activate_page(); }
+fn activate_page() { command("Page.bringToFront"); command("Target.activateTarget"); }
+fn type_field() { command("Page.bringToFront"); }
+#[cfg(test)] mod tests { fn fixture() { command("Page.bringToFront"); } }"#;
     assert_eq!(
-        outside_present("browser/navigation/mod.rs", source),
-        vec![2]
+        outside_present(CDP_PRESENT, source),
+        (3, vec![(4, BRING_TO_FRONT)])
     );
     assert_eq!(
         outside_present(
             "browser/navigation/typing.rs",
             "fn type_field() { command(\"Page.bringToFront\"); }"
         ),
-        vec![1]
+        (0, vec![(1, BRING_TO_FRONT)])
+    );
+}
+
+#[test]
+fn browser_focus_scanner_sees_windows_fronting_outside_the_handoff() {
+    let source = r#"pub(super) fn present_window() {
+    driver.present_windowed();
+    cerebellum_windows::set_foreground_window(1);
+    cerebellum_windows::flash_taskbar_button(1);
+}
+fn observe_window() { cerebellum_windows::set_foreground_window (1); }
+use cerebellum_windows::flash_taskbar_button as renamed_flash;
+fn native() { FlashWindowEx(info); }
+// set_foreground_window is a foreground request.
+#[cfg(test)] fn fixture() { cerebellum_windows::set_foreground_window(1); }"#;
+    assert_eq!(
+        outside_present(WINDOWS_PRESENT, source),
+        (
+            1,
+            vec![
+                (6, SET_FOREGROUND),
+                (7, FLASH_TASKBAR),
+                (8, "FlashWindowEx")
+            ]
+        )
     );
 }
