@@ -239,7 +239,7 @@ async fn inspect_fields(fixture: &mut BrowserFixture, pin: &str, expected: &str)
             "ref": element_ref(&snapshot, "button", "Inspect fixture fields"),
             "snapshot_id": snapshot["snapshot_id"],
             "intent": "read the synthetic fixture's field check",
-            "severity": {"tier":1, "credential":false, "financial":false},
+            "severity": {"tier":2, "credential":false, "financial":false},
         }),
     )
     .await;
