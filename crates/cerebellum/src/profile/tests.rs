@@ -943,6 +943,26 @@ fn contended(resolution: Result<DurableResolution, RegistryError>) -> bool {
     )
 }
 
+#[cfg(unix)]
+#[test]
+fn dropping_the_registry_slot_releases_the_flock_with_an_inherited_descriptor() {
+    let cleanup = CleanupRoot(root());
+    let registry = ProfileRegistry::open(&cleanup.0).unwrap();
+    let slot = registry.acquire_slot_lock().unwrap();
+    // A dup shares the locked open file description, just as a child does
+    // between fork and exec. Keep it open until after the next acquisition.
+    let inherited = slot._kernel_lock.try_clone().unwrap();
+    assert!(contended(registry.resolve_durable("project-2")));
+
+    drop(slot);
+    assert!(!cleanup.0.join(DURABLE_LOCK_FILE).exists());
+    assert_eq!(
+        registry.resolve_durable("project-2").unwrap(),
+        DurableResolution::AffirmativeAbsence
+    );
+    drop(inherited);
+}
+
 /// A holder killed while it holds the registry slot must not lock every later
 /// open out of the managed root, while a live holder still excludes others.
 #[test]

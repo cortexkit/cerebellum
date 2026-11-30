@@ -78,3 +78,12 @@ async fn late_fronting_journal_failures_are_on_the_health_reply() {
         json!(computer_capability::late_fronting_journal_failures())
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn profile_registry_unlock_failures_are_on_the_health_reply() {
+    assert_eq!(
+        health_metrics().await["profileRegistryUnlockFailures"],
+        json!(crate::profile::registry_unlock_failures())
+    );
+}
