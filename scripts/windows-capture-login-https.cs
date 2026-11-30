@@ -12,6 +12,59 @@ public static class CaptureLoginHttpsFixture
 {
     private const string Cookie = "ck_fixture=synthetic-capture-login";
 
+    private const string FillPage = @"<!doctype html>
+<form id=decoy>
+  <label>Outer username <input type=email autocomplete=username></label>
+  <label>Outer password <input type=password autocomplete=current-password></label>
+</form>
+<button type=button id=inspect>Inspect fixture fields</button>
+<p id=report>Fixture fields not checked</p>
+<iframe id=owner title='Sign-in owner' src=/fill-owner></iframe>
+<script>
+  let outerChanges = 0;
+  document.querySelector('#decoy').addEventListener('input', () => outerChanges++);
+  document.querySelector('#inspect').addEventListener('click', () =>
+    document.querySelector('#owner').contentWindow.reportFillState(outerChanges));
+</script>";
+
+    private const string FillOwnerPage = @"<!doctype html>
+<form>
+  <label>Owner username <input id=user type=email autocomplete=username></label>
+  <label>Owner password <input id=pass type=password autocomplete=current-password></label>
+  <label>Other password <input id=other type=password autocomplete=new-password></label>
+</form>
+<p id=echo></p>
+<script>
+  const user = document.querySelector('#user');
+  const pass = document.querySelector('#pass');
+  const other = document.querySelector('#other');
+  const echo = document.querySelector('#echo');
+  const report = parent.document.querySelector('#report');
+  const changes = [];
+  let checks = 0;
+  document.addEventListener('input', event => changes.push(event.target.id));
+  window.reportFillState = async outerChanges => {
+    const check = ++checks;
+    const outerEmpty = Array.from(parent.document.querySelectorAll('#decoy input')).every(input => !input.value);
+    if (!user.value && !pass.value && !other.value && outerEmpty && !outerChanges && !changes.length) {
+      report.textContent = 'Fixture fields empty ' + check;
+      return;
+    }
+    report.textContent = 'Fixture unexpected input ' + check;
+    if (!pass.value) return;
+    // A page can copy a filled value into readable text. Snapshotting this
+    // echo exercises the protection without putting the expected value in HTML.
+    echo.textContent = 'Fixture echo: ' + pass.value;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pass.value));
+    const hash = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+    if (hash === '7331200ee0ee55546b0fa0fb223f3fcc76801b369939d6caf6afce0b9d58a586' &&
+        user.value === 'windows-fixture@example.test' && !other.value && outerEmpty &&
+        !outerChanges && changes.join(',') === 'user,pass') {
+      report.textContent = 'Fixture owner fields only ' + check;
+    }
+  };
+</script>";
+
     public static void Run(X509Certificate2 certificate, string ready, string signIn)
     {
         var listener = new TcpListener(IPAddress.Loopback, 443);
@@ -74,6 +127,10 @@ public static class CaptureLoginHttpsFixture
                             status = signedIn ? "200 OK" : "401 Unauthorized";
                             body = signedIn ? "<!doctype html><p>Fixture session verified</p>" : "Sign in first";
                         }
+                        else if (request.StartsWith("GET /fill ", StringComparison.Ordinal))
+                            body = FillPage;
+                        else if (request.StartsWith("GET /fill-owner ", StringComparison.Ordinal))
+                            body = FillOwnerPage;
                         else status = "404 Not Found";
                         byte[] content = Encoding.UTF8.GetBytes(body);
                         byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status +

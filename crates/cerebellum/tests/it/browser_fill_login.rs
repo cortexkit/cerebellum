@@ -2756,12 +2756,7 @@ async fn test_planes_do_not_serve_fill_login() {
     .await
     .unwrap();
     let refused: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
-    let expected = if cfg!(all(windows, feature = "windows-browser-release")) {
-        "browser_action_not_supported"
-    } else {
-        "capability_not_admitted"
-    };
-    assert_eq!(refused["code"], expected, "{refused}");
+    assert_eq!(refused["code"], "capability_not_admitted", "{refused}");
 }
 
 /// `browser_use` with `action: "fill_login"` is served by `browser.fill_login`:
