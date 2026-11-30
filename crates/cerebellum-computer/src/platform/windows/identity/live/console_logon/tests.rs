@@ -37,19 +37,6 @@ fn windows_console_logon_refuses_mismatched_token_facts() {
     let mut subject = witness.clone();
     subject.groups.reverse();
     assert!(require_logon(&[1], 4, &subject, &witness, &[4]).is_ok());
-    subject.groups[0].1 = SE_GROUP_USE_FOR_DENY_ONLY;
-    assert!(
-        require_logon(&[1], 4, &subject, &witness, &[4]).is_err(),
-        "console proof accepted: deny-only evaluated Administrators against enabled witness"
-    );
-    assert!(require_logon(&[1], 4, &witness, &subject, &[4]).is_ok());
-    assert!(require_logon(&[1], 4, &subject, &subject, &[4]).is_ok());
-    let mut disabled = witness.clone();
-    disabled.groups[2].1 = 0;
-    assert!(
-        require_logon(&[1], 4, &disabled, &subject, &[4]).is_err(),
-        "console proof accepted: disabled evaluated Administrators against deny-only witness"
-    );
 
     type Mutate = fn(&mut DesktopTokenFacts, &mut DesktopTokenFacts);
     let cases: &[(&str, Mutate)] = &[
@@ -104,6 +91,25 @@ fn windows_console_logon_refuses_mismatched_token_facts() {
             "console proof accepted: {name}"
         );
     }
+}
+
+#[test]
+fn windows_console_logon_only_accepts_administrators_filter_toward_witness() {
+    let enabled = token_facts();
+    let mut deny_only = enabled.clone();
+    deny_only.groups[2].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+    assert!(require_logon(&[1], 4, &enabled, &deny_only, &[4]).is_ok());
+    assert!(require_logon(&[1], 4, &deny_only, &deny_only, &[4]).is_ok());
+    assert!(
+        require_logon(&[1], 4, &deny_only, &enabled, &[4]).is_err(),
+        "console proof accepted: deny-only evaluated Administrators against enabled witness"
+    );
+    let mut disabled = enabled;
+    disabled.groups[2].1 = 0;
+    assert!(
+        require_logon(&[1], 4, &disabled, &deny_only, &[4]).is_err(),
+        "console proof accepted: disabled evaluated Administrators against deny-only witness"
+    );
 }
 
 #[test]

@@ -56,6 +56,7 @@ unbound signer_facts::catalog_bytes::tests::windows_hybrid_catalog_refuses_short
 unbound writability::tests::windows_namespace_reads_a_native_resource_attribute_and_withholds
 unbound writability::tests::windows_namespace_withholds_when_security_information_is_unreadable
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_refuses_mismatched_token_facts
+unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_only_accepts_administrators_filter_toward_witness
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_requires_the_input_desktops_system_explorer
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_refuses_a_changed_generation_after_access_check
 unbound platform::windows::identity::live::console_logon::tests::windows_console_logon_measures_the_native_runner_subject
