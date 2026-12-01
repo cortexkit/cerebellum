@@ -32,6 +32,8 @@ impl VerificationWorkers {
         std::thread::Builder::new()
             .name("user-browser-verification".into())
             .spawn(move || {
+                #[cfg(windows)]
+                cerebellum_windows::restrict_current_thread();
                 let outcome = check();
                 // If admission timed out, sending drops the evidence and permit
                 // here. No worker can continue an abandoned handshake.

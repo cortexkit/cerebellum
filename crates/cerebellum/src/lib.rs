@@ -164,6 +164,7 @@ mod terminal_arbiter;
 mod test_browser;
 #[cfg(test)]
 mod test_support;
+mod thread_entry;
 mod tool_display;
 mod tool_provider;
 mod tool_result;

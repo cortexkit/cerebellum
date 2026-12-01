@@ -812,7 +812,10 @@ mod platform {
         // pointer crosses the apartment boundary.
         std::thread::Builder::new()
             .name("cerebellum-uia-reader".to_owned())
-            .spawn(move || read_on_mta(pid, bounds))
+            .spawn(move || {
+                crate::restrict_current_thread();
+                read_on_mta(pid, bounds)
+            })
             .map_err(|_| AccessibilityReadFailure::PlatformReadFailed)?
             .join()
             .map_err(|_| AccessibilityReadFailure::PlatformReadFailed)?
@@ -831,7 +834,10 @@ mod platform {
             .name("cerebellum-uia-invoker".to_owned())
             .spawn({
                 let element_name = element_name.clone();
-                move || invoke_on_mta(pid, &element_name, bounds)
+                move || {
+                    crate::restrict_current_thread();
+                    invoke_on_mta(pid, &element_name, bounds)
+                }
             })
             .map_err(|_| {
                 AccessibilityInvokeError::Invocation(AccessibilityReadFailure::PlatformReadFailed)

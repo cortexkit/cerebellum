@@ -101,10 +101,10 @@ impl ConnectionWorker {
             Ok(None) => return Err(StartFailure::Unsupported(process)),
             Err(_) => return Err(StartFailure::Unavailable(process)),
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-        {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        #[cfg(windows)]
+        runtime.on_thread_start(cerebellum_windows::restrict_current_thread);
+        let runtime = match runtime.enable_io().build() {
             Ok(runtime) => runtime,
             Err(_) => return Err(StartFailure::Unavailable(process)),
         };
@@ -156,6 +156,8 @@ impl ConnectionWorker {
         let thread = std::thread::Builder::new()
             .name("browser-connection".into())
             .spawn(move || {
+                #[cfg(windows)]
+                cerebellum_windows::restrict_current_thread();
                 let mut process = take.lock().unwrap().take().unwrap();
                 // Mark failure before the process destructor can wait on a child.
                 let _exit = OwnerExit(weak.clone());

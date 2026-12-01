@@ -250,6 +250,42 @@ fn windows_browser_real_production_entry_restricts_dup_handle() {
         .expect("CI must supply the built production ck-cerebellum");
     let readings = run_medium_helper(Request::Production(exe.into())).unwrap();
     report_targets(&readings.targets);
+    assert_production_thread_access(&readings.targets);
+}
+
+fn assert_production_thread_access(targets: &[TargetAccess]) {
+    // At HELLO only the module entry thread and its Tokio pool have started;
+    // the fixture withholds the reply that lets the browser service start.
+    for description in ["main", "tokio-rt-worker"] {
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.description.as_deref() == Some(description)),
+            "no cerebellum {description} thread in the production snapshot"
+        );
+    }
+    let failures: Vec<_> = targets
+        .iter()
+        .filter(|target| {
+            matches!(
+                target.description.as_deref(),
+                Some("main" | "tokio-rt-worker")
+            )
+        })
+        .flat_map(|target| {
+            target
+                .opens
+                .iter()
+                .filter(|(_, reading)| reading != "AccessDenied")
+                .map(move |(name, reading)| {
+                    format!(
+                        "OpenThread({}, {name}) for {:?}: expected access denied, got {reading}",
+                        target.id, target.description
+                    )
+                })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 fn run_medium_helper(request: Request) -> ProbeReply {
@@ -378,21 +414,22 @@ fn check_target_access(pid: u32, primary_tid: Option<u32>) -> Result<Vec<TargetA
     }
     for tid in tids {
         let primary = Some(tid) == primary_tid;
-        let object = match (chrome, primary) {
-            (true, true) => "Chrome primary OpenThread",
-            (true, false) => "Chrome later root OpenThread",
-            (false, _) => "cerebellum OpenThread",
-        };
         let query = open_thread_with_access(tid, THREAD_QUERY_LIMITED_INFORMATION);
         if primary && query.is_err() {
             return Err(format!(
-                "{object}({tid}, THREAD_QUERY_LIMITED_INFORMATION): {query:?}"
+                "Chrome primary OpenThread({tid}, THREAD_QUERY_LIMITED_INFORMATION): {query:?}"
             ));
         }
         let description = query
             .as_ref()
             .ok()
             .and_then(|handle| thread_description(handle).ok());
+        let object = match (chrome, primary, description.as_deref()) {
+            (true, true, _) => "Chrome primary OpenThread",
+            (true, false, _) => "Chrome later root OpenThread",
+            (false, _, Some("main" | "tokio-rt-worker")) => "cerebellum OpenThread",
+            (false, _, _) => "cerebellum library/OS or unattributed OpenThread",
+        };
         let mut opens = Vec::new();
         for (name, mask) in THREAD_PROBE_RIGHTS {
             let result = open_thread_with_access(tid, mask);

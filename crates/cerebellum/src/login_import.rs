@@ -902,6 +902,8 @@ fn sqlite(
     // Drain concurrently so a full pipe cannot stop SQLite from exiting.
     // Dropping this thread's handle on timeout does not wait for a blocked read.
     let reader = std::thread::spawn(move || {
+        #[cfg(windows)]
+        cerebellum_windows::restrict_current_thread();
         let mut output = Vec::new();
         stdout.read_to_end(&mut output)?;
         Ok::<_, io::Error>(output)
