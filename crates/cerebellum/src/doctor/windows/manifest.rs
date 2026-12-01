@@ -6,7 +6,7 @@ use cortexkit_doctor::{Finding, Fix, Severity};
 pub(super) const INSTALL_WRITABLE: Definition = Definition {
     id: "browser.install_writable",
     severity: Severity::Warning,
-    summary: "Chrome is installed in a folder that programs running as you can change, so the Chrome your agents use can't be checked for tampering.",
+    summary: "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not.",
 };
 pub(super) const INSTALL_UNKNOWN: Definition = Definition {
     id: "browser.install_writability_unknown",
@@ -20,7 +20,7 @@ pub(super) const MACHINE_INSTALL_BYPASSED: Definition = Definition {
     severity: Severity::Warning,
     summary: MACHINE_INSTALL_BYPASSED_SUMMARY,
 };
-pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "Your agents use a different Chrome from the one installed for everyone on this computer, so they don't get that install's protection against tampering.";
+pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.";
 pub(super) const TEARDOWN_PENDING: Definition = Definition {
     id: "browser.teardown_pending",
     severity: Severity::Warning,

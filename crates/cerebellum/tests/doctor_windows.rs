@@ -28,7 +28,7 @@ const PRODUCER_ROOT: &str = "CK_TEST_WINDOWS_DOCTOR_PRODUCER_ROOT";
 type ExpectedFinding = (&'static str, &'static str);
 const WRITABLE: ExpectedFinding = (
     "browser.install_writable",
-    "Chrome is installed in a folder that programs running as you can change, so the Chrome your agents use can't be checked for tampering.",
+    "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not.",
 );
 const UNKNOWN: ExpectedFinding = (
     "browser.install_writability_unknown",
@@ -36,7 +36,7 @@ const UNKNOWN: ExpectedFinding = (
 );
 const BYPASSED: ExpectedFinding = (
     "browser.machine_install_bypassed",
-    "Your agents use a different Chrome from the one installed for everyone on this computer, so they don't get that install's protection against tampering.",
+    "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.",
 );
 const PENDING: ExpectedFinding = (
     "browser.teardown_pending",

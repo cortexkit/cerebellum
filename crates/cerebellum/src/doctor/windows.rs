@@ -166,7 +166,25 @@ fn bypassed_machine_install_is_a_warning_with_the_reviewed_summary() {
     assert_eq!(finding.severity(), cortexkit_doctor::Severity::Warning);
     assert_eq!(
         finding.summary(),
+        "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
+    );
+    assert_eq!(
+        finding.summary(),
         manifest::MACHINE_INSTALL_BYPASSED_SUMMARY
+    );
+    assert!(finding.evidence().is_empty());
+    assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
+}
+
+#[cfg(test)]
+#[test]
+fn writable_install_is_a_warning_with_the_reviewed_summary() {
+    let finding = manifest::INSTALL_WRITABLE.finding();
+    assert_eq!(finding.id().as_str(), "browser.install_writable");
+    assert_eq!(finding.severity(), cortexkit_doctor::Severity::Warning);
+    assert_eq!(
+        finding.summary(),
+        "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
     );
     assert!(finding.evidence().is_empty());
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);

@@ -44,16 +44,23 @@ fn require_session<DirectoryId: Eq>(
     }
 }
 
+/// Agent-facing remedies for a refused launch session. Both causes share the
+/// `windows_session_unavailable` reason; only the remedy names what to do.
+const INACTIVE_SESSION_REMEDY: &str = "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.";
+const LOCAL_APP_DATA_UNUSABLE_REMEDY: &str = "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit.";
+
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 impl WindowsSessionUnavailable {
     fn refusal(self) -> serde_json::Value {
-        match self {
-            Self::InactiveSession | Self::LocalAppDataUnusable => serde_json::json!({
-                "outcome": "launch_refused",
-                "reason_code": "windows_session_unavailable",
-                "remedy": "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.",
-            }),
-        }
+        let remedy = match self {
+            Self::InactiveSession => INACTIVE_SESSION_REMEDY,
+            Self::LocalAppDataUnusable => LOCAL_APP_DATA_UNUSABLE_REMEDY,
+        };
+        serde_json::json!({
+            "outcome": "launch_refused",
+            "reason_code": "windows_session_unavailable",
+            "remedy": remedy,
+        })
     }
 }
 
@@ -326,6 +333,38 @@ mod tests {
             ..signed_in()
         };
         assert_eq!(require_session(facts), Ok(()));
+    }
+
+    #[test]
+    fn session_refusal_remedies_carry_the_reviewed_texts() {
+        assert_eq!(
+            INACTIVE_SESSION_REMEDY,
+            "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session."
+        );
+        assert_eq!(
+            LOCAL_APP_DATA_UNUSABLE_REMEDY,
+            "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit."
+        );
+    }
+
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    #[test]
+    fn each_session_cause_refuses_with_its_own_remedy() {
+        for (cause, remedy) in [
+            (
+                WindowsSessionUnavailable::InactiveSession,
+                INACTIVE_SESSION_REMEDY,
+            ),
+            (
+                WindowsSessionUnavailable::LocalAppDataUnusable,
+                LOCAL_APP_DATA_UNUSABLE_REMEDY,
+            ),
+        ] {
+            let refusal = cause.refusal();
+            assert_eq!(refusal["outcome"], "launch_refused");
+            assert_eq!(refusal["reason_code"], "windows_session_unavailable");
+            assert_eq!(refusal["remedy"], remedy);
+        }
     }
 
     #[cfg(all(windows, windows_agent_browser_reviewed))]

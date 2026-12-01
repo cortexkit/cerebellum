@@ -127,7 +127,7 @@ async fn capture_reply(planes: &Planes) -> Value {
     .await
 }
 
-async fn refuses_before_capture_effects(active: bool) {
+async fn refuses_before_capture_effects(active: bool, expected_remedy: &str) {
     let home = TestHome::new();
     let mut config = Planes::short_test_browser_config();
     config.executable_path = Some(home.0.join("not-chrome.exe"));
@@ -142,10 +142,7 @@ async fn refuses_before_capture_effects(active: bool) {
     let reply = capture_reply(&planes).await;
     assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
     assert_eq!(reply["reason"], "windows_session_unavailable", "{reply}");
-    assert_eq!(
-        reply["remedy"],
-        "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session."
-    );
+    assert_eq!(reply["remedy"], expected_remedy, "{reply}");
     assert!(
         !root.exists(),
         "the preflight must precede profile placement"
@@ -156,10 +153,10 @@ async fn refuses_before_capture_effects(active: bool) {
 
 #[tokio::test]
 async fn windows_capture_refuses_inactive_session_before_effects() {
-    refuses_before_capture_effects(false).await;
+    refuses_before_capture_effects(false, "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.").await;
 }
 
 #[tokio::test]
 async fn windows_capture_refuses_unusable_local_app_data_before_effects() {
-    refuses_before_capture_effects(true).await;
+    refuses_before_capture_effects(true, "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit.").await;
 }
