@@ -56,8 +56,16 @@ pub(super) fn drain_job(process: &DevToolsProcess) -> Result<(), PlatformLaunchE
     let policy = DrainPolicy::current();
     let deadline = Instant::now() + policy.budget;
     // Even if termination lost a race with exit, accounting must prove zero.
-    let _ = process.terminate(1);
+    terminate_job(process);
     prove_zero_active(process, deadline, policy)
+}
+
+fn terminate_job(process: &DevToolsProcess) {
+    let _result = process.terminate(1);
+    #[cfg(test)]
+    if let Err(error) = _result {
+        super::real_browser_tests::report_failure("TerminateJobObject", error);
+    }
 }
 
 fn prove_zero_active(
@@ -65,22 +73,45 @@ fn prove_zero_active(
     deadline: Instant,
     _policy: DrainPolicy,
 ) -> Result<(), PlatformLaunchError> {
-    wait_for_zero(
+    #[cfg(test)]
+    let mut reported_accounting_error = false;
+    #[cfg(test)]
+    let mut reported_completion_error = false;
+    let result = wait_for_zero(
         deadline,
         || {
             #[cfg(test)]
             if _policy.suppress_accounting {
                 return None;
             }
-            process.active_processes().ok()
+            let active = process.active_processes();
+            #[cfg(test)]
+            if let Err(error) = &active {
+                if !std::mem::replace(&mut reported_accounting_error, true) {
+                    super::real_browser_tests::report_failure(
+                        "QueryInformationJobObject active count",
+                        error,
+                    );
+                }
+            }
+            active.ok()
         },
         |timeout| {
-            matches!(
-                process.wait_for_job_zero_notification(wait_ms(timeout)),
-                Ok(true)
-            )
+            let notification = process.wait_for_job_zero_notification(wait_ms(timeout));
+            #[cfg(test)]
+            if let Err(error) = &notification {
+                if !std::mem::replace(&mut reported_completion_error, true) {
+                    super::real_browser_tests::report_failure("job completion-port wait", error);
+                }
+            }
+            matches!(notification, Ok(true))
         },
-    )
+    );
+    #[cfg(test)]
+    if result.is_err() {
+        super::real_browser_tests::report_failure("job drain unproven", process.active_processes());
+    }
+    result
 }
 
 fn wait_for_zero(
@@ -213,6 +244,11 @@ struct JobShutdownKiller(Arc<DevToolsProcess>);
 
 impl BrowserKiller for JobShutdownKiller {
     fn kill_exact_generation(&self) -> KillOutcome {
+        #[cfg(test)]
+        super::real_browser_tests::report_failure(
+            "root at shutdown backstop before job termination (None means still running)",
+            (self.0.pid(), self.0.wait(0), self.0.active_processes()),
+        );
         // The retained job handle names only the process family we created.
         // Never signal by PID and never use the CDP owner to terminate the job.
         match drain_job(&self.0) {
@@ -268,9 +304,12 @@ impl OwnedBrowserProcess for LiveProcess {
         grace: Duration,
     ) -> Result<Duration, ProcessControlFailure> {
         let deadline = self.teardown_deadline().min(Instant::now() + grace);
-        self.driver
-            .request_browser_close(deadline)
-            .map_err(|_| ProcessControlFailure::new(ProcessControlStep::GracefulCloseRequest))?;
+        let close = self.driver.request_browser_close(deadline);
+        #[cfg(test)]
+        if let Err(error) = &close {
+            super::real_browser_tests::report_failure("Browser.close request", error);
+        }
+        close.map_err(|_| ProcessControlFailure::new(ProcessControlStep::GracefulCloseRequest))?;
         #[cfg(test)]
         self.trace.mark("Browser.close");
         Ok(deadline.saturating_duration_since(Instant::now()))
@@ -278,13 +317,16 @@ impl OwnedBrowserProcess for LiveProcess {
 
     fn wait_for_exit(&mut self, grace: Duration) -> Result<bool, ProcessControlFailure> {
         let deadline = self.teardown_deadline().min(Instant::now() + grace);
-        let result = self
+        let wait = self
             .process
-            .wait(wait_ms(deadline.saturating_duration_since(Instant::now())))
-            .map(|code| code.is_some())
-            .map_err(|error| {
-                ProcessControlFailure::from_io(ProcessControlStep::WaitForExit, &error)
-            });
+            .wait(wait_ms(deadline.saturating_duration_since(Instant::now())));
+        #[cfg(test)]
+        if let Err(error) = &wait {
+            super::real_browser_tests::report_failure("root process wait", error);
+        }
+        let result = wait.map(|code| code.is_some()).map_err(|error| {
+            ProcessControlFailure::from_io(ProcessControlStep::WaitForExit, &error)
+        });
         #[cfg(test)]
         self.trace.mark("root wait");
         result
@@ -295,7 +337,7 @@ impl OwnedBrowserProcess for LiveProcess {
         self.terminate_requested = true;
         // A TerminateJobObject error can race with normal exit. The accounting
         // read in wait_until_reaped decides whether cleanup can proceed.
-        let _ = self.process.terminate(1);
+        terminate_job(&self.process);
         #[cfg(test)]
         self.trace.mark("job terminate");
         Ok(())

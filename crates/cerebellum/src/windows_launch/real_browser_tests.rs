@@ -80,6 +80,11 @@ pub(crate) fn observe_live_process(process: &Arc<DevToolsProcess>) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn report_failure(step: &str, detail: impl std::fmt::Debug) {
+    eprintln!("Windows browser diagnostics: {step}: {detail:?}");
+}
+
 struct TestHome(PathBuf);
 
 impl TestHome {
@@ -248,10 +253,22 @@ impl BrowserFixture {
             .expect("the request has a terminal reply");
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.header.ty, FrameType::Response, "{action}: {body}");
-        body.get("structuredContent")
+        let result = body
+            .get("structuredContent")
             .filter(|value| value.is_object())
             .cloned()
-            .unwrap_or(body)
+            .unwrap_or(body);
+        if result["outcome"] == "no_session" && self.trace.events.lock().unwrap().contains(&"ready")
+        {
+            report_failure(action, format_args!("{}", self.failure_report(&result)));
+        }
+        result
+    }
+
+    fn failure_report(&self, reply: &Value) -> String {
+        let log = self.trace.startup.report(reply);
+        let events = self.trace.events.lock().unwrap();
+        format!("{log}\nlaunch and teardown events: {events:?}")
     }
 
     fn intent(&self, sequence: u64, state: LifecycleState) -> AuthorizedLaunchIntent {
@@ -295,7 +312,12 @@ impl BrowserFixture {
         let reply = self
             .call("close", json!({"browser_session_id":session}))
             .await;
-        assert_eq!(reply["outcome"], "closed", "{reply}");
+        assert_eq!(
+            reply["outcome"],
+            "closed",
+            "{}",
+            self.failure_report(&reply)
+        );
         let record = open_journal(&self.home.0).read_attempt(sequence).unwrap();
         assert_eq!(record.terminal_kind, Some(TerminalKind::FinalizedCommitted));
         let events = self.trace.events.lock().unwrap();

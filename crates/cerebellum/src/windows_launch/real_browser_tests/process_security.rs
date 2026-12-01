@@ -234,6 +234,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
 
     let pipe = RegistrationPipe::new()?;
     let binary = stage_production_binary(exe)?;
+    let stderr = home.join("module-stderr.txt");
     let mut command = Command::new(&binary);
     command
         .env(REGISTRATION_PIPE_ENV, pipe.name())
@@ -246,8 +247,8 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let module = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
+        .stderr(fs::File::create(&stderr)?);
+    let mut module = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
     // Connecting proves main passed its first operation. By withholding the
     // registration acknowledgement we keep it waiting before browser startup.
     let _registration = pipe.accept(module.0.id(), Instant::now() + Duration::from_secs(15))?;
@@ -275,7 +276,13 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
                     "sibling access probe exited: {status}"
                 )));
             }
-            return read_response(&sibling_home).map_err(io::Error::other);
+            return read_response(&sibling_home).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}; module exit: {:?}; module stderr: {}",
+                    module.0.try_wait(),
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                ))
+            });
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other("sibling access probe timed out"));
