@@ -47,7 +47,7 @@ const ENTRY_LIMIT: usize = 4096;
 
 #[cfg(any(test, feature = "spawn-test-fixtures"))]
 mod acl_fixture;
-mod desktop_subject;
+pub(crate) mod desktop_subject;
 #[cfg(feature = "spawn-test-fixtures")]
 pub use acl_fixture::InstallFixtureAcl;
 pub use desktop_subject::{

@@ -519,8 +519,8 @@ async fn send_principal_denied(
 ///   `windows_launch::writability::insert_health_metrics`):
 ///   `browserInstallWritableLaunches`, `browserInstallWritabilityUnknownLaunches`
 ///   and `browserMachineInstallBypassedLaunches`;
-/// - on Windows, `threadAclRestrictionFailures`, how many module thread DACL
-///   updates failed since startup;
+/// - on Windows, `threadAclRestrictionFailures`, how many thread ACL hooks
+///   failed since startup; threads that never run the hook are not counted;
 /// - `browserTeardownUnseenJobProcesses`, the Windows count of processes admitted
 ///   during completed browser teardowns but never retained for an exit wait;
 /// - `pictureReadsPastLifetime`, fronted picture reads that outlived their

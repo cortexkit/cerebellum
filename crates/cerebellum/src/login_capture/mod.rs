@@ -643,11 +643,31 @@ pub struct CaptureLaunchRefusal {
 }
 
 /// Launches a capture browser into a proven placement.
+#[cfg_attr(
+    all(windows, windows_agent_browser_reviewed),
+    doc = r#"
+On Windows a launcher must also implement the session preflight.
+
+```compile_fail
+# use cerebellum::login_capture::{CaptureBrowser, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement};
+# use cerebellum_core::identity::AcceptedBindFacts;
+struct MissingPreflight;
+impl CaptureLauncher for MissingPreflight {
+    fn launch_capture(
+        &self,
+        _: &AcceptedBindFacts,
+        _: &str,
+        _: &CapturePlacement,
+    ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
+        unreachable!()
+    }
+}
+```
+"#
+)]
 pub trait CaptureLauncher: Send + Sync {
     #[cfg(all(windows, windows_agent_browser_reviewed))]
-    fn preflight_capture(&self) -> Result<(), Value> {
-        Ok(())
-    }
+    fn preflight_capture(&self) -> Result<(), Value>;
 
     fn launch_capture(
         &self,
@@ -1444,21 +1464,25 @@ impl CaptureModule {
             return record.with_deletion(disposal.deleted).refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
         let launched = tokio::task::spawn_blocking(move || {
-            launcher.launch_capture(
-                &accepted,
-                &format!("capture-{capture_id}"),
-                &launch_placement,
-            )
+            // The Windows session can change while the person answers the card.
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
+            launcher.preflight_capture()?;
+            launcher
+                .launch_capture(
+                    &accepted,
+                    &format!("capture-{capture_id}"),
+                    &launch_placement,
+                )
+                .map_err(|refusal| json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}))
         })
         .await;
         let browser = match launched {
             Ok(Ok(browser)) => browser,
             Ok(Err(refusal)) => {
                 let disposal = self.dispose(None, &placement).await;
-                return record.with_deletion(disposal.deleted).refused(
-                    "capture_launch_failed",
-                    json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}),
-                );
+                return record
+                    .with_deletion(disposal.deleted)
+                    .refused("capture_launch_failed", refusal);
             }
             Err(_) => {
                 let disposal = self.dispose(None, &placement).await;

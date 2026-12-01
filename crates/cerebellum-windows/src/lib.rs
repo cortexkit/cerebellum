@@ -172,7 +172,8 @@ pub use token_facts::current_process_token_owner_sid;
 #[cfg(target_os = "windows")]
 pub use token_facts::{
     current_process_token_elevation_type, current_process_token_facts,
-    current_process_token_user_sid, TokenElevationType, TokenFacts,
+    current_process_token_facts_with_privileges, current_process_token_user_sid,
+    TokenElevationType, TokenFacts,
 };
 #[cfg(windows)]
 pub use window_identity_facts::{

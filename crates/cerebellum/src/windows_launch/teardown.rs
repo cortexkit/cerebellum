@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerebellum_windows::spawn::{DevToolsProcess, JobProcessCounts};
@@ -72,36 +72,39 @@ type ObservedMembers = MemberTracker<Arc<RetainedProcessHandle>>;
 
 #[derive(Default)]
 struct JobDrain {
-    tracker: OnceLock<io::Result<Mutex<ObservedMembers>>>,
+    tracker: Mutex<Option<ObservedMembers>>,
     accounting_reported: OnceLock<()>,
 }
 
 impl JobDrain {
-    fn tracker(
+    fn with_tracker<T>(
         &self,
         process: &DevToolsProcess,
         deadline: Instant,
-    ) -> io::Result<MutexGuard<'_, ObservedMembers>> {
-        // The connection owner and shutdown backstop may both initiate exit.
-        // Keep the first accounting read; a later baseline could hide an admission.
-        self.tracker
-            .get_or_init(|| {
-                check_deadline(deadline)?;
-                let entry = process.job_process_counts()?;
-                Ok(Mutex::new(MemberTracker::at_entry(
-                    entry.total,
-                    entry.active,
-                )))
-            })
-            .as_ref()
-            .map_err(|error| io::Error::other(format!("job entry accounting: {error}")))?
+        use_tracker: impl FnOnce(&mut ObservedMembers) -> io::Result<T>,
+    ) -> io::Result<T> {
+        check_deadline(deadline)?;
+        let mut slot = self
+            .tracker
             .lock()
-            .map_err(|_| io::Error::other("job member tracker poisoned"))
+            .map_err(|_| io::Error::other("job member tracker poisoned"))?;
+        check_deadline(deadline)?;
+        // The connection owner and the shutdown backstop share the first
+        // successful entry count. Failed samples must leave room for a retry.
+        let tracker = match slot.as_mut() {
+            Some(tracker) => tracker,
+            None => {
+                let entry = process.job_process_counts()?;
+                slot.insert(MemberTracker::at_entry(entry.total, entry.active))
+            }
+        };
+        use_tracker(tracker)
     }
 
     fn sample(&self, process: &DevToolsProcess, deadline: Instant) -> io::Result<JobProcessCounts> {
-        let mut tracker = self.tracker(process, deadline)?;
-        Self::sample_members(process, deadline, &mut tracker)
+        self.with_tracker(process, deadline, |tracker| {
+            Self::sample_members(process, deadline, tracker)
+        })
     }
 
     fn sample_members(
@@ -176,7 +179,7 @@ impl JobDrain {
     }
 
     fn finish_pass(&self, process: &DevToolsProcess, deadline: Instant) -> io::Result<bool> {
-        let members = self.tracker(process, deadline)?.snapshot();
+        let members = self.with_tracker(process, deadline, |tracker| Ok(tracker.snapshot()))?;
         // Drop the tracker lock before waiting. The backstop and owner can
         // continue sampling while another caller waits for exit signals.
         let wait =
@@ -186,12 +189,11 @@ impl JobDrain {
             wait_for_member(process.process(), deadline, wait)?;
         }
         members.prove_exit_after_zero(deadline, |handle, timeout| wait(handle, timeout))?;
-        let accounting = {
-            let mut tracker = self.tracker(process, deadline)?;
-            let counts = Self::sample_members(process, deadline, &mut tracker)?;
+        let accounting = self.with_tracker(process, deadline, |tracker| {
+            let counts = Self::sample_members(process, deadline, tracker)?;
             check_deadline(deadline)?;
-            tracker.completion_after_wait(counts.active, &members)
-        };
+            Ok(tracker.completion_after_wait(counts.active, &members))
+        })?;
         let Some(accounting) = accounting else {
             return Ok(false);
         };
@@ -548,6 +550,15 @@ pub(super) mod test_hooks {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(in crate::windows_launch) fn drain_after_expired_sample(
+        process: &DevToolsProcess,
+    ) -> Result<(), PlatformLaunchError> {
+        let drain = JobDrain::default();
+        assert!(drain.sample(process, Instant::now()).is_err());
+        drain.terminate_and_wait(process)
+    }
 
     type Trace = Arc<Mutex<Vec<&'static str>>>;
 

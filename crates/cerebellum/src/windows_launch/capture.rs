@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -44,19 +43,6 @@ use super::{
 };
 
 const CONTEXT: &str = "browser.capture_login";
-
-pub(super) fn root_from_environment(source: &[(OsString, OsString)]) -> Option<PathBuf> {
-    let mut entries = source.iter().filter(|(name, _)| {
-        name.to_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("LOCALAPPDATA"))
-    });
-    let (_, appdata) = entries.next()?;
-    let path = Path::new(appdata);
-    (entries.next().is_none() && path.is_absolute()).then(|| {
-        path.join("Temp")
-            .join(crate::login_capture::CAPTURE_ROOT_NAME)
-    })
-}
 
 pub(crate) fn capture_env(deadline_ms: u64, root: Option<PathBuf>) -> CaptureEnv {
     let mut env = CaptureEnv::production_with_root(deadline_ms, root);
@@ -497,21 +483,6 @@ impl Drop for WindowsCaptureBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn windows_capture_temp_root_refuses_missing_relative_or_ambiguous_localappdata() {
-        assert!(root_from_environment(&[]).is_none());
-        assert!(root_from_environment(&[("LOCALAPPDATA".into(), "relative".into())]).is_none());
-        assert!(root_from_environment(&[
-            ("LOCALAPPDATA".into(), r"C:\one".into()),
-            ("localappdata".into(), r"C:\two".into()),
-        ])
-        .is_none());
-        assert_eq!(
-            root_from_environment(&[("localappdata".into(), r"C:\one".into())]).unwrap(),
-            PathBuf::from(r"C:\one\Temp\ck-cerebellum-capture")
-        );
-    }
 
     #[test]
     fn windows_capture_temp_root_refuses_inherited_acl_and_reparse_parent() {
