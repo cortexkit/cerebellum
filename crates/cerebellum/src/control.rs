@@ -519,8 +519,6 @@ async fn send_principal_denied(
 ///   `windows_launch::writability::insert_health_metrics`):
 ///   `browserInstallWritableLaunches`, `browserInstallWritabilityUnknownLaunches`
 ///   and `browserMachineInstallBypassedLaunches`;
-/// - on Windows, `threadAclRestrictionFailures`, how many thread ACL hooks
-///   failed since startup; threads that never run the hook are not counted;
 /// - `browserTeardownUnseenJobProcesses`, the Windows count of processes admitted
 ///   during completed browser teardowns but never retained for an exit wait;
 /// - `browserStrandedCaptureRecords`, the number of pending Windows capture
@@ -573,11 +571,6 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
                 json!(crate::windows_launch::teardown::unseen_job_processes()),
             );
         }
-        #[cfg(windows)]
-        metrics.insert(
-            "threadAclRestrictionFailures".into(),
-            json!(cerebellum_windows::thread_acl_restriction_failures()),
-        );
         metrics.insert(
             "windowImageWithholding".into(),
             computer_capability::image_withholding::image_withholding_counts(),

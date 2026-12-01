@@ -722,7 +722,7 @@ impl Coordinator {
             .name(REDUCE_MOTION_THREAD.into())
             .spawn(move || {
                 #[cfg(windows)]
-                cerebellum_windows::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 let on = reader();
                 if let Some(state) = state.upgrade() {
                     state

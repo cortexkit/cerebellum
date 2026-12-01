@@ -83,7 +83,7 @@ impl LaunchInventory {
         std::thread::Builder::new()
             .name("windows-installed-verifier".into())
             .spawn(move || {
-                cerebellum_windows::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 while let Ok(entry) = receive.recv() {
                     let end = Instant::now() + VERIFY_TIME;
                     let state = match inspect(&entry, end) {
@@ -102,7 +102,7 @@ impl LaunchInventory {
         std::thread::Builder::new()
             .name("windows-installed-reader".into())
             .spawn(move || {
-                cerebellum_windows::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 while let Ok(read) = receive.recv() {
                     read();
                 }

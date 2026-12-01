@@ -6,7 +6,7 @@ where
     F: FnOnce() -> T,
 {
     move || {
-        cerebellum_windows::restrict_current_thread();
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         entry()
     }
 }

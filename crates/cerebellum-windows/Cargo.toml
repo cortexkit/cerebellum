@@ -28,6 +28,7 @@ doc = false
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.
 [target.'cfg(target_os = "windows")'.dependencies]
+subc-os = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 windows = { version = "=0.62.2", features = [
     "Foundation",

@@ -77,7 +77,7 @@ where
     std::thread::Builder::new()
         .name("cerebellum-uia-window".into())
         .spawn(move || {
-            crate::restrict_current_thread();
+            subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
             let result = (|| {
                 let _apartment = ComApartment::initialize()?;
                 let deadline = Deadline::new(end.saturating_duration_since(Instant::now()));

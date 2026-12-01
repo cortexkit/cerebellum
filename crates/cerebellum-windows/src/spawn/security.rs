@@ -1,12 +1,8 @@
 use std::{io, mem::size_of, ptr::null_mut};
 
-use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::{
-    Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-        SE_KERNEL_OBJECT,
-    },
-    GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
     PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
 };
 
@@ -37,40 +33,6 @@ impl Descriptor {
             ))?;
         }
         Ok(Self(descriptor))
-    }
-
-    /// Apply this descriptor's non-null DACL to a live kernel object.
-    pub(crate) unsafe fn set_protected_dacl(&self, object: HANDLE) -> io::Result<()> {
-        let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
-        // SAFETY: The owned descriptor is live and each output is writable.
-        unsafe {
-            bool_result(GetSecurityDescriptorDacl(
-                self.0,
-                &mut present,
-                &mut acl,
-                &mut defaulted,
-            ))?;
-        }
-        if present == 0 || acl.is_null() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: The caller supplies a live kernel handle. The ACL points
-        // into the still-owned descriptor. Unchanged fields are null.
-        let status = unsafe {
-            SetSecurityInfo(
-                object,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                acl,
-                null_mut(),
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        Ok(())
     }
 
     pub(super) fn non_inheritable_attributes(&self) -> SECURITY_ATTRIBUTES {

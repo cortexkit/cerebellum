@@ -67,8 +67,6 @@ mod signer_facts;
 pub mod spawn;
 #[cfg(test)]
 mod test_desktop;
-#[cfg(windows)]
-mod thread_acl;
 #[cfg(target_os = "windows")]
 mod token_facts;
 #[cfg(windows)]
@@ -165,8 +163,6 @@ pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFi
 pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
-#[cfg(windows)]
-pub use thread_acl::{restrict_current_thread, thread_acl_restriction_failures};
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use token_facts::current_process_token_owner_sid;
 #[cfg(target_os = "windows")]

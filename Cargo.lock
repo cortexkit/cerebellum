@@ -407,6 +407,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subc-os",
  "unicode-segmentation",
 ]
 
@@ -469,6 +470,7 @@ dependencies = [
 name = "cerebellum-windows"
 version = "0.1.0"
 dependencies = [
+ "subc-os",
  "tokio",
  "windows",
  "windows-sys 0.61.2",
@@ -2762,9 +2764,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.58"
+version = "0.1.60"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23cd768f4c16f7cec40305e0ab13f33cfc63a88b38f33dbeefc2c08723ad142f"
+checksum = "3e75591d0d83686a1bb9a17ba0eb3c5043f73df527c01b4b253dfcb7d6f8b9b1"
 dependencies = [
  "libc",
  "rustix",

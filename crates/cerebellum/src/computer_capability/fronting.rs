@@ -760,7 +760,7 @@ fn with_restore_budget(
         scope
             .spawn(|| {
                 #[cfg(windows)]
-                cerebellum_windows::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 // A fresh thread carries no outer deadline: only the
                 // restore's own budget caps its accessibility messages.
                 #[cfg(target_os = "macos")]

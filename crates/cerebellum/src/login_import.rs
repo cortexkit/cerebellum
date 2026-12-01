@@ -903,7 +903,7 @@ fn sqlite(
     // Dropping this thread's handle on timeout does not wait for a blocked read.
     let reader = std::thread::spawn(move || {
         #[cfg(windows)]
-        cerebellum_windows::restrict_current_thread();
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let mut output = Vec::new();
         stdout.read_to_end(&mut output)?;
         Ok::<_, io::Error>(output)

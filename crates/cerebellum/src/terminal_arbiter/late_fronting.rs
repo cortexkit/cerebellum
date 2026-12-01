@@ -240,7 +240,7 @@ pub(super) fn start(
     };
     std::thread::spawn(move || {
         #[cfg(windows)]
-        cerebellum_windows::restrict_current_thread();
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let _lock = lock;
         #[cfg(target_os = "macos")]
         let _ax = cerebellum_macos::ax_budget::bound_messages_until(

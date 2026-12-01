@@ -141,7 +141,7 @@ impl InputHooks {
         let thread = thread::Builder::new()
             .name("windows-input-events".into())
             .spawn(move || {
-                crate::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 INPUT_CALLBACK.replace(Some(Box::new(callback)));
                 // SAFETY: All callbacks have the system ABI. LL hooks execute
                 // on this thread, with callbacks in the current executable.

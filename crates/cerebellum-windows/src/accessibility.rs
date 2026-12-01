@@ -813,7 +813,7 @@ mod platform {
         std::thread::Builder::new()
             .name("cerebellum-uia-reader".to_owned())
             .spawn(move || {
-                crate::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 read_on_mta(pid, bounds)
             })
             .map_err(|_| AccessibilityReadFailure::PlatformReadFailed)?
@@ -835,7 +835,7 @@ mod platform {
             .spawn({
                 let element_name = element_name.clone();
                 move || {
-                    crate::restrict_current_thread();
+                    subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                     invoke_on_mta(pid, &element_name, bounds)
                 }
             })

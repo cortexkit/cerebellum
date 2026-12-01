@@ -66,7 +66,7 @@ impl ForegroundEvents {
         let thread = thread::Builder::new()
             .name("windows-foreground-events".into())
             .spawn(move || {
-                crate::restrict_current_thread();
+                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 EVENTS.replace(Some(send));
                 // SAFETY: The callback has the WinEvent ABI and uses only a thread-
                 // local sender. Registration and removal are on the same thread.

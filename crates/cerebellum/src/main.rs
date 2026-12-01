@@ -28,7 +28,9 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         cerebellum::ModuleError::Message(format!("restrict current process: {error}"))
     })?;
     #[cfg(windows)]
-    cerebellum_windows::restrict_current_thread();
+    subc_os::protect_current_thread().map_err(|error| {
+        cerebellum::ModuleError::Message(format!("protect current thread: {error}"))
+    })?;
     #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     {
         let mut args = std::env::args_os().skip(1);
@@ -52,7 +54,9 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     cerebellum_windows::set_process_per_monitor_v2();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     #[cfg(windows)]
-    runtime.on_thread_start(cerebellum_windows::restrict_current_thread);
+    runtime.on_thread_start(|| {
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+    });
     runtime
         .enable_all()
         .build()
