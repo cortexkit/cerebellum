@@ -62,12 +62,30 @@ fn schema_declaration() -> Value {
         json!({"type": "object", "title": title, "unevaluatedProperties": false, "properties": properties})
     }
     use ApplyKind::{Live, ModuleRestart};
-    let mut app_use = field("string", "How the agent uses apps", "Whether the agent works in apps in the background or brings them to the front.", json!("background"), Live);
+    let mut app_use = field(
+        "string",
+        "How the agent uses apps",
+        "Whether the agent works in apps in the background or brings them to the front.",
+        json!("background"),
+        Live,
+    );
     app_use["enum"] = json!(AppUse::ALLOWED);
     #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let (executable_path, expected_identity) = (
-        field("string", "Browser program", "The browser program the agent uses. Leave it empty to turn the agent browser off.", json!(""), ModuleRestart),
-        field("string", "Expected browser identity", "The signature the browser program must carry. Leave it empty when no program is set.", json!(""), ModuleRestart),
+        field(
+            "string",
+            "Browser program",
+            "The browser program the agent uses. Leave it empty to turn the agent browser off.",
+            json!(""),
+            ModuleRestart,
+        ),
+        field(
+            "string",
+            "Expected browser identity",
+            "The signature the browser program must carry. Leave it empty when no program is set.",
+            json!(""),
+            ModuleRestart,
+        ),
     );
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     let (executable_path, expected_identity) = {
