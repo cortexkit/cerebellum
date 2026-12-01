@@ -4,7 +4,9 @@ use std::{io, path::Path, time::Duration};
 
 use serde_json::{json, Value};
 use subc_client_rs::config::Layer;
-use subc_protocol::config::{ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY};
+use subc_protocol::config::{
+    ConfigAppliedRequest, ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY,
+};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::{
     BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Priority, RouteTarget,
@@ -16,6 +18,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(35);
 const ROUTE: (u16, u32) = (10, 1);
 const CONTROL: (u16, u32) = (0, 0);
+const SETTINGS_GENERATION: u64 = 1;
+const SETTINGS_ATTEMPT: u64 = 2;
 
 pub(super) async fn launch_and_close(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -30,26 +34,7 @@ pub(super) async fn launch_and_close(
         machine_id: None,
     };
     write(stream, FrameType::HelloAck, CONTROL, hello_corr, &ack).await?;
-    answer_setting(stream, "config.declare", json!({"op":"config.declare"})).await?;
-
-    // The module uses only its daemon-approved settings. Supply the CI install
-    // and mark it as configured, without consulting the user's settings file.
-    let mut view = ConfigView::new(
-        1,
-        json!({"browser": {"executable_path": chrome}}),
-        [("/browser/executable_path".into(), Layer::User)].into(),
-        vec![],
-        ConfigStatus::Pending,
-    );
-    view.attempt = Some(2);
-    answer_setting(
-        stream,
-        "config.get",
-        serde_json::to_value(ConfigGetReply::new(None, Some(view)))?,
-    )
-    .await?;
-    // A successful apply report tells us the module is ready for browser calls.
-    answer_setting(stream, "config.applied", json!({"op":"config.applied"})).await?;
+    deliver_browser_settings(stream, chrome).await?;
 
     bind(stream).await?;
     let launched = browser_call(stream, 2, json!({"browser":"own", "action":"launch"})).await?;
@@ -73,6 +58,74 @@ pub(super) async fn launch_and_close(
         )));
     }
     Ok(())
+}
+
+async fn deliver_browser_settings(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    chrome: &Path,
+) -> io::Result<()> {
+    answer_setting(stream, "config.declare", json!({"op":"config.declare"})).await?;
+    // Announce the completed view after an empty read, as a daemon can do
+    // when it has acknowledged the declaration but not yet resolved the view.
+    answer_setting(stream, "config.get", ConfigGetReply::new(None, None)).await?;
+    write(
+        stream,
+        FrameType::Push,
+        CONTROL,
+        0,
+        &json!({"op":"config.changed", "generation": SETTINGS_GENERATION,
+                "fields": ["/browser/executable_path"]}),
+    )
+    .await?;
+    answer_setting(
+        stream,
+        "config.get",
+        ConfigGetReply::new(None, Some(fixture_browser_view(chrome))),
+    )
+    .await?;
+
+    // A rejected view also produces config.applied. Only an ACK for this
+    // generation and attempt proves startup is ready to bind the route.
+    let (corr, body) = read_setting(stream, "config.applied").await?;
+    let report: ConfigAppliedRequest = serde_json::from_value(body.clone())?;
+    if report.generation != SETTINGS_GENERATION
+        || report.attempt != SETTINGS_ATTEMPT
+        || !report.result.is_ack()
+    {
+        return Err(io::Error::other(format!(
+            "fixture settings were not applied: {body}"
+        )));
+    }
+    write(
+        stream,
+        FrameType::Response,
+        CONTROL,
+        corr,
+        &json!({"op":"config.applied"}),
+    )
+    .await
+}
+
+fn fixture_browser_view(chrome: &Path) -> ConfigView {
+    // The effective view must include resolved defaults, not just the value
+    // the user would put in their settings file.
+    let mut view = ConfigView::new(
+        SETTINGS_GENERATION,
+        json!({"browser": {
+            "executable_path": chrome,
+            "expected_identity": {"windows_publisher": crate::browser_config::CHROME_PUBLISHER},
+            "launch_handshake_deadline_ms": 10_000,
+            "termination_grace_period_ms": 5_000,
+            "browser_idle_timeout_ms": 600_000,
+            "browser_exit_observation_deadline_ms": 5_000,
+            "navigation_settle_deadline_ms": 10_000,
+        }}),
+        [("/browser/executable_path".into(), Layer::User)].into(),
+        vec![],
+        ConfigStatus::Pending,
+    );
+    view.attempt = Some(SETTINGS_ATTEMPT);
+    view
 }
 
 async fn bind(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
@@ -119,8 +172,16 @@ async fn bind(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<
 async fn answer_setting(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     expected_op: &str,
-    reply: Value,
+    reply: impl serde::Serialize,
 ) -> io::Result<()> {
+    let (corr, _) = read_setting(stream, expected_op).await?;
+    write(stream, FrameType::Response, CONTROL, corr, &reply).await
+}
+
+async fn read_setting(
+    stream: &mut (impl AsyncRead + Unpin),
+    expected_op: &str,
+) -> io::Result<(u64, Value)> {
     let request = read(stream, CONTROL_TIMEOUT).await?;
     let body: Value = serde_json::from_slice(&request.body)?;
     if request.header.ty != FrameType::Request
@@ -132,14 +193,7 @@ async fn answer_setting(
             "expected {expected_op}, got {body}"
         )));
     }
-    write(
-        stream,
-        FrameType::Response,
-        CONTROL,
-        request.header.corr,
-        &reply,
-    )
-    .await
+    Ok((request.header.corr, body))
 }
 
 async fn browser_call(
@@ -203,4 +257,15 @@ async fn read(stream: &mut (impl AsyncRead + Unpin), timeout: Duration) -> io::R
         .map_err(io::Error::other)?
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "module disconnected"))
+}
+
+#[test]
+fn windows_production_fixture_view_configures_the_browser() {
+    let chrome = Path::new(r"C:\fixtures\Chrome\Application\chrome.exe");
+    let view = fixture_browser_view(chrome);
+    let startup = crate::settings::StartupSettings::from_view(&view).unwrap();
+    let crate::BrowserSurface::Available(browser) = startup.browser else {
+        panic!("the effective settings must enable the browser");
+    };
+    assert_eq!(browser.executable_path.as_deref(), Some(chrome));
 }
