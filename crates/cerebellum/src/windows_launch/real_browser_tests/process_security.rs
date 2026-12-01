@@ -4,7 +4,7 @@ use cerebellum_windows::spawn::{
     PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
-use cerebellum_windows::{PreparedDevToolsPipe, ProcessHandleError};
+use cerebellum_windows::{PreparedDevToolsPipe, ProcessHandleError, RetainedProcessHandle};
 use std::{
     io,
     num::NonZeroUsize,
@@ -16,13 +16,44 @@ const HELPER: &str = "windows_launch::real_browser_tests::process_security::proc
 const REQUEST: &str = "process-access-request.json";
 const RESPONSE: &str = "process-access-response.json";
 const WAIT_MS: u32 = 30_000;
+const DAEMON_RIGHTS: u32 =
+    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+const ROOT_DENIED_RIGHTS: [(&str, u32); 4] = [
+    ("PROCESS_DUP_HANDLE", PROCESS_DUP_HANDLE),
+    ("PROCESS_VM_WRITE", PROCESS_VM_WRITE),
+    ("PROCESS_VM_READ", PROCESS_VM_READ),
+    ("PROCESS_CREATE_THREAD", PROCESS_CREATE_THREAD),
+];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Request {
-    Chrome(u32),
+    Chrome {
+        root: u32,
+        children: Vec<ChildTarget>,
+    },
     Production(PathBuf),
     Sibling(u32),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ChildKind {
+    Renderer,
+    NetworkService,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct ChildTarget {
+    kind: ChildKind,
+    pid: u32,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ChildAccess {
+    target: ChildTarget,
+    opens: Vec<(String, String)>,
+}
+
+type ProbeReply = Result<Vec<ChildAccess>, String>;
 
 #[tokio::test]
 #[ignore = "requires native installed Chrome; runs in the Windows CI real-browser phase"]
@@ -60,19 +91,51 @@ async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_r
         .unwrap()
         .upgrade()
         .unwrap();
-    let probe = run_medium_helper(Request::Chrome(process.pid()));
-    let renderers = check_renderers(&process);
+    // Keep references to the job members through the access probe, so an
+    // exited member's PID cannot be reused for a different process.
+    let children = check_job_children(&process);
+    let targets = children.as_ref().map_or_else(
+        |_| Vec::new(),
+        |children| children.iter().map(|(target, _)| *target).collect(),
+    );
+    let probe = run_medium_helper(Request::Chrome {
+        root: process.pid(),
+        children: targets,
+    });
+    if let Ok(access) = &probe {
+        report_child_access(access);
+    }
+    let child_check = children.map(drop);
     drop(process);
     fixture.close(&session, 1).await;
     probe.unwrap_or_else(|error| panic!("Chrome process access: {error}"));
-    renderers.unwrap_or_else(|error| panic!("renderer sandbox: {error}"));
+    child_check.unwrap_or_else(|error| panic!("renderer sandbox: {error}"));
 }
 
-fn check_renderers(process: &DevToolsProcess) -> Result<(), String> {
+#[cfg(test)]
+fn report_child_access(access: &[ChildAccess]) {
+    for row in access {
+        eprintln!(
+            "same-user Chrome child OpenProcess: {:?} PID {}: {:?}",
+            row.target.kind, row.target.pid, row.opens
+        );
+    }
+    if !access
+        .iter()
+        .any(|row| row.target.kind == ChildKind::NetworkService)
+    {
+        eprintln!("same-user Chrome child OpenProcess: network service not observed as a separate job member");
+    }
+}
+
+fn check_job_children(
+    process: &DevToolsProcess,
+) -> Result<Vec<(ChildTarget, RetainedProcessHandle)>, String> {
     let pids = process
         .job_process_ids()
         .map_err(|error| error.to_string())?;
     let mut readings = Vec::new();
+    let mut children = Vec::new();
     for &pid in &pids {
         let Ok(member) = cerebellum_windows::retain_process_handle_for_image(pid) else {
             // Job membership is a snapshot. Ignore only a PID no longer in it.
@@ -107,12 +170,31 @@ fn check_renderers(process: &DevToolsProcess) -> Result<(), String> {
                 .token_integrity_and_administrators()
                 .map_err(|error| format!("integrity for renderer {pid}: {error}"))?;
             readings.push((pid, rid));
+            children.push((
+                ChildTarget {
+                    kind: ChildKind::Renderer,
+                    pid,
+                },
+                member,
+            ));
+        } else if args.iter().any(|arg| arg == "--type=utility")
+            && args
+                .iter()
+                .any(|arg| arg == "--utility-sub-type=network.mojom.NetworkService")
+        {
+            children.push((
+                ChildTarget {
+                    kind: ChildKind::NetworkService,
+                    pid,
+                },
+                member,
+            ));
         }
     }
     if readings.is_empty() || readings.iter().any(|&(_, rid)| rid > 0x1000) {
         return Err(format!("expected one or more renderers, all low or untrusted; (PID, RID) {readings:?}; job PIDs {pids:?}"));
     }
-    Ok(())
+    Ok(children)
 }
 
 #[test]
@@ -123,7 +205,7 @@ fn windows_browser_real_production_entry_restricts_dup_handle() {
     run_medium_helper(Request::Production(exe.into())).unwrap();
 }
 
-fn run_medium_helper(request: Request) -> Result<(), String> {
+fn run_medium_helper(request: Request) -> ProbeReply {
     let home = TestHome::new();
     fs::write(home.0.join(REQUEST), serde_json::to_vec(&request).unwrap()).unwrap();
     let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
@@ -175,18 +257,20 @@ fn process_access_helper() {
         return;
     };
     let reply = match serde_json::from_slice::<Request>(&bytes).unwrap() {
-        Request::Chrome(pid) => check_access(pid, true),
-        Request::Production(exe) => check_production(&home, exe).map_err(|error| error.to_string()),
-        Request::Sibling(pid) => check_access(pid, false),
+        Request::Chrome { root, children } => check_access(root, true)
+            .map(|()| children.into_iter().map(observe_child_access).collect()),
+        Request::Production(exe) => check_production(&home, exe)
+            .map(|()| Vec::new())
+            .map_err(|error| error.to_string()),
+        Request::Sibling(pid) => check_access(pid, false).map(|()| Vec::new()),
     };
     fs::write(home.join(RESPONSE), serde_json::to_vec(&reply).unwrap()).unwrap();
 }
 
 fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
-    let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
     for (name, mask) in [
         ("SYNCHRONIZE", PROCESS_SYNCHRONIZE),
-        ("daemon rights", rights),
+        ("daemon rights", DAEMON_RIGHTS),
     ] {
         let opened = open_process_with_access(pid, mask)
             .map_err(|error| format!("OpenProcess({name}) for {pid}: {error:?}"))?;
@@ -198,16 +282,11 @@ fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
     }
     open_process_with_access(pid, PROCESS_TERMINATE)
         .map_err(|error| format!("OpenProcess(PROCESS_TERMINATE) for {pid}: {error:?}"))?;
-    let blocked = [
-        ("PROCESS_DUP_HANDLE", PROCESS_DUP_HANDLE),
-        ("PROCESS_VM_WRITE", PROCESS_VM_WRITE),
-        ("PROCESS_VM_READ", PROCESS_VM_READ),
-        ("PROCESS_CREATE_THREAD", PROCESS_CREATE_THREAD),
-    ];
     let mut failures = Vec::new();
-    for (name, mask) in blocked
-        .into_iter()
-        .take(if chrome { blocked.len() } else { 1 })
+    for (name, mask) in
+        ROOT_DENIED_RIGHTS
+            .into_iter()
+            .take(if chrome { ROOT_DENIED_RIGHTS.len() } else { 1 })
     {
         match open_process_with_access(pid, mask) {
             Err(ProcessHandleError::AccessDenied) => {}
@@ -223,7 +302,33 @@ fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
     }
 }
 
-fn read_response(home: &Path) -> Result<(), String> {
+fn observe_child_access(target: ChildTarget) -> ChildAccess {
+    let opens = [
+        ("SYNCHRONIZE", PROCESS_SYNCHRONIZE),
+        (
+            "PROCESS_QUERY_LIMITED_INFORMATION",
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        ),
+        ("PROCESS_TERMINATE", PROCESS_TERMINATE),
+        ("daemon rights", DAEMON_RIGHTS),
+    ]
+    .into_iter()
+    .chain(ROOT_DENIED_RIGHTS)
+    .map(|(name, mask)| {
+        let result = match open_process_with_access(target.pid, mask) {
+            Ok(handle) if mask == PROCESS_SYNCHRONIZE => {
+                format!("opened; exit signaled: {:?}", handle.exit_signaled())
+            }
+            Ok(_) => "opened".into(),
+            Err(error) => format!("{error:?}"),
+        };
+        (name.to_owned(), result)
+    })
+    .collect();
+    ChildAccess { target, opens }
+}
+
+fn read_response(home: &Path) -> ProbeReply {
     let bytes =
         fs::read(home.join(RESPONSE)).map_err(|error| format!("no helper response: {error}"))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid helper response: {error}"))?
@@ -276,7 +381,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
                     "sibling access probe exited: {status}"
                 )));
             }
-            return read_response(&sibling_home).map_err(|error| {
+            return read_response(&sibling_home).map(|_| ()).map_err(|error| {
                 io::Error::other(format!(
                     "{error}; module exit: {:?}; module stderr: {}",
                     module.0.try_wait(),

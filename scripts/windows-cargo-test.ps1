@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)] [string[]] $CargoArgs,
     [switch] $Ignored,
+    [switch] $ShowOutput,
     [ValidateRange(1, 600)] [int] $IdleSeconds = 120
 )
 
@@ -18,6 +19,7 @@ $start.RedirectStandardError = $true
 # Keep the pretty result lines so CI can still verify which cases passed.
 $arguments = @('test') + $CargoArgs + @('--', '--format=pretty', '--test-threads=1')
 if ($Ignored) { $arguments += '--ignored' }
+if ($ShowOutput) { $arguments += '--show-output' }
 foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
 
 $progress = @{
