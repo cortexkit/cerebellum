@@ -320,6 +320,28 @@ fn windows_released_handshake_failure_keeps_custody_when_job_drain_is_unproven()
     compound_failure(true);
 }
 
+#[test]
+fn windows_job_drain_can_recover_from_an_expired_first_sample() {
+    let home = TestHome::new();
+    let (_, service) = open_plane(&home.0, &config(false));
+    let reservation = acquire(&home.0);
+    let image = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
+    let (barred, _) = prepare_with_image(
+        &service,
+        held_test_image(image.as_ref()),
+        &reservation,
+        ATTEMPT,
+    )
+    .commit_barred(&mut open_journal(&home.0))
+    .unwrap();
+    let result =
+        crate::windows_launch::teardown::test_hooks::drain_after_expired_sample(&barred.process);
+    assert!(
+        result.is_ok(),
+        "a fresh teardown must prove the job drained: {result:?}"
+    );
+}
+
 struct TestClock;
 impl MonotonicClock for TestClock {
     fn now(&self) -> MonoInstant {
@@ -598,6 +620,7 @@ fn windows_orphan_termination_leaves_a_different_generation_alive() {
             &VerifiedExecutableIdentity::WindowsImage(expected),
             BrowserProcessGeneration::from_windows_filetime(pid, ticks),
             Some(false),
+            Some([None; 3]),
         )
         .unwrap();
     assert!(observed.exit_signaled().unwrap());
@@ -622,6 +645,7 @@ fn windows_orphan_termination_refuses_a_matching_generation_with_the_wrong_image
         &VerifiedExecutableIdentity::WindowsImage(expected),
         BrowserProcessGeneration::from_windows_filetime(pid, ticks),
         Some(false),
+        Some([None; 3]),
     )
     .is_err());
     assert!(!observed.exit_signaled().unwrap());
@@ -646,10 +670,48 @@ fn windows_orphan_termination_refuses_journal_evidence_when_elevated() {
             &expected,
             BrowserProcessGeneration::from_windows_filetime(pid, ticks),
             elevation,
+            Some([None; 3]),
         )
         .is_err());
         assert!(!observed.exit_signaled().unwrap());
     }
+}
+
+#[test]
+fn windows_orphan_termination_refuses_enabled_privileges_on_a_non_elevated_token() {
+    use crate::windows_launch::recovery::WindowsOrphanProcessControl;
+
+    let home = TestHome::new();
+    let (_helper, pid) = start_helper(&home.0, "orphan-control");
+    let observed = cerebellum_windows::retain_process_handle_for_image(pid).unwrap();
+    let ProcessStartTime::Started(ticks) = observed.creation_time() else {
+        panic!("fixture generation could not be read");
+    };
+    let expected = VerifiedExecutableIdentity::WindowsImage(orphan_fixture_identity(&observed));
+    let generation = BrowserProcessGeneration::from_windows_filetime(pid, ticks);
+    let control = WindowsOrphanProcessControl {
+        reap_deadline: WAIT,
+    };
+    for privileges in [
+        None,
+        Some([Some(true), None, None]),
+        Some([None, Some(true), None]),
+        Some([None, None, Some(true)]),
+    ] {
+        assert!(control
+            .terminate_and_reap_with_elevation(&expected, generation, Some(false), privileges)
+            .is_err());
+        assert!(!observed.exit_signaled().unwrap());
+    }
+    control
+        .terminate_and_reap_with_elevation(
+            &expected,
+            generation,
+            Some(false),
+            Some([Some(false); 3]),
+        )
+        .unwrap();
+    assert!(observed.exit_signaled().unwrap());
 }
 
 fn orphan_fixture_identity(

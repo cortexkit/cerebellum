@@ -11,7 +11,9 @@ use cerebellum_windows::identity::read_process_image_identity;
 use cerebellum_windows::process::{
     observe_process_generation, retain_process_for_termination, ProcessGenerationLiveness,
 };
-use cerebellum_windows::{current_process_token_facts, ProcessHandleError, ProcessStartTime};
+use cerebellum_windows::{
+    current_process_token_facts_with_privileges, ProcessHandleError, ProcessStartTime,
+};
 
 use crate::browser_launch::{
     AuthorizedLaunchIntent, BrowserProcessGeneration, LaunchProfile, OrphanProcessControlFailure,
@@ -28,6 +30,12 @@ use crate::profile_custody::{
 
 pub(crate) type CustodyLocks =
     ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLiveness>;
+
+const RECOVERY_PRIVILEGES: [&str; 3] = [
+    "SeDebugPrivilege",
+    "SeRestorePrivilege",
+    "SeTakeOwnershipPrivilege",
+];
 
 pub(crate) struct WindowsOrphanProcessControl {
     pub(crate) reap_deadline: Duration,
@@ -56,11 +64,11 @@ impl WindowsOrphanProcessControl {
         expected: &VerifiedExecutableIdentity,
         generation: BrowserProcessGeneration,
     ) -> Result<(), OrphanProcessControlFailure> {
-        self.terminate_and_reap_with_elevation(
-            expected,
-            generation,
-            current_process_token_facts().map(|facts| facts.elevated),
-        )
+        let (elevated, enabled_privileges) =
+            current_process_token_facts_with_privileges(RECOVERY_PRIVILEGES)
+                .map(|(facts, enabled)| (facts.elevated, enabled))
+                .unzip();
+        self.terminate_and_reap_with_elevation(expected, generation, elevated, enabled_privileges)
     }
 
     pub(super) fn terminate_and_reap_with_elevation(
@@ -68,6 +76,7 @@ impl WindowsOrphanProcessControl {
         expected: &VerifiedExecutableIdentity,
         generation: BrowserProcessGeneration,
         elevated: Option<bool>,
+        enabled_privileges: Option<[Option<bool>; RECOVERY_PRIVILEGES.len()]>,
     ) -> Result<(), OrphanProcessControlFailure> {
         let ticks = generation
             .windows_filetime()
@@ -79,7 +88,9 @@ impl WindowsOrphanProcessControl {
         // A journal writable by this user cannot authorize a privileged kill.
         // We can still settle an already-gone generation without opening it
         // for termination.
-        if elevated != Some(false) {
+        if elevated != Some(false)
+            || !enabled_privileges.is_some_and(|enabled| !enabled.contains(&Some(true)))
+        {
             return match self.observe_generation(generation) {
                 GenerationObservation::Absent => Ok(()),
                 _ => Err(OrphanProcessControlFailure),

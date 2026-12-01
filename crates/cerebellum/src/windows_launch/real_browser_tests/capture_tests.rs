@@ -5,6 +5,7 @@ use crate::{
     browser_config::BrowserConfig,
     browser_launch::LaunchProfile,
     browser_launch_service::ProductionLaunchService,
+    cingulate_client::{self, Reply},
     login_capture::test_support::{fixture as vault_fixture, SharedFakeVault},
     tests::{bind_identity_for_test, capture_initial_reply, capture_late, ScriptedConsent},
 };
@@ -19,8 +20,13 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     assert!(!sign_in.exists());
 
     let home = TestHome::new();
-    let (planes, service, trace, vault) =
-        capture_fixture(&home, explicit_config(), std::env::vars_os().collect());
+    let cingulate = approving_consent();
+    let (planes, service, trace, vault) = capture_fixture(
+        &home,
+        explicit_config(),
+        std::env::vars_os().collect(),
+        &cingulate,
+    );
     let reply = capture_reply(&planes).await;
     assert_eq!(reply["outcome"], "capture_pending", "{reply}");
     let record = open_journal(&home.0).read_attempt(1).unwrap();
@@ -66,10 +72,22 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     std::fs::remove_file(sign_in).unwrap();
 }
 
+const ELICITATION: &str = "el_windows_capture_fixture";
+const INACTIVE_REMEDY: &str = "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.";
+
+fn approving_consent() -> ScriptedConsent {
+    let cingulate = ScriptedConsent::new();
+    cingulate
+        .raises(ELICITATION)
+        .answered_in_call(ELICITATION, "allow");
+    cingulate
+}
+
 fn capture_fixture(
     home: &TestHome,
     config: BrowserConfig,
     environment: Vec<(OsString, OsString)>,
+    cingulate: &ScriptedConsent,
 ) -> (
     Planes,
     Arc<ProductionLaunchService>,
@@ -86,10 +104,6 @@ fn capture_fixture(
     .unwrap();
     let trace = Arc::new(LaunchTrace::default());
     *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
-    let cingulate = ScriptedConsent::new();
-    cingulate
-        .raises("el_windows_capture_fixture")
-        .answered_in_call("el_windows_capture_fixture", "allow");
     planes.routes.insert_for_test(
         4,
         1,
@@ -134,7 +148,8 @@ async fn refuses_before_capture_effects(active: bool, expected_remedy: &str) {
     let environment = std::env::vars_os()
         .filter(|(name, _)| !active || !name.eq_ignore_ascii_case("LOCALAPPDATA"))
         .collect();
-    let (planes, service, trace, vault) = capture_fixture(&home, config, environment);
+    let cingulate = approving_consent();
+    let (planes, service, trace, vault) = capture_fixture(&home, config, environment, &cingulate);
     *service._test_session_active.lock().unwrap() = Some(active);
     let root = service.capture_root().unwrap();
     assert!(!root.exists());
@@ -153,10 +168,43 @@ async fn refuses_before_capture_effects(active: bool, expected_remedy: &str) {
 
 #[tokio::test]
 async fn windows_capture_refuses_inactive_session_before_effects() {
-    refuses_before_capture_effects(false, "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.").await;
+    refuses_before_capture_effects(false, INACTIVE_REMEDY).await;
 }
 
 #[tokio::test]
 async fn windows_capture_refuses_unusable_local_app_data_before_effects() {
     refuses_before_capture_effects(true, "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit.").await;
+}
+
+#[tokio::test]
+async fn windows_capture_rechecks_session_after_consent_wait() {
+    let home = TestHome::new();
+    let mut config = Planes::short_test_browser_config();
+    config.executable_path = Some(home.0.join("not-chrome.exe"));
+    let cingulate = ScriptedConsent::new();
+    let (called, awaiting) = tokio::sync::oneshot::channel();
+    let (answer, reply) = tokio::sync::oneshot::channel();
+    cingulate.raises(ELICITATION).script.then(
+        cingulate_client::wire::CONSENT_AWAIT,
+        Reply::Controlled { called, reply },
+    );
+    let (planes, service, trace, vault) =
+        capture_fixture(&home, config, std::env::vars_os().collect(), &cingulate);
+    *service._test_session_active.lock().unwrap() = Some(true);
+    let disconnect_and_answer = async {
+        tokio::time::timeout(crate::test_support::HANG_GUARD, awaiting)
+            .await
+            .expect("capture should reach the consent wait")
+            .unwrap();
+        *service._test_session_active.lock().unwrap() = Some(false);
+        answer
+            .send(json!({"elicitation_id": ELICITATION, "state": "answered", "answered_choice_id": "allow"}))
+            .unwrap();
+    };
+    let (reply, ()) = tokio::join!(capture_reply(&planes), disconnect_and_answer);
+    assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
+    assert_eq!(reply["reason"], "windows_session_unavailable", "{reply}");
+    assert_eq!(reply["remedy"], INACTIVE_REMEDY, "{reply}");
+    assert!(trace.events.lock().unwrap().is_empty());
+    assert_eq!(vault.calls(), 0);
 }

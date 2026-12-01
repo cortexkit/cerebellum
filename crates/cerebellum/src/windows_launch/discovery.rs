@@ -206,6 +206,13 @@ impl DiscoveryRoots {
         Self::new(program_files, program_files_x86, local_app_data)
     }
 
+    pub(crate) fn local_app_data(&self) -> Option<&Path> {
+        self.roots.iter().find_map(|(kind, path)| match kind {
+            RootKind::LocalAppData => path.as_deref().filter(|path| path.is_absolute()),
+            _ => None,
+        })
+    }
+
     pub fn prepare(
         &self,
         config: &crate::browser_config::BrowserConfig,

@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod production_session;
+
 const HELPER: &str = "windows_launch::real_browser_tests::process_security::process_access_helper";
 const REQUEST: &str = "process-access-request.json";
 const RESPONSE: &str = "process-access-response.json";
@@ -51,8 +53,14 @@ enum Request {
         primary_tid: u32,
         children: Vec<ChildTarget>,
     },
-    Production(PathBuf),
-    Sibling(u32),
+    Production {
+        module: PathBuf,
+        chrome: PathBuf,
+    },
+    Sibling {
+        pid: u32,
+        threads_only: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -85,6 +93,7 @@ struct TargetAccess {
 struct ProbeReadings {
     targets: Vec<TargetAccess>,
     children: Vec<ChildAccess>,
+    post_close_threads: Option<Result<Vec<TargetAccess>, String>>,
 }
 
 type ProbeReply = Result<ProbeReadings, String>;
@@ -248,9 +257,43 @@ fn check_job_children(
 fn windows_browser_real_production_entry_restricts_dup_handle() {
     let exe = std::env::var_os("CK_WINDOWS_CEREBELLUM_FIXTURE")
         .expect("CI must supply the built production ck-cerebellum");
-    let readings = run_medium_helper(Request::Production(exe.into())).unwrap();
+    let chrome = std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+        .expect("CI must supply installed Chrome for the production snapshot");
+    let readings = run_medium_helper(Request::Production {
+        module: exe.into(),
+        chrome: chrome.into(),
+    })
+    .unwrap();
     report_targets(&readings.targets);
+    report_post_close_threads(readings.post_close_threads);
     assert_production_thread_access(&readings.targets);
+}
+
+#[cfg(test)]
+fn report_post_close_threads(snapshot: Option<Result<Vec<TargetAccess>, String>>) {
+    match snapshot {
+        Some(Ok(threads)) => {
+            let total = threads.len();
+            let residuals: Vec<_> = threads
+                .into_iter()
+                .filter(|thread| {
+                    thread
+                        .opens
+                        .iter()
+                        .any(|(_, reading)| reading != "AccessDenied")
+                })
+                .collect();
+            eprintln!(
+                "same-user cerebellum after Chrome close (advisory): {} of {total} threads did not deny all four rights",
+                residuals.len()
+            );
+            report_targets(&residuals);
+        }
+        Some(Err(error)) => {
+            eprintln!("same-user cerebellum after Chrome close (advisory): {error}")
+        }
+        None => eprintln!("same-user cerebellum after Chrome close (advisory): no snapshot"),
+    }
 }
 
 fn assert_production_thread_access(targets: &[TargetAccess]) {
@@ -289,6 +332,11 @@ fn assert_production_thread_access(targets: &[TargetAccess]) {
 }
 
 fn run_medium_helper(request: Request) -> ProbeReply {
+    let wait = if matches!(request, Request::Production { .. }) {
+        120_000
+    } else {
+        WAIT_MS
+    };
     let home = TestHome::new();
     fs::write(home.0.join(REQUEST), serde_json::to_vec(&request).unwrap()).unwrap();
     let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
@@ -322,7 +370,7 @@ fn run_medium_helper(request: Request) -> ProbeReply {
         cerebellum_windows::current_process_token_user_sid().unwrap()
     );
     helper.resume().unwrap();
-    if helper.wait(WAIT_MS).unwrap() != Some(0) {
+    if helper.wait(wait).unwrap() != Some(0) {
         return Err("the medium-integrity helper did not exit successfully".into());
     }
     read_response(&home.0)
@@ -347,9 +395,17 @@ fn process_access_helper() {
         } => check_target_access(root, Some(primary_tid)).map(|targets| ProbeReadings {
             targets,
             children: children.into_iter().map(observe_child_access).collect(),
+            ..ProbeReadings::default()
         }),
-        Request::Production(exe) => check_production(&home, exe).map_err(|error| error.to_string()),
-        Request::Sibling(pid) => check_target_access(pid, None).map(|targets| ProbeReadings {
+        Request::Production { module, chrome } => {
+            check_production(&home, module, &chrome).map_err(|error| error.to_string())
+        }
+        Request::Sibling { pid, threads_only } => if threads_only {
+            check_threads(pid, None, true)
+        } else {
+            check_target_access(pid, None)
+        }
+        .map(|targets| ProbeReadings {
             targets,
             ..ProbeReadings::default()
         }),
@@ -398,20 +454,30 @@ fn check_process_access(pid: u32, object: &str) -> Result<TargetAccess, String> 
 }
 
 fn check_target_access(pid: u32, primary_tid: Option<u32>) -> Result<Vec<TargetAccess>, String> {
-    let chrome = primary_tid.is_some();
-    let process_label = if chrome {
+    let process_label = if primary_tid.is_some() {
         "Chrome root OpenProcess"
     } else {
         "cerebellum OpenProcess"
     };
     let mut rows = vec![check_process_access(pid, process_label)?];
+    rows.extend(check_threads(pid, primary_tid, false)?);
+    Ok(rows)
+}
+
+fn check_threads(
+    pid: u32,
+    primary_tid: Option<u32>,
+    advisory: bool,
+) -> Result<Vec<TargetAccess>, String> {
+    let chrome = primary_tid.is_some();
     let tids =
         thread_ids(pid).map_err(|error| format!("thread snapshot for PID {pid}: {error}"))?;
-    if tids.len() < 2 || primary_tid.is_some_and(|tid| !tids.contains(&tid)) {
+    if !advisory && (tids.len() < 2 || primary_tid.is_some_and(|tid| !tids.contains(&tid))) {
         return Err(format!(
             "expected live threads for PID {pid} (primary {primary_tid:?}): {tids:?}"
         ));
     }
+    let mut rows = Vec::with_capacity(tids.len());
     for tid in tids {
         let primary = Some(tid) == primary_tid;
         let query = open_thread_with_access(tid, THREAD_QUERY_LIMITED_INFORMATION);
@@ -487,7 +553,7 @@ fn read_response(home: &Path) -> ProbeReply {
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid helper response: {error}"))?
 }
 
-fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
+fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<ProbeReadings> {
     use subc_os::registration_channel::{RegistrationPipe, DAEMON_PID_ENV, REGISTRATION_PIPE_ENV};
     use subc_transport::{connection_file, ConnectionInfo, Endpoint};
 
@@ -528,7 +594,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
         pipe.accept_tokio_pipe_server(module.0.id(), Instant::now() + Duration::from_secs(15))
             .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?
     };
-    runtime
+    let hello_corr = runtime
         .block_on(async {
             let deadline = Duration::from_secs(5);
             subc_transport::authenticate_server(
@@ -545,22 +611,47 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
                     .await
                     .map_err(io::Error::other)?
                     .map_err(io::Error::other)?;
-            if hello.is_none_or(|frame| frame.header.ty != FrameType::Hello) {
-                return Err(io::Error::other(
-                    "expected production module HELLO before the access probe",
-                ));
-            }
-            Ok(())
+            hello
+                .filter(|frame| frame.header.ty == FrameType::Hello)
+                .map(|frame| frame.header.corr)
+                .ok_or_else(|| {
+                    io::Error::other("expected production module HELLO before the access probe")
+                })
         })
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
     // Keep the authenticated pipe open without replying to HELLO. The module
     // waits for our reply before it can start the browser service.
 
-    let sibling_home = home.join("sibling");
+    let mut readings = sibling_probe(home.join("sibling-at-hello"), module.0.id(), false)
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
+    runtime
+        .block_on(production_session::launch_and_close(
+            &mut registration,
+            hello_corr,
+            chrome,
+        ))
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
+    readings.post_close_threads = Some(
+        sibling_probe(home.join("sibling-after-close"), module.0.id(), true)
+            .map(|readings| readings.targets)
+            .map_err(|error| error.to_string()),
+    );
+    if module.0.try_wait()?.is_some() {
+        return Err(module_fixture_error(
+            &mut module.0,
+            &stderr,
+            "module exited before the fixture closed registration",
+        ));
+    }
+    drop(registration);
+    Ok(readings)
+}
+
+fn sibling_probe(sibling_home: PathBuf, pid: u32, threads_only: bool) -> io::Result<ProbeReadings> {
     fs::create_dir(&sibling_home)?;
     fs::write(
         sibling_home.join(REQUEST),
-        serde_json::to_vec(&Request::Sibling(module.0.id()))?,
+        serde_json::to_vec(&Request::Sibling { pid, threads_only })?,
     )?;
     // This helper already runs from a relocated test executable.
     let mut command = Command::new(std::env::current_exe()?);
@@ -579,17 +670,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
             "sibling access probe exited: {status}"
         )));
     }
-    let readings = read_response(&sibling_home)
-        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
-    if module.0.try_wait()?.is_some() {
-        return Err(module_fixture_error(
-            &mut module.0,
-            &stderr,
-            "module exited before the fixture closed registration",
-        ));
-    }
-    drop(registration);
-    Ok(readings)
+    read_response(&sibling_home).map_err(io::Error::other)
 }
 
 fn module_fixture_error(

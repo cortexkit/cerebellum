@@ -428,15 +428,32 @@ fn ownership_privilege(token: HANDLE) -> io::Result<bool> {
 
 fn ownership_privilege_in(entries: &[LUID_AND_ATTRIBUTES]) -> io::Result<bool> {
     for name in ["SeRestorePrivilege", "SeTakeOwnershipPrivilege"] {
-        let id = privilege_id(name)?;
-        if entries
-            .iter()
-            .any(|entry| entry.Luid.LowPart == id.LowPart && entry.Luid.HighPart == id.HighPart)
-        {
+        if privilege_attributes_in(entries, name)?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(crate) fn privilege_attributes<const N: usize>(
+    token: HANDLE,
+    names: [&str; N],
+) -> io::Result<[Option<u32>; N]> {
+    let data = token_data(token, TokenPrivileges)?;
+    let entries = data.entries::<LUID_AND_ATTRIBUTES>(offset_of!(TOKEN_PRIVILEGES, Privileges))?;
+    let mut attributes = [None; N];
+    for (name, value) in names.into_iter().zip(&mut attributes) {
+        *value = privilege_attributes_in(entries, name)?;
+    }
+    Ok(attributes)
+}
+
+fn privilege_attributes_in(entries: &[LUID_AND_ATTRIBUTES], name: &str) -> io::Result<Option<u32>> {
+    let id = privilege_id(name)?;
+    Ok(entries
+        .iter()
+        .find(|entry| entry.Luid.LowPart == id.LowPart && entry.Luid.HighPart == id.HighPart)
+        .map(|entry| entry.Attributes))
 }
 
 fn privilege_id(name: &str) -> io::Result<LUID> {

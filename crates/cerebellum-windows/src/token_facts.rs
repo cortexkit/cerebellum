@@ -11,8 +11,8 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TokenElevation,
     TokenElevationType as TOKEN_ELEVATION_TYPE_CLASS, TokenElevationTypeDefault,
     TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenUser, PSID,
-    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TOKEN_USER,
+    SE_PRIVILEGE_ENABLED, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(feature = "spawn-test-fixtures")]
 use windows_sys::Win32::Security::{TokenOwner, TOKEN_OWNER};
@@ -67,12 +67,26 @@ impl Drop for Token {
 /// Read the elevation flag and mandatory integrity RID, or no reading if either
 /// query fails.
 pub fn current_process_token_facts() -> Option<TokenFacts> {
-    token_facts(Token::current_process()?)
+    token_facts(&Token::current_process()?)
+}
+
+/// Read elevation, integrity, and the enabled flags of named privileges from
+/// one primary token. Absent privileges have no flag; a failed query returns
+/// no reading at all.
+pub fn current_process_token_facts_with_privileges<const N: usize>(
+    names: [&str; N],
+) -> Option<(TokenFacts, [Option<bool>; N])> {
+    let token = Token::current_process()?;
+    let facts = token_facts(&token)?;
+    let attributes =
+        crate::writability::desktop_subject::privilege_attributes(token.0, names).ok()?;
+    let enabled = attributes.map(|flags| flags.map(|flags| flags & SE_PRIVILEGE_ENABLED != 0));
+    Some((facts, enabled))
 }
 
 impl RetainedProcessHandle {
     pub fn token_facts(&self) -> Option<TokenFacts> {
-        token_facts(Token::from_process(self.raw_handle())?)
+        token_facts(&Token::from_process(self.raw_handle())?)
     }
 
     pub fn token_user_sid(&self) -> io::Result<String> {
@@ -162,7 +176,7 @@ pub(crate) unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     sid.map_err(io::Error::other)
 }
 
-fn token_facts(token: Token) -> Option<TokenFacts> {
+fn token_facts(token: &Token) -> Option<TokenFacts> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut written = 0;
     // SAFETY: The token is live; the supplied buffer matches TokenElevation's
@@ -181,7 +195,7 @@ fn token_facts(token: Token) -> Option<TokenFacts> {
     }
     Some(TokenFacts {
         elevated: elevation.TokenIsElevated != 0,
-        integrity_rid: integrity_rid(&token)?,
+        integrity_rid: integrity_rid(token)?,
     })
 }
 

@@ -2,9 +2,7 @@
 
 use std::ffi::OsString;
 use std::num::NonZeroU64;
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
@@ -87,25 +85,59 @@ impl ProductionLaunchService {
         persistence: JournalPersistence,
         registry: &LaunchRecoveryRegistry,
     ) -> Self {
-        let environment: Vec<_> = std::env::vars_os().collect();
-        let capture_root = (persistence == JournalPersistence::Durable)
-            .then(|| capture::root_from_environment(&environment))
-            .flatten();
-        let startup = match persistence {
-            JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
-                .ok_or(RecoveryFailure::JournalOpen)
-                .and_then(|home| {
-                    writer::LaunchState::durable(&home, &config, capture_root.as_deref())
-                }),
-            JournalPersistence::Isolated => writer::LaunchState::isolated(),
-        };
+        let roots = DiscoveryRoots::from_known_folders();
+        let environment = std::env::vars_os().collect();
+        match persistence {
+            JournalPersistence::Durable => Self::open_durable_at(
+                config,
+                registry,
+                roots,
+                environment,
+                cerebellum_core::platform_dirs::data_home().as_deref(),
+            ),
+            JournalPersistence::Isolated => Self::new_publishing(
+                config,
+                registry,
+                roots,
+                environment,
+                None,
+                writer::LaunchState::isolated(),
+            ),
+        }
+    }
+
+    fn open_durable_at(
+        config: BrowserConfig,
+        registry: &LaunchRecoveryRegistry,
+        roots: DiscoveryRoots,
+        environment: Vec<(OsString, OsString)>,
+        data_home: Option<&Path>,
+    ) -> Self {
+        let capture_root = roots.local_app_data().map(|path| {
+            path.join("Temp")
+                .join(crate::login_capture::CAPTURE_ROOT_NAME)
+        });
+        let startup = data_home
+            .ok_or(RecoveryFailure::JournalOpen)
+            .and_then(|home| writer::LaunchState::durable(home, &config, capture_root.as_deref()));
+        Self::new_publishing(config, registry, roots, environment, capture_root, startup)
+    }
+
+    fn new_publishing(
+        config: BrowserConfig,
+        registry: &LaunchRecoveryRegistry,
+        roots: DiscoveryRoots,
+        environment: Vec<(OsString, OsString)>,
+        capture_root: Option<PathBuf>,
+        startup: Result<writer::LaunchState, RecoveryFailure>,
+    ) -> Self {
         let service = Self {
             startup: startup.map(Arc::new),
             pending_profiles: Mutex::default(),
             _test_trace: TestTrace::default(),
             _test_session_active: TestSession::default(),
             config,
-            roots: DiscoveryRoots::from_known_folders(),
+            roots,
             environment,
             capture_root,
         };
@@ -220,5 +252,41 @@ impl BrowserSessionLauncher for ProductionLaunchService {
         state
             .with_journal(|journal| self.launch_coordinated(state, journal, executable, accepted))
             .map_err(|_| crate::browser_session::internal_failure_reply("launch_journal"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_startup_capture_root_ignores_environment_local_app_data() {
+        let home = cortexkit_test_support::ScratchDir::new("windows-capture-startup-root");
+        let shell = home.join("shell-local-app-data");
+        let unrelated = home.join("environment-local-app-data");
+        let data = home.join("data");
+        std::fs::create_dir(&data).unwrap();
+        for (known_folder, expected) in [
+            (
+                Some(shell.clone()),
+                Some(
+                    shell
+                        .join("Temp")
+                        .join(crate::login_capture::CAPTURE_ROOT_NAME),
+                ),
+            ),
+            (Some(PathBuf::from("relative")), None),
+            (None, None),
+        ] {
+            let service = ProductionLaunchService::open_durable_at(
+                crate::Planes::short_test_browser_config(),
+                &LaunchRecoveryRegistry::default(),
+                DiscoveryRoots::new(None, None, known_folder),
+                vec![("LOCALAPPDATA".into(), unrelated.clone().into_os_string())],
+                Some(&data),
+            );
+            assert!(service.startup.is_ok());
+            assert_eq!(service.capture_root(), expected);
+        }
     }
 }

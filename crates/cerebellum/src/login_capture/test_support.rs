@@ -504,6 +504,11 @@ impl BlockingGate {
 }
 
 impl CaptureLauncher for FakeLauncher {
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    fn preflight_capture(&self) -> Result<(), Value> {
+        Ok(())
+    }
+
     fn launch_capture(
         &self,
         _accepted: &AcceptedBindFacts,
