@@ -359,12 +359,29 @@ fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
 #[test]
 #[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
 fn windows_browser_real_barred_image_through_a_hard_link_refuses_before_attestation() {
-    // A test-owned copy of signed Chrome and a hard link to it: the same file
-    // id under a different path, as a planted name for the same image gives.
+    // A test-owned copy of signed Chrome's whole Application folder, and a
+    // hard link to its chrome.exe beside it: the same file id under a
+    // different path, as a planted name for the same image gives. The link
+    // sits in the same folder so the version manifest and version folder that
+    // chrome.exe's side-by-side manifest names are found for both names;
+    // without them CreateProcessW itself fails before any image check.
+    fn copy_tree(source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let target = destination.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
     let images = TestHome::new();
-    let original = images.0.join("chrome.exe");
-    let link = images.0.join("linked-chrome.exe");
-    fs::copy(installed_chrome(), &original).unwrap();
+    let application = images.0.join("Application");
+    copy_tree(installed_chrome().parent().unwrap(), &application);
+    let original = application.join("chrome.exe");
+    let link = application.join("linked-chrome.exe");
     fs::hard_link(&original, &link).unwrap();
     let (root, other_root) = (TestHome::new(), TestHome::new());
     let (mut through_link, _held, _profile) = prepare_real_image(&root, link);
@@ -403,7 +420,8 @@ fn windows_browser_real_barred_image_through_a_hard_link_refuses_before_attestat
     match through_link.commit_barred(&mut journal) {
         Err(AttestedLaunchError::ImageAttestationFailed { .. }) => {}
         Err(other) => panic!(
-            "expected ImageAttestationFailed, got {other:?}; held {held_path:?}; link {link_path:?}"
+            "expected ImageAttestationFailed, got {other:?}; spawn error {:?}; held {held_path:?}; link {link_path:?}",
+            LAST_SPAWN_ERROR.take()
         ),
         Ok((barred, _)) => {
             let reading = cerebellum_windows::identity::read_process_image(

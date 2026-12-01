@@ -40,6 +40,8 @@ thread_local! {
     static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BREAK_RELEASED_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The launch reply keeps only SpawnFailed; tests read the OS error here.
+    static LAST_SPAWN_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct ProfileLaunchInput {
@@ -269,6 +271,9 @@ impl BarredProcessLauncher for WindowsLauncher {
                 &_request.arguments,
                 self.headful_ci,
             )
+            .inspect_err(|error| {
+                LAST_SPAWN_ERROR.set(Some(format!("{error} ({error:?})")));
+            })
         };
         let (process, command, response) = spawn_result.map_err(|_| PlatformLaunchError::Spawn)?;
         process
