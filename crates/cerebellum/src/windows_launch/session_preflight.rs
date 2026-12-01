@@ -3,6 +3,9 @@
 #[derive(Debug, PartialEq, Eq)]
 struct WindowsSessionUnavailable;
 
+const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const SYSTEM_SID: &str = "S-1-5-18";
+
 struct LaunchSessionFacts<'a, DirectoryId> {
     session_id: Option<u32>,
     active: bool,
@@ -12,15 +15,26 @@ struct LaunchSessionFacts<'a, DirectoryId> {
     process_user_sid: Option<&'a str>,
 }
 
+/// LocalAppData can be owned by the token user, BUILTIN\Administrators (the
+/// default owner for objects created by some administrator tokens), or SYSTEM
+/// (for system-provisioned folders). A different user's SID does not qualify.
+/// The known-folder API resolves LocalAppData for the current token, and
+/// Chrome's captured LOCALAPPDATA must identify that same directory. A shared
+/// owner SID therefore does not let the environment select another user's folder.
 fn require_session<DirectoryId: Eq>(
     facts: LaunchSessionFacts<'_, DirectoryId>,
 ) -> Result<(), WindowsSessionUnavailable> {
+    let acceptable_owner = match (facts.process_user_sid, facts.folder_owner_sid) {
+        (Some(user), Some(owner)) => {
+            owner == user || matches!(owner, BUILTIN_ADMINISTRATORS_SID | SYSTEM_SID)
+        }
+        _ => false,
+    };
     if matches!(facts.session_id, Some(id) if id != 0)
         && facts.active
         && facts.known_folder.is_some()
         && facts.known_folder == facts.launch_folder
-        && facts.process_user_sid.is_some()
-        && facts.process_user_sid == facts.folder_owner_sid
+        && acceptable_owner
     {
         Ok(())
     } else {
@@ -61,7 +75,6 @@ mod windows {
     #[cfg(test)]
     use std::path::PathBuf;
 
-    #[cfg_attr(test, derive(Debug))]
     struct KnownFolderReading {
         owner_sid: io::Result<String>,
         identity: Result<FileIdentity, OpenError>,
@@ -141,24 +154,43 @@ mod windows {
             let token_owner_sid = cerebellum_windows::current_process_token_owner_sid();
             let administrators_enabled =
                 cerebellum_windows::spawn::current_process_token_administrators_enabled();
+            let known_folder = self.known_folder.as_ref().map(|reading| {
+                reading.as_ref().map(|folder| {
+                    (
+                        folder.identity.as_ref().map(hex_identity),
+                        &folder.owner_sid,
+                    )
+                })
+            });
+            let captured_identity = self
+                .captured_local_app_data_identity
+                .as_ref()
+                .map(|identity| identity.as_ref().map(hex_identity));
             println!(
                 "Windows launch session preflight readings:\n\
                  Session id and WTSConnectState: {:#?}\n\
                  Current user's known LocalAppData path: {:?}\n\
-                 Known folder identity and owner SID: {:#?}\n\
+                 Known folder (identity, owner SID): {known_folder:?}\n\
                  Captured LOCALAPPDATA: {:?}\n\
-                 Captured LOCALAPPDATA identity: {:#?}\n\
+                 Captured LOCALAPPDATA identity: {captured_identity:?}\n\
                  TokenUser SID: {:?}\n\
                  TokenOwner SID: {token_owner_sid:?}\n\
                  Token Administrators enabled: {administrators_enabled:?}",
                 self.session,
                 self.known_folder_path,
-                self.known_folder,
                 self.captured_local_app_data,
-                self.captured_local_app_data_identity,
                 self.token_user_sid,
             );
         }
+    }
+
+    #[cfg(test)]
+    fn hex_identity(identity: &FileIdentity) -> String {
+        format!(
+            "volume_serial_number={} file_id={:032x}",
+            identity.volume_serial_number(),
+            u128::from_be_bytes(identity.file_id()),
+        )
     }
 }
 
@@ -225,17 +257,38 @@ mod tests {
     #[test]
     fn refuses_local_app_data_pointing_to_another_directory() {
         for id in [(7, [2; 16]), (8, [1; 16])] {
-            let facts = LaunchSessionFacts {
-                launch_folder: Some(id),
-                ..signed_in()
-            };
-            assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+            for owner in ["S-1-5-21-1", "S-1-5-32-544", "S-1-5-18"] {
+                let facts = LaunchSessionFacts {
+                    launch_folder: Some(id),
+                    folder_owner_sid: Some(owner),
+                    ..signed_in()
+                };
+                assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+            }
         }
     }
 
     #[test]
     fn accepts_the_signed_in_users_profile() {
         assert_eq!(require_session(signed_in()), Ok(()));
+    }
+
+    #[test]
+    fn accepts_local_app_data_owned_by_administrators() {
+        let facts = LaunchSessionFacts {
+            folder_owner_sid: Some("S-1-5-32-544"),
+            ..signed_in()
+        };
+        assert_eq!(require_session(facts), Ok(()));
+    }
+
+    #[test]
+    fn accepts_local_app_data_owned_by_system() {
+        let facts = LaunchSessionFacts {
+            folder_owner_sid: Some("S-1-5-18"),
+            ..signed_in()
+        };
+        assert_eq!(require_session(facts), Ok(()));
     }
 
     #[cfg(all(windows, feature = "windows-browser-release"))]
