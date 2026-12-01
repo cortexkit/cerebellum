@@ -248,7 +248,9 @@ pub(crate) fn observe_picture_overlap<T>(
             // put the person's app back in front.
             if std::thread::Builder::new()
                 .name("ck-desk-picture-overlap-sampler".into())
-                .spawn(move || sampler(from, cutoff, worker_fence, send))
+                .spawn(crate::thread_entry::protect(move || {
+                    sampler(from, cutoff, worker_fence, send)
+                }))
                 .is_ok()
             {
                 while fence() {

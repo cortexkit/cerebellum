@@ -239,6 +239,8 @@ pub(super) fn start(
         done,
     };
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        cerebellum_windows::restrict_current_thread();
         let _lock = lock;
         #[cfg(target_os = "macos")]
         let _ax = cerebellum_macos::ax_budget::bound_messages_until(

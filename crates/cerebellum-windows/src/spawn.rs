@@ -45,7 +45,8 @@ pub use windows_sys::Win32::System::Threading::{
 
 #[cfg(feature = "spawn-test-fixtures")]
 pub mod access_probe;
-mod security;
+pub(crate) mod security;
+pub use security::protected_user_dacl;
 
 /// Open a new process handle with the requested Win32 access mask.
 pub fn open_process_with_access(

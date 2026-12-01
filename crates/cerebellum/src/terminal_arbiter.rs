@@ -495,7 +495,7 @@ impl RestoreCell {
         self.hold_read_with_watchdog(lifetime, |watch| {
             std::thread::Builder::new()
                 .name("picture-read-lifetime".into())
-                .spawn(watch)
+                .spawn(crate::thread_entry::protect(watch))
                 .is_ok()
         })
     }

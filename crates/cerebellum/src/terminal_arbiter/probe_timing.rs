@@ -436,7 +436,9 @@ impl ProbeTiming {
                 state.sampling_running = true;
                 let shared = Arc::clone(&self.0);
                 let sampling = state.sampling;
-                std::thread::spawn(move || sample_restore(&shared, pid, sampler, sampling));
+                std::thread::spawn(crate::thread_entry::protect(move || {
+                    sample_restore(&shared, pid, sampler, sampling)
+                }));
             }
         }
     }

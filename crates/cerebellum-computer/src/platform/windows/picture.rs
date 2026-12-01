@@ -154,6 +154,7 @@ pub(super) fn capture(
     std::thread::Builder::new()
         .name("windows-window-picture".into())
         .spawn(move || {
+            cerebellum_windows::restrict_current_thread();
             let result = capture_on_worker(&target, deadline, &fence, fronted.as_ref());
             drop(slot);
             let _ = ready.send(result);

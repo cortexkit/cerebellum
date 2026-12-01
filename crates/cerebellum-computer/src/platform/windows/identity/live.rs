@@ -89,6 +89,7 @@ fn within_deadline<T: Send + 'static>(
     std::thread::Builder::new()
         .name("windows-image-identity".into())
         .spawn(move || {
+            cerebellum_windows::restrict_current_thread();
             let result = work();
             drop(occupied);
             let _ = send.send(result);

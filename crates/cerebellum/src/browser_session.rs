@@ -3786,23 +3786,7 @@ impl BrowserSessions {
             cell.notify();
         }
         let grace = configured_grace(config);
-        // One thread per session, so the time taken is the slowest session's,
-        // not the sum over sessions.
-        let teardowns_running = std::thread::scope(|scope| {
-            let shutdowns: Vec<_> = cells
-                .iter()
-                .map(|cell| scope.spawn(move || self.shutdown_cell(cell, grace, &plan)))
-                .collect();
-            shutdowns
-                .into_iter()
-                .map(|shutdown| {
-                    shutdown
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .filter(|left_running| *left_running)
-                .count()
-        });
+        let teardowns_running = shutdown_threads::run(self, &cells, grace, &plan);
         let mut report = ShutdownReport {
             teardowns_running,
             ..ShutdownReport::default()
@@ -4010,7 +3994,7 @@ impl BrowserSessions {
         };
         if std::thread::Builder::new()
             .name("browser-shutdown-teardown".to_string())
-            .spawn(run)
+            .spawn(crate::thread_entry::protect(run))
             .is_err()
         {
             // No thread could be started. The teardown then runs here,
@@ -8445,4 +8429,5 @@ mod tests {
 #[cfg(any(unix, windows))]
 pub mod connection_worker;
 mod held_idle;
+mod shutdown_threads;
 pub(crate) use held_idle::IdleHold;

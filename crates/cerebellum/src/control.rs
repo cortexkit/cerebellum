@@ -519,6 +519,8 @@ async fn send_principal_denied(
 ///   `windows_launch::writability::insert_health_metrics`):
 ///   `browserInstallWritableLaunches`, `browserInstallWritabilityUnknownLaunches`
 ///   and `browserMachineInstallBypassedLaunches`;
+/// - on Windows, `threadAclRestrictionFailures`, how many module thread DACL
+///   updates failed since startup;
 /// - `pictureReadsPastLifetime`, fronted picture reads that outlived their
 ///   lifetime (`PICTURE_READ_LIFETIME_MS`) and had their fronting lock
 ///   released as for a timed-out read: how many have still not returned
@@ -556,6 +558,11 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         crate::windows_launch::writability::insert_health_metrics(metrics);
+        #[cfg(windows)]
+        metrics.insert(
+            "threadAclRestrictionFailures".into(),
+            json!(cerebellum_windows::thread_acl_restriction_failures()),
+        );
         metrics.insert(
             "windowImageWithholding".into(),
             computer_capability::image_withholding::image_withholding_counts(),

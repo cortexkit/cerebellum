@@ -721,6 +721,8 @@ impl Coordinator {
         let _ = std::thread::Builder::new()
             .name(REDUCE_MOTION_THREAD.into())
             .spawn(move || {
+                #[cfg(windows)]
+                cerebellum_windows::restrict_current_thread();
                 let on = reader();
                 if let Some(state) = state.upgrade() {
                     state
