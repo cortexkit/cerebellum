@@ -62,12 +62,12 @@ fn schema_declaration() -> Value {
         json!({"type": "object", "title": title, "unevaluatedProperties": false, "properties": properties})
     }
     use ApplyKind::{Live, ModuleRestart};
-    let mut app_use = field("string", "How the agent uses apps", "Whether the agent works in apps from the background or brings them to the front. Bringing apps to the front needs your confirmation on this computer.", json!("background"), Live);
+    let mut app_use = field("string", "How the agent uses apps", "Whether the agent works in apps in the background or brings them to the front.", json!("background"), Live);
     app_use["enum"] = json!(AppUse::ALLOWED);
     #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let (executable_path, expected_identity) = (
-        field("string", "Browser program", "Full path to the browser program the agent uses. Leave empty to turn the agent browser off; a path also needs the expected identity.", json!(""), ModuleRestart),
-        field("string", "Expected browser identity", "The signature the browser program must carry before the agent starts it. Leave empty when no browser program is set.", json!(""), ModuleRestart),
+        field("string", "Browser program", "The browser program the agent uses. Leave it empty to turn the agent browser off.", json!(""), ModuleRestart),
+        field("string", "Expected browser identity", "The signature the browser program must carry. Leave it empty when no program is set.", json!(""), ModuleRestart),
     );
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     let (executable_path, expected_identity) = {
@@ -102,10 +102,10 @@ fn schema_declaration() -> Value {
                 "executable_path": executable_path,
                 "expected_identity": expected_identity,
                 "launch_handshake_deadline_ms": integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS),
-                "termination_grace_period_ms": integer("Browser close time limit", "Milliseconds the browser gets to close by itself. A shorter time can force it closed before it saves its profile.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
+                "termination_grace_period_ms": integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
                 "browser_idle_timeout_ms": integer("Close an unused browser after", "Milliseconds without agent activity before the agent browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS),
                 "browser_exit_observation_deadline_ms": integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
-                "navigation_settle_deadline_ms": integer("Page load time limit", "Milliseconds a page may take to finish loading. It must be longer than the page's quiet period, or no page counts as loaded.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS)
+                "navigation_settle_deadline_ms": integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS)
             }))
         }
     })
