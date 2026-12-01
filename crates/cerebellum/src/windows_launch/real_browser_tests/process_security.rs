@@ -336,8 +336,23 @@ fn read_response(home: &Path) -> ProbeReply {
 
 fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
     use subc_os::registration_channel::{RegistrationPipe, DAEMON_PID_ENV, REGISTRATION_PIPE_ENV};
+    use subc_transport::{connection_file, ConnectionInfo, Endpoint};
 
     let pipe = RegistrationPipe::new()?;
+    let connection_path = home.join("connection.json");
+    let connection = ConnectionInfo {
+        schema: connection_file::SCHEMA_VERSION,
+        wire_version: None,
+        endpoints: vec![Endpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+        }],
+        key: connection_file::generate_key().map_err(io::Error::other)?,
+        daemon_id: connection_file::generate_daemon_id().map_err(io::Error::other)?,
+        pid: std::process::id(),
+        daemon_ver: "process-access-fixture".into(),
+    };
+    connection_file::write_atomic(&connection_path, &connection).map_err(io::Error::other)?;
     let binary = stage_production_binary(exe)?;
     let stderr = home.join("module-stderr.txt");
     let mut command = Command::new(&binary);
@@ -346,17 +361,47 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
         .env(DAEMON_PID_ENV, std::process::id().to_string())
         .env("XDG_DATA_HOME", home)
         .env("XDG_CONFIG_HOME", home)
-        .args([
-            OsStr::new("--subc"),
-            home.join("unused-connection-file").as_os_str(),
-        ])
+        .arg("--subc")
+        .arg(&connection_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr)?);
     let mut module = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
-    // Connecting proves main passed its first operation. By withholding the
-    // registration acknowledgement we keep it waiting before browser startup.
-    let _registration = pipe.accept(module.0.id(), Instant::now() + Duration::from_secs(15))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut registration = {
+        let _entered = runtime.enter();
+        pipe.accept_tokio_pipe_server(module.0.id(), Instant::now() + Duration::from_secs(15))
+            .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?
+    };
+    runtime
+        .block_on(async {
+            let deadline = Duration::from_secs(5);
+            subc_transport::authenticate_server(
+                &mut registration,
+                &connection.key,
+                &connection.daemon_id,
+                &connection.daemon_ver,
+                deadline,
+            )
+            .await
+            .map_err(io::Error::other)?;
+            let hello =
+                tokio::time::timeout(deadline, subc_transport::read_frame(&mut registration))
+                    .await
+                    .map_err(io::Error::other)?
+                    .map_err(io::Error::other)?;
+            if hello.is_none_or(|frame| frame.header.ty != FrameType::Hello) {
+                return Err(io::Error::other(
+                    "expected production module HELLO before the access probe",
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
+    // Keep the authenticated pipe open without replying to HELLO. The module
+    // waits for our reply before it can start the browser service.
 
     let sibling_home = home.join("sibling");
     fs::create_dir(&sibling_home)?;
@@ -373,27 +418,37 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut sibling = ReapChild(cerebellum_windows::spawn::spawn_command(&mut command)?);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = sibling.0.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "sibling access probe exited: {status}"
-                )));
-            }
-            return read_response(&sibling_home).map(|_| ()).map_err(|error| {
-                io::Error::other(format!(
-                    "{error}; module exit: {:?}; module stderr: {}",
-                    module.0.try_wait(),
-                    fs::read_to_string(&stderr).unwrap_or_default()
-                ))
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("sibling access probe timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // On timeout the outer test drops the Windows job, which terminates the
+    // helper, the production module and the sibling probe.
+    let status = sibling.0.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "sibling access probe exited: {status}"
+        )));
     }
+    read_response(&sibling_home)
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
+    if module.0.try_wait()?.is_some() {
+        return Err(module_fixture_error(
+            &mut module.0,
+            &stderr,
+            "module exited before the fixture closed registration",
+        ));
+    }
+    drop(registration);
+    Ok(())
+}
+
+fn module_fixture_error(
+    module: &mut Child,
+    stderr: &Path,
+    error: impl std::fmt::Display,
+) -> io::Error {
+    io::Error::other(format!(
+        "{error}; module exit: {:?}; module stderr: {}",
+        module.try_wait(),
+        fs::read_to_string(stderr).unwrap_or_default()
+    ))
 }
 
 fn stage_production_binary(exe: PathBuf) -> io::Result<PathBuf> {
