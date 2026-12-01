@@ -44,6 +44,10 @@ pub(crate) use live::reap_unpublished;
 type TestTrace = Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>;
 #[cfg(not(test))]
 type TestTrace = ();
+#[cfg(test)]
+type TestSession = Mutex<Option<bool>>;
+#[cfg(not(test))]
+type TestSession = ();
 
 #[cfg(test)]
 thread_local! {
@@ -55,6 +59,7 @@ pub struct ProductionLaunchService {
     startup: Result<Arc<writer::LaunchState>, RecoveryFailure>,
     pending_profiles: Mutex<Vec<live::ProfileCleanup>>,
     pub(crate) _test_trace: TestTrace,
+    pub(super) _test_session_active: TestSession,
     // Launch inputs are read once; construction does not inspect discovery roots or images.
     config: BrowserConfig,
     roots: DiscoveryRoots,
@@ -63,6 +68,20 @@ pub struct ProductionLaunchService {
 }
 
 impl ProductionLaunchService {
+    pub(super) fn require_launch_session(&self) -> Result<(), Value> {
+        #[cfg(not(test))]
+        {
+            crate::windows_session_preflight::require_current_session(&self.environment)
+        }
+        #[cfg(test)]
+        {
+            crate::windows_session_preflight::require_current_session(
+                &self.environment,
+                *self._test_session_active.lock().unwrap(),
+            )
+        }
+    }
+
     pub fn open_publishing(
         config: BrowserConfig,
         persistence: JournalPersistence,
@@ -84,6 +103,7 @@ impl ProductionLaunchService {
             startup: startup.map(Arc::new),
             pending_profiles: Mutex::default(),
             _test_trace: TestTrace::default(),
+            _test_session_active: TestSession::default(),
             config,
             roots: DiscoveryRoots::from_known_folders(),
             environment,
@@ -110,12 +130,15 @@ impl ProductionLaunchService {
         roots: DiscoveryRoots,
         environment: Vec<(OsString, OsString)>,
     ) -> Result<Self, RecoveryFailure> {
-        let capture_root = capture::root_from_environment(&environment);
+        // Keep capture fixtures out of the signed-in user's real Temp even
+        // when they exercise Chrome's real launch environment.
+        let capture_root = Some(home.join(crate::login_capture::CAPTURE_ROOT_NAME));
         let startup = writer::LaunchState::durable(home, &config, capture_root.as_deref())?;
         Ok(Self {
             startup: Ok(Arc::new(startup)),
             pending_profiles: Mutex::default(),
             _test_trace: TestTrace::default(),
+            _test_session_active: TestSession::default(),
             config,
             roots,
             environment,
@@ -183,7 +206,7 @@ impl BrowserSessionLauncher for ProductionLaunchService {
         let _trace = crate::windows_launch::real_browser_tests::setup_trace(
             self._test_trace.lock().unwrap().clone(),
         );
-        crate::windows_session_preflight::require_current_session(&self.environment)?;
+        self.require_launch_session()?;
         let state = self.startup.as_ref().map_err(|_| {
             json!({
                 "outcome": "internal_failure",

@@ -277,6 +277,14 @@ pub(super) fn recover_profile(
 }
 
 impl CaptureLauncher for ProductionLaunchService {
+    fn preflight_capture(&self) -> Result<(), Value> {
+        self.require_launch_session().map_err(|refusal| {
+            // Capture's reply schema names the same refusal reason `reason`,
+            // while ordinary launch calls it `reason_code`.
+            serde_json::json!({"reason": refusal["reason_code"], "remedy": refusal["remedy"]})
+        })
+    }
+
     fn launch_capture(
         &self,
         accepted: &AcceptedBindFacts,

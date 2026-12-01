@@ -1,7 +1,10 @@
 //! Pre-launch requirements for a Windows agent browser.
 
 #[derive(Debug, PartialEq, Eq)]
-struct WindowsSessionUnavailable;
+enum WindowsSessionUnavailable {
+    InactiveSession,
+    LocalAppDataUnusable,
+}
 
 const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const SYSTEM_SID: &str = "S-1-5-18";
@@ -24,40 +27,45 @@ struct LaunchSessionFacts<'a, DirectoryId> {
 fn require_session<DirectoryId: Eq>(
     facts: LaunchSessionFacts<'_, DirectoryId>,
 ) -> Result<(), WindowsSessionUnavailable> {
+    if !matches!(facts.session_id, Some(id) if id != 0) || !facts.active {
+        return Err(WindowsSessionUnavailable::InactiveSession);
+    }
     let acceptable_owner = match (facts.process_user_sid, facts.folder_owner_sid) {
         (Some(user), Some(owner)) => {
             owner == user || matches!(owner, BUILTIN_ADMINISTRATORS_SID | SYSTEM_SID)
         }
         _ => false,
     };
-    if matches!(facts.session_id, Some(id) if id != 0)
-        && facts.active
-        && facts.known_folder.is_some()
-        && facts.known_folder == facts.launch_folder
-        && acceptable_owner
+    if facts.known_folder.is_some() && facts.known_folder == facts.launch_folder && acceptable_owner
     {
         Ok(())
     } else {
-        Err(WindowsSessionUnavailable)
+        Err(WindowsSessionUnavailable::LocalAppDataUnusable)
     }
 }
 
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 impl WindowsSessionUnavailable {
     fn refusal(self) -> serde_json::Value {
-        serde_json::json!({
-            "outcome": "launch_refused",
-            "reason_code": "windows_session_unavailable",
-            "remedy": "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.",
-        })
+        match self {
+            Self::InactiveSession | Self::LocalAppDataUnusable => serde_json::json!({
+                "outcome": "launch_refused",
+                "reason_code": "windows_session_unavailable",
+                "remedy": "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.",
+            }),
+        }
     }
 }
 
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(super) fn require_current_session(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    #[cfg(test)] active_override: Option<bool>,
 ) -> Result<(), serde_json::Value> {
-    windows::CurrentSessionReadings::read(environment).require()
+    let readings = windows::CurrentSessionReadings::read(environment);
+    #[cfg(test)]
+    let readings = readings.with_active_override(active_override);
+    readings.require()
 }
 
 #[cfg(all(windows, windows_agent_browser_reviewed))]
@@ -92,6 +100,17 @@ mod windows {
     }
 
     impl CurrentSessionReadings {
+        #[cfg(test)]
+        pub(super) fn with_active_override(mut self, active: Option<bool>) -> Self {
+            if let Some(active) = active {
+                self.session = Ok(SessionConnection {
+                    session_id: u32::from(active),
+                    state: Ok(SESSION_STATE_ACTIVE),
+                });
+            }
+            self
+        }
+
         pub(super) fn read(environment: &[(OsString, OsString)]) -> Self {
             let session = current_process_session_connection();
             let known_folder_path = current_local_app_data_path();
@@ -215,7 +234,10 @@ mod tests {
             session_id: Some(0),
             ..signed_in()
         };
-        assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+        assert_eq!(
+            require_session(facts),
+            Err(WindowsSessionUnavailable::InactiveSession)
+        );
     }
 
     #[test]
@@ -224,7 +246,10 @@ mod tests {
             active: false,
             ..signed_in()
         };
-        assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+        assert_eq!(
+            require_session(facts),
+            Err(WindowsSessionUnavailable::InactiveSession)
+        );
     }
 
     #[test]
@@ -233,7 +258,10 @@ mod tests {
             known_folder: None,
             ..signed_in()
         };
-        assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+        assert_eq!(
+            require_session(facts),
+            Err(WindowsSessionUnavailable::LocalAppDataUnusable)
+        );
     }
 
     #[test]
@@ -242,7 +270,10 @@ mod tests {
             folder_owner_sid: Some("S-1-5-21-2"),
             ..signed_in()
         };
-        assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+        assert_eq!(
+            require_session(facts),
+            Err(WindowsSessionUnavailable::LocalAppDataUnusable)
+        );
     }
 
     #[test]
@@ -251,7 +282,10 @@ mod tests {
             launch_folder: None,
             ..signed_in()
         };
-        assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+        assert_eq!(
+            require_session(facts),
+            Err(WindowsSessionUnavailable::LocalAppDataUnusable)
+        );
     }
 
     #[test]
@@ -263,7 +297,10 @@ mod tests {
                     folder_owner_sid: Some(owner),
                     ..signed_in()
                 };
-                assert_eq!(require_session(facts), Err(WindowsSessionUnavailable));
+                assert_eq!(
+                    require_session(facts),
+                    Err(WindowsSessionUnavailable::LocalAppDataUnusable)
+                );
             }
         }
     }

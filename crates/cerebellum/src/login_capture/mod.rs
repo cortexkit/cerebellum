@@ -644,6 +644,11 @@ pub struct CaptureLaunchRefusal {
 
 /// Launches a capture browser into a proven placement.
 pub trait CaptureLauncher: Send + Sync {
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    fn preflight_capture(&self) -> Result<(), Value> {
+        Ok(())
+    }
+
     fn launch_capture(
         &self,
         accepted: &AcceptedBindFacts,
@@ -1220,6 +1225,10 @@ impl CaptureModule {
                 json!({"remedy": "configure a supported browser executable for this module"}),
             );
         };
+        #[cfg(all(windows, windows_agent_browser_reviewed))]
+        if let Err(refusal) = launcher.preflight_capture() {
+            return record.refused("capture_launch_failed", refusal);
+        }
         // With no vault to deposit into, the capture is refused before the
         // person is asked to sign in: the login could not be stored after.
         let Some(vault) = self.vault() else {

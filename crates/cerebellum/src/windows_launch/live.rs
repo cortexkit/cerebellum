@@ -422,7 +422,7 @@ impl ProfileCleanup {
                 },
             },
             canonical_directory: self.directory.clone(),
-            working_directory: PathBuf::from(path.spawn()),
+            profile_directory: PathBuf::from(path.spawn()),
             attempt_id: attempt.to_owned(),
             holder_id: self.holder.clone(),
             supervisor: self.supervisor,

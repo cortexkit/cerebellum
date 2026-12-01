@@ -82,13 +82,13 @@ fn windows_launch_fixture_does_not_fall_back_from_an_invalid_root() {
 }
 
 #[test]
-fn windows_launch_refuses_working_directory_different_from_journalled_profile() {
+fn windows_launch_refuses_profile_directory_different_from_journalled_profile() {
     let canonical = Path::new(r"\\?\C:\fixture path\ä");
     let stripped = Path::new(r"C:\fixture path\ä");
-    assert!(check_working_directory(canonical, stripped).is_ok());
-    assert!(check_working_directory(canonical, Path::new(r"C:\fixture path\other")).is_err());
-    assert!(check_working_directory(canonical, canonical).is_err());
-    assert!(check_working_directory(stripped, stripped).is_err());
+    assert!(check_profile_directory(canonical, stripped).is_ok());
+    assert!(check_profile_directory(canonical, Path::new(r"C:\fixture path\other")).is_err());
+    assert!(check_profile_directory(canonical, canonical).is_err());
+    assert!(check_profile_directory(stripped, stripped).is_err());
 }
 
 fn installed_chrome() -> PathBuf {
@@ -151,7 +151,7 @@ fn prepare_real_image(root: &TestHome, image: PathBuf) -> PreparedReal {
                     disposition: LaunchProfile::Registry(ProfileDisposition::Durable),
                 },
                 canonical_directory: profile.path().to_path_buf(),
-                working_directory: PathBuf::from(forms.spawn()),
+                profile_directory: PathBuf::from(forms.spawn()),
                 attempt_id: "fixture-attempt".into(),
                 holder_id: "fixture-holder".into(),
                 supervisor: current_supervisor_generation().unwrap(),

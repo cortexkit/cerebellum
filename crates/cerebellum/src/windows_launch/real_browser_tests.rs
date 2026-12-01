@@ -37,6 +37,7 @@ pub(crate) use startup_diagnostics::{
 pub(crate) struct LaunchTrace {
     pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
     root_token: Mutex<Option<(u32, bool)>>,
+    root_primary_tid: Mutex<Option<u32>>,
     live_process: Mutex<Weak<DevToolsProcess>>,
     startup: startup_diagnostics::StartupDiagnostics,
 }
@@ -67,9 +68,10 @@ pub(crate) fn mark(event: &'static str) {
     }
 }
 
-pub(crate) fn observe_root(process: &DevToolsProcess) {
+pub(crate) fn observe_root(process: &DevToolsProcess, primary_tid: Option<u32>) {
     if let Some(trace) = current_trace() {
         *trace.root_token.lock().unwrap() = process.token_integrity_and_administrators().ok();
+        *trace.root_primary_tid.lock().unwrap() = primary_tid;
     }
     startup_diagnostics::observe_root(process);
 }
@@ -405,6 +407,13 @@ async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_
     let intent = fixture.intent(1, LifecycleState::Dispatched);
     assert!(!intent.holder_id.is_empty());
     assert!(!intent.launch_attempt_id.is_empty());
+    let image = &verified_image(&intent).canonical_image_path;
+    let forms = cerebellum_windows::identity::checked_path_forms(image.as_os_str()).unwrap();
+    assert_eq!(
+        fixture.trace.startup.working_directory().as_deref(),
+        Path::new(forms.spawn()).parent(),
+        "CreateProcess must receive the Application folder, not the profile"
+    );
     fixture.close(&session, 1).await;
 }
 

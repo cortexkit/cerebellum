@@ -7,29 +7,33 @@ static WRITABLE: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static MACHINE_INSTALL_BYPASSED: AtomicU64 = AtomicU64::new(0);
 
-/// Record once after the journal durably records the verified launch request,
-/// including these measurements, and before process creation. Preparation
-/// failures and offline probes do not contribute to health.
-pub fn record_committed_install_writability(
-    writability: InstallWritability,
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RECORDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a launch only once its browser is ready. Failed attempts and
+/// offline checks do not contribute to health.
+pub(super) fn record_ready_install_writability(
+    writable: Option<bool>,
     machine_install_bypassed: bool,
 ) {
-    match writability {
-        InstallWritability::Writable => WRITABLE.fetch_add(1, Ordering::Relaxed),
-        InstallWritability::Unknown => UNKNOWN.fetch_add(1, Ordering::Relaxed),
-        InstallWritability::NotWritable => 0,
+    #[cfg(test)]
+    TEST_RECORDS.set(TEST_RECORDS.get() + 1);
+    match writable {
+        Some(true) => WRITABLE.fetch_add(1, Ordering::Relaxed),
+        None => UNKNOWN.fetch_add(1, Ordering::Relaxed),
+        Some(false) => 0,
     };
     if machine_install_bypassed {
         MACHINE_INSTALL_BYPASSED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Add the process-lifetime launch counts to a health reply:
-/// `browserInstallWritableLaunches` (Chrome launched from an install that
-/// programs running as this user can change), `browserInstallWritabilityUnknownLaunches`
-/// (the install's access checks could not reach a conclusion), and
-/// `browserMachineInstallBypassedLaunches` (a protected Program Files Chrome
-/// existed but a different Chrome was launched).
+/// Add the process-lifetime counts of launches that reached readiness to health.
+/// A bypass means the launch used a different file ID from the first openable
+/// native Program Files candidate, and that candidate's ACL snapshot read as
+/// not writable to the evaluating token.
 pub(crate) fn insert_health_metrics(metrics: &mut serde_json::Map<String, serde_json::Value>) {
     for (name, counter) in [
         ("browserInstallWritableLaunches", &WRITABLE),
@@ -73,19 +77,19 @@ mod tests {
         // Other tests in this process may launch too, and the counts only
         // grow, so each recorded launch must raise its own count by at least one.
         let before = health_counts();
-        record_committed_install_writability(InstallWritability::Writable, false);
+        record_ready_install_writability(Some(true), false);
         let after_writable = health_counts();
         assert!(
             after_writable[0] > before[0],
             "{before:?} {after_writable:?}"
         );
-        record_committed_install_writability(InstallWritability::Unknown, false);
+        record_ready_install_writability(None, false);
         let after_unknown = health_counts();
         assert!(
             after_unknown[1] > after_writable[1],
             "{after_writable:?} {after_unknown:?}"
         );
-        record_committed_install_writability(InstallWritability::NotWritable, true);
+        record_ready_install_writability(Some(false), true);
         let after_bypass = health_counts();
         assert!(
             after_bypass[2] > after_unknown[2],

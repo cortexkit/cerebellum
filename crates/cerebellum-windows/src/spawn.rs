@@ -43,6 +43,8 @@ pub use windows_sys::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, THREAD_TERMINATE,
 };
 
+#[cfg(feature = "spawn-test-fixtures")]
+pub mod access_probe;
 mod security;
 
 /// Open a new process handle with the requested Win32 access mask.
@@ -234,6 +236,11 @@ impl PreparedSpawn {
 
     pub fn command_line(&self) -> &[u16] {
         &self.command_line
+    }
+
+    #[cfg(feature = "spawn-test-fixtures")]
+    pub fn working_directory(&self) -> OsString {
+        OsString::from_wide(&self.directory[..self.directory.len() - 1])
     }
 
     /// Apply caller-supplied security descriptor text to the process and thread.
@@ -582,6 +589,19 @@ impl DevToolsProcess {
 
     pub fn process(&self) -> &RetainedProcessHandle {
         &self.process
+    }
+
+    #[cfg(feature = "spawn-test-fixtures")]
+    pub fn barred_primary_thread_id(&self) -> io::Result<u32> {
+        let thread = self.thread.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: The retained initial thread handle is live until resume.
+        let id =
+            unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread.as_raw_handle()) };
+        if id == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(id)
+        }
     }
 
     /// Read the root token's integrity RID and whether Administrators is enabled.

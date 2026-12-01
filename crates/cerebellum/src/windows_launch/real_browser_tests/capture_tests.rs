@@ -2,7 +2,9 @@ use std::{fs::OpenOptions, time::Duration};
 
 use super::*;
 use crate::{
+    browser_config::BrowserConfig,
     browser_launch::LaunchProfile,
+    browser_launch_service::ProductionLaunchService,
     login_capture::test_support::{fixture as vault_fixture, SharedFakeVault},
     tests::{bind_identity_for_test, capture_initial_reply, capture_late, ScriptedConsent},
 };
@@ -17,58 +19,9 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     assert!(!sign_in.exists());
 
     let home = TestHome::new();
-    let local = home.0.join("LocalAppData");
-    cerebellum_core::private_fs::create_dir(&local).unwrap();
-    cerebellum_core::private_fs::create_dir(&local.join("Temp")).unwrap();
-    let mut environment: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| !name.to_string_lossy().eq_ignore_ascii_case("LOCALAPPDATA"))
-        .collect();
-    environment.push(("LOCALAPPDATA".into(), local.into_os_string()));
-    let (planes, service) = Planes::with_windows_browser_test_root(
-        Arc::new(HealthState::new()),
-        explicit_config(),
-        &home.0,
-        DiscoveryRoots::new(None, None, None),
-        environment,
-    )
-    .unwrap();
-    let trace = Arc::new(LaunchTrace::default());
-    *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
-    let cingulate = ScriptedConsent::new();
-    cingulate
-        .raises("el_windows_capture_fixture")
-        .answered_in_call("el_windows_capture_fixture", "allow");
-    planes.routes.insert_for_test(
-        4,
-        1,
-        AcceptedBindFacts::from_bind(
-            &bind_identity_for_test(),
-            crate::session_caller_principal_for_test(),
-            Some(&json!({
-                "agentProjectId":"test-project", "sessionKind":"primary",
-                "effectiveCapabilityScope":["*"], "browserControlOperations":["browser.capture_login"],
-            })),
-            None,
-            &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
-        ),
-    );
-    let planes = cingulate.wire(planes, 4, 1);
-    let vault = vault_fixture().vault;
-    planes
-        .capture
-        .set_vault(Arc::new(SharedFakeVault(Arc::clone(&vault))));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let reply = capture_initial_reply(
-        &planes,
-        &tx,
-        &mut rx,
-        501,
-        json!({
-            "browser":"own", "credential_domain":"127.0.0.1", "account":"synthetic",
-            "login_url":"https://127.0.0.1/login", "fetch_url":"https://127.0.0.1/fetch",
-        }),
-    )
-    .await;
+    let (planes, service, trace, vault) =
+        capture_fixture(&home, explicit_config(), std::env::vars_os().collect());
+    let reply = capture_reply(&planes).await;
     assert_eq!(reply["outcome"], "capture_pending", "{reply}");
     let record = open_journal(&home.0).read_attempt(1).unwrap();
     assert_eq!(record.lifecycle, LifecycleState::Dispatched);
@@ -111,4 +64,102 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     assert!(at("job zero active") < at("connection dropped"));
     assert!(at("connection dropped") < at("custody and journal settled"));
     std::fs::remove_file(sign_in).unwrap();
+}
+
+fn capture_fixture(
+    home: &TestHome,
+    config: BrowserConfig,
+    environment: Vec<(OsString, OsString)>,
+) -> (
+    Planes,
+    Arc<ProductionLaunchService>,
+    Arc<LaunchTrace>,
+    Arc<crate::login_capture::test_support::FakeVault>,
+) {
+    let (planes, service) = Planes::with_windows_browser_test_root(
+        Arc::new(HealthState::new()),
+        config,
+        &home.0,
+        DiscoveryRoots::new(None, None, None),
+        environment,
+    )
+    .unwrap();
+    let trace = Arc::new(LaunchTrace::default());
+    *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
+    let cingulate = ScriptedConsent::new();
+    cingulate
+        .raises("el_windows_capture_fixture")
+        .answered_in_call("el_windows_capture_fixture", "allow");
+    planes.routes.insert_for_test(
+        4,
+        1,
+        AcceptedBindFacts::from_bind(
+            &bind_identity_for_test(),
+            crate::session_caller_principal_for_test(),
+            Some(&json!({
+                "agentProjectId":"test-project", "sessionKind":"primary",
+                "effectiveCapabilityScope":["*"], "browserControlOperations":["browser.capture_login"],
+            })),
+            None,
+            &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+        ),
+    );
+    let planes = cingulate.wire(planes, 4, 1);
+    let vault = vault_fixture().vault;
+    planes
+        .capture
+        .set_vault(Arc::new(SharedFakeVault(Arc::clone(&vault))));
+    (planes, service, trace, vault)
+}
+
+async fn capture_reply(planes: &Planes) -> Value {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    capture_initial_reply(
+        planes,
+        &tx,
+        &mut rx,
+        501,
+        json!({
+            "browser":"own", "credential_domain":"127.0.0.1", "account":"synthetic",
+            "login_url":"https://127.0.0.1/login", "fetch_url":"https://127.0.0.1/fetch",
+        }),
+    )
+    .await
+}
+
+async fn refuses_before_capture_effects(active: bool) {
+    let home = TestHome::new();
+    let mut config = Planes::short_test_browser_config();
+    config.executable_path = Some(home.0.join("not-chrome.exe"));
+    let environment = std::env::vars_os()
+        .filter(|(name, _)| !active || !name.eq_ignore_ascii_case("LOCALAPPDATA"))
+        .collect();
+    let (planes, service, trace, vault) = capture_fixture(&home, config, environment);
+    *service._test_session_active.lock().unwrap() = Some(active);
+    let root = service.capture_root().unwrap();
+    assert!(!root.exists());
+
+    let reply = capture_reply(&planes).await;
+    assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
+    assert_eq!(reply["reason"], "windows_session_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session."
+    );
+    assert!(
+        !root.exists(),
+        "the preflight must precede profile placement"
+    );
+    assert!(trace.events.lock().unwrap().is_empty());
+    assert_eq!(vault.calls(), 0);
+}
+
+#[tokio::test]
+async fn windows_capture_refuses_inactive_session_before_effects() {
+    refuses_before_capture_effects(false).await;
+}
+
+#[tokio::test]
+async fn windows_capture_refuses_unusable_local_app_data_before_effects() {
+    refuses_before_capture_effects(true).await;
 }

@@ -11,7 +11,7 @@ use cerebellum_windows::identity::read_process_image_identity;
 use cerebellum_windows::process::{
     observe_process_generation, retain_process_for_termination, ProcessGenerationLiveness,
 };
-use cerebellum_windows::{ProcessHandleError, ProcessStartTime};
+use cerebellum_windows::{current_process_token_facts, ProcessHandleError, ProcessStartTime};
 
 use crate::browser_launch::{
     AuthorizedLaunchIntent, BrowserProcessGeneration, LaunchProfile, OrphanProcessControlFailure,
@@ -56,12 +56,34 @@ impl WindowsOrphanProcessControl {
         expected: &VerifiedExecutableIdentity,
         generation: BrowserProcessGeneration,
     ) -> Result<(), OrphanProcessControlFailure> {
+        self.terminate_and_reap_with_elevation(
+            expected,
+            generation,
+            current_process_token_facts().map(|facts| facts.elevated),
+        )
+    }
+
+    pub(super) fn terminate_and_reap_with_elevation(
+        &self,
+        expected: &VerifiedExecutableIdentity,
+        generation: BrowserProcessGeneration,
+        elevated: Option<bool>,
+    ) -> Result<(), OrphanProcessControlFailure> {
         let ticks = generation
             .windows_filetime()
             .filter(|ticks| *ticks != 0)
             .ok_or(OrphanProcessControlFailure)?;
         if generation.pid == 0 {
             return Err(OrphanProcessControlFailure);
+        }
+        // A journal writable by this user cannot authorize a privileged kill.
+        // We can still settle an already-gone generation without opening it
+        // for termination.
+        if elevated != Some(false) {
+            return match self.observe_generation(generation) {
+                GenerationObservation::Absent => Ok(()),
+                _ => Err(OrphanProcessControlFailure),
+            };
         }
         let handle = match retain_process_for_termination(generation.pid) {
             Ok(handle) => handle,

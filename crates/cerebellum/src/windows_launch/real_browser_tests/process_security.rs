@@ -1,8 +1,13 @@
 use super::*;
+use cerebellum_windows::spawn::access_probe::{
+    open_thread_with_access, thread_description, thread_ids, PROCESS_SUSPEND_RESUME,
+    PROCESS_VM_OPERATION, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+};
 use cerebellum_windows::spawn::{
     open_process_with_access, read_command_line_arguments, LaunchEnvironment, PreparedSpawn,
     PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 use cerebellum_windows::{PreparedDevToolsPipe, ProcessHandleError, RetainedProcessHandle};
 use std::{
@@ -18,17 +23,32 @@ const RESPONSE: &str = "process-access-response.json";
 const WAIT_MS: u32 = 30_000;
 const DAEMON_RIGHTS: u32 =
     PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
-const ROOT_DENIED_RIGHTS: [(&str, u32); 4] = [
+const WRITE_DAC: u32 = 0x0004_0000;
+const CHILD_PROBE_RIGHTS: [(&str, u32); 4] = [
     ("PROCESS_DUP_HANDLE", PROCESS_DUP_HANDLE),
     ("PROCESS_VM_WRITE", PROCESS_VM_WRITE),
     ("PROCESS_VM_READ", PROCESS_VM_READ),
     ("PROCESS_CREATE_THREAD", PROCESS_CREATE_THREAD),
+];
+// The three THREAD_* access bits have different meanings on a process object:
+// PROCESS_VM_READ, PROCESS_CREATE_THREAD and PROCESS_VM_OPERATION, respectively.
+const PROCESS_ONLY_RIGHTS: [(&str, u32); 3] = [
+    ("PROCESS_VM_OPERATION", PROCESS_VM_OPERATION),
+    ("PROCESS_SUSPEND_RESUME", PROCESS_SUSPEND_RESUME),
+    ("WRITE_DAC", WRITE_DAC),
+];
+const THREAD_PROBE_RIGHTS: [(&str, u32); 4] = [
+    ("THREAD_SET_CONTEXT", THREAD_SET_CONTEXT),
+    ("THREAD_SUSPEND_RESUME", THREAD_SUSPEND_RESUME),
+    ("THREAD_GET_CONTEXT", THREAD_GET_CONTEXT),
+    ("WRITE_DAC", WRITE_DAC),
 ];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Request {
     Chrome {
         root: u32,
+        primary_tid: u32,
         children: Vec<ChildTarget>,
     },
     Production(PathBuf),
@@ -53,7 +73,21 @@ struct ChildAccess {
     opens: Vec<(String, String)>,
 }
 
-type ProbeReply = Result<Vec<ChildAccess>, String>;
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct TargetAccess {
+    object: String,
+    id: u32,
+    description: Option<String>,
+    opens: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProbeReadings {
+    targets: Vec<TargetAccess>,
+    children: Vec<ChildAccess>,
+}
+
+type ProbeReply = Result<ProbeReadings, String>;
 
 #[tokio::test]
 #[ignore = "requires native installed Chrome; runs in the Windows CI real-browser phase"]
@@ -100,16 +134,28 @@ async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_r
     );
     let probe = run_medium_helper(Request::Chrome {
         root: process.pid(),
+        primary_tid: fixture.trace.root_primary_tid.lock().unwrap().unwrap(),
         children: targets,
     });
     if let Ok(access) = &probe {
-        report_child_access(access);
+        report_targets(&access.targets);
+        report_child_access(&access.children);
     }
     let child_check = children.map(drop);
     drop(process);
     fixture.close(&session, 1).await;
     probe.unwrap_or_else(|error| panic!("Chrome process access: {error}"));
     child_check.unwrap_or_else(|error| panic!("renderer sandbox: {error}"));
+}
+
+#[cfg(test)]
+fn report_targets(targets: &[TargetAccess]) {
+    for row in targets {
+        eprintln!(
+            "same-user {} {} {:?}: {:?}",
+            row.object, row.id, row.description, row.opens
+        );
+    }
 }
 
 #[cfg(test)]
@@ -202,7 +248,8 @@ fn check_job_children(
 fn windows_browser_real_production_entry_restricts_dup_handle() {
     let exe = std::env::var_os("CK_WINDOWS_CEREBELLUM_FIXTURE")
         .expect("CI must supply the built production ck-cerebellum");
-    run_medium_helper(Request::Production(exe.into())).unwrap();
+    let readings = run_medium_helper(Request::Production(exe.into())).unwrap();
+    report_targets(&readings.targets);
 }
 
 fn run_medium_helper(request: Request) -> ProbeReply {
@@ -257,17 +304,24 @@ fn process_access_helper() {
         return;
     };
     let reply = match serde_json::from_slice::<Request>(&bytes).unwrap() {
-        Request::Chrome { root, children } => check_access(root, true)
-            .map(|()| children.into_iter().map(observe_child_access).collect()),
-        Request::Production(exe) => check_production(&home, exe)
-            .map(|()| Vec::new())
-            .map_err(|error| error.to_string()),
-        Request::Sibling(pid) => check_access(pid, false).map(|()| Vec::new()),
+        Request::Chrome {
+            root,
+            primary_tid,
+            children,
+        } => check_target_access(root, Some(primary_tid)).map(|targets| ProbeReadings {
+            targets,
+            children: children.into_iter().map(observe_child_access).collect(),
+        }),
+        Request::Production(exe) => check_production(&home, exe).map_err(|error| error.to_string()),
+        Request::Sibling(pid) => check_target_access(pid, None).map(|targets| ProbeReadings {
+            targets,
+            ..ProbeReadings::default()
+        }),
     };
     fs::write(home.join(RESPONSE), serde_json::to_vec(&reply).unwrap()).unwrap();
 }
 
-fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
+fn check_process_access(pid: u32, object: &str) -> Result<TargetAccess, String> {
     for (name, mask) in [
         ("SYNCHRONIZE", PROCESS_SYNCHRONIZE),
         ("daemon rights", DAEMON_RIGHTS),
@@ -283,23 +337,85 @@ fn check_access(pid: u32, chrome: bool) -> Result<(), String> {
     open_process_with_access(pid, PROCESS_TERMINATE)
         .map_err(|error| format!("OpenProcess(PROCESS_TERMINATE) for {pid}: {error:?}"))?;
     let mut failures = Vec::new();
-    for (name, mask) in
-        ROOT_DENIED_RIGHTS
-            .into_iter()
-            .take(if chrome { ROOT_DENIED_RIGHTS.len() } else { 1 })
-    {
+    let mut opens = Vec::new();
+    for (name, mask) in CHILD_PROBE_RIGHTS.into_iter().chain(PROCESS_ONLY_RIGHTS) {
         match open_process_with_access(pid, mask) {
-            Err(ProcessHandleError::AccessDenied) => {}
+            Err(ProcessHandleError::AccessDenied) => {
+                opens.push((name.into(), "AccessDenied".into()));
+            }
             other => failures.push(format!(
                 "OpenProcess({name}) for {pid}: expected access denied, got {other:?}"
             )),
         }
     }
     if failures.is_empty() {
-        Ok(())
+        opens.push(("daemon rights".into(), "opened".into()));
+        Ok(TargetAccess {
+            object: object.into(),
+            id: pid,
+            description: None,
+            opens,
+        })
     } else {
         Err(failures.join("; "))
     }
+}
+
+fn check_target_access(pid: u32, primary_tid: Option<u32>) -> Result<Vec<TargetAccess>, String> {
+    let chrome = primary_tid.is_some();
+    let process_label = if chrome {
+        "Chrome root OpenProcess"
+    } else {
+        "cerebellum OpenProcess"
+    };
+    let mut rows = vec![check_process_access(pid, process_label)?];
+    let tids =
+        thread_ids(pid).map_err(|error| format!("thread snapshot for PID {pid}: {error}"))?;
+    if tids.len() < 2 || primary_tid.is_some_and(|tid| !tids.contains(&tid)) {
+        return Err(format!(
+            "expected live threads for PID {pid} (primary {primary_tid:?}): {tids:?}"
+        ));
+    }
+    for tid in tids {
+        let primary = Some(tid) == primary_tid;
+        let object = match (chrome, primary) {
+            (true, true) => "Chrome primary OpenThread",
+            (true, false) => "Chrome later root OpenThread",
+            (false, _) => "cerebellum OpenThread",
+        };
+        let query = open_thread_with_access(tid, THREAD_QUERY_LIMITED_INFORMATION);
+        if primary && query.is_err() {
+            return Err(format!(
+                "{object}({tid}, THREAD_QUERY_LIMITED_INFORMATION): {query:?}"
+            ));
+        }
+        let description = query
+            .as_ref()
+            .ok()
+            .and_then(|handle| thread_description(handle).ok());
+        let mut opens = Vec::new();
+        for (name, mask) in THREAD_PROBE_RIGHTS {
+            let result = open_thread_with_access(tid, mask);
+            let reading = match &result {
+                Ok(_) => "opened".into(),
+                Err(error) if error.raw_os_error() == Some(5) => "AccessDenied".into(),
+                Err(error) => error.to_string(),
+            };
+            if primary && reading != "AccessDenied" {
+                return Err(format!(
+                    "{object}({tid}, {name}): expected access denied, got {reading}"
+                ));
+            }
+            opens.push((name.into(), reading));
+        }
+        rows.push(TargetAccess {
+            object: object.into(),
+            id: tid,
+            description,
+            opens,
+        });
+    }
+    Ok(rows)
 }
 
 fn observe_child_access(target: ChildTarget) -> ChildAccess {
@@ -313,7 +429,7 @@ fn observe_child_access(target: ChildTarget) -> ChildAccess {
         ("daemon rights", DAEMON_RIGHTS),
     ]
     .into_iter()
-    .chain(ROOT_DENIED_RIGHTS)
+    .chain(CHILD_PROBE_RIGHTS)
     .map(|(name, mask)| {
         let result = match open_process_with_access(target.pid, mask) {
             Ok(handle) if mask == PROCESS_SYNCHRONIZE => {
@@ -334,7 +450,7 @@ fn read_response(home: &Path) -> ProbeReply {
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid helper response: {error}"))?
 }
 
-fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
+fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
     use subc_os::registration_channel::{RegistrationPipe, DAEMON_PID_ENV, REGISTRATION_PIPE_ENV};
     use subc_transport::{connection_file, ConnectionInfo, Endpoint};
 
@@ -426,7 +542,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
             "sibling access probe exited: {status}"
         )));
     }
-    read_response(&sibling_home)
+    let readings = read_response(&sibling_home)
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
     if module.0.try_wait()?.is_some() {
         return Err(module_fixture_error(
@@ -436,7 +552,7 @@ fn check_production(home: &Path, exe: PathBuf) -> io::Result<()> {
         ));
     }
     drop(registration);
-    Ok(())
+    Ok(readings)
 }
 
 fn module_fixture_error(

@@ -147,7 +147,7 @@ fn prepare_with_image(
                     disposition: LaunchProfile::Registry(ProfileDisposition::Durable),
                 },
                 canonical_directory: path.to_path_buf(),
-                working_directory: PathBuf::from(forms.spawn()),
+                profile_directory: PathBuf::from(forms.spawn()),
                 attempt_id: attempt.into(),
                 holder_id: reservation.claim.holder_id().as_str().into(),
                 supervisor: current_supervisor_generation().unwrap(),
@@ -261,6 +261,7 @@ fn compound_failure(after_release: bool) {
     };
     let count = RESUMES.get();
     let spawns = SPAWN_ATTEMPTS.get();
+    let metric_records = crate::windows_launch::writability::TEST_RECORDS.get();
     let result = without_accounting(|| {
         service.launch_prepared(
             prepared,
@@ -290,6 +291,11 @@ fn compound_failure(after_release: bool) {
     assert_eq!(rollback.calls, 0);
     assert_eq!(SPAWN_ATTEMPTS.get() - spawns, 1);
     assert_eq!(RESUMES.get() - count, usize::from(after_release));
+    assert_eq!(
+        crate::windows_launch::writability::TEST_RECORDS.get(),
+        metric_records,
+        "an attempted launch that never reached readiness must not count in health"
+    );
     assert!(!BREAK_RELEASED_PIPE.get());
     assert_eq!(
         journal.read_attempt(1).unwrap().attachment_slots.len(),
@@ -588,12 +594,62 @@ fn windows_orphan_termination_leaves_a_different_generation_alive() {
         .unwrap();
     assert!(!observed.exit_signaled().unwrap());
     control
-        .terminate_and_reap(
+        .terminate_and_reap_with_elevation(
             &VerifiedExecutableIdentity::WindowsImage(expected),
             BrowserProcessGeneration::from_windows_filetime(pid, ticks),
+            Some(false),
         )
         .unwrap();
     assert!(observed.exit_signaled().unwrap());
+}
+
+#[test]
+fn windows_orphan_termination_refuses_a_matching_generation_with_the_wrong_image() {
+    use crate::windows_launch::recovery::WindowsOrphanProcessControl;
+
+    let home = TestHome::new();
+    let (_helper, pid) = start_helper(&home.0, "orphan-control");
+    let observed = cerebellum_windows::retain_process_handle_for_image(pid).unwrap();
+    let ProcessStartTime::Started(ticks) = observed.creation_time() else {
+        panic!("fixture generation could not be read");
+    };
+    let mut expected = orphan_fixture_identity(&observed);
+    expected.file_id[0] ^= 1;
+    assert!(WindowsOrphanProcessControl {
+        reap_deadline: WAIT
+    }
+    .terminate_and_reap_with_elevation(
+        &VerifiedExecutableIdentity::WindowsImage(expected),
+        BrowserProcessGeneration::from_windows_filetime(pid, ticks),
+        Some(false),
+    )
+    .is_err());
+    assert!(!observed.exit_signaled().unwrap());
+}
+
+#[test]
+fn windows_orphan_termination_refuses_journal_evidence_when_elevated() {
+    use crate::windows_launch::recovery::WindowsOrphanProcessControl;
+
+    let home = TestHome::new();
+    let (_helper, pid) = start_helper(&home.0, "orphan-control");
+    let observed = cerebellum_windows::retain_process_handle_for_image(pid).unwrap();
+    let ProcessStartTime::Started(ticks) = observed.creation_time() else {
+        panic!("fixture generation could not be read");
+    };
+    let expected = VerifiedExecutableIdentity::WindowsImage(orphan_fixture_identity(&observed));
+    for elevation in [Some(true), None] {
+        assert!(WindowsOrphanProcessControl {
+            reap_deadline: WAIT
+        }
+        .terminate_and_reap_with_elevation(
+            &expected,
+            BrowserProcessGeneration::from_windows_filetime(pid, ticks),
+            elevation,
+        )
+        .is_err());
+        assert!(!observed.exit_signaled().unwrap());
+    }
 }
 
 fn orphan_fixture_identity(

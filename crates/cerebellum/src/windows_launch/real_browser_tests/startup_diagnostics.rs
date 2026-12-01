@@ -24,11 +24,16 @@ pub(super) struct StartupDiagnostics {
 struct Facts {
     log: Option<PathBuf>,
     invocation: Option<String>,
+    working_directory: Option<PathBuf>,
     root: Option<String>,
     exit: Option<String>,
 }
 
 impl StartupDiagnostics {
+    pub(super) fn working_directory(&self) -> Option<PathBuf> {
+        self.facts.lock().unwrap().working_directory.clone()
+    }
+
     pub(super) fn in_test_home(home: &Path) -> Self {
         Self {
             root: Some(home.to_owned()),
@@ -75,7 +80,9 @@ pub(crate) fn observe_invocation(
     environment: &[(OsString, OsString)],
 ) {
     if let Some(trace) = current_trace() {
-        trace.startup.facts.lock().unwrap().invocation = Some(format!(
+        let mut facts = trace.startup.facts.lock().unwrap();
+        facts.working_directory = Some(working.to_owned());
+        facts.invocation = Some(format!(
             "canonical profile={canonical:?}\nWin32 working directory={working:?}\nargv={:?}\nallowlisted environment={environment:?}",
             read_command_line_arguments(line),
         ));

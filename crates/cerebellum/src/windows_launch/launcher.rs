@@ -32,7 +32,7 @@ use super::discovery::{PreparedExecutable, Revocation};
 #[path = "process_dacl.rs"]
 mod process_dacl;
 use super::teardown::{drain_failure, drain_job, Released};
-use super::writability::{record_committed_install_writability, InstallWritability};
+use super::writability::{record_ready_install_writability, InstallWritability};
 use process_dacl::browser_descriptors;
 
 #[cfg(test)]
@@ -48,7 +48,7 @@ pub(crate) struct ProfileLaunchInput {
     pub route: LaunchRouteIdentity,
     pub profile: LaunchProfileIdentity,
     pub canonical_directory: PathBuf,
-    pub working_directory: PathBuf,
+    pub profile_directory: PathBuf,
     pub attempt_id: String,
     pub holder_id: String,
     pub supervisor: SupervisorGeneration,
@@ -65,12 +65,12 @@ impl PreparedWindowsLaunch {
         input: ProfileLaunchInput,
         environment: LaunchEnvironment,
     ) -> Result<Self, PlatformLaunchError> {
-        check_working_directory(&input.canonical_directory, &input.working_directory)?;
-        let crash_dumps = input.working_directory.join("crash-dumps");
+        check_profile_directory(&input.canonical_directory, &input.profile_directory)?;
+        let crash_dumps = input.profile_directory.join("crash-dumps");
         checked_path_forms(crash_dumps.as_os_str()).map_err(|_| PlatformLaunchError::Spawn)?;
 
         let pipe = PreparedDevToolsPipe::new().map_err(|_| PlatformLaunchError::Spawn)?;
-        let mut arguments = browser_launch_arguments(&input.working_directory, &crash_dumps);
+        let mut arguments = browser_launch_arguments(&input.profile_directory, &crash_dumps);
         arguments.push(pipe.handle_argument());
         #[cfg(test)]
         let headful_ci = crate::test_browser::windows_headful_ci();
@@ -89,7 +89,7 @@ impl PreparedWindowsLaunch {
         }
         if input.profile.disposition == crate::browser_launch::LaunchProfile::Capture {
             let expected = input
-                .working_directory
+                .profile_directory
                 .to_str()
                 .ok_or(PlatformLaunchError::Spawn)?;
             let mut directories = exact_text.iter().filter_map(|arg| {
@@ -102,19 +102,16 @@ impl PreparedWindowsLaunch {
         }
 
         let entries = environment.entries().to_vec();
-        let spawn = PreparedSpawn::new(
-            Path::new(executable.held.paths().spawn()),
-            &arguments,
-            &input.working_directory,
-            environment,
-        )
-        .map_err(|_| PlatformLaunchError::Spawn)?;
+        let image = Path::new(executable.held.paths().spawn());
+        let application = image.parent().ok_or(PlatformLaunchError::Spawn)?;
+        let spawn = PreparedSpawn::new(image, &arguments, application, environment)
+            .map_err(|_| PlatformLaunchError::Spawn)?;
         let (process_dacl, thread_dacl) = browser_descriptors()?;
         let spawn = spawn.with_security(process_dacl, thread_dacl);
         #[cfg(test)]
         super::real_browser_tests::observe_invocation(
             &input.canonical_directory,
-            &input.working_directory,
+            Path::new(&spawn.working_directory()),
             spawn.command_line(),
             &entries,
         );
@@ -187,7 +184,7 @@ impl PreparedWindowsLaunch {
         clock: &mut impl HandshakeClock,
         rollback: &mut impl FailedLaunchRollback,
     ) -> Result<ReadyAttestedBrowser<Released, WindowsCdpPipe>, AttestedReadinessError> {
-        launch_attested_to_readiness_with_pipe(
+        let ready = launch_attested_to_readiness_with_pipe(
             journal,
             &mut self.launcher,
             &self.request,
@@ -200,14 +197,23 @@ impl PreparedWindowsLaunch {
             deadline_ms,
             clock,
             rollback,
-        )
+        )?;
+        if let VerifiedExecutableIdentity::WindowsImage(image) =
+            &self.request.verified_executable_identity
+        {
+            record_ready_install_writability(
+                image.install_writable_by_user,
+                image.machine_install_bypassed,
+            );
+        }
+        Ok(ready)
     }
 }
 
-fn check_working_directory(canonical: &Path, working: &Path) -> Result<(), PlatformLaunchError> {
+fn check_profile_directory(canonical: &Path, profile: &Path) -> Result<(), PlatformLaunchError> {
     let forms =
         checked_path_forms(canonical.as_os_str()).map_err(|_| PlatformLaunchError::Spawn)?;
-    if canonical.as_os_str() != forms.stored() || working.as_os_str() != forms.spawn() {
+    if canonical.as_os_str() != forms.stored() || profile.as_os_str() != forms.spawn() {
         return Err(PlatformLaunchError::Spawn);
     }
     Ok(())
@@ -250,12 +256,6 @@ impl BarredProcessLauncher for WindowsLauncher {
             executable,
         } = self.prepared.take().ok_or(PlatformLaunchError::Spawn)?;
         let attempt = attempt_key()?;
-        // The launch pipeline stores the verified image and exact arguments
-        // in the journal before allowing process creation.
-        record_committed_install_writability(
-            executable.install_writable_by_user,
-            executable.machine_install_bypassed,
-        );
         #[cfg(not(test))]
         let spawn_result = spawn.spawn(pipe, attempt);
         #[cfg(test)]
@@ -341,6 +341,8 @@ impl BarredLaunchProcess for WindowsBarredProcess {
             response,
             ..
         } = self;
+        #[cfg(test)]
+        let primary_tid = process.barred_primary_thread_id().ok();
         process
             .resume()
             .map_err(|_| drain_failure(&process, PlatformLaunchError::ProcessControl))?;
@@ -349,7 +351,7 @@ impl BarredLaunchProcess for WindowsBarredProcess {
         let (command, response) = {
             RESUMES.with(|count| count.set(count.get() + 1));
             super::real_browser_tests::mark("resumed");
-            super::real_browser_tests::observe_root(&process);
+            super::real_browser_tests::observe_root(&process, primary_tid);
             if BREAK_RELEASED_PIPE.replace(false) {
                 let (broken_command, broken_response, reader, writer) = PreparedDevToolsPipe::new()
                     .expect("private pipe for the released failure fixture")
