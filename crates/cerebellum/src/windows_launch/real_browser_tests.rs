@@ -371,7 +371,7 @@ async fn windows_browser_real_refuses_missing_local_app_data_before_launch_effec
     );
     assert_eq!(
         reply["remedy"],
-        "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session."
+        "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit."
     );
     // The first trace event is discovery; custody and process creation come later.
     assert!(fixture.trace.events.lock().unwrap().is_empty());
