@@ -584,17 +584,6 @@ impl DevToolsProcess {
         &self.process
     }
 
-    /// Set the suspended child's primary token default DACL before release.
-    pub fn set_token_default_dacl(&self, descriptor: &str) -> io::Result<()> {
-        if self.thread.is_none() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let descriptor = security::Descriptor::new(descriptor)?;
-        // The token object already exists. This sets the default for future
-        // objects without changing the token object's own DACL.
-        token::set_child_default_dacl(self.process.raw_handle(), descriptor.dacl()?)
-    }
-
     /// Read the root token's integrity RID and whether Administrators is enabled.
     pub fn token_integrity_and_administrators(&self) -> io::Result<(u32, bool)> {
         self.process.token_integrity_and_administrators()
@@ -750,17 +739,17 @@ mod token {
     };
     use std::mem::offset_of;
     use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, LUID,
+        ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ,
     };
     use windows_sys::Win32::Security::{
         AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetLengthSid,
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl,
-        SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenStatistics,
-        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid,
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
-        SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
-        TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-        TOKEN_STATISTICS, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+        SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, WinMediumLabelSid, ACCESS_ALLOWED_ACE, ACL,
+        ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        WELL_KNOWN_SID_TYPE,
     };
     use windows_sys::Win32::System::SystemServices::{
         SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_ENABLED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID,
@@ -826,7 +815,7 @@ mod token {
                 size_of::<TOKEN_MANDATORY_LABEL>() as u32 + label.sid.len,
             ))?;
         }
-        set_token_object_bootstrap_dacl(&restricted)?;
+        set_broker_default_dacl(&restricted)?;
         let (integrity, enabled) = readings(&restricted, administrators.as_ptr())?;
         if integrity != SECURITY_MANDATORY_MEDIUM_RID as u32 || enabled {
             return Err(io::Error::other(
@@ -836,10 +825,12 @@ mod token {
         Ok(Some(restricted))
     }
 
-    fn set_token_object_bootstrap_dacl(restricted: &OwnedHandle) -> io::Result<()> {
+    fn set_broker_default_dacl(restricted: &OwnedHandle) -> io::Result<()> {
         // Windows uses TokenDefaultDacl for the new process's token object,
         // not the descriptor of the token passed to CreateProcessAsUserW.
-        // Chromium needs to reopen its own token to create sandbox tokens.
+        // Chromium needs to open tokens with token rights to create sandbox
+        // targets. The default ACL also applies to objects other than tokens:
+        // do not reuse the root's process-object access mask here.
         // An elevated default DACL can grant full access to Administrators
         // but not to the user, so it stops working after Administrators is disabled.
         let (user, bytes) = token_information(restricted, TokenUser)?;
@@ -878,45 +869,15 @@ mod token {
                 for (sid, rights) in entries {
                     bool_result(AddAccessAllowedAce(acl, ACL_REVISION, rights, sid))?;
                 }
-                set_default_dacl(restricted, acl)
+                let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+                bool_result(SetTokenInformation(
+                    restricted.as_raw_handle(),
+                    TokenDefaultDacl,
+                    (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                    size_of::<TOKEN_DEFAULT_DACL>() as u32,
+                ))
             }
         })?
-    }
-
-    pub(super) fn set_child_default_dacl(process: HANDLE, acl: *mut ACL) -> io::Result<()> {
-        let child = open_token(process, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
-        // SAFETY: GetCurrentProcess returns a live pseudo-handle.
-        let parent = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
-        let child_id = token_id(&child)?;
-        let parent_id = token_id(&parent)?;
-        if (child_id.HighPart, child_id.LowPart) == (parent_id.HighPart, parent_id.LowPart) {
-            return Err(io::Error::other(
-                "child and supervisor share a primary token",
-            ));
-        }
-        set_default_dacl(&child, acl)
-    }
-
-    fn token_id(token: &OwnedHandle) -> io::Result<LUID> {
-        let (statistics, bytes) = token_information(token, TokenStatistics)?;
-        if bytes < size_of::<TOKEN_STATISTICS>() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: The pointer-aligned buffer contains the checked statistics header.
-        Ok(unsafe { (*statistics.as_ptr().cast::<TOKEN_STATISTICS>()).TokenId })
-    }
-
-    fn set_default_dacl(token: &OwnedHandle, acl: *mut ACL) -> io::Result<()> {
-        let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
-        // SAFETY: The ACL and the token are live. Windows copies the ACL.
-        unsafe {
-            bool_result(SetTokenInformation(
-                token.as_raw_handle(),
-                TokenDefaultDacl,
-                (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
-                size_of::<TOKEN_DEFAULT_DACL>() as u32,
-            ))
-        }
     }
 
     #[repr(C)]
