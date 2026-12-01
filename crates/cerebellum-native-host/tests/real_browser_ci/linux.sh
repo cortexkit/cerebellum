@@ -56,5 +56,12 @@ if [[ $ID == ubuntu ]]; then
   chrome_path_stat
 fi
 
+snap_skip=()
+if [[ ${CK_SNAP_CHROMIUM_UNAVAILABLE:-} == 1 ]]; then
+  # The workflow could not install the Chromium snap from the Snap Store.
+  echo 'NOT VERIFIED: linux::refusals::ubuntu_snap_chromium_is_refused (Chromium snap not installed)'
+  snap_skip=(--skip linux::refusals::ubuntu_snap_chromium_is_refused)
+fi
+
 "${test_command[@]}" linux:: -- --ignored --skip linux::fixture_entry --skip "$skip" \
-  --skip "$unprotected_test" --nocapture --test-threads=1
+  --skip "$unprotected_test" "${snap_skip[@]}" --nocapture --test-threads=1
