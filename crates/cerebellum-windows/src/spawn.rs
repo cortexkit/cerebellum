@@ -6,7 +6,7 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+    CreateJobObjectW, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
@@ -583,6 +583,12 @@ pub struct DevToolsProcess {
     thread: Option<OwnedHandle>,
 }
 
+/// Counts from one JobObjectBasicAccountingInformation reading.
+pub struct JobProcessCounts {
+    pub active: u32,
+    pub total: u32,
+}
+
 impl DevToolsProcess {
     pub fn pid(&self) -> u32 {
         self.pid
@@ -652,6 +658,10 @@ impl DevToolsProcess {
     }
 
     pub fn active_processes(&self) -> io::Result<u32> {
+        Ok(self.job_process_counts()?.active)
+    }
+
+    pub fn job_process_counts(&self) -> io::Result<JobProcessCounts> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: The output matches the information class and the job is live.
         unsafe {
@@ -663,7 +673,10 @@ impl DevToolsProcess {
                 null_mut(),
             ))?;
         }
-        Ok(accounting.ActiveProcesses)
+        Ok(JobProcessCounts {
+            active: accounting.ActiveProcesses,
+            total: accounting.TotalProcesses,
+        })
     }
 
     /// Take a PID snapshot through the retained job handle.
@@ -713,6 +726,33 @@ impl DevToolsProcess {
                 .collect();
         }
         Err(io::Error::from_raw_os_error(ERROR_MORE_DATA as i32))
+    }
+
+    /// Retain the root or open a waitable handle and read its job membership.
+    pub fn retain_job_member(&self, pid: u32) -> io::Result<RetainedProcessHandle> {
+        if pid == self.pid {
+            return self
+                .process
+                .as_handle()
+                .try_clone_to_owned()
+                .map(RetainedProcessHandle::from_owned);
+        }
+        let handle =
+            open_process_with_access(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+                .map_err(|error| io::Error::other(format!("open: {error:?}")))?;
+        let mut in_job = 0;
+        // SAFETY: Both handles are live and in_job is a writable BOOL.
+        unsafe {
+            bool_result(IsProcessInJob(
+                handle.raw_handle(),
+                self.job.handle.as_raw_handle(),
+                &mut in_job,
+            ))?;
+        }
+        if in_job == 0 {
+            return Err(io::Error::other("no longer a member of this job"));
+        }
+        Ok(handle)
     }
 
     /// Wait for a notification from this attempt. Job messages are hints;

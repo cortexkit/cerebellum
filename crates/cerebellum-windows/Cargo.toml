@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [features]
 bridge-test-identities = []
-spawn-test-fixtures = []
+spawn-test-fixtures = ["windows-sys/Win32_System_RestartManager"]
 
 [[bin]]
 name = "ckdev-windows-spawn-child"

@@ -28,6 +28,7 @@ use super::discovery::DiscoveryRoots;
 use super::recovery::CustodyLocks;
 
 mod ambient_data;
+mod cleanup_diagnostics;
 mod startup_diagnostics;
 pub(crate) use startup_diagnostics::{
     append_startup_logging, observe_invocation, observe_startup_exit,
@@ -104,10 +105,15 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
+        let Err(error) = fs::remove_dir_all(&self.0) else {
+            return;
+        };
+        if !std::thread::panicking() {
+            panic!(
+                "could not remove Windows browser fixture {}: {error}\n{}",
+                self.0.display(),
+                cleanup_diagnostics::report(&self.0),
+            );
         }
     }
 }
