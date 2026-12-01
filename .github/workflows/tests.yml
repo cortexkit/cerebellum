@@ -252,13 +252,26 @@ jobs:
           sudo apt-get install -y "$chrome_deb"
           # Ubuntu's chromium-browser package installs the Chromium snap, which
           # downloads from the Snap Store at install time. Only the snap-refusal
-          # test needs it, so a Snap Store outage skips that one test, loudly,
-          # instead of failing every Chrome predicate in this job.
+          # test needs it. A failure whose output names the Snap Store skips
+          # that one test, loudly; any other failure (package scripts, apt,
+          # dpkg, the runner) fails the job.
+          snap_chrome=/snap/chromium/current/usr/lib/chromium-browser/chrome
+          install_log="$RUNNER_TEMP/chromium-browser-install.log"
           for attempt in 1 2 3; do
-            sudo apt-get install -y chromium-browser && break
+            if sudo apt-get install -y chromium-browser 2>&1 | tee "$install_log"; then
+              break
+            fi
             sudo dpkg --configure -a || true
+            if [ -x "$snap_chrome" ]; then
+              echo "Chromium snap is usable after dpkg --configure -a (attempt $attempt)."
+              break
+            fi
+            if ! grep -q 'api\.snapcraft\.io' "$install_log"; then
+              echo 'chromium-browser install failed for a reason other than the Snap Store:' >&2
+              exit 1
+            fi
             if [ "$attempt" = 3 ]; then
-              echo '::warning title=NOT VERIFIED::Snap Chromium refusal not tested: the Snap Store did not answer after 3 tries.'
+              echo '::warning title=NOT VERIFIED::Snap Chromium refusal not tested: the Snap Store (api.snapcraft.io) failed all 3 install attempts.'
               echo 'CK_SNAP_CHROMIUM_UNAVAILABLE=1' >> "$GITHUB_ENV"
             fi
           done
