@@ -1,6 +1,7 @@
 //! Job accounting and retained process exit signals together prove drain.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,15 @@ use crate::browser_session::{
 use crate::cdp::WindowsCdpPipe;
 
 mod members;
-use members::{wait_for_member, MemberTracker};
+use members::{wait_for_member, DrainAccounting, MemberTracker};
 
 const TEARDOWN_LIMIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+static UNSEEN_JOB_PROCESSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unseen_job_processes() -> u64 {
+    UNSEEN_JOB_PROCESSES.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy)]
 struct DrainPolicy {
@@ -65,7 +71,10 @@ pub(super) fn drain_job(process: &DevToolsProcess) -> Result<(), PlatformLaunchE
 type ObservedMembers = MemberTracker<Arc<RetainedProcessHandle>>;
 
 #[derive(Default)]
-struct JobDrain(OnceLock<io::Result<Mutex<ObservedMembers>>>);
+struct JobDrain {
+    tracker: OnceLock<io::Result<Mutex<ObservedMembers>>>,
+    accounting_reported: OnceLock<()>,
+}
 
 impl JobDrain {
     fn tracker(
@@ -75,11 +84,14 @@ impl JobDrain {
     ) -> io::Result<MutexGuard<'_, ObservedMembers>> {
         // The connection owner and shutdown backstop may both initiate exit.
         // Keep the first accounting read; a later baseline could hide an admission.
-        self.0
+        self.tracker
             .get_or_init(|| {
                 check_deadline(deadline)?;
                 let entry = process.job_process_counts()?;
-                MemberTracker::at_entry(entry.total, entry.active).map(Mutex::new)
+                Ok(Mutex::new(MemberTracker::at_entry(
+                    entry.total,
+                    entry.active,
+                )))
             })
             .as_ref()
             .map_err(|error| io::Error::other(format!("job entry accounting: {error}")))?
@@ -87,12 +99,16 @@ impl JobDrain {
             .map_err(|_| io::Error::other("job member tracker poisoned"))
     }
 
-    fn sample(
-        &self,
+    fn sample(&self, process: &DevToolsProcess, deadline: Instant) -> io::Result<JobProcessCounts> {
+        let mut tracker = self.tracker(process, deadline)?;
+        Self::sample_members(process, deadline, &mut tracker)
+    }
+
+    fn sample_members(
         process: &DevToolsProcess,
         deadline: Instant,
-    ) -> io::Result<(JobProcessCounts, usize)> {
-        let mut tracker = self.tracker(process, deadline)?;
+        tracker: &mut ObservedMembers,
+    ) -> io::Result<JobProcessCounts> {
         check_deadline(deadline)?;
         let started = system_time_100ns();
         let ids = process.job_process_ids();
@@ -120,8 +136,8 @@ impl JobDrain {
         }
         check_deadline(deadline)?;
         let counts = process.job_process_counts()?;
-        tracker.record_total(counts.total)?;
-        Ok((counts, tracker.len()))
+        tracker.record_total(counts.total);
+        Ok(counts)
     }
 
     fn terminate(&self, process: &DevToolsProcess, deadline: Instant) {
@@ -170,13 +186,34 @@ impl JobDrain {
             wait_for_member(process.process(), deadline, wait)?;
         }
         members.prove_exit_after_zero(deadline, |handle, timeout| wait(handle, timeout))?;
-        let (counts, observed) = self.sample(process, deadline)?;
-        check_deadline(deadline)?;
-        if counts.active != 0 || observed != members.len() {
+        let accounting = {
+            let mut tracker = self.tracker(process, deadline)?;
+            let counts = Self::sample_members(process, deadline, &mut tracker)?;
+            check_deadline(deadline)?;
+            tracker.completion_after_wait(counts.active, &members)
+        };
+        let Some(accounting) = accounting else {
             return Ok(false);
-        }
-        members.reconcile(counts.total)?;
+        };
+        self.record_accounting(accounting);
         Ok(true)
+    }
+
+    fn record_accounting(&self, accounting: DrainAccounting) {
+        // Normal connection shutdown and the forced-termination fallback can
+        // both prove that the same job has drained. Count it only once.
+        self.accounting_reported.get_or_init(|| {
+            if let Some(unseen) = accounting.unseen.filter(|&count| count != 0) {
+                UNSEEN_JOB_PROCESSES.fetch_add(u64::from(unseen), Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            if accounting.unseen != Some(0) {
+                super::real_browser_tests::report_failure(
+                    "job member teardown accounting (advisory)",
+                    accounting.diagnostic,
+                );
+            }
+        });
     }
 }
 
@@ -205,9 +242,7 @@ fn prove_zero_active(
             if _policy.suppress_accounting {
                 return None;
             }
-            let active = drain
-                .sample(process, deadline)
-                .map(|(counts, _)| counts.active);
+            let active = drain.sample(process, deadline).map(|counts| counts.active);
             #[cfg(test)]
             if let Err(error) = &active {
                 if !std::mem::replace(&mut reported_accounting_error, true) {
@@ -580,6 +615,33 @@ pub(super) mod test_hooks {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_job_teardown_unseen_processes_reach_health() {
+        let count = || {
+            let subc_protocol::session::ModuleControlResponse::HealthCheck {
+                metrics: Some(metrics),
+                ..
+            } = crate::with_process_gauges(crate::HealthState::new().report())
+            else {
+                panic!("health reports metrics");
+            };
+            metrics["browserTeardownUnseenJobProcesses"]
+                .as_u64()
+                .expect("health reports a cumulative count")
+        };
+        let mut tracker = MemberTracker::at_entry(1, 1);
+        tracker.observe([1], |_| Ok(()));
+        tracker.record_total(3);
+        let members = tracker.snapshot();
+        members
+            .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
+            .unwrap();
+        let before = count();
+        JobDrain::default().record_accounting(tracker.completion_after_wait(0, &members).unwrap());
+        // Other tests may also complete drains in this process.
+        assert!(count() >= before + 2);
+    }
 
     #[test]
     fn windows_job_teardown_polls_when_the_packet_is_missing_or_foreign() {

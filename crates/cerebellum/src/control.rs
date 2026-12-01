@@ -519,6 +519,8 @@ async fn send_principal_denied(
 ///   `windows_launch::writability::insert_health_metrics`):
 ///   `browserInstallWritableLaunches`, `browserInstallWritabilityUnknownLaunches`
 ///   and `browserMachineInstallBypassedLaunches`;
+/// - `browserTeardownUnseenJobProcesses`, the Windows count of processes admitted
+///   during completed browser teardowns but never retained for an exit wait;
 /// - `pictureReadsPastLifetime`, fronted picture reads that outlived their
 ///   lifetime (`PICTURE_READ_LIFETIME_MS`) and had their fronting lock
 ///   released as for a timed-out read: how many have still not returned
@@ -555,7 +557,13 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             json!(cerebellum_linux::desktop_reaper_wait_failures()),
         );
         #[cfg(all(windows, windows_agent_browser_reviewed))]
-        crate::windows_launch::writability::insert_health_metrics(metrics);
+        {
+            crate::windows_launch::writability::insert_health_metrics(metrics);
+            metrics.insert(
+                "browserTeardownUnseenJobProcesses".into(),
+                json!(crate::windows_launch::teardown::unseen_job_processes()),
+            );
+        }
         metrics.insert(
             "windowImageWithholding".into(),
             computer_capability::image_withholding::image_withholding_counts(),

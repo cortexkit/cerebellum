@@ -3,28 +3,38 @@ use std::io;
 use std::time::{Duration, Instant};
 
 pub(super) struct MemberTracker<H> {
-    history: u32,
+    history: Option<u32>,
     last_total: u32,
     handles: BTreeMap<u32, H>,
+    #[cfg(test)]
     last_observation_error: Option<String>,
+    #[cfg(test)]
+    retention_errors: BTreeMap<u32, String>,
+}
+
+pub(super) struct DrainAccounting {
+    pub(super) unseen: Option<u32>,
+    #[cfg(test)]
+    pub(super) diagnostic: String,
 }
 
 impl<H> MemberTracker<H> {
-    pub(super) fn at_entry(total: u32, active: u32) -> io::Result<Self> {
-        // The entry accounting read separates previously absent members from
-        // those we must observe. A child that exits just before entry is not
-        // waited on; one still active at entry must be retained or counted missing.
-        let history = total.checked_sub(active).ok_or_else(|| {
-            io::Error::other(format!(
-                "job process count mismatch: entry total={total}, active={active}"
-            ))
-        })?;
-        Ok(Self {
+    pub(super) fn at_entry(total: u32, active: u32) -> Self {
+        // A child that exits just before entry is history and isn't waited on.
+        // A child never retained by any pass also isn't waited on. Once the job
+        // reports zero active members, it has left the job and counts as unseen.
+        let history = total.checked_sub(active);
+        Self {
             history,
             last_total: total,
             handles: BTreeMap::new(),
-            last_observation_error: None,
-        })
+            #[cfg(test)]
+            last_observation_error: history
+                .is_none()
+                .then(|| format!("invalid entry counts: total={total}, active={active}")),
+            #[cfg(test)]
+            retention_errors: BTreeMap::new(),
+        }
     }
 
     pub(super) fn observe(
@@ -37,26 +47,37 @@ impl<H> MemberTracker<H> {
                 match retain(pid) {
                     Ok(handle) => {
                         slot.insert(handle);
+                        #[cfg(test)]
+                        self.retention_errors.remove(&pid);
                     }
-                    Err(error) => self.last_observation_error = Some(format!("PID {pid}: {error}")),
+                    Err(_error) => {
+                        #[cfg(test)]
+                        self.retention_errors.insert(pid, _error.to_string());
+                    }
                 }
             }
         }
     }
 
-    pub(super) fn note_error(&mut self, error: impl std::fmt::Display) {
-        self.last_observation_error = Some(error.to_string());
+    pub(super) fn note_error(&mut self, _error: impl std::fmt::Display) {
+        #[cfg(test)]
+        {
+            self.last_observation_error = Some(_error.to_string());
+        }
     }
 
-    pub(super) fn record_total(&mut self, total: u32) -> io::Result<()> {
+    pub(super) fn record_total(&mut self, total: u32) {
         if total < self.last_total {
-            return Err(io::Error::other(format!(
-                "job process count mismatch: total decreased from {} to {total}",
-                self.last_total,
-            )));
+            #[cfg(test)]
+            {
+                self.last_observation_error = Some(format!(
+                    "total decreased from {} to {total}",
+                    self.last_total,
+                ));
+            }
+            self.history = None;
         }
         self.last_total = total;
-        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
@@ -68,17 +89,54 @@ impl<H> MemberTracker<H> {
         H: Clone,
     {
         MemberSnapshot {
-            history: self.history,
             handles: self.handles.clone(),
-            last_observation_error: self.last_observation_error.clone(),
         }
+    }
+
+    /// Once the snapshot has signaled, return evidence only if the final pass
+    /// shows a zero-active job and did not add a handle we still need to wait on.
+    pub(super) fn completion_after_wait(
+        &self,
+        active: u32,
+        waited: &MemberSnapshot<H>,
+    ) -> Option<DrainAccounting> {
+        if active != 0 || self.len() != waited.len() {
+            return None;
+        }
+        let unseen = self.history.and_then(|history| {
+            self.last_total
+                .checked_sub(history)?
+                .checked_sub(self.len().try_into().ok()?)
+        });
+        Some(DrainAccounting {
+            unseen,
+            #[cfg(test)]
+            diagnostic: self.count_diagnostic(unseen),
+        })
+    }
+
+    #[cfg(test)]
+    fn count_diagnostic(&self, unseen: Option<u32>) -> String {
+        let show = |count: Option<u32>| count.map_or_else(|| "unknown".into(), |n| n.to_string());
+        let mut detail = format!(
+            "total={}, historical={}, retained={}, unseen={}",
+            self.last_total,
+            show(self.history),
+            self.len(),
+            show(unseen),
+        );
+        if !self.retention_errors.is_empty() {
+            detail.push_str(&format!("; unretained PIDs: {:?}", self.retention_errors));
+        }
+        if let Some(error) = &self.last_observation_error {
+            detail.push_str(&format!("; last observation error: {error}"));
+        }
+        detail
     }
 }
 
 pub(super) struct MemberSnapshot<H> {
-    history: u32,
     handles: BTreeMap<u32, H>,
-    last_observation_error: Option<String>,
 }
 
 impl<H> MemberSnapshot<H> {
@@ -103,22 +161,6 @@ impl<H> MemberSnapshot<H> {
         }
         Ok(())
     }
-
-    pub(super) fn reconcile(&self, total: u32) -> io::Result<()> {
-        if total.checked_sub(self.history).map(|count| count as usize) == Some(self.len()) {
-            return Ok(());
-        }
-        let detail = self
-            .last_observation_error
-            .as_ref()
-            .map(|error| format!("; last observation error: {error}"))
-            .unwrap_or_default();
-        Err(io::Error::other(format!(
-            "job process count mismatch: total={total}, historical={}, retained={}{detail}",
-            self.history,
-            self.len(),
-        )))
-    }
 }
 
 pub(super) fn wait_for_member<H>(
@@ -142,7 +184,7 @@ mod tests {
 
     #[test]
     fn windows_job_teardown_rejects_an_unsignaled_member_after_zero() {
-        let mut tracker = MemberTracker::at_entry(2, 2).unwrap();
+        let mut tracker = MemberTracker::at_entry(2, 2);
         tracker.observe([1, 2], |pid| Ok(pid == 1));
         let snapshot = tracker.snapshot();
         let mut observed = Vec::new();
@@ -161,13 +203,13 @@ mod tests {
 
     #[test]
     fn windows_job_teardown_accepts_a_late_admission_that_was_retained_and_waited_on() {
-        let mut tracker = MemberTracker::at_entry(4, 1).unwrap();
+        let mut tracker = MemberTracker::at_entry(4, 1);
         tracker.observe([1], |pid| Ok(pid as u64));
         tracker.observe([1, 2], |pid| {
             assert_eq!(pid, 2, "do not reopen a retained process handle");
             Ok(200_u64)
         });
-        tracker.record_total(5).unwrap();
+        tracker.record_total(5);
         assert_eq!(tracker.len(), 2);
         let snapshot = tracker.snapshot();
         let mut waited = Vec::new();
@@ -178,23 +220,63 @@ mod tests {
             })
             .unwrap();
         assert_eq!(waited, [1, 200]);
-        snapshot.reconcile(5).unwrap();
+        assert_eq!(
+            tracker.completion_after_wait(0, &snapshot).unwrap().unseen,
+            Some(0)
+        );
     }
 
     #[test]
-    fn windows_job_teardown_rejects_a_member_that_entered_and_left_between_passes() {
-        let mut tracker = MemberTracker::at_entry(4, 1).unwrap();
+    fn windows_job_teardown_releases_and_counts_a_member_that_entered_and_left_between_passes() {
+        let mut tracker = MemberTracker::at_entry(4, 1);
         tracker.observe([1], |_| Ok(()));
         tracker.observe([], |_| panic!("the late member already left"));
-        tracker.record_total(5).unwrap();
+        tracker.record_total(5);
         let snapshot = tracker.snapshot();
         snapshot
             .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
             .unwrap();
-        let error = snapshot.reconcile(5).unwrap_err();
+        assert!(tracker.completion_after_wait(1, &snapshot).is_none());
+        let accounting = tracker
+            .completion_after_wait(0, &snapshot)
+            .expect("release with zero active and all seen handles signaled");
+        assert_eq!(accounting.unseen, Some(1));
         assert_eq!(
-            error.to_string(),
-            "job process count mismatch: total=5, historical=3, retained=1",
+            accounting.diagnostic,
+            "total=5, historical=3, retained=1, unseen=1",
         );
+    }
+
+    #[test]
+    fn windows_job_teardown_counts_an_unretained_pid_and_reports_its_error() {
+        let mut tracker = MemberTracker::at_entry(1, 1);
+        tracker.observe([1], |_| Ok(()));
+        tracker.observe([2], |_| Err(io::Error::other("handle access denied")));
+        tracker.record_total(2);
+        let snapshot = tracker.snapshot();
+        snapshot
+            .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
+            .unwrap();
+        let accounting = tracker.completion_after_wait(0, &snapshot).unwrap();
+        assert_eq!(accounting.unseen, Some(1));
+        assert!(accounting
+            .diagnostic
+            .contains("2: \"handle access denied\""));
+    }
+
+    #[test]
+    fn windows_job_teardown_can_release_when_the_telemetry_total_is_invalid() {
+        let mut tracker = MemberTracker::at_entry(2, 1);
+        tracker.observe([1], |_| Ok(()));
+        tracker.record_total(1);
+        let snapshot = tracker.snapshot();
+        snapshot
+            .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
+            .unwrap();
+        let accounting = tracker.completion_after_wait(0, &snapshot).unwrap();
+        assert_eq!(accounting.unseen, None);
+        assert!(accounting
+            .diagnostic
+            .contains("total decreased from 2 to 1"));
     }
 }
