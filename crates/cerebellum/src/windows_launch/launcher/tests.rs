@@ -387,12 +387,35 @@ fn windows_browser_real_barred_image_through_a_hard_link_refuses_before_attestat
         executable.image_id.volume_serial_number(),
         claim.volume_serial_number
     );
+    // Both NT paths the comparison sees on the held side: the name the
+    // launch holds, and the name the process is created through.
+    let held_path = executable.held.read_native_image_path();
+    let link_path = held_original
+        .launcher
+        .prepared
+        .as_ref()
+        .unwrap()
+        .executable
+        .held
+        .read_native_image_path();
     let mut journal =
         DurableLaunchJournal::open(launch_journal_config(), InMemoryJournalStorage::new()).unwrap();
-    assert!(matches!(
-        through_link.commit_barred(&mut journal),
-        Err(AttestedLaunchError::ImageAttestationFailed { .. })
-    ));
+    match through_link.commit_barred(&mut journal) {
+        Err(AttestedLaunchError::ImageAttestationFailed { .. }) => {}
+        Err(other) => panic!(
+            "expected ImageAttestationFailed, got {other:?}; held {held_path:?}; link {link_path:?}"
+        ),
+        Ok((barred, _)) => {
+            let reading = cerebellum_windows::identity::read_process_image(
+                barred.process.process().as_handle(),
+            );
+            let reaped = barred.terminate_and_reap();
+            panic!(
+                "the launch committed; process image {reading:?}; held {held_path:?}; \
+                 link {link_path:?}; reap {reaped:?}"
+            );
+        }
+    }
     assert!(journal.read_attempt(1).unwrap().attachment_slots.is_empty());
 }
 
