@@ -171,3 +171,76 @@ fn bypassed_machine_install_is_a_warning_with_the_reviewed_summary() {
     assert!(finding.evidence().is_empty());
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
 }
+
+/// A protected Program Files copy of Chrome and a configured per-user copy:
+/// doctor reports the bypass, and does not when the protected copy itself is
+/// configured. The copies' explicit DACLs leave out Administrators, so they
+/// read as protected even for the elevated GitHub runner token.
+#[cfg(test)]
+#[test]
+#[ignore = "requires native Chrome copied into a test-owned protected machine root"]
+fn windows_browser_real_doctor_reports_a_bypassed_protected_install() {
+    use cerebellum_windows::writability::InstallFixtureAcl;
+    fn copy_tree(source: &Path, destination: &Path) {
+        std::fs::create_dir_all(destination).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let target = destination.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    fn open_acls(path: &Path, acls: &mut Vec<InstallFixtureAcl>) {
+        acls.push(InstallFixtureAcl::open(path).unwrap());
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                open_acls(&entry.unwrap().path(), acls);
+            }
+        }
+    }
+    let chrome = PathBuf::from(
+        std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
+            .expect("the real-browser phase must name installed Chrome"),
+    );
+    let mut nonce = [0; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let scratch = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "ck-doctor-bypass-{:016x}",
+        u64::from_le_bytes(nonce)
+    ));
+    let program_files = scratch.join("program-files");
+    let machine = program_files.join(r"Google\Chrome\Application");
+    let per_user = scratch.join(r"per-user\Application");
+    copy_tree(chrome.parent().unwrap(), &machine);
+    copy_tree(chrome.parent().unwrap(), &per_user);
+    // Every WRITE_DAC handle is taken before any entry is protected, so the
+    // handles' Drop can restore access for cleanup.
+    let mut acls = Vec::new();
+    open_acls(&machine, &mut acls);
+    for acl in &acls {
+        acl.read_execute().unwrap();
+    }
+    let roots = DiscoveryRoots::new(Some(program_files), None, None);
+    let ids = |findings: Vec<Finding>| {
+        findings
+            .iter()
+            .map(|finding| finding.id().as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(install_findings(&roots, Some(&per_user.join("chrome.exe")))),
+        [
+            "browser.install_writable",
+            "browser.machine_install_bypassed"
+        ]
+    );
+    assert_eq!(
+        ids(install_findings(&roots, Some(&machine.join("chrome.exe")))),
+        Vec::<String>::new()
+    );
+    drop(acls);
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
