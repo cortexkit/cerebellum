@@ -15,7 +15,7 @@ pub const SESSION_STATE_ACTIVE: WTS_CONNECTSTATE_CLASS = WTSActive;
 #[derive(Debug)]
 pub struct SessionConnection {
     pub session_id: u32,
-    pub state: WTS_CONNECTSTATE_CLASS,
+    pub state: io::Result<WTS_CONNECTSTATE_CLASS>,
 }
 
 pub fn current_process_session_connection() -> io::Result<SessionConnection> {
@@ -24,6 +24,13 @@ pub fn current_process_session_connection() -> io::Result<SessionConnection> {
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(SessionConnection {
+        session_id,
+        state: session_connect_state(session_id),
+    })
+}
+
+fn session_connect_state(session_id: u32) -> io::Result<WTS_CONNECTSTATE_CLASS> {
     let mut data = null_mut();
     let mut bytes = 0;
     // Null selects the local server. On success Windows owns the buffer
@@ -49,8 +56,7 @@ pub fn current_process_session_connection() -> io::Result<SessionConnection> {
     });
     // The buffer is still owned by this call, even if its length was wrong.
     unsafe { WTSFreeMemory(data.cast()) };
-    let state = state.ok_or(io::ErrorKind::InvalidData)?;
-    Ok(SessionConnection { session_id, state })
+    state.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 pub fn current_local_app_data_path() -> io::Result<PathBuf> {

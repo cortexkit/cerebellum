@@ -154,6 +154,8 @@ pub use registry_values::set_current_user_default_string;
 pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
+#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+pub use token_facts::current_process_token_owner_sid;
 #[cfg(target_os = "windows")]
 pub use token_facts::{
     current_process_token_elevation_type, current_process_token_facts,

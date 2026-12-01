@@ -629,6 +629,9 @@ impl DevToolsProcess {
 #[cfg(test)]
 pub(crate) use token::browser_token as test_browser_token;
 
+#[cfg(feature = "spawn-test-fixtures")]
+pub use token::current_process_token_administrators_enabled;
+
 mod token {
     use super::{
         bool_result, io, null, null_mut, size_of, AsRawHandle, FromRawHandle, OwnedHandle, HANDLE,
@@ -808,6 +811,13 @@ mod token {
         readings(&token, Sid::new(WinBuiltinAdministratorsSid)?.as_ptr())
     }
 
+    #[cfg(feature = "spawn-test-fixtures")]
+    pub fn current_process_token_administrators_enabled() -> io::Result<bool> {
+        // GetCurrentProcess returns a live pseudo-handle for the primary token query.
+        let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+        administrators_enabled(&token, Sid::new(WinBuiltinAdministratorsSid)?.as_ptr())
+    }
+
     fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
         let mut handle = null_mut();
         // SAFETY: The caller provides a live process reference; a successful
@@ -857,14 +867,17 @@ mod token {
                 .ok_or(io::ErrorKind::InvalidData)?;
             *GetSidSubAuthority(sid, u32::from(last))
         };
-        let enabled = with_token_groups(token, |groups| {
+        Ok((integrity, administrators_enabled(token, administrators)?))
+    }
+
+    fn administrators_enabled(token: &OwnedHandle, administrators: PSID) -> io::Result<bool> {
+        with_token_groups(token, |groups| {
             groups.iter().any(|group| {
                 // SAFETY: Both SID pointers refer to live SID buffers.
                 group.Attributes & SE_GROUP_ENABLED as u32 != 0
                     && unsafe { EqualSid(group.Sid, administrators) != 0 }
             })
-        })?;
-        Ok((integrity, enabled))
+        })
     }
 
     fn with_token_groups<T>(

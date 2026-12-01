@@ -11,8 +11,11 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TokenElevation,
     TokenElevationType as TOKEN_ELEVATION_TYPE_CLASS, TokenElevationTypeDefault,
     TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenUser, PSID,
-    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(feature = "spawn-test-fixtures")]
+use windows_sys::Win32::Security::{TokenOwner, TOKEN_OWNER};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,26 +86,50 @@ pub fn current_process_token_user_sid() -> io::Result<String> {
 }
 
 fn token_user_sid(token: Token) -> io::Result<String> {
+    let data = token_information(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    // A successful TokenUser query initialized the header and SID in `data`.
+    unsafe { sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+#[cfg(feature = "spawn-test-fixtures")]
+pub fn current_process_token_owner_sid() -> io::Result<String> {
+    // Read the default owner from the primary token, not an impersonation token.
+    let token = Token::open(unsafe { GetCurrentProcess() })?;
+    let data = token_information(&token, TokenOwner, size_of::<TOKEN_OWNER>())?;
+    // A successful TokenOwner query initialized the header in `data`.
+    let owner = unsafe { (*data.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+    if owner.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // The owner SID returned by the query remains live in `data`.
+    unsafe { sid_text(owner) }
+}
+
+fn token_information(
+    token: &Token,
+    class: TOKEN_INFORMATION_CLASS,
+    header_size: usize,
+) -> io::Result<Vec<usize>> {
     let mut needed = 0;
     // SAFETY: The token is live; the null output asks for the buffer length.
-    let ok = unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
+    let ok = unsafe { GetTokenInformation(token.0, class, null_mut(), 0, &mut needed) };
     if ok == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(error);
         }
     }
-    if (needed as usize) < size_of::<TOKEN_USER>() {
+    if (needed as usize) < header_size {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut data = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
     let mut written = 0;
-    // SAFETY: data has enough space, is pointer-aligned, and stays alive until
-    // the SID pointer from TOKEN_USER is no longer needed.
+    // SAFETY: data has enough space and is pointer-aligned. Returning the
+    // vector keeps pointers into the allocation live for the caller.
     let ok = unsafe {
         GetTokenInformation(
             token.0,
-            TokenUser,
+            class,
             data.as_mut_ptr().cast(),
             needed,
             &mut written,
@@ -111,11 +138,10 @@ fn token_user_sid(token: Token) -> io::Result<String> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if (written as usize) < size_of::<TOKEN_USER>() {
+    if (written as usize) < header_size {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    // A successful TokenUser query initialized the header and SID in `data`.
-    unsafe { sid_text((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    Ok(data)
 }
 
 /// # Safety

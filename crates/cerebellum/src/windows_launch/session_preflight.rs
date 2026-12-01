@@ -43,39 +43,123 @@ impl WindowsSessionUnavailable {
 pub(super) fn require_current_session(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<(), serde_json::Value> {
+    windows::CurrentSessionReadings::read(environment).require()
+}
+
+#[cfg(all(windows, feature = "windows-browser-release"))]
+mod windows {
+    use super::{require_session, LaunchSessionFacts, WindowsSessionUnavailable};
     use cerebellum_windows::{
         current_local_app_data_path, current_process_session_connection,
-        current_process_token_user_sid, profile_fs::HeldRoot, SESSION_STATE_ACTIVE,
+        current_process_token_user_sid,
+        profile_fs::{HeldRoot, OpenError},
+        FileIdentity, SessionConnection, SESSION_STATE_ACTIVE,
     };
+    use std::ffi::OsString;
+    use std::io;
     use std::path::Path;
+    #[cfg(test)]
+    use std::path::PathBuf;
 
-    let session = current_process_session_connection().ok();
-    let known = current_local_app_data_path().ok().and_then(|path| {
-        HeldRoot::open_for_security_read(path.components().as_path(), false, |_, _| Ok(())).ok()
-    });
-    // The spawn environment keeps the last value for each case-insensitive
-    // name. Check that snapshot, not the environment of the launching thread.
-    let launch_folder = environment
-        .iter()
-        .rev()
-        .find(|(name, _)| name.eq_ignore_ascii_case("LOCALAPPDATA"))
-        .and_then(|(_, path)| {
-            HeldRoot::open(Path::new(path).components().as_path(), false, |_, _| Ok(()))
-                .ok()?
-                .read_identity()
-                .ok()
-        });
-    let owner = known.as_ref().and_then(|root| root.owner_sid().ok());
-    let user = current_process_token_user_sid().ok();
-    require_session(LaunchSessionFacts {
-        session_id: session.as_ref().map(|session| session.session_id),
-        active: session.is_some_and(|session| session.state == SESSION_STATE_ACTIVE),
-        known_folder: known.as_ref().and_then(|root| root.read_identity().ok()),
-        launch_folder,
-        folder_owner_sid: owner.as_deref(),
-        process_user_sid: user.as_deref(),
-    })
-    .map_err(WindowsSessionUnavailable::refusal)
+    #[cfg_attr(test, derive(Debug))]
+    struct KnownFolderReading {
+        owner_sid: io::Result<String>,
+        identity: Result<FileIdentity, OpenError>,
+    }
+
+    pub(super) struct CurrentSessionReadings {
+        session: io::Result<SessionConnection>,
+        #[cfg(test)]
+        known_folder_path: io::Result<PathBuf>,
+        #[cfg(test)]
+        captured_local_app_data: Option<OsString>,
+        known_folder: Option<Result<KnownFolderReading, OpenError>>,
+        captured_local_app_data_identity: Option<Result<FileIdentity, OpenError>>,
+        token_user_sid: io::Result<String>,
+    }
+
+    impl CurrentSessionReadings {
+        pub(super) fn read(environment: &[(OsString, OsString)]) -> Self {
+            let session = current_process_session_connection();
+            let known_folder_path = current_local_app_data_path();
+            let known = known_folder_path.as_ref().ok().map(|path| {
+                HeldRoot::open_for_security_read(path.components().as_path(), false, |_, _| Ok(()))
+            });
+            // The spawn environment keeps the last value for each case-insensitive
+            // name. Read that snapshot instead of the ambient process environment.
+            let captured_local_app_data = environment
+                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case("LOCALAPPDATA"))
+                .map(|(_, path)| path.as_os_str());
+            let captured_local_app_data_identity = captured_local_app_data.map(|path| {
+                HeldRoot::open(Path::new(path).components().as_path(), false, |_, _| Ok(()))?
+                    .read_identity()
+            });
+            let known_folder = known.map(|reading| {
+                reading.map(|root| KnownFolderReading {
+                    owner_sid: root.owner_sid(),
+                    identity: root.read_identity(),
+                })
+            });
+            Self {
+                session,
+                #[cfg(test)]
+                known_folder_path,
+                #[cfg(test)]
+                captured_local_app_data: captured_local_app_data.map(ToOwned::to_owned),
+                known_folder,
+                captured_local_app_data_identity,
+                token_user_sid: current_process_token_user_sid(),
+            }
+        }
+
+        pub(super) fn require(&self) -> Result<(), serde_json::Value> {
+            let session = self.session.as_ref().ok();
+            let known = self
+                .known_folder
+                .as_ref()
+                .and_then(|folder| folder.as_ref().ok());
+            let launch_folder = self
+                .captured_local_app_data_identity
+                .as_ref()
+                .and_then(|identity| identity.as_ref().ok());
+            require_session(LaunchSessionFacts {
+                session_id: session.map(|session| session.session_id),
+                active: session
+                    .is_some_and(|session| matches!(session.state, Ok(SESSION_STATE_ACTIVE))),
+                known_folder: known.and_then(|folder| folder.identity.as_ref().ok()),
+                launch_folder,
+                folder_owner_sid: known.and_then(|folder| folder.owner_sid.as_deref().ok()),
+                process_user_sid: self.token_user_sid.as_deref().ok(),
+            })
+            .map_err(WindowsSessionUnavailable::refusal)
+        }
+
+        #[cfg(test)]
+        pub(super) fn print_native_diagnostics(&self) {
+            let token_owner_sid = cerebellum_windows::current_process_token_owner_sid();
+            let administrators_enabled =
+                cerebellum_windows::spawn::current_process_token_administrators_enabled();
+            println!(
+                "Windows launch session preflight readings:\n\
+                 Session id and WTSConnectState: {:#?}\n\
+                 Current user's known LocalAppData path: {:?}\n\
+                 Known folder identity and owner SID: {:#?}\n\
+                 Captured LOCALAPPDATA: {:?}\n\
+                 Captured LOCALAPPDATA identity: {:#?}\n\
+                 TokenUser SID: {:?}\n\
+                 TokenOwner SID: {token_owner_sid:?}\n\
+                 Token Administrators enabled: {administrators_enabled:?}",
+                self.session,
+                self.known_folder_path,
+                self.known_folder,
+                self.captured_local_app_data,
+                self.captured_local_app_data_identity,
+                self.token_user_sid,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +243,8 @@ mod tests {
     #[ignore = "requires an interactive Windows runner with a loaded user profile"]
     fn windows_browser_real_hosted_runner_has_a_usable_launch_session() {
         let environment: Vec<_> = std::env::vars_os().collect();
-        require_current_session(&environment).unwrap();
+        let readings = windows::CurrentSessionReadings::read(&environment);
+        readings.print_native_diagnostics();
+        readings.require().unwrap();
     }
 }
