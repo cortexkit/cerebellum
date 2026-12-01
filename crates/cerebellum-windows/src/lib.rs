@@ -57,6 +57,8 @@ mod process_readings;
 pub mod profile_fs;
 #[cfg(windows)]
 mod registry_values;
+#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+mod restart_manager_fixture;
 #[cfg(any(target_os = "windows", test))]
 mod session;
 #[cfg(windows)]
@@ -155,6 +157,8 @@ pub use pointer_facts::{
 pub use process_readings::system_time_100ns;
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
+#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFileHolder};
 #[cfg(windows)]
 pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]
