@@ -131,7 +131,14 @@ fn check(home: &Path, expected: &[ExpectedFinding]) {
         findings.push((finding.id().as_str(), finding.summary()));
     }
     findings.sort_unstable();
-    assert_eq!(findings, expected);
+    // Findings carry no evidence, so show the whole reply on a mismatch.
+    assert_eq!(
+        findings,
+        expected,
+        "doctor stdout: {}\nmachine install for this token: {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        machine_install()
+    );
 }
 
 fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -271,10 +278,15 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
 
     fs::remove_file(&exe).unwrap();
     check(&home.0, &[MISSING, PENDING]);
-    // Without a configured path, discovery selects the Program Files Chrome
-    // itself, found through the known folder despite the ProgramFiles variable
-    // set above. Selecting it is never a bypass; only its writability shows.
-    fs::remove_file(&config).unwrap();
+    // A browser block without a path makes doctor run discovery, which
+    // selects the Program Files Chrome itself through the known folder,
+    // although the ProgramFiles variable set above names an empty folder.
+    // Selecting it is never a bypass; only its writability shows.
+    fs::write(
+        &config,
+        br#"{"browser":{"expected_identity":{"windows_publisher":"Google LLC"}}}"#,
+    )
+    .unwrap();
     let mut expected = match machine {
         InstallWritability::Writable => vec![WRITABLE],
         InstallWritability::Unknown => vec![UNKNOWN],
@@ -283,6 +295,9 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     expected.push(PENDING);
     expected.sort_unstable();
     check(&home.0, &expected);
+    // Without a config file doctor checks no install at all.
+    fs::remove_file(&config).unwrap();
+    check(&home.0, &[PENDING]);
     assert_eq!(snapshot(&data), before);
 
     let manifest = doctor(&home.0, &["manifest"]);
