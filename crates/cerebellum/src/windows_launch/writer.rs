@@ -38,6 +38,7 @@ pub(super) struct LaunchState {
     profile_root: HeldManagedRoot,
     journal: JournalStore,
     pub(super) pending: Vec<AuthorizedLaunchIntent>,
+    pub(super) stranded_capture_records: usize,
     _scratch: Option<ScratchHome>,
 }
 
@@ -109,11 +110,14 @@ impl LaunchState {
             },
         )?
         .ok_or(Failure::JournalOpen)?;
+        let stranded_capture_records =
+            super::capture::count_stranded_records(capture_root, &startup.pending);
         drop(guard);
         Ok(Self {
             profile_root,
             journal: JournalStore::Durable(writer),
             pending: startup.pending,
+            stranded_capture_records,
             _scratch: None,
         })
     }
@@ -136,6 +140,7 @@ impl LaunchState {
             profile_root,
             journal: JournalStore::Isolated(Box::new(Mutex::new(startup.journal))),
             pending: startup.pending,
+            stranded_capture_records: 0,
             _scratch: Some(scratch),
         })
     }

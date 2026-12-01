@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
@@ -37,6 +38,12 @@ mod writer;
 pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_config};
 
 pub(crate) use live::reap_unpublished;
+
+static STRANDED_CAPTURE_RECORDS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn stranded_capture_records() -> usize {
+    STRANDED_CAPTURE_RECORDS.load(Ordering::Relaxed)
+}
 
 #[cfg(test)]
 type TestTrace = Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>;
@@ -146,6 +153,12 @@ impl ProductionLaunchService {
     }
 
     pub(crate) fn publish_recovery(&self, registry: &LaunchRecoveryRegistry) {
+        STRANDED_CAPTURE_RECORDS.store(
+            self.startup
+                .as_ref()
+                .map_or(0, |startup| startup.stranded_capture_records),
+            Ordering::Relaxed,
+        );
         registry.publish(Arc::new(WindowsRecoveryClear {
             pending: self
                 .startup
