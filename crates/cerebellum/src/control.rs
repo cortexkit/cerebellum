@@ -523,6 +523,9 @@ async fn send_principal_denied(
 ///   failed since startup; threads that never run the hook are not counted;
 /// - `browserTeardownUnseenJobProcesses`, the Windows count of processes admitted
 ///   during completed browser teardowns but never retained for an exit wait;
+/// - `browserStrandedCaptureRecords`, the number of pending Windows capture
+///   records in the last published startup recovery whose recorded profile path
+///   could not be matched to the checked capture root;
 /// - `pictureReadsPastLifetime`, fronted picture reads that outlived their
 ///   lifetime (`PICTURE_READ_LIFETIME_MS`) and had their fronting lock
 ///   released as for a timed-out read: how many have still not returned
@@ -561,6 +564,10 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         {
             crate::windows_launch::writability::insert_health_metrics(metrics);
+            metrics.insert(
+                "browserStrandedCaptureRecords".into(),
+                json!(crate::browser_launch_service::stranded_capture_records()),
+            );
             metrics.insert(
                 "browserTeardownUnseenJobProcesses".into(),
                 json!(crate::windows_launch::teardown::unseen_job_processes()),

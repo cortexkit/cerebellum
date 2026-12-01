@@ -14,7 +14,7 @@ use cerebellum_windows::profile_fs::private_directory_descriptor;
 use crate::{
     browser::Tracker,
     browser_launch::{
-        AuthorizedLaunchIntent, BrowserProcessGeneration, BrowserProcessLiveness,
+        AuthorizedLaunchIntent, BrowserProcessGeneration, BrowserProcessLiveness, LaunchProfile,
         OrphanProfileCustodyFailure,
     },
     browser_launch_shared::stamped_context,
@@ -154,6 +154,34 @@ pub(super) fn capture_id(attempt: &str) -> Option<&str> {
 
 pub(super) fn profile_directory(root: &Path, id: &str) -> PathBuf {
     root.join("profiles").join(format!("profile-{id}"))
+}
+
+pub(super) fn count_stranded_records(
+    root: Option<&Path>,
+    pending: &[AuthorizedLaunchIntent],
+) -> usize {
+    let mut placements = pending
+        .iter()
+        .filter_map(|intent| {
+            if intent.profile.disposition != LaunchProfile::Capture {
+                return None;
+            }
+            let id = capture_id(&intent.launch_attempt_id)?;
+            Some((id, canonical_profile_path(intent).ok()?))
+        })
+        .peekable();
+    if placements.peek().is_none() {
+        return 0;
+    }
+    // Only the current root is inspected. A journal path is evidence to
+    // compare, never a path for the diagnostic to open.
+    let root = root.and_then(|path| checked_root(path).ok());
+    placements
+        .filter(|(id, directory)| {
+            root.as_ref()
+                .is_none_or(|root| profile_directory(root.canonical_path(), id) != *directory)
+        })
+        .count()
 }
 
 pub(super) fn custody_key(project: &str, conversation: &str, attempt: &str) -> ProfileCustodyKey {
@@ -479,6 +507,10 @@ impl Drop for WindowsCaptureBrowser {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[path = "capture/recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

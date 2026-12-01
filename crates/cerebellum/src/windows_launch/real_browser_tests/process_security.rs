@@ -1,7 +1,8 @@
 use super::*;
 use cerebellum_windows::spawn::access_probe::{
-    open_thread_with_access, thread_description, thread_ids, PROCESS_SUSPEND_RESUME,
-    PROCESS_VM_OPERATION, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+    open_thread_with_access, thread_description, thread_ids, thread_start_address,
+    thread_start_modules, PROCESS_SUSPEND_RESUME, PROCESS_VM_OPERATION, THREAD_GET_CONTEXT,
+    THREAD_QUERY_INFORMATION, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
 };
 use cerebellum_windows::spawn::{
     open_process_with_access, read_command_line_arguments, LaunchEnvironment, PreparedSpawn,
@@ -13,6 +14,7 @@ use cerebellum_windows::{PreparedDevToolsPipe, ProcessHandleError, RetainedProce
 use std::{
     io,
     num::NonZeroUsize,
+    os::windows::io::AsHandle,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -86,6 +88,8 @@ struct TargetAccess {
     object: String,
     id: u32,
     description: Option<String>,
+    start_address: Option<usize>,
+    start_module: Option<String>,
     opens: Vec<(String, String)>,
 }
 
@@ -93,7 +97,7 @@ struct TargetAccess {
 struct ProbeReadings {
     targets: Vec<TargetAccess>,
     children: Vec<ChildAccess>,
-    post_close_threads: Option<Result<Vec<TargetAccess>, String>>,
+    post_close_threads: Option<Vec<TargetAccess>>,
 }
 
 type ProbeReply = Result<ProbeReadings, String>;
@@ -265,35 +269,38 @@ fn windows_browser_real_production_entry_restricts_dup_handle() {
     })
     .unwrap();
     report_targets(&readings.targets);
-    report_post_close_threads(readings.post_close_threads);
+    report_post_close_threads(
+        &readings
+            .post_close_threads
+            .expect("required post-close thread snapshot"),
+    );
     assert_production_thread_access(&readings.targets);
 }
 
 #[cfg(test)]
-fn report_post_close_threads(snapshot: Option<Result<Vec<TargetAccess>, String>>) {
-    match snapshot {
-        Some(Ok(threads)) => {
-            let total = threads.len();
-            let residuals: Vec<_> = threads
-                .into_iter()
-                .filter(|thread| {
-                    thread
-                        .opens
-                        .iter()
-                        .any(|(_, reading)| reading != "AccessDenied")
-                })
-                .collect();
-            eprintln!(
-                "same-user cerebellum after Chrome close (advisory): {} of {total} threads did not deny all four rights",
-                residuals.len()
-            );
-            report_targets(&residuals);
-        }
-        Some(Err(error)) => {
-            eprintln!("same-user cerebellum after Chrome close (advisory): {error}")
-        }
-        None => eprintln!("same-user cerebellum after Chrome close (advisory): no snapshot"),
+fn report_post_close_threads(threads: &[TargetAccess]) {
+    let open = threads
+        .iter()
+        .filter(|thread| any_right_opened(&thread.opens))
+        .count();
+    eprintln!(
+        "same-user cerebellum after Chrome close (advisory): {open} of {} threads opened for at least one of the four rights",
+        threads.len()
+    );
+    for row in threads.iter().filter(|row| {
+        row.opens
+            .iter()
+            .any(|(_, reading)| reading != "AccessDenied")
+    }) {
+        eprintln!(
+            "same-user {} {} start_module={:?} description={:?}: {:?}",
+            row.object, row.id, row.start_module, row.description, row.opens
+        );
     }
+}
+
+fn any_right_opened(opens: &[(String, String)]) -> bool {
+    opens.iter().any(|(_, reading)| reading == "opened")
 }
 
 fn assert_production_thread_access(targets: &[TargetAccess]) {
@@ -446,6 +453,8 @@ fn check_process_access(pid: u32, object: &str) -> Result<TargetAccess, String> 
             object: object.into(),
             id: pid,
             description: None,
+            start_address: None,
+            start_module: None,
             opens,
         })
     } else {
@@ -467,12 +476,13 @@ fn check_target_access(pid: u32, primary_tid: Option<u32>) -> Result<Vec<TargetA
 fn check_threads(
     pid: u32,
     primary_tid: Option<u32>,
-    advisory: bool,
+    after_close: bool,
 ) -> Result<Vec<TargetAccess>, String> {
     let chrome = primary_tid.is_some();
     let tids =
         thread_ids(pid).map_err(|error| format!("thread snapshot for PID {pid}: {error}"))?;
-    if !advisory && (tids.len() < 2 || primary_tid.is_some_and(|tid| !tids.contains(&tid))) {
+    let minimum = if after_close { 1 } else { 2 };
+    if tids.len() < minimum || primary_tid.is_some_and(|tid| !tids.contains(&tid)) {
         return Err(format!(
             "expected live threads for PID {pid} (primary {primary_tid:?}): {tids:?}"
         ));
@@ -486,15 +496,10 @@ fn check_threads(
                 "Chrome primary OpenThread({tid}, THREAD_QUERY_LIMITED_INFORMATION): {query:?}"
             ));
         }
-        let description = query
-            .as_ref()
-            .ok()
-            .and_then(|handle| thread_description(handle).ok());
-        let object = match (chrome, primary, description.as_deref()) {
-            (true, true, _) => "Chrome primary OpenThread",
-            (true, false, _) => "Chrome later root OpenThread",
-            (false, _, Some("main" | "tokio-rt-worker")) => "cerebellum OpenThread",
-            (false, _, _) => "cerebellum library/OS or unattributed OpenThread",
+        let object = match (chrome, primary) {
+            (true, true) => "Chrome primary OpenThread",
+            (true, false) => "Chrome later root OpenThread",
+            (false, _) => "cerebellum OpenThread",
         };
         let mut opens = Vec::new();
         for (name, mask) in THREAD_PROBE_RIGHTS {
@@ -511,10 +516,28 @@ fn check_threads(
             }
             opens.push((name.into(), reading));
         }
+        let (description, start_address) = if after_close && any_right_opened(&opens) {
+            let query = open_thread_with_access(tid, THREAD_QUERY_INFORMATION)
+                .map_err(|error| format!("OpenThread({tid}, THREAD_QUERY_INFORMATION): {error}"))?;
+            let start = thread_start_address(&query, pid)
+                .map_err(|error| format!("start address of thread {tid}: {error}"))?;
+            let description = thread_description(&query)
+                .map_err(|error| format!("description of thread {tid}: {error}"))?;
+            (Some(description), Some(start))
+        } else {
+            (
+                query
+                    .ok()
+                    .and_then(|handle| thread_description(&handle).ok()),
+                None,
+            )
+        };
         rows.push(TargetAccess {
             object: object.into(),
             id: tid,
             description,
+            start_address,
+            start_module: None,
             opens,
         });
     }
@@ -631,11 +654,22 @@ fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<Prob
             chrome,
         ))
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
-    readings.post_close_threads = Some(
-        sibling_probe(home.join("sibling-after-close"), module.0.id(), true)
-            .map(|readings| readings.targets)
-            .map_err(|error| error.to_string()),
-    );
+    let mut threads = sibling_probe(home.join("sibling-after-close"), module.0.id(), true)
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?
+        .targets;
+    let opened: Vec<_> = threads
+        .iter_mut()
+        .filter_map(|row| row.start_address.take().map(|address| (address, row)))
+        .collect();
+    let addresses: Vec<_> = opened.iter().map(|(address, _)| *address).collect();
+    // The sibling still probes fresh opens without this handle. Resolve the
+    // addresses here on the handle we already owned before the module hardened.
+    let images = thread_start_modules(module.0.as_handle(), &addresses)
+        .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
+    for ((_, row), image) in opened.into_iter().zip(images) {
+        row.start_module = image;
+    }
+    readings.post_close_threads = Some(threads);
     if module.0.try_wait()?.is_some() {
         return Err(module_fixture_error(
             &mut module.0,
