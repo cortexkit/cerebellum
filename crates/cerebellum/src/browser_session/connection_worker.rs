@@ -171,6 +171,11 @@ impl ConnectionWorker {
                     ));
                 }));
                 if result.is_err() {
+                    #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+                    crate::windows_launch::real_browser_tests::report_failure(
+                        "connection owner panicked",
+                        (),
+                    );
                     if let Some(state) = weak.upgrade() {
                         state.fail();
                     }
@@ -330,7 +335,12 @@ async fn run(
                         progress = false;
                         break;
                     }
-                    Err(_) => {
+                    Err(_error) => {
+                        #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+                        crate::windows_launch::real_browser_tests::report_failure(
+                            "connection owner idle read",
+                            _error,
+                        );
                         unhealthy = true;
                         break;
                     }
@@ -354,6 +364,11 @@ async fn run(
             if progress {
                 let since = readable_since.get_or_insert(started);
                 if since.elapsed() >= readable_limit {
+                    #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+                    crate::windows_launch::real_browser_tests::report_failure(
+                        "connection owner readable limit",
+                        since.elapsed(),
+                    );
                     unhealthy = true;
                 }
             } else {
@@ -380,7 +395,12 @@ async fn run(
                     metrics.ready_wakes.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(false) => {}
-                Err(_) => {
+                Err(_error) => {
+                    #[cfg(all(test, windows_agent_browser_reviewed))]
+                    crate::windows_launch::real_browser_tests::report_failure(
+                        "connection owner native wait",
+                        _error,
+                    );
                     unhealthy = true;
                     if let Some(state) = shared.upgrade() {
                         state.fail();

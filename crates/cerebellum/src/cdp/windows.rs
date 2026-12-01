@@ -37,8 +37,21 @@ impl CdpPipeIo for WindowsCdpPipe {
         // Every chunk shares the frame's original, absolute deadline.
         for mut chunk in bytes.chunks(65_536) {
             while !chunk.is_empty() {
-                let count = self.command.write(chunk, Some(deadline))?;
+                let result = self.command.write(chunk, Some(deadline));
+                #[cfg(all(test, windows_agent_browser_reviewed))]
+                if let Err(error) = &result {
+                    crate::windows_launch::real_browser_tests::report_failure(
+                        "DevTools command pipe write",
+                        error,
+                    );
+                }
+                let count = result?;
                 if count == 0 {
+                    #[cfg(all(test, windows_agent_browser_reviewed))]
+                    crate::windows_launch::real_browser_tests::report_failure(
+                        "DevTools command pipe write",
+                        io::ErrorKind::WriteZero,
+                    );
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 chunk = &chunk[count..];
@@ -52,10 +65,24 @@ impl CdpPipeIo for WindowsCdpPipe {
             return Ok(PipeRead::WouldBlock);
         }
         match self.response.try_read(destination) {
-            Ok(0) => Ok(PipeRead::Closed),
+            Ok(0) => {
+                #[cfg(all(test, windows_agent_browser_reviewed))]
+                crate::windows_launch::real_browser_tests::report_failure(
+                    "DevTools response pipe EOF",
+                    (),
+                );
+                Ok(PipeRead::Closed)
+            }
             Ok(count) => Ok(PipeRead::Bytes(count)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(PipeRead::WouldBlock),
-            Err(error) => Err(error),
+            Err(error) => {
+                #[cfg(all(test, windows_agent_browser_reviewed))]
+                crate::windows_launch::real_browser_tests::report_failure(
+                    "DevTools response pipe read",
+                    &error,
+                );
+                Err(error)
+            }
         }
     }
 }
