@@ -4,6 +4,9 @@
 use super::*;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+};
 
 const ENTRY_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -107,13 +110,21 @@ fn temporary_name(name: &OsStr) -> OsString {
 }
 
 fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
+    // Call the NT service, not SetFileInformationByHandle(FileRenameInfo):
+    // that Win32 wrapper accepts only a full destination path and fails with
+    // ERROR_INVALID_PARAMETER when RootDirectory is set. The kernel's
+    // FileRenameInformation resolves a relative name inside RootDirectory,
+    // which is what keeps the rename inside the held directory.
     let wide: Vec<u16> = name.encode_wide().collect();
     let name_bytes = size_of_val(wide.as_slice());
-    let size = size_of::<FILE_RENAME_INFO>() + name_bytes;
-    // FILE_RENAME_INFO ends in a variable-length name; a zeroed u64 buffer
-    // gives it the structure's alignment and room for the whole name.
+    // The I/O manager refuses a length below the fixed structure size, even
+    // for a name short enough to fit in its padding.
+    let size = (std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + name_bytes)
+        .max(size_of::<FILE_RENAME_INFORMATION>());
+    // The structure ends in a variable-length name; a zeroed u64 buffer gives
+    // it the structure's alignment and room for the whole name.
     let mut buffer = vec![0_u64; size.div_ceil(size_of::<u64>())];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // The buffer is large enough for the header and the name copied after it.
     unsafe {
         (*info).Anonymous.ReplaceIfExists = true;
@@ -126,18 +137,23 @@ fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
             wide.len(),
         );
     }
+    let mut status = IO_STATUS_BLOCK::default();
     // The file handle has DELETE access, and the directory handle stays open
     // for the call, so the new name is resolved inside that exact directory.
-    if unsafe {
-        SetFileInformationByHandle(
+    let result = unsafe {
+        NtSetInformationFile(
             file.as_raw_handle(),
-            FileRenameInfo,
+            &mut status,
             info.cast::<c_void>(),
-            size as u32,
+            u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?,
+            FileRenameInformation,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    if result < 0 {
+        // Translate the NTSTATUS, not the thread's unrelated Win32 last error.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
     }
     Ok(())
 }
