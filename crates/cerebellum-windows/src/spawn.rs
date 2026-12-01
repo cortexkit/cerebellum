@@ -6,7 +6,7 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+    CreateJobObjectW, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
@@ -651,6 +651,15 @@ impl DevToolsProcess {
     }
 
     pub fn active_processes(&self) -> io::Result<u32> {
+        Ok(self.job_accounting()?.ActiveProcesses)
+    }
+
+    /// Read the number of processes ever associated with this job.
+    pub fn total_processes(&self) -> io::Result<u32> {
+        Ok(self.job_accounting()?.TotalProcesses)
+    }
+
+    fn job_accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: The output matches the information class and the job is live.
         unsafe {
@@ -662,7 +671,7 @@ impl DevToolsProcess {
                 null_mut(),
             ))?;
         }
-        Ok(accounting.ActiveProcesses)
+        Ok(accounting)
     }
 
     /// Take a PID snapshot through the retained job handle.
@@ -712,6 +721,40 @@ impl DevToolsProcess {
                 .collect();
         }
         Err(io::Error::from_raw_os_error(ERROR_MORE_DATA as i32))
+    }
+
+    /// Open waitable process handles for the job's PID snapshot and the root.
+    /// The already-retained root can be duplicated even if it has left the list.
+    pub fn retain_job_members(&self) -> io::Result<Vec<RetainedProcessHandle>> {
+        let mut members = vec![RetainedProcessHandle::from_owned(
+            self.process.as_handle().try_clone_to_owned()?,
+        )];
+        for pid in self.job_process_ids()? {
+            if pid == self.pid {
+                continue;
+            }
+            let handle = open_process_with_access(
+                pid,
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            )
+            .map_err(|error| io::Error::other(format!("open job member {pid}: {error:?}")))?;
+            let mut in_job = 0;
+            // SAFETY: Both handles are live and in_job is a writable BOOL.
+            unsafe {
+                bool_result(IsProcessInJob(
+                    handle.raw_handle(),
+                    self.job.handle.as_raw_handle(),
+                    &mut in_job,
+                ))?;
+            }
+            if in_job == 0 {
+                return Err(io::Error::other(format!(
+                    "PID {pid} no longer identifies a member of this job"
+                )));
+            }
+            members.push(handle);
+        }
+        Ok(members)
     }
 
     /// Wait for a notification from this attempt. Job messages are hints;

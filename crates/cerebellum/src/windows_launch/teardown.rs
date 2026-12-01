@@ -1,10 +1,11 @@
-//! A retained job, not the root process or a completion packet, proves drain.
+//! Job accounting and retained process exit signals together prove drain.
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerebellum_windows::spawn::DevToolsProcess;
-use cerebellum_windows::DevToolsReadiness;
+use cerebellum_windows::{DevToolsReadiness, RetainedProcessHandle};
 
 use crate::browser::navigation::CdpNavigationDriver;
 use crate::browser_launch::PlatformLaunchError;
@@ -14,6 +15,9 @@ use crate::browser_session::{
     ProcessControlStep,
 };
 use crate::cdp::WindowsCdpPipe;
+
+mod members;
+use members::MemberSnapshot;
 
 const TEARDOWN_LIMIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -53,18 +57,69 @@ pub(super) fn drain_failure(
 }
 
 pub(super) fn drain_job(process: &DevToolsProcess) -> Result<(), PlatformLaunchError> {
-    let policy = DrainPolicy::current();
-    let deadline = Instant::now() + policy.budget;
-    // Even if termination lost a race with exit, accounting must prove zero.
-    terminate_job(process);
-    prove_zero_active(process, deadline, policy)
+    JobDrain::default().terminate_and_wait(process)
 }
 
-fn terminate_job(process: &DevToolsProcess) {
-    let _result = process.terminate(1);
-    #[cfg(test)]
-    if let Err(error) = _result {
-        super::real_browser_tests::report_failure("TerminateJobObject", error);
+#[derive(Default)]
+struct JobDrain(OnceLock<io::Result<MemberSnapshot<RetainedProcessHandle>>>);
+
+impl JobDrain {
+    fn capture(&self, process: &DevToolsProcess) {
+        // The connection owner and shutdown backstop may both initiate exit.
+        // Neither can replace an incomplete snapshot with one taken after exit began.
+        self.0.get_or_init(|| {
+            let result = MemberSnapshot::capture(
+                || process.total_processes(),
+                || process.retain_job_members(),
+            );
+            #[cfg(test)]
+            if let Err(error) = &result {
+                super::real_browser_tests::report_failure("retain job members", error);
+            }
+            result
+        });
+    }
+
+    fn terminate(&self, process: &DevToolsProcess) {
+        self.capture(process);
+        let _result = process.terminate(1);
+        #[cfg(test)]
+        if let Err(error) = _result {
+            super::real_browser_tests::report_failure("TerminateJobObject", error);
+        }
+    }
+
+    fn terminate_and_wait(&self, process: &DevToolsProcess) -> Result<(), PlatformLaunchError> {
+        let policy = DrainPolicy::current();
+        let deadline = Instant::now() + policy.budget;
+        self.terminate(process);
+        self.prove_drained(process, deadline, policy)
+    }
+
+    fn prove_drained(
+        &self,
+        process: &DevToolsProcess,
+        deadline: Instant,
+        policy: DrainPolicy,
+    ) -> Result<(), PlatformLaunchError> {
+        let members = self
+            .0
+            .get()
+            .and_then(|snapshot| snapshot.as_ref().ok())
+            .ok_or(PlatformLaunchError::WindowsDrainUnproven)?;
+        prove_zero_active(process, deadline, policy)?;
+        // Job accounting is not a documented barrier for closing process handles
+        // and unmapping process memory. Wait for each captured process to exit.
+        let result = members.prove_exit_after_zero(
+            deadline,
+            |handle, timeout| handle.wait_for_exit_signal(wait_ms(timeout)),
+            || process.total_processes(),
+        );
+        #[cfg(test)]
+        if let Err(error) = &result {
+            super::real_browser_tests::report_failure("job member exit unproven", error);
+        }
+        result.map_err(|_| PlatformLaunchError::WindowsDrainUnproven)
     }
 }
 
@@ -172,6 +227,7 @@ impl HandshakeProcess for Released {
 /// The session joins that owner before calling its `SessionCleanup`.
 pub(crate) struct LiveProcess {
     process: Arc<DevToolsProcess>,
+    job_drain: Arc<JobDrain>,
     driver: CdpNavigationDriver<WindowsCdpPipe>,
     readiness: DevToolsReadiness,
     policy: DrainPolicy,
@@ -187,14 +243,16 @@ impl LiveProcess {
     pub(crate) fn new(ready: ReadyAttestedBrowser<Released, WindowsCdpPipe>) -> Self {
         let readiness = ready.pipe.readiness();
         let process = Arc::new(ready.process.process);
+        let job_drain = Arc::new(JobDrain::default());
         #[cfg(test)]
         super::real_browser_tests::observe_live_process(&process);
         #[cfg(test)]
         let timeout_fixture = test_hooks::LIVE_TIMEOUT_FIXTURE.take().inspect(|fixture| {
-            fixture.retain_job(Arc::clone(&process));
+            fixture.retain_job(Arc::clone(&process), Arc::clone(&job_drain));
         });
         Self {
             process,
+            job_drain,
             driver: CdpNavigationDriver::new(ready.pipe, ready.transport, ready.decoder),
             readiness,
             policy: DrainPolicy::current(),
@@ -240,7 +298,7 @@ impl BrowserExitProbe for RootExitProbe {
     }
 }
 
-struct JobShutdownKiller(Arc<DevToolsProcess>);
+struct JobShutdownKiller(Arc<DevToolsProcess>, Arc<JobDrain>);
 
 impl BrowserKiller for JobShutdownKiller {
     fn kill_exact_generation(&self) -> KillOutcome {
@@ -251,7 +309,7 @@ impl BrowserKiller for JobShutdownKiller {
         );
         // The retained job handle names only the process family we created.
         // Never signal by PID and never use the CDP owner to terminate the job.
-        match drain_job(&self.0) {
+        match self.1.terminate_and_wait(&self.0) {
             Ok(()) => KillOutcome::Dead,
             Err(_) => KillOutcome::Refused,
         }
@@ -277,7 +335,10 @@ impl OwnedBrowserProcess for LiveProcess {
     }
 
     fn shutdown_killer(&self) -> Option<Arc<dyn BrowserKiller>> {
-        Some(Arc::new(JobShutdownKiller(Arc::clone(&self.process))))
+        Some(Arc::new(JobShutdownKiller(
+            Arc::clone(&self.process),
+            Arc::clone(&self.job_drain),
+        )))
     }
 
     fn generation_matches(&self) -> bool {
@@ -304,6 +365,7 @@ impl OwnedBrowserProcess for LiveProcess {
         grace: Duration,
     ) -> Result<Duration, ProcessControlFailure> {
         let deadline = self.teardown_deadline().min(Instant::now() + grace);
+        self.job_drain.capture(&self.process);
         let close = self.driver.request_browser_close(deadline);
         #[cfg(test)]
         if let Err(error) = &close {
@@ -335,9 +397,9 @@ impl OwnedBrowserProcess for LiveProcess {
     fn force_terminate(&mut self) -> Result<(), ProcessControlFailure> {
         self.teardown_deadline();
         self.terminate_requested = true;
-        // A TerminateJobObject error can race with normal exit. The accounting
-        // read in wait_until_reaped decides whether cleanup can proceed.
-        terminate_job(&self.process);
+        // TerminateJobObject can race with normal exit. The drain proof in
+        // wait_until_reaped decides whether cleanup can proceed.
+        self.job_drain.terminate(&self.process);
         #[cfg(test)]
         self.trace.mark("job terminate");
         Ok(())
@@ -363,7 +425,8 @@ impl OwnedBrowserProcess for LiveProcess {
         } else {
             (deadline, policy)
         };
-        prove_zero_active(&self.process, deadline, policy)
+        self.job_drain
+            .prove_drained(&self.process, deadline, policy)
             .map_err(|_| ProcessControlFailure::new(ProcessControlStep::ReapWait))?;
         #[cfg(test)]
         self.trace.mark("job zero active");
@@ -373,7 +436,7 @@ impl OwnedBrowserProcess for LiveProcess {
 
 #[cfg(test)]
 pub(super) mod test_hooks {
-    use super::{drain_job, DevToolsProcess, PlatformLaunchError};
+    use super::{DevToolsProcess, JobDrain, PlatformLaunchError};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -388,19 +451,20 @@ pub(super) mod test_hooks {
 
     #[derive(Default)]
     pub(in crate::windows_launch) struct LiveTimeoutFixture {
-        job: OnceLock<Arc<DevToolsProcess>>,
+        job: OnceLock<(Arc<DevToolsProcess>, Arc<JobDrain>)>,
         drained: AtomicBool,
     }
 
     impl LiveTimeoutFixture {
-        pub(super) fn retain_job(&self, process: Arc<DevToolsProcess>) {
-            assert!(self.job.set(process).is_ok());
+        pub(super) fn retain_job(&self, process: Arc<DevToolsProcess>, proof: Arc<JobDrain>) {
+            assert!(self.job.set((process, proof)).is_ok());
         }
 
         pub(in crate::windows_launch) fn terminate_and_drain(
             &self,
         ) -> Result<(), PlatformLaunchError> {
-            drain_job(self.job.get().expect("the timeout fixture owns its job"))?;
+            let (process, proof) = self.job.get().expect("the timeout fixture owns its job");
+            proof.terminate_and_wait(process)?;
             self.drained.store(true, Ordering::Release);
             Ok(())
         }
