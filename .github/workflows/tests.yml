@@ -249,7 +249,15 @@ jobs:
           chrome_deb="$RUNNER_TEMP/google-chrome-stable.deb"
           curl --fail --location --retry 3 -o "$chrome_deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y "$chrome_deb" chromium-browser
+          sudo apt-get install -y "$chrome_deb"
+          # Ubuntu's chromium-browser package installs the Chromium snap, which
+          # fetches from the Snap Store at install time; a slow store answer fails
+          # the whole job. Retry only this network-bound install, three times.
+          for attempt in 1 2 3; do
+            sudo apt-get install -y chromium-browser && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sudo dpkg --configure -a || true
+          done
       - name: Linux release image predicates
         if: ${{ runner.os == 'Linux' }}
         shell: bash
