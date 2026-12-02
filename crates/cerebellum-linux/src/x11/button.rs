@@ -2,7 +2,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
-use super::{AsRawFd, Connection, Error};
+use super::{Connection, Error};
 
 impl Connection {
     pub fn grab_server(&self) -> Result<ServerGrab<'_>, Error> {
@@ -32,17 +32,20 @@ pub struct ServerGrab<'a> {
 }
 
 impl ServerGrab<'_> {
-    pub fn release_window(&self, point: (i16, i16)) -> Result<ReleaseWindow<'_>, Error> {
+    pub fn release_window(&self) -> Result<ReleaseWindow<'_>, Error> {
         let x = self.x;
+        let root = x.root();
+        // RandR can resize the root after the connection's setup reply.
+        let geometry = x.wire.get_geometry(root)?.reply()?;
         let id = x.wire.generate_id()?;
         let create = x.wire.create_window(
             0,
             id,
-            x.root(),
-            point.0,
-            point.1,
-            1,
-            1,
+            root,
+            0,
+            0,
+            geometry.width,
+            geometry.height,
             0,
             xproto::WindowClass::INPUT_ONLY,
             x11rb::COPY_FROM_PARENT,
@@ -94,8 +97,7 @@ impl Drop for ServerGrab<'_> {
         if ungrab().is_err() {
             // Disconnect rather than leave a server-wide grab behind when
             // the connection cannot complete UngrabServer.
-            // SAFETY: the descriptor belongs to the live stream borrowed by this guard.
-            unsafe { libc::shutdown(wire.stream().0.as_raw_fd(), libc::SHUT_RDWR) };
+            self.x.disconnect();
         }
         #[cfg(feature = "x11-test-support")]
         if let Ok(mut probe) = self.x.button_probe.lock() {

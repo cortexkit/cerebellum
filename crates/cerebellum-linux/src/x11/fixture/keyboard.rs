@@ -93,13 +93,15 @@ impl PeerWindow {
     }
 
     pub fn child(&self) -> u32 {
-        let child = window(
-            &self.app,
-            self.window,
-            x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
-        );
-        self.app.map_window(child).unwrap().check().unwrap();
-        child
+        button_child(&self.app, self.window)
+    }
+
+    pub fn hide(&self, child: u32) {
+        self.app.unmap_window(child).unwrap().check().unwrap();
+    }
+
+    pub fn withdraw(&self, root: u32) {
+        withdraw(&self.app, root, self.window);
     }
 
     pub fn destroy_child(&self, window: u32) {
@@ -116,6 +118,35 @@ impl PeerWindow {
             .check()
             .unwrap();
     }
+}
+
+fn button_child(app: &RustConnection, parent: u32) -> u32 {
+    let child = window(
+        app,
+        parent,
+        x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+    );
+    app.map_window(child).unwrap().check().unwrap();
+    child
+}
+
+fn withdraw(app: &RustConnection, root: u32, target: u32) {
+    app.unmap_window(target).unwrap().check().unwrap();
+    app.send_event(
+        false,
+        root,
+        x::EventMask::SUBSTRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_REDIRECT,
+        x::UnmapNotifyEvent {
+            response_type: x::UNMAP_NOTIFY_EVENT,
+            sequence: 0,
+            event: root,
+            window: target,
+            from_configure: false,
+        },
+    )
+    .unwrap()
+    .check()
+    .unwrap();
 }
 
 pub struct ReleaseCatcher {
@@ -375,6 +406,18 @@ impl Desk {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    pub fn target_child(&self) -> u32 {
+        button_child(&self.app, self.target)
+    }
+
+    pub fn hide_target_child(&self, child: u32) {
+        self.app.unmap_window(child).unwrap().check().unwrap();
+    }
+
+    pub fn withdraw_target(&self) {
+        withdraw(&self.app, self.wm.root, self.target);
     }
 
     pub fn active_pointer_grab(&self, enable: bool) {

@@ -416,6 +416,16 @@ impl Posting<'_> {
         };
         let result = (|| {
             stop()?;
+            // A single catcher cannot contain motion to a different X root.
+            if x.root_screen_count() != 1
+                && self
+                    .gesture
+                    .steps
+                    .iter()
+                    .any(|(_, event)| matches!(event, Event::Button(_, true)))
+            {
+                return Err(UNVERIFIABLE);
+            }
             let baseline = bracket::observe_idle(seat)?;
             let person = || {
                 if seat.sample()?.inputs != baseline.inputs {

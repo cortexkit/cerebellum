@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection as _;
@@ -68,6 +69,18 @@ impl From<ReplyOrIdError> for Error {
             _ => Self::Unreadable,
         }
     }
+}
+
+fn checked_grab_probe(
+    grab: impl FnOnce() -> Result<(), Error>,
+    ungrab: impl FnOnce() -> Result<(), Error>,
+    disconnect: impl FnOnce(),
+) -> Result<(), Error> {
+    // A failed reply can follow an installed grab. Check the matching ungrab
+    // even on error; closing the connection releases anything still held.
+    let result = grab();
+    ungrab().inspect_err(|_| disconnect())?;
+    result
 }
 
 struct BoundedStream(DefaultStream);
@@ -305,6 +318,7 @@ struct Atoms {
 
 pub struct Connection {
     wire: RustConnection<BoundedStream>,
+    disconnected: AtomicBool,
     screen: usize,
     atoms: Atoms,
     facilities: Facilities,
@@ -383,6 +397,7 @@ impl Connection {
         let shape = has(shape::X11_EXTENSION_NAME.as_bytes())?;
         Ok(Self {
             wire,
+            disconnected: AtomicBool::new(false),
             screen,
             atoms,
             facilities,
@@ -400,6 +415,25 @@ impl Connection {
         })
     }
 
+    /// Whether this connection has been shut down after unconfirmed cleanup.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    fn disconnect(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        // SAFETY: this connection owns the live stream descriptor.
+        unsafe { libc::shutdown(self.wire.stream().0.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+
+    fn probe_grab(
+        &self,
+        grab: impl FnOnce() -> Result<(), Error>,
+        ungrab: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        checked_grab_probe(grab, ungrab, || self.disconnect())
+    }
+
     pub fn check(&self) -> Result<(), Error> {
         self.sync_sequence().map(|_| ())
     }
@@ -413,6 +447,11 @@ impl Connection {
 
     pub fn root(&self) -> u32 {
         self.wire.setup().roots[self.screen].root
+    }
+
+    /// X protocol root screens, not the monitors attached to one root.
+    pub fn root_screen_count(&self) -> usize {
+        self.wire.setup().roots.len()
     }
 
     pub fn root_bounds(&self) -> Result<Rect, Error> {
@@ -518,24 +557,27 @@ impl Connection {
     }
 
     pub fn probe_active_pointer(&self) -> Result<(), Error> {
-        let reply = self
-            .wire
-            .grab_pointer(
-                false,
-                self.root(),
-                xproto::EventMask::NO_EVENT,
-                xproto::GrabMode::ASYNC,
-                xproto::GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            )?
-            .reply()?;
-        if reply.status != xproto::GrabStatus::SUCCESS {
-            return Err(Error::Unreadable);
-        }
-        self.wire.ungrab_pointer(x11rb::CURRENT_TIME)?.check()?;
-        Ok(())
+        self.probe_grab(
+            || {
+                let reply = self
+                    .wire
+                    .grab_pointer(
+                        false,
+                        self.root(),
+                        xproto::EventMask::NO_EVENT,
+                        xproto::GrabMode::ASYNC,
+                        xproto::GrabMode::ASYNC,
+                        x11rb::NONE,
+                        x11rb::NONE,
+                        x11rb::CURRENT_TIME,
+                    )?
+                    .reply()?;
+                (reply.status == xproto::GrabStatus::SUCCESS)
+                    .then_some(())
+                    .ok_or(Error::Unreadable)
+            },
+            || Ok(self.wire.ungrab_pointer(x11rb::CURRENT_TIME)?.check()?),
+        )
     }
 
     pub fn post_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
@@ -554,6 +596,13 @@ impl Connection {
     }
 
     pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
+        #[cfg(feature = "x11-test-support")]
+        if !down {
+            let hook = self.button_probe.lock().unwrap().before_release.take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
         let kind = if down {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -651,6 +700,18 @@ impl Connection {
                 }
                 Event::XinputRawButtonRelease(e) => {
                     InputReading::Raw(e.sourceid, RawInput::Button(e.detail, false))
+                }
+                Event::ButtonRelease(e) if e.response_type & 0x80 == 0 => {
+                    InputReading::ButtonReleased {
+                        window: e.event,
+                        detail: e.detail.into(),
+                    }
+                }
+                Event::XinputButtonRelease(e) if e.response_type & 0x80 == 0 => {
+                    InputReading::ButtonReleased {
+                        window: e.event,
+                        detail: e.detail,
+                    }
                 }
                 Event::XinputRawMotion(e) => {
                     let axes = e.valuator_mask.first().copied().unwrap_or(0);
@@ -946,65 +1007,78 @@ impl Connection {
     }
 
     pub fn probe_active_keyboard(&self) -> Result<(), Error> {
-        let reply = self
-            .wire
-            .grab_keyboard(
-                false,
-                self.root(),
-                x11rb::CURRENT_TIME,
-                xproto::GrabMode::ASYNC,
-                xproto::GrabMode::ASYNC,
-            )?
-            .reply()?;
-        if reply.status != xproto::GrabStatus::SUCCESS {
-            return Err(Error::Unreadable);
-        }
-        self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?;
-        Ok(())
+        self.probe_grab(
+            || {
+                let reply = self
+                    .wire
+                    .grab_keyboard(
+                        false,
+                        self.root(),
+                        x11rb::CURRENT_TIME,
+                        xproto::GrabMode::ASYNC,
+                        xproto::GrabMode::ASYNC,
+                    )?
+                    .reply()?;
+                (reply.status == xproto::GrabStatus::SUCCESS)
+                    .then_some(())
+                    .ok_or(Error::Unreadable)
+            },
+            || Ok(self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?),
+        )
     }
 
     pub fn probe_passive_key(&self, window: u32, key: u8, mods: u8) -> Result<(), Error> {
         let mode = xproto::GrabMode::ASYNC;
-        self.wire
-            .grab_key(
-                false,
-                window,
-                xproto::ModMask::from(u16::from(mods)),
-                key,
-                mode,
-                mode,
-            )?
-            .check()?;
-        self.wire
-            .ungrab_key(key, window, xproto::ModMask::from(u16::from(mods)))?
-            .check()?;
+        let mask = xproto::ModMask::from(u16::from(mods));
+        self.probe_grab(
+            || {
+                Ok(self
+                    .wire
+                    .grab_key(false, window, mask, key, mode, mode)?
+                    .check()?)
+            },
+            || Ok(self.wire.ungrab_key(key, window, mask)?.check()?),
+        )?;
         let master = xinput::Device::ALL_MASTER;
         let kind = xinput::GrabType::KEYCODE;
         let modifiers = [u32::from(mods)];
-        let reply = self
-            .wire
-            .xinput_xi_passive_grab_device(
-                x11rb::CURRENT_TIME,
-                window,
-                x11rb::NONE,
-                u32::from(key),
-                master,
-                kind,
-                xinput::GrabMode22::ASYNC,
-                mode,
-                xinput::GrabOwner::NO_OWNER,
-                &[u32::from(xinput::XIEventMask::KEY_PRESS)],
-                &modifiers,
-            )?
-            .reply()?;
-        self.wire
-            .xinput_xi_passive_ungrab_device(window, u32::from(key), master, kind, &modifiers)?
-            .check()?;
-        if reply.modifiers.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Unreadable)
-        }
+        self.probe_grab(
+            || {
+                let reply = self
+                    .wire
+                    .xinput_xi_passive_grab_device(
+                        x11rb::CURRENT_TIME,
+                        window,
+                        x11rb::NONE,
+                        u32::from(key),
+                        master,
+                        kind,
+                        xinput::GrabMode22::ASYNC,
+                        mode,
+                        xinput::GrabOwner::NO_OWNER,
+                        &[u32::from(xinput::XIEventMask::KEY_PRESS)],
+                        &modifiers,
+                    )?
+                    .reply()?;
+                reply
+                    .modifiers
+                    .is_empty()
+                    .then_some(())
+                    .ok_or(Error::Unreadable)
+            },
+            || {
+                Ok(self
+                    .wire
+                    .xinput_xi_passive_ungrab_device(
+                        window,
+                        u32::from(key),
+                        master,
+                        kind,
+                        &modifiers,
+                    )?
+                    .check()?)
+            },
+        )
     }
 
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
@@ -1405,6 +1479,7 @@ pub enum RawInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputReading {
     Raw(u16, RawInput),
+    ButtonReleased { window: u32, detail: u32 },
     Destroyed(u32),
     KeymapChanged,
     NewKeyboard { sequence: u64, destination: u16 },
@@ -1699,6 +1774,44 @@ pub fn encode_bgra_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_grab_reply_checks_ungrab_and_disconnects_if_unconfirmed() {
+        use std::cell::Cell;
+
+        for cleanup in [Ok(()), Err(Error::Unreadable)] {
+            let held = Cell::new(false);
+            let disconnected = Cell::new(false);
+            let attempted = Cell::new(false);
+            let result = checked_grab_probe(
+                || {
+                    held.set(true);
+                    let timeout =
+                        x11rb::errors::ConnectionError::IoError(io::ErrorKind::TimedOut.into());
+                    Err(ReplyError::ConnectionError(timeout).into())
+                },
+                || {
+                    assert!(held.get());
+                    attempted.set(true);
+                    if cleanup.is_ok() {
+                        held.set(false);
+                    }
+                    cleanup
+                },
+                || {
+                    disconnected.set(true);
+                    held.set(false);
+                },
+            );
+            assert!(
+                attempted.get(),
+                "ungrab must be checked after a stalled reply"
+            );
+            assert_eq!(disconnected.get(), cleanup.is_err());
+            assert!(!held.get());
+            assert_eq!(result, cleanup.and(Err(Error::Connection)));
+        }
+    }
 
     #[test]
     fn keyboard_map_bytes_distinguish_symbols_and_modifiers_but_not_reply_identity() {

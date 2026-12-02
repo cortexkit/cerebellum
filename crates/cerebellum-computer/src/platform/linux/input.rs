@@ -59,7 +59,7 @@ impl Seat {
     }
 
     pub fn is_live(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.live.load(Ordering::Acquire) && !self.connection.is_disconnected()
     }
 
     pub fn liveness(&self) -> InputObserverLiveness {
@@ -100,14 +100,18 @@ impl Seat {
             return Err(UNAVAILABLE);
         }
         let result = self.connection.drain_input().and_then(|readings| {
-            observer.observe(readings, echo, |master| {
-                pivot_map.is_some_and(|map| {
-                    self.connection.keyboard_device_map_matches(master, map) == Ok(true)
+            let caught = echo.is_some_and(|echo| echo.caught_release(&readings));
+            observer
+                .observe(readings, echo, |master| {
+                    pivot_map.is_some_and(|map| {
+                        self.connection.keyboard_device_map_matches(master, map) == Ok(true)
+                    })
                 })
-            })
+                .map(|pivoted| (pivoted, caught))
         });
         match result {
-            Ok(pivoted) => Ok(pivoted),
+            Ok((_, true)) => Err(super::pointer::UNVERIFIABLE),
+            Ok((pivoted, false)) => Ok(pivoted),
             Err(_) => {
                 observer.watches.clear();
                 self.live.store(false, Ordering::Release);
@@ -214,34 +218,31 @@ impl Seat {
             return Err(PERSON);
         }
         commit()?;
-        let mut route = ReleaseRoute::PressClient;
-        let raw = match event {
+        let echo = match event {
             Event::Motion(point) => {
                 self.connection
                     .post_pointer_motion(point)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Motion(point.0.into(), point.1.into())
+                Echo::exact(RawInput::Motion(point.0.into(), point.1.into()))
             }
             Event::Button(button, true) => {
                 self.connection
                     .post_pointer_button(button, true)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Button(button.into(), true)
+                Echo::exact(RawInput::Button(button.into(), true))
             }
             Event::Button(button, false) => {
-                route = press
+                let catcher = press
                     .ok_or(UNVERIFIABLE)?
-                    .post_release(&observer, button)
+                    .post_release(button)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Button(button.into(), false)
+                Echo {
+                    release_catcher: Some(catcher),
+                    ..Echo::exact(RawInput::Button(button.into(), false))
+                }
             }
         };
-        Ok(self
-            .consume(&mut observer, Some(Echo::exact(raw)), None)
-            .and(match route {
-                ReleaseRoute::PressClient => Ok(()),
-                ReleaseRoute::Catcher => Err(UNVERIFIABLE),
-            }))
+        Ok(self.consume(&mut observer, Some(echo), None).map(|_| ()))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
@@ -281,6 +282,7 @@ impl Drop for SeatGuard {
 struct Echo {
     raw: RawInput,
     pivot_sequence: Option<u64>,
+    release_catcher: Option<u32>,
 }
 
 impl Echo {
@@ -288,7 +290,16 @@ impl Echo {
         Self {
             raw,
             pivot_sequence: None,
+            release_catcher: None,
         }
+    }
+
+    fn caught_release(self, readings: &[InputReading]) -> bool {
+        let (Some(window), RawInput::Button(detail, false)) = (self.release_catcher, self.raw)
+        else {
+            return false;
+        };
+        readings.contains(&InputReading::ButtonReleased { window, detail })
     }
 }
 
@@ -303,6 +314,7 @@ impl KeyboardPivot {
         Echo {
             raw,
             pivot_sequence: (!self.accepted).then_some(sequence),
+            release_catcher: None,
         }
     }
 
@@ -387,6 +399,7 @@ impl Observer {
                 InputReading::Destroyed(id) => {
                     self.watches.remove(&id);
                 }
+                InputReading::ButtonReleased { .. } => {}
                 InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
                 InputReading::Group(group) if group != self.last_group => {
                     self.last_group = group;
@@ -450,13 +463,7 @@ pub struct WindowRecord {
 #[derive(Clone)]
 pub struct PointerPress {
     target: Arc<WindowRecord>,
-    leaf: Arc<WindowRecord>,
-    target_client: u32,
-}
-
-enum ReleaseRoute {
-    PressClient,
-    Catcher,
+    _leaf: Arc<WindowRecord>,
 }
 
 impl PointerPress {
@@ -464,46 +471,24 @@ impl PointerPress {
         if !Arc::ptr_eq(&target.seat, &leaf.seat) {
             return Err(Error::Unreadable);
         }
-        let target_client = target.seat.connection.resource_client(target.id)?;
+        target.seat.connection.resource_client(target.id)?;
         Ok(Self {
             target,
-            leaf,
-            target_client,
+            _leaf: leaf,
         })
     }
 
-    fn post_release(&self, observer: &Observer, button: u8) -> Result<ReleaseRoute, Error> {
+    fn post_release(&self, button: u8) -> Result<u32, Error> {
         let x = &self.target.seat.connection;
-        let watched =
-            |window: &WindowRecord| observer.watches.get(&window.id) == Some(&window.stamp);
         let grab = x.grab_server()?;
-        if watched(&self.leaf) && x.window_attributes(self.leaf.id).is_ok() {
-            x.post_pointer_button(button, false)?;
-            return Ok(ReleaseRoute::PressClient);
-        }
-
-        let (point, child) = x.root_pointer()?;
-        if watched(&self.target)
-            && child != 0
-            && x.window_path_at(point).is_ok_and(|path| {
-                path.contains(&self.target.id)
-                    && path
-                        .last()
-                        .is_some_and(|&id| x.resource_client(id) == Ok(self.target_client))
-            })
-        {
-            x.post_pointer_button(button, false)?;
-            return Ok(ReleaseRoute::PressClient);
-        }
-
-        // The press recipient is gone and the pointer can be over another
-        // client. Only a release into our own window may clear that hold.
-        let catcher = grab.release_window(point)?;
+        // A surviving implicit grab delivers the release to the press window.
+        // Without one, physical motion must not divert it to another client.
+        let catcher = grab.release_window()?;
         if x.root_pointer()?.1 != catcher.id() {
             return Err(Error::Unreadable);
         }
         x.post_pointer_button(button, false)?;
-        Ok(ReleaseRoute::Catcher)
+        Ok(catcher.id())
     }
 
     pub fn release(&self, button: u8) -> Result<(), Error> {
@@ -512,7 +497,7 @@ impl PointerPress {
         // Even if observation has failed, pair the press only after the
         // server grab and window checks establish a release destination.
         let _ = seat.consume(&mut observer, None, None);
-        self.post_release(&observer, button)?;
+        self.post_release(button)?;
         let _ = seat.consume(
             &mut observer,
             Some(Echo::exact(RawInput::Button(button.into(), false))),

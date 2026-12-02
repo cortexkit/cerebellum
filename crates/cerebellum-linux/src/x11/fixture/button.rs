@@ -18,6 +18,7 @@ type MapHook = Box<dyn FnOnce(&Connection) + Send>;
 pub(in crate::x11) struct Probe {
     pub(in crate::x11) after_grab: Option<Hook>,
     pub(in crate::x11) after_map: Option<MapHook>,
+    pub(in crate::x11) before_release: Option<MapHook>,
     sample: Option<Sample>,
 }
 
@@ -85,6 +86,19 @@ pub fn after_next_release_window_map(
         .lock()
         .unwrap()
         .after_map
+        .replace(Box::new(hook))
+        .is_none());
+}
+
+pub fn before_next_button_release(
+    connection: &Connection,
+    hook: impl FnOnce(&Connection) + Send + 'static,
+) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_release
         .replace(Box::new(hook))
         .is_none());
 }

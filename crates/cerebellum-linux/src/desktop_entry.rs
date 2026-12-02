@@ -421,6 +421,41 @@ pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> io::Result<Sy
     })
 }
 
+fn launch_wrapper(name: &str) -> bool {
+    // The grant belongs to the executable's package, not the application
+    // named in the desktop entry. A shared launcher cannot identify that app.
+    name.starts_with("kioclient")
+        || matches!(
+            name,
+            "env"
+                | "busybox"
+                | "fish"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "ash"
+                | "pkexec"
+                | "sudo"
+                | "su"
+                | "doas"
+                | "systemd-run"
+                | "flatpak"
+                | "snap"
+                | "gio"
+                | "gtk-launch"
+                | "xdg-open"
+                | "setsid"
+                | "nohup"
+                | "nice"
+                | "ionice"
+                | "chrt"
+                | "taskset"
+                | "timeout"
+                | "stdbuf"
+                | "firejail"
+        )
+}
+
 fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {
     if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
         return Err(LaunchRefusal::Unsupported);
@@ -432,12 +467,7 @@ fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Progr
             || path
                 .file_name()
                 .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        "env" | "busybox" | "fish" | "ksh" | "csh" | "tcsh" | "ash"
-                    )
-                })
+                .is_some_and(launch_wrapper)
         {
             return Err(LaunchRefusal::Unsupported);
         }
@@ -571,6 +601,41 @@ fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_launchers_cannot_identify_the_approved_application() {
+        let wrappers = [
+            "pkexec",
+            "sudo",
+            "su",
+            "doas",
+            "systemd-run",
+            "flatpak",
+            "snap",
+            "env",
+            "gio",
+            "gtk-launch",
+            "kioclient",
+            "kioclient5",
+            "kioclient6",
+            "xdg-open",
+            "setsid",
+            "nohup",
+            "nice",
+            "ionice",
+            "chrt",
+            "taskset",
+            "timeout",
+            "stdbuf",
+            "firejail",
+        ];
+        let allowed: Vec<_> = wrappers
+            .into_iter()
+            .filter(|name| !launch_wrapper(name))
+            .collect();
+        assert!(allowed.is_empty(), "shared launchers allowed: {allowed:?}");
+        assert!(!launch_wrapper("gio-viewer"));
+    }
 
     #[test]
     fn exec_is_literal_and_removes_file_codes_without_adding_empty_arguments() {
