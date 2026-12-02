@@ -76,9 +76,12 @@ fn bind_windows_agent_browser_review() {
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
     // Keep the Windows launcher and its test hooks out of builds without a review.
-    if std::env::var_os("CARGO_CFG_WINDOWS").is_some()
-        && std::env::var(KEY).is_ok_and(|revision| !revision.trim().is_empty())
-    {
+    let revision = std::env::var(KEY).unwrap_or_default();
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() && !revision.trim().is_empty() {
+        assert!(
+            revision != "windows-browser-ci" || std::env::var("PROFILE").as_deref() != Ok("release"),
+            "{KEY}=windows-browser-ci is for CI tests only and must not be used in a Windows release build"
+        );
         println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
     }
 }
