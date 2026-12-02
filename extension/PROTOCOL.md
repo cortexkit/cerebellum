@@ -84,10 +84,11 @@ Every `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
 `EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding
-anything else. Revision 5 adds the pinned `CHOOSE_OPTION` function; revision 4
-remains compatible for every existing operation. Native option selection alone
-requires revision 5. A missing or unsupported lower revision refuses as
-`extension_outdated` and a higher one as `extension_newer`, both with a remedy
+anything else. Revision 7 pins the `CHOOSE_OPTION` function that checks whether
+the selection persists after page event handlers run. Native option selection
+requires revision 7; other operations still accept revision 4. A missing or
+unsupported lower revision refuses as `extension_outdated` and a higher one as
+`extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
@@ -303,7 +304,7 @@ conservatively modifying steps and require a fresh input baseline.
 | SELECT | `5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689` |
 | APPEND_CARET | `ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7` |
 | HAS_FOCUS | `2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe` |
-| CHOOSE_OPTION | `b324ab559e352cc33aaeed89829c47aff9d34d6a8ef74a9e38c2a44d3a6cf0ff` |
+| CHOOSE_OPTION | `eae97f8d3f26c34bb4a39b2e00f70260a5600ffa934904ac9d423862bf7cc738` |
 
 <!-- runtime-function-sha256 -->
 ```json
@@ -311,7 +312,7 @@ conservatively modifying steps and require a fresh input baseline.
   "5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689",
   "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7",
   "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe",
-  "b324ab559e352cc33aaeed89829c47aff9d34d6a8ef74a9e38c2a44d3a6cf0ff"
+  "eae97f8d3f26c34bb4a39b2e00f70260a5600ffa934904ac9d423862bf7cc738"
 ]
 ```
 <!-- /runtime-function-sha256 -->
@@ -323,7 +324,7 @@ Exact function declarations (also independently hash-tested in
 const SELECT = "function() { if (typeof this.select === 'function') { this.select(); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } }";
 const APPEND_CARET = "function() { if (typeof this.setSelectionRange === 'function') { const end = this.value.length; this.setSelectionRange(end, end); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); range.collapse(false); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } return true; }";
 const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
-const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } const select = this.closest('select'); if (!select) { throw new Error('option has no select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } this.selected = select.multiple ? !this.selected : true; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); return {value:select.value, selectedIndex:select.selectedIndex}; }";
+const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } const select = this.closest('select'); if (!select) { throw new Error('option has no select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";
 ```
 
 `Emulation.setFocusEmulationEnabled` emulates document focus for clicking and

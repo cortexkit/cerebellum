@@ -2993,7 +2993,7 @@ impl BrowserPlane {
             identity,
             BrowserCapability::Navigate,
             outcome,
-            response.clone(),
+            click::navigation_journal_detail(&response),
         )
         .await?;
         if !read_page {
@@ -4343,17 +4343,8 @@ impl BrowserPlane {
         };
 
         response["activated_element"] = activated_element;
-        self.finalize(
-            identity,
-            BrowserCapability::ClickPoint,
-            if response["outcome"] == "unsupported_download" {
-                Outcome::Denied
-            } else {
-                Outcome::Success
-            },
-            response.clone(),
-        )
-        .await?;
+        self.finish_click(identity, BrowserCapability::ClickPoint, &response)
+            .await?;
         Ok(response)
     }
 

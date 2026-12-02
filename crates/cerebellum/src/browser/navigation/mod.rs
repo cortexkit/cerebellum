@@ -1573,7 +1573,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         // The public point is in the addressed screenshot's coordinate system,
         // even when input used a child renderer's local coordinate system.
         Ok(match outcome {
-            other @ (BrowserClickOutcome::OptionSelected { .. }
+            other @ (BrowserClickOutcome::NativeOption { .. }
             | BrowserClickOutcome::KeyPressed { .. }) => other,
             BrowserClickOutcome::Clicked { navigation, .. } => BrowserClickOutcome::Clicked {
                 position,

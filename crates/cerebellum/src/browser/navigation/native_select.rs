@@ -60,15 +60,26 @@ pub(super) fn target(
     Ok(true)
 }
 
-pub(crate) fn selected_value(result: &Value) -> Option<(String, i64)> {
+pub(crate) enum SelectionResult {
+    Confirmed(String, i64),
+    Unconfirmed,
+}
+
+pub(crate) fn selection_result(result: &Value) -> Option<SelectionResult> {
     if result.get("exceptionDetails").is_some() {
         return None;
     }
     let value = result.pointer("/result/value")?;
+    if !value["selectionConfirmed"].as_bool()? {
+        return Some(SelectionResult::Unconfirmed);
+    }
     let selected_index = value["selectedIndex"]
         .as_i64()
         .filter(|index| *index >= -1)?;
-    Some((value["value"].as_str()?.to_owned(), selected_index))
+    Some(SelectionResult::Confirmed(
+        value["value"].as_str()?.to_owned(),
+        selected_index,
+    ))
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
@@ -134,15 +145,21 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let mut dialogs = Vec::new();
         let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
             .map_err(ClickDriveError::Navigation)?;
-        let (value, selected_index) = response.result.as_ref()
-            .and_then(|result| selected_value(&Value::Object(result.clone())))
+        let selection = response.result
+            .and_then(|result| selection_result(&Value::Object(result)))
             .ok_or_else(|| ClickDriveError::Intercepted(serde_json::json!({"reason_code":"target_not_interactive","problem":"option or select is disabled or unavailable; selection could not be verified"})))?;
-        let navigation = self
-            .observe_click_navigation(context_key, tracker, deadline_ms, clock)
-            .map_err(ClickDriveError::Navigation)?;
-        Ok(BrowserClickOutcome::OptionSelected {
-            value,
-            selected_index,
+        let navigation = self.observe_click_navigation(context_key, tracker, deadline_ms, clock);
+        // Even when a handler undoes the choice, it may have also changed the
+        // document. Observe navigation without discarding the dispatch result.
+        let (selection, navigation) = match selection {
+            SelectionResult::Confirmed(value, index) => (
+                Some((value, index)),
+                Some(navigation.map_err(ClickDriveError::Navigation)?),
+            ),
+            SelectionResult::Unconfirmed => (None, navigation.ok()),
+        };
+        Ok(BrowserClickOutcome::NativeOption {
+            selection,
             navigation,
         })
     }
@@ -153,8 +170,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn closed_native_option_uses_the_production_click_driver_without_layout() {
+    fn drive_native_option(
+        value: Value,
+    ) -> (Result<BrowserClickOutcome, ClickDriveError>, Vec<Value>) {
         let dom = json!({"nodes":[
             {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":""},
             {"nodeId":2,"parentId":1,"backendNodeId":2,"nodeType":1,"nodeName":"SELECT","localName":"select","attributes":[]},
@@ -176,28 +194,32 @@ mod tests {
             json!({"object":{"objectId":"option-object"}}),
             json!({}),
             dom,
-            json!({"result":{"value":{"value":"mac","selectedIndex":1}}}),
+            json!({"result":{"value":value}}),
         ];
         let mut driver = super::super::tests::attached_driver(results.into_iter().enumerate().map(
             |(index, result)| json!({"id":index+1,"sessionId":"session-own","result":result}),
         ));
-        let result = driver
-            .click_with_clock(
-                "route-own",
-                &identity,
-                1000,
-                &mut |_| {},
-                Some((1, "https://example.test", Some(&expected))),
-                &mut super::super::tests::FakeClock::new(),
-            )
-            .unwrap();
+        let result = driver.click_with_clock(
+            "route-own",
+            &identity,
+            1000,
+            &mut |_| {},
+            Some((1, "https://example.test", Some(&expected))),
+            &mut super::super::tests::FakeClock::new(),
+        );
+        (result, driver.pipe.writes)
+    }
+
+    #[test]
+    fn closed_native_option_uses_the_production_click_driver_without_layout() {
+        let (result, writes) =
+            drive_native_option(json!({"selectionConfirmed":true,"value":"mac","selectedIndex":1}));
+        let result = result.unwrap();
         assert!(
-            matches!(result, BrowserClickOutcome::OptionSelected { ref value, selected_index:1, .. } if value == "mac"),
+            matches!(result, BrowserClickOutcome::NativeOption { selection: Some((ref value, 1)), .. } if value == "mac"),
             "{result:?}"
         );
-        let methods: Vec<_> = driver
-            .pipe
-            .writes
+        let methods: Vec<_> = writes
             .iter()
             .map(|command| command["method"].as_str().unwrap())
             .collect();
@@ -215,8 +237,25 @@ mod tests {
             ]
         );
         assert_eq!(
-            driver.pipe.writes.last().unwrap()["params"]["functionDeclaration"],
+            writes.last().unwrap()["params"]["functionDeclaration"],
             crate::user_browser::functions::CHOOSE_OPTION
+        );
+    }
+
+    #[test]
+    fn reverted_native_option_does_not_report_success() {
+        let (result, _) = drive_native_option(
+            json!({"selectionConfirmed":false,"value":"ios","selectedIndex":0}),
+        );
+        assert!(
+            matches!(
+                result,
+                Ok(BrowserClickOutcome::NativeOption {
+                    selection: None,
+                    ..
+                })
+            ),
+            "{result:?}"
         );
     }
 

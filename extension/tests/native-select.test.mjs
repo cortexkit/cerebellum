@@ -7,13 +7,24 @@ import { classifyCommand, verifyRuntime } from "../commands.mjs";
 function fixture({ multiple = false, disabled = "" } = {}) {
   const events = [];
   const select = {
-    multiple, disabled: disabled === "select", options: [],
-    dispatchEvent(event) { events.push([event.type, event.bubbles]); },
+    multiple, disabled: disabled === "select", options: [], isConnected: true,
+    dispatchEvent(event) {
+      events.push([event.type, event.bubbles]);
+      if (event.type === "change") this.onchange?.();
+    },
     get selectedIndex() { return this.options.findIndex(option => option.selected); },
     get value() { return this.options.find(option => option.selected)?.value ?? ""; },
   };
   class HTMLOptionElement {
-    constructor(value, selected) { this.value = value; this.selected = selected; this.disabled = disabled === "option"; }
+    #selected;
+    constructor(value, selected) { this.value = value; this.#selected = selected; this.disabled = disabled === "option"; }
+    get selected() { return this.#selected; }
+    set selected(selected) {
+      if (selected && !multiple) {
+        for (const option of select.options) option.#selected = false;
+      }
+      this.#selected = selected;
+    }
     closest(tag) { return tag === "select" ? select : { disabled: disabled === "optgroup" }; }
   }
   class Event {
@@ -39,12 +50,33 @@ test("native option pin is input and reports the selected value after input then
 
 test("native multiple selection toggles only the addressed option", () => {
   const f = fixture({ multiple: true });
-  f.choose.call(f.option);
+  assert.equal(f.choose.call(f.option).selectionConfirmed, true);
   assert.equal(f.first.selected, true);
   assert.equal(f.option.selected, true);
-  f.choose.call(f.option);
+  assert.equal(f.choose.call(f.option).selectionConfirmed, true);
   assert.equal(f.first.selected, true);
   assert.equal(f.option.selected, false);
+});
+
+test("native option selection is unconfirmed when a change handler restores the old option", () => {
+  const f = fixture();
+  f.first.selected = true;
+  f.select.onchange = () => {
+    assert.equal(f.select.value, "mac");
+    f.first.selected = true;
+  };
+  const result = f.choose.call(f.option);
+  assert.deepEqual(f.events, [["input", true], ["change", true]]);
+  assert.equal(f.select.value, "ios");
+  assert.equal(result.selectionConfirmed, false);
+  assert.equal(Object.hasOwn(result, "value"), false);
+});
+
+test("native option selection is unconfirmed when the handler removes the option", () => {
+  const f = fixture({ multiple: true });
+  f.select.onchange = () => f.select.options.pop();
+  assert.equal(f.choose.call(f.option).selectionConfirmed, false);
+  assert.equal(f.option.selected, true);
 });
 
 test("native option pin refuses non-options, orphan options and disabled controls", () => {

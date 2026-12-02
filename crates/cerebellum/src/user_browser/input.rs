@@ -580,12 +580,22 @@ async fn input_inner(
                     return Err(prior_input(reply, true));
                 }
                 if native_option {
-                    selected = result
-                        .results
-                        .last()
-                        .and_then(crate::browser::navigation::native_select::selected_value);
-                    if selected.is_none() {
-                        return Err(prior_input(refusal("runtime_exception"), true));
+                    use crate::browser::navigation::native_select::{
+                        selection_result, SelectionResult,
+                    };
+                    match result.results.last().and_then(selection_result) {
+                        Some(SelectionResult::Confirmed(value, index)) => {
+                            selected = Some((value, index))
+                        }
+                        Some(SelectionResult::Unconfirmed) => {
+                            return Err(json!({
+                                "browser":"user",
+                                "outcome":"outcome_unknown",
+                                "input_dispatched":true,
+                                "remedy":"Selection was attempted but could not be confirmed. Read the page again before repeating."
+                            }));
+                        }
+                        None => return Err(prior_input(refusal("runtime_exception"), true)),
                     }
                 }
                 dispatched = true;

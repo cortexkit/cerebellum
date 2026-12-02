@@ -529,10 +529,10 @@ pub enum BrowserClickOutcome {
         navigation: ClickNavigation,
         dialogs: Vec<BrowserJavaScriptDialog>,
     },
-    OptionSelected {
-        value: String,
-        selected_index: i64,
-        navigation: ClickNavigation,
+    /// `selection` is absent when input ran but the requested state did not stick.
+    NativeOption {
+        selection: Option<(String, i64)>,
+        navigation: Option<ClickNavigation>,
     },
     Clicked {
         position: BrowserClickPosition,

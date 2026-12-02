@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn runtime_result(inputs: &mut Vec<String>, reverted: bool) -> Value {
+    inputs.push("Runtime.callFunctionOn".into());
+    let value = if reverted {
+        json!({"selectionConfirmed":false,"value":"ios","selectedIndex":0})
+    } else {
+        json!({"selectionConfirmed":true,"value":"mac","selectedIndex":1})
+    };
+    json!({"result":{"value":value}})
+}
+
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
     let mut state = fixture.state.lock().unwrap();
@@ -43,6 +53,22 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
         .any(|command| command["method"] == "DOM.scrollIntoViewIfNeeded"
             || command["method"] == "DOM.getContentQuads"));
+}
+
+#[tokio::test]
+async fn reverted_native_option_reports_attempted_input_without_success() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().option_reverted = true;
+    let (_, _, args) = prepare(&fixture).await;
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert!(reply.get("value").is_none(), "{reply}");
+    assert!(reply.get("selectedIndex").is_none(), "{reply}");
+    assert_eq!(
+        fixture.state.lock().unwrap().inputs,
+        ["Runtime.callFunctionOn"]
+    );
 }
 
 #[tokio::test]
@@ -97,11 +123,14 @@ async fn native_option_still_checks_snapshot_person_and_click_tier() {
 }
 
 #[tokio::test]
-async fn revision_four_keeps_existing_actions_but_refuses_native_option_selection() {
-    let fixture = fixture();
-    fixture.state.lock().unwrap().extension_revision = Some(Some(4));
-    let (_, _, args) = prepare(&fixture).await;
-    let (reply, _) = fixture.call(1, args, "allow_30m").await;
-    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 5);
+async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
+    for revision in [4, 6] {
+        let fixture = fixture();
+        fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+        let (_, _, args) = prepare(&fixture).await;
+        let (reply, _) = fixture.call(1, args, "allow_30m").await;
+        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        assert_eq!(reply["detail"]["required_revision"], 7);
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+    }
 }

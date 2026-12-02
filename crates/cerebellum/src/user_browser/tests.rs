@@ -145,6 +145,7 @@ struct DoubleState {
     ax_script: std::collections::VecDeque<Value>,
     dom_override: Option<Value>,
     outer_html: BTreeMap<(String, u64), String>,
+    option_reverted: bool,
     top_level_only: bool,
     unmapped_child_owner: bool,
     same_origin_child: bool,
@@ -850,7 +851,7 @@ fn execute(
         "https://ungranted.example/secret".into()
     };
     let commands = command["commands"].as_array().unwrap();
-    if state.extension_revision == Some(Some(4))
+    if matches!(state.extension_revision, Some(Some(4..=6)))
         && commands
             .iter()
             .any(|command| command["params"]["functionDeclaration"] == functions::CHOOSE_OPTION)
@@ -1137,8 +1138,7 @@ fn execute(
             "Runtime.callFunctionOn" => {
                 let declaration = command["params"]["functionDeclaration"].as_str().unwrap();
                 if declaration == functions::CHOOSE_OPTION {
-                    state.inputs.push(method.into());
-                    json!({"result":{"value":{"value":"mac","selectedIndex":1}}})
+                    native_select::runtime_result(&mut state.inputs, state.option_reverted)
                 } else {
                     if declaration == functions::SELECT {
                         state.typed_selected = true;
