@@ -389,16 +389,16 @@ for name in "${ATTESTATIONS[@]}"; do
       continue ;;
   esac
   if [[ ! $value =~ ^[^@]+@([0-9a-f]{4,64})$ ]]; then
-    printf 'error: %s (%q) must end in @<commit sha>.\n' "$name" "$value" >&2
+    printf 'error: %s (%s) must end in @<commit sha>.\n' "$name" "$value" >&2
     exit 1
   fi
   sha=${BASH_REMATCH[1]}
   if ! reviewed_commit=$(git rev-parse --verify --quiet "$sha^{commit}") || [[ $reviewed_commit != "$sha"* ]]; then
-    printf 'error: %s (%q) names an unknown or ambiguous commit sha.\n' "$name" "$value" >&2
+    printf 'error: %s (%s) names an unknown or ambiguous commit sha.\n' "$name" "$value" >&2
     exit 1
   fi
   if ! git merge-base --is-ancestor "$reviewed_commit" "$build_commit"; then
-    printf 'error: %s (%q) does not name an ancestor of build commit %s.\n' "$name" "$value" "$build_commit" >&2
+    printf 'error: %s (%s) does not name an ancestor of build commit %s.\n' "$name" "$value" "$build_commit" >&2
     exit 1
   fi
 done

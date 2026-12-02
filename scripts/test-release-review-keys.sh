@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-release_script=${1:-$(dirname "$0")/release-build.sh}
+here=$(cd "$(dirname "$0")" && pwd)
+release_script=${1:-$here/release-build.sh}
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+source "$here/lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 mkdir "$scratch/scripts"
 cp "$release_script" "$scratch/scripts/release-build.sh"
 printf '#!/usr/bin/env bash\necho preflight-reached\n' > "$scratch/scripts/check-repo-path-deps.sh"
@@ -44,8 +46,12 @@ rm untracked
 
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
+# The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a
+# backslash written inside a ${var/pattern/replacement} replacement.
+old_capture='cerebellum-capture-review/v1@cb1f669"'
+new_capture="cerebellum-capture-review/v1@$later_commit\""
 while IFS= read -r line; do
-  printf '%s\n' "${line/cerebellum-capture-review\/v1@cb1f669\"/cerebellum-capture-review\/v1@$later_commit\"}"
+  printf '%s\n' "${line/$old_capture/$new_capture}"
 done < scripts/release-build.sh > replacement
 mv replacement scripts/release-build.sh
 git add scripts/release-build.sh
@@ -53,3 +59,4 @@ git commit -qm 'Change capture key'
 refuses "CEREBELLUM_CAPTURE_REVIEW_REVISION (cerebellum-capture-review/v1@$later_commit) does not name an ancestor"
 
 echo 'Release review key preflight: 7 cases passed'
+finished=1
