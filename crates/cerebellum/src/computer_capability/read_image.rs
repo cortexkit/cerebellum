@@ -204,7 +204,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                 #[cfg(target_os = "macos")]
                 let checked_native = if let Some(visibility) = &prepared_visibility {
                     let (state, decision) = super::image_freshness::map_native_visibility(Some(
-                        visibility.check_after(),
+                        visibility.check_after(cutoff, &fence),
                     ));
                     record_visibility(
                         trace,
