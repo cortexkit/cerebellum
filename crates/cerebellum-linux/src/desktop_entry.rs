@@ -104,8 +104,11 @@ impl Snapshot {
 
     fn recheck_at(&self, reader: &IdentityReader, root: &File) -> Result<(), Refusal> {
         let leaf = walk(root, &self.entry_path, true).map_err(|_| StaleReference)?;
-        let entry = Entry::read(self.entry_path.clone(), &leaf).map_err(|_| StaleReference)?;
+        let mut entry = Entry::read(self.entry_path.clone(), &leaf).map_err(|_| StaleReference)?;
         if entry.key != self.entry_key || entry.sha256() != self.entry_sha256 {
+            return Err(StaleReference);
+        }
+        if entry_subject(reader, root, &mut entry).as_deref() != Ok(self.subject()) {
             return Err(StaleReference);
         }
         let program =
@@ -331,6 +334,41 @@ fn snapshot(
     if fields.get("Type") != Some(&"Application") || flag(&fields, "Terminal") {
         return Err(LaunchRefusal::Unsupported);
     }
+    let exec = fields.get("Exec").map(|exec| exec_line(exec));
+    let entry_subject = entry_subject(reader, root, &mut entry)?;
+    let (path, arguments) = exec.ok_or(LaunchRefusal::Unsupported)??;
+    let program = if path.is_absolute() {
+        program_at(reader, root, &path)?
+    } else {
+        let usr = Path::new("/usr/bin").join(&path);
+        match walk(root, &usr, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                program_at(reader, root, &Path::new("/bin").join(path))?
+            }
+            _ => program_at(reader, root, &usr)?,
+        }
+    };
+    // A grant for the executable's package must not let other packages
+    // launch their desktop entries through a shared executable.
+    if program.subject != entry_subject {
+        return Err(LaunchRefusal::Unsupported);
+    }
+    Ok(Snapshot {
+        name,
+        entry_path: entry.path.clone(),
+        entry_key: entry.key,
+        entry_sha256: entry.sha256(),
+        _entry: entry.file,
+        program,
+        arguments,
+    })
+}
+
+fn entry_subject(
+    reader: &IdentityReader,
+    root: &File,
+    entry: &mut Entry,
+) -> Result<String, LaunchRefusal> {
     let mut packages = reader.packages.lock().map_err(|_| AppIdentityUnproven)?;
     let entry_fd = entry.file.as_raw_fd();
     let checksum = |file: &mut File, key, algorithm| {
@@ -349,35 +387,13 @@ fn snapshot(
         // The RPM reader also checks the rpm program against its own record.
         reader.digest(file, key, algorithm)
     };
-    packages
+    let subject = packages
         .launch_subject(root, &entry.path, &mut entry.file, checksum)?
         .ok_or(LaunchRefusal::Unsupported)?;
     if image_key(&entry.file.metadata().map_err(|_| StaleReference)?) != entry.key {
         return Err(StaleReference.into());
     }
-    drop(packages);
-    let exec = fields.get("Exec").ok_or(LaunchRefusal::Unsupported)?;
-    let (path, arguments) = exec_line(exec)?;
-    let program = if path.is_absolute() {
-        program_at(reader, root, &path)?
-    } else {
-        let usr = Path::new("/usr/bin").join(&path);
-        match walk(root, &usr, true) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                program_at(reader, root, &Path::new("/bin").join(path))?
-            }
-            _ => program_at(reader, root, &usr)?,
-        }
-    };
-    Ok(Snapshot {
-        name,
-        entry_path: entry.path.clone(),
-        entry_key: entry.key,
-        entry_sha256: entry.sha256(),
-        _entry: entry.file,
-        program,
-        arguments,
-    })
+    Ok(subject)
 }
 
 pub use super::packages::PackageReading;

@@ -270,7 +270,10 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     fs::hard_link(PROGRAM, WRAPPER_ALIAS).unwrap();
-    update_package(WRAPPER_PACKAGE, &[WRAPPER_ALIAS, "/usr/bin/env", "/bin/dash"]);
+    update_package(
+        WRAPPER_PACKAGE,
+        &[WRAPPER_ALIAS, "/usr/bin/env", "/bin/dash"],
+    );
     Fixture {
         _db: db,
         _workspace: workspace,
