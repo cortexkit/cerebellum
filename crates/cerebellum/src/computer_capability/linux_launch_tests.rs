@@ -10,8 +10,9 @@ const ACTION: &str = "computer.open_app";
 const TARGET: &str = "org.example.Fixture";
 const PROGRAM: &str = "/mnt/ck-launch-fixture/program";
 const ENTRY: &str = "/mnt/ck-launch-fixture/system/applications/org.example.Fixture.desktop";
-const ENTRY_PACKAGE: &str = "ck-launch-entry";
 const PROGRAM_PACKAGE: &str = "ck-launch-program";
+const WRAPPER_PACKAGE: &str = "ck-launch-wrapper";
+const WRAPPER_ALIAS: &str = "/mnt/ck-launch-fixture/session-launcher";
 const MARKER: &str = "/mnt/ck-launch-fixture/ran";
 
 fn admitted() -> Arc<BTreeSet<String>> {
@@ -169,7 +170,13 @@ fn update_package(package: &str, paths: &[&str]) {
 
 fn set_exec(exec: &str) {
     fs::write(ENTRY, entry_text(exec)).unwrap();
-    update_package(ENTRY_PACKAGE, &[ENTRY]);
+    update_app_package(&[ENTRY]);
+}
+
+fn update_app_package(entries: &[&str]) {
+    let mut paths = vec![PROGRAM, "/usr/bin/true"];
+    paths.extend_from_slice(entries);
+    update_package(PROGRAM_PACKAGE, &paths);
 }
 
 fn checked(command: &mut Command) {
@@ -240,7 +247,7 @@ fn fixture() -> Fixture {
     .unwrap();
     fs::write(
         "/mnt/ck-launch-fixture/dpkg/status",
-        format!("Package: {ENTRY_PACKAGE}\nStatus: install ok installed\nArchitecture: all\n\nPackage: {PROGRAM_PACKAGE}\nStatus: install ok installed\nArchitecture: amd64\n"),
+        format!("Package: {PROGRAM_PACKAGE}\nStatus: install ok installed\nArchitecture: amd64\n\nPackage: {WRAPPER_PACKAGE}\nStatus: install ok installed\nArchitecture: amd64\n"),
     )
     .unwrap();
     checked(Command::new("/usr/bin/mount").args([
@@ -262,10 +269,8 @@ fn fixture() -> Fixture {
         entry_text("/bin/sh -c ignored"),
     )
     .unwrap();
-    update_package(
-        PROGRAM_PACKAGE,
-        &[PROGRAM, "/usr/bin/true", "/usr/bin/env", "/bin/dash"],
-    );
+    fs::hard_link(PROGRAM, WRAPPER_ALIAS).unwrap();
+    update_package(WRAPPER_PACKAGE, &[WRAPPER_ALIAS, "/usr/bin/env", "/bin/dash"]);
     Fixture {
         _db: db,
         _workspace: workspace,
@@ -456,7 +461,7 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     let mut rig = Rig::new();
 
     // Select the system desktop file by ID, ignoring the shadow file in the
-    // writable data directory. Grant the program's package, not the entry's.
+    // writable data directory. Grant the package that owns both files.
     let mut asked = false;
     let reply = rig
         .call(TARGET, || {
@@ -473,7 +478,7 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     assert!(rows.iter().any(|row| row.subject
         == crate::agent_grants::GrantSubject::App(format!("dpkg:{PROGRAM_PACKAGE}"))));
     assert!(!rows.iter().any(|row| row.subject
-        == crate::agent_grants::GrantSubject::App(format!("dpkg:{ENTRY_PACKAGE}"))));
+        == crate::agent_grants::GrantSubject::App(format!("dpkg:{WRAPPER_PACKAGE}"))));
     set_exec(&command);
     let reply = rig.no_question(TARGET).await;
     assert_eq!(reply["outcome"], "launched_no_window", "{reply}");
@@ -557,7 +562,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
     );
     const HELPER: &str = "/mnt/ck-launch-fixture/system/applications/helper.desktop";
     fs::write(HELPER, format!("{}NoDisplay=true\n", entry_text(working))).unwrap();
-    update_package(ENTRY_PACKAGE, &[ENTRY, HELPER]);
+    update_app_package(&[ENTRY, HELPER]);
     let snapshot = desktop_entry::resolve(
         &IdentityReader::new().unwrap(),
         &desktop().environment,
@@ -568,7 +573,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         "NoDisplay helper must not count in a subject match"
     );
     fs::write(HELPER, entry_text(working)).unwrap();
-    update_package(ENTRY_PACKAGE, &[ENTRY, HELPER]);
+    update_app_package(&[ENTRY, HELPER]);
     let ambiguous = rig.no_question("Launch Fixture").await;
     assert_eq!(ambiguous["outcome"], "ambiguous_app", "{ambiguous}");
     fs::remove_file(HELPER).unwrap();
@@ -588,6 +593,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         "/snap/bin/example",
         wrapper,
         unowned,
+        WRAPPER_ALIAS,
         "/mnt/ck-launch-fixture/program %Z",
     ] {
         set_exec(exec);
@@ -599,7 +605,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         assert_eq!(rig.stopped_pid.load(Ordering::Acquire), 0);
     }
     fs::write(ENTRY, format!("{}Terminal=true\n", entry_text(working))).unwrap();
-    update_package(ENTRY_PACKAGE, &[ENTRY]);
+    update_app_package(&[ENTRY]);
     let terminal = rig.no_question(TARGET).await;
     assert_eq!(terminal["reason"], "launch_entry_unsupported", "{terminal}");
     set_exec(working);
@@ -610,13 +616,13 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         "{wrong_sum}"
     );
     set_exec(working);
-    fs::remove_file(format!("/var/lib/dpkg/info/{ENTRY_PACKAGE}.md5sums")).unwrap();
+    fs::remove_file(format!("/var/lib/dpkg/info/{PROGRAM_PACKAGE}.md5sums")).unwrap();
     let missing_sum = rig.no_question(TARGET).await;
     assert_eq!(
         missing_sum["reason"], "package_checksum_unavailable",
         "{missing_sum}"
     );
-    fs::remove_file(format!("/var/lib/dpkg/info/{ENTRY_PACKAGE}.list")).unwrap();
+    fs::remove_file(format!("/var/lib/dpkg/info/{PROGRAM_PACKAGE}.list")).unwrap();
     let unlisted = rig.no_question(TARGET).await;
     assert_eq!(unlisted["reason"], "launch_entry_unsupported", "{unlisted}");
     set_exec(working);
