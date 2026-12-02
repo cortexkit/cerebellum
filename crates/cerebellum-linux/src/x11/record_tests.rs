@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
@@ -99,7 +99,7 @@ impl Peer {
             ..Default::default()
         }
         .serialize();
-        self.reply(&reply);
+        self.reply(&reply).unwrap();
     }
 
     fn context(&mut self, opcode: u8) -> u32 {
@@ -113,24 +113,24 @@ impl Peer {
         self.sequence
     }
 
-    fn sync_reply(&mut self, sequence: u16) {
+    fn sync_reply(&mut self, sequence: u16) -> io::Result<()> {
         let reply = xproto::GetInputFocusReply {
             sequence,
             ..Default::default()
         }
         .serialize();
-        self.reply(&reply);
+        self.reply(&reply)
     }
 
-    fn reply(&mut self, header: &[u8]) {
+    fn reply(&mut self, header: &[u8]) -> io::Result<()> {
         let mut packet = [0; 32];
         packet[..header.len()].copy_from_slice(header);
-        self.stream.write_all(&packet).unwrap();
+        self.stream.write_all(&packet)
     }
 
     fn sync(&mut self) {
         let sequence = self.sync_request();
-        self.sync_reply(sequence);
+        self.sync_reply(sequence).unwrap();
     }
 
     fn record_error(&mut self, opcode: u8) {
@@ -143,7 +143,11 @@ impl Peer {
     }
 
     fn expect_closed(&mut self) {
-        assert_eq!(self.stream.read(&mut [0; 1]).unwrap(), 0);
+        match self.stream.read(&mut [0; 1]) {
+            Ok(0) => (),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+            other => panic!("expected the client to close the connection, got {other:?}"),
+        }
     }
 }
 
@@ -159,7 +163,7 @@ fn stalled_create_confirmation_still_frees_the_context() {
         let stalled = peer.sync_request();
         // Hold the first confirmation until the client times out and sends FreeContext.
         assert_eq!(peer.context(record::FREE_CONTEXT_REQUEST), id);
-        peer.sync_reply(stalled);
+        peer.sync_reply(stalled).unwrap();
         peer.sync();
         peer
     });
@@ -217,7 +221,17 @@ fn failed_final_free_retires_control() {
         data_peer.stream.write_all(&start.serialize()).unwrap();
         assert_eq!(peer.context(record::FREE_CONTEXT_REQUEST), id);
         peer.record_error(record::FREE_CONTEXT_REQUEST);
-        peer.sync();
+        let sequence = peer.sync_request();
+        // The FreeContext error lets the client retire the connection before the sync reply.
+        if let Err(error) = peer.sync_reply(sequence) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ),
+                "failed to write the final sync reply: {error}"
+            );
+        }
         peer.expect_closed();
     });
 
