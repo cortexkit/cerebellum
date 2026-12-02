@@ -115,6 +115,7 @@ impl Coordinator {
         );
         Arrival {
             decision: Some(decision),
+            placement: None,
             scheduled,
             queued,
             watch: Some(BadgeWatch {
@@ -171,11 +172,11 @@ impl Coordinator {
         })
     }
 
-    /// Schedule a background-mode action's badge inside its agent's preview.
+    /// Schedule a background action's badge on screen only if a fresh read
+    /// can establish that its whole window is visible. Otherwise use a preview.
     ///
-    /// The agent's preview slot is taken first, so a fourth agent learns at
-    /// once that it gets no preview: it then gets no badge and no arrival
-    /// wait, and its call's reply says `preview: "not_shown_capacity"`.
+    /// Only actions using a preview need a slot. If none is free the action
+    /// gets no badge and its reply says `preview: "not_shown_capacity"`.
     /// Otherwise, within the same read budget as an on-screen picture, the
     /// window the action addresses is read (`preview_window`, one read for
     /// its id and bounds), the preview is shown or retargeted to it, and the
@@ -184,12 +185,8 @@ impl Coordinator {
     /// for as it would for a picture. A preview showing the application's
     /// icon, an element with no geometry in that window, or a read that
     /// finds nothing makes no motion and no wait.
-    ///
-    /// Nothing is ever drawn on the screen from here: a window that cannot
-    /// be read means no badge and no wait for this action, because an
-    /// on-screen badge would point at whatever covers the application.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn schedule_in_preview(
+    pub(crate) fn schedule_background(
         &self,
         identity: Identity,
         kind: CursorKind,
@@ -203,12 +200,17 @@ impl Coordinator {
             return Arrival::none();
         }
         let agent = identity.badge.clone();
-        if preview.worker.reserve(&agent).is_none() {
-            if let Some(call) = &preview.call {
-                call.note_not_shown_capacity();
+        let visibility = preview.plane.visibility();
+        let reserved = if visibility.is_none() {
+            // Without a visibility reader, reserve a slot before any geometry
+            // work, so a full preview stack answers immediately.
+            match self.reserve_preview(&preview, &agent) {
+                Some(worker) => Some(worker),
+                None => return Arrival::none(),
             }
-            return Arrival::none();
-        }
+        } else {
+            None
+        };
         // Numbered before it is recorded: an end that lands in between then
         // counts this badge as scheduled before it, and drops it.
         let serial = self
@@ -218,9 +220,13 @@ impl Coordinator {
         self.record(&identity);
         self.refresh_reduce_motion();
         let (decided, decision) = oneshot::channel();
+        let (placed, placement) = visibility.as_ref().map(|_| oneshot::channel()).unzip();
+        let scheduled = tokio::time::Instant::now();
+        let until = std::time::Instant::now() + READ_BUDGET;
         let arrival = Arrival {
             decision: Some(decision),
-            scheduled: tokio::time::Instant::now(),
+            placement,
+            scheduled,
             queued: Arc::default(),
             watch: Some(BadgeWatch {
                 cursor: self.clone(),
@@ -236,11 +242,84 @@ impl Coordinator {
             arrival.scheduled + ARRIVAL_CAP,
         );
         let cursor = self.clone();
+        let screen_window = arrival.screen_window.clone();
         tokio::spawn(async move {
             let avatar_agent = identity.avatar_agent;
-            let (read_source, read_grant) = (source.clone(), grant.clone());
-            let (frontmost, bundle) = (preview.frontmost.clone(), preview.bundle.clone());
+            let frontmost = preview.plane.frontmost();
             let choice = preview.window;
+            let check_visibility = visibility.is_some();
+            if let Some(visibility) = visibility {
+                let (read_source, read_grant, aim) = (source.clone(), grant.clone(), aim.clone());
+                let (agent, frontmost) = (agent.clone(), frontmost.clone());
+                let read = tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "macos")]
+                    let _ax = cerebellum_macos::ax_budget::bound_messages_until(until);
+                    let window = background_window(
+                        read_source.as_ref(),
+                        &read_grant,
+                        &aim,
+                        choice,
+                        frontmost.as_ref(),
+                        false,
+                    )?;
+                    if window.minimized {
+                        return None;
+                    }
+                    let aimed = screen_read(
+                        read_source.as_ref(),
+                        &read_grant,
+                        kind,
+                        aim,
+                        point,
+                        agent,
+                        serial,
+                    )?;
+                    // The focused fallback and the window list can change while
+                    // reading geometry. Certify the exact window we will draw on.
+                    if read_source.element_window_number(&aimed.window) != Some(window.id)
+                        || aimed.event.window != Some(window.bounds)
+                        || window.relative(aimed.event.to).is_none()
+                    {
+                        return None;
+                    }
+                    (visibility(&read_grant, window, until) == Some(true)
+                        && std::time::Instant::now() < until)
+                        .then_some(aimed)
+                });
+                if let Ok(Ok(Some(aimed))) =
+                    tokio::time::timeout_at(scheduled + READ_BUDGET, read).await
+                {
+                    drop(placed);
+                    let _ = screen_window.set(aimed.window.clone());
+                    cursor
+                        .draw_on_screen(
+                            aimed,
+                            grant,
+                            source,
+                            avatar_agent,
+                            decision,
+                            Some(&preview.plane),
+                        )
+                        .await;
+                    return;
+                }
+            }
+            let worker = match reserved {
+                Some(worker) => worker,
+                None => {
+                    let drawn = cursor.drawn();
+                    if drawn.stale(&agent, serial) {
+                        return;
+                    }
+                    let Some(worker) = cursor.reserve_preview(&preview, &agent) else {
+                        return;
+                    };
+                    worker
+                }
+            };
+            drop(placed);
+            let (read_source, read_grant) = (source.clone(), grant.clone());
+            let bundle = preview.plane.bundle();
             let read = tokio::task::spawn_blocking(move || {
                 background_read(
                     read_source.as_ref(),
@@ -251,6 +330,7 @@ impl Coordinator {
                     choice,
                     frontmost.as_ref(),
                     bundle.as_ref(),
+                    check_visibility,
                 )
             });
             match tokio::time::timeout(READ_BUDGET, read).await {
@@ -264,7 +344,7 @@ impl Coordinator {
                                 kind,
                                 grant,
                                 app: preview.app,
-                                worker: preview.worker,
+                                worker,
                                 call: preview.call,
                             },
                             avatar_agent,
@@ -275,10 +355,21 @@ impl Coordinator {
                 // No window could be read, or the read failed or ran out of
                 // time: `decided` is dropped, so nothing is drawn and
                 // nothing is waited for.
-                _ => preview.worker.release_unshown(&agent),
+                _ => worker.release_unshown(&agent),
             }
         });
         arrival
+    }
+
+    fn reserve_preview(&self, preview: &PreviewAim, agent: &str) -> Option<Arc<PreviewWorker>> {
+        let worker = preview.plane.worker(self);
+        if worker.reserve(agent).is_some() {
+            return Some(worker);
+        }
+        if let Some(call) = &preview.call {
+            call.note_not_shown_capacity();
+        }
+        None
     }
 
     /// Show the agent's preview of the window read for its action and move
@@ -316,11 +407,7 @@ impl Coordinator {
             // under: an end either comes first and is seen here, or comes
             // after and hides the preview shown here.
             let mut drawn = self.drawn();
-            if drawn
-                .ended_at
-                .get(&agent)
-                .is_some_and(|ended| serial < *ended)
-            {
+            if drawn.stale(&agent, serial) {
                 drop(drawn);
                 worker.release_unshown(&agent);
                 return;
@@ -348,6 +435,21 @@ impl Coordinator {
                     icon,
                     ..
                 } => {
+                    // The preview line replaces the old screen picture in the
+                    // helper. Drop its watch even if this preview has no motion.
+                    if drawn
+                        .tips
+                        .get(&agent)
+                        .is_some_and(|tip| tip.space == Space::Screen)
+                    {
+                        drawn.tips.remove(&agent);
+                        self.follows().remove(&agent);
+                    }
+                    // A preview with no motion still supersedes older screen
+                    // and preview reads that have not finished yet.
+                    if let Some(previous) = serial.checked_sub(1) {
+                        drawn.invalidate_through(&agent, previous);
+                    }
                     preview_generation = Some(generation);
                     if let Some(call) = &call {
                         call.showing(&worker, &agent);

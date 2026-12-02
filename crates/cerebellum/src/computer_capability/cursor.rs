@@ -18,7 +18,7 @@ use cerebellum_computer::platform::ProcessGrant;
 use tokio::sync::{mpsc, oneshot};
 
 use super::preview::{
-    preview_window, NoFrameReason, PreviewGauges, PreviewRequest, PreviewWindow,
+    preview_window, NoFrameReason, PreviewGauges, PreviewPlane, PreviewRequest, PreviewWindow,
     PreviewWindowSource, PreviewWorker, ShowOutcome, PREVIEW_GAUGES,
 };
 use super::preview_call::PreviewCall;
@@ -234,8 +234,8 @@ struct Drawn {
     /// ended. A picture scheduled before that end is still reading geometry
     /// and must not bring the badge back once its read finishes.
     ended_at: HashMap<String, u64>,
-    /// Pictures at or below this serial were hidden without ending the turn.
-    /// A delayed geometry read must not resurrect an appearance that went away.
+    /// Pictures at or below this serial were hidden or superseded without ending
+    /// the turn. A delayed geometry read must not bring one back.
     hidden_through: HashMap<String, u64>,
     /// Agents whose badges each `(channel, epoch)` route has drawn.
     routes: HashMap<(u16, u32), BTreeSet<String>>,
@@ -310,6 +310,25 @@ struct Aim<'a> {
 }
 
 impl Drawn {
+    fn stale(&self, agent: &str, serial: u64) -> bool {
+        self.hidden_through
+            .get(agent)
+            .is_some_and(|hidden| serial <= *hidden)
+            || self.tips.get(agent).is_some_and(|tip| serial < tip.serial)
+            || self
+                .ended_at
+                .get(agent)
+                .is_some_and(|ended| serial < *ended)
+    }
+
+    fn invalidate_through(&mut self, agent: &str, serial: u64) {
+        if self.hidden_through.len() >= RECORD_CAP && !self.hidden_through.contains_key(agent) {
+            self.hidden_through.clear();
+        }
+        let hidden = self.hidden_through.entry(agent.to_owned()).or_default();
+        *hidden = (*hidden).max(serial);
+    }
+
     fn shown(&self, agent: &str, space: Space, now: tokio::time::Instant) -> Option<[f64; 2]> {
         self.tips
             .get(agent)
@@ -486,12 +505,10 @@ pub(crate) type BundlePath = Arc<dyn Fn(&ProcessGrant) -> Option<String> + Send 
 
 /// What a background-mode badge needs beyond an on-screen one.
 pub(crate) struct PreviewAim {
-    pub(crate) worker: Arc<PreviewWorker>,
+    pub(crate) plane: Arc<PreviewPlane>,
     pub(crate) window: WindowChoice,
     /// The application's name, shown on the preview.
     pub(crate) app: String,
-    pub(crate) frontmost: FrontmostWindow,
-    pub(crate) bundle: BundlePath,
     /// The call the badge belongs to, whose reply says when the preview did
     /// not track the action.
     pub(crate) call: Option<Arc<PreviewCall>>,
@@ -1137,11 +1154,7 @@ impl Coordinator {
     }
 
     fn hide_picture_locked(&self, agent: &str, serial: u64, drawn: &mut Drawn) {
-        if drawn.hidden_through.len() >= RECORD_CAP && !drawn.hidden_through.contains_key(agent) {
-            drawn.hidden_through.clear();
-        }
-        let hidden = drawn.hidden_through.entry(agent.to_owned()).or_default();
-        *hidden = (*hidden).max(serial);
+        drawn.invalidate_through(agent, serial);
         if drawn.tips.get(agent).is_some_and(|tip| tip.serial > serial) {
             return;
         }
@@ -1400,32 +1413,28 @@ impl Coordinator {
     /// nothing will be drawn or there is nothing to wait for.
     #[cfg(test)]
     fn send_unless_ended(&self, event: CursorEvent) -> Option<Sent> {
-        self.send_aimed(event, None)
+        self.send_aimed(event, None, None)
     }
 
     fn send_aimed(
         &self,
         mut event: CursorEvent,
         keyboard_focus: Option<KeyboardFocus>,
+        background_preview: Option<&PreviewPlane>,
     ) -> Option<Sent> {
         let mut drawn = self.drawn();
-        if drawn
-            .hidden_through
-            .get(&event.agent)
-            .is_some_and(|hidden| event.serial <= *hidden)
-            || drawn
-                .tips
-                .get(&event.agent)
-                .is_some_and(|tip| event.serial < tip.serial)
-        {
+        if drawn.stale(&event.agent, event.serial) {
             return None;
         }
-        if drawn
-            .ended_at
-            .get(&event.agent)
-            .is_some_and(|ended| event.serial < *ended)
+        if let Some(worker) = background_preview
+            .and_then(PreviewPlane::running)
+            .filter(|worker| worker.has_preview(&event.agent))
         {
-            return None;
+            // End the old preview under the same lock as publication. Do not
+            // end the turn or invalidate the newly scheduled screen badge.
+            worker.hide(&event.agent);
+            self.hide_picture_locked(&event.agent, event.serial.saturating_sub(1), &mut drawn);
+            self.finish_end(&event.agent);
         }
         let now = tokio::time::Instant::now();
         if let Some(focus) = keyboard_focus {
@@ -1609,6 +1618,7 @@ impl Coordinator {
         let (decided, decision) = oneshot::channel();
         let arrival = Arrival {
             decision: Some(decision),
+            placement: None,
             scheduled: tokio::time::Instant::now(),
             queued: Arc::default(),
             watch: Some(BadgeWatch {
@@ -1646,7 +1656,14 @@ impl Coordinator {
             if let Ok(Ok(Some(aimed))) = tokio::time::timeout(READ_BUDGET, read).await {
                 let _ = screen_window.set(aimed.window.clone());
                 cursor
-                    .draw_on_screen(aimed, grant, source, avatar_agent, (decided, queued, cap))
+                    .draw_on_screen(
+                        aimed,
+                        grant,
+                        source,
+                        avatar_agent,
+                        (decided, queued, cap),
+                        None,
+                    )
                     .await;
             } else {
                 cursor.hide_picture(&agent, serial);
@@ -1665,6 +1682,7 @@ impl Coordinator {
         source: Arc<dyn AppStateSource>,
         avatar_agent: Option<String>,
         (decided, queued, cap): Decision,
+        background_preview: Option<&PreviewPlane>,
     ) {
         let ScreenAimed {
             event,
@@ -1689,7 +1707,7 @@ impl Coordinator {
         };
         // Its own task: the wait for the write must not hold up the
         // window watch or the avatar below.
-        let sent = self.send_aimed(event.clone(), keyboard_focus);
+        let sent = self.send_aimed(event.clone(), keyboard_focus, background_preview);
         tokio::spawn(self.clone().decide(decided, sent, queued, cap));
         // Off the read's deadline: following the window is a nicety
         // that must never hold up or drop the picture itself.
@@ -1783,6 +1801,9 @@ pub(crate) struct Arrival {
     /// arrives, or with nothing (or is dropped) when no picture will be
     /// drawn.
     decision: Option<oneshot::Receiver<Option<tokio::time::Instant>>>,
+    /// Closed when the background visibility read has picked a placement and,
+    /// if it needs a preview, checked capacity. Independent of badge motion.
+    placement: Option<oneshot::Receiver<()>>,
     /// When the picture was scheduled; no wait runs past this plus
     /// `ARRIVAL_CAP`.
     scheduled: tokio::time::Instant,
@@ -1885,11 +1906,18 @@ impl Arrival {
     pub(crate) fn none() -> Self {
         Self {
             decision: None,
+            placement: None,
             scheduled: tokio::time::Instant::now(),
             queued: Arc::default(),
             watch: None,
             preview_call: None,
             screen_window: Arc::default(),
+        }
+    }
+
+    pub(super) async fn wait_for_placement(self) {
+        if let Some(placement) = self.placement {
+            let _ = placement.await;
         }
     }
 
@@ -1970,7 +1998,11 @@ impl Arrival {
                     landing.is_some_and(|at| at > cap)
                 };
                 return if late {
-                    if let Some(call) = &self.preview_call {
+                    if let Some(call) = self
+                        .preview_call
+                        .as_ref()
+                        .filter(|_| self.screen_window.get().is_none())
+                    {
                         call.note_not_synchronized();
                     }
                     (
@@ -2006,6 +2038,7 @@ impl Arrival {
         let _ = decided.send(Some(at));
         Self {
             decision: Some(decision),
+            placement: None,
             scheduled: tokio::time::Instant::now(),
             queued: Arc::default(),
             watch: None,
@@ -2281,13 +2314,16 @@ fn background_read(
     choice: WindowChoice,
     frontmost: &(dyn Fn(&ProcessGrant) -> Option<u32> + Send + Sync),
     bundle: &(dyn Fn(&ProcessGrant) -> Option<String> + Send + Sync),
+    allow_offscreen_focused: bool,
 ) -> Option<PreviewAimed> {
-    let which = match (choice, aim.preferred.as_ref()) {
-        (WindowChoice::Element, Some(element)) => PreviewWindowSource::Element(element),
-        (WindowChoice::Element, None) => PreviewWindowSource::Focused(None),
-        (WindowChoice::Frontmost, _) => PreviewWindowSource::Frontmost(frontmost(grant)),
-    };
-    let window = preview_window(source, grant, which)?;
+    let window = background_window(
+        source,
+        grant,
+        &aim,
+        choice,
+        frontmost,
+        allow_offscreen_focused,
+    )?;
     let mut frame = aim
         .preferred
         .as_ref()
@@ -2322,6 +2358,27 @@ fn background_read(
         label,
         icon_path: bundle(grant),
     })
+}
+
+fn background_window(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    aim: &ReadAim,
+    choice: WindowChoice,
+    frontmost: &(dyn Fn(&ProcessGrant) -> Option<u32> + Send + Sync),
+    allow_offscreen_focused: bool,
+) -> Option<PreviewWindow> {
+    let which = match (choice, aim.preferred.as_ref()) {
+        (WindowChoice::Element, Some(element)) => PreviewWindowSource::Element(element),
+        (WindowChoice::Element, None) => PreviewWindowSource::Focused(None),
+        (WindowChoice::Frontmost, _) => match frontmost(grant) {
+            // The on-screen list cannot name a window in another Space. The
+            // preview can still follow the application's own focused window.
+            None if allow_offscreen_focused => PreviewWindowSource::Focused(None),
+            id => PreviewWindowSource::Frontmost(id),
+        },
+    };
+    preview_window(source, grant, which)
 }
 
 /// The platform's Reduce Motion reader. Tests use the full animation by
@@ -2752,6 +2809,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let landing = Arrival {
             decision: Some(decision),
+            placement: None,
             scheduled: start,
             queued: Arc::default(),
             watch: None,

@@ -1,11 +1,10 @@
 //! The background-mode preview: which agents show one and in which slot,
 //! which window each shows, and the one worker that captures their frames.
 //!
-//! In background mode an agent acts in an application without bringing it
-//! forward, so the person cannot see what it is doing. Each agent then gets a
-//! small preview of the window it acts in, drawn by the agent-cursor helper
+//! Background mode does not bring the application forward. When the target
+//! window is not fully visible, the agent-cursor helper draws a small preview
 //! in one of `PREVIEW_SLOTS` slots at the top right of the screen. This module
-//! decides everything about those previews that does not need the helper:
+//! decides which previews to show and when to capture their frames:
 //!
 //! - Slots are handed out top-down in the order agents first act, at most
 //!   three; a freed slot goes to the next new agent and the others never
@@ -848,8 +847,12 @@ pub(crate) struct PreviewPlane {
     capture_admitted: bool,
     frontmost: super::cursor::FrontmostWindow,
     bundle: super::cursor::BundlePath,
+    visibility: Option<WindowVisibilityRead>,
     worker: std::sync::OnceLock<Arc<PreviewWorker>>,
 }
+
+pub(crate) type WindowVisibilityRead =
+    Arc<dyn Fn(&ProcessGrant, PreviewWindow, Instant) -> Option<bool> + Send + Sync>;
 
 impl PreviewPlane {
     pub(crate) fn new(
@@ -863,6 +866,7 @@ impl PreviewPlane {
             capture_admitted,
             frontmost,
             bundle,
+            visibility: None,
             worker: std::sync::OnceLock::new(),
         }
     }
@@ -876,12 +880,46 @@ impl PreviewPlane {
     /// A preview that captures nothing: every preview shows the
     /// application's icon with `capture_refused`.
     pub(crate) fn without_capture() -> Self {
-        Self::new(
+        let plane = Self::new(
             Arc::new(NoPreviewCapture),
             false,
             platform_frontmost_window(),
             platform_bundle_path(),
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let plane = plane.with_platform_visibility();
+        plane
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_platform_visibility(mut self) -> Self {
+        let dock_sampling = self.capture_admitted;
+        self.visibility = Some(Arc::new(move |grant, window, until| {
+            let generation = grant.process_generation_evidence.parse().ok()?;
+            match cerebellum_macos::unobscured_window_visibility(
+                grant.pid,
+                generation,
+                window.id,
+                window.bounds,
+                until,
+                dock_sampling,
+            ) {
+                cerebellum_macos::WindowVisibility::FullyVisible => Some(true),
+                cerebellum_macos::WindowVisibility::Covered => Some(false),
+                cerebellum_macos::WindowVisibility::Unknown => None,
+            }
+        }));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_visibility(mut self, read: WindowVisibilityRead) -> Self {
+        self.visibility = Some(read);
+        self
+    }
+
+    pub(crate) fn visibility(&self) -> Option<WindowVisibilityRead> {
+        self.visibility.clone()
     }
 
     /// The worker, started now if it is not running, drawing through

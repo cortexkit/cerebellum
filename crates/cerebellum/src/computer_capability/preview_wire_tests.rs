@@ -19,7 +19,7 @@ use cerebellum_computer::cursor::{
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[allow(dead_code)]
@@ -235,10 +235,6 @@ async fn rig_with_app_use_admission(
 ) -> Rig {
     let desk = two_window_desk();
     let captures = Arc::new(CountingCapture::default());
-    let frontmost: super::cursor::FrontmostWindow = Arc::new(|_: &ProcessGrant| Some(FRONT.1));
-    let bundle: super::cursor::BundlePath = Arc::new(|grant: &ProcessGrant| {
-        (grant.pid == support::grant().pid).then(|| BUNDLE.to_owned())
-    });
     let mut plane = ComputerPlane::with_result_schema_enforcement(
         support::audit(),
         ResultSchemaEnforcement::Withhold,
@@ -247,12 +243,7 @@ async fn rig_with_app_use_admission(
     .with_app_state_source(desk.source())
     .with_app_use(super::app_use::LiveAppUse::approved_for_test(mode))
     .with_app_use_fronting_admitted(app_use_fronting_admitted)
-    .with_preview(PreviewPlane::new(
-        captures.clone(),
-        capture_admitted,
-        frontmost,
-        bundle,
-    ));
+    .with_preview(fixture_preview(captures.clone(), capture_admitted));
     let mut receiver = None;
     if cursor_on {
         let (cursor, lines) = Coordinator::channel();
@@ -271,7 +262,26 @@ async fn rig_with_app_use_admission(
     }
 }
 
+fn fixture_preview(captures: Arc<CountingCapture>, capture_admitted: bool) -> PreviewPlane {
+    PreviewPlane::new(
+        captures,
+        capture_admitted,
+        Arc::new(|_: &ProcessGrant| Some(FRONT.1)),
+        Arc::new(|grant: &ProcessGrant| {
+            (grant.pid == support::grant().pid).then(|| BUNDLE.to_owned())
+        }),
+    )
+}
+
 impl Rig {
+    fn with_visibility(mut self, read: super::preview::WindowVisibilityRead) -> Self {
+        self.desk.state().cursor_visible = true;
+        self.plane = self
+            .plane
+            .with_preview(fixture_preview(self.captures.clone(), true).with_visibility(read));
+        self
+    }
+
     fn with_mode(self, mode: AppUse) -> Self {
         Self {
             plane: self
@@ -371,6 +381,172 @@ fn id_of(tree: &str, needle: &str) -> String {
 
 fn read_arguments() -> Value {
     json!({"target": support::TARGET_BUNDLE_ID})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fully_visible_background_window_uses_only_the_screen_badge() {
+    let mut rig = rig(AppUse::Background, true, true)
+        .await
+        .with_visibility(Arc::new(|_, window, _| {
+            assert_eq!(window.id, FRONT.1);
+            Some(true)
+        }));
+    let reply = rig.call("computer.read_state", read_arguments()).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply.get("preview"), None, "{reply}");
+    let me = agent();
+    rig.lines
+        .until("an on-screen badge", |seen| {
+            seen.iter()
+                .any(|line| matches!(line, CursorLine::Picture(event) if event.agent == me))
+        })
+        .await;
+    assert!(rig.plane.preview.running().is_none());
+    assert!(rig.lines.previews(&me).is_empty());
+    assert_eq!(rig.captures(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_read_with_no_on_space_window_previews_the_focused_window() {
+    let mut rig = rig(AppUse::Background, true, true).await;
+    rig.desk.state().cursor_visible = true;
+    rig.plane = rig.plane.with_preview(
+        PreviewPlane::new(
+            rig.captures.clone(),
+            true,
+            Arc::new(|_| None),
+            Arc::new(|_| None),
+        )
+        .with_visibility(Arc::new(|_, _, _| None)),
+    );
+    rig.read().await;
+    let me = agent();
+    rig.lines.until("a preview of the focused window", |seen| {
+        seen.iter().any(|line| matches!(line, CursorLine::Preview(p) if p.preview_agent == me && p.preview_window == FRONT.1))
+    }).await;
+    assert_eq!(rig.lines.pictures(&me), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_badges_switch_with_each_fresh_visibility_read() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut rig = rig(AppUse::Background, true, true).await.with_visibility({
+        let reads = reads.clone();
+        Arc::new(move |_, window, _| {
+            assert_eq!(window.id, FRONT.1);
+            match reads.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(false), // Partly covered.
+                1 => Some(true),
+                2 => Some(false), // No longer on the current Space.
+                3 => None,        // The visibility read failed.
+                _ => panic!("unexpected visibility read"),
+            }
+        })
+    });
+    let me = agent();
+    let tree = rig.read().await;
+    rig.lines
+        .until("a preview of the partly covered window", |seen| {
+            seen.iter()
+                .any(|line| matches!(line, CursorLine::Preview(p) if p.preview_agent == me))
+        })
+        .await;
+    assert!(rig.shown(&me));
+    assert_eq!(rig.lines.pictures(&me), 0);
+    let press = json!({"element_id": id_of(&tree, "Send")});
+
+    let reply = rig.call("computer.press_element", press.clone()).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply.get("preview"), None, "{reply}");
+    rig.lines.take();
+    assert!(!rig.shown(&me));
+    let hide = rig
+        .lines
+        .seen
+        .iter()
+        .position(|line| matches!(line, CursorLine::Hide(h) if h.agent == me))
+        .unwrap();
+    let picture = rig
+        .lines
+        .seen
+        .iter()
+        .position(|line| matches!(line, CursorLine::Picture(e) if e.agent == me))
+        .unwrap();
+    assert!(hide < picture, "the on-screen badge must follow the hide");
+
+    for (reason, count) in [
+        ("outside the current Space", 3),
+        ("visibility unreadable", 4),
+    ] {
+        if count == 4 {
+            rig.plane.cursor().end(&me);
+        }
+        let reply = rig.call("computer.press_element", press.clone()).await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(reply.get("preview"), None, "{reply}");
+        rig.lines.take();
+        assert!(rig.shown(&me), "no preview when {reason}");
+        assert_eq!(rig.lines.pictures(&me), 1, "screen badge when {reason}");
+        assert_eq!(reads.load(Ordering::SeqCst), count);
+    }
+    let previews = rig.lines.previews(&me);
+    assert_eq!(previews.len(), 3);
+    assert!(previews
+        .windows(2)
+        .all(|pair| pair[0].preview_generation < pair[1].preview_generation));
+}
+
+async fn full_preview_stack() -> (Rig, Arc<AtomicBool>) {
+    let visible = Arc::new(AtomicBool::new(false));
+    let mut rig = rig(AppUse::Background, true, true).await.with_visibility({
+        let visible = visible.clone();
+        Arc::new(move |_, _, _| Some(visible.load(Ordering::SeqCst)))
+    });
+    for (slot, agent) in ["agent-a", "agent-b", "agent-c"].into_iter().enumerate() {
+        let reply = rig
+            .call_as(agent, "computer.read_state", read_arguments())
+            .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(reply.get("preview"), None, "{reply}");
+        rig.lines.until("a preview taking a slot", |seen| {
+            seen.iter().any(|line| matches!(line, CursorLine::Preview(p) if p.preview_agent == agent && usize::from(p.preview_slot) == slot))
+        }).await;
+    }
+    (rig, visible)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_covered_fourth_background_read_reports_preview_capacity() {
+    let (mut rig, _visible) = full_preview_stack().await;
+    let reply = rig
+        .call_as("agent-d", "computer.read_state", read_arguments())
+        .await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["preview"], "not_shown_capacity", "{reply}");
+    rig.lines.take();
+    assert!(rig.lines.previews("agent-d").is_empty());
+    assert_eq!(rig.lines.pictures("agent-d"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_visible_fourth_background_read_does_not_need_a_preview_slot() {
+    let (mut rig, visible) = full_preview_stack().await;
+    visible.store(true, Ordering::SeqCst);
+    let reply = rig
+        .call_as("agent-d", "computer.read_state", read_arguments())
+        .await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply.get("preview"), None, "{reply}");
+    rig.lines
+        .until("the fourth agent's on-screen badge", |seen| {
+            seen.iter()
+                .any(|line| matches!(line, CursorLine::Picture(event) if event.agent == "agent-d"))
+        })
+        .await;
+    assert!(rig.lines.previews("agent-d").is_empty());
+    assert!(["agent-a", "agent-b", "agent-c"]
+        .into_iter()
+        .all(|agent| rig.shown(agent)));
 }
 
 /// The first background action shows the agent's preview, a second and a
@@ -668,7 +844,15 @@ async fn an_unadmitted_background_build_keeps_the_screen_badge_without_a_preview
 /// `minimized`: nothing is captured of it and the badge makes no motion.
 #[tokio::test(start_paused = true)]
 async fn a_minimized_window_shows_the_minimized_fallback() {
-    let mut rig = rig(AppUse::Background, true, true).await;
+    let mut rig = rig(AppUse::Background, true, true)
+        .await
+        .with_visibility(Arc::new(|_, window, _| {
+            assert_eq!(
+                window.id, FRONT.1,
+                "a minimized window must not be certified visible"
+            );
+            Some(false)
+        }));
     rig.desk.state().minimized_windows.insert(BEHIND.0);
     let tree = rig.read().await;
     rig.until_captured(1).await;

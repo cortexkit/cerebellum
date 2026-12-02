@@ -84,6 +84,14 @@ impl DockOverlayWitness {
         target_rect: [f64; 4],
         cover_edges: bool,
     ) -> Result<Option<Self>, DockPrepareFailure> {
+        Self::prepare_for_rect_until(target_rect, cover_edges, None)
+    }
+
+    pub(super) fn prepare_for_rect_until(
+        target_rect: [f64; 4],
+        cover_edges: bool,
+        until: Option<Instant>,
+    ) -> Result<Option<Self>, DockPrepareFailure> {
         let mut docks = crate::workspace_running_applications()
             .map_err(|error| DockPrepareFailure::new(Kind::DockWorkspaceLookup, error))?
             .into_iter()
@@ -147,8 +155,11 @@ impl DockOverlayWitness {
                     format!("cannot start Dock witness worker: {error}"),
                 )
             })?;
+        let setup_bound = LOOKUP_TIMEOUT + Duration::from_secs(1);
         setup
-            .recv_timeout(LOOKUP_TIMEOUT + Duration::from_secs(1))
+            .recv_timeout(until.map_or(setup_bound, |until| {
+                setup_bound.min(until.saturating_duration_since(Instant::now()))
+            }))
             .map_err(|_| {
                 DockPrepareFailure::new(Kind::DockWorkerWait, "Dock witness setup did not finish")
             })??;

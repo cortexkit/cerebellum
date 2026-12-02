@@ -863,12 +863,15 @@ where
     /// Without it every preview shows the application's icon.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn with_native_preview_capture(mut self, admitted: bool) -> Self {
-        self.preview = Arc::new(preview::PreviewPlane::new(
+        let preview = preview::PreviewPlane::new(
             Arc::new(preview::native_preview_capture()),
             admitted,
             preview::platform_frontmost_window(),
             preview::platform_bundle_path(),
-        ));
+        );
+        #[cfg(target_os = "macos")]
+        let preview = preview.with_platform_visibility();
+        self.preview = Arc::new(preview);
         self
     }
 
@@ -1444,9 +1447,7 @@ where
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let predicate = parsed.predicate;
-            // A wait reads the application as `read_state` does, so in
-            // background mode its badge rests in the preview, not on a
-            // screen where the window may be covered.
+            // A wait places a reading badge as `read_state` does.
             self.badges(management.application_name(&grant)).schedule(
                 cursor::Identity::current(identity.agent_project_id.clone()),
                 cerebellum_computer::cursor::CursorKind::Reading,

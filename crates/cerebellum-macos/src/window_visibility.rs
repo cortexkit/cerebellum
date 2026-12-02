@@ -368,7 +368,13 @@ pub(crate) fn visibility_from_windows(
     windows: &[Window],
     displays: &[Rect],
 ) -> (WindowVisibility, VisibilityRule) {
-    classify_visibility(pid, id, windows, displays, None)
+    classify_visibility(pid, id, windows, displays, HigherLayerCoverage::Union, None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HigherLayerCoverage {
+    Union,
+    AnyOverlap,
 }
 
 #[cfg(any(target_os = "macos", all(test, feature = "desk-probe")))]
@@ -379,7 +385,31 @@ pub(crate) fn visibility_with_cover(
     displays: &[Rect],
     cover: &mut Vec<usize>,
 ) -> (WindowVisibility, VisibilityRule) {
-    classify_visibility(pid, id, windows, displays, Some(cover))
+    classify_visibility(
+        pid,
+        id,
+        windows,
+        displays,
+        HigherLayerCoverage::Union,
+        Some(cover),
+    )
+}
+
+pub(crate) fn visibility_without_overlap(
+    pid: u32,
+    id: u32,
+    windows: &[Window],
+    displays: &[Rect],
+    cover: &mut Vec<usize>,
+) -> (WindowVisibility, VisibilityRule) {
+    classify_visibility(
+        pid,
+        id,
+        windows,
+        displays,
+        HigherLayerCoverage::AnyOverlap,
+        Some(cover),
+    )
 }
 
 fn classify_visibility(
@@ -387,6 +417,7 @@ fn classify_visibility(
     id: u32,
     windows: &[Window],
     displays: &[Rect],
+    higher_layers: HigherLayerCoverage,
     cover: Option<&mut Vec<usize>>,
 ) -> (WindowVisibility, VisibilityRule) {
     use VisibilityRule::*;
@@ -445,6 +476,13 @@ fn classify_visibility(
         if *layer == 0 && bounds.intersection(*other).is_some() {
             return (Covered, OverlappingWindow);
         }
+    }
+    // A badge needs the whole window visible, even beneath floating windows.
+    if matches!(higher_layers, HigherLayerCoverage::AnyOverlap) && !candidates.is_empty() {
+        if let Some(cover) = cover {
+            *cover = candidates;
+        }
+        return (Covered, OverlappingWindow);
     }
     // Occlusion, not global frontmost status, determines whether a normal window
     // keeps drawing. Floating bars only withhold its image when their union
@@ -923,6 +961,41 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn badge_visibility_counts_partial_floating_cover_without_changing_picture_visibility() {
+        use VisibilityRule::*;
+        use WindowVisibility::*;
+        let windows = [
+            layered(2, 0, rect(100.0, 100.0)),
+            layered(3, 3, rect(99.0, 100.0)),
+            window(1, Some(rect(0.0, 100.0))),
+        ];
+        let displays = [rect(0.0, 200.0)];
+        let mut cover = Vec::new();
+        assert_eq!(
+            visibility_without_overlap(7, 1, &windows, &displays, &mut cover),
+            (Covered, OverlappingWindow),
+        );
+        assert_eq!(cover, [1]);
+        assert_eq!(
+            visibility_from_windows(7, 1, &windows, &displays),
+            (FullyVisible, NoLayerZeroOverlap),
+        );
+        cover.clear();
+        assert_eq!(
+            visibility_without_overlap(7, 1, &windows[2..], &displays, &mut cover),
+            (FullyVisible, NoLayerZeroOverlap),
+        );
+        assert_eq!(
+            visibility_without_overlap(7, 1, &windows[..2], &displays, &mut cover),
+            (Covered, TargetAbsent),
+        );
+        assert_eq!(
+            visibility_without_overlap(7, 1, &[window(1, None)], &displays, &mut cover),
+            (Unknown, MissingData),
+        );
     }
 
     #[cfg(feature = "desk-probe")]

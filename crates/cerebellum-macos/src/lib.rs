@@ -259,6 +259,8 @@ pub use launch::{
     ReleasedChild, SpawnError, TerminationOutcome,
 };
 #[cfg(target_os = "macos")]
+pub use macos::fronted_visibility::unobscured_window_visibility;
+#[cfg(target_os = "macos")]
 pub use macos::{
     activate_application, activate_application_while, application_bundle_path, capture_window,
     capture_window_fenced, capture_window_owned_by, encode_png, enumerate_windows,

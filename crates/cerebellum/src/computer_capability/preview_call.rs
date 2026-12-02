@@ -1,10 +1,9 @@
 //! What one `computer_use` call's badge does with the background-mode
 //! preview, and what the call's reply says about it.
 //!
-//! In background mode an action's badge is drawn inside its agent's preview
-//! of the window it acts in; in foreground mode it is drawn on the screen as
-//! it always was. `Badges` makes that choice for every badge an action
-//! schedules, from the call's mode, and `PreviewCall` carries back what the
+//! Background actions use a preview when the target window is not fully
+//! visible. Otherwise the badge is drawn on the screen, as for foreground
+//! actions. `Badges` schedules each badge, and `PreviewCall` carries back what the
 //! reply must say when the preview did not track the action
 //! (`preview: "not_synchronized"` or `"not_shown_capacity"`) and when the
 //! action has settled, so the preview refreshes once more.
@@ -140,16 +139,9 @@ impl Badges {
         }
     }
 
-    /// Schedule an action's badge: in background mode inside the agent's
-    /// preview of the window `window` names, in foreground mode on the
-    /// screen. With the agent cursor off nothing is drawn and nothing waited
-    /// for.
-    ///
-    /// The mode is the call's, so a change applies at the agent's next
-    /// action: a foreground action of an agent whose preview is showing
-    /// hides it first (and with it the badge in it) and draws the badge on
-    /// the screen again; a background action after foreground ones shows
-    /// the preview.
+    /// Schedule an action's badge on screen, or in a preview when an admitted
+    /// background action's window is not fully visible. With the agent cursor
+    /// off nothing is drawn and nothing waited for.
     pub(crate) fn schedule(
         &self,
         identity: Identity,
@@ -181,7 +173,7 @@ impl Badges {
                 point,
             );
         }
-        self.cursor.schedule_in_preview(
+        self.cursor.schedule_background(
             identity,
             kind,
             grant,
@@ -189,11 +181,9 @@ impl Badges {
             aim,
             point,
             PreviewAim {
-                worker: self.preview.worker(&self.cursor),
+                plane: self.preview.clone(),
                 window,
                 app: self.app.clone(),
-                frontmost: self.preview.frontmost(),
-                bundle: self.preview.bundle(),
                 call: self.call.clone(),
             },
         )

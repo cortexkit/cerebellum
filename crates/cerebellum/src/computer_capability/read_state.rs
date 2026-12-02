@@ -413,17 +413,20 @@ where
         } else {
             cursor::WindowChoice::Frontmost
         };
-        self.badges(app_name.clone()).schedule(
-            cursor::Identity::current(identity.agent_project_id.clone()),
-            cerebellum_computer::cursor::CursorKind::Reading,
-            grant.clone(),
-            cursor::ReadAim {
-                preferred: read_cursor_target(zoomed, filtered, focused.clone()),
-                focused,
-            },
-            None,
-            window,
-        );
+        self.badges(app_name.clone())
+            .schedule(
+                cursor::Identity::current(identity.agent_project_id.clone()),
+                cerebellum_computer::cursor::CursorKind::Reading,
+                grant.clone(),
+                cursor::ReadAim {
+                    preferred: read_cursor_target(zoomed, filtered, focused.clone()),
+                    focused,
+                },
+                None,
+                window,
+            )
+            .wait_for_placement()
+            .await;
         let mut rendered = render_state(
             &StateHeader {
                 app_name: &app_name,

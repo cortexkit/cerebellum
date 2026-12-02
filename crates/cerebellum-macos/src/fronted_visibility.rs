@@ -5,7 +5,8 @@ use std::time::Instant;
 use super::dock_overlay::{DockOverlayWitness, WitnessFence};
 use crate::window_image::VisibilityScope;
 use crate::window_visibility::{
-    fronted_frame_matches, visibility_with_cover, Rect, VisibilityRule, Window, WindowVisibility,
+    fronted_frame_matches, visibility_with_cover, visibility_without_overlap, Rect, VisibilityRule,
+    Window, WindowVisibility,
 };
 
 pub type VisibilityDecision = (WindowVisibility, VisibilityRule);
@@ -28,6 +29,37 @@ struct DockWindow {
     pid: u32,
     id: u32,
     bounds: Rect,
+}
+
+impl DockWindow {
+    fn current(witness: &DockOverlayWitness) -> Option<Self> {
+        witness.same_generation().then(|| Self {
+            pid: witness.dock_pid,
+            id: witness.window_id,
+            bounds: Rect::from_frame(witness.window_rect),
+        })
+    }
+
+    fn is_sole_cover(self, windows: &[Window], displays: &[Rect], cover: &[usize]) -> bool {
+        let [slot] = cover else {
+            return false;
+        };
+        let window = &windows[*slot];
+        window.pid == Some(self.pid)
+            && window.id == Some(self.id)
+            && window.layer == Some(20)
+            && window.bounds == Some(self.bounds)
+            && displays.contains(&self.bounds)
+    }
+
+    fn exemption(self, sample: Option<(usize, usize)>) -> Option<DockExemption> {
+        // A fully opaque raster is a real cover, not the Dock's transparent overlay.
+        let (total, _) = sample.filter(|(total, nonzero)| nonzero < total)?;
+        Some(DockExemption {
+            window_id: self.id,
+            sample_count: total,
+        })
+    }
 }
 
 struct FrontedWindow {
@@ -108,17 +140,7 @@ impl FrontedWindow {
         }
         let mut cover = Vec::new();
         let verdict = visibility_with_cover(self.pid, self.id, windows, displays, &mut cover);
-        let sole_dock = dock.is_some_and(|dock| {
-            let [slot] = cover.as_slice() else {
-                return false;
-            };
-            let window = &windows[*slot];
-            window.pid == Some(dock.pid)
-                && window.id == Some(dock.id)
-                && window.layer == Some(20)
-                && window.bounds == Some(dock.bounds)
-                && displays.contains(&dock.bounds)
-        });
+        let sole_dock = dock.is_some_and(|dock| dock.is_sole_cover(windows, displays, &cover));
         (verdict, sole_dock)
     }
 
@@ -133,14 +155,8 @@ impl FrontedWindow {
         if let Some(dock) = dock.filter(|_| sole_dock) {
             // Like other higher-layer covers, the Dock only blocks the picture
             // if it covers the whole target. Require at least one zero-alpha pixel.
-            if let Some((total, _)) = sample().filter(|(total, nonzero)| nonzero < total) {
-                return (
-                    VISIBLE,
-                    Some(DockExemption {
-                        window_id: dock.id,
-                        sample_count: total,
-                    }),
-                );
+            if let Some(exemption) = dock.exemption(sample()) {
+                return (VISIBLE, Some(exemption));
             }
         }
         (verdict, None)
@@ -272,15 +288,7 @@ impl PreparedFrontedVisibility {
     }
 
     fn current_dock(&self) -> Option<DockWindow> {
-        let witness = self
-            .dock
-            .as_ref()
-            .filter(|witness| witness.same_generation())?;
-        Some(DockWindow {
-            pid: witness.dock_pid,
-            id: witness.window_id,
-            bounds: Rect::from_frame(witness.window_rect),
-        })
+        DockWindow::current(self.dock.as_ref()?)
     }
 
     pub fn check_before(
@@ -328,6 +336,90 @@ impl PreparedFrontedVisibility {
 
     pub fn exemption(&self) -> Option<DockExemption> {
         self.exemption
+    }
+}
+
+/// Read coverage of the exact on-screen window without requiring its app to
+/// be frontmost. Unlike a picture, this reading counts partial cover from
+/// floating windows. Only the same verified Dock overlay can be exempted.
+pub fn unobscured_window_visibility(
+    pid: u32,
+    generation: u64,
+    id: u32,
+    frame: [f64; 4],
+    until: Instant,
+    dock_sampling: bool,
+) -> WindowVisibility {
+    let bounds = Rect::from_frame(frame);
+    let snapshot = || {
+        if Instant::now() >= until || crate::process_start_time_micros(pid) != Some(generation) {
+            return None;
+        }
+        crate::window_image::fronted_visibility_snapshot(pid, id, VisibilityScope::AllOnScreen)
+    };
+    let inspect = |windows: &[Window], displays: &[Rect], cover: &mut Vec<usize>| {
+        let (visibility, _) = visibility_without_overlap(pid, id, windows, displays, cover);
+        if visibility != WindowVisibility::Unknown
+            && windows
+                .iter()
+                .any(|w| w.id == Some(id) && w.bounds != Some(bounds))
+        {
+            cover.clear();
+            return WindowVisibility::Unknown;
+        }
+        visibility
+    };
+
+    let Some((windows, displays)) = snapshot() else {
+        return WindowVisibility::Unknown;
+    };
+    let mut cover = Vec::new();
+    let visibility = inspect(&windows, &displays, &mut cover);
+    let [slot] = cover.as_slice() else {
+        return visibility;
+    };
+    let candidate = &windows[*slot];
+    if candidate.layer != Some(20)
+        || !candidate
+            .bounds
+            .is_some_and(|rect| displays.contains(&rect))
+        || !dock_sampling
+        || !crate::screen_capture_is_permitted()
+    {
+        return visibility;
+    }
+    let Ok(Some(witness)) = DockOverlayWitness::prepare_for_rect_until(frame, true, Some(until))
+    else {
+        return visibility;
+    };
+    let Some(dock) = DockWindow::current(&witness) else {
+        return visibility;
+    };
+    if !dock.is_sole_cover(&windows, &displays, &cover) {
+        return visibility;
+    }
+    let fence: WitnessFence = std::sync::Arc::new(crate::screen_capture_is_permitted);
+    let sample = witness
+        .sample(until, fence)
+        .ok()
+        .map(|sample| (sample.total, sample.nonzero));
+    if dock.exemption(sample).is_none() {
+        return visibility;
+    }
+
+    // The sample takes time. Re-read the scene so it cannot exempt a replaced
+    // overlay or permit drawing through another window that appeared meanwhile.
+    let Some((windows, displays)) = snapshot() else {
+        return WindowVisibility::Unknown;
+    };
+    cover.clear();
+    let visibility = inspect(&windows, &displays, &mut cover);
+    if DockWindow::current(&witness)
+        .is_some_and(|dock| dock.is_sole_cover(&windows, &displays, &cover))
+    {
+        WindowVisibility::FullyVisible
+    } else {
+        visibility
     }
 }
 

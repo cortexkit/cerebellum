@@ -85,20 +85,19 @@ struct Rig {
     cursor: Coordinator,
     receiver: mpsc::Receiver<CursorLine>,
     geometry: Arc<Geometry>,
-    preview: Option<Arc<PreviewWorker>>,
+    preview: Option<Arc<PreviewPlane>>,
 }
 
 impl Rig {
     fn new(background: bool) -> Self {
         let (cursor, receiver) = Coordinator::channel();
         let preview = background.then(|| {
-            PreviewPlane::new(
+            Arc::new(PreviewPlane::new(
                 Arc::new(Capture),
                 true,
                 Arc::new(|_| Some(10)),
                 Arc::new(|_| None),
-            )
-            .worker(&cursor)
+            ))
         });
         Self {
             cursor,
@@ -130,8 +129,8 @@ impl Rig {
         };
         let element = focused.then(|| RawElement::fixture(2, "AXTextField").handle);
         let point = (kind == CursorKind::Press).then_some(CLICK);
-        if let Some(worker) = &self.preview {
-            self.cursor.schedule_in_preview(
+        if let Some(plane) = &self.preview {
+            self.cursor.schedule_background(
                 identity,
                 kind,
                 grant,
@@ -142,11 +141,9 @@ impl Rig {
                 },
                 point,
                 PreviewAim {
-                    worker: worker.clone(),
+                    plane: plane.clone(),
                     app: "Chat".into(),
                     window: WindowChoice::Element,
-                    frontmost: Arc::new(|_| Some(10)),
-                    bundle: Arc::new(|_| None),
                     call: None,
                 },
             );
