@@ -1,25 +1,95 @@
 use super::*;
 use std::os::unix::net::UnixStream;
 
+fn thread(tid: u32, start_ticks: u64) -> ProcessThread {
+    ProcessThread {
+        tid,
+        start_ticks,
+        tracer_pid: 0,
+    }
+}
+
 #[test]
 fn parent_requires_a_strictly_older_nonleader_thread() {
-    assert!(require_parent_thread(10, 100, &[(10, 80), (11, 99)]).is_ok());
-    for threads in [&[(10, 80)][..], &[(10, 80), (11, 100), (12, 101)]] {
+    let leader = thread(10, 80);
+    assert!(require_parent_thread(10, 100, &[leader, thread(11, 99)]).is_ok());
+    for threads in [&[leader][..], &[leader, thread(11, 100), thread(12, 101)]] {
         assert!(require_parent_thread(10, 100, threads).is_err());
     }
 }
 
 #[test]
 fn parent_refuses_tracing_and_the_three_loader_overrides() {
-    assert!(require_parent_environment(0, b"OTHER=LD_PRELOAD\0LD_DEBUG=\0").is_ok());
-    assert!(require_parent_environment(42, b"").is_err());
+    let leader = thread(10, 80);
+    assert!(require_clean_parent(&[leader], b"OTHER=LD_PRELOAD\0LD_DEBUG=\0").is_ok());
+    assert!(require_clean_parent(
+        &[ProcessThread {
+            tracer_pid: 42,
+            ..leader
+        }],
+        b""
+    )
+    .is_err());
     for env in [
         &b"LD_PRELOAD=\0"[..],
         b"LD_AUDIT=x\0",
         b"LD_LIBRARY_PATH=:\0",
     ] {
-        assert!(require_parent_environment(0, env).is_err());
+        assert!(require_clean_parent(&[leader], env).is_err());
     }
+}
+
+#[test]
+fn parent_refuses_a_traced_nonleader_even_if_another_thread_predates_the_host() {
+    let mut launch = ParentLaunchReadings {
+        threads: vec![thread(10, 80), thread(11, 90), thread(12, 120)],
+        environment: vec![],
+    };
+    assert!(launch.require(10, Some(100)).is_ok());
+    launch.threads[2].tracer_pid = 42;
+    assert_eq!(
+        launch.require(10, Some(100)).unwrap_err().to_string(),
+        "launching process is traced or has loader overrides"
+    );
+}
+
+#[test]
+fn pre_connect_refuses_when_the_older_nonleader_has_exited() {
+    let pid = std::process::id();
+    let process = ParentProcess::observe(pid, PidFd::open_process(pid).unwrap()).unwrap();
+    let attestation = PlatformParentAttestation::Linux {
+        v: AttestationV1,
+        browser: crate::LinuxBrowser::Chromium,
+        pid,
+        start_ticks: process.start_ticks,
+        package: crate::LinuxPackage {
+            manager: crate::LinuxPackageManager::Dpkg,
+            name: "chromium".into(),
+            version: "test".into(),
+        },
+    };
+    let evidence = ParentEvidence {
+        process,
+        thread_start_before: required_thread_order(&attestation, 100),
+        attestation: attestation.into(),
+    };
+    let recheck = |nonleader| {
+        evidence.check_before_connect_with(
+            || pid,
+            |observed_pid| {
+                assert_eq!(observed_pid, pid);
+                Ok(ParentLaunchReadings {
+                    threads: vec![thread(pid, 80), nonleader],
+                    environment: vec![],
+                })
+            },
+        )
+    };
+    assert!(recheck(thread(pid + 1, 90)).is_ok());
+    assert_eq!(
+        recheck(thread(pid + 2, 101)).unwrap_err().to_string(),
+        "no non-leader parent thread predates the host"
+    );
 }
 
 #[test]

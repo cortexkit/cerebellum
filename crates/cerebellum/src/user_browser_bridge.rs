@@ -320,6 +320,8 @@ impl ConnectionGauges {
             "userBrowserVerificationTimeouts".into(),
             Value::from(self.verification_timeouts.load(Ordering::Relaxed)),
         );
+        #[cfg(any(target_os = "linux", windows))]
+        admission::insert_pool_metrics(metrics);
     }
 }
 

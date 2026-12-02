@@ -2,7 +2,7 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::invalid;
 
@@ -190,9 +190,7 @@ pub fn read_process_environment(pid: u32) -> io::Result<Vec<u8>> {
     fs::read(format!("/proc/{pid}/environ"))
 }
 
-/// Read the kernel's tracer PID, including zero for an untraced process.
-pub fn read_tracer_pid(pid: u32) -> io::Result<u32> {
-    let status = fs::read(format!("/proc/{pid}/status"))?;
+fn parse_tracer_pid(status: &[u8]) -> io::Result<u32> {
     status
         .split(|&byte| byte == b'\n')
         .find_map(|line| line.strip_prefix(b"TracerPid:"))
@@ -201,27 +199,47 @@ pub fn read_tracer_pid(pid: u32) -> io::Result<u32> {
         .ok_or_else(|| invalid("invalid tracer PID"))
 }
 
-/// Read the surviving task IDs and their start ticks. A thread can exit between
-/// enumeration and the stat read; no timestamp is returned for that thread.
-pub fn read_process_threads(pid: u32) -> io::Result<Vec<(u32, u64)>> {
+/// A task's ID, start ticks and `TracerPid` from its procfs records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessThread {
+    pub tid: u32,
+    pub start_ticks: u64,
+    pub tracer_pid: u32,
+}
+
+/// Read stat and status for each thread, including the leader. A task may exit
+/// before both records can be read; in that case no reading is returned for it.
+pub fn read_process_threads(pid: u32) -> io::Result<Vec<ProcessThread>> {
+    read_tasks(Path::new(&format!("/proc/{pid}/task")))
+}
+
+fn read_tasks(task_dir: &Path) -> io::Result<Vec<ProcessThread>> {
     let mut threads = Vec::new();
-    for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
+    for entry in fs::read_dir(task_dir)? {
         let entry = entry?;
         let tid: u32 = entry
             .file_name()
             .to_str()
             .and_then(|tid| tid.parse().ok())
             .ok_or_else(|| invalid("invalid task ID"))?;
-        match fs::read(entry.path().join("stat")) {
-            Ok(raw) => {
-                let stat = parse_stat(&raw).ok_or_else(|| invalid("invalid task stat record"))?;
-                threads.push((tid, stat.start_ticks));
-            }
+        match read_task(tid, &entry.path()) {
+            Ok(thread) => threads.push(thread),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
     }
     Ok(threads)
+}
+
+fn read_task(tid: u32, task: &Path) -> io::Result<ProcessThread> {
+    let raw = fs::read(task.join("stat"))?;
+    let stat = parse_stat(&raw).ok_or_else(|| invalid("invalid task stat record"))?;
+    let tracer_pid = parse_tracer_pid(&fs::read(task.join("status"))?)?;
+    Ok(ProcessThread {
+        tid,
+        start_ticks: stat.start_ticks,
+        tracer_pid,
+    })
 }
 
 #[cfg(test)]
@@ -260,6 +278,48 @@ mod tests {
             })
         );
         assert_eq!(parse_stat(b"321 (truncated) S 123"), None);
+    }
+
+    #[test]
+    fn task_readings_keep_the_nonleader_tracer_separate_from_the_leader() {
+        let task = PathBuf::from(format!(
+            "/tmp/cerebellum-task-readings-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&task).unwrap();
+        let fixture = (|| {
+            for (tid, status) in [
+                (321, b"TracerPid:\t0\n".as_slice()),
+                (322, b"TracerPid:\t42\n"),
+            ] {
+                let entry = task.join(tid.to_string());
+                fs::create_dir(&entry)?;
+                fs::write(
+                    entry.join("stat"),
+                    b"321 (name) S 123 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 98765 23",
+                )?;
+                fs::write(entry.join("status"), status)?;
+            }
+            let mut observed = read_tasks(&task)?;
+            observed.sort_by_key(|thread| thread.tid);
+            Ok::<_, io::Error>(observed)
+        })();
+        fs::remove_dir_all(&task).unwrap();
+        assert_eq!(
+            fixture.unwrap(),
+            [
+                ProcessThread {
+                    tid: 321,
+                    start_ticks: 98765,
+                    tracer_pid: 0
+                },
+                ProcessThread {
+                    tid: 322,
+                    start_ticks: 98765,
+                    tracer_pid: 42
+                },
+            ]
+        );
     }
 
     #[test]

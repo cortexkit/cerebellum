@@ -303,6 +303,8 @@ fn valid_parent(parent: &ParentAttestation) -> bool {
 
 #[cfg(any(target_os = "linux", windows, test))]
 mod blocking;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use blocking::insert_pool_metrics;
 
 #[cfg(test)]
 mod tests {

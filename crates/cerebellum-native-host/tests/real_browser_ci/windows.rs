@@ -632,6 +632,16 @@ fn cmd_launch_preserves_quoted_probe_path_and_redirection() {
 
 #[test]
 #[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
+fn chrome_direct_launch_without_system_cmd_is_refused() {
+    let scratch = Scratch::new();
+    let chrome = start_chrome(&scratch);
+    // Model the direct-launch policy's Chrome -> host chain, without changing
+    // machine policy or the installed Native Messaging registrations.
+    wrong_path(run_case(chrome.0 .0.id(), None, ParentCase::WrongPath, &[]));
+}
+
+#[test]
+#[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
 fn chrome_cmd_without_chrome_native_messaging_stdio_is_refused() {
     let scratch = Scratch::new();
     let chrome = start_chrome(&scratch);
@@ -642,8 +652,6 @@ fn chrome_cmd_without_chrome_native_messaging_stdio_is_refused() {
         error,
         "standard stream is not a Chrome native-messaging pipe"
     );
-    wrong_path(run_case(pid, None, ParentCase::WrongPath, &[]));
-
     let fake_root = scratch.join("system-root");
     let fake_system32 = fake_root.join("System32");
     fs::create_dir_all(&fake_system32).unwrap();

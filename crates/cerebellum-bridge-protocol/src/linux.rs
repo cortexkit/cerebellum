@@ -8,7 +8,7 @@ use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation};
 use cerebellum_linux::bridge::{
     observe_kernel_pidfds, open_executable, read_effective_uid, read_executable_metadata,
     read_executable_path, read_parent_pid, read_peer_credentials, read_process_environment,
-    read_process_threads, read_tracer_pid, PidFd, ProcessStat,
+    read_process_threads, PidFd, ProcessStat, ProcessThread,
 };
 pub use ed25519_dalek::VerifyingKey;
 use std::fs::File;
@@ -119,6 +119,7 @@ impl PeerIdentity {
 pub struct ParentEvidence {
     process: ParentProcess,
     attestation: HostParentAttestation,
+    thread_start_before: Option<u64>,
 }
 
 /// Derive the current parent's Linux attestation without connecting.
@@ -131,10 +132,11 @@ pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
         return Err(invalid("launching parent changed"));
     }
     let mut process = ParentProcess::observe(pid, pidfd)?;
-    let attestation = process.attest(key, child.start_ticks)?.into();
+    let attestation = process.attest(key, child.start_ticks)?;
     let evidence = ParentEvidence {
         process,
-        attestation,
+        thread_start_before: required_thread_order(&attestation, child.start_ticks),
+        attestation: attestation.into(),
     };
     evidence.check_before_connect()?;
     Ok(evidence)
@@ -148,9 +150,18 @@ impl ParentEvidence {
 
     /// Call immediately before connecting, leaving the evidence alive across connect.
     pub fn check_before_connect(&self) -> io::Result<()> {
+        self.check_before_connect_with(read_parent_pid, ParentLaunchReadings::read)
+    }
+
+    fn check_before_connect_with(
+        &self,
+        parent_pid: impl FnOnce() -> u32,
+        read_launch: impl FnOnce(u32) -> io::Result<ParentLaunchReadings>,
+    ) -> io::Result<()> {
         let process = &self.process;
         process.require_unchanged()?;
-        if read_parent_pid() != process.pid {
+        read_launch(process.pid)?.require(process.pid, self.thread_start_before)?;
+        if parent_pid() != process.pid {
             return Err(invalid("launching parent changed"));
         }
         require_live(&process.pidfd)
@@ -176,11 +187,11 @@ impl VerifiedHost {
         let pidfd = PidFd::open_process(pid)?;
         self.image.require_unchanged(self.peer.pid)?;
         let mut parent = ParentProcess::observe(pid, pidfd)?;
-        require_matching_parent(
-            attestation,
-            parent.attest(key, self.image.stat.start_ticks)?,
-        )?;
+        let observed = parent.attest(key, self.image.stat.start_ticks)?;
+        let thread_start_before = required_thread_order(&observed, self.image.stat.start_ticks);
+        require_matching_parent(attestation, observed)?;
         parent.require_unchanged()?;
+        ParentLaunchReadings::read(pid)?.require(pid, thread_start_before)?;
         self.image.require_unchanged(self.peer.pid)?;
         // The host and parent must still be live after the final procfs lookup.
         require_live(&parent.pidfd)?;
@@ -264,12 +275,7 @@ impl ParentProcess {
     ) -> io::Result<PlatformParentAttestation> {
         let error = match dpkg::verify_image(&self.path, &self.image) {
             Ok((browser, package)) => {
-                self.require_clean_parent()?;
-                require_parent_thread(
-                    self.pid,
-                    child_start_ticks,
-                    &read_process_threads(self.pid)?,
-                )?;
+                ParentLaunchReadings::read(self.pid)?.require(self.pid, Some(child_start_ticks))?;
                 return Ok(PlatformParentAttestation::Linux {
                     v: AttestationV1,
                     browser,
@@ -283,7 +289,7 @@ impl ParentProcess {
         #[cfg(feature = "bridge-test-identities")]
         if peer_trailer::is_test_peer_key(_key) {
             peer_trailer::verify(&mut self.image, _key, PeerRole::TestParent, TARGET)?;
-            self.require_clean_parent()?;
+            ParentLaunchReadings::read(self.pid)?.require(self.pid, None)?;
             return Ok(PlatformParentAttestation::LinuxTest {
                 v: AttestationV1,
                 pid: self.pid,
@@ -303,25 +309,47 @@ impl ParentProcess {
         {
             return Err(invalid("launching process generation or image changed"));
         }
-        self.require_clean_parent()
+        Ok(())
+    }
+}
+
+fn required_thread_order(attestation: &PlatformParentAttestation, child: u64) -> Option<u64> {
+    matches!(attestation, PlatformParentAttestation::Linux { .. }).then_some(child)
+}
+
+struct ParentLaunchReadings {
+    threads: Vec<ProcessThread>,
+    environment: Vec<u8>,
+}
+
+impl ParentLaunchReadings {
+    fn read(pid: u32) -> io::Result<Self> {
+        Ok(Self {
+            threads: read_process_threads(pid)?,
+            environment: read_process_environment(pid)?,
+        })
     }
 
-    fn require_clean_parent(&self) -> io::Result<()> {
-        require_parent_environment(
-            read_tracer_pid(self.pid)?,
-            &read_process_environment(self.pid)?,
-        )
+    fn require(&self, pid: u32, thread_start_before: Option<u64>) -> io::Result<()> {
+        if !self.threads.iter().any(|thread| thread.tid == pid) {
+            return Err(invalid("launching process leader was not observed"));
+        }
+        require_clean_parent(&self.threads, &self.environment)?;
+        if let Some(start_ticks) = thread_start_before {
+            require_parent_thread(pid, start_ticks, &self.threads)?;
+        }
+        Ok(())
     }
 }
 
 fn require_parent_thread(
     pid: u32,
     child_start_ticks: u64,
-    threads: &[(u32, u64)],
+    threads: &[ProcessThread],
 ) -> io::Result<()> {
     if threads
         .iter()
-        .any(|&(tid, start)| tid != pid && start < child_start_ticks)
+        .any(|thread| thread.tid != pid && thread.start_ticks < child_start_ticks)
     {
         Ok(())
     } else {
@@ -329,8 +357,8 @@ fn require_parent_thread(
     }
 }
 
-fn require_parent_environment(tracer_pid: u32, environment: &[u8]) -> io::Result<()> {
-    if tracer_pid != 0
+fn require_clean_parent(threads: &[ProcessThread], environment: &[u8]) -> io::Result<()> {
+    if threads.iter().any(|thread| thread.tracer_pid != 0)
         || environment_keys(environment)
             .any(|key| matches!(key, b"LD_PRELOAD" | b"LD_AUDIT" | b"LD_LIBRARY_PATH"))
     {
