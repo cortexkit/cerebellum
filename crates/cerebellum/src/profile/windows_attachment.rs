@@ -76,6 +76,12 @@ fn parse<'a>(id: &'a str, process: &ProcessIdentity) -> Option<(&'a str, &'a str
 
 impl ProfileLifecycle {
     #[cfg(windows_agent_browser_reviewed)]
+    pub(crate) fn retain_capture_attachment_until_delete(mut self) -> Self {
+        self.retain_capture_attachment = true;
+        self
+    }
+
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) fn prepare_windows_capture(
         &mut self,
         invocation: &super::InvocationToken,

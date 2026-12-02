@@ -10,7 +10,7 @@ use crate::browser_launch::{BrowserProcessGeneration, LaunchAttestationRecord};
 
 use super::*;
 
-fn browser_generation(home: &Path) -> BrowserProcessGeneration {
+pub(super) fn browser_generation(home: &Path) -> BrowserProcessGeneration {
     let audit = open_journal(home).read_attempt(1).unwrap();
     assert_eq!(audit.lifecycle, LifecycleState::Dispatched);
     let attestation = audit
@@ -24,7 +24,7 @@ fn browser_generation(home: &Path) -> BrowserProcessGeneration {
         .process_generation
 }
 
-fn is_browser_foreground(generation: BrowserProcessGeneration) -> bool {
+pub(super) fn is_browser_foreground(generation: BrowserProcessGeneration) -> bool {
     let Some(window) = foreground_window_number() else {
         return false;
     };

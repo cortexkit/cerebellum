@@ -58,10 +58,10 @@ pub(super) async fn serve_session(
             if !bridge.should_send(&message) {
                 continue;
             }
-            let Ok(value) = serde_json::to_value(message) else {
+            let Ok(frame) = relay_frame(&message) else {
                 return DisconnectReason::WriteError;
             };
-            if let Err(error) = write_frame(&mut writer, &Frame::Relay { message: value }).await {
+            if let Err(error) = write_frame(&mut writer, &frame).await {
                 return write_end_reason(&error);
             }
         }
@@ -74,6 +74,12 @@ pub(super) async fn serve_session(
         _ = wait_closed(&mut closed) => {},
         reason = writing => connection.reason = reason,
     }
+}
+
+pub(super) fn relay_frame(message: &Message) -> serde_json::Result<Frame> {
+    Ok(Frame::Relay {
+        message: serde_json::to_value(message)?,
+    })
 }
 
 /// What a failed socket read says about how the connection ended.

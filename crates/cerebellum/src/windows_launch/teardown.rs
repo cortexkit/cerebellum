@@ -423,6 +423,7 @@ impl BrowserKiller for JobShutdownKiller {
 
 #[path = "present.rs"]
 mod present;
+pub(crate) use present::WindowPresentationError;
 
 impl OwnedBrowserProcess for LiveProcess {
     fn connection_readiness(&self) -> std::io::Result<Option<DevToolsReadiness>> {
@@ -437,6 +438,7 @@ impl OwnedBrowserProcess for LiveProcess {
         deadline_ms: u64,
     ) -> Result<(), crate::browser_session::NavigationDriveError> {
         self.present_window(context_key, deadline_ms)
+            .map_err(Into::into)
     }
 
     fn shutdown_killer(&self) -> Option<Arc<dyn BrowserKiller>> {

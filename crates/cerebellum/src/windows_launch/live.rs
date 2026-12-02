@@ -215,7 +215,18 @@ impl ProductionLaunchService {
         let context =
             stamped_context(accepted).map_err(|_| json!({"outcome": "authorization_denied"}))?;
         let key = match context.profile_disposition() {
-            ProfileDisposition::Durable => ProfileCustodyKey::durable(context.agent_project_id()),
+            ProfileDisposition::Durable => {
+                let project = context.agent_project_id();
+                // The writer lock spans this read and custody acquisition. A
+                // released holder can still have an unsettled launch record.
+                if journal
+                    .windows_has_unsettled_durable_profile(project)
+                    .map_err(|_| internal_failure_reply("launch_journal"))?
+                {
+                    return Err(BrowserLaunchOutcome::RegistryProfileBusy.as_json());
+                }
+                ProfileCustodyKey::durable(project)
+            }
             ProfileDisposition::Disposable => ProfileCustodyKey::disposable_route(
                 context.agent_project_id(),
                 context.conversation_key(),
@@ -540,3 +551,7 @@ impl Drop for LiveCleanup {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "live/tests.rs"]
+mod tests;

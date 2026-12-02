@@ -8,25 +8,48 @@ use cerebellum_windows::{
 };
 
 use crate::browser_session::NavigationDriveError;
+use crate::login_capture::WINDOWS_FOREGROUND_REFUSAL;
 
 use super::LiveProcess;
 
 const FOREGROUND_SETTLE: Duration = Duration::from_millis(250);
 const FOREGROUND_POLL: Duration = Duration::from_millis(10);
 
+pub(crate) enum WindowPresentationError {
+    Navigation(NavigationDriveError),
+    ForegroundDenied,
+}
+
+impl From<NavigationDriveError> for WindowPresentationError {
+    fn from(error: NavigationDriveError) -> Self {
+        Self::Navigation(error)
+    }
+}
+
+impl From<WindowPresentationError> for NavigationDriveError {
+    fn from(error: WindowPresentationError) -> Self {
+        match error {
+            WindowPresentationError::Navigation(error) => error,
+            WindowPresentationError::ForegroundDenied => Self::CommandFailed {
+                error_text: WINDOWS_FOREGROUND_REFUSAL.into(),
+            },
+        }
+    }
+}
+
 impl LiveProcess {
-    pub(super) fn present_window(
+    pub(crate) fn present_window(
         &mut self,
         context_key: &str,
         deadline_ms: u64,
-    ) -> Result<(), NavigationDriveError> {
+    ) -> Result<(), WindowPresentationError> {
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(deadline_ms))
             .ok_or(NavigationDriveError::CdpFailure)?;
         self.driver.present_windowed(context_key, deadline)?;
         let window = session_window(&self.process).ok_or(NavigationDriveError::StateUnavailable)?;
         if Instant::now() >= deadline || !window.still_owned_by(&self.process) {
-            return Err(NavigationDriveError::StateUnavailable);
+            return Err(NavigationDriveError::StateUnavailable.into());
         }
 
         // This is the same one-shot request used by desktop control. A success
@@ -45,14 +68,12 @@ impl LiveProcess {
         }
 
         if !window.still_owned_by(&self.process) {
-            return Err(NavigationDriveError::StateUnavailable);
+            return Err(NavigationDriveError::StateUnavailable.into());
         }
         cerebellum_windows::flash_taskbar_button(window.number);
         #[cfg(test)]
         self.trace.mark("browser taskbar flash requested");
-        Err(NavigationDriveError::CommandFailed {
-            error_text: "Windows kept the browser window behind other windows; its taskbar button is flashing".into(),
-        })
+        Err(WindowPresentationError::ForegroundDenied)
     }
 }
 

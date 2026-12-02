@@ -1,5 +1,6 @@
 use std::{fs::OpenOptions, time::Duration};
 
+use super::present_tests::{browser_generation, is_browser_foreground};
 use super::*;
 use crate::{
     browser_config::BrowserConfig,
@@ -15,6 +16,8 @@ use crate::{
 async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let arch = std::env::var("RUNNER_ARCH").unwrap();
+    assert!(matches!(arch.as_str(), "X64" | "ARM64"), "{arch}");
     let sign_in = PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
     assert!(sign_in.with_file_name("ready").is_file());
     assert!(!sign_in.exists());
@@ -28,7 +31,31 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
         &cingulate,
     );
     let reply = capture_reply(&planes).await;
+    if arch == "ARM64" {
+        assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
+        assert_eq!(reply["stage"], "present", "{reply}");
+        assert_eq!(
+            reply["error_text"],
+            "Windows kept the browser window behind other windows; its taskbar button is flashing"
+        );
+        assert!(trace
+            .events
+            .lock()
+            .unwrap()
+            .contains(&"browser taskbar flash requested"));
+        assert_eq!(vault.calls(), 0);
+        let record = open_journal(&home.0).read_attempt(1).unwrap();
+        assert_ne!(record.lifecycle, LifecycleState::Dispatched);
+        let intent: AuthorizedLaunchIntent =
+            serde_json::from_slice(&record.descriptor_bytes).unwrap();
+        assert!(!profile_path(&intent).exists());
+        return;
+    }
     assert_eq!(reply["outcome"], "capture_pending", "{reply}");
+    assert!(
+        is_browser_foreground(browser_generation(&home.0)),
+        "capture reported a handover without owning the foreground"
+    );
     let record = open_journal(&home.0).read_attempt(1).unwrap();
     assert_eq!(record.lifecycle, LifecycleState::Dispatched);
     let intent: AuthorizedLaunchIntent = serde_json::from_slice(&record.descriptor_bytes).unwrap();

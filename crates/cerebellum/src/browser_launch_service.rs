@@ -42,6 +42,7 @@ use crate::browser_session::{
     SessionCleanupOutcome,
 };
 use crate::cdp::{CdpFrameDecoder, CdpTransport};
+use crate::login_capture::CapturePresentError;
 use crate::profile::{
     DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileLifecycle,
     RegistryConfig, RegistryError,
@@ -879,18 +880,17 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
         url: &str,
         deadline_ms: u64,
     ) -> Result<(), crate::login_capture::CaptureDriveError> {
-        let mut tracker = Tracker::default();
         capture_drive(self.process.navigate(
             CAPTURE_CONTEXT_KEY,
             url,
             NavigationWait::None,
             deadline_ms,
-            &mut tracker,
+            &mut Tracker::default(),
         ))
     }
 
-    fn present(&mut self, deadline_ms: u64) -> Result<(), crate::login_capture::CaptureDriveError> {
-        capture_drive(self.process.present(CAPTURE_CONTEXT_KEY, deadline_ms))
+    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
+        capture_drive(self.process.present(CAPTURE_CONTEXT_KEY, deadline_ms)).map_err(Into::into)
     }
 
     fn main_frame_url(

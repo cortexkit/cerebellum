@@ -16,8 +16,8 @@ use crate::browser_launch::BrowserProcessLiveness;
 use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs,
-    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CookieHeader,
-    CookieHeaderError, ResidueEntry, SessionProbe, ToolError,
+    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
+    CookieHeader, CookieHeaderError, ResidueEntry, SessionProbe, ToolError,
 };
 
 /// What one scripted verification load reports.
@@ -425,6 +425,7 @@ pub(crate) struct BrowserScript {
     /// Cookies CDP returns for the fetch URL, in order.
     pub(crate) cookies: Vec<(String, String)>,
     pub(crate) launch_refusal: Option<String>,
+    pub(crate) present_error: Option<CapturePresentError>,
     pub(crate) close_fails: bool,
     /// Verification results in order; the last repeats once the rest are
     /// used.
@@ -447,6 +448,7 @@ impl Default for BrowserScript {
                 ("csrf".to_string(), "t0k3n".to_string()),
             ],
             launch_refusal: None,
+            present_error: None,
             close_fails: false,
             verifications: vec![ScriptedVerification::works()],
             cookie_names_churn: false,
@@ -557,9 +559,9 @@ impl CaptureBrowser for FakeBrowser {
         Ok(())
     }
 
-    fn present(&mut self, _deadline_ms: u64) -> Result<(), CaptureDriveError> {
+    fn present(&mut self, _deadline_ms: u64) -> Result<(), CapturePresentError> {
         self.events.push("present");
-        Ok(())
+        self.script.present_error.map_or(Ok(()), Err)
     }
 
     fn main_frame_url(&mut self, _deadline_ms: u64) -> Result<String, CaptureDriveError> {
