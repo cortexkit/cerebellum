@@ -1,6 +1,10 @@
 use super::*;
 
-async fn read_input(planes: &Planes, kind: &str, override_action: Option<&str>) -> Value {
+async fn read_input(
+    planes: &Planes,
+    field_attributes: &[&str],
+    override_action: Option<&str>,
+) -> Value {
     let identity = &planes.routes.get(8, 3).unwrap().identity;
     let field = BackendNodeIdentity::new("target", "frame", 42).unwrap();
     let mut button = json!(["type", "submit"]);
@@ -10,7 +14,7 @@ async fn read_input(planes: &Planes, kind: &str, override_action: Option<&str>) 
     let dom = json!({"nodes":[
         {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""},
         {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"nodeName":"FORM","localName":"form","attributes":["action","/submit","method","post"]},
-        {"nodeId":42,"backendNodeId":42,"parentId":2,"nodeType":1,"nodeName":"INPUT","localName":"input","attributes":["type",kind]},
+        {"nodeId":42,"backendNodeId":42,"parentId":2,"nodeType":1,"nodeName":"INPUT","localName":"input","attributes":field_attributes},
         {"nodeId":43,"backendNodeId":43,"parentId":2,"nodeType":1,"nodeName":"BUTTON","localName":"button","attributes":button}
     ]});
     let classification = crate::browser::navigation::classify_flattened_document(
@@ -80,7 +84,7 @@ fn model_body(reply: &Value) -> &Value {
 #[tokio::test]
 async fn own_press_key_enter_submits_after_approval() {
     let (planes, consent, page, _) = fixture().await;
-    let read = read_input(&planes, "search", None).await;
+    let read = read_input(&planes, &["type", "search"], None).await;
     let call = key(&read, "e1", "enter", "enter-search");
     assert_held(&decode(exchange(&planes, 9, 3, call).await), "consent");
     assert_eq!(page.submits.load(Ordering::SeqCst), 0);
@@ -107,7 +111,7 @@ async fn own_press_key_enter_and_click_disclose_the_same_credential_hazard() {
     let mut cards = Vec::new();
     for enter in [false, true] {
         let (planes, consent, page, _) = fixture().await;
-        let read = read_input(&planes, "password", None).await;
+        let read = read_input(&planes, &["type", "password"], None).await;
         let call = if enter {
             key(&read, "e1", "enter", "sign-in")
         } else {
@@ -124,9 +128,9 @@ async fn own_press_key_enter_and_click_disclose_the_same_credential_hazard() {
 #[tokio::test]
 async fn own_press_key_refuses_password_edits_invalid_keys_and_unread_pages() {
     let (planes, _, page, _) = fixture().await;
-    let read = read_input(&planes, "password", None).await;
-    for deletion in ["backspace", "delete"] {
-        let refused = decode(exchange(&planes, 9, 3, key(&read, "e1", deletion, deletion)).await);
+    let read = read_input(&planes, &["type", "password"], None).await;
+    for name in ["backspace", "delete", "up", "down"] {
+        let refused = decode(exchange(&planes, 9, 3, key(&read, "e1", name, name)).await);
         assert_eq!(
             model_body(&refused)["detail"]["reason_code"],
             "credential_field",
@@ -145,4 +149,31 @@ async fn own_press_key_refuses_password_edits_invalid_keys_and_unread_pages() {
     let moved = decode(exchange(&planes, 9, 3, key(&read, "e1", "tab", "page-moved")).await);
     assert_eq!(model_body(&moved)["outcome"], "stale_snapshot", "{moved}");
     assert_eq!(page.inputs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn own_press_key_refuses_payment_month_edits_without_focusing() {
+    let (planes, _, page, _) = fixture().await;
+    let read = read_input(
+        &planes,
+        &["type", "number", "autocomplete", "cc-exp-month"],
+        None,
+    )
+    .await;
+    for name in [
+        "up", "down", "left", "right", "page_up", "page_down", "home", "end", "backspace", "delete",
+    ] {
+        let reply = decode(exchange(&planes, 9, 3, key(&read, "e1", name, name)).await);
+        assert_eq!(
+            model_body(&reply)["detail"]["reason_code"], "payment_field",
+            "{name}: {reply}"
+        );
+    }
+    // The browser process handles both focus and dispatch; neither should start.
+    assert_eq!(page.inputs.load(Ordering::SeqCst), 0);
+    for (count, name) in [(1, "tab"), (2, "escape")] {
+        let reply = decode(exchange(&planes, 9, 3, key(&read, "e1", name, name)).await);
+        assert_eq!(model_body(&reply)["outcome"], "ok", "{name}: {reply}");
+        assert_eq!(page.inputs.load(Ordering::SeqCst), count);
+    }
 }

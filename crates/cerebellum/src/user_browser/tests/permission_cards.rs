@@ -55,13 +55,13 @@ fn site_grant_option_details_name_every_disclosed_form_risk() {
 
     for (hazards, detail) in [
         (&[][..], "Up to filling in forms and other changes that can be undone."),
-        (&[CredentialFormSubmit][..], "Up to filling in forms, including sign-in forms."),
-        (&[FinancialFormSubmit][..], "Up to filling in forms, including payment forms."),
-        (&[CredentialFormSubmit, FinancialFormSubmit][..], "Up to filling in forms, including sign-in and payment forms."),
+        (&[CredentialFormSubmit][..], "Up to filling in and submitting forms, including sign-in forms."),
+        (&[FinancialFormSubmit][..], "Up to filling in and submitting forms, including payment forms."),
+        (&[CredentialFormSubmit, FinancialFormSubmit][..], "Up to filling in and submitting forms, including sign-in and payment forms."),
         (&[UnverifiedFormContents][..], "Up to filling in forms, including forms it can't fully check."),
-        (&[CredentialFormSubmit, UnverifiedFormContents][..], "Up to filling in forms, including sign-in forms and forms it can't fully check."),
-        (&[FinancialFormSubmit, UnverifiedFormContents][..], "Up to filling in forms, including payment forms and forms it can't fully check."),
-        (&HazardClass::ALL[..], "Up to filling in forms, including sign-in and payment forms and forms it can't fully check."),
+        (&[CredentialFormSubmit, UnverifiedFormContents][..], "Up to filling in and submitting forms, including sign-in forms and forms it can't fully check."),
+        (&[FinancialFormSubmit, UnverifiedFormContents][..], "Up to filling in and submitting forms, including payment forms and forms it can't fully check."),
+        (&HazardClass::ALL[..], "Up to filling in and submitting forms, including sign-in and payment forms and forms it can't fully check."),
     ] {
         let card = site_question("https://example.com", 3, &hazards.iter().copied().collect(), true);
         let options = card["params"]["options"].as_array().unwrap();

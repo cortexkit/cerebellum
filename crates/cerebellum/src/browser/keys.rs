@@ -55,19 +55,24 @@ impl Key {
         json!({"type":"string","enum":Self::NAMES,"description":"Key to press."})
     }
 
-    pub(crate) const fn deletes(self) -> bool {
-        matches!(self, Self::Backspace | Self::Delete)
-    }
-
     pub(crate) fn field_refusal(
         self,
         record: &NonTypeClassificationRecord,
     ) -> Option<&'static str> {
-        if self.deletes() {
-            crate::classification::type_field_reason(record)
-                .filter(|reason| matches!(*reason, "credential_field" | "payment_field"))
-        } else {
-            None
+        match self {
+            // Navigation keys can also change the value of controls such as number inputs.
+            Self::Up
+            | Self::Down
+            | Self::Left
+            | Self::Right
+            | Self::Home
+            | Self::End
+            | Self::PageUp
+            | Self::PageDown
+            | Self::Backspace
+            | Self::Delete => crate::classification::type_field_reason(record)
+                .filter(|reason| matches!(*reason, "credential_field" | "payment_field")),
+            Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => None,
         }
     }
 

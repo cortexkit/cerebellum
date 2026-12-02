@@ -102,12 +102,48 @@ async fn press_key_enter_discloses_sign_in_and_honors_the_submitters_destination
 }
 
 #[tokio::test]
+async fn press_key_refuses_payment_month_edits_without_focusing() {
+    let fixture = type_field_fixture("number", "cc-exp-month");
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let month = reference(&snapshot, "Message");
+    for name in [
+        "up", "down", "left", "right", "page_up", "page_down", "home", "end", "backspace", "delete",
+    ] {
+        let (reply, _) = fixture
+            .call(1, key(&tab, &snapshot, &month, name), "allow_30m")
+            .await;
+        assert_eq!(
+            reply["detail"]["reason_code"], "payment_field",
+            "{name}: {reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{name}: {reply}");
+    }
+    {
+        let state = fixture.state.lock().unwrap();
+        assert!(state.inputs.is_empty());
+        assert!(!state
+            .commands
+            .iter()
+            .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+            .any(|step| step["method"] == "DOM.focus"));
+    }
+    for name in ["tab", "escape"] {
+        let (reply, _) = fixture
+            .call(1, key(&tab, &snapshot, &month, name), "allow_30m")
+            .await;
+        assert_eq!(reply["outcome"], "ok", "{name}: {reply}");
+        assert_eq!(reply["input_dispatched"], true, "{name}: {reply}");
+    }
+}
+
+#[tokio::test]
 async fn press_key_preserves_field_and_fresh_read_guards() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let password = reference(&snapshot, "Password");
-    for name in ["backspace", "delete"] {
+    for name in ["backspace", "delete", "up", "down"] {
         let (reply, _) = fixture
             .call(1, key(&tab, &snapshot, &password, name), "deny")
             .await;

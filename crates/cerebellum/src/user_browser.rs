@@ -1086,6 +1086,8 @@ fn site_hazard_detail(tier: u8, hazards: &BTreeSet<HazardClass>) -> Option<Strin
         .collect::<Vec<_>>();
     let reach = if tier >= authorization::MUTATE_DURABLE {
         "Up to making lasting changes"
+    } else if sensitive_forms.is_some() {
+        "Up to filling in and submitting forms"
     } else {
         "Up to filling in forms"
     };
