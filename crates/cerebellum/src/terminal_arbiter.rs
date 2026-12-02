@@ -3389,6 +3389,19 @@ mod restore_slot_tests {
         }
     }
 
+    #[test]
+    fn a_host_without_a_fallback_leaves_the_write_permit_unused() {
+        let screen = screen(true);
+        let mut host = FakeHost(Arc::clone(&screen));
+        let mut permits = 0;
+        assert!(!host.request_front_fallback_while(PREVIOUS, &mut || {
+            permits += 1;
+            true
+        }));
+        assert_eq!(permits, 0, "no fallback write to admit");
+        assert!(screen.lock().unwrap().requests.is_empty());
+    }
+
     /// Stands in for the fronting lock's guard; counts its releases.
     struct CountedLock(Arc<AtomicUsize>);
 
