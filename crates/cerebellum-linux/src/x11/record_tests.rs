@@ -170,7 +170,7 @@ fn stalled_create_confirmation_still_frees_the_context() {
 }
 
 #[test]
-fn failed_enable_reply_frees_context_and_retires_control() {
+fn failed_enable_reply_frees_context_and_keeps_control_usable() {
     let (control_wire, mut peer) = wire();
     let control = control(control_wire);
     let (data, mut data_peer) = wire();
@@ -184,12 +184,17 @@ fn failed_enable_reply_frees_context_and_retires_control() {
         data_peer.record_error(record::ENABLE_CONTEXT_REQUEST);
         assert_eq!(peer.context(record::FREE_CONTEXT_REQUEST), id);
         peer.sync();
-        peer.expect_closed();
+        peer.sync();
+        peer
     });
 
     assert_eq!(recorder.start(&control).err(), Some(Error::Unreadable));
-    assert!(control.is_disconnected());
-    server.join().unwrap();
+    assert!(!control.is_disconnected());
+    xproto::get_input_focus(&control.wire)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let _peer = server.join().unwrap();
 }
 
 #[test]

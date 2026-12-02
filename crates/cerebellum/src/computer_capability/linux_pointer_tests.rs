@@ -926,14 +926,20 @@ async fn native_x11_openbox_gtk_takeover() {
         json!({"image_id":image,"from":{"x":35,"y":35},"to":{"x":65,"y":55}}),
     )
     .await;
-    println!("gtk3: click={}, drag={}", click["outcome"], drag["outcome"]);
-    for (reply, action) in [
-        (&click, "computer.takeover_click"),
-        (&drag, "computer.takeover_drag"),
+    for (gesture, reply, action) in [
+        ("click", &click, "computer.takeover_click"),
+        ("drag", &drag, "computer.takeover_drag"),
     ] {
-        if reply["outcome"] != "completed" {
+        if reply["outcome"] == "completed" {
+            println!("gtk3: {gesture}=completed (approved-client press/release receipt verified)");
+        } else {
             assert_unknown_release(reply, action);
             assert!(reply["posts_returned"].as_u64().unwrap() >= 2, "{reply}");
+            let detail = &reply["detail"];
+            println!(
+                "gtk3: {gesture}=unknown (wire outcome={}, step={}, reason={}, held_state={})",
+                reply["outcome"], detail["step"], detail["reason"], detail["held_state"],
+            );
         }
     }
     tokio::time::timeout(Duration::from_secs(2), async {

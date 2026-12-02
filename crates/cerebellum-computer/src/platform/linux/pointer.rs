@@ -730,49 +730,89 @@ mod tests {
         let (left, top) = x.translate(id, x.root()).unwrap();
         let point = (left as i16 + 35, top as i16 + 35);
         let target = Arc::new(seat.record(id).unwrap());
-        let press = PointerPress::new(target.clone(), target).unwrap();
-        x.post_pointer_motion(point).unwrap();
-        assert_eq!(x.window_at(point).unwrap(), id);
-        let before = seat.sample().unwrap();
         let recorder = x.button_recorder().unwrap();
-        let mut capture = Some(recorder.start(x).unwrap());
-        let down = seat
-            .post_pointer(
-                Event::Button(LEFT, true),
-                before.inputs,
-                None,
-                &mut capture,
-                || Ok(()),
-            )
-            .unwrap()
-            .unwrap();
-        let up = seat
-            .post_pointer(
-                Event::Button(LEFT, false),
-                before.inputs,
-                Some(&press),
-                &mut capture,
-                || Ok(()),
-            )
-            .unwrap()
-            .unwrap();
-        assert!(buttons_match(&seat, None).unwrap());
-        let deliveries = capture.unwrap().deliveries().unwrap();
-        let completed = approved_press_recipient(
-            press.approved_client,
-            x.root(),
-            LEFT,
-            down.button_time,
-            &up,
-            Some(&deliveries),
-        );
-        let until = Instant::now() + Duration::from_secs(2);
-        while events() != "1 1\n" && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
+        for (gesture, end, expected_events) in [
+            ("click", None, "1 1\n"),
+            ("drag", Some((point.0 + 30, point.1 + 20)), "2 2\n"),
+        ] {
+            let press = PointerPress::new(target.clone(), target.clone()).unwrap();
+            x.post_pointer_motion(point).unwrap();
+            assert_eq!(x.window_at(point).unwrap(), id);
+            let before = seat.sample().unwrap();
+            let mut capture = Some(recorder.start(x).unwrap());
+            let down = seat
+                .post_pointer(
+                    Event::Button(LEFT, true),
+                    before.inputs,
+                    None,
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            if let Some(end) = end {
+                assert!(buttons_match(&seat, Some(LEFT)).unwrap());
+                seat.post_pointer(
+                    Event::Motion(end),
+                    before.inputs,
+                    None,
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(x.pointer_position().unwrap(), end);
+            }
+            let up = seat
+                .post_pointer(
+                    Event::Button(LEFT, false),
+                    before.inputs,
+                    Some(&press),
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(buttons_match(&seat, None).unwrap());
+            let deliveries = capture.unwrap().deliveries().unwrap();
+            let completed = approved_press_recipient(
+                press.approved_client,
+                x.root(),
+                LEFT,
+                down.button_time,
+                &up,
+                Some(&deliveries),
+            );
+            let (outcome, reason) = if completed {
+                (
+                    "completed",
+                    "approved-client press/release receipt verified",
+                )
+            } else {
+                let reason = match (press.approved_client, up.catcher, deliveries.as_slice()) {
+                    _ if up.caught_release => "release observed at catcher",
+                    (None, _, _) => "approved client not verified by XRes",
+                    (_, None, _) => "release catcher not verified",
+                    (_, Some(catcher), [_, release]) if release.event == catcher => {
+                        "release delivered to catcher"
+                    }
+                    (Some(client), _, [down, up])
+                        if down.recipient != client || up.recipient != client =>
+                    {
+                        "both core deliveries did not go to the approved client"
+                    }
+                    (_, _, [_, _]) => "core button pair did not match the gesture",
+                    _ => "RECORD did not return exactly two core button deliveries",
+                };
+                ("unknown", reason)
+            };
+            println!("gtk4: {gesture}={outcome} ({reason}; posting/receipt layer only)");
+            let until = Instant::now() + Duration::from_secs(2);
+            while events() != expected_events && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(events(), expected_events, "GTK 4 {gesture} deliveries");
         }
-        assert_eq!(events(), "1 1\n");
-        let outcome = if completed { "completed" } else { "unknown" };
-        println!("gtk4: click={outcome} (posting/receipt layer only)");
     }
 
     const ROOT: u32 = 1;

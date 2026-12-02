@@ -77,14 +77,8 @@ impl ButtonRecorder {
             .wire
             .record_create_context(id, 0, &[record::CS::CURRENT_CLIENTS.into()], &[range])?
             .check()?;
-        match self.enable(id) {
-            Ok(replies) => Ok(ButtonCapture { context, replies }),
-            Err(error) => {
-                drop(context);
-                control.disconnect();
-                Err(error)
-            }
-        }
+        let replies = self.enable(id)?;
+        Ok(ButtonCapture { context, replies })
     }
 
     fn enable(&self, id: u32) -> Result<RecordEnableContextCookie<'_, Wire>, Error> {

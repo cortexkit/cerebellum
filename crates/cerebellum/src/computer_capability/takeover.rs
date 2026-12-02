@@ -490,13 +490,20 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
         HeldStateDisposition::Released { .. } => "released",
         HeldStateDisposition::Unknown => "unknown",
     };
+    let with_held_warning = |remedy: &str| {
+        if held_state == "unknown" {
+            format!("A button may still be held. {remedy}")
+        } else {
+            remedy.to_owned()
+        }
+    };
     let (outcome, remedy) = match reason.as_str() {
         pointer::RELEASE_OUTCOME_UNKNOWN => return json!({
             "outcome": pointer::RELEASE_OUTCOME_UNKNOWN,
             "effect_status": "effect_indeterminate",
             "posts_returned": posts_returned,
             "detail": {"reason": pointer::UNVERIFIABLE, "dispatched": true, "step": "release", "held_state": held_state},
-            "remedy": "read the state before retrying",
+            "remedy": with_held_warning("read the state before retrying"),
         }),
         pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
         pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Read state before retrying."),
@@ -504,13 +511,8 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
         "human_or_ambiguous_input" => ("user_seized_control", "The person or another input source took the seat. Ask before trying again."),
         _ => ("dispatch_failed", "The pointer sequence stopped. Read state before retrying."),
     };
-    let remedy = if held_state == "unknown" {
-        format!("A button may still be held. {remedy}")
-    } else {
-        remedy.to_owned()
-    };
     json!({"outcome": outcome, "reason": reason, "posts_returned": posts_returned,
-        "detail": {"held_state": held_state}, "remedy": remedy})
+        "detail": {"held_state": held_state}, "remedy": with_held_warning(remedy)})
 }
 
 fn cancelled_before_posting() -> Value {
@@ -1708,6 +1710,44 @@ mod tests {
         let platform = refusal_reply(&DispatchError::Platform);
         assert_eq!(platform["outcome"], "dispatch_failed");
         assert_eq!(platform["reason"], "platform_error");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unknown_release_warns_if_a_button_may_still_be_held() {
+        use cerebellum_computer::platform::linux::pointer;
+        use cerebellum_computer::platform::process_event::ProcessEventRefusal;
+        use cerebellum_computer::platform::vocabulary::validate_capability_result;
+
+        for (held_state, disposition, remedy) in [
+            (
+                HeldStateDisposition::Unknown,
+                "unknown",
+                "A button may still be held. read the state before retrying",
+            ),
+            (
+                HeldStateDisposition::Released { posts_returned: 1 },
+                "released",
+                "read the state before retrying",
+            ),
+            (
+                HeldStateDisposition::NoneHeld,
+                "none_held",
+                "read the state before retrying",
+            ),
+        ] {
+            let reply = linux_pointer_refusal(&DispatchError::SyntheticSequenceFailed {
+                posts_returned: 2,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: pointer::RELEASE_OUTCOME_UNKNOWN.into(),
+                },
+                held_state,
+            });
+            assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
+            assert_eq!(reply["detail"]["held_state"], disposition);
+            assert_eq!(reply["remedy"], remedy);
+            validate_capability_result("computer.takeover_drag", &reply).unwrap();
+        }
     }
 
     #[test]
