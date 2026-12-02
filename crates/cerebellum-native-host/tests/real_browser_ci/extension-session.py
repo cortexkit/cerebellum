@@ -315,12 +315,28 @@ def main(args):
     if not WINDOWS:
         assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
     base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
-    with tempfile.TemporaryDirectory(prefix="ck-real-", dir=base) as scratch:
-        root = Path(scratch)
+    root = Path(tempfile.mkdtemp(prefix="ck-real-", dir=base))
+    try:
+        fixture(browser, method, signer, host, listener, extension, root)
+    finally:
+        print_evidence(root)
+        remove_scratch(root)
+
+
+def remove_scratch(root):
+    # Waiting for Chrome's main process isn't enough on Windows: helper
+    # processes that taskkill /T is still ending can hold profile files open
+    # for a moment, and deleting then fails with a sharing violation. Retry
+    # for a bounded time, and still fail the run if the files stay locked.
+    deadline = time.monotonic() + 15
+    while True:
         try:
-            fixture(browser, method, signer, host, listener, extension, root)
-        finally:
-            print_evidence(root)
+            shutil.rmtree(root)
+            return
+        except PermissionError:
+            if not WINDOWS or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
 
 
 if __name__ == "__main__":
