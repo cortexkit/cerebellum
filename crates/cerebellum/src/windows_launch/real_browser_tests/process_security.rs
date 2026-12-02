@@ -325,12 +325,17 @@ fn is_named_production_thread(description: Option<&str>) -> bool {
 }
 
 fn production_thread_access_failures(targets: &[TargetAccess]) -> Vec<String> {
-    targets
+    let mut covered = targets
         .iter()
         .filter(|target| {
             is_named_production_thread(target.description.as_deref())
                 || target.starts_in_production_image
         })
+        .peekable();
+    if covered.peek().is_none() {
+        return vec!["no covered cerebellum threads in the production snapshot".into()];
+    }
+    covered
         .flat_map(|target| {
             target.opens.iter().filter_map(move |(name, reading)| {
                 let failure = match reading.as_str() {
@@ -390,6 +395,26 @@ fn post_close_requires_denials_for_named_and_production_image_threads() {
         .ends_with("access observation failed: The parameter is incorrect. (os error 87)"));
     assert!(failures[1].starts_with("OpenThread(3, WRITE_DAC)"));
     assert!(failures[1].ends_with("unexpectedly granted access"));
+}
+
+#[test]
+fn post_close_requires_a_covered_production_thread() {
+    let advisory = TargetAccess {
+        object: "cerebellum OpenThread".into(),
+        id: 1,
+        description: None,
+        start_address: None,
+        start_module: None,
+        starts_in_production_image: false,
+        opens: THREAD_PROBE_RIGHTS
+            .into_iter()
+            .map(|(name, _)| (name.into(), "AccessDenied".into()))
+            .collect(),
+    };
+    assert_eq!(
+        production_thread_access_failures(&[advisory]),
+        ["no covered cerebellum threads in the production snapshot"]
+    );
 }
 
 fn run_medium_helper(request: Request) -> ProbeReply {

@@ -86,6 +86,13 @@ def store_failure(log):
     )
 
 
+def store_transaction_failure(manager, status, log):
+    # apt-get reports transaction errors as 100; dpkg reports failed package
+    # actions as 1, distinct from fatal errors (2). A matching transcript
+    # cannot explain an abnormal exit after the failure was printed.
+    return (manager, status) in (('apt-get', '100'), ('dpkg', '1')) and store_failure(log)
+
+
 def self_test():
     # GitHub Ubuntu 24.04 outage excerpts, with IPs and Store object IDs replaced.
     download = ('- Download snap "core26" (750) from channel "stable" '
@@ -133,13 +140,25 @@ def self_test():
     for name, lines, expected in cases:
         if store_failure('\n'.join(lines)) != expected:
             sys.exit(f'{name}: expected store_failure={expected}')
-    print(f'Snap Store classifier: {len(cases)} cases passed')
+
+    transactions = (
+        ('ordinary install failure', 'apt-get', '100', unpack, True),
+        ('abnormal install exit', 'apt-get', '137', unpack, False),
+        ('ordinary recovery failure', 'dpkg', '1', configure, True),
+        ('fatal recovery exit', 'dpkg', '2', configure, False),
+        ('abnormal recovery exit', 'dpkg', '143', configure, False),
+    )
+    for name, manager, status, trailer, expected in transactions:
+        if store_transaction_failure(manager, status, '\n'.join([header, download, *trailer])) != expected:
+            sys.exit(f'{name}: expected store_transaction_failure={expected}')
+    print(f'Snap Store classifier: {len(cases) + len(transactions)} cases passed')
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         self_test()
-    elif len(sys.argv) == 2:
-        sys.exit(0 if store_failure(Path(sys.argv[1]).read_text()) else 1)
+    elif len(sys.argv) == 4:
+        manager, status, log_path = sys.argv[1:]
+        sys.exit(0 if store_transaction_failure(manager, status, Path(log_path).read_text()) else 1)
     else:
-        sys.exit('usage: snap-store-failure.py LOG | --self-test')
+        sys.exit('usage: snap-store-failure.py (apt-get|dpkg) STATUS LOG | --self-test')
