@@ -109,12 +109,13 @@ async fn deliver_browser_settings(
 fn fixture_browser_view(chrome: &Path) -> ConfigView {
     // The effective view must include resolved defaults, not just the value
     // the user would put in their settings file.
+    // Allow extra startup time because this fixture checks process access.
     let mut view = ConfigView::new(
         SETTINGS_GENERATION,
         json!({"browser": {
             "executable_path": chrome,
             "expected_identity": {"windows_publisher": crate::browser_config::CHROME_PUBLISHER},
-            "launch_handshake_deadline_ms": 10_000,
+            "launch_handshake_deadline_ms": 20_000,
             "termination_grace_period_ms": 5_000,
             "browser_idle_timeout_ms": 600_000,
             "browser_exit_observation_deadline_ms": 5_000,

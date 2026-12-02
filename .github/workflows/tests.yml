@@ -206,6 +206,25 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      # Chrome's first start can exceed the DevTools pipe fixture's 30 s limit.
+      - name: Start Chrome once before the timed tests
+        shell: pwsh
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) {
+            $chrome = Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'
+          }
+          $warmProfile = Join-Path $env:RUNNER_TEMP 'chrome-warm-profile'
+          $started = [Diagnostics.Stopwatch]::StartNew()
+          $warm = Start-Process -FilePath $chrome -PassThru -WindowStyle Hidden `
+            -ArgumentList @('--headless=new', '--no-first-run', "--user-data-dir=$warmProfile", '--dump-dom', 'about:blank')
+          if (-not $warm.WaitForExit(180000)) {
+            Stop-Process -Id $warm.Id -Force
+            throw "Chrome's first start did not finish within 180 s"
+          }
+          Write-Host "Chrome's first start took $([int]$started.Elapsed.TotalMilliseconds) ms (exit $($warm.ExitCode))"
+          Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Native Rust workspace tests
         run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
 

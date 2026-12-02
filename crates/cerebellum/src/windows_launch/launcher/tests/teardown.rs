@@ -404,7 +404,10 @@ impl SessionCleanup for DurableCleanup {
 
 fn live_close(suppress_accounting: bool) {
     let home = TestHome::new();
-    let config = config(true);
+    let mut config = config(true);
+    // Both cases test teardown, not startup speed. Allow the same startup time
+    // as the other real Chrome fixtures so a slow CI start can reach teardown.
+    config.launch_handshake_deadline_ms = 20_000;
     let (planes, service) = open_plane(&home.0, &config);
     let mut reservation = acquire(&home.0);
     fs::write(
