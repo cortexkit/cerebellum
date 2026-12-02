@@ -100,6 +100,16 @@ jobs:
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           cargo clippy --locked --workspace --all-targets
 
+      - name: Observe the suspended desktop child exiting after guard drop
+        run: |
+          $case = 'launch_facts::tests::suspended_child_proves_positive_breakaway_and_loaded_image'
+          $log = Join-Path $env:RUNNER_TEMP 'desktop-launch.log'
+          ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum-windows', '--lib', $case) | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -LiteralPath $log) -cnotcontains "test $case ... ok") {
+            throw "Missing executed Windows desktop launch case: $case"
+          }
+
       - name: Key bound workspace tests
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci

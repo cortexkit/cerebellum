@@ -1,4 +1,4 @@
-use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
+use super::{AppStateSource, InstalledApp, InstalledApps, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
 use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
 use serde_json::json;
@@ -64,6 +64,7 @@ pub(super) fn without_packages(apps: &[InstalledApp]) -> Cow<'_, [InstalledApp]>
 pub(super) fn resolve(
     target: &str,
     apps: &[InstalledApp],
+    listed: &InstalledApps,
     source: &dyn AppStateSource,
 ) -> Result<ResolvedInstalled, Value> {
     let wanted = target.trim();
@@ -89,7 +90,13 @@ pub(super) fn resolve(
                     .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
         })
         .collect();
-    if canonical.is_none() && matches.is_empty() {
+    let title_fallback = canonical.is_none() && matches.is_empty();
+    if listed.windows_may_shadow(wanted, canonical.as_ref(), |title| {
+        title_fallback && names_in_part(title, wanted)
+    }) {
+        return Err(super::no_installed_app(wanted));
+    }
+    if title_fallback {
         matches = apps
             .iter()
             .filter(|app| app.windows_entry.is_some() && names_in_part(&app.name, wanted))

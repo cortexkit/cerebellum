@@ -116,6 +116,44 @@ fn appx_com_reads_each_manifest_application() {
 }
 
 #[test]
+fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let path = crate::windows_system_directory().unwrap().join("where.exe");
+    let stopped = AtomicBool::new(false);
+    let (prepared, prepared_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = crate::spawn::with_spawn_lock(|| {
+            let stopped = &stopped;
+            let worker = scope.spawn(move || {
+                suspended_process_inner(
+                    &path,
+                    || {
+                        if stopped.load(Ordering::Acquire) {
+                            Err(io::ErrorKind::Interrupted.into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || prepared.send(()).unwrap(),
+                )
+            });
+            prepared_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            stopped.store(true, Ordering::Release);
+            Ok(worker)
+        })
+        .unwrap();
+        match worker.join().unwrap() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => panic!("creation reached Windows after stop: {error}"),
+            Ok(_) => panic!("Windows created a suspended child after stop"),
+        }
+    });
+}
+
+#[test]
 fn suspended_child_keeps_the_loaded_image_and_stays_out_of_jobs() {
     suspended_child(false);
 }
@@ -154,7 +192,7 @@ fn suspended_child(require_success: bool) {
     );
     let path = crate::windows_system_directory().unwrap().join("where.exe");
     let image = lock_image_file(&path).expect("lock read-only system image");
-    let suspended = match suspended_process(&image.final_path().unwrap()) {
+    let suspended = match suspended_process(&image.final_path().unwrap(), || Ok(())) {
         Ok(child) => child,
         Err(error) if !require_success && error.kind() == std::io::ErrorKind::PermissionDenied => {
             assert!(
@@ -202,5 +240,28 @@ fn suspended_child(require_success: bool) {
     assert!(process_parents()
         .unwrap()
         .contains(&(child.pid(), std::process::id())));
-    // Drop terminates only this suspended child, so no system app runs.
+    // Keep a second handle to the same process, not a lookup by PID, so the
+    // wait observes the exact child that the suspended guard should terminate.
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    let retained = child.as_handle().try_clone_to_owned().unwrap();
+    assert_eq!(
+        unsafe { WaitForSingleObject(retained.as_raw_handle(), 0) },
+        WAIT_TIMEOUT
+    );
+    drop(suspended);
+    assert_eq!(
+        unsafe { WaitForSingleObject(retained.as_raw_handle(), 5_000) },
+        WAIT_OBJECT_0
+    );
+    let mut code = 0;
+    assert_ne!(
+        unsafe { GetExitCodeProcess(retained.as_raw_handle(), &mut code) },
+        0
+    );
+    assert_eq!(
+        code, 1,
+        "suspended child did not exit via the guard's termination"
+    );
+    assert_eq!(current.lifetime_ticks().unwrap().1, None);
 }

@@ -4,8 +4,8 @@
 mod inventory;
 mod windows;
 
-pub use inventory::InstalledWindowsEntry;
 pub(super) use inventory::LaunchInventory;
+pub use inventory::{InstalledWindowsEntry, UncertainWindowsEntry};
 pub(super) use windows::{observe_running, open};
 
 use super::identity::{Principal, IDENTITY_BOUND};

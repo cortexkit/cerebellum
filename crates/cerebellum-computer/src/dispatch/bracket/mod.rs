@@ -223,6 +223,12 @@ pub trait FrontingBracketHost {
     /// request: the reads and the request that follow are the restore's own
     /// cost, which is what the restore reserve must cover.
     fn restore_preparation_started(&mut self) {}
+
+    /// Some platform restores must leave focus in place after any observed
+    /// person input, even when the action confirmed that activation landed.
+    fn require_quiet_restore(&self) -> bool {
+        false
+    }
     /// The action's confirmation wait ended. Later observations belong only
     /// to cleanup and must not turn the refused action into a confirmed front.
     fn front_attempt_finished(&mut self) {}

@@ -58,11 +58,71 @@ struct ImageFacts {
     original: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct UncertainWindowsEntry {
+    title: String,
+    declared_executable: String,
+    resolved_executable: String,
+    original: ImageAlias,
+}
+
+impl UncertainWindowsEntry {
+    fn could_match(
+        &self,
+        wanted: &str,
+        canonical: Option<&Principal>,
+        title_matches: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        match canonical {
+            // Until the signer is known, any publisher is possible for the
+            // original filename. Unsigned identities use the resolved name.
+            Some(Principal::Signed { program, .. }) => self.original.name.as_ref() == Some(program),
+            Some(Principal::Unsigned { image_name, .. }) => &self.resolved_executable == image_name,
+            Some(Principal::Packaged { .. }) => false,
+            None => {
+                self.title.trim().eq_ignore_ascii_case(wanted)
+                    || self.declared_executable.eq_ignore_ascii_case(wanted)
+                    || self.resolved_executable.eq_ignore_ascii_case(wanted)
+                    || self
+                        .original
+                        .name
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+                    || title_matches(&self.title)
+            }
+        }
+    }
+}
+
+impl InstalledApps {
+    pub fn windows_may_shadow(
+        &self,
+        wanted: &str,
+        canonical: Option<&Principal>,
+        title_matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        !self.complete
+            && self.windows_uncertain.as_ref().is_none_or(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.could_match(wanted, canonical, &title_matches))
+            })
+    }
+}
+
+/// A successful read of the executable's OriginalFilename metadata, which
+/// can also establish that the field is absent.
+#[derive(Clone, Debug)]
+struct ImageAlias {
+    name: Option<String>,
+}
+
+#[derive(Clone)]
 enum State {
-    Pending,
+    Pending(Option<ImageAlias>),
     Read(ImageFacts),
     Blocked,
-    Unreadable(Instant),
+    Unreadable(Instant, Option<ImageAlias>),
 }
 
 type ReadWork = Box<dyn FnOnce() + Send>;
@@ -86,13 +146,24 @@ impl LaunchInventory {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 while let Ok(entry) = receive.recv() {
                     let end = Instant::now() + VERIFY_TIME;
-                    let state = match inspect(&entry, end) {
+                    let mut alias = None;
+                    let state = match inspect(&entry, end, |name| {
+                        alias = Some(ImageAlias {
+                            name: name.map(str::to_owned),
+                        });
+                    }) {
                         Ok((_, _, facts)) => State::Read(facts),
                         Err(IdentityError::Shell) => State::Blocked,
-                        Err(_) => State::Unreadable(Instant::now()),
+                        Err(error) => {
+                            let now = Instant::now();
+                            if now >= end || matches!(error, IdentityError::Deadline) {
+                                alias = None;
+                            }
+                            State::Unreadable(now, alias)
+                        }
                     };
                     if let Ok(mut cache) = verifier_cache.lock() {
-                        if let Some(slot @ State::Pending) = cache.get_mut(&entry.stamp) {
+                        if let Some(slot @ State::Pending(_)) = cache.get_mut(&entry.stamp) {
                             *slot = state;
                         }
                     }
@@ -142,16 +213,25 @@ impl LaunchInventory {
     }
 
     fn read_list(&self, end: Instant) -> InstalledApps {
-        let mut response = InstalledApps {
-            apps: Vec::new(),
-            complete: true,
-        };
         let scan_end = end.checked_sub(Duration::from_millis(25)).unwrap_or(end);
         let (entries, complete) = candidates(scan_end);
-        response.complete = complete;
+        self.read_scanned(end, entries, complete)
+    }
+
+    fn read_scanned(
+        &self,
+        end: Instant,
+        entries: Vec<(Candidate, PathBuf)>,
+        complete: bool,
+    ) -> InstalledApps {
+        let mut response = InstalledApps {
+            apps: Vec::new(),
+            complete,
+            windows_uncertain: complete.then(Vec::new),
+        };
         for (entry, final_path) in entries {
             if Instant::now() >= end {
-                response.complete = false;
+                record_uncertainty(&mut response, None);
                 break;
             }
             if self.blocked(&entry, &final_path, None) {
@@ -164,7 +244,7 @@ impl LaunchInventory {
                     if let Principal::Unsigned { image_name, .. } = &mut facts.principal {
                         let Some(name) = final_path.file_name().and_then(|name| name.to_str())
                         else {
-                            response.complete = false;
+                            record_uncertainty(&mut response, None);
                             continue;
                         };
                         *image_name = name.to_owned();
@@ -187,7 +267,19 @@ impl LaunchInventory {
                     response.apps.push(app);
                 }
                 Some(State::Blocked) => (),
-                _ => response.complete = false,
+                Some(State::Pending(Some(original)) | State::Unreadable(_, Some(original))) => {
+                    let alias = |path: &Path| path.file_name()?.to_str().map(str::to_owned);
+                    let known = alias(&entry.target).zip(alias(&final_path)).map(
+                        |(declared_executable, resolved_executable)| UncertainWindowsEntry {
+                            title: entry.title,
+                            declared_executable,
+                            resolved_executable,
+                            original,
+                        },
+                    );
+                    record_uncertainty(&mut response, known);
+                }
+                _ => record_uncertainty(&mut response, None),
             }
         }
         response
@@ -195,20 +287,19 @@ impl LaunchInventory {
 
     fn cached(&self, entry: &Candidate) -> Option<State> {
         let mut cache = self.cache.lock().ok()?;
-        match cache.get(&entry.stamp) {
-            Some(State::Read(facts)) => return Some(State::Read(facts.clone())),
-            Some(State::Blocked) => return Some(State::Blocked),
-            Some(State::Pending) => return None,
-            Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => return None,
-            _ => (),
-        }
+        let previous = cache.get(&entry.stamp).cloned();
+        let alias = match &previous {
+            Some(State::Unreadable(time, alias)) if time.elapsed() >= RETRY_AFTER => alias.clone(),
+            Some(_) => return previous,
+            None => None,
+        };
         if cache.len() >= MAX_ENTRIES * 2 {
-            cache.retain(|_, slot| matches!(slot, State::Pending));
+            cache.retain(|_, slot| matches!(slot, State::Pending(_)));
         }
         if self.verifier.try_send(entry.clone()).is_ok() {
-            cache.insert(entry.stamp, State::Pending);
+            cache.insert(entry.stamp, State::Pending(alias));
         }
-        None
+        previous
     }
 
     fn blocked(&self, entry: &Candidate, final_path: &Path, facts: Option<&ImageFacts>) -> bool {
@@ -250,7 +341,7 @@ impl LaunchInventory {
         if !raw.arguments.is_empty() || raw.target != entry.target {
             return None;
         }
-        let (file, final_path, facts) = inspect(entry, end).ok()?;
+        let (file, final_path, facts) = inspect(entry, end, |_| {}).ok()?;
         if facts.principal != evidence.principal
             || final_path != evidence.final_path
             || self.blocked(entry, &final_path, Some(&facts))
@@ -267,6 +358,17 @@ impl LaunchInventory {
     }
 }
 
+fn record_uncertainty(response: &mut InstalledApps, entry: Option<UncertainWindowsEntry>) {
+    response.complete = false;
+    if let Some(entry) = entry {
+        if let Some(entries) = &mut response.windows_uncertain {
+            entries.push(entry);
+        }
+    } else {
+        response.windows_uncertain = None;
+    }
+}
+
 pub(super) struct Fresh {
     pub file: LockedImageFile,
     pub final_path: PathBuf,
@@ -277,6 +379,7 @@ pub(super) struct Fresh {
 fn inspect(
     candidate: &Candidate,
     end: Instant,
+    read_original_name: impl FnOnce(Option<&str>),
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     let unreadable = |_| IdentityError::ReadingUnavailable;
     let lock = lock_image_file(&candidate.target).map_err(unreadable)?;
@@ -286,7 +389,8 @@ fn inspect(
     {
         return Err(IdentityError::ReadingUnavailable);
     }
-    let (principal, original) = installed_file_principal(&lock, &final_path, end)?;
+    let (principal, original) =
+        installed_file_principal(&lock, &final_path, end, read_original_name)?;
     if Instant::now() >= end {
         return Err(IdentityError::Deadline);
     }
@@ -438,6 +542,86 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_uncertainty_is_scoped_only_when_every_alias_is_known() {
+        let exe = File::open(std::env::current_exe().unwrap()).unwrap();
+        let stamp = FileStamp::read(&exe).unwrap();
+        let other_stamp = FileStamp(stamp.0, stamp.1.wrapping_add(1));
+        let (verifier, _verification_jobs) = mpsc::sync_channel(1);
+        let (reader, _read_jobs) = mpsc::sync_channel(1);
+        let principal = |program: &str| Principal::Signed {
+            root: [0; 32],
+            cn: "Example Publisher".into(),
+            organization: String::new(),
+            program: program.into(),
+        };
+        let selected = principal("Fixture.exe");
+        let inventory = LaunchInventory {
+            cache: Arc::new(Mutex::new(HashMap::from([
+                (
+                    stamp,
+                    State::Read(ImageFacts {
+                        principal: selected.clone(),
+                        original: Some("Fixture.exe".into()),
+                    }),
+                ),
+                (
+                    other_stamp,
+                    State::Unreadable(
+                        Instant::now(),
+                        Some(ImageAlias {
+                            name: Some("OtherOriginal.exe".into()),
+                        }),
+                    ),
+                ),
+            ]))),
+            verifier,
+            reader,
+            name_blocked: |_| false,
+        };
+        let entry = |title: &str, target: &str, stamp| Candidate {
+            title: title.into(),
+            entry: PathBuf::from(format!("{title}.lnk")),
+            target: target.into(),
+            stamp,
+            shortcut_stamp: stamp,
+        };
+        let entries = vec![
+            (entry("Fixture", "Fixture.exe", stamp), "Fixture.exe".into()),
+            (
+                entry("Other editor", "OtherLink.exe", other_stamp),
+                "OtherResolved.exe".into(),
+            ),
+        ];
+        let read = |complete| {
+            inventory.read_scanned(Instant::now() + VERIFY_TIME, entries.clone(), complete)
+        };
+        let listed = read(true);
+        assert!(!listed.complete);
+        assert_eq!(listed.apps.len(), 1);
+        assert_eq!(listed.apps[0].name, "Fixture");
+        assert!(!listed.windows_may_shadow("Fixture", None, |_| false));
+        assert!(!listed.windows_may_shadow("", Some(&selected), |_| false));
+        for alias in [
+            "Other editor",
+            "OtherLink.exe",
+            "OtherResolved.exe",
+            "OtherOriginal.exe",
+        ] {
+            assert!(listed.windows_may_shadow(alias, None, |_| false), "{alias}");
+        }
+        assert!(listed.windows_may_shadow("editor", None, |title| title.ends_with("editor")));
+        let other_program = principal("OtherOriginal.exe");
+        assert!(listed.windows_may_shadow("", Some(&other_program), |_| false));
+        assert!(read(false).windows_may_shadow("Fixture", None, |_| false));
+        inventory
+            .cache
+            .lock()
+            .unwrap()
+            .insert(other_stamp, State::Unreadable(Instant::now(), None));
+        assert!(read(true).windows_may_shadow("Fixture", None, |_| false));
+    }
 
     #[test]
     fn launch_dangling_link_does_not_make_scan_partial_but_unreadable_match_does() {

@@ -1,9 +1,7 @@
 use super::*;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::app_state::{
-    image::ImageMapping,
     person::SeenMarks,
-    session::RegisteredImage,
     source::{
         ElementActionError, ElementFacts, ElementHandle, ElementValue, HitScope, RawAppState,
         RawElement, ReadBounds, TextAttribute, WindowMark,
@@ -11,11 +9,7 @@ use cerebellum_computer::app_state::{
 };
 use std::sync::Mutex;
 
-pub(super) const ROWS: [&str; 3] = [
-    "computer.press_element",
-    "computer.press_point",
-    "computer.write_text",
-];
+pub(super) const ROWS: [&str; 2] = ["computer.press_element", "computer.write_text"];
 
 pub(super) fn block(context: &CapabilityAdvertisementContext) -> Option<&'static str> {
     app_state_block(context).or_else(|| {
@@ -215,7 +209,7 @@ impl AppStateSource for ActionFixture {
     }
 }
 
-fn seed(planes: &crate::Planes, grant: &ProcessGrant, fixture: &ActionFixture) -> (String, String) {
+fn seed(planes: &crate::Planes, grant: &ProcessGrant, fixture: &ActionFixture) -> String {
     let sessions = planes.management.app_state_sessions();
     let read = sessions.observe(
         CONVERSATION,
@@ -225,21 +219,7 @@ fn seed(planes: &crate::Planes, grant: &ProcessGrant, fixture: &ActionFixture) -
             .unwrap(),
     );
     sessions.remember_seen(CONVERSATION, grant, SeenMarks::read(fixture, grant));
-    let image = sessions.register_framed_window_image(
-        CONVERSATION,
-        RegisteredImage {
-            bundle_identity: grant.bundle_identity.clone(),
-            pid: grant.pid,
-            process_generation: grant.process_generation_evidence.clone(),
-            width_px: 50,
-            height_px: 40,
-            mapping: ImageMapping::for_window((10.0, 20.0), (100.0, 80.0), (100, 80), (50, 40))
-                .unwrap(),
-        },
-        WINDOW,
-        [10.0, 20.0, 100.0, 80.0],
-    );
-    (read.roots[0].children[0].element_id.clone().unwrap(), image)
+    read.roots[0].children[0].element_id.clone().unwrap()
 }
 
 #[tokio::test]
@@ -268,16 +248,14 @@ async fn addressed_served_rows_require_current_generation_app_grant_and_person_c
                 value: Mutex::new("before".into()),
             });
             let planes = rig(&inputs(), Arc::new(Resolver(live)), Some(fixture.clone()));
-            let (element, image) = seed(&planes, &grant, &fixture);
+            let element = seed(&planes, &grant, &fixture);
             let arguments = match action {
                 "press_element" => json!({"element_id":element}),
-                "press_point" => json!({"image_id":image,"x":25,"y":20}),
                 _ => json!({"element_id":element,"text":"after","write_mode":"replace_value"}),
             };
             let (reply, questions) =
                 wire_with_decision(&planes, action, arguments, decision, || {}).await;
             let expected = match case {
-                "generation" if action == "press_point" => "image_reference_unknown",
                 "generation" => "stale_element",
                 "grant" => "consent_denied",
                 "person" => "observer_unavailable",
@@ -411,6 +389,10 @@ async fn native_addressed_write_uses_value_pattern_and_refuses_password() {
 #[tokio::test]
 #[ignore = "requires the interactive split-token Windows fixture with owned cover, resampled image and nested hit labels"]
 async fn native_addressed_point_presses_imaged_window_through_cover() {
+    use cerebellum_computer::{
+        app_state::source::{WindowsMutation, WindowsPointPress},
+        dispatch::OpenGate,
+    };
     let (grant, foreground) = native();
     cerebellum_windows::set_process_per_monitor_v2();
     assert!(cerebellum_windows::per_monitor_v2());
@@ -430,40 +412,50 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
     let sessions = planes.management.app_state_sessions();
     assert!(sessions.image_window_geometry(CONVERSATION, id).is_none());
     let image = sessions.resolve_image(CONVERSATION, id).unwrap();
-    let oob = wire(
-        &planes,
-        "press_point",
-        json!({"image_id":id,"x":image.width_px,"y":0}),
-    )
-    .await;
-    assert_eq!(oob["outcome"], "point_out_of_bounds", "{oob}");
     let x = required("CK_WINDOWS_S7_IMAGE_BUTTON_X")
         .parse::<u32>()
         .unwrap();
     let y = required("CK_WINDOWS_S7_IMAGE_BUTTON_Y")
         .parse::<u32>()
         .unwrap();
-    let view_only = wire(&planes, "press_point", json!({"image_id":id,"x":x,"y":y})).await;
-    assert_eq!(
-        view_only["outcome"], "point_in_another_window",
-        "{view_only}"
-    );
+    let (frame, questions) = wire_frame_with_decision(
+        &planes,
+        "press_point",
+        json!({"image_id":id,"x":x,"y":y}),
+        "deny",
+        || {},
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(questions, 0);
 
-    // Exercise the final accessibility hit check without relying on a capture
-    // to authorize actions. The fixture owns the frame and supplies the
-    // expected control's coordinates.
+    // Exercise the native hit check directly using the owned fixture geometry;
+    // the returned picture cannot authorize a wire action.
     let hwnd = required("CK_WINDOWS_CAPTURE_FIXTURE_HWND").parse().unwrap();
-    let bounds = cerebellum_windows::window_state_facts(hwnd).unwrap().bounds;
-    let frame = [
-        f64::from(bounds.left),
-        f64::from(bounds.top),
-        f64::from(bounds.right - bounds.left),
-        f64::from(bounds.bottom - bounds.top),
-    ];
+    let source = WindowsAppStateSource::new(windows_identity::blocked);
+    let frame = source.window_frame(&grant, hwnd).unwrap();
     assert!(f64::from(image.width_px) < frame[2]);
-    let id = sessions.register_framed_window_image(CONVERSATION, image, hwnd, frame);
-    let press = wire(&planes, "press_point", json!({"image_id":id,"x":x,"y":y})).await;
-    assert_eq!(press["outcome"], "completed", "{press}");
+    let point = image.mapping.pixel_to_desktop(f64::from(x), f64::from(y));
+    let (element, _) = source
+        .element_at_for_target(&grant, point)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.element_window_number(&element), Some(hwnd));
+    source
+        .windows_press(
+            &element,
+            Some(WindowsPointPress {
+                window: hwnd,
+                frame,
+                point,
+            }),
+            WindowsMutation::new(
+                std::time::Instant::now() + Duration::from_secs(2),
+                Arc::new(OpenGate),
+                || false,
+            ),
+        )
+        .unwrap();
     assert_value(
         &planes,
         &grant,

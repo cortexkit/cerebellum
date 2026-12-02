@@ -904,6 +904,8 @@ impl Desk {
             installed: cerebellum_computer::app_state::source::InstalledApps {
                 apps: Vec::new(),
                 complete: true,
+                #[cfg(windows)]
+                windows_uncertain: None,
             },
             signature: Some(cerebellum_computer::app_state::source::BundleSignature {
                 signed: true,

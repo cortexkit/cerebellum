@@ -62,6 +62,112 @@ fn request_stop(stop: &AtomicU8, reason: u8) {
     });
 }
 
+#[cfg(all(test, windows))]
+mod windows_restore_tests {
+    use super::*;
+    use crate::computer::dispatch::{self, HardwareInputSnapshot, LateWatch, RestoreStatus};
+    use crate::computer::platform::RestoreWriteCheck;
+
+    struct Host<'a> {
+        now: u64,
+        front: u32,
+        snapshot: HardwareInputSnapshot,
+        stop_in_preparation: Option<&'a AtomicU8>,
+        writes: usize,
+    }
+
+    impl RestoreHost for Host<'_> {
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+        fn pause_ms(&mut self, ms: u64) {
+            self.now += ms;
+        }
+        fn frontmost_pid(&mut self) -> Option<u32> {
+            Some(self.front)
+        }
+        fn request_front(&mut self, pid: u32) -> bool {
+            self.writes += 1;
+            self.front = pid;
+            true
+        }
+        fn request_front_while(&mut self, pid: u32, check: &mut dyn RestoreWriteCheck) -> bool {
+            if let Some(stop) = self.stop_in_preparation.take() {
+                request_stop(stop, 1);
+            }
+            check.permit() && self.request_front(pid)
+        }
+        fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+            Some(self.snapshot)
+        }
+    }
+
+    #[test]
+    fn windows_confirmed_read_restore_leaves_focus_after_person_input() {
+        let mut host = Host {
+            now: 10,
+            front: 2,
+            writes: 0,
+            stop_in_preparation: None,
+            snapshot: HardwareInputSnapshot {
+                coverage_start_ms: 0,
+                last_input_ms: Some(6),
+            },
+        };
+        let mut adapter = RestoreDecisionHost {
+            host: &mut host,
+            _target: 2,
+            write_deadline: None,
+            quiet_since_ms: 5,
+            stopped: None,
+        };
+        let outcome = dispatch::restore_after_front_attempt(&mut adapter, 1, 2, 5, 200, true);
+        assert_eq!(
+            outcome.restore,
+            RestoreStatus::SkippedPerson { now_front: Some(2) }
+        );
+        assert!(outcome.person_input_during_fronting);
+        assert_eq!(host.writes, 0);
+    }
+
+    #[test]
+    fn windows_late_restore_rechecks_stop_at_the_focus_write() {
+        let stop = AtomicU8::new(0);
+        let stopped = || stop.load(Ordering::Acquire) != 0;
+        let mut host = Host {
+            now: 10,
+            front: 2,
+            writes: 0,
+            stop_in_preparation: Some(&stop),
+            snapshot: HardwareInputSnapshot {
+                coverage_start_ms: 0,
+                last_input_ms: None,
+            },
+        };
+        let mut adapter = RestoreDecisionHost {
+            host: &mut host,
+            _target: 2,
+            write_deadline: None,
+            quiet_since_ms: 5,
+            stopped: Some(&stopped),
+        };
+        let _ = dispatch::watch_late_activation_ending(
+            &mut adapter,
+            1,
+            2,
+            5,
+            300,
+            LateWatch::WholeWindow {
+                already_restored: false,
+            },
+            &stopped,
+        );
+        assert!(stopped());
+        assert_eq!(host.writes, 0);
+        assert_eq!(host.front, 2);
+    }
+}
+
 struct Watch {
     request: crate::egress::RequestId,
     route_namespace: usize,
@@ -250,10 +356,17 @@ pub(super) fn start(
                         .saturating_sub(host.now_ms().saturating_sub(since)),
                 ),
         );
+        let stopped = || stop.load(Ordering::Acquire) != 0;
+        #[cfg(windows)]
+        let route_close_no_longer_permits_restore = || stop.load(Ordering::Acquire) != 2;
         let mut adapter = RestoreDecisionHost {
             host: host.as_mut(),
             _target: target,
             write_deadline: None,
+            #[cfg(windows)]
+            quiet_since_ms: since,
+            #[cfg(windows)]
+            stopped: Some(&stopped),
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
@@ -264,7 +377,7 @@ pub(super) fn start(
             since,
             budgets::LATE_ACTIVATION_WATCH_MS,
             crate::computer::dispatch::LateWatch::WholeWindow { already_restored },
-            &|| stop.load(Ordering::Acquire) != 0,
+            &stopped,
         );
         let (mut restore, latency, input) =
             (ended.restore, ended.first_landing_ms, ended.person_input);
@@ -278,6 +391,10 @@ pub(super) fn start(
                 since,
             )
         {
+            #[cfg(windows)]
+            {
+                adapter.stopped = Some(&route_close_no_longer_permits_restore);
+            }
             let last = crate::computer::dispatch::watch_late_activation_ending(
                 &mut adapter,
                 previous,

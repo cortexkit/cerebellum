@@ -20,6 +20,7 @@ fn span(bytes: &[u8], offset: usize, length: usize) -> ReadResult<&[u8]> {
 pub(super) struct VersionFacts {
     pub has_certificate_table: bool,
     pub original_filename: Option<String>,
+    pub original_filename_known: bool,
     pub description: Option<String>,
 }
 
@@ -105,6 +106,7 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
     let mut facts = VersionFacts {
         has_certificate_table,
         original_filename: None,
+        original_filename_known: true,
         description: None,
     };
     if resource == 0 && resource_length == 0 {
@@ -114,8 +116,12 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
     // Invalid or conflicting version data does not provide a program name.
     let mut values = Vec::new();
     if versions(directory, &translate, &mut values).is_ok() {
+        let first = values.first().and_then(|value| value.0.as_ref());
+        facts.original_filename_known = values.iter().all(|other| other.0.as_ref() == first);
         facts.original_filename = unanimous(&values, |v| v.0.as_deref());
         facts.description = unanimous(&values, |v| v.1.as_deref());
+    } else {
+        facts.original_filename_known = false;
     }
     Ok(facts)
 }
@@ -357,20 +363,15 @@ mod tests {
     fn original_filename_comes_from_the_images_version_tables() {
         let found = image_version(&version_image(&["Fixture.exe", "Fixture.exe"])).unwrap();
         assert!(!found.has_certificate_table);
+        assert!(found.original_filename_known);
         assert_eq!(found.original_filename.as_deref(), Some("Fixture.exe"));
         assert_eq!(found.description.as_deref(), Some("Fixture"));
-        assert_eq!(
-            image_version(&version_image(&["Fixture.exe", "Other.exe"]))
-                .unwrap()
-                .original_filename,
-            None
-        );
-        assert_eq!(
-            image_version(&version_image(&[]))
-                .unwrap()
-                .original_filename,
-            None
-        );
+        let conflicting = image_version(&version_image(&["Fixture.exe", "Other.exe"])).unwrap();
+        assert_eq!(conflicting.original_filename, None);
+        assert!(!conflicting.original_filename_known);
+        let absent = image_version(&version_image(&[])).unwrap();
+        assert_eq!(absent.original_filename, None);
+        assert!(absent.original_filename_known);
     }
 
     #[test]

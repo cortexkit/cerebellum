@@ -783,22 +783,6 @@ fn accepted_invoke_result(unreadable_subtrees: usize) -> DispatchResult {
     }
 }
 
-#[cfg(all(windows, feature = "test-support"))]
-type FixtureDispatch = dyn Fn(GlobalDispatchRequest, u32, Option<GlobalScrollGuard>) -> Result<DispatchResult, DriverError>
-    + Send
-    + Sync;
-
-#[cfg(all(windows, feature = "test-support"))]
-#[derive(Clone)]
-struct PointerDispatchFixture(std::sync::Arc<FixtureDispatch>);
-
-#[cfg(all(windows, feature = "test-support"))]
-impl std::fmt::Debug for PointerDispatchFixture {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PointerDispatchFixture")
-    }
-}
-
 /// Windows UI Automation implementation of `PlatformDriver`.
 ///
 /// Implementing a driver entry point does not advertise it to callers.
@@ -815,8 +799,6 @@ pub struct WindowsPlatformDriver {
     pointer_window: Option<u32>,
     #[cfg(windows)]
     picture_retry: Option<picture::PictureTarget>,
-    #[cfg(all(windows, feature = "test-support"))]
-    pointer_fixture: Option<PointerDispatchFixture>,
 }
 
 impl Default for WindowsPlatformDriver {
@@ -832,30 +814,11 @@ impl Default for WindowsPlatformDriver {
             pointer_window: None,
             #[cfg(windows)]
             picture_retry: None,
-            #[cfg(all(windows, feature = "test-support"))]
-            pointer_fixture: None,
         }
     }
 }
 
 impl WindowsPlatformDriver {
-    #[cfg(all(windows, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn with_pointer_dispatch_fixture(
-        mut self,
-        dispatch: impl Fn(
-                GlobalDispatchRequest,
-                u32,
-                Option<GlobalScrollGuard>,
-            ) -> Result<DispatchResult, DriverError>
-            + Send
-            + Sync
-            + 'static,
-    ) -> Self {
-        self.pointer_fixture = Some(PointerDispatchFixture(std::sync::Arc::new(dispatch)));
-        self
-    }
-
     pub fn without_expected_post_condition(mut self) -> Self {
         self.expected_post_condition_available = false;
         self
@@ -1200,6 +1163,10 @@ impl PlatformDriver for WindowsPlatformDriver {
         }
     }
 
+    fn has_synthetic_delivery_route(&self) -> bool {
+        false
+    }
+
     fn dispatch_per_pid(
         &mut self,
         _request: SyntheticDispatchRequest,
@@ -1217,21 +1184,6 @@ impl PlatformDriver for WindowsPlatformDriver {
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        #[cfg(feature = "test-support")]
-        if let Some(fixture) = &self.pointer_fixture {
-            if !request.action_is_admitted() {
-                return Err(DriverError::InvalidRequest(
-                    "takeover token does not admit this action",
-                ));
-            }
-            let window = self
-                .pointer_window
-                .take()
-                .ok_or(DriverError::InvalidRequest(
-                    "no addressed Windows pointer window",
-                ))?;
-            return (fixture.0)(request, window, self.scroll_guard.take());
-        }
         fronting::dispatch_takeover(
             request,
             self.pointer_window.take(),

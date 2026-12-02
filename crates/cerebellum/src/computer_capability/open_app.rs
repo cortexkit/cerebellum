@@ -558,12 +558,12 @@ pub(super) fn resolve_installed(
     let apps = listed.apps.as_slice();
     #[cfg(windows)]
     let apps = {
-        if !listed.complete {
-            return Err(no_installed_app(wanted));
-        }
         let apps = windows::without_packages(apps);
         if apps.iter().any(|app| app.windows_entry.is_some()) {
-            return windows::resolve(target, &apps, source);
+            return windows::resolve(target, &apps, listed, source);
+        }
+        if !listed.complete {
+            return Err(no_installed_app(wanted));
         }
         apps
     };

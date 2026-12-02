@@ -236,6 +236,7 @@ struct RecordingDriver {
     /// to name the numbers rather than accept the ones this driver derives.
     global_abort: Option<AbortDecision>,
     cancellation_posts: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    synthetic_withheld: bool,
 }
 
 impl Default for RecordingDriver {
@@ -289,6 +290,7 @@ impl Default for RecordingDriver {
             panic_during_semantic_dispatch: false,
             global_abort: None,
             cancellation_posts: None,
+            synthetic_withheld: false,
         }
     }
 }
@@ -327,6 +329,9 @@ impl PlatformDriver for RecordingDriver {
             panic!("simulated process crash after durable intent");
         }
         self.semantic_result.clone()
+    }
+    fn has_synthetic_delivery_route(&self) -> bool {
+        !self.synthetic_withheld
     }
     fn dispatch_per_pid(
         &mut self,
@@ -2290,6 +2295,40 @@ fn typing_request(text: &str) -> DispatchRequest {
         0,
     )
     .with_synthetic(SyntheticAction::type_text(text))
+}
+
+#[test]
+fn withheld_synthetic_delivery_never_enters_the_mutation_gate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct ClosedGate(AtomicUsize);
+    impl cerebellum_computer::dispatch::MutationGate for ClosedGate {
+        fn begin_mutation(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        fn stopped(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(windows)]
+    assert!(!windows::WindowsPlatformDriver::default().has_synthetic_delivery_route());
+    let gate = Arc::new(ClosedGate::default());
+    let mut audit =
+        cerebellum_computer::audit::AuditToken::new(Arc::new(Mutex::new(audit())), gate.clone());
+    let driver = RecordingDriver {
+        synthetic_withheld: true,
+        ..RecordingDriver::default()
+    };
+    let mut dispatcher = Dispatcher::new(driver, &|| false);
+    let refusal = dispatcher
+        .dispatch(&mut audit, audit_identity(), typing_request("not posted"))
+        .unwrap_err();
+    assert_eq!(gate.0.load(Ordering::SeqCst), 0);
+    assert_eq!(refusal, DispatchError::SyntheticUnavailable);
+    assert_eq!(dispatcher.driver().per_pid_calls, 0);
 }
 
 #[test]

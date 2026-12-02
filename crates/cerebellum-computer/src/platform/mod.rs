@@ -1800,6 +1800,11 @@ pub trait PlatformDriver {
     fn uses_x11_seat_keyboard(&self) -> bool {
         false
     }
+    /// False when the driver has no synthetic payload route. The dispatcher
+    /// must refuse before committing to a mutation in that case.
+    fn has_synthetic_delivery_route(&self) -> bool {
+        true
+    }
     fn dispatch_per_pid(
         &mut self,
         request: SyntheticDispatchRequest,
@@ -1988,6 +1993,10 @@ pub trait FrontingRestoreHost: Send {
 /// inside a native process-identity read to the OS rather than to its caller.
 pub trait RestoreWriteCheck {
     fn permit(&mut self) -> bool;
+    #[cfg(windows)]
+    fn quiet_since_ms(&self) -> Option<u64> {
+        None
+    }
     fn identity_read(&mut self, _started: std::time::Instant, _finished: std::time::Instant) {}
 }
 

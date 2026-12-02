@@ -20,7 +20,6 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 mod actions;
 mod launch;
 mod picture;
-mod takeover;
 
 fn app_state_block(context: &CapabilityAdvertisementContext) -> Option<&'static str> {
     if context
@@ -63,9 +62,6 @@ fn rows(context: &CapabilityAdvertisementContext) -> BTreeSet<String> {
     }
     if actions::block(context).is_none() {
         rows.extend(actions::ROWS.map(str::to_owned));
-    }
-    if takeover::block(context).is_none() {
-        rows.extend(takeover::ROWS.map(str::to_owned));
     }
     rows
 }
@@ -264,6 +260,72 @@ fn foreground_without_driver(planes: &mut crate::Planes) {
     });
     plane.make_synthetic_driver =
         Arc::new(|| panic!("foreground mode must not construct a driver"));
+}
+
+#[tokio::test]
+async fn each_windows_action_is_advertised_exactly_when_served() {
+    use cerebellum_computer::platform::vocabulary::COMPUTER_CAPABILITY_ROW_IDS;
+
+    let mut context = exact_inputs();
+    all_fronting_inputs(&mut context);
+    let resolver = Arc::new(CountLookups::default());
+    let planes = rig(&context, resolver.clone(), Some(Arc::new(BrokenInventory)));
+    let admitted = planes.computer_admitted.iter().cloned().collect::<Vec<_>>();
+    let advertised: BTreeSet<_> = crate::flat_tools::computer_action_requirements(&admitted)
+        .into_iter()
+        .map(|(action, _)| action)
+        .collect();
+    let expected = [
+        "read_state",
+        "list_apps",
+        "wait",
+        "open_app",
+        "press_element",
+        "write_text",
+    ];
+    assert_eq!(advertised, BTreeSet::from(expected.map(str::to_owned)));
+
+    for row in COMPUTER_CAPABILITY_ROW_IDS {
+        let action = row.strip_prefix("computer.").unwrap();
+        let arguments = match action {
+            "read_state" => json!({"target":"fixture.exe"}),
+            "list_apps" | "open_app" => json!({}),
+            "wait" => {
+                json!({"app":"fixture.exe","predicate":"element_present Identifier=entry","timeout_ms":100})
+            }
+            "press_element" => json!({"element_id":"e1"}),
+            "press_point" | "takeover_click" => json!({"image_id":"i1","x":1,"y":1}),
+            "write_text" => {
+                json!({"element_id":"e1","text":"fixture","write_mode":"replace_value"})
+            }
+            "type" => json!({"target":"fixture.exe","text":"fixture"}),
+            "keys" => json!({"target":"fixture.exe","keys":["Escape"]}),
+            "takeover_move" => json!({"image_id":"i1","to":{"x":1,"y":1}}),
+            "takeover_drag" => json!({"image_id":"i1","from":{"x":1,"y":1},"to":{"x":2,"y":2}}),
+            "takeover_scroll" => json!({"target":"fixture.exe","axis":"vertical","amount_lines":1}),
+            _ => panic!("missing probe for {row}"),
+        };
+        let lookups = resolver.0.load(Ordering::SeqCst);
+        let (frame, questions) =
+            wire_frame_with_decision(&planes, action, arguments, "deny", || {}).await;
+        let served = advertised.contains(action);
+        assert_eq!(
+            frame.header.ty,
+            if served {
+                FrameType::Response
+            } else {
+                FrameType::Error
+            },
+            "{action}: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        if !served {
+            let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(reply["code"], "capability_not_admitted", "{reply}");
+            assert_eq!(questions, 0, "{action}");
+            assert_eq!(resolver.0.load(Ordering::SeqCst), lookups, "{action}");
+        }
+    }
 }
 
 async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> Value {

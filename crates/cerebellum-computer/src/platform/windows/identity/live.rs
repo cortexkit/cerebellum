@@ -347,6 +347,7 @@ pub(in crate::platform::windows) fn installed_file_principal(
     file: &LockedImageFile,
     final_path: &Path,
     deadline: Instant,
+    read_original_name: impl FnOnce(Option<&str>),
 ) -> Result<(Principal, Option<String>), IdentityError> {
     remaining(deadline)?;
     let name = image_name(final_path)?;
@@ -354,6 +355,11 @@ pub(in crate::platform::windows) fn installed_file_principal(
         return Err(IdentityError::Shell);
     }
     let image = read_image(file)?;
+    // The pinned image's name can rule out a selector even when its signer
+    // cannot be read. It never establishes trust in that image.
+    if image.version.original_filename_known {
+        read_original_name(image.version.original_filename.as_deref());
+    }
     let principal = file_principal(file, &name, &image, deadline)?;
     Ok((principal, image.version.original_filename))
 }
@@ -612,6 +618,7 @@ mod tests {
             bytes: b"abc".to_vec(),
             version: super::super::version::VersionFacts {
                 original_filename: Some("program.exe".into()),
+                original_filename_known: true,
                 description: None,
                 has_certificate_table: false,
             },

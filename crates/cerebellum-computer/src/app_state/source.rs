@@ -891,10 +891,7 @@ pub trait AppStateSource: Send + Sync {
 
     /// Read only installed bundle names and identities, stopping at the deadline.
     fn installed_apps(&self, _timeout: Duration) -> InstalledApps {
-        InstalledApps {
-            apps: Vec::new(),
-            complete: false,
-        }
+        InstalledApps::default()
     }
 
     /// Read and validate the signature of the selected bundle on disk.
@@ -1000,6 +997,11 @@ pub struct InstalledApps {
     pub apps: Vec<InstalledApp>,
     /// False on deadline, unreadable directories or malformed metadata.
     pub complete: bool,
+    /// On a partial Windows scan, `Some` means we know every omitted
+    /// candidate's shortcut title and executable names, including the name in
+    /// its version information. `None` cannot rule out a hidden match.
+    #[cfg(windows)]
+    pub windows_uncertain: Option<Vec<crate::platform::windows::launch::UncertainWindowsEntry>>,
 }
 
 #[derive(Debug, Clone)]

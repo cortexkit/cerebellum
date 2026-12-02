@@ -722,6 +722,12 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             .serialize_before_dispatch()
             .map_err(|_| DispatchError::InvalidRequest)?;
         self.trace.push(DispatchPhase::PredicateSerialized);
+        if !Self::semantic_delivery_selected(&request)
+            && request.synthetic.is_some()
+            && !self.driver.has_synthetic_delivery_route()
+        {
+            return Err(DispatchError::SyntheticUnavailable);
+        }
         let attendance = self.attendance(&request)?;
         self.validate_row_and_target(&request)?;
 
@@ -1165,7 +1171,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         {
             return Err(DispatchError::InvalidRequest);
         }
-
         let element = request.semantic.as_ref().and_then(|semantic| {
             (semantic.element.owning_process == request.target).then(|| ActuationElementIdentity {
                 matched_by: semantic.element.element_name.clone(),

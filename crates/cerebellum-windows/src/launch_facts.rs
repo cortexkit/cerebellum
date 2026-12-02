@@ -69,7 +69,19 @@ impl Drop for SuspendedProcess {
     }
 }
 
-pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
+/// Prepare the child, then run caller admission under the shared spawn lock.
+pub fn suspended_process(
+    image: &Path,
+    admit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<SuspendedProcess> {
+    suspended_process_inner(image, admit, || {})
+}
+
+fn suspended_process_inner(
+    image: &Path,
+    admit: impl FnOnce() -> io::Result<()>,
+    before_lock: impl FnOnce(),
+) -> io::Result<SuspendedProcess> {
     if !image.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -85,7 +97,9 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
     let mut result = PROCESS_INFORMATION::default();
     // A null command line passes only argv[0]. The current user's environment
     // is inherited, but neither handles nor job membership are requested.
+    before_lock();
     crate::spawn::with_spawn_lock(|| {
+        admit()?;
         let created = unsafe {
             CreateProcessW(
                 path.as_ptr(),

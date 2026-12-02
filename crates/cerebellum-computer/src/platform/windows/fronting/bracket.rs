@@ -255,6 +255,7 @@ impl<D: Desktop> RestoreHostSource for WindowsBracketHost<'_, D> {
             target: Arc::clone(&self.target),
             previous: Arc::clone(&self.previous),
             observe_input: self.observer.restore_observation(),
+            registered_at_ms: self.desk.now(),
             remembered: false,
             attempted: false,
         })
@@ -266,6 +267,7 @@ struct WindowsRestoreHost<D: Desktop> {
     target: Arc<D::Window>,
     previous: Arc<D::Window>,
     observe_input: RestoreObservation,
+    registered_at_ms: u64,
     remembered: bool,
     attempted: bool,
 }
@@ -310,6 +312,15 @@ impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
             || !self.desk.current(&self.previous)
             || !self.desk.safe_integrity(&self.previous)
             || !self.desk.is_foreground(&self.target)
+        {
+            return false;
+        }
+        // A caller without the exact front time still must prove quiet since
+        // acquiring restore custody, before it could have fronted the target.
+        let since = check.quiet_since_ms().unwrap_or(self.registered_at_ms);
+        let snapshot = (self.observe_input)();
+        if snapshot.is_none_or(|snapshot| snapshot.coverage_start_ms > since)
+            || crate::dispatch::hardware_input_since(snapshot, since)
             || !check.permit()
         {
             return false;

@@ -24,6 +24,50 @@ const ORIGINAL: u32 = 1;
 const TARGET: u32 = 2;
 const SIBLING: u32 = 3;
 
+#[test]
+fn windows_restore_rechecks_person_input_at_the_focus_write() {
+    struct QuietSinceFront;
+    impl RestoreWriteCheck for QuietSinceFront {
+        fn permit(&mut self) -> bool {
+            true
+        }
+
+        fn quiet_since_ms(&self) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    let desk = Arc::new(Desk {
+        screen: Mutex::new(Screen {
+            front: Some(TARGET),
+            ..Screen::default()
+        }),
+        start: crate::fronting_clock::now(),
+    });
+    let observed = Arc::new(AtomicUsize::new(0));
+    let events = Arc::clone(&observed);
+    let mut host = WindowsRestoreHost {
+        desk: Arc::clone(&desk),
+        target: Arc::new(TARGET),
+        previous: Arc::new(ORIGINAL),
+        observe_input: Box::new(move || {
+            Some(HardwareInputSnapshot {
+                coverage_start_ms: 0,
+                last_input_ms: (events.load(Ordering::Acquire) != 0).then_some(6),
+            })
+        }),
+        registered_at_ms: 4,
+        remembered: true,
+        attempted: false,
+    };
+    assert_eq!(host.hardware_input_snapshot().unwrap().last_input_ms, None);
+    observed.store(1, Ordering::Release);
+    assert!(!host.request_front_while(desk.pid(&ORIGINAL), &mut QuietSinceFront));
+    let screen = desk.screen.lock().unwrap();
+    assert_eq!(screen.front, Some(TARGET));
+    assert!(screen.writes.is_empty());
+}
+
 struct Screen {
     front: Option<u32>,
     desktop_safe: bool,

@@ -58,7 +58,19 @@ fn start_shortcut(
     create_and_resume(
         end,
         || permit.begin() && may_start() && !permit.stopped(),
-        || suspended_process(&fresh.final_path).map_err(launch_error),
+        |check| {
+            suspended_process(&fresh.final_path, || {
+                check().map_err(|_| std::io::ErrorKind::Interrupted.into())
+            })
+            .map_err(|error| {
+                if error.raw_os_error().is_none() && error.kind() == std::io::ErrorKind::Interrupted
+                {
+                    OpenAppError::TimedOut
+                } else {
+                    launch_error(error)
+                }
+            })
+        },
         |child| {
             if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
             {
@@ -76,7 +88,7 @@ fn start_shortcut(
 fn create_and_resume<C, P>(
     end: Instant,
     permit: impl Fn() -> bool,
-    create: impl FnOnce() -> Result<C, OpenAppError>,
+    create: impl FnOnce(&dyn Fn() -> Result<(), OpenAppError>) -> Result<C, OpenAppError>,
     verify: impl FnOnce(&C) -> Result<(), OpenAppError>,
     resume: impl FnOnce(C) -> Result<P, OpenAppError>,
 ) -> Result<P, OpenAppError> {
@@ -87,7 +99,7 @@ fn create_and_resume<C, P>(
         Ok(())
     };
     check()?;
-    let child = create()?;
+    let child = create(&check)?;
     verify(&child)?;
     // Drop the exact suspended child if consent, the desktop or the call's
     // budget changed while Windows verified the image mapping.
@@ -317,7 +329,8 @@ mod tests {
             let result = create_and_resume(
                 Instant::now() + Duration::from_secs(10),
                 || !stopped.get(),
-                || {
+                |check| {
+                    check()?;
                     created.set(created.get() + 1);
                     Ok(Child(&dropped))
                 },

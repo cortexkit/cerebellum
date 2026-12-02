@@ -655,6 +655,10 @@ impl RestoreCell {
             host: host.as_mut(),
             _target: self.target_pid,
             write_deadline,
+            #[cfg(windows)]
+            quiet_since_ms: front_instant_ms,
+            #[cfg(windows)]
+            stopped: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
@@ -895,6 +899,10 @@ impl RestoreCell {
                 host: host.as_mut(),
                 _target: self.target_pid,
                 write_deadline: None,
+                #[cfg(windows)]
+                quiet_since_ms: since,
+                #[cfg(windows)]
+                stopped: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
@@ -1125,12 +1133,20 @@ struct RestoreDecisionHost<'a> {
     /// The owner's first restore request's deadline, when it has one. The
     /// late watch has none.
     write_deadline: Option<restore_preparation::WriteDeadline>,
+    #[cfg(windows)]
+    quiet_since_ms: u64,
+    #[cfg(windows)]
+    stopped: Option<&'a dyn Fn() -> bool>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: &'a probe_timing::ProbeTiming,
 }
 
 impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> {
     type Tap = ();
+
+    fn require_quiet_restore(&self) -> bool {
+        cfg!(windows)
+    }
 
     fn restore_wait_left_ms(&mut self) -> Option<u64> {
         self.write_deadline
@@ -1172,6 +1188,10 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            #[cfg(windows)]
+            quiet_since_ms: self.quiet_since_ms,
+            #[cfg(windows)]
+            stopped: self.stopped,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1189,6 +1209,10 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front_fallback(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            #[cfg(windows)]
+            quiet_since_ms: self.quiet_since_ms,
+            #[cfg(windows)]
+            stopped: self.stopped,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {

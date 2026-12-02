@@ -806,6 +806,8 @@ mod tests {
                     .clone()
                     .unwrap_or_default(),
                 complete: true,
+                #[cfg(windows)]
+                windows_uncertain: None,
             }
         }
 

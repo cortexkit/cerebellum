@@ -343,6 +343,8 @@ mod computer {
                     installed("Chess", "com.apple.Chess"),
                 ],
                 complete: true,
+                #[cfg(windows)]
+                windows_uncertain: None,
             }
         }
 
