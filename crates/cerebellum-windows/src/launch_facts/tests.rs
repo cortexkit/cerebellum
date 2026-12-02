@@ -130,6 +130,7 @@ fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
             let worker = scope.spawn(move || {
                 suspended_process_inner(
                     &path,
+                    CREATE_BREAKAWAY_FROM_JOB,
                     || {
                         if stopped.load(Ordering::Acquire) {
                             Err(io::ErrorKind::Interrupted.into())
@@ -162,6 +163,17 @@ fn suspended_child_keeps_the_loaded_image_and_stays_out_of_jobs() {
 #[ignore = "requires a runner job that permits breakaway, or a test process outside a job"]
 fn suspended_child_proves_positive_breakaway_and_loaded_image() {
     suspended_child(true);
+}
+
+#[test]
+fn suspended_child_drop_terminates_the_exact_process() {
+    let path = crate::windows_system_directory().unwrap().join("where.exe");
+    let image = lock_image_file(&path).expect("lock read-only system image");
+    // This case does not request breakaway: hosted runners can prohibit it.
+    // It still exercises the same creation path and suspended guard.
+    let suspended = suspended_process_inner(&image.final_path().unwrap(), 0, || Ok(()), || {})
+        .expect("start a suspended child within the runner's constraints");
+    assert_suspended_child_exits_on_drop(suspended);
 }
 
 fn suspended_child(require_success: bool) {
@@ -240,11 +252,21 @@ fn suspended_child(require_success: bool) {
     assert!(process_parents()
         .unwrap()
         .contains(&(child.pid(), std::process::id())));
+    assert_suspended_child_exits_on_drop(suspended);
+    assert_eq!(current.lifetime_ticks().unwrap().1, None);
+}
+
+fn assert_suspended_child_exits_on_drop(suspended: SuspendedProcess) {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
     // Keep a second handle to the same process, not a lookup by PID, so the
     // wait observes the exact child that the suspended guard should terminate.
-    use std::os::windows::io::AsHandle;
-    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-    let retained = child.as_handle().try_clone_to_owned().unwrap();
+    let retained = suspended
+        .process()
+        .as_handle()
+        .try_clone_to_owned()
+        .unwrap();
     assert_eq!(
         unsafe { WaitForSingleObject(retained.as_raw_handle(), 0) },
         WAIT_TIMEOUT
@@ -263,5 +285,4 @@ fn suspended_child(require_success: bool) {
         code, 1,
         "suspended child did not exit via the guard's termination"
     );
-    assert_eq!(current.lifetime_ticks().unwrap().1, None);
 }

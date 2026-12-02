@@ -74,11 +74,12 @@ pub fn suspended_process(
     image: &Path,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SuspendedProcess> {
-    suspended_process_inner(image, admit, || {})
+    suspended_process_inner(image, CREATE_BREAKAWAY_FROM_JOB, admit, || {})
 }
 
 fn suspended_process_inner(
     image: &Path,
+    additional_flags: u32,
     admit: impl FnOnce() -> io::Result<()>,
     before_lock: impl FnOnce(),
 ) -> io::Result<SuspendedProcess> {
@@ -107,7 +108,7 @@ fn suspended_process_inner(
                 null(),
                 null(),
                 0,
-                CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
+                CREATE_SUSPENDED | additional_flags,
                 null(),
                 directory.as_ptr(),
                 &startup,

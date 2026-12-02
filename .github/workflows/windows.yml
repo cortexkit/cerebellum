@@ -102,9 +102,9 @@ jobs:
 
       - name: Observe the suspended desktop child exiting after guard drop
         run: |
-          $case = 'launch_facts::tests::suspended_child_proves_positive_breakaway_and_loaded_image'
+          $case = 'launch_facts::tests::suspended_child_drop_terminates_the_exact_process'
           $log = Join-Path $env:RUNNER_TEMP 'desktop-launch.log'
-          ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @('--locked', '-p', 'cerebellum-windows', '--lib', $case) | Tee-Object $log
+          cargo test --locked -p cerebellum-windows --lib $case -- --exact --format=pretty | Tee-Object $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-Content -LiteralPath $log) -cnotcontains "test $case ... ok") {
             throw "Missing executed Windows desktop launch case: $case"
