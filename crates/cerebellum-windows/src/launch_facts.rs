@@ -43,6 +43,7 @@ use windows_sys::Win32::{
 pub struct SuspendedProcess {
     process: Option<RetainedProcessHandle>,
     thread: OwnedHandle,
+    on_cleanup: fn(bool),
 }
 
 impl SuspendedProcess {
@@ -64,24 +65,34 @@ impl Drop for SuspendedProcess {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
             // The only handle this cleanup can use came from our own CreateProcessW.
-            unsafe { TerminateProcess(process.raw_handle(), 1) };
+            // A successful termination request alone does not establish exit.
+            const EXIT_WAIT_MS: u32 = 1_000;
+            let exited = unsafe {
+                TerminateProcess(process.raw_handle(), 1);
+                WaitForSingleObject(process.raw_handle(), EXIT_WAIT_MS) == WAIT_OBJECT_0
+            };
+            (self.on_cleanup)(exited);
         }
     }
 }
 
-/// Prepare the child, then run caller admission under the shared spawn lock.
+/// Run caller preparation before locking, then its final in-memory admission
+/// immediately before CreateProcessW under the shared spawn lock.
 pub fn suspended_process(
     image: &Path,
+    prepare: impl FnOnce() -> io::Result<()>,
     admit: impl FnOnce() -> io::Result<()>,
+    on_cleanup: fn(bool),
 ) -> io::Result<SuspendedProcess> {
-    suspended_process_inner(image, CREATE_BREAKAWAY_FROM_JOB, admit, || {})
+    suspended_process_inner(image, CREATE_BREAKAWAY_FROM_JOB, prepare, admit, on_cleanup)
 }
 
 fn suspended_process_inner(
     image: &Path,
     additional_flags: u32,
+    prepare: impl FnOnce() -> io::Result<()>,
     admit: impl FnOnce() -> io::Result<()>,
-    before_lock: impl FnOnce(),
+    on_cleanup: fn(bool),
 ) -> io::Result<SuspendedProcess> {
     if !image.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -98,7 +109,7 @@ fn suspended_process_inner(
     let mut result = PROCESS_INFORMATION::default();
     // A null command line passes only argv[0]. The current user's environment
     // is inherited, but neither handles nor job membership are requested.
-    before_lock();
+    prepare()?;
     crate::spawn::with_spawn_lock(|| {
         admit()?;
         let created = unsafe {
@@ -123,6 +134,7 @@ fn suspended_process_inner(
             OwnedHandle::from_raw_handle(result.hProcess)
         })),
         thread: unsafe { OwnedHandle::from_raw_handle(result.hThread) },
+        on_cleanup,
     })
 }
 

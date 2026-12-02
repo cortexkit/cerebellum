@@ -14,11 +14,23 @@ use cerebellum_windows::{
     suspended_process, window_identity_facts, ImageMappingReading, RetainedProcessHandle,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const ELEVATION_REQUIRED: i32 = 740;
 const HRESULT_ELEVATION_REQUIRED: i32 = 0x8007_02e4_u32 as i32;
 const POLL: Duration = Duration::from_millis(40);
+static UNCONFIRMED_SUSPENDED_EXITS: AtomicU64 = AtomicU64::new(0);
+
+fn record_suspended_exit(exited: bool) {
+    if !exited {
+        UNCONFIRMED_SUSPENDED_EXITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn unconfirmed_suspended_exits() -> u64 {
+    UNCONFIRMED_SUSPENDED_EXITS.load(Ordering::Relaxed)
+}
 
 fn launch_error(error: std::io::Error) -> OpenAppError {
     match error.raw_os_error() {
@@ -55,13 +67,23 @@ fn start_shortcut(
     permit: &WindowsMutation,
 ) -> Result<RetainedProcessHandle, OpenAppError> {
     let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
+    let within_budget = || Instant::now() < end && !permit.stopped();
+    let prepare = || within_budget() && permit.prepare() && may_start() && within_budget();
+    let stopped = || std::io::Error::from(std::io::ErrorKind::Interrupted);
     create_and_resume(
-        end,
-        || permit.begin() && may_start() && !permit.stopped(),
-        |check| {
-            suspended_process(&fresh.final_path, || {
-                check().map_err(|_| std::io::ErrorKind::Interrupted.into())
-            })
+        || {
+            suspended_process(
+                &fresh.final_path,
+                || prepare().then_some(()).ok_or_else(stopped),
+                // The lock serializes process creation, not consent storage.
+                // Only sample the desktop and cheap stop/deadline state here.
+                || {
+                    (within_budget() && is_default_desktop() && within_budget())
+                        .then_some(())
+                        .ok_or_else(stopped)
+                },
+                record_suspended_exit,
+            )
             .map_err(|error| {
                 if error.raw_os_error().is_none() && error.kind() == std::io::ErrorKind::Interrupted
                 {
@@ -81,30 +103,29 @@ fn start_shortcut(
             }
             Ok(())
         },
+        || prepare() && Instant::now() < end && permit.claim(),
         |child| child.resume().map_err(launch_error),
+        || permit.confirm(),
     )
 }
 
 fn create_and_resume<C, P>(
-    end: Instant,
-    permit: impl Fn() -> bool,
-    create: impl FnOnce(&dyn Fn() -> Result<(), OpenAppError>) -> Result<C, OpenAppError>,
+    create: impl FnOnce() -> Result<C, OpenAppError>,
     verify: impl FnOnce(&C) -> Result<(), OpenAppError>,
+    claim_resume: impl FnOnce() -> bool,
     resume: impl FnOnce(C) -> Result<P, OpenAppError>,
+    confirm: impl FnOnce(),
 ) -> Result<P, OpenAppError> {
-    let check = || {
-        if Instant::now() >= end || !permit() || Instant::now() >= end {
-            return Err(OpenAppError::TimedOut);
-        }
-        Ok(())
-    };
-    check()?;
-    let child = create(&check)?;
+    let child = create()?;
     verify(&child)?;
     // Drop the exact suspended child if consent, the desktop or the call's
     // budget changed while Windows verified the image mapping.
-    check()?;
-    resume(child)
+    if !claim_resume() {
+        return Err(OpenAppError::TimedOut);
+    }
+    let resumed = resume(child)?;
+    confirm();
+    Ok(resumed)
 }
 
 pub(in crate::platform::windows) fn open(
@@ -327,10 +348,10 @@ mod tests {
             let dropped = Cell::new(0);
             let resumed = Cell::new(0);
             let result = create_and_resume(
-                Instant::now() + Duration::from_secs(10),
-                || !stopped.get(),
-                |check| {
-                    check()?;
+                || {
+                    if stopped.get() {
+                        return Err(OpenAppError::TimedOut);
+                    }
                     created.set(created.get() + 1);
                     Ok(Child(&dropped))
                 },
@@ -338,10 +359,12 @@ mod tests {
                     stopped.set(true);
                     Ok(())
                 },
+                || !stopped.get(),
                 |_| {
                     resumed.set(resumed.get() + 1);
                     Ok(())
                 },
+                || panic!("stopped launch was marked as confirmed"),
             );
             assert_eq!(resumed.get(), 0, "stopped launch called resume");
             assert!(result.is_err());
@@ -369,5 +392,35 @@ mod tests {
             program: "fixture.exe".into(),
         };
         assert_eq!(dispatch(&classic, || Ok(42)), Ok(42));
+    }
+
+    #[test]
+    fn windows_launch_marks_only_a_successful_resume() {
+        use std::cell::Cell;
+
+        for succeeds in [false, true] {
+            let confirmed = Cell::new(false);
+            let result = create_and_resume(
+                || Ok(()),
+                |_| Ok(()),
+                || true,
+                |()| {
+                    assert!(!confirmed.get(), "resume is not yet confirmed");
+                    succeeds.then_some(()).ok_or(OpenAppError::Failed)
+                },
+                || confirmed.set(true),
+            );
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(confirmed.get(), succeeds);
+        }
+    }
+
+    #[test]
+    fn windows_launch_health_counts_unconfirmed_child_exits() {
+        let before = unconfirmed_suspended_exits();
+        record_suspended_exit(true);
+        assert_eq!(unconfirmed_suspended_exits(), before);
+        record_suspended_exit(false);
+        assert_eq!(unconfirmed_suspended_exits(), before + 1);
     }
 }

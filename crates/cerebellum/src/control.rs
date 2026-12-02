@@ -676,6 +676,11 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "last_problem": Value::Null,
         });
         metrics.insert("hardwareInputObserver".to_string(), observer);
+        #[cfg(windows)]
+        metrics.insert(
+            "windowsDesktopUnconfirmedSuspendedExits".to_string(),
+            json!(cerebellum_computer::platform::windows::launch::unconfirmed_suspended_exits()),
+        );
         let (count, oldest_since_ms) = crate::terminal_arbiter::unsettled_release_fronting_locks();
         metrics.insert(
             "frontingLockHeldForUnsettledRelease".to_string(),

@@ -185,6 +185,25 @@ impl MutationGate for BadgeGate {
     fn stopped(&self) -> bool {
         self.call.stopped()
     }
+
+    #[cfg(windows)]
+    fn prepare_windows_mutation(&self) -> bool {
+        self.call.prepare_windows_mutation()
+    }
+
+    #[cfg(windows)]
+    fn claim_windows_submission(&self) -> bool {
+        if self.watch.as_ref().is_some_and(BadgeWatch::ended) {
+            self.ended.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.call.claim_windows_submission()
+    }
+
+    #[cfg(windows)]
+    fn confirm_windows_submission(&self) {
+        self.call.confirm_windows_submission();
+    }
 }
 
 /// The refusal for an action on an application the person used since this
@@ -964,8 +983,34 @@ where
         action: &str,
         role: &str,
     ) -> Result<DispatchCommitmentToken, IntentRefused> {
+        self.intent_with_identity(self.identity.clone(), grant, element_id, action, role)
+    }
+
+    fn native_action_intent(
+        &mut self,
+        grant: &ProcessGrant,
+        element_id: &str,
+        action: &str,
+        role: &str,
+    ) -> Result<DispatchCommitmentToken, IntentRefused> {
+        self.intent_with_identity(
+            native_action_intent_identity(self.identity.clone()),
+            grant,
+            element_id,
+            action,
+            role,
+        )
+    }
+
+    fn intent_with_identity(
+        &mut self,
+        identity: JournalIdentity,
+        grant: &ProcessGrant,
+        element_id: &str,
+        action: &str,
+        role: &str,
+    ) -> Result<DispatchCommitmentToken, IntentRefused> {
         let descriptor = descriptor(self.capability);
-        let identity = self.identity.clone();
         let handle = self
             .audit
             .with_audit(|audit| audit.reserve(identity, descriptor.clone()))
@@ -1041,6 +1086,20 @@ where
             Ok(())
         }
     }
+}
+
+fn native_action_intent_identity(identity: JournalIdentity) -> JournalIdentity {
+    #[cfg(windows)]
+    {
+        // The journal still records the intent before UI Automation. Only
+        // the later submission claim says the provider may have received it.
+        JournalIdentity {
+            witness: cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            ..identity
+        }
+    }
+    #[cfg(not(windows))]
+    identity
 }
 
 /// Why an element action's intent was not committed.
@@ -1227,7 +1286,7 @@ where
         }
         return imaged_window_changed_reply();
     }
-    let token = match journal.intent(grant, element_id, action, role) {
+    let token = match journal.native_action_intent(grant, element_id, action, role) {
         Ok(token) => token,
         Err(refused) => return refused.reply(),
     };
@@ -1240,10 +1299,10 @@ where
     #[cfg(windows)]
     let dispatch = || {
         if action == "AXShowMenu" {
-            if !journal.windows_mutation.begin() {
-                return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
-            }
-            return source.show_menu(handle);
+            return journal.windows_mutation.submit(
+                ElementActionError::PlatformRefused("dispatch_stopped"),
+                || source.show_menu(handle),
+            );
         }
         let point =
             imaged_window.map(
@@ -1451,7 +1510,7 @@ where
             }
         }
     };
-    let token = match journal.intent(grant, element_id, action, role) {
+    let token = match journal.native_action_intent(grant, element_id, action, role) {
         Ok(token) => token,
         Err(refused) => return refused.reply(),
     };
@@ -3413,6 +3472,22 @@ fn same_application_steps(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    #[test]
+    fn element_intent_keeps_the_call_witness_off_windows() {
+        let mut identity = cerebellum_computer::audit::journal_identity(
+            "principal",
+            "conversation",
+            "project",
+            cerebellum_core::identity::SessionKind::Primary,
+        );
+        identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
+        let shared = identity.witness.clone();
+        super::native_action_intent_identity(identity)
+            .witness
+            .mark_committed();
+        assert!(shared.committed());
+    }
     #[cfg(windows)]
     #[test]
     fn windows_value_write_stopped_before_submission_reports_write_refused() {

@@ -324,16 +324,25 @@ impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
         // the front request. If that time is unavailable, use the earlier
         // time we saved the previous window. A watcher that restores after
         // the call has replied supplies the front request time directly.
-        if check
-            .quiet_since_ms()
-            .or(self.read_registered_at_ms)
-            .is_some_and(|since| {
-                let snapshot = (self.observe_input)();
-                snapshot.is_none_or(|snapshot| snapshot.coverage_start_ms > since)
-                    || crate::dispatch::hardware_input_since(snapshot, since)
-            })
-            || !check.permit()
-        {
+        if let Some(since) = check.quiet_since_ms().or(self.read_registered_at_ms) {
+            use crate::platform::RestoreInputRefusal;
+            let snapshot = (self.observe_input)();
+            let refusal = if snapshot
+                .and_then(|sample| sample.last_input_ms)
+                .is_some_and(|last| last >= since)
+            {
+                Some(RestoreInputRefusal::Person)
+            } else if snapshot.is_none_or(|sample| sample.coverage_start_ms > since) {
+                Some(RestoreInputRefusal::Coverage)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                check.input_refused(refusal);
+                return false;
+            }
+        }
+        if !check.permit() {
             return false;
         }
         self.attempted = true;

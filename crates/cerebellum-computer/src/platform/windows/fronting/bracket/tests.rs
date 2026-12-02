@@ -26,7 +26,10 @@ const SIBLING: u32 = 3;
 
 #[test]
 fn windows_restore_rechecks_person_input_at_the_focus_write() {
-    struct QuietSinceFront;
+    use crate::platform::RestoreInputRefusal;
+
+    #[derive(Default)]
+    struct QuietSinceFront(Option<RestoreInputRefusal>);
     impl RestoreWriteCheck for QuietSinceFront {
         fn permit(&mut self) -> bool {
             true
@@ -34,6 +37,10 @@ fn windows_restore_rechecks_person_input_at_the_focus_write() {
 
         fn quiet_since_ms(&self) -> Option<u64> {
             Some(5)
+        }
+
+        fn input_refused(&mut self, reason: RestoreInputRefusal) {
+            self.0 = Some(reason);
         }
     }
 
@@ -70,10 +77,12 @@ fn windows_restore_rechecks_person_input_at_the_focus_write() {
     );
     host.read_registered_at_ms = None;
     assert!(!host.windows_read_requires_quiet_restore());
+    let mut check = QuietSinceFront::default();
     assert!(
-        !host.request_front_while(previous, &mut QuietSinceFront),
+        !host.request_front_while(previous, &mut check),
         "detached restore"
     );
+    assert!(matches!(check.0, Some(RestoreInputRefusal::Person)));
     assert!(desk.screen.lock().unwrap().writes.is_empty());
     assert!(
         host.request_front(previous),

@@ -6,6 +6,7 @@ mod windows;
 
 pub(super) use inventory::LaunchInventory;
 pub use inventory::{InstalledWindowsEntry, UncertainWindowsEntry};
+pub use windows::unconfirmed_suspended_exits;
 pub(super) use windows::{observe_running, open};
 
 use super::identity::{Principal, IDENTITY_BOUND};

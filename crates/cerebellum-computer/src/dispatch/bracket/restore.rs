@@ -370,6 +370,18 @@ fn untimed_restore_attempt<H: FrontingBracketHost + ?Sized>(
                 requested_at,
                 wait_ms,
             );
+            #[cfg(windows)]
+            if let Some(refusal) = host.restore_write_input_refusal() {
+                use crate::platform::RestoreInputRefusal;
+                return RestoreOutcome {
+                    restore,
+                    person_input_during_fronting: person_input_during_fronting
+                        || refusal == RestoreInputRefusal::Person,
+                    input_coverage_unavailable: refusal == RestoreInputRefusal::Coverage,
+                    finished_at_ms: host.now_ms(),
+                    restore_ms: None,
+                };
+            }
             if !landing_seen && frontmost == Some(previous) && restore == RestoreStatus::Restored {
                 // A request was made before the deadline, but the target
                 // hadn't landed. Only the late watcher can attempt recovery
@@ -609,6 +621,12 @@ pub(super) fn request_restore<H: FrontingBracketHost + ?Sized>(
 ) -> RestoreStatus {
     let previous = request.previous;
     let first_accepted = host.request_front(previous);
+    #[cfg(windows)]
+    if host.restore_write_input_refusal().is_some() {
+        return RestoreStatus::SkippedPerson {
+            now_front: Some(request.target),
+        };
+    }
     if host.restore_deadline_missed() {
         // Refused at its deadline: no second route and no confirmation wait.
         // Terminal cleanup starts the late watch once the owner hands over

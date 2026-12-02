@@ -132,13 +132,17 @@ fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
                     &path,
                     CREATE_BREAKAWAY_FROM_JOB,
                     || {
+                        prepared.send(()).unwrap();
+                        Ok(())
+                    },
+                    || {
                         if stopped.load(Ordering::Acquire) {
                             Err(io::ErrorKind::Interrupted.into())
                         } else {
                             Ok(())
                         }
                     },
-                    || prepared.send(()).unwrap(),
+                    |_| {},
                 )
             });
             prepared_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -155,6 +159,38 @@ fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
 }
 
 #[test]
+fn suspended_creation_does_not_hold_the_spawn_lock_during_preparation() {
+    use std::{sync::mpsc, time::Duration};
+
+    let path = crate::windows_system_directory().unwrap().join("where.exe");
+    let (preparing, preparing_rx) = mpsc::channel();
+    let (locked, locked_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            suspended_process(
+                &path,
+                || {
+                    preparing.send(()).unwrap();
+                    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err(io::ErrorKind::Interrupted.into())
+                },
+                || panic!("a preparation refusal reached locked admission"),
+                |_| {},
+            )
+        });
+        preparing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        crate::spawn::with_spawn_lock(|| {
+            locked.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            matches!(worker.join().unwrap(), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    });
+}
+
+#[test]
 fn suspended_child_keeps_the_loaded_image_and_stays_out_of_jobs() {
     suspended_child(false);
 }
@@ -167,13 +203,28 @@ fn suspended_child_proves_positive_breakaway_and_loaded_image() {
 
 #[test]
 fn suspended_child_drop_terminates_the_exact_process() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CONFIRMED: AtomicBool = AtomicBool::new(false);
+
     let path = crate::windows_system_directory().unwrap().join("where.exe");
     let image = lock_image_file(&path).expect("lock read-only system image");
     // This case does not request breakaway: hosted runners can prohibit it.
     // It still exercises the same creation path and suspended guard.
-    let suspended = suspended_process_inner(&image.final_path().unwrap(), 0, || Ok(()), || {})
-        .expect("start a suspended child within the runner's constraints");
+    let suspended = suspended_process_inner(
+        &image.final_path().unwrap(),
+        0,
+        || Ok(()),
+        || Ok(()),
+        |exited| {
+            CONFIRMED.store(exited, Ordering::Release);
+        },
+    )
+    .expect("start a suspended child within the runner's constraints");
     assert_suspended_child_exits_on_drop(suspended);
+    assert!(
+        CONFIRMED.load(Ordering::Acquire),
+        "drop must confirm the exit itself"
+    );
 }
 
 fn suspended_child(require_success: bool) {
@@ -204,17 +255,20 @@ fn suspended_child(require_success: bool) {
     );
     let path = crate::windows_system_directory().unwrap().join("where.exe");
     let image = lock_image_file(&path).expect("lock read-only system image");
-    let suspended = match suspended_process(&image.final_path().unwrap(), || Ok(())) {
-        Ok(child) => child,
-        Err(error) if !require_success && error.kind() == std::io::ErrorKind::PermissionDenied => {
-            assert!(
-                current.in_job().unwrap(),
-                "breakaway denial is only expected in a job: {error}"
-            );
-            return;
-        }
-        Err(error) => panic!("start a suspended child: {error}"),
-    };
+    let suspended =
+        match suspended_process(&image.final_path().unwrap(), || Ok(()), || Ok(()), |_| {}) {
+            Ok(child) => child,
+            Err(error)
+                if !require_success && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                assert!(
+                    current.in_job().unwrap(),
+                    "breakaway denial is only expected in a job: {error}"
+                );
+                return;
+            }
+            Err(error) => panic!("start a suspended child: {error}"),
+        };
     let child = suspended.process();
     let mut duplicated = null_mut();
     let copied = unsafe {

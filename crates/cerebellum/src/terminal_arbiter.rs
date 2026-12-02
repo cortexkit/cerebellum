@@ -61,6 +61,19 @@ impl DispatchGate {
     }
 
     pub fn begin_mutation(&self) -> bool {
+        self.prepare_mutation() && self.mark_unless_stopped(Self::DISPATCHED)
+    }
+
+    const DISPATCHED: u8 = 1;
+    const STOPPED: u8 = 2;
+    #[cfg(windows)]
+    const WINDOWS_SUBMITTING: u8 = 4;
+    #[cfg(windows)]
+    const POSSIBLY_DISPATCHED: u8 = Self::DISPATCHED | Self::WINDOWS_SUBMITTING;
+    #[cfg(not(windows))]
+    const POSSIBLY_DISPATCHED: u8 = Self::DISPATCHED;
+
+    fn prepare_mutation(&self) -> bool {
         if self
             .1
             .lock()
@@ -71,7 +84,6 @@ impl DispatchGate {
             self.stop();
             return false;
         }
-        use std::sync::atomic::Ordering::SeqCst;
         if self
             .2
             .lock()
@@ -82,24 +94,48 @@ impl DispatchGate {
             self.stop();
             return false;
         }
+        true
+    }
+
+    fn mark_unless_stopped(&self, mark: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut bits = self.0.load(SeqCst);
         loop {
-            if bits & 2 != 0 {
+            if bits & Self::STOPPED != 0 {
                 return false;
             }
-            match self.0.compare_exchange(bits, bits | 1, SeqCst, SeqCst) {
+            match self.0.compare_exchange(bits, bits | mark, SeqCst, SeqCst) {
                 Ok(_) => return true,
                 Err(current) => bits = current,
             }
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn prepare_windows_mutation(&self) -> bool {
+        !self.stopped() && self.prepare_mutation() && !self.stopped()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn claim_windows_submission(&self) -> bool {
+        self.mark_unless_stopped(Self::WINDOWS_SUBMITTING)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn confirm_windows_submission(&self) {
+        self.0
+            .fetch_or(Self::DISPATCHED, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn stopped(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0
+        self.0.load(std::sync::atomic::Ordering::SeqCst) & Self::STOPPED != 0
     }
 
     fn stop(&self) -> bool {
-        self.0.fetch_or(2, std::sync::atomic::Ordering::SeqCst) & 1 != 0
+        self.0
+            .fetch_or(Self::STOPPED, std::sync::atomic::Ordering::SeqCst)
+            & Self::POSSIBLY_DISPATCHED
+            != 0
     }
 }
 
@@ -668,6 +704,8 @@ impl RestoreCell {
             quiet_since_ms,
             #[cfg(windows)]
             stopped: None,
+            #[cfg(windows)]
+            input_refusal: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
@@ -912,6 +950,8 @@ impl RestoreCell {
                 quiet_since_ms: None,
                 #[cfg(windows)]
                 stopped: None,
+                #[cfg(windows)]
+                input_refusal: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
@@ -1139,13 +1179,14 @@ pub(crate) fn stalled_picture_reads() -> (usize, u64) {
 struct RestoreDecisionHost<'a> {
     host: &'a mut dyn RestoreHost,
     _target: u32,
-    /// The owner's first restore request's deadline, when it has one. The
-    /// late watch has none.
+    /// The deadline of the first restore write, when there is one.
     write_deadline: Option<restore_preparation::WriteDeadline>,
     #[cfg(windows)]
     quiet_since_ms: Option<u64>,
     #[cfg(windows)]
     stopped: Option<&'a dyn Fn() -> bool>,
+    #[cfg(windows)]
+    input_refusal: Option<cerebellum_computer::platform::RestoreInputRefusal>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: &'a probe_timing::ProbeTiming,
 }
@@ -1156,6 +1197,13 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     #[cfg(windows)]
     fn require_quiet_restore(&self) -> bool {
         self.quiet_since_ms.is_some()
+    }
+
+    #[cfg(windows)]
+    fn restore_write_input_refusal(
+        &self,
+    ) -> Option<cerebellum_computer::platform::RestoreInputRefusal> {
+        self.input_refusal
     }
 
     fn restore_wait_left_ms(&mut self) -> Option<u64> {
@@ -1196,12 +1244,18 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
         frontmost
     }
     fn request_front(&mut self, pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            self.input_refusal = None;
+        }
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
             #[cfg(windows)]
             quiet_since_ms: self.quiet_since_ms,
             #[cfg(windows)]
             stopped: self.stopped,
+            #[cfg(windows)]
+            input_refusal: &mut self.input_refusal,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1223,6 +1277,8 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
             quiet_since_ms: self.quiet_since_ms,
             #[cfg(windows)]
             stopped: self.stopped,
+            #[cfg(windows)]
+            input_refusal: &mut self.input_refusal,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1493,7 +1549,9 @@ impl TerminalArbiter {
         use crate::cingulate_client::wire::{Execution, ExecutionReason};
         let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         let dispatched = self.state.lock().unwrap().possibly_dispatched
-            || self.gate.0.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0;
+            || self.gate.0.load(std::sync::atomic::Ordering::SeqCst)
+                & DispatchGate::POSSIBLY_DISPATCHED
+                != 0;
         let outcome = body["outcome"].as_str().unwrap_or_default();
         if outcome == "consent_pending" && !dispatched {
             // A grant can authorize classification before the action needs a
@@ -1561,6 +1619,11 @@ impl TerminalArbiter {
     #[cfg(test)]
     pub(crate) fn finalize_reply_for_test(&self) {
         self.state.lock().unwrap().reply_finalized = true;
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn chosen_reply_for_windows_test(&self) -> Frame {
+        self.state.lock().unwrap().chosen.clone().unwrap()
     }
 
     pub fn set_step(&self, step: CallStep) {
@@ -2381,6 +2444,40 @@ mod arbiter_egress_tests {
     fn body(terminal: &TerminalArbiter) -> Value {
         serde_json::from_slice(&terminal.state.lock().unwrap().chosen.as_ref().unwrap().body)
             .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dispatch_distinguishes_preparation_claim_and_confirmation() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for (claim, confirm) in [(false, false), (true, false), (true, true)] {
+            let terminal = TerminalArbiter::new(request());
+            let gate = &terminal.gate;
+            let marked = || gate.0.load(SeqCst) & DispatchGate::DISPATCHED != 0;
+            assert!(gate.prepare_windows_mutation());
+            assert!(!marked(), "consent preparation is not a native effect");
+            if claim {
+                assert!(gate.claim_windows_submission());
+                assert!(!marked(), "an unconfirmed submission is not a known effect");
+            }
+            if confirm {
+                gate.confirm_windows_submission();
+            }
+            assert_eq!(marked(), confirm);
+            assert!(terminal.stop(TerminalCause::Deadline));
+            let result = body(&terminal);
+            assert_eq!(result["detail"]["dispatched"], claim);
+            assert_eq!(
+                result["outcome"],
+                if claim {
+                    "dispatch_outcome_unknown"
+                } else {
+                    "action_deadline_exceeded"
+                }
+            );
+            assert!(!gate.claim_windows_submission());
+        }
     }
 
     #[test]

@@ -45,6 +45,27 @@ impl MutationGate for ArbiterGate {
             .as_ref()
             .is_some_and(|terminal| terminal.gate.stopped())
     }
+
+    #[cfg(windows)]
+    fn prepare_windows_mutation(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|terminal| terminal.gate.prepare_windows_mutation())
+    }
+
+    #[cfg(windows)]
+    fn claim_windows_submission(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|terminal| terminal.gate.claim_windows_submission())
+    }
+
+    #[cfg(windows)]
+    fn confirm_windows_submission(&self) {
+        if let Some(terminal) = &self.0 {
+            terminal.gate.confirm_windows_submission();
+        }
+    }
 }
 
 struct Entry {

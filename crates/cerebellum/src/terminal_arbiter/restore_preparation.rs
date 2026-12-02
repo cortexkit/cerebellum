@@ -75,6 +75,8 @@ pub(super) struct NativeWriteCheck<'a> {
     pub(super) quiet_since_ms: Option<u64>,
     #[cfg(windows)]
     pub(super) stopped: Option<&'a dyn Fn() -> bool>,
+    #[cfg(windows)]
+    pub(super) input_refusal: &'a mut Option<cerebellum_computer::platform::RestoreInputRefusal>,
 }
 
 impl RestoreWriteCheck for NativeWriteCheck<'_> {
@@ -89,6 +91,11 @@ impl RestoreWriteCheck for NativeWriteCheck<'_> {
     #[cfg(windows)]
     fn quiet_since_ms(&self) -> Option<u64> {
         self.quiet_since_ms
+    }
+
+    #[cfg(windows)]
+    fn input_refused(&mut self, reason: cerebellum_computer::platform::RestoreInputRefusal) {
+        *self.input_refusal = Some(reason);
     }
 
     fn identity_read(&mut self, started: Instant, finished: Instant) {

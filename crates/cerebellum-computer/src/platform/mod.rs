@@ -2005,7 +2005,16 @@ pub trait RestoreWriteCheck {
     fn quiet_since_ms(&self) -> Option<u64> {
         None
     }
+    #[cfg(windows)]
+    fn input_refused(&mut self, _reason: RestoreInputRefusal) {}
     fn identity_read(&mut self, _started: std::time::Instant, _finished: std::time::Instant) {}
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RestoreInputRefusal {
+    Person,
+    Coverage,
 }
 
 impl<F: FnMut() -> bool> RestoreWriteCheck for F {

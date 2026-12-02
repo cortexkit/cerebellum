@@ -395,6 +395,7 @@ impl WindowsAppStateSource {
                 &cerebellum_windows::UiaElementRef,
                 &ElementKey,
                 &dyn Fn() -> ReadResult<()>,
+                &dyn Fn() -> ReadResult<()>,
             ) -> ReadResult<()>
             + Send
             + 'static,
@@ -423,9 +424,17 @@ impl WindowsAppStateSource {
             // Once submitted, a successful provider method can destroy the
             // element, its window, or the whole process. That is not stale
             // input, so leave observation to a separate read.
-            action(&scope, &found, &element.key, &|| {
-                worker_submission.begin(end, &permit)
-            })
+            let result = action(
+                &scope,
+                &found,
+                &element.key,
+                &|| actions::Submission::prepare(end, &permit),
+                &|| worker_submission.claim(end, &permit),
+            );
+            if result.is_ok() {
+                permit.confirm();
+            }
+            result
         });
         submission.finish(result)
     }
@@ -670,8 +679,8 @@ impl AppStateSource for WindowsAppStateSource {
         point: Option<WindowsPointPress>,
         permit: WindowsMutation,
     ) -> Result<(), ElementActionError> {
-        Self::mutate_element(element, permit, move |ui, found, key, submit| {
-            ui.press(found, key, point, submit)
+        Self::mutate_element(element, permit, move |ui, found, key, prepare, submit| {
+            ui.press(found, key, point, prepare, submit)
         })
     }
 
@@ -686,8 +695,8 @@ impl AppStateSource for WindowsAppStateSource {
             return Err(ElementActionError::Unsupported);
         }
         let text = text.to_owned();
-        Self::mutate_element(element, permit, move |ui, _, key, submit| {
-            ui.set_value(key, &text, submit)
+        Self::mutate_element(element, permit, move |ui, _, key, prepare, submit| {
+            ui.set_value(key, &text, prepare, submit)
         })
     }
 

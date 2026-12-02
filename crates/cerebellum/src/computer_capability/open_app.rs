@@ -208,11 +208,12 @@ where
             let rung = ContainmentRung::GlobalNone;
             let descriptor =
                 ComputerPlaneDescriptor::new(capability, rung, ObservationState::HumanUnobserved);
-            let reservation = match audit.reserve(context.identity, descriptor) {
-                Ok(reservation) => reservation,
-                Err(_) => return read_audit_unavailable_reply(),
-            };
-            // Windows claims dispatch only at the native create boundary.
+            let reservation =
+                match audit.reserve(launch_intent_identity(context.identity), descriptor) {
+                    Ok(reservation) => reservation,
+                    Err(_) => return read_audit_unavailable_reply(),
+                };
+            // Windows claims submission only at the native resume boundary.
             // On other platforms the launch request itself marks dispatch.
             #[cfg(windows)]
             let stopped = work.stopped();
@@ -277,10 +278,13 @@ where
                     // any replacement instead of claiming it was already running.
                     return if let Some(url) = url {
                         #[cfg(windows)]
-                        if !permit.begin() {
-                            return Err(OpenAppError::TimedOut);
-                        }
-                        source.open_running_app_url(&launching, &process, &url, bounds)
+                        let result = permit.submit(OpenAppError::TimedOut, || {
+                            source.open_running_app_url(&launching, &process, &url, bounds)
+                        });
+                        #[cfg(not(windows))]
+                        let result =
+                            source.open_running_app_url(&launching, &process, &url, bounds);
+                        result
                     } else {
                         source.opened_running_app(&launching, &process)
                     };
@@ -291,10 +295,12 @@ where
                 launch_started.store(true, Ordering::Release);
                 if let Some(url) = url {
                     #[cfg(windows)]
-                    if !permit.begin() {
-                        return Err(OpenAppError::TimedOut);
-                    }
-                    source.open_app_url(&launching, &url, bounds)
+                    let result = permit.submit(OpenAppError::TimedOut, || {
+                        source.open_app_url(&launching, &url, bounds)
+                    });
+                    #[cfg(not(windows))]
+                    let result = source.open_app_url(&launching, &url, bounds);
+                    result
                 } else {
                     #[cfg(windows)]
                     {
@@ -472,6 +478,26 @@ where
         reply
     }
 }
+
+fn launch_intent_identity(
+    identity: cerebellum_core::journal::JournalIdentity,
+) -> cerebellum_core::journal::JournalIdentity {
+    #[cfg(windows)]
+    {
+        // Keep the durable intent, but only the native resume claim can say
+        // this call may have launched anything. Waiting on the spawn lock
+        // after a write-ahead commit is not a launch.
+        cerebellum_core::journal::JournalIdentity {
+            witness: cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            ..identity
+        }
+    }
+    #[cfg(not(windows))]
+    identity
+}
+
+#[cfg(test)]
+mod intent_tests;
 
 fn native_windows_app(_app: &InstalledApp) -> bool {
     #[cfg(windows)]

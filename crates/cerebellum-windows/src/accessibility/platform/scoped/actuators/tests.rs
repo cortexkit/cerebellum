@@ -148,17 +148,25 @@ fn exercise_owned_controls() {
         assert_ne!(left, right);
         // This control exposes Invoke; requesting Toggle must not fall back to it.
         assert!(uia
-            .toggle_at(window, &right, |_| Ok::<_, Failure>(()))
+            .toggle_at(window, &right, |_| Ok::<_, Failure>(()), || Ok(()))
             .is_err());
         assert_eq!(PRESSED.load(Ordering::Acquire), 0);
-        uia.invoke_at(window, &right, |found| check_target(found, second))?;
+        uia.invoke_at(
+            window,
+            &right,
+            |found| check_target(found, second),
+            || Ok(()),
+        )?;
         while PRESSED.load(Ordering::Acquire) == 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(PRESSED.load(Ordering::Acquire), 2);
-        uia.toggle_at(window, &id(checkbox)?, |found| {
-            check_target(found, checkbox)
-        })?;
+        uia.toggle_at(
+            window,
+            &id(checkbox)?,
+            |found| check_target(found, checkbox),
+            || Ok(()),
+        )?;
         let mut checked = 0;
         // SAFETY: BM_GETCHECK takes no input pointers; checked is writable and
         // the test retains the checkbox HWND until this callback returns.
@@ -177,10 +185,16 @@ fn exercise_owned_controls() {
             0
         );
         assert_eq!(checked, 1);
-        uia.set_value_at(window, &id(edit)?, "after λ", |found, read_only| {
-            assert!(!read_only);
-            check_target(found, edit)
-        })?;
+        uia.set_value_at(
+            window,
+            &id(edit)?,
+            "after λ",
+            |found, read_only| {
+                assert!(!read_only);
+                check_target(found, edit)
+            },
+            || Ok(()),
+        )?;
         assert_eq!(
             uia.current_value(&uia.at_window(edit)?)?.as_deref(),
             Some("after λ")

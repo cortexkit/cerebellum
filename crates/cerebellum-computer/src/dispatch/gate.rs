@@ -25,6 +25,22 @@ pub trait MutationGate: Send + Sync {
     /// Whether the call has been stopped. Used between the posts of one
     /// sequence, where the sequence's own release recovery must still run.
     fn stopped(&self) -> bool;
+
+    /// Validate grants and start consent execution without marking dispatch.
+    #[cfg(windows)]
+    fn prepare_windows_mutation(&self) -> bool {
+        !self.stopped()
+    }
+
+    /// Claim a native submission against terminal stop, without confirming it.
+    #[cfg(windows)]
+    fn claim_windows_submission(&self) -> bool {
+        !self.stopped()
+    }
+
+    /// Record confirmation after the native call succeeds, even after stop.
+    #[cfg(windows)]
+    fn confirm_windows_submission(&self) {}
 }
 
 /// A gate that is never stopped: for callers with no terminal decision of

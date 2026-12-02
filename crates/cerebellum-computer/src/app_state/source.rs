@@ -493,8 +493,28 @@ impl WindowsMutation {
         std::time::Instant::now() >= self.end || (self.cancelled)() || self.gate.stopped()
     }
 
-    pub fn begin(&self) -> bool {
-        !self.stopped() && self.gate.begin_mutation() && !self.stopped()
+    pub fn prepare(&self) -> bool {
+        !self.stopped() && self.gate.prepare_windows_mutation() && !self.stopped()
+    }
+
+    pub fn claim(&self) -> bool {
+        !self.stopped() && self.gate.claim_windows_submission()
+    }
+
+    pub fn confirm(&self) {
+        self.gate.confirm_windows_submission();
+    }
+
+    /// For an adapter with no per-operation native submission callback.
+    pub fn submit<T, E>(&self, stopped: E, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        if !self.prepare() || !self.claim() {
+            return Err(stopped);
+        }
+        let result = action();
+        if result.is_ok() {
+            self.confirm();
+        }
+        result
     }
 }
 
@@ -520,10 +540,10 @@ pub trait AppStateSource: Send + Sync {
         _point: Option<WindowsPointPress>,
         permit: WindowsMutation,
     ) -> Result<(), ElementActionError> {
-        if !permit.begin() {
-            return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
-        }
-        self.press(element)
+        permit.submit(
+            ElementActionError::PlatformRefused("dispatch_stopped"),
+            || self.press(element),
+        )
     }
 
     #[cfg(windows)]
@@ -534,10 +554,10 @@ pub trait AppStateSource: Send + Sync {
         text: &str,
         permit: WindowsMutation,
     ) -> Result<(), ElementActionError> {
-        if !permit.begin() {
-            return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
-        }
-        self.write_text(element, attribute, text)
+        permit.submit(
+            ElementActionError::PlatformRefused("dispatch_stopped"),
+            || self.write_text(element, attribute, text),
+        )
     }
 
     /// Check whether this element can be acted on without touching a password,
@@ -938,10 +958,7 @@ pub trait AppStateSource: Send + Sync {
         bounds: OpenAppBounds,
         permit: WindowsMutation,
     ) -> Result<OpenedApp, OpenAppError> {
-        if !permit.begin() {
-            return Err(OpenAppError::TimedOut);
-        }
-        self.open_app(app, bounds)
+        permit.submit(OpenAppError::TimedOut, || self.open_app(app, bounds))
     }
 }
 

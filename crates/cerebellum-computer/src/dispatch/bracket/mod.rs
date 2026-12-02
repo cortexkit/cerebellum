@@ -230,6 +230,12 @@ pub trait FrontingBracketHost {
     fn require_quiet_restore(&self) -> bool {
         false
     }
+
+    /// Evidence found only at the last native write check, after preparation.
+    #[cfg(windows)]
+    fn restore_write_input_refusal(&self) -> Option<crate::platform::RestoreInputRefusal> {
+        None
+    }
     /// The action's confirmation wait ended. Later observations belong only
     /// to cleanup and must not turn the refused action into a confirmed front.
     fn front_attempt_finished(&mut self) {}

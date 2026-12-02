@@ -237,23 +237,31 @@ impl<'a> UiWindow<'a> {
         element: &UiaElementRef,
         key: &ElementKey,
         point: Option<WindowsPointPress>,
+        prepare: &dyn Fn() -> ReadResult<()>,
         submit: &dyn Fn() -> ReadResult<()>,
     ) -> ReadResult<()> {
         let pattern =
             PressPattern::first(self.uia.patterns(element)?).ok_or(ReadError::Unsupported)?;
-        pattern.run(self.uia, self.window.content(), &key.runtime_id, |found| {
-            self.before_mutation(found, key)?;
-            if let Some(point) = point {
-                self.confirm_point(key, point)?;
-            }
-            submit()
-        })
+        pattern.run(
+            self.uia,
+            self.window.content(),
+            &key.runtime_id,
+            |found| {
+                self.before_mutation(found, key)?;
+                if let Some(point) = point {
+                    self.confirm_point(key, point)?;
+                }
+                prepare()
+            },
+            submit,
+        )
     }
 
     pub fn set_value(
         &self,
         key: &ElementKey,
         text: &str,
+        prepare: &dyn Fn() -> ReadResult<()>,
         submit: &dyn Fn() -> ReadResult<()>,
     ) -> ReadResult<()> {
         self.uia.set_value_at(
@@ -265,8 +273,9 @@ impl<'a> UiWindow<'a> {
                 if read_only {
                     return Err(ReadError::Unsupported);
                 }
-                submit()
+                prepare()
             },
+            submit,
         )
     }
 

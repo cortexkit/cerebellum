@@ -66,7 +66,8 @@ fn request_stop(stop: &AtomicU8, reason: u8) {
 mod windows_restore_tests {
     use super::*;
     use crate::computer::dispatch::{self, HardwareInputSnapshot, LateWatch, RestoreStatus};
-    use crate::computer::platform::RestoreWriteCheck;
+    use crate::computer::platform::{RestoreInputRefusal, RestoreWriteCheck};
+    use cerebellum_computer::fronting_clock::{advance, FakeClock};
 
     struct Host<'a> {
         now: u64,
@@ -74,6 +75,8 @@ mod windows_restore_tests {
         fronted_read: bool,
         snapshot: HardwareInputSnapshot,
         stop_in_preparation: Option<&'a AtomicU8>,
+        advance_in_preparation: Option<Duration>,
+        input_at_write: Option<RestoreInputRefusal>,
         writes: usize,
     }
 
@@ -99,6 +102,14 @@ mod windows_restore_tests {
         fn request_front_while(&mut self, pid: u32, check: &mut dyn RestoreWriteCheck) -> bool {
             if let Some(stop) = self.stop_in_preparation.take() {
                 request_stop(stop, 1);
+            }
+            if let Some(elapsed) = self.advance_in_preparation.take() {
+                assert!(advance(elapsed));
+                self.now += elapsed.as_millis() as u64;
+            }
+            if let Some(reason) = self.input_at_write.take() {
+                check.input_refused(reason);
+                return false;
             }
             check.permit() && self.request_front(pid)
         }
@@ -130,6 +141,8 @@ mod windows_restore_tests {
                         fronted_read,
                         writes: 0,
                         stop_in_preparation: None,
+                        advance_in_preparation: None,
+                        input_at_write: None,
                         snapshot: HardwareInputSnapshot {
                             coverage_start_ms: 0,
                             last_input_ms: Some(6),
@@ -160,6 +173,8 @@ mod windows_restore_tests {
             fronted_read: false,
             writes: 0,
             stop_in_preparation: Some(&stop),
+            advance_in_preparation: None,
+            input_at_write: None,
             snapshot: HardwareInputSnapshot {
                 coverage_start_ms: 0,
                 last_input_ms: None,
@@ -171,6 +186,7 @@ mod windows_restore_tests {
             write_deadline: None,
             quiet_since_ms: Some(5),
             stopped: Some(&stopped),
+            input_refusal: None,
         };
         let _ = dispatch::watch_late_activation_ending(
             &mut adapter,
@@ -186,6 +202,85 @@ mod windows_restore_tests {
         assert!(stopped());
         assert_eq!(host.writes, 0);
         assert_eq!(host.front, 2);
+    }
+
+    #[test]
+    fn windows_late_restore_rechecks_expiry_at_the_focus_write() {
+        FakeClock::frozen().run(|| {
+            for watch in [
+                LateWatch::FirstAttempt,
+                LateWatch::WholeWindow {
+                    already_restored: false,
+                },
+            ] {
+                let mut host = quiet_host();
+                host.advance_in_preparation = Some(Duration::from_millis(100));
+                let deadline = late_write_deadline(&mut host, 5, 50);
+                let mut adapter = RestoreDecisionHost {
+                    host: &mut host,
+                    _target: 2,
+                    write_deadline: Some(deadline),
+                    quiet_since_ms: Some(5),
+                    stopped: None,
+                    input_refusal: None,
+                };
+                let end = dispatch::watch_late_activation_ending(
+                    &mut adapter,
+                    1,
+                    2,
+                    5,
+                    50,
+                    watch,
+                    &|| false,
+                );
+                assert!(matches!(end.restore, RestoreStatus::Failed { .. }));
+                assert_eq!(host.writes, 0, "{watch:?}");
+                assert_eq!(host.front, 2);
+            }
+        });
+    }
+
+    #[test]
+    fn windows_restore_reports_input_refused_at_the_focus_write() {
+        for (refusal, person) in [
+            (RestoreInputRefusal::Person, true),
+            (RestoreInputRefusal::Coverage, false),
+        ] {
+            let mut host = quiet_host();
+            host.input_at_write = Some(refusal);
+            let mut adapter = RestoreDecisionHost {
+                host: &mut host,
+                _target: 2,
+                write_deadline: None,
+                quiet_since_ms: Some(5),
+                stopped: None,
+                input_refusal: None,
+            };
+            let outcome = dispatch::restore_after_front_attempt(&mut adapter, 1, 2, 5, 50, true);
+            assert_eq!(
+                outcome.restore,
+                RestoreStatus::SkippedPerson { now_front: Some(2) }
+            );
+            assert_eq!(outcome.person_input_during_fronting, person);
+            assert_eq!(outcome.input_coverage_unavailable, !person);
+            assert_eq!(host.writes, 0);
+        }
+    }
+
+    fn quiet_host() -> Host<'static> {
+        Host {
+            now: 10,
+            front: 2,
+            fronted_read: false,
+            snapshot: HardwareInputSnapshot {
+                coverage_start_ms: 0,
+                last_input_ms: None,
+            },
+            stop_in_preparation: None,
+            advance_in_preparation: None,
+            input_at_write: None,
+            writes: 0,
+        }
     }
 }
 
@@ -310,6 +405,20 @@ pub(super) fn note_landing(target: u32, latency: u64) {
     LANDINGS.lock().unwrap().push((target, latency));
 }
 
+#[cfg(windows)]
+fn late_write_deadline(
+    host: &mut dyn RestoreHost,
+    since: u64,
+    watch_ms: u64,
+) -> restore_preparation::WriteDeadline {
+    let started = fronting_now();
+    let left = since.saturating_add(watch_ms).saturating_sub(host.now_ms());
+    // The host rounds its clock down to milliseconds. Do not extend the
+    // watch by the fraction lost when translating to an absolute deadline.
+    let end = started + Duration::from_millis(left.saturating_sub(1));
+    restore_preparation::WriteDeadline::new(end, None, started, None)
+}
+
 pub(super) fn start(
     cell: &Arc<RestoreCell>,
     request: crate::egress::RequestId,
@@ -380,14 +489,25 @@ pub(super) fn start(
         let stopped = || stop.load(Ordering::Acquire) != 0;
         #[cfg(windows)]
         let route_close_no_longer_permits_restore = || stop.load(Ordering::Acquire) != 2;
+        #[cfg(windows)]
+        let write_deadline = Some(late_write_deadline(
+            host.as_mut(),
+            since,
+            budgets::LATE_ACTIVATION_WATCH_MS,
+        ));
         let mut adapter = RestoreDecisionHost {
             host: host.as_mut(),
             _target: target,
+            #[cfg(windows)]
+            write_deadline,
+            #[cfg(not(windows))]
             write_deadline: None,
             #[cfg(windows)]
             quiet_since_ms: Some(since),
             #[cfg(windows)]
             stopped: Some(&stopped),
+            #[cfg(windows)]
+            input_refusal: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
@@ -402,6 +522,8 @@ pub(super) fn start(
         );
         let (mut restore, latency, input) =
             (ended.restore, ended.first_landing_ms, ended.person_input);
+        #[cfg(windows)]
+        let mut input = input;
         let mut coverage_lost = ended.coverage_lost;
         // Route close ends the task too, but first puts back a target that
         // has already landed if observation still proves no person input.
@@ -427,6 +549,10 @@ pub(super) fn start(
             );
             restore = last.restore;
             coverage_lost = last.coverage_lost;
+            #[cfg(windows)]
+            {
+                input |= last.person_input;
+            }
         }
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         probe_timing.watch_finished(restore);
