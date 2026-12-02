@@ -53,16 +53,16 @@ path = "src/lib.rs"
 cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 base64 = "0.22"
-cortexkit-bus-naming = "=0.5.3"
-cortexkit-bus-client = "=0.3.0"
-cortexkit-bus-nats = "=0.5.9"
+cortexkit-bus-naming = "=0.5.12"
+cortexkit-bus-client = "=0.4.0"
+cortexkit-bus-nats = "=0.5.10"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
 cortexkit-paths = "=0.1.2"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
 subc-protocol = { workspace = true }
-subc-client-rs = "=0.41.0"
+subc-client-rs = "=0.46.0"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
@@ -77,8 +77,8 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.11"
-cortexkit-role-tool-display = "=0.1.8"
+cortexkit-role-tool-provider = "=0.15.25"
+cortexkit-role-tool-display = "=0.1.16"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -111,9 +111,9 @@ cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.12"
-cortexkit-role-tool-provider = { version = "=0.15.11", features = ["test-vectors"] }
-cortexkit-role-tool-display = { version = "=0.1.8", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.29"
+cortexkit-role-tool-provider = { version = "=0.15.25", features = ["test-vectors"] }
+cortexkit-role-tool-display = { version = "=0.1.16", features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The in-process daemon the live tests boot moved out of subc-core when the
 # publishable daemon package was split off; the harness follows the code.

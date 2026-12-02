@@ -230,6 +230,7 @@ impl HealthState {
             status,
             detail,
             metrics: Some(metrics),
+            summary: None,
         }
     }
 
@@ -654,6 +655,7 @@ mod detached_worker_tests {
             status,
             metrics: Some(metrics),
             detail,
+            summary: None,
         } = state.report()
         else {
             panic!("health report")

@@ -2990,6 +2990,8 @@ async fn send_hello(
         launch_nonce: launch_nonce::for_hello().map_err(|error| {
             ModuleError::Message(format!("cannot read the launch nonce: {error}"))
         })?,
+        module_capabilities: None,
+        resume_token: None,
     })
     .map_err(ModuleError::Json)?;
     body["manifest"] = compose_hello_manifest(
@@ -4431,6 +4433,8 @@ pub async fn send_hello_for_test(
             MODULE_CONTROL_OP_HEALTH_CHECK.to_string(),
         ]),
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     })
     .map_err(ModuleError::Json)?;
     body["manifest"] =
@@ -4460,6 +4464,8 @@ pub async fn send_hello_with_browser_plane_pins_for_test(
             MODULE_CONTROL_OP_HEALTH_CHECK.to_string(),
         ]),
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     })
     .map_err(ModuleError::Json)?;
     let mut browser_manifest = manifest::serialize_with_browser_plane_pins(

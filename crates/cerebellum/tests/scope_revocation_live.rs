@@ -230,6 +230,8 @@ impl Owner {
             protocol_ver: PROTOCOL_VERSION,
             control_ops: Some(vec!["route.bind".into(), "health.check".into()]),
             launch_nonce: Some(nonce.into()),
+            module_capabilities: None,
+            resume_token: None,
         };
         let frame = Frame::build(
             FrameType::Hello,

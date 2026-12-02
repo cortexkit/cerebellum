@@ -250,6 +250,8 @@ mod daemon {
                 protocol_ver: PROTOCOL_VERSION,
                 control_ops: None,
                 launch_nonce: Some("fixture-nonce".into()),
+                module_capabilities: None,
+                resume_token: None,
             };
             let mut hello = serde_json::to_value(hello).unwrap();
             // Optional release evidence must not prevent registration of a

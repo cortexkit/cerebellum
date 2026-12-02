@@ -32,6 +32,7 @@ pub(super) async fn launch_and_close(
         subc_capabilities: vec![CONFIG_GATE_CAPABILITY.into()],
         storage: None,
         machine_id: None,
+        resume_token: None,
     };
     write(stream, FrameType::HelloAck, CONTROL, hello_corr, &ack).await?;
     deliver_browser_settings(stream, chrome).await?;

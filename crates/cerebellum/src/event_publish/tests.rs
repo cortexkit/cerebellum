@@ -397,6 +397,7 @@ fn read_bus_health(
         status: HealthStatus::Ok,
         detail: None,
         metrics: None,
+        summary: None,
     };
     annotate(&mut report);
     let ModuleControlResponse::HealthCheck { status, detail, .. } = report else {

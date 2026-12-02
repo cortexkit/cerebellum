@@ -118,6 +118,7 @@ fn hello_ack_config_gate_capability_advertises_managed_settings() {
             .collect(),
         storage: None,
         machine_id: None,
+        resume_token: None,
     };
     assert_eq!(
         missing_daemon_features(&ack, true),

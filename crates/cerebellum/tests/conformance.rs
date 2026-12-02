@@ -72,10 +72,13 @@ async fn hello_body_matches_wire_v2_contract() {
             MODULE_CONTROL_OP_HEALTH_CHECK.to_string(),
         ]),
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     };
 
     // The HELLO body must serialize to valid JSON with the required fields.
     let body: Value = serde_json::to_value(&hello).unwrap();
+    assert_field_set(&body, &["manifest", "protocol_ver", "control_ops"]);
     assert_eq!(body["protocol_ver"], 2);
     assert_eq!(body["manifest"]["protocol_ver"], 2);
     assert_eq!(body["manifest"]["module_id"], MODULE_ID);
@@ -319,7 +322,9 @@ async fn health_check_returns_insulated_report() {
     let response = rx.recv().await.expect("a response frame");
     assert_eq!(response.header.ty, FrameType::Response);
     assert_eq!(response.header.corr, 42);
-    let body: ModuleControlResponse = serde_json::from_slice(&response.body).unwrap();
+    let wire_body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert!(wire_body.get("summary").is_none());
+    let body: ModuleControlResponse = serde_json::from_value(wire_body).unwrap();
     match body {
         ModuleControlResponse::HealthCheck {
             status, metrics, ..
