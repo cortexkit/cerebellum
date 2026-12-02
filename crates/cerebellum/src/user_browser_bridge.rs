@@ -287,6 +287,9 @@ impl ConnectionGauges {
     /// `userBrowserDisconnects`, `userBrowserDisconnectedAtMs` and
     /// `userBrowserLastDisconnectReason` to a health metrics object. The two
     /// times and the reason are `null` until the first connection or end.
+    /// On Linux and Windows, `userBrowserVerificationTimeouts` counts expired
+    /// verification deadlines, not teardown or current stalls. The permit
+    /// gauges count checks through result handoff or cleanup, not OS threads.
     pub(crate) fn insert_into(&self, metrics: &mut serde_json::Map<String, Value>) {
         let time = |at: &AtomicU64| match at.load(Ordering::Relaxed) {
             0 => Value::Null,

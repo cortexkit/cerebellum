@@ -199,7 +199,7 @@ fn parse_tracer_pid(status: &[u8]) -> io::Result<u32> {
         .ok_or_else(|| invalid("invalid tracer PID"))
 }
 
-/// A task's ID, start ticks and `TracerPid` from its procfs records.
+/// A task's ID, start ticks and `TracerPid` from separate procfs snapshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessThread {
     pub tid: u32,
@@ -207,13 +207,17 @@ pub struct ProcessThread {
     pub tracer_pid: u32,
 }
 
-/// Read stat and status for each thread, including the leader. A task may exit
-/// before both records can be read; in that case no reading is returned for it.
+/// Read stat and status for each thread, including the leader. An exited
+/// non-leader may disappear before both records can be read and is then omitted.
 pub fn read_process_threads(pid: u32) -> io::Result<Vec<ProcessThread>> {
-    read_tasks(Path::new(&format!("/proc/{pid}/task")))
+    read_tasks(pid, Path::new(&format!("/proc/{pid}/task")), read_task)
 }
 
-fn read_tasks(task_dir: &Path) -> io::Result<Vec<ProcessThread>> {
+fn read_tasks(
+    pid: u32,
+    task_dir: &Path,
+    mut read_task: impl FnMut(u32, &Path) -> io::Result<ProcessThread>,
+) -> io::Result<Vec<ProcessThread>> {
     let mut threads = Vec::new();
     for entry in fs::read_dir(task_dir)? {
         let entry = entry?;
@@ -224,7 +228,11 @@ fn read_tasks(task_dir: &Path) -> io::Result<Vec<ProcessThread>> {
             .ok_or_else(|| invalid("invalid task ID"))?;
         match read_task(tid, &entry.path()) {
             Ok(thread) => threads.push(thread),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            // Procfs can find the task file and still lose the task before a read.
+            Err(error)
+                if tid != pid
+                    && (error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH)) => {}
             Err(error) => return Err(error),
         }
     }
@@ -300,7 +308,7 @@ mod tests {
                 )?;
                 fs::write(entry.join("status"), status)?;
             }
-            let mut observed = read_tasks(&task)?;
+            let mut observed = read_tasks(321, &task, read_task)?;
             observed.sort_by_key(|thread| thread.tid);
             Ok::<_, io::Error>(observed)
         })();
@@ -319,6 +327,53 @@ mod tests {
                     tracer_pid: 42
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn task_readings_skip_a_nonleader_that_exits_with_esrch() {
+        let task = PathBuf::from(format!("/tmp/cerebellum-task-exit-{}", std::process::id()));
+        fs::create_dir(&task).unwrap();
+        let fixture = (|| {
+            for tid in [321, 322, 323] {
+                fs::create_dir(task.join(tid.to_string()))?;
+            }
+            let read_with_error = |failed_tid, errno| {
+                read_tasks(321, &task, |tid, _| {
+                    if tid == failed_tid {
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
+                    Ok(ProcessThread {
+                        tid,
+                        start_ticks: 98765,
+                        tracer_pid: 0,
+                    })
+                })
+            };
+            Ok::<_, io::Error>((
+                read_with_error(323, libc::ESRCH),
+                read_with_error(321, libc::ESRCH),
+                read_with_error(321, libc::ENOENT),
+                read_with_error(323, libc::EACCES),
+            ))
+        })();
+        fs::remove_dir_all(&task).unwrap();
+        let (nonleader_exited, leader_exited, leader_missing, nonleader_denied) = fixture.unwrap();
+        let mut tids: Vec<_> = nonleader_exited
+            .unwrap()
+            .iter()
+            .map(|thread| thread.tid)
+            .collect();
+        tids.sort_unstable();
+        assert_eq!(tids, [321, 322]);
+        assert_eq!(leader_exited.unwrap_err().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            leader_missing.unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            nonleader_denied.unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
         );
     }
 

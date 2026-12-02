@@ -1,93 +1,121 @@
 use super::{Reason, Rejection};
 use crate::user_browser_bridge::ConnectionGauges;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", windows))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 use tokio::time::{sleep_until, Instant};
 
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 const VERIFICATION_SLOTS: usize = 4;
-const VERIFICATION_THREADS: usize = 4;
-const ABANDONED_THREADS: usize = 8;
+const ORDINARY_CHECKS: usize = 4;
+const ABANDONED_CHECKS: usize = 8;
 
 // Every peer reaching a worker has the daemon's OS user. A listener rebind
 // must not reset either pool while detached workers still hold permits.
 #[cfg(any(target_os = "linux", windows))]
-static USER_THREADS: OnceLock<Arc<ThreadBudget>> = OnceLock::new();
+static USER_CHECKS: OnceLock<Arc<CheckBudget>> = OnceLock::new();
 
 #[cfg(any(target_os = "linux", windows))]
 pub(in super::super) fn insert_pool_metrics(
     metrics: &mut serde_json::Map<String, serde_json::Value>,
 ) {
-    if let Some(budget) = USER_THREADS.get() {
+    if let Some(budget) = USER_CHECKS.get() {
         budget.insert_metrics(metrics);
     }
 }
 
-struct ThreadBudget {
-    ordinary: Arc<Semaphore>,
-    abandoned: Arc<Semaphore>,
-    stuck_ordinary: AtomicUsize,
+#[derive(Clone, Copy, Default)]
+struct CheckCounts {
+    awaited: usize,
+    detached: usize,
 }
 
-impl ThreadBudget {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            ordinary: Arc::new(Semaphore::new(VERIFICATION_THREADS)),
-            abandoned: Arc::new(Semaphore::new(ABANDONED_THREADS)),
-            stuck_ordinary: AtomicUsize::new(0),
-        })
+impl CheckCounts {
+    #[cfg(any(target_os = "linux", windows, test))]
+    fn abandoned(self) -> usize {
+        self.detached.min(ABANDONED_CHECKS)
+    }
+
+    fn stuck_ordinary(self) -> usize {
+        self.detached.saturating_sub(ABANDONED_CHECKS)
+    }
+
+    fn ordinary(self) -> usize {
+        // The reserve belongs to detached checks as a group. When one ends,
+        // another can take its place without retaining an ordinary slot.
+        self.awaited + self.stuck_ordinary()
+    }
+}
+
+#[derive(Default)]
+struct CheckBudget(Mutex<CheckCounts>);
+
+impl CheckBudget {
+    fn try_acquire(self: &Arc<Self>) -> Option<Arc<CheckPermit>> {
+        let mut counts = self.0.lock().unwrap();
+        if counts.ordinary() >= ORDINARY_CHECKS {
+            return None;
+        }
+        counts.awaited += 1;
+        Some(Arc::new(CheckPermit {
+            budget: self.clone(),
+            detached: AtomicBool::new(false),
+        }))
     }
 
     #[cfg(any(target_os = "linux", windows))]
     fn insert_metrics(&self, metrics: &mut serde_json::Map<String, serde_json::Value>) {
-        let abandoned = ABANDONED_THREADS - self.abandoned.available_permits();
+        let counts = *self.0.lock().unwrap();
+        let abandoned = counts.abandoned();
+        // Keep the existing field names; they report check permits, not threads.
         metrics.insert(
             "userBrowserVerificationAbandonedThreads".into(),
             abandoned.into(),
         );
         metrics.insert(
             "userBrowserVerificationAbandonedPoolFull".into(),
-            (abandoned == ABANDONED_THREADS).into(),
+            (abandoned == ABANDONED_CHECKS).into(),
         );
         metrics.insert(
             "userBrowserVerificationStuckOrdinaryThreads".into(),
-            self.stuck_ordinary.load(Ordering::Relaxed).into(),
+            counts.stuck_ordinary().into(),
         );
     }
 }
 
-struct ThreadSlot {
-    budget: Arc<ThreadBudget>,
-    state: Mutex<SlotState>,
+struct CheckPermit {
+    budget: Arc<CheckBudget>,
+    detached: AtomicBool,
 }
 
-struct SlotState {
-    permit: OwnedSemaphorePermit,
-    stuck_ordinary: bool,
-}
-
-impl ThreadSlot {
-    fn mark_timed_out(&self) {
-        let mut state = self.state.lock().unwrap();
-        if let Ok(abandoned) = self.budget.abandoned.clone().try_acquire_owned() {
-            // Acquire the replacement first: there must never be an interval
-            // when the live verifier owns neither permit.
-            state.permit = abandoned;
+impl Drop for CheckPermit {
+    fn drop(&mut self) {
+        let mut counts = self.budget.0.lock().unwrap();
+        if *self.detached.get_mut() {
+            counts.detached -= 1;
         } else {
-            self.budget.stuck_ordinary.fetch_add(1, Ordering::Relaxed);
-            state.stuck_ordinary = true;
+            counts.awaited -= 1;
         }
     }
 }
 
-impl Drop for ThreadSlot {
+struct CheckWaiter {
+    permit: Arc<CheckPermit>,
+    received: bool,
+}
+
+impl Drop for CheckWaiter {
     fn drop(&mut self) {
-        if self.state.get_mut().unwrap().stuck_ordinary {
-            self.budget.stuck_ordinary.fetch_sub(1, Ordering::Relaxed);
+        if !self.received {
+            // Both the deadline and listener teardown stop waiting without
+            // cancelling the check. The worker keeps its share of the permit.
+            let mut counts = self.permit.budget.0.lock().unwrap();
+            self.permit.detached.store(true, Ordering::Relaxed);
+            counts.awaited -= 1;
+            counts.detached += 1;
         }
     }
 }
@@ -95,7 +123,7 @@ impl Drop for ThreadSlot {
 #[derive(Clone)]
 pub(in super::super) struct VerificationWorkers {
     waiting: Arc<Semaphore>,
-    threads: Arc<ThreadBudget>,
+    budget: Arc<CheckBudget>,
     gauges: &'static ConnectionGauges,
 }
 
@@ -104,7 +132,7 @@ impl VerificationWorkers {
     pub(super) fn new(gauges: &'static ConnectionGauges) -> Self {
         Self {
             waiting: Arc::new(Semaphore::new(VERIFICATION_SLOTS)),
-            threads: USER_THREADS.get_or_init(ThreadBudget::new).clone(),
+            budget: USER_CHECKS.get_or_init(Arc::default).clone(),
             gauges,
         }
     }
@@ -113,7 +141,7 @@ impl VerificationWorkers {
     pub(super) fn isolated(gauges: &'static ConnectionGauges) -> Self {
         Self {
             waiting: Arc::new(Semaphore::new(VERIFICATION_SLOTS)),
-            threads: ThreadBudget::new(),
+            budget: Arc::default(),
             gauges,
         }
     }
@@ -124,20 +152,8 @@ impl VerificationWorkers {
         check: impl FnOnce() -> Result<T, Reason> + Send + 'static,
     ) -> Result<T, Rejection> {
         let _waiting = self.waiting.try_acquire().map_err(|_| Rejection::Close)?;
-        let permit = self
-            .threads
-            .ordinary
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Rejection::Close)?;
-        let thread = Arc::new(ThreadSlot {
-            budget: self.threads.clone(),
-            state: Mutex::new(SlotState {
-                permit,
-                stuck_ordinary: false,
-            }),
-        });
-        let worker_slot = thread.clone();
+        let permit = self.budget.try_acquire().ok_or(Rejection::Close)?;
+        let worker_permit = permit.clone();
         let (send, receive) = oneshot::channel();
         let deadline = Instant::now() + VERIFICATION_TIMEOUT;
         // Tokio waits for its blocking pool at shutdown. The detached worker
@@ -148,20 +164,24 @@ impl VerificationWorkers {
                 #[cfg(windows)]
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 let outcome = check();
-                // A late decision has no receiver. Drop the evidence before
-                // releasing the hard thread permit in case closing it stalls.
-                let _ = send.send((outcome, worker_slot));
+                // With no receiver, drop the check result before releasing the
+                // check permit in case closing a handle stalls.
+                let _ = send.send((outcome, worker_permit));
             })
             .map_err(|_| Rejection::Refuse(failure))?;
+        let mut waiter = CheckWaiter {
+            permit,
+            received: false,
+        };
         tokio::select! {
             biased;
             _ = sleep_until(deadline) => {
-                thread.mark_timed_out();
                 self.gauges.record_verification_timeout();
                 Err(failure.into())
             },
             verdict = receive => {
-                let (outcome, _thread) = verdict.map_err(|_| Rejection::Refuse(failure))?;
+                waiter.received = true;
+                let (outcome, _permit) = verdict.map_err(|_| Rejection::Refuse(failure))?;
                 outcome.map_err(Into::into)
             },
         }
@@ -201,16 +221,14 @@ mod tests {
                 ));
             }
             assert_eq!(workers.waiting.available_permits(), 4);
-            assert_eq!(workers.threads.ordinary.available_permits(), 4 - overflow);
-            assert_eq!(workers.threads.abandoned.available_permits(), 8 - abandoned);
-            assert_eq!(
-                workers.threads.stuck_ordinary.load(Ordering::Relaxed),
-                overflow
-            );
+            let counts = counts(&workers);
+            assert_eq!(counts.ordinary(), overflow);
+            assert_eq!(counts.abandoned(), abandoned);
+            assert_eq!(counts.stuck_ordinary(), overflow);
             #[cfg(any(target_os = "linux", windows))]
             {
                 let mut metrics = serde_json::Map::new();
-                workers.threads.insert_metrics(&mut metrics);
+                workers.budget.insert_metrics(&mut metrics);
                 assert_eq!(
                     metrics["userBrowserVerificationAbandonedThreads"],
                     abandoned
@@ -237,17 +255,82 @@ mod tests {
             GAUGES.insert_into(&mut metrics);
             assert_eq!(metrics["userBrowserVerificationTimeouts"], 12);
         }
+        // Keep all four overflow checks blocked and let only one of the first
+        // eight checks return. Its place in the reserve should free ordinary capacity.
+        drop(release.remove(0));
+        tokio::time::resume();
+        wait_for_permits(|| counts(&workers).detached == 11).await;
+        assert!(workers.run(Reason::UnsignedPeer, || Ok(())).await.is_ok());
+        assert_eq!(counts(&workers).abandoned(), 8);
+        assert_eq!(counts(&workers).stuck_ordinary(), 3);
+
+        drop(release);
+        wait_for_permits(|| counts(&workers).detached == 0).await;
+        assert_eq!(counts(&workers).ordinary(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_waiter_counts_a_check_until_it_returns() {
+        use std::{future::Future, task::Poll};
+
+        static GAUGES: ConnectionGauges = ConnectionGauges::new();
+        let workers = VerificationWorkers::isolated(&GAUGES);
+        let reserve: Vec<_> = (0..8)
+            .map(|_| {
+                let permit = workers.budget.try_acquire().unwrap();
+                drop(CheckWaiter {
+                    permit: permit.clone(),
+                    received: false,
+                });
+                permit
+            })
+            .collect();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut caller = Box::pin(workers.run(Reason::UnsignedPeer, move || {
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            Ok(())
+        }));
+        // Poll once to start verification without letting Tokio advance to its deadline.
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(caller.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(caller);
+
+        assert_eq!(workers.waiting.available_permits(), 4);
+        assert_eq!(counts(&workers).abandoned(), 8);
+        assert_eq!(counts(&workers).stuck_ordinary(), 1);
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let mut metrics = serde_json::Map::new();
+            GAUGES.insert_into(&mut metrics);
+            workers.budget.insert_metrics(&mut metrics);
+            assert_eq!(metrics["userBrowserVerificationTimeouts"], 0);
+            assert_eq!(metrics["userBrowserVerificationStuckOrdinaryThreads"], 1);
+        }
+
         drop(release);
         tokio::time::resume();
+        wait_for_permits(|| counts(&workers).stuck_ordinary() == 0).await;
+        assert_eq!(counts(&workers).abandoned(), 8);
+        drop(reserve);
+    }
+
+    fn counts(workers: &VerificationWorkers) -> CheckCounts {
+        *workers.budget.0.lock().unwrap()
+    }
+
+    async fn wait_for_permits(ready: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while workers.threads.ordinary.available_permits() != 4
-                || workers.threads.abandoned.available_permits() != 8
-            {
+            while !ready() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .expect("permits should return after the checks unblock");
-        assert_eq!(workers.threads.stuck_ordinary.load(Ordering::Relaxed), 0);
+        .expect("permit counts should change after the checks unblock");
     }
 }
