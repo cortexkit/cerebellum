@@ -386,6 +386,10 @@ pub(crate) fn bus_health_at(gauges: &Gauges, unix_now_ms: u64) -> (HealthStatus,
     read_bus_health(|report| gauges.annotate_health_at(report, Instant::now(), unix_now_ms))
 }
 
+fn failed_open_health_at(gauges: &Gauges, now: Instant) -> (HealthStatus, Option<String>) {
+    read_bus_health(|report| gauges.annotate_health_at(report, now, 0))
+}
+
 fn read_bus_health(
     annotate: impl FnOnce(&mut ModuleControlResponse),
 ) -> (HealthStatus, Option<String>) {
@@ -399,6 +403,45 @@ fn read_bus_health(
         unreachable!("annotating health must preserve the response variant");
     };
     (status, detail)
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failed_open_does_not_degrade_health_after_ten_minutes_idle() {
+    let gauges = Gauges::default();
+    let first = Instant::now();
+    gauges
+        .record_connect(Err::<(), _>(Failure::Unavailable))
+        .unwrap_err();
+
+    assert_eq!(
+        failed_open_health_at(&gauges, first + Duration::from_secs(600)),
+        (HealthStatus::Ok, None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sustained_failed_opens_degrade_health_only_while_recent() {
+    let gauges = Gauges::default();
+    gauges
+        .record_connect(Err::<(), _>(Failure::Unavailable))
+        .unwrap_err();
+    for delay_secs in [30, 31] {
+        tokio::time::advance(Duration::from_secs(delay_secs)).await;
+        gauges
+            .record_connect(Err::<(), _>(Failure::Unavailable))
+            .unwrap_err();
+    }
+    let latest = Instant::now();
+    let degraded = (HealthStatus::Degraded, Some("bus_unreachable".into()));
+    assert_eq!(failed_open_health_at(&gauges, latest), degraded);
+    assert_eq!(
+        failed_open_health_at(&gauges, latest + Duration::from_secs(60)),
+        degraded
+    );
+    assert_eq!(
+        failed_open_health_at(&gauges, latest + Duration::from_secs(120)),
+        (HealthStatus::Ok, None)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -418,6 +461,15 @@ async fn bus_health_tracks_failed_connects_across_the_startup_watch_and_publishe
     assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
 
     tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+
+    publisher.late_result("reserved:broca", "second", "settlement:2", "declined");
+    settle().await;
+    assert_eq!(
+        gauges.failed.load(Relaxed),
+        3,
+        "another publisher open failed"
+    );
     assert_eq!(
         bus_health(&gauges),
         (HealthStatus::Degraded, Some("bus_unreachable".into()))
@@ -425,9 +477,9 @@ async fn bus_health_tracks_failed_connects_across_the_startup_watch_and_publishe
 
     fake.fail_open.store(false, Relaxed);
     fake.fail_publish.store(true, Relaxed);
-    publisher.late_result("reserved:broca", "second", "settlement:2", "declined");
+    publisher.late_result("reserved:broca", "third", "settlement:3", "declined");
     settle().await;
-    assert_eq!(gauges.failed.load(Relaxed), 3, "only the publish failed");
+    assert_eq!(gauges.failed.load(Relaxed), 4, "only the publish failed");
     assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
 }
 

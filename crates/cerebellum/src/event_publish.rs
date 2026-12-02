@@ -120,6 +120,12 @@ pub(crate) trait Connection: Send {
     ) -> BoxFuture<'a, Result<(), Failure>>;
 }
 
+#[derive(Clone, Copy)]
+struct FailedOpenRun {
+    first: Instant,
+    latest: Instant,
+}
+
 /// Health counters reported under the module's health metrics.
 #[derive(Default)]
 pub(crate) struct Gauges {
@@ -130,8 +136,8 @@ pub(crate) struct Gauges {
     failed: AtomicU64,
     /// `busEventsLastFailureReason`: the reason word of the latest failure.
     last_failure: AtomicU8,
-    /// Start of failed opens since the last successful open.
-    failed_open_since: Mutex<Option<Instant>>,
+    /// First and latest failed opens since the last successful open.
+    failed_open_run: Mutex<Option<FailedOpenRun>>,
     live_connections: health::LiveConnections,
     /// `displayRecordsHeld`: display records the store holds right now.
     display_held: AtomicU64,
@@ -155,14 +161,19 @@ pub(crate) fn gauges() -> &'static Arc<Gauges> {
 
 impl Gauges {
     pub(crate) fn record_connect<T, E>(&self, result: Result<T, E>) -> Result<T, E> {
-        let mut since = self
-            .failed_open_since
+        let mut run = self
+            .failed_open_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if result.is_err() {
-            since.get_or_insert_with(Instant::now);
+            let now = Instant::now();
+            run.get_or_insert(FailedOpenRun {
+                first: now,
+                latest: now,
+            })
+            .latest = now;
         } else {
-            *since = None;
+            *run = None;
         }
         result
     }
@@ -190,14 +201,18 @@ impl Gauges {
         now: Instant,
         unix_now_ms: u64,
     ) {
-        let failed_open_since = *self
-            .failed_open_since
+        let failed_open_run = *self
+            .failed_open_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let live_unreachable = self.live_connections.unreachable_at(now, unix_now_ms);
+        // Failed opens must span the threshold, and the latest must still be recent.
+        // A lazy publisher can go idle without another open to clear its failures.
         if live_unreachable
-            || failed_open_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= BUS_UNREACHABLE_AFTER)
+            || failed_open_run.is_some_and(|run| {
+                run.latest.saturating_duration_since(run.first) >= BUS_UNREACHABLE_AFTER
+                    && now.saturating_duration_since(run.latest) <= BUS_UNREACHABLE_AFTER
+            })
         {
             crate::control::degrade_health(report, "bus_unreachable");
         }
