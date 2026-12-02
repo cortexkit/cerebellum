@@ -1,4 +1,21 @@
 use super::*;
+
+#[test]
+fn picture_retry_keeps_first_window_when_sibling_becomes_active() {
+    let initial_window = 100;
+    let active_now = 200;
+    let select = || Ok(active_now);
+    let revalidate = |number| {
+        assert_eq!(number, initial_window);
+        Ok(number)
+    };
+    assert_eq!(
+        retained_or_select(Some(initial_window), revalidate, select).unwrap(),
+        initial_window
+    );
+    let gone = |_| Err(DriverError::Unsupported("first window gone"));
+    assert!(retained_or_select(Some(initial_window), gone, select).is_err());
+}
 use crate::dispatch::{BracketOutcome, CutoffGate, HeartbeatMarker, OBSERVED_DISPATCH_IDLE_MS};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -728,6 +745,7 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
                     &target,
                     Instant::now() + Duration::from_millis(150),
                     &fence,
+                    None,
                 )
                 .ok();
             });

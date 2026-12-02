@@ -427,23 +427,9 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
     let id = read["image"]["image_id"]
         .as_str()
         .unwrap_or_else(|| panic!("{read}"));
-    let (hwnd, frame) = planes
-        .management
-        .app_state_sessions()
-        .image_window_geometry(CONVERSATION, id)
-        .unwrap();
-    assert_eq!(
-        hwnd,
-        required("CK_WINDOWS_CAPTURE_FIXTURE_HWND")
-            .parse::<u32>()
-            .unwrap()
-    );
-    let image = planes
-        .management
-        .app_state_sessions()
-        .resolve_image(CONVERSATION, id)
-        .unwrap();
-    assert!(f64::from(image.width_px) < frame.unwrap()[2]);
+    let sessions = planes.management.app_state_sessions();
+    assert!(sessions.image_window_geometry(CONVERSATION, id).is_none());
+    let image = sessions.resolve_image(CONVERSATION, id).unwrap();
     let oob = wire(
         &planes,
         "press_point",
@@ -457,6 +443,25 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
     let y = required("CK_WINDOWS_S7_IMAGE_BUTTON_Y")
         .parse::<u32>()
         .unwrap();
+    let view_only = wire(&planes, "press_point", json!({"image_id":id,"x":x,"y":y})).await;
+    assert_eq!(
+        view_only["outcome"], "point_in_another_window",
+        "{view_only}"
+    );
+
+    // Exercise the final accessibility hit check without relying on a capture
+    // to authorize actions. The fixture owns the frame and supplies the
+    // expected control's coordinates.
+    let hwnd = required("CK_WINDOWS_CAPTURE_FIXTURE_HWND").parse().unwrap();
+    let bounds = cerebellum_windows::window_state_facts(hwnd).unwrap().bounds;
+    let frame = [
+        f64::from(bounds.left),
+        f64::from(bounds.top),
+        f64::from(bounds.right - bounds.left),
+        f64::from(bounds.bottom - bounds.top),
+    ];
+    assert!(f64::from(image.width_px) < frame[2]);
+    let id = sessions.register_framed_window_image(CONVERSATION, image, hwnd, frame);
     let press = wire(&planes, "press_point", json!({"image_id":id,"x":x,"y":y})).await;
     assert_eq!(press["outcome"], "completed", "{press}");
     assert_value(
@@ -470,6 +475,74 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
         cerebellum_windows::foreground_window_number(),
         Some(foreground)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an owned same-window layout fixture whose Swap control moves the original point hit aside"]
+async fn native_addressed_point_commit_refuses_same_window_layout_change() {
+    use cerebellum_computer::{
+        app_state::source::{WindowsMutation, WindowsPointPress},
+        dispatch::OpenGate,
+    };
+    let (grant, _) = native();
+    cerebellum_windows::set_process_per_monitor_v2();
+    assert!(cerebellum_windows::per_monitor_v2());
+    let mut context = inputs();
+    context.inputs.windows_actuation_review_revision = Some("wait-fixture".into());
+    let planes = rig(&context, Arc::new(NativeFixture(grant.clone())), None);
+    let marker = required("CK_WINDOWS_S7_POINT_COUNT_AUTOMATION_ID");
+    assert_value(&planes, &grant, &marker, "0").await;
+    let source = WindowsAppStateSource::new(windows_identity::blocked);
+    let point = (
+        required("CK_WINDOWS_S7_LAYOUT_DESKTOP_X").parse().unwrap(),
+        required("CK_WINDOWS_S7_LAYOUT_DESKTOP_Y").parse().unwrap(),
+    );
+    let (before, _) = source
+        .element_at_for_target(&grant, point)
+        .unwrap()
+        .unwrap();
+    let window = source.element_window_number(&before).unwrap();
+    let frame = source.window_frame(&grant, window).unwrap();
+    let read = wire(
+        &planes,
+        "read_state",
+        json!({"target":grant.bundle_identity}),
+    )
+    .await;
+    let ids = element_ids(&read, &required("CK_WINDOWS_S7_LAYOUT_SWAP_TITLE"));
+    assert_eq!(ids.len(), 1, "{read}");
+    let swap = wire(&planes, "press_element", json!({"element_id":ids[0]})).await;
+    assert_eq!(swap["outcome"], "completed", "{swap}");
+    let (after, _) = source
+        .element_at_for_target(&grant, point)
+        .unwrap()
+        .unwrap();
+    assert!(!before.same_element(after.as_ref()));
+    assert_eq!(source.element_window_number(&after), Some(window));
+    assert_eq!(source.window_frame(&grant, window), Some(frame));
+    assert!(
+        source.element_facts(&before).is_ok(),
+        "original element still exists"
+    );
+
+    let permit = WindowsMutation::new(
+        std::time::Instant::now() + Duration::from_secs(2),
+        Arc::new(OpenGate),
+        || false,
+    );
+    assert_eq!(
+        source.windows_press(
+            &before,
+            Some(WindowsPointPress {
+                window,
+                frame,
+                point
+            }),
+            permit
+        ),
+        Err(ElementActionError::Gone)
+    );
+    assert_value(&planes, &grant, &marker, "0").await;
 }
 
 #[tokio::test]
@@ -501,9 +574,11 @@ async fn native_addressed_foreground_change_is_reported_without_restore() {
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture and a supervisor that restarts it on the Restart control"]
+#[ignore = "requires the interactive split-token fixture and a supervisor that counts Restart invocations and restarts the fixture"]
 async fn native_addressed_restarted_fixture_refuses_old_ids() {
     let (grant, _) = native();
+    let count = required("CK_WINDOWS_S7_RESTART_COUNT_FILE");
+    assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "0");
     let resolver = Arc::new(RestartingResolver(Mutex::new(grant.clone())));
     let planes = rig(&inputs(), resolver.clone(), None);
     let read = wire(
@@ -514,7 +589,14 @@ async fn native_addressed_restarted_fixture_refuses_old_ids() {
     .await;
     let ids = element_ids(&read, &required("CK_WINDOWS_S7_RESTART_TITLE"));
     assert_eq!(ids.len(), 1, "{read}");
-    let _ = wire(&planes, "press_element", json!({"element_id":ids[0]})).await;
+    let restart = wire(&planes, "press_element", json!({"element_id":ids[0]})).await;
+    assert!(
+        matches!(
+            restart["outcome"].as_str(),
+            Some("completed" | "dispatch_outcome_unknown")
+        ),
+        "{restart}"
+    );
     let end = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(TargetResolution::Resolved(live)) =
@@ -535,6 +617,36 @@ async fn native_addressed_restarted_fixture_refuses_old_ids() {
     }
     let reply = wire(&planes, "press_element", json!({"element_id":ids[0]})).await;
     assert_eq!(reply["outcome"], "stale_element", "{reply}");
+    assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "1");
+}
+
+#[tokio::test]
+#[ignore = "requires an owned closing-dialog fixture that records its invoke count in a surviving edit"]
+async fn native_addressed_closing_dialog_dispatches_once() {
+    let (grant, _) = native();
+    let mut context = inputs();
+    context.inputs.windows_actuation_review_revision = Some("wait-fixture".into());
+    let planes = rig(&context, Arc::new(NativeFixture(grant.clone())), None);
+    let marker = required("CK_WINDOWS_S7_CLOSE_COUNT_AUTOMATION_ID");
+    assert_value(&planes, &grant, &marker, "0").await;
+    let read = wire(
+        &planes,
+        "read_state",
+        json!({"target":grant.bundle_identity}),
+    )
+    .await;
+    let ids = element_ids(&read, &required("CK_WINDOWS_S7_CLOSE_DIALOG_TITLE"));
+    assert_eq!(ids.len(), 1, "{read}");
+    let pressed = wire(&planes, "press_element", json!({"element_id":ids[0]})).await;
+    assert_eq!(pressed["outcome"], "completed", "{pressed}");
+    assert_value(&planes, &grant, &marker, "1").await;
+    let after = wire(
+        &planes,
+        "read_state",
+        json!({"target":grant.bundle_identity}),
+    )
+    .await;
+    assert!(element_ids(&after, &required("CK_WINDOWS_S7_CLOSE_DIALOG_TITLE")).is_empty());
 }
 
 struct RestartingResolver(Mutex<ProcessGrant>);

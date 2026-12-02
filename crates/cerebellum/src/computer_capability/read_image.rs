@@ -386,6 +386,8 @@ fn window_image(captured: SingleWindowCapture, grant: &ProcessGrant) -> WindowIm
             captured.frame.captured_height_px,
         ),
         exact_axes: false,
+        #[cfg(windows)]
+        view_only: false,
         jpeg: captured.frame.jpeg,
     }
 }

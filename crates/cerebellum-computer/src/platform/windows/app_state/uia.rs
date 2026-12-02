@@ -1,8 +1,10 @@
 use super::{
-    actions::PressPattern, contains, current, same_binding, BoundWindow, Element, ElementKey,
-    Fingerprint, ReadError, ReadResult,
+    actions::PressPattern, bound_window, contains, current, element_token, frame, same_binding,
+    BoundWindow, Element, ElementKey, Fingerprint, ReadError, ReadResult,
 };
-use crate::app_state::source::{ElementFacts, ElementHandle, ElementValue, RawElement};
+use crate::app_state::source::{
+    ElementFacts, ElementHandle, ElementValue, RawElement, WindowsPointPress,
+};
 use cerebellum_windows::{
     root_window_number, window_owner, RetainedProcessHandle, ScopedUia, UiaElementRef,
 };
@@ -216,15 +218,44 @@ impl<'a> UiWindow<'a> {
         self.confirm()
     }
 
-    pub fn press(&self, element: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {
+    fn confirm_point(&self, key: &ElementKey, point: WindowsPointPress) -> ReadResult<()> {
+        if point.window != self.window.root.number || point.frame != frame(self.window.state.bounds)
+        {
+            return Err(ReadError::Gone);
+        }
+        let hit = self.hit(point.point)?.ok_or(ReadError::Gone)?;
+        let hit = element_token(&hit)?;
+        let now = bound_window(self.process, self.pid, point.window)?.ok_or(ReadError::Gone)?;
+        if hit.key != *key || hit.proof != now.proof || point.frame != frame(now.state.bounds) {
+            return Err(ReadError::Gone);
+        }
+        Ok(())
+    }
+
+    pub fn press(
+        &self,
+        element: &UiaElementRef,
+        key: &ElementKey,
+        point: Option<WindowsPointPress>,
+        submit: &dyn Fn() -> ReadResult<()>,
+    ) -> ReadResult<()> {
         let pattern =
             PressPattern::first(self.uia.patterns(element)?).ok_or(ReadError::Unsupported)?;
         pattern.run(self.uia, self.window.content(), &key.runtime_id, |found| {
-            self.before_mutation(found, key)
+            self.before_mutation(found, key)?;
+            if let Some(point) = point {
+                self.confirm_point(key, point)?;
+            }
+            submit()
         })
     }
 
-    pub fn set_value(&self, key: &ElementKey, text: &str) -> ReadResult<()> {
+    pub fn set_value(
+        &self,
+        key: &ElementKey,
+        text: &str,
+        submit: &dyn Fn() -> ReadResult<()>,
+    ) -> ReadResult<()> {
         self.uia.set_value_at(
             self.window.content(),
             &key.runtime_id,
@@ -234,7 +265,7 @@ impl<'a> UiWindow<'a> {
                 if read_only {
                     return Err(ReadError::Unsupported);
                 }
-                Ok(())
+                submit()
             },
         )
     }
@@ -276,19 +307,24 @@ impl<'a> UiWindow<'a> {
         {
             return Err(ReadError::Unreadable);
         }
-        let found = match self.uia.focused()? {
-            Some(focused) if self.uia.native_window(&focused)? == Some(hwnd) => focused,
-            _ => self.uia.at_window(hwnd)?,
-        };
+        // The native HWND can remain focused while a provider moves focus
+        // between virtual controls. Its host is not evidence about the actual
+        // recipient or about whether that recipient is protected.
+        let found = self.uia.focused()?.ok_or(ReadError::Unreadable)?;
         if self.uia.native_window(&found)? != Some(hwnd) {
             return Err(ReadError::Unreadable);
         }
         let node = self.node(&found)?;
-        self.find(&node.token.key)?;
+        let unique = self.find(&node.token.key)?;
+        if !self.uia.same(&found, &unique)? {
+            return Err(ReadError::Unreadable);
+        }
         let thread = self.window.proof.content_window_and_thread().1;
+        let actual = self.uia.focused()?.ok_or(ReadError::Unreadable)?;
         let now =
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
-        if now.focus != native
+        if !self.uia.same(&found, &actual)?
+            || now.focus != native
             || !now.active.is_some_and(|active| {
                 active == self.window.root.number || active == self.window.content()
             })

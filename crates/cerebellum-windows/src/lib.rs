@@ -110,6 +110,7 @@ pub use browser_session_facts::{
 pub use capture_facts::{
     capture_support, first_window_jpeg, per_monitor_v2, set_process_per_monitor_v2,
     window_capture_properties, FrameReadError, WindowCaptureProperties, WindowFrameMetadata,
+    WindowFrameTiming,
 };
 #[cfg(windows)]
 pub use devtools_pipe::{

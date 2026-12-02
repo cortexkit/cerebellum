@@ -513,3 +513,62 @@ async fn native_served_background_tree_value_wait_and_running_list() {
     );
     assert_eq!(cerebellum_windows::foreground_window_number(), Some(before));
 }
+
+#[test]
+#[ignore = "requires two owned provider windows; reading the second closes or rehosts the already-read first"]
+fn native_forest_withholds_root_changed_during_second_provider_read() {
+    use cerebellum_computer::app_state::source::ReadBounds;
+    let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    let pid = required("CK_WINDOWS_APP_STATE_FOREST_PID").parse().unwrap();
+    let target = windows_identity::grant_for_pid(pid).expect("signed forest fixture");
+    let retired = required("CK_WINDOWS_APP_STATE_FOREST_RETIRED_ROOT");
+    let stable = required("CK_WINDOWS_APP_STATE_FOREST_STABLE_ROOT");
+    let source = WindowsAppStateSource::new(windows_identity::blocked);
+    let raw = source
+        .read_app_state(&target, ReadBounds::default())
+        .unwrap();
+    assert!(raw.unreadable_subtrees > 0, "{raw:?}");
+    assert!(
+        raw.roots
+            .iter()
+            .any(|root| root.title.as_deref() == Some(stable.as_str())),
+        "{raw:?}"
+    );
+    assert!(
+        !raw.roots
+            .iter()
+            .any(|root| root.title.as_deref() == Some(retired.as_str())),
+        "{raw:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires an active owned provider window with a virtual protected focus under an ordinary native focus HWND"]
+fn native_virtual_focus_is_not_replaced_by_its_native_host() {
+    let read_number = |name| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("missing {name}"))
+            .parse::<u32>()
+            .unwrap()
+    };
+    let pid = read_number("CK_WINDOWS_APP_STATE_VIRTUAL_FOCUS_PID");
+    let hwnd = read_number("CK_WINDOWS_APP_STATE_VIRTUAL_FOCUS_HWND");
+    let target = windows_identity::grant_for_pid(pid).expect("signed focus fixture");
+    let (owner, thread) = cerebellum_windows::window_owner(hwnd).unwrap();
+    assert_eq!(owner, pid);
+    assert_eq!(
+        cerebellum_windows::gui_thread_windows(thread)
+            .unwrap()
+            .focus,
+        Some(hwnd)
+    );
+    let source = WindowsAppStateSource::new(windows_identity::blocked);
+    assert!(source.focused_window(&target).unwrap().is_some());
+    assert!(source.focused_element(&target).ok().flatten().is_none());
+    assert_eq!(
+        cerebellum_windows::gui_thread_windows(thread)
+            .unwrap()
+            .focus,
+        Some(hwnd)
+    );
+}

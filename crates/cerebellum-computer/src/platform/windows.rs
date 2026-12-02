@@ -65,7 +65,21 @@ impl CaptureBackend for WindowsCaptureBackend {
         crate::app_state::image::WindowImageCapture,
         crate::app_state::image::ImageUnavailable,
     > {
-        picture::capture(target, deadline, may_acquire)
+        picture::capture(target, deadline, may_acquire, None)
+    }
+
+    #[cfg(windows)]
+    fn windows_background_picture_attempt(
+        &mut self,
+        target: &ProcessGrant,
+        deadline: std::time::Instant,
+        may_acquire: &crate::capture::AcquisitionFence,
+        retry: &mut Option<picture::PictureTarget>,
+    ) -> Result<
+        crate::app_state::image::WindowImageCapture,
+        crate::app_state::image::ImageUnavailable,
+    > {
+        picture::capture(target, deadline, may_acquire, Some(retry))
     }
 
     fn platform_support(&self) -> Result<(), BackendError> {
@@ -799,6 +813,8 @@ pub struct WindowsPlatformDriver {
     scroll_guard: Option<GlobalScrollGuard>,
     #[cfg(windows)]
     pointer_window: Option<u32>,
+    #[cfg(windows)]
+    picture_retry: Option<picture::PictureTarget>,
     #[cfg(all(windows, feature = "test-support"))]
     pointer_fixture: Option<PointerDispatchFixture>,
 }
@@ -814,6 +830,8 @@ impl Default for WindowsPlatformDriver {
             scroll_guard: None,
             #[cfg(windows)]
             pointer_window: None,
+            #[cfg(windows)]
+            picture_retry: None,
             #[cfg(all(windows, feature = "test-support"))]
             pointer_fixture: None,
         }
@@ -956,6 +974,12 @@ impl PlatformDriver for WindowsPlatformDriver {
     }
 
     #[cfg(windows)]
+    fn accept_windows_picture_retry(&mut self, target: picture::PictureTarget) -> bool {
+        self.picture_retry = Some(target);
+        true
+    }
+
+    #[cfg(windows)]
     fn read_fronted(
         &mut self,
         target: &ProcessGrant,
@@ -977,7 +1001,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             50,
             hooks.as_mut(),
             cancelled,
-            fronting::NativeWork::Read(read),
+            fronting::NativeWork::Read(read, self.picture_retry.take()),
         )
     }
 

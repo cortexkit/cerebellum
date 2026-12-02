@@ -80,6 +80,32 @@ pub struct WindowFrameMetadata {
     pub width: u32,
     pub height: u32,
     pub received_at: Instant,
+    pub timing: WindowFrameTiming,
+}
+
+/// Capture times on the Windows Query Performance Counter timebase, in 100 ns units.
+pub struct WindowFrameTiming {
+    pub start: Option<i64>,
+    pub compositor: Option<i64>,
+    pub receipt: Option<i64>,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+}
+
+fn qpc_100ns() -> Option<i64> {
+    let (mut counter, mut frequency) = (0, 0);
+    // Both Win32 APIs write one LARGE_INTEGER to a caller-owned buffer.
+    if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0
+        || unsafe { QueryPerformanceCounter(&mut counter) } == 0
+        || frequency <= 0
+    {
+        return None;
+    }
+    i64::try_from(i128::from(counter) * 10_000_000 / i128::from(frequency)).ok()
 }
 
 struct DesktopFrame {
@@ -181,6 +207,7 @@ fn first_window_frame(
     if Instant::now() >= deadline || !may_acquire() {
         return Ok(None);
     }
+    let start = qpc_100ns();
     session.0.StartCapture()?;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -192,7 +219,12 @@ fn first_window_frame(
         if let Some(frame) = readback::next_frame(&pool.0)? {
             let received_at = Instant::now();
             let result = if received_at < deadline && may_acquire() {
-                readback::pixels(&device, &context, &frame, received_at).map(Some)
+                let timing = WindowFrameTiming {
+                    start,
+                    receipt: qpc_100ns(),
+                    compositor: frame.SystemRelativeTime().ok().map(|time| time.Duration),
+                };
+                readback::pixels(&device, &context, &frame, received_at, timing).map(Some)
             } else {
                 Ok(None)
             };

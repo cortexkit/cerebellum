@@ -181,12 +181,10 @@ async fn owned_launch(target: &str, handoff: bool) {
             .bundle_identity,
         target
     );
-    if !target.starts_with("win-package:") {
-        assert!(!cerebellum_windows::retain_image_process(pid)
-            .unwrap()
-            .in_job()
-            .unwrap());
-    }
+    assert!(!cerebellum_windows::retain_image_process(pid)
+        .unwrap()
+        .in_job()
+        .unwrap());
     if handoff {
         let path = cerebellum_windows::retain_image_process(pid)
             .unwrap()
@@ -210,8 +208,15 @@ async fn native_win32_launch_binds_a_process_and_scoped_read() {
 
 #[tokio::test]
 #[ignore = "requires a stopped signed package with an ApplicationFrameHost-hosted fixture app"]
-async fn native_package_launch_binds_the_hosted_owner_and_scoped_read() {
-    owned_launch(&required("CK_WINDOWS_LAUNCH_PACKAGE"), false).await;
+async fn native_installed_package_launch_is_withheld() {
+    desktop();
+    let target = required("CK_WINDOWS_LAUNCH_PACKAGE");
+    assert_package_family_registered(&target);
+    let planes = fixture_rig();
+    let (reply, asks) = wire_with_questions(&planes, "open_app", json!({"target":target})).await;
+    assert_eq!(reply["outcome"], "no_installed_app_named", "{reply}");
+    assert!(reply.get("pid").is_none(), "{reply}");
+    assert_eq!(asks, 0);
 }
 
 #[tokio::test]
@@ -284,15 +289,32 @@ async fn native_installed_list_is_partial_until_review_and_cache_are_ready() {
 
 #[tokio::test]
 #[ignore = "requires a signed package with two apps, one operator-named by its manifest executable"]
-async fn native_package_inventory_excludes_just_the_operator_application() {
+async fn native_package_inventory_withholds_both_app_registrations() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_PACKAGE_ALLOWED");
     let blocked = required("CK_WINDOWS_LAUNCH_PACKAGE_BLOCKED");
     let planes = fixture_rig();
-    cached(&planes, &target).await;
-    let listed = list(&planes, &blocked).await;
-    assert!(entry(&listed, &blocked).is_none(), "{listed}");
     assert_ne!(target, blocked);
+    for package in [target, blocked] {
+        assert_package_family_registered(&package);
+        let listed = list(&planes, &package).await;
+        assert!(entry(&listed, &package).is_none(), "{listed}");
+    }
+}
+
+fn assert_package_family_registered(target: &str) {
+    use cerebellum_computer::platform::windows::identity::Principal;
+    let Principal::Packaged { family, .. } = target.parse().expect("fixture package principal")
+    else {
+        panic!("expected a package principal: {target}");
+    };
+    assert!(
+        cerebellum_windows::registered_packages()
+            .unwrap()
+            .into_iter()
+            .any(|entry| { entry.is_ok_and(|entry| entry.family.eq_ignore_ascii_case(&family)) }),
+        "fixture package family {family} is not registered"
+    );
 }
 
 #[tokio::test]

@@ -601,6 +601,20 @@ pub trait CaptureBackend {
         Err(crate::app_state::image::ImageUnavailable::CaptureUnavailable)
     }
 
+    #[cfg(windows)]
+    fn windows_background_picture_attempt(
+        &mut self,
+        target: &ProcessGrant,
+        deadline: std::time::Instant,
+        may_acquire: &AcquisitionFence,
+        _retry: &mut Option<crate::platform::windows::picture::PictureTarget>,
+    ) -> Result<
+        crate::app_state::image::WindowImageCapture,
+        crate::app_state::image::ImageUnavailable,
+    > {
+        self.capture_background_picture(target, deadline, may_acquire)
+    }
+
     /// Whether this operating system has a capture implementation at all.
     ///
     /// This precedes permission checks so a platform with no backend is never

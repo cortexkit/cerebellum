@@ -1205,6 +1205,8 @@ fn captured() -> WindowImageCapture {
         window_points: (1000.0, 600.0),
         captured_px: (2000, 1200),
         exact_axes: false,
+        #[cfg(windows)]
+        view_only: false,
         jpeg: jpeg(1250, 750),
     }
 }

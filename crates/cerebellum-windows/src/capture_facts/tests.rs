@@ -30,6 +30,11 @@ fn wic_scales_bgra_to_a_jpeg_with_the_requested_dimensions() {
     let _apartment = Apartment::enter().unwrap();
     let source = DesktopFrame {
         info: WindowFrameMetadata {
+            timing: WindowFrameTiming {
+                start: None,
+                compositor: None,
+                receipt: None,
+            },
             width: 37,
             height: 21,
             received_at: Instant::now(),

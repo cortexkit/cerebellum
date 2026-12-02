@@ -313,29 +313,56 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 }
 
 fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
+    shortcut_with(path, |path| {
+        let link = read_shortcut(path)?;
+        Ok((link.target, !link.arguments.is_empty()))
+    })
+}
+
+fn shortcut_with(
+    path: PathBuf,
+    read: impl FnOnce(&Path) -> io::Result<(PathBuf, bool)>,
+) -> io::Result<Option<(Candidate, PathBuf)>> {
     let title = path
         .file_stem()
         .and_then(|name| name.to_str())
         .ok_or(io::ErrorKind::InvalidData)?
         .to_owned();
-    let lock = lock_shortcut(&path)?;
-    let link = read_shortcut(&path)?;
-    if !link.arguments.is_empty() || title.is_empty() || !local_executable(&link.target) {
+    let lock = match lock_shortcut(&path) {
+        Ok(lock) => lock,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (target, has_arguments) = read(&path)?;
+    if has_arguments || title.is_empty() || !local_executable(&target) {
         return Ok(None);
     }
     let shortcut_stamp = FileStamp::read(&lock)?;
-    let file = lock_image_file(&link.target)?;
+    let file = match lock_image_file(&target) {
+        Ok(file) => file,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let final_path = file.final_path()?;
+    if !local_executable(&final_path) {
+        return Ok(None);
+    }
     Ok(Some((
         Candidate {
             title,
             entry: path,
-            target: link.target,
+            target,
             stamp: FileStamp::read(file.read_only_handle())?,
             shortcut_stamp,
         },
         final_path,
     )))
+}
+
+fn missing(error: &io::Error) -> bool {
+    // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND opening the exact path.
+    // A COM, signature, access, or sharing failure cannot establish absence.
+    matches!(error.raw_os_error(), Some(2 | 3))
 }
 
 fn lock_shortcut(path: &Path) -> io::Result<File> {
@@ -344,6 +371,14 @@ fn lock_shortcut(path: &Path) -> io::Result<File> {
 }
 
 fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
+    scan(end, start_menu_directories(), shortcut)
+}
+
+fn scan(
+    end: Instant,
+    paths: impl IntoIterator<Item = io::Result<PathBuf>>,
+    mut read_shortcut: impl FnMut(PathBuf) -> io::Result<Option<(Candidate, PathBuf)>>,
+) -> (Vec<(Candidate, PathBuf)>, bool) {
     let mut discovered = Vec::new();
     let mut complete = true;
     let mut remaining = MAX_ENTRIES;
@@ -353,7 +388,7 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
         Err(_) => complete = false,
     };
     let mut directories = Vec::new();
-    for path in start_menu_directories() {
+    for path in paths {
         match path {
             Ok(path) => directories.push(path),
             Err(err) => record(Err(err)),
@@ -383,7 +418,7 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
                         Ok((path, metadata))
                             if metadata.is_file() && extension_is(&path, "lnk") =>
                         {
-                            record(shortcut(path))
+                            record(read_shortcut(path))
                         }
                         Ok(_) => (),
                         Err(err) => record(Err(err)),
@@ -403,6 +438,61 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_dangling_link_does_not_make_scan_partial_but_unreadable_match_does() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = std::env::temp_dir().join(format!(
+            "cerebellum-dangling-shortcut-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&scratch).unwrap();
+        let scratch = Scratch(scratch);
+        let programs = scratch.0.join("Programs");
+        std::fs::create_dir(&programs).unwrap();
+        let good = programs.join("Fixture.lnk");
+        let dangling = programs.join("Unrelated.lnk");
+        let matching = programs.join("Fixture").join("Fixture.lnk");
+        std::fs::create_dir(matching.parent().unwrap()).unwrap();
+        let image = std::env::current_exe().unwrap();
+        let missing = scratch.0.join("removed.exe");
+        std::fs::write(&good, []).unwrap();
+        std::fs::write(&dangling, []).unwrap();
+        let scan_links = || {
+            scan(
+                Instant::now() + VERIFY_TIME,
+                [Ok(programs.clone())],
+                |path| {
+                    shortcut_with(path, |path| {
+                        if path == good {
+                            Ok((image.clone(), false))
+                        } else if path == dangling {
+                            Ok((missing.clone(), false))
+                        } else {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        }
+                    })
+                },
+            )
+        };
+        let (listed, complete) = scan_links();
+        assert!(complete);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.title, "Fixture");
+
+        std::fs::write(&matching, []).unwrap();
+        let (listed, complete) = scan_links();
+        assert!(
+            !complete,
+            "the unreadable matching shortcut could shadow Fixture"
+        );
+        assert_eq!(listed.len(), 1);
+    }
 
     #[test]
     fn launch_unbound_source_returns_default_partial_inventory() {

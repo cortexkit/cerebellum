@@ -680,8 +680,13 @@ where
                 // window. A window id that is not a window-server number is
                 // not remembered, and such an image refuses every coordinate
                 // action rather than acting on an unconfirmed window.
-                let image_id = match image.window_id.parse::<u32>() {
-                    Ok(window_number) if window_number != 0 => sessions
+                let window_number = image.window_id.parse::<u32>();
+                #[cfg(windows)]
+                let window_number = window_number.ok().filter(|_| !image.view_only);
+                #[cfg(not(windows))]
+                let window_number = window_number.ok();
+                let image_id = match window_number {
+                    Some(window_number) if window_number != 0 => sessions
                         .register_framed_window_image(
                             &conversation_key,
                             registered,

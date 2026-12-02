@@ -107,7 +107,7 @@ impl Desktop for NativeDesktop {
     fn target_ready(&self, window: &Binding) -> bool {
         window.current()
             && window.safe_integrity()
-            && (!self.picture || super::super::picture::permits_picture_front(window.number))
+            && (!self.picture || window.eligible_for_picture())
     }
 }
 
@@ -421,8 +421,22 @@ fn run<D: Desktop>(
 }
 
 pub(in crate::platform::windows) enum NativeWork<'a> {
-    Read(&'a mut dyn FnMut()),
+    Read(
+        &'a mut dyn FnMut(),
+        Option<super::super::picture::PictureTarget>,
+    ),
     Dispatch(&'a crate::platform::synthetic::SyntheticAction),
+}
+
+fn retained_or_select<T, R>(
+    retry: Option<T>,
+    revalidate: impl FnOnce(T) -> Result<R, DriverError>,
+    select: impl FnOnce() -> Result<R, DriverError>,
+) -> Result<R, DriverError> {
+    match retry {
+        Some(retry) => revalidate(retry),
+        None => select(),
+    }
 }
 
 pub(in crate::platform::windows) fn run_native(
@@ -459,25 +473,36 @@ pub(in crate::platform::windows) fn run_native(
     if !previous.safe_integrity() || !previous.is_foreground() {
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
-    let picture = matches!(&work, NativeWork::Read(_));
-    let retained = target_process(target)?;
+    let picture = matches!(&work, NativeWork::Read(..));
     let end = Instant::now() + Duration::from_millis(bound);
-    let candidates = windows::windows(&retained, target.pid, end)
-        .map_err(|_| DriverError::Unsupported("Windows target windows unreadable"))?;
-    let selected = if picture {
-        windows::image_window(&candidates)
-    } else {
-        windows::active_window(&candidates).map(|window| window.map(|(window, _)| window))
+    let retry = match &work {
+        NativeWork::Read(_, retry) => retry.as_ref(),
+        NativeWork::Dispatch(_) => None,
     };
-    let window = selected
-        .ok()
-        .flatten()
-        .ok_or(DriverError::Unsupported("Windows target window unreadable"))?;
-    let binding = Binding::read(window.root.number, Some(retained))
-        .filter(|binding| binding.proof == window.proof)
-        .ok_or(DriverError::Unsupported("Windows target window changed"))?;
+    let changed = || DriverError::Unsupported("Windows target window changed");
+    let binding = retained_or_select(
+        retry,
+        |retry| retry.revalidate(target).ok_or_else(changed),
+        || {
+            let retained = target_process(target)?;
+            let candidates = windows::windows(&retained, target.pid, end)
+                .map_err(|_| DriverError::Unsupported("Windows target windows unreadable"))?;
+            let selected = if picture {
+                windows::image_window(&candidates)
+            } else {
+                windows::active_window(&candidates).map(|window| window.map(|(window, _)| window))
+            };
+            let window = selected
+                .ok()
+                .flatten()
+                .ok_or(DriverError::Unsupported("Windows target window unreadable"))?;
+            Binding::read(window.root.number, Some(retained))
+                .filter(|binding| binding.proof == window.proof)
+                .ok_or_else(changed)
+        },
+    )?;
     let mut sequence = match &work {
-        NativeWork::Read(_) => None,
+        NativeWork::Read(..) => None,
         NativeWork::Dispatch(action) => {
             match super::pieces::Sequence::prepare(action, &binding, end) {
                 Ok(sequence) => Some(sequence),
@@ -516,7 +541,7 @@ pub(in crate::platform::windows) fn run_native(
         maximum_interval_ms: bound,
         maximum_seize_detection_latency_ms: seize_latency,
     };
-    if let NativeWork::Read(read) = work {
+    if let NativeWork::Read(read, _) = work {
         return run(
             Arc::clone(&desk),
             || Ok(binding.clone()),

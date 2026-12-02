@@ -1862,6 +1862,11 @@ pub trait PlatformDriver {
     ) -> Result<crate::dispatch::BracketReport, DriverError> {
         Err(DriverError::Unsupported("fronted image read"))
     }
+
+    #[cfg(windows)]
+    fn accept_windows_picture_retry(&mut self, _target: windows::picture::PictureTarget) -> bool {
+        false
+    }
     /// Open a session for bringing an application to the front outside the
     /// keystroke bracket: a one-way front in foreground mode, or the front of
     /// a press that only works with its application in front. The session

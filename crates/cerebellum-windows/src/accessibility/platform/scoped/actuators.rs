@@ -55,7 +55,8 @@ impl ScopedUia {
         &self,
         window: u32,
         runtime_id: &[i32],
-        direction: impl FnOnce(&UiaElementRef, i32) -> Result<bool, E>,
+        direction: impl FnOnce(i32) -> Result<bool, E>,
+        before: impl FnOnce(&UiaElementRef) -> Result<(), E>,
     ) -> Result<(), E> {
         let (element, pattern) = self.pattern_at(
             window,
@@ -65,8 +66,8 @@ impl ScopedUia {
         )?;
         self.prepare()?;
         let state = self.source.element_i32(&pattern, 5)?;
-        let expand = direction(&element, state)?;
-        self.call_action(&element, &pattern, if expand { 3 } else { 4 }, |_| Ok(()))
+        let expand = direction(state)?;
+        self.call_action(&element, &pattern, if expand { 3 } else { 4 }, before)
     }
 
     pub fn set_value_at<E: From<Failure>>(

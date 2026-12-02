@@ -55,6 +55,7 @@ pub(super) fn pixels(
     context: &ID3D11DeviceContext,
     frame: &Direct3D11CaptureFrame,
     received_at: Instant,
+    timing: super::WindowFrameTiming,
 ) -> Result<DesktopFrame> {
     let size = frame.ContentSize()?;
     let (width, height) = (size.Width as u32, size.Height as u32);
@@ -105,6 +106,7 @@ pub(super) fn pixels(
             width,
             height,
             received_at,
+            timing,
         },
         bgra,
     })

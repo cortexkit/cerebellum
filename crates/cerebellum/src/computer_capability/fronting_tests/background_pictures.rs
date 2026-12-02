@@ -41,6 +41,8 @@ impl CaptureBackend for PictureBackend {
             window_points: (2273.0, 1217.0),
             captured_px: (2273, 1217),
             exact_axes: true,
+            #[cfg(windows)]
+            view_only: false,
             // A JPEG frame header declares a 1001 by 537 image.
             jpeg: vec![
                 0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 2, 25, 3, 233, 1, 0xff, 0xd9,

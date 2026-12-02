@@ -1,5 +1,51 @@
-use super::{ElementActionError, ReadError, ReadResult};
+use super::{ElementActionError, ReadError, ReadResult, WindowsMutation};
 use cerebellum_windows::{ScopedUia, UiaElementRef, UiaPatterns};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    time::Instant,
+};
+
+fn admit_submission(end: Instant, permit: impl FnOnce() -> bool) -> ReadResult<()> {
+    if Instant::now() >= end || !permit() || Instant::now() >= end {
+        return Err(ReadError::Deadline);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Submission(AtomicU8);
+
+impl Submission {
+    const PENDING: u8 = 0;
+    const SUBMITTED: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    pub fn begin(&self, end: Instant, permit: &WindowsMutation) -> ReadResult<()> {
+        admit_submission(end, || {
+            permit.begin() && super::is_default_desktop() && !permit.stopped()
+        })?;
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::SUBMITTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .map_err(|_| ReadError::Deadline)?;
+        Ok(())
+    }
+
+    pub fn finish(&self, result: ReadResult<()>) -> Result<(), ElementActionError> {
+        // Close a still-queued preflight when the receiver stops waiting. A
+        // provider call already admitted at its submission boundary may run.
+        let submitted = self.0.swap(Self::CLOSED, Ordering::SeqCst) == Self::SUBMITTED;
+        result.map_err(|error| match error {
+            _ if submitted => ElementActionError::Indeterminate,
+            ReadError::Deadline => ElementActionError::PlatformRefused("dispatch_stopped"),
+            error => error.into(),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PressPattern {
@@ -32,30 +78,34 @@ impl PressPattern {
             Self::Invoke => uia.invoke_at(window, runtime_id, before),
             Self::Toggle => uia.toggle_at(window, runtime_id, before),
             Self::SelectionItem => uia.select_item_at(window, runtime_id, before),
-            Self::ExpandCollapse => uia.expand_collapse_at(window, runtime_id, |found, state| {
-                before(found)?;
-                match state {
+            Self::ExpandCollapse => uia.expand_collapse_at(
+                window,
+                runtime_id,
+                |state| match state {
                     0 => Ok(true),  // Collapsed
                     1 => Ok(false), // Expanded
                     _ => Err(ReadError::Unsupported),
-                }
-            }),
+                },
+                before,
+            ),
         }
-    }
-}
-
-pub(super) fn mutation_error(error: ReadError) -> ElementActionError {
-    match error {
-        // A provider can finish after the caller stops waiting for the worker.
-        // Never invite the caller to repeat an action that may already have run.
-        ReadError::Deadline => ElementActionError::Indeterminate,
-        error => error.into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_mutation_boundary_refuses_first_uia_submission_after_stop() {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        let mut provider_calls = 0;
+        let result = admit_submission(end, || false).map(|()| provider_calls += 1);
+        assert_eq!(provider_calls, 0, "stopped preflight reached the provider");
+        assert!(result.is_err());
+        assert!(admit_submission(end, || true).is_ok());
+        assert!(admit_submission(Instant::now(), || true).is_err());
+    }
 
     #[test]
     fn fixed_pattern_precedence() {

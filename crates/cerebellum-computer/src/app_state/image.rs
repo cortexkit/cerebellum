@@ -271,6 +271,9 @@ pub struct WindowImageCapture {
     pub captured_px: (u32, u32),
     /// Map the JPEG height to the captured window height independently of its width.
     pub exact_axes: bool,
+    /// The frame's desktop geometry is not established, so actions cannot use its pixels.
+    #[cfg(windows)]
+    pub view_only: bool,
     /// The scaled image, JPEG-encoded.
     pub jpeg: Vec<u8>,
 }
@@ -283,6 +286,8 @@ pub struct ReleasedImage {
     pub window_id: String,
     /// The same desktop origin and size that the pixel mapping used.
     pub window_frame: [f64; 4],
+    #[cfg(windows)]
+    pub view_only: bool,
     pub jpeg: Vec<u8>,
     pub width_px: u32,
     pub height_px: u32,
@@ -392,6 +397,8 @@ pub fn release_through_custody<C: ImageCustody>(
         .map_err(|CustodyStepFailed| ImageUnavailable::AuditUnavailable)?;
     Ok(ReleasedImage {
         window_id: captured.window_id,
+        #[cfg(windows)]
+        view_only: captured.view_only,
         window_frame: [
             captured.window_origin.0,
             captured.window_origin.1,

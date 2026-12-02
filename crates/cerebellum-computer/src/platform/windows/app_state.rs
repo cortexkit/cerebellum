@@ -219,6 +219,10 @@ pub(super) fn input_focus(
         scope.confirm()?;
         if cerebellum_windows::gui_thread_windows(thread)
             .is_ok_and(|current| current.focus == native.focus && current.active == native.active)
+            && scope.focused(native.focus)?.is_some_and(|now| {
+                element_token(&now)
+                    .is_ok_and(|now| element_token(&element).is_ok_and(|old| now.key == old.key))
+            })
         {
             Ok(InputFocus { element, caret })
         } else {
@@ -383,6 +387,49 @@ impl WindowsAppStateSource {
         })
     }
 
+    fn mutate_element(
+        element: &ElementHandle,
+        permit: WindowsMutation,
+        action: impl FnOnce(
+                &UiWindow<'_>,
+                &cerebellum_windows::UiaElementRef,
+                &ElementKey,
+                &dyn Fn() -> ReadResult<()>,
+            ) -> ReadResult<()>
+            + Send
+            + 'static,
+    ) -> Result<(), ElementActionError> {
+        let element = element_token(element)?.clone();
+        let ElementKey {
+            pid,
+            generation,
+            hwnd,
+            ..
+        } = element.key;
+        let end = read_deadline().min(permit.end);
+        let submission = Arc::new(actions::Submission::default());
+        let worker_submission = submission.clone();
+        let result = with_scoped_uia(pid, generation, end, move |uia| {
+            if permit.stopped() {
+                return Err(ReadError::Deadline);
+            }
+            let process = retain(pid, generation)?;
+            let window = bound_window(&process, pid, hwnd)?.ok_or(ReadError::Gone)?;
+            if element.proof != window.proof {
+                return Err(ReadError::Gone);
+            }
+            let scope = UiWindow::new(uia, &process, pid, generation, &window)?;
+            let found = scope.find(&element.key)?;
+            // Once submitted, a successful provider method can destroy the
+            // element, its window, or the whole process. That is not stale
+            // input, so leave observation to a separate read.
+            action(&scope, &found, &element.key, &|| {
+                worker_submission.begin(end, &permit)
+            })
+        });
+        submission.finish(result)
+    }
+
     fn read_forest(
         &self,
         grant: &ProcessGrant,
@@ -394,9 +441,7 @@ impl WindowsAppStateSource {
         let pid = grant.pid;
         let raw = operation(pid, generation, end, move |uia, process| {
             let windows = windows(process, pid, end)?;
-            let active = values
-                .then(|| active_window(&windows).ok().flatten())
-                .flatten();
+            let mut observed = Vec::new();
             let mut raw = RawAppState {
                 roots: Vec::new(),
                 focused: None,
@@ -407,36 +452,58 @@ impl WindowsAppStateSource {
             for window in &windows.eligible {
                 let scope = UiWindow::new(uia, process, pid, generation, window);
                 let tree = scope.and_then(|scope| {
-                    let mut root =
-                        scope.tree(scope.root(), bounds.max_depth, &mut count, values)?;
-                    let is_active =
-                        active.is_some_and(|(active, _)| active.root.number == window.root.number);
-                    root.focused_window = is_active;
-                    if values && is_active {
-                        if let Some((_, info)) = active {
-                            raw.focused = scope.focused(info.focus).ok().flatten();
-                        }
-                    }
+                    let root = scope.tree(scope.root(), bounds.max_depth, &mut count, values)?;
                     scope.confirm()?;
                     Ok(root)
                 });
                 match tree {
-                    Ok(root) => {
-                        raw.unreadable_subtrees += unreadable_children(&root);
-                        raw.roots.push(root);
-                    }
+                    Ok(root) => observed.push((window, root)),
                     Err(ReadError::Bound) => {
                         raw.read_bound_reached = true;
                         break;
                     }
                     Err(
-                        error @ (ReadError::Deadline
-                        | ReadError::Gone
-                        | ReadError::Replaced
-                        | ReadError::Permission),
+                        error @ (ReadError::Deadline | ReadError::Replaced | ReadError::Permission),
                     ) => return Err(error),
                     Err(_) => raw.unreadable_subtrees += 1,
                 }
+            }
+            let active = values
+                .then(|| active_window(&windows).ok().flatten())
+                .flatten();
+            if let Some((window, info)) = active {
+                if observed
+                    .iter()
+                    .any(|(root, _)| root.root.number == window.root.number)
+                {
+                    raw.focused = UiWindow::new(uia, process, pid, generation, window)
+                        .and_then(|scope| scope.focused(info.focus))
+                        .ok()
+                        .flatten();
+                }
+            }
+            // A later provider can stall while earlier roots close or rehost.
+            // Recheck the retained bindings after the last provider read.
+            let active_now = active.and_then(|(window, info)| {
+                active_window(&windows)
+                    .ok()
+                    .flatten()
+                    .filter(|(now, current)| {
+                        now.root.number == window.root.number && *current == info
+                    })
+            });
+            for (window, mut root) in observed {
+                if windows::same_binding(process, pid, window).is_err() {
+                    raw.unreadable_subtrees += 1;
+                    continue;
+                }
+                root.focused_window =
+                    active_now.is_some_and(|(active, _)| active.root.number == window.root.number);
+                raw.unreadable_subtrees += unreadable_children(&root);
+                raw.roots.push(root);
+            }
+            if !raw.roots.iter().any(|root| root.focused_window) {
+                raw.focused = None;
             }
             Ok(raw)
         })?;
@@ -597,29 +664,31 @@ impl AppStateSource for WindowsAppStateSource {
             .ok()
     }
 
-    fn press(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
-        let key = element_token(element)?.key.clone();
-        self.with_element(element, read_deadline(), move |ui, found| {
-            ui.press(found, &key)
+    fn windows_press(
+        &self,
+        element: &ElementHandle,
+        point: Option<WindowsPointPress>,
+        permit: WindowsMutation,
+    ) -> Result<(), ElementActionError> {
+        Self::mutate_element(element, permit, move |ui, found, key, submit| {
+            ui.press(found, key, point, submit)
         })
-        .map_err(actions::mutation_error)
     }
 
-    fn write_text(
+    fn windows_write_text(
         &self,
         element: &ElementHandle,
         attribute: TextAttribute,
         text: &str,
+        permit: WindowsMutation,
     ) -> Result<(), ElementActionError> {
         if !matches!(attribute, TextAttribute::Value) {
             return Err(ElementActionError::Unsupported);
         }
         let text = text.to_owned();
-        let key = element_token(element)?.key.clone();
-        self.with_element(element, read_deadline(), move |ui, _| {
-            ui.set_value(&key, &text)
+        Self::mutate_element(element, permit, move |ui, _, key, submit| {
+            ui.set_value(key, &text, submit)
         })
-        .map_err(actions::mutation_error)
     }
 
     fn focused_window(
@@ -786,15 +855,17 @@ impl AppStateSource for WindowsAppStateSource {
             .is_ok_and(|facts| facts.designated_requirement.as_deref() == Some(requirement))
     }
 
-    fn open_app(
+    fn windows_open_app(
         &self,
         app: &InstalledApp,
         bounds: OpenAppBounds,
+        permit: WindowsMutation,
     ) -> Result<OpenedApp, OpenAppError> {
         super::launch::open(
             self.launch.as_ref().ok_or(OpenAppError::Failed)?,
             app,
             bounds,
+            permit,
             self.app_blocked,
         )
     }

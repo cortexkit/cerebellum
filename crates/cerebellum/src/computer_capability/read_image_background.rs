@@ -79,6 +79,12 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     if Instant::now() >= background_end || !active() {
         return Err(ImageUnavailable::CaptureFailed);
     }
+    #[cfg(windows)]
+    let mut retry = None;
+    #[cfg(windows)]
+    let captured =
+        backend.windows_background_picture_attempt(grant, background_end, &active, &mut retry);
+    #[cfg(not(windows))]
     let captured = backend.capture_background_picture(grant, background_end, &active);
     if !active() {
         return Err(ImageUnavailable::CaptureFailed);
@@ -93,7 +99,16 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     if let Some(stop) = plan.fallback_stop(Instant::now()) {
         #[cfg(windows)]
         if let Some(hooks) = &plan.hooks {
-            return capture_fronted(backend, grant, plan.end, hooks, active, trace, _make_driver);
+            let retry = retry.ok_or(ImageUnavailable::CaptureFailed)?;
+            return capture_fronted(
+                backend,
+                (grant, retry),
+                plan.end,
+                hooks,
+                active,
+                trace,
+                _make_driver,
+            );
         }
         let fronting = fronting::Fronting::stopped(
             cerebellum_core::config::AppUse::Background,
@@ -110,7 +125,10 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
 #[cfg(windows)]
 fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     mut backend: B,
-    grant: &ProcessGrant,
+    (grant, retry): (
+        &ProcessGrant,
+        cerebellum_computer::platform::windows::picture::PictureTarget,
+    ),
     end: Instant,
     hooks: &fronting::CellHooks,
     active: AcquisitionFence,
@@ -124,7 +142,9 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     let bound = crate::budgets::FRONTING_READ_MS;
     trace.fronting_bound_ms.set(Some(bound));
     let mut driver = make_driver();
-    if !driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks)) {
+    if !driver.accept_windows_picture_retry(retry)
+        || !driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks))
+    {
         let refused = fronting::Fronting::stopped(
             AppUse::Background,
             fronting::Purpose::NeedsFront,

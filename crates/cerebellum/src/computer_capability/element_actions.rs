@@ -866,6 +866,8 @@ where
     pub(super) effects: ActionEffects,
     #[cfg(windows)]
     windows_background_restore: Option<(&'a super::quarantine::CallWork, &'a CancelHandle)>,
+    #[cfg(windows)]
+    windows_mutation: cerebellum_computer::app_state::source::WindowsMutation,
 }
 
 impl<'a, R, T, S> ElementJournal<'a, R, T, S>
@@ -880,6 +882,12 @@ where
         capability: ComputerCapability,
         grant: &'a ProcessGrant,
     ) -> Self {
+        #[cfg(windows)]
+        let windows_mutation = cerebellum_computer::app_state::source::WindowsMutation::new(
+            super::quarantine::CallWork::current().deadline(),
+            audit.gate().clone(),
+            || false,
+        );
         Self {
             audit,
             identity,
@@ -893,7 +901,22 @@ where
             effects: ActionEffects::default(),
             #[cfg(windows)]
             windows_background_restore: None,
+            #[cfg(windows)]
+            windows_mutation,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_bound_mutation(
+        &mut self,
+        work: &super::quarantine::CallWork,
+        cancel: CancelHandle,
+    ) {
+        self.windows_mutation = cerebellum_computer::app_state::source::WindowsMutation::new(
+            work.deadline(),
+            self.audit.gate().clone(),
+            move || cancel.is_cancelled(),
+        );
     }
 
     /// Record `fronting` on the rows written from now on.
@@ -950,7 +973,11 @@ where
         // Ask the call's dispatch gate before committing the intent: the call
         // may have been answered (deadline, cancel, drain) while this worker
         // ran, and then nothing more is sent.
-        if !self.audit.gate().begin_mutation() {
+        #[cfg(windows)]
+        let stopped = self.windows_mutation.stopped();
+        #[cfg(not(windows))]
+        let stopped = !self.audit.gate().begin_mutation();
+        if stopped {
             self.recorded = true;
             let _ = self.audit.finalize_rejected(
                 handle,
@@ -1205,9 +1232,28 @@ where
         Err(refused) => return refused.reply(),
     };
     journal.effects = ActionEffects::before(source, grant);
+    #[cfg(not(windows))]
     let dispatch = || match action {
         "AXShowMenu" => source.show_menu(handle),
         _ => source.press(handle),
+    };
+    #[cfg(windows)]
+    let dispatch = || {
+        if action == "AXShowMenu" {
+            if !journal.windows_mutation.begin() {
+                return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
+            }
+            return source.show_menu(handle);
+        }
+        let point =
+            imaged_window.map(
+                |image| cerebellum_computer::app_state::source::WindowsPointPress {
+                    window: image.number,
+                    frame: image.frame,
+                    point: image.point,
+                },
+            );
+        source.windows_press(handle, point, journal.windows_mutation.clone())
     };
     #[cfg(windows)]
     let (dispatched, background_change) =
@@ -1219,22 +1265,13 @@ where
         Ok(()) => ("completed", json!({"outcome": "completed"})),
         // The action was sent and no answer came back in time: it may have
         // happened, so this is never a refusal that is safe to retry.
-        Err(ElementActionError::Indeterminate) => (
-            "dispatch_outcome_unknown",
-            json!({
-                "outcome": "dispatch_outcome_unknown",
-                "effect_status": "effect_indeterminate",
-                "detail": {
-                    "reason": "application_did_not_answer",
-                    "dispatched": true,
-                    "step": "dispatch",
-                    "call": action,
-                    "held_state": "none_held",
-                },
-                "remedy": "read the state before retrying",
-            }),
-        ),
+        Err(ElementActionError::Indeterminate) => dispatched_outcome_unknown(action),
         Err(ElementActionError::Gone) => ("stale_element", stale_element_reply()),
+        #[cfg(windows)]
+        Err(ElementActionError::PlatformRefused("dispatch_stopped")) => (
+            "dispatch_stopped",
+            super::quarantine::stopped_before_dispatch_reply(),
+        ),
         #[cfg(target_os = "linux")]
         Err(ElementActionError::PlatformRefused(reason)) => {
             let reply = super::linux::semantic_element_refusal(reason);
@@ -1267,6 +1304,24 @@ where
         return audit_unavailable_reply(true);
     }
     reply
+}
+
+fn dispatched_outcome_unknown(action: &str) -> (&'static str, Value) {
+    (
+        "dispatch_outcome_unknown",
+        json!({
+            "outcome": "dispatch_outcome_unknown",
+            "effect_status": "effect_indeterminate",
+            "detail": {
+                "reason": "application_did_not_answer",
+                "dispatched": true,
+                "step": "dispatch",
+                "call": action,
+                "held_state": "none_held",
+            },
+            "remedy": "read the state before retrying",
+        }),
+    )
 }
 
 /// The byte offset in `text` of a position counted in UTF-16 code units, the
@@ -1403,6 +1458,10 @@ where
     // One attempt. Whether the application accepted the message or not, the
     // value read back is what decides, and nothing is retried as keystrokes.
     journal.effects = ActionEffects::before(source, grant);
+    #[cfg(windows)]
+    let write =
+        || source.windows_write_text(handle, attribute, text, journal.windows_mutation.clone());
+    #[cfg(not(windows))]
     let write = || source.write_text(handle, attribute, text);
     #[cfg(windows)]
     let (written, background_change) =
@@ -1434,15 +1493,27 @@ where
             }
             std::thread::sleep(SETTLE_POLL.min(deadline - now));
         };
+    let (outcome, reply) = write_result(written, confirmed, action);
     #[cfg(windows)]
-    if matches!(written, Err(ElementActionError::Gone)) {
-        let reply = windows_background::apply(background_change, journal, stale_element_reply());
-        if journal.outcome(token, "stale_element").is_err() {
-            return audit_unavailable_reply(true);
-        }
-        return reply;
+    let reply = windows_background::apply(background_change, journal, reply);
+    if journal.outcome(token, outcome).is_err() {
+        return audit_unavailable_reply(true);
     }
-    let (outcome, reply) = if confirmed {
+    reply
+}
+
+fn write_result(
+    written: Result<(), ElementActionError>,
+    confirmed: bool,
+    _action: &str,
+) -> (&'static str, Value) {
+    #[cfg(windows)]
+    match written {
+        Err(ElementActionError::Gone) => return ("stale_element", stale_element_reply()),
+        Err(ElementActionError::Indeterminate) => return dispatched_outcome_unknown(_action),
+        _ => (),
+    }
+    if confirmed {
         (
             "completed",
             json!({"outcome": "completed", "effect_status": "effect_observed"}),
@@ -1458,13 +1529,7 @@ where
                            it; read the state before writing again, and do not retry by typing",
             }),
         )
-    };
-    #[cfg(windows)]
-    let reply = windows_background::apply(background_change, journal, reply);
-    if journal.outcome(token, outcome).is_err() {
-        return audit_unavailable_reply(true);
     }
-    reply
 }
 
 #[cfg(windows)]
@@ -1996,6 +2061,8 @@ enum PressTarget {
 pub(crate) struct ImagedWindow {
     number: u32,
     frame: [f64; 4],
+    #[cfg(windows)]
+    point: (f64, f64),
 }
 
 impl ImagedWindow {
@@ -2401,9 +2468,21 @@ where
             .pixel_to_desktop(parsed.x as f64, parsed.y as f64);
         let geometry = sessions.image_window_geometry(&conversation_key, &parsed.image_id);
         let window_number = geometry.map(|(number, _)| number);
-        let imaged_window =
-            geometry.and_then(|(number, frame)| frame.map(|frame| ImagedWindow { number, frame }));
+        let imaged_window = geometry.and_then(|(number, frame)| {
+            frame.map(|frame| ImagedWindow {
+                number,
+                frame,
+                #[cfg(windows)]
+                point,
+            })
+        });
         let application_name = management.application_name(&grant);
+        #[cfg(windows)]
+        if imaged_window.is_none() {
+            let mut reply = point_in_another_window_reply(&application_name, "nothing was pressed");
+            admission.decorate(&mut reply);
+            return reply;
+        }
         let mut reply = self
             .press_and_diff(
                 PressCall {
@@ -2618,6 +2697,7 @@ where
             {
                 journal.windows_background_restore =
                     restore_admitted.then_some((&work, &restore_cancel));
+                journal.windows_bound_mutation(&work, restore_cancel.clone());
             }
             let refusal = check_linux_semantic_state(
                 source.as_ref(),
@@ -3181,6 +3261,7 @@ where
             {
                 journal.windows_background_restore =
                     restore_admitted.then_some((&work, &restore_cancel));
+                journal.windows_bound_mutation(&work, restore_cancel.clone());
             }
             if let Some(record) = fronting.row_record() {
                 journal.set_fronting(record);
@@ -3332,6 +3413,40 @@ fn same_application_steps(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_value_write_stopped_before_submission_reports_write_refused() {
+        let (outcome, reply) = super::write_result(
+            Err(super::ElementActionError::PlatformRefused(
+                "dispatch_stopped",
+            )),
+            false,
+            "AXValue",
+        );
+        assert_eq!(outcome, "delivery_unconfirmed");
+        assert_eq!(reply["reason"], "write_refused", "{reply}");
+        assert!(reply.get("detail").is_none(), "{reply}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_value_write_lost_after_submission_reports_unknown_dispatch() {
+        let (outcome, reply) = super::write_result(
+            Err(super::ElementActionError::Indeterminate),
+            false,
+            "AXValue",
+        );
+        assert_eq!(outcome, "dispatch_outcome_unknown");
+        assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+        assert_eq!(reply["detail"]["call"], "AXValue", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "application_did_not_answer",
+            "{reply}"
+        );
+        assert!(reply.get("reason").is_none(), "{reply}");
+    }
+
     use super::*;
     use cerebellum_computer::app_state::source::{
         AppStateReadError, FixtureElementToken, RawAppState,

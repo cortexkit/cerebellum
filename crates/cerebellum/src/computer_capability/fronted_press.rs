@@ -634,6 +634,8 @@ where
                         capability,
                         &grant,
                     );
+                    #[cfg(windows)]
+                    journal.windows_bound_mutation(&work, cancel.clone());
                     journal.hold_refusals();
                     journal
                 })

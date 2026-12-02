@@ -5,7 +5,9 @@ use super::super::{
     },
 };
 use super::inventory::{Fresh, LaunchInventory};
-use crate::app_state::source::{InstalledApp, OpenAppBounds, OpenAppError, OpenedApp};
+use crate::app_state::source::{
+    InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsMutation,
+};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
     desktop_window_numbers, file_identity, process_parents, retain_image_process,
@@ -47,51 +49,81 @@ fn dispatch<T>(
     start_classic()
 }
 
-fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, OpenAppError> {
-    if !may_start() {
-        return Err(OpenAppError::Failed);
-    }
-    if Instant::now() >= end {
-        return Err(OpenAppError::TimedOut);
-    }
+fn start_shortcut(
+    fresh: &Fresh,
+    end: Instant,
+    permit: &WindowsMutation,
+) -> Result<RetainedProcessHandle, OpenAppError> {
     let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
-    let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
-    if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
-    {
-        return Err(OpenAppError::IdentityMismatch);
-    }
-    if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
-        return Err(OpenAppError::Failed);
-    }
-    if Instant::now() >= end {
-        return Err(OpenAppError::TimedOut);
-    }
-    child.resume().map_err(launch_error)
+    create_and_resume(
+        end,
+        || permit.begin() && may_start() && !permit.stopped(),
+        || suspended_process(&fresh.final_path).map_err(launch_error),
+        |child| {
+            if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
+            {
+                return Err(OpenAppError::IdentityMismatch);
+            }
+            if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
+                return Err(OpenAppError::Failed);
+            }
+            Ok(())
+        },
+        |child| child.resume().map_err(launch_error),
+    )
+}
+
+fn create_and_resume<C, P>(
+    end: Instant,
+    permit: impl Fn() -> bool,
+    create: impl FnOnce() -> Result<C, OpenAppError>,
+    verify: impl FnOnce(&C) -> Result<(), OpenAppError>,
+    resume: impl FnOnce(C) -> Result<P, OpenAppError>,
+) -> Result<P, OpenAppError> {
+    let check = || {
+        if Instant::now() >= end || !permit() || Instant::now() >= end {
+            return Err(OpenAppError::TimedOut);
+        }
+        Ok(())
+    };
+    check()?;
+    let child = create()?;
+    verify(&child)?;
+    // Drop the exact suspended child if consent, the desktop or the call's
+    // budget changed while Windows verified the image mapping.
+    check()?;
+    resume(child)
 }
 
 pub(in crate::platform::windows) fn open(
     inventory: &LaunchInventory,
     app: &InstalledApp,
     bounds: OpenAppBounds,
+    permit: WindowsMutation,
     app_blocked: fn(&LiveIdentity) -> bool,
 ) -> Result<OpenedApp, OpenAppError> {
     let began = Instant::now();
-    let ready = began + bounds.ready_timeout;
+    let ready = permit.end.min(began + bounds.ready_timeout);
     let process_end = ready.min(began + bounds.process_timeout);
     if !may_start() || bounds.activates {
         return Err(OpenAppError::Failed);
     }
+    if permit.stopped() || Instant::now() >= process_end {
+        return Err(OpenAppError::TimedOut);
+    }
     let fresh = inventory
         .fresh(app.clone(), process_end.min(began + IDENTITY_BOUND))
         .ok_or(OpenAppError::Failed)?;
+    if permit.stopped() || Instant::now() >= process_end {
+        return Err(OpenAppError::TimedOut);
+    }
     let previous: HashSet<_> = desktop_window_numbers()
         .map_err(launch_error)?
         .into_iter()
         .collect();
-    let launched = dispatch(&fresh.principal, || start_shortcut(&fresh, process_end))?;
-    if Instant::now() >= process_end {
-        return Err(OpenAppError::TimedOut);
-    }
+    let launched = dispatch(&fresh.principal, || {
+        start_shortcut(&fresh, process_end, &permit)
+    })?;
     let started = Instant::now();
     let end = ready.min(started + bounds.window_timeout);
     let mut opened = OpenedApp {
@@ -103,10 +135,14 @@ pub(in crate::platform::windows) fn open(
         first_window_ms: None,
         windows_process_generation: None,
     };
-    while Instant::now() < end && is_default_desktop() {
+    // Once resumed, failure to observe a window cannot undo the launch.
+    while Instant::now() < end && !permit.stopped() && is_default_desktop() {
         if let Some((owner, number, generation)) =
             launched_window(&fresh, &launched, &previous, app_blocked, end)
         {
+            if Instant::now() >= end || permit.stopped() || !is_default_desktop() {
+                break;
+            }
             opened.pid = owner.pid();
             opened.has_window = true;
             opened.frontmost = super::foreground_window() == Some(number);
@@ -261,6 +297,45 @@ pub(in crate::platform::windows) fn observe_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_mutation_boundary_refuses_launch_after_stop() {
+        use std::cell::Cell;
+
+        struct Child<'a>(&'a Cell<u32>);
+        impl Drop for Child<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        for before_create in [true, false] {
+            let stopped = Cell::new(before_create);
+            let created = Cell::new(0);
+            let dropped = Cell::new(0);
+            let resumed = Cell::new(0);
+            let result = create_and_resume(
+                Instant::now() + Duration::from_secs(10),
+                || !stopped.get(),
+                || {
+                    created.set(created.get() + 1);
+                    Ok(Child(&dropped))
+                },
+                |_| {
+                    stopped.set(true);
+                    Ok(())
+                },
+                |_| {
+                    resumed.set(resumed.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(resumed.get(), 0, "stopped launch called resume");
+            assert!(result.is_err());
+            assert_eq!(created.get(), u32::from(!before_create));
+            assert_eq!(dropped.get(), created.get());
+        }
+    }
 
     #[test]
     fn windows_launch_dispatch_refuses_packaged_principal_before_start() {

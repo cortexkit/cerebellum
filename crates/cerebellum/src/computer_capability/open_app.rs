@@ -212,9 +212,13 @@ where
                 Ok(reservation) => reservation,
                 Err(_) => return read_audit_unavailable_reply(),
             };
-            // The computer gate point for a launch: once the call has been
-            // answered, no application is opened.
-            if !work.begin_mutation() {
+            // Windows claims dispatch only at the native create boundary.
+            // On other platforms the launch request itself marks dispatch.
+            #[cfg(windows)]
+            let stopped = work.stopped();
+            #[cfg(not(windows))]
+            let stopped = !work.begin_mutation();
+            if stopped {
                 let _ = audit
                     .finalize_rejected(reservation, br#"{"outcome":"dispatch_stopped"}"#.to_vec());
                 return super::quarantine::stopped_before_dispatch_reply();
@@ -244,6 +248,15 @@ where
         let restore_admitted = self.windows_background_restore_admitted;
         #[cfg(windows)]
         let restore_cancel = context.cancel.clone();
+        #[cfg(windows)]
+        let permit = {
+            let cancel = restore_cancel.clone();
+            cerebellum_computer::app_state::source::WindowsMutation::new(
+                work.deadline(),
+                work.gate(),
+                move || cancel.is_cancelled(),
+            )
+        };
         let opened = tokio::task::spawn_blocking(move || {
             let _ax = launch_work.bound_ax();
             #[cfg(windows)]
@@ -263,6 +276,10 @@ where
                     // delivery to the selected path and generation, and disclose
                     // any replacement instead of claiming it was already running.
                     return if let Some(url) = url {
+                        #[cfg(windows)]
+                        if !permit.begin() {
+                            return Err(OpenAppError::TimedOut);
+                        }
                         source.open_running_app_url(&launching, &process, &url, bounds)
                     } else {
                         source.opened_running_app(&launching, &process)
@@ -273,9 +290,20 @@ where
                 // platform was asked to open the app as a real launch attempt.
                 launch_started.store(true, Ordering::Release);
                 if let Some(url) = url {
+                    #[cfg(windows)]
+                    if !permit.begin() {
+                        return Err(OpenAppError::TimedOut);
+                    }
                     source.open_app_url(&launching, &url, bounds)
                 } else {
-                    source.open_app(&launching, bounds)
+                    #[cfg(windows)]
+                    {
+                        source.windows_open_app(&launching, bounds, permit)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        source.open_app(&launching, bounds)
+                    }
                 }
             };
             let opened = launch();

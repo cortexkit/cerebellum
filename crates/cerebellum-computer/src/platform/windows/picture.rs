@@ -9,9 +9,10 @@ use super::{
 };
 use crate::app_state::image::{ImageUnavailable, WindowImageCapture};
 use crate::capture::AcquisitionFence;
-use cerebellum_windows::{FrameReadError, WindowCaptureProperties};
+use cerebellum_windows::{FrameReadError, WindowCaptureProperties, WindowFrameTiming};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub fn startup_permissions(
@@ -124,6 +125,24 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 
 struct CaptureSlot;
 
+/// If a background picture fails, only this window may be brought forward for the retry.
+#[derive(Clone)]
+pub struct PictureTarget(Binding);
+
+impl std::fmt::Debug for PictureTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PictureTarget")
+            .field(&self.0.number)
+            .finish()
+    }
+}
+
+impl PictureTarget {
+    pub(super) fn revalidate(&self, target: &ProcessGrant) -> Option<Binding> {
+        (self.0.matches_grant(target) && self.0.eligible_for_picture()).then(|| self.0.clone())
+    }
+}
+
 impl CaptureSlot {
     fn try_take() -> Option<Self> {
         CAPTURING
@@ -143,6 +162,7 @@ pub(super) fn capture(
     target: &ProcessGrant,
     deadline: Instant,
     may_acquire: &AcquisitionFence,
+    retry: Option<&mut Option<PictureTarget>>,
 ) -> Result<WindowImageCapture, ImageUnavailable> {
     let failed = ImageUnavailable::CaptureFailed;
     check_deadline(deadline, may_acquire)?;
@@ -151,20 +171,35 @@ pub(super) fn capture(
     let target = target.clone();
     let fence = may_acquire.clone();
     let fronted = FRONTED_WINDOW.with(|slot| slot.borrow().clone());
+    let selected = Arc::new(Mutex::new(None));
+    let worker_selection = selected.clone();
+    let publish = retry.is_some();
     std::thread::Builder::new()
         .name("windows-window-picture".into())
         .spawn(move || {
             subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-            let result = capture_on_worker(&target, deadline, &fence, fronted.as_ref());
+            let result = capture_on_worker(
+                &target,
+                deadline,
+                &fence,
+                fronted.as_ref(),
+                publish.then_some(worker_selection.as_ref()),
+            );
             drop(slot);
             let _ = ready.send(result);
         })
         .map_err(|_| failed)?;
     let result = wait
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| failed)?;
+        .map_err(|_| failed);
+    if let Some(retry) = retry {
+        *retry = selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
     check_deadline(deadline, may_acquire)?;
-    result
+    result?
 }
 
 fn check_deadline(
@@ -189,6 +224,11 @@ fn window_properties(reading: WindowCaptureProperties) -> Result<(), ImageUnavai
     }
 }
 
+fn composed_during_capture(timing: &WindowFrameTiming) -> bool {
+    matches!((timing.start, timing.compositor, timing.receipt),
+        (Some(start), Some(compositor), Some(receipt)) if start > 0 && start <= compositor && compositor <= receipt)
+}
+
 pub(super) fn permits_picture_front(number: u32) -> bool {
     window_properties(cerebellum_windows::window_capture_properties(number)).is_ok()
 }
@@ -198,6 +238,7 @@ fn capture_on_worker(
     deadline: Instant,
     may_acquire: &AcquisitionFence,
     fronted: Option<&Binding>,
+    selected: Option<&Mutex<Option<PictureTarget>>>,
 ) -> Result<WindowImageCapture, ImageUnavailable> {
     let failed = ImageUnavailable::CaptureFailed;
     if !cerebellum_windows::per_monitor_v2() {
@@ -207,7 +248,7 @@ fn capture_on_worker(
         .process_generation_evidence
         .parse()
         .map_err(|_| failed)?;
-    let retained = windows::retain(target.pid, generation).map_err(|_| failed)?;
+    let retained = Arc::new(windows::retain(target.pid, generation).map_err(|_| failed)?);
     let chosen = if let Some(binding) = fronted {
         windows::bound_window(&retained, target.pid, binding.number)
             .map_err(|_| failed)?
@@ -242,13 +283,23 @@ fn capture_on_worker(
     };
     confirm()?;
     check_deadline(deadline, may_acquire)?;
+    if let Some(selected) = selected {
+        let binding = Binding::read(hwnd, Some(retained.clone()))
+            .filter(|binding| binding.proof == chosen.proof)
+            .ok_or(failed)?;
+        *selected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PictureTarget(binding));
+    }
     let mut prepared = Err(failed);
     let jpeg =
         cerebellum_windows::first_window_jpeg(hwnd, deadline, may_acquire.as_ref(), |source| {
             prepared = (|| {
-                // A frame sampled during a resize or a DPI transition need not
-                // describe the window's composition bounds. Do not issue coordinates for it.
+                // Receipt time bounds the worker, not the age of the frame.
+                // Even an in-interval compositor sample need not contain a
+                // fresh repaint from a covered window.
                 if source.received_at >= deadline
+                    || !composed_during_capture(&source.timing)
                     || (f64::from(source.width), f64::from(source.height)) != (frame[2], frame[3])
                 {
                     return Err(failed);
@@ -283,6 +334,9 @@ fn capture_on_worker(
         window_points: (frame[2], frame[3]),
         captured_px,
         exact_axes: true,
+        // Graphics Capture supplies a pixel extent, not the composed frame's
+        // desktop origin or DPI. Matching endpoint bounds cannot prove either.
+        view_only: true,
         jpeg,
     })
 }
@@ -291,6 +345,21 @@ fn capture_on_worker(
 mod tests {
     use super::*;
     use crate::platform::{VocabularyDigestInputs, COMPUTER_ACTION_VOCABULARY_SHA256};
+
+    #[test]
+    fn compositor_time_must_fall_between_capture_start_and_receipt() {
+        let composed = |compositor| {
+            composed_during_capture(&WindowFrameTiming {
+                start: Some(200),
+                compositor,
+                receipt: Some(300),
+            })
+        };
+        assert!(composed(Some(250)));
+        assert!(!composed(Some(199)));
+        assert!(!composed(Some(301)));
+        assert!(!composed(None));
+    }
 
     fn reviewed() -> ImmutableReleaseInputs {
         let pin = || Some(COMPUTER_ACTION_VOCABULARY_SHA256.into());

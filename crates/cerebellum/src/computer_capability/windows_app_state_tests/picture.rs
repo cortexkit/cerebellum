@@ -39,7 +39,7 @@ fn picture_rig(pid: u32) -> (crate::Planes, String) {
 
 #[tokio::test]
 #[ignore = "requires the split-token interactive Windows WGC runner and the covered, multi-window signed picture fixture"]
-async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
+async fn wire_picture_is_scaled_but_has_no_action_frame() {
     let foreground = desktop();
     let pid = number("CK_WINDOWS_CAPTURE_FIXTURE_PID");
     let expected_hwnd = number("CK_WINDOWS_CAPTURE_FIXTURE_HWND");
@@ -64,24 +64,14 @@ async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
     let id = reply["image"]["image_id"]
         .as_str()
         .unwrap_or_else(|| panic!("{reply}"));
-    let (hwnd, frame) = planes
+    assert!(planes
         .management
         .app_state_sessions()
         .image_window_geometry("test-session", id)
-        .expect("framed image");
-    assert_eq!(hwnd, expected_hwnd);
+        .is_none());
     let expected = cerebellum_windows::window_state_facts(expected_hwnd)
         .unwrap()
         .bounds;
-    assert_eq!(
-        frame,
-        Some([
-            f64::from(expected.left),
-            f64::from(expected.top),
-            f64::from(expected.right - expected.left),
-            f64::from(expected.bottom - expected.top)
-        ])
-    );
     let image = planes
         .management
         .app_state_sessions()
@@ -91,12 +81,6 @@ async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
         image.width_px < (expected.right - expected.left) as u32,
         "fixture window must need resampling"
     );
-    let point = image.mapping.pixel_to_desktop(
-        f64::from(image.width_px) / 2.0,
-        f64::from(image.height_px) / 2.0,
-    );
-    assert!((point.0 - f64::from(expected.left + expected.right) / 2.0).abs() < 0.01);
-    assert!((point.1 - f64::from(expected.top + expected.bottom) / 2.0).abs() < 0.01);
     assert_eq!(
         cerebellum_windows::foreground_window_number(),
         Some(foreground)

@@ -88,7 +88,7 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
+    pub(super) fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
         let root = window_identity_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
@@ -132,6 +132,19 @@ impl Binding {
 
     fn safe_integrity(&self) -> bool {
         readable_integrity(&self.owner) && readable_integrity(&self.target)
+    }
+
+    pub(super) fn eligible_for_picture(&self) -> bool {
+        self.current()
+            && self.safe_integrity()
+            && windows::bound_window(&self.target, self.pid(), self.number)
+                .is_ok_and(|window| window.is_some_and(|window| window.proof == self.proof))
+            && super::picture::permits_picture_front(self.number)
+    }
+
+    pub(super) fn matches_grant(&self, grant: &ProcessGrant) -> bool {
+        self.pid() == grant.pid
+            && grant.process_generation_evidence.parse::<u64>() == Ok(self.target_start)
     }
 
     fn is_shell_desktop(&self) -> bool {

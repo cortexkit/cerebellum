@@ -466,12 +466,80 @@ pub trait CursorWindowWatch: Send {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+/// A call's absolute cutoff and revocable permission to start a Windows effect.
+pub struct WindowsMutation {
+    pub end: std::time::Instant,
+    gate: std::sync::Arc<dyn crate::dispatch::MutationGate>,
+    cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(windows)]
+impl WindowsMutation {
+    pub fn new(
+        end: std::time::Instant,
+        gate: std::sync::Arc<dyn crate::dispatch::MutationGate>,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            end,
+            gate,
+            cancelled: std::sync::Arc::new(cancelled),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        std::time::Instant::now() >= self.end || (self.cancelled)() || self.gate.stopped()
+    }
+
+    pub fn begin(&self) -> bool {
+        !self.stopped() && self.gate.begin_mutation() && !self.stopped()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+/// The desktop point and frame that selected an element during a point press.
+pub struct WindowsPointPress {
+    pub window: u32,
+    pub frame: [f64; 4],
+    pub point: (f64, f64),
+}
+
 /// Reads an application's state and acts on its elements. One implementation
 /// per platform, and a fixture for tests.
 ///
 /// Everything but the read has a refusing default, so a platform or fixture
 /// that only reads still compiles and every action on it is refused by name.
 pub trait AppStateSource: Send + Sync {
+    #[cfg(windows)]
+    fn windows_press(
+        &self,
+        element: &ElementHandle,
+        _point: Option<WindowsPointPress>,
+        permit: WindowsMutation,
+    ) -> Result<(), ElementActionError> {
+        if !permit.begin() {
+            return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
+        }
+        self.press(element)
+    }
+
+    #[cfg(windows)]
+    fn windows_write_text(
+        &self,
+        element: &ElementHandle,
+        attribute: TextAttribute,
+        text: &str,
+        permit: WindowsMutation,
+    ) -> Result<(), ElementActionError> {
+        if !permit.begin() {
+            return Err(ElementActionError::PlatformRefused("dispatch_stopped"));
+        }
+        self.write_text(element, attribute, text)
+    }
+
     /// Check whether this element can be acted on without touching a password,
     /// payment field or other input the platform cannot classify safely.
     fn semantic_action_floor(
@@ -864,6 +932,19 @@ pub trait AppStateSource: Send + Sync {
         _bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
         Err(OpenAppError::Failed)
+    }
+
+    #[cfg(windows)]
+    fn windows_open_app(
+        &self,
+        app: &InstalledApp,
+        bounds: OpenAppBounds,
+        permit: WindowsMutation,
+    ) -> Result<OpenedApp, OpenAppError> {
+        if !permit.begin() {
+            return Err(OpenAppError::TimedOut);
+        }
+        self.open_app(app, bounds)
     }
 }
 
