@@ -165,8 +165,20 @@ async fn assert_cancel_served(bridge: &UserBrowserBridge, session: &mut UnixStre
     .expect("a blocked verification must not delay Cancel");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_verifiers_are_bounded_and_do_not_delay_cancel_or_admit_late() {
+    // Keep virtual time from auto-advancing while socket I/O or detached
+    // verifier threads are pending. The wall-clock watchdog only catches hangs.
+    let (_test_running, test_ended) = std::sync::mpsc::channel::<()>();
+    let watchdog =
+        tokio::task::spawn_blocking(move || test_ended.recv_timeout(Duration::from_secs(30)));
+    tokio::select! {
+        () = exercise_stalled_verifier_waves() => (),
+        _ = watchdog => panic!("the socket test stalled with verification time paused"),
+    }
+}
+
+async fn exercise_stalled_verifier_waves() {
     let directory = PrivateDirectory::new();
     let path = directory.socket_path();
     let bridge = UserBrowserBridge::new();
@@ -199,28 +211,23 @@ async fn stalled_verifiers_are_bounded_and_do_not_delay_cancel_or_admit_late() {
     let (mut session, epoch) = accepted(&path).await;
 
     let mut observed_handles = Vec::new();
-    for wave in 0..2 {
+    // The first eight timed-out workers fill the abandoned pool. The third
+    // wave must still start, then retain all four ordinary permits on timeout.
+    for wave in 0..3 {
         let mut refused = Vec::new();
         for _ in 0..4 {
             refused.push(connect(&path).await);
             let observer = timeout(HANG_GUARD, monitors.recv()).await.unwrap().unwrap();
-            observed_handles.push(UnixStream::from_std(observer).unwrap());
+            observed_handles.push(observer);
         }
         let mut excess = connect(&path).await;
         assert_closed(&mut excess, Duration::from_millis(750)).await;
         if wave == 0 {
             write_frame(&mut refused[0], &hello()).await.unwrap();
-            let ((), refusal) = tokio::join!(
-                assert_cancel_served(&bridge, &mut session),
-                timeout(
-                    VERIFICATION_GUARD,
-                    assert_refused(&mut refused[0], "unsigned_peer")
-                ),
-            );
-            refusal.expect("the stalled verifier exceeded its one-second deadline");
-            assert_closed(&mut refused[0], HANG_GUARD).await;
-            refused.remove(0);
+            assert_cancel_served(&bridge, &mut session).await;
         }
+        // Cross the one-second deadline, allowing for Tokio's timer rounding.
+        tokio::time::advance(Duration::from_millis(1001)).await;
         for client in &mut refused {
             assert_refused(client, "unsigned_peer").await;
             assert_closed(client, HANG_GUARD).await;
@@ -230,21 +237,23 @@ async fn stalled_verifiers_are_bounded_and_do_not_delay_cancel_or_admit_late() {
     assert_closed(&mut excess, Duration::from_millis(750)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        9,
-        "one control and two waves of four stalled workers"
+        13,
+        "one control and three waves of four stalled workers"
     );
     assert_eq!(bridge.connected_epoch(), Some(epoch));
-    for observer in &mut observed_handles {
-        assert!(
-            timeout(Duration::from_millis(20), observer.read(&mut [0; 1]))
-                .await
-                .is_err()
+    for mut observer in &observed_handles {
+        assert_eq!(
+            std::io::Read::read(&mut observer, &mut [0; 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+            "the detached worker must still hold its socket"
         );
     }
 
     release.0.release();
-    for observer in &mut observed_handles {
-        assert_closed(observer, HANG_GUARD).await;
+    for observer in observed_handles {
+        assert_closed(&mut UnixStream::from_std(observer).unwrap(), HANG_GUARD).await;
     }
     assert_eq!(bridge.connected_epoch(), Some(epoch));
 }
