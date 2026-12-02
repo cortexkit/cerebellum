@@ -1440,6 +1440,48 @@ fn crash_orphaned_capture_is_finalized_by_startup_reconciliation() {
     );
 }
 
+#[test]
+fn crash_orphaned_launch_intent_uses_the_platform_recovery_kind() {
+    let mut audit = audit();
+    let capability = ComputerCapability::OpenApp;
+    let rung = ContainmentRung::GlobalNone;
+    let observation = ObservationState::HumanUnobserved;
+    let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
+    let handle = audit.reserve(identity(), descriptor).unwrap();
+    let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
+        .dispatch_material(capability.capability_id().as_bytes().to_vec());
+    audit
+        .commit_dispatched(handle, &dispatch, b"app_grant".to_vec(), None)
+        .unwrap();
+
+    audit.startup_reconcile(10).unwrap();
+
+    #[cfg(windows)]
+    let (terminal, kind, settled) = (
+        ComputerTerminalKind::DispatchOutcomeUnknown,
+        "dispatch_outcome_unknown",
+        false,
+    );
+    #[cfg(not(windows))]
+    let (terminal, kind, settled) = (
+        ComputerTerminalKind::RecoveryDispatchFinalized,
+        "recovery_dispatch_finalized",
+        true,
+    );
+    let entry = ComputerJournalCodec::decode_entry(&audit.journal().export_bytes()).unwrap();
+    assert_eq!(entry["phase"], "recovery_terminal");
+    assert_eq!(entry["classification"], "indeterminate");
+    assert_eq!(entry["terminal_kind"], kind);
+    assert_eq!(entry["settled"], settled);
+    assert_eq!(
+        audit
+            .read_computer_audit_record(handle.sequence())
+            .unwrap()
+            .terminal_kind,
+        Some(terminal)
+    );
+}
+
 /// A journal written before `click` and `screenshot` were retired still loads.
 ///
 /// The fixture is a real `computer.json`, written by the journal code as it
