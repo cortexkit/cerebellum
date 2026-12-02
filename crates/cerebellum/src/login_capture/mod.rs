@@ -1026,7 +1026,7 @@ impl HandoffFailure {
             self,
             Self::Present(CapturePresentError::WindowsForegroundDenied)
         ) {
-            reply["error_text"] = Value::String(WINDOWS_FOREGROUND_REFUSAL.into());
+            reply["message"] = Value::String(WINDOWS_FOREGROUND_REFUSAL.into());
         }
         reply
     }

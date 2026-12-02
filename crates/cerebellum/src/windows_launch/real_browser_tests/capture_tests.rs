@@ -35,7 +35,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
         assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
         assert_eq!(reply["stage"], "present", "{reply}");
         assert_eq!(
-            reply["error_text"],
+            reply["message"],
             "Windows kept the browser window behind other windows; its taskbar button is flashing"
         );
         assert!(trace

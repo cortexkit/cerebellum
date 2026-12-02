@@ -1944,6 +1944,18 @@ async fn unchanged_inputs_wait_for_the_retry_interval() {
 }
 
 #[tokio::test]
+async fn windows_foreground_refusal_passes_capture_login_result_schema() {
+    let fixture = fixture();
+    fixture.launcher.script.lock().unwrap().present_error =
+        Some(CapturePresentError::WindowsForegroundDenied);
+
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
+    assert_eq!(outcome.reply["stage"], "present");
+    validate(&outcome.reply);
+}
+
+#[tokio::test]
 async fn foreground_refusal_never_sends_a_handoff_and_disposes_the_profile() {
     let fixture = fixture();
     fixture.launcher.script.lock().unwrap().present_error =
@@ -1967,7 +1979,7 @@ async fn foreground_refusal_never_sends_a_handoff_and_disposes_the_profile() {
     assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
     assert_eq!(outcome.reply["stage"], "present");
     assert_eq!(
-        outcome.reply["error_text"],
+        outcome.reply["message"],
         "Windows kept the browser window behind other windows; its taskbar button is flashing"
     );
     assert!(!fixture.events.contains_prefix("cookie_names:"));
