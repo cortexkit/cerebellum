@@ -326,12 +326,22 @@ def main(args):
 def remove_scratch(root):
     # Waiting for Chrome's main process isn't enough on Windows: helper
     # processes that taskkill /T is still ending can hold profile files open
-    # for a moment, and deleting then fails with a sharing violation. Retry
-    # for a bounded time, and still fail the run if the files stay locked.
+    # for a moment (a sharing violation), or remove their own files while the
+    # walk is running (file not found). Skip files that are already gone, and
+    # retry locked ones for a bounded time; still fail if they stay locked.
+    def skip_missing(function, path, error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    # `onexc` exists from Python 3.12; the Debian container runs an older one.
+    if sys.version_info >= (3, 12):
+        handler = {"onexc": skip_missing}
+    else:
+        handler = {"onerror": lambda function, path, info: skip_missing(function, path, info[1])}
     deadline = time.monotonic() + 15
     while True:
         try:
-            shutil.rmtree(root)
+            shutil.rmtree(root, **handler)
             return
         except PermissionError:
             if not WINDOWS or time.monotonic() >= deadline:
