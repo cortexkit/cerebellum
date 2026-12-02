@@ -865,7 +865,7 @@ where
     hold_refusals: bool,
     pub(super) effects: ActionEffects,
     #[cfg(windows)]
-    windows_background_restore_admitted: bool,
+    windows_background_restore: Option<(&'a super::quarantine::CallWork, &'a CancelHandle)>,
 }
 
 impl<'a, R, T, S> ElementJournal<'a, R, T, S>
@@ -892,7 +892,7 @@ where
             hold_refusals: false,
             effects: ActionEffects::default(),
             #[cfg(windows)]
-            windows_background_restore_admitted: false,
+            windows_background_restore: None,
         }
     }
 
@@ -1210,11 +1210,8 @@ where
         _ => source.press(handle),
     };
     #[cfg(windows)]
-    let (dispatched, background_change) = windows_background::sample_mutation(
-        grant,
-        journal.windows_background_restore_admitted,
-        dispatch,
-    );
+    let (dispatched, background_change) =
+        windows_background::sample_mutation(grant, journal.windows_background_restore, dispatch);
     #[cfg(not(windows))]
     let dispatched = dispatch();
     journal.effects.sample(source, grant);
@@ -1408,11 +1405,8 @@ where
     journal.effects = ActionEffects::before(source, grant);
     let write = || source.write_text(handle, attribute, text);
     #[cfg(windows)]
-    let (written, background_change) = windows_background::sample_mutation(
-        grant,
-        journal.windows_background_restore_admitted,
-        write,
-    );
+    let (written, background_change) =
+        windows_background::sample_mutation(grant, journal.windows_background_restore, write);
     #[cfg(not(windows))]
     let written = write();
     #[cfg(target_os = "linux")]
@@ -2613,6 +2607,8 @@ where
         super::fronting::action_row_started();
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(windows)]
+        let restore_cancel = cancel.clone();
         let mut reply = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = AccessibilityReadScope::new(grant.pid, None);
@@ -2620,7 +2616,8 @@ where
                 ElementJournal::new(audit, identity, ComputerCapability::WriteText, &grant);
             #[cfg(windows)]
             {
-                journal.windows_background_restore_admitted = restore_admitted;
+                journal.windows_background_restore =
+                    restore_admitted.then_some((&work, &restore_cancel));
             }
             let refusal = check_linux_semantic_state(
                 source.as_ref(),
@@ -3174,13 +3171,16 @@ where
         );
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(windows)]
+        let restore_cancel = cancel.clone();
         let (mut reply, effects) = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = AccessibilityReadScope::new(grant.pid, reads);
             let mut journal = ElementJournal::new(audit, identity.clone(), capability, &grant);
             #[cfg(windows)]
             {
-                journal.windows_background_restore_admitted = restore_admitted;
+                journal.windows_background_restore =
+                    restore_admitted.then_some((&work, &restore_cancel));
             }
             if let Some(record) = fronting.row_record() {
                 journal.set_fronting(record);

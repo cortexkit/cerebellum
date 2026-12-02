@@ -1,15 +1,21 @@
 use super::{ElementJournal, JournalStorage, Redactor, SeverityTaxonomy, Value};
-use crate::computer_capability::fronting::Fronting;
+use crate::computer_capability::{fronting::Fronting, quarantine::CallWork};
+use crate::CancelHandle;
 use cerebellum_computer::platform::{windows::fronting::BackgroundForeground, ProcessGrant};
+use std::time::Instant;
 
 pub(super) fn sample_mutation<T>(
     target: &ProcessGrant,
-    admitted: bool,
+    admission: Option<(&CallWork, &CancelHandle)>,
     mutate: impl FnOnce() -> T,
 ) -> (T, Option<Fronting>) {
     sample_with(BackgroundForeground::sample(), mutate, |before| {
         before
-            .after_mutation(admitted, target)
+            .after_mutation(admission.is_some(), target, || {
+                admission.is_some_and(|(work, cancel)| {
+                    Instant::now() < work.deadline() && !work.stopped() && !cancel.is_cancelled()
+                })
+            })
             .map(Fronting::windows_background)
     })
 }

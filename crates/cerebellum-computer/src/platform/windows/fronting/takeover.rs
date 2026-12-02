@@ -503,6 +503,15 @@ pub(in crate::platform::windows) fn dispatch_takeover(
             "takeover token does not admit this action",
         ));
     }
+    if matches!(
+        request.synthetic.action,
+        SyntheticAction::MovePointer { .. } | SyntheticAction::Scroll { .. }
+    ) && !super::NATIVE_PAYLOAD_DELIVERY_PROVEN
+    {
+        return Err(DriverError::Unsupported(
+            "Windows global synthetic dispatch",
+        ));
+    }
     let steps = plan(
         &request.synthetic.action,
         WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED,

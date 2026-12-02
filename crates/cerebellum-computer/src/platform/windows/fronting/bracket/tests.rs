@@ -129,6 +129,11 @@ impl Observer for Echo {
             last_input_ms: None,
         })
     }
+
+    fn restore_observation(&self) -> RestoreObservation {
+        let snapshot = self.snapshot();
+        Box::new(move || snapshot)
+    }
 }
 
 #[derive(Default)]
@@ -605,6 +610,36 @@ fn native_read_and_dispatch_require_the_observer_and_consume_hooks_once() {
         .unwrap();
     assert_eq!(report.stop, Some(BracketStop::ObserverUnavailable));
     assert_eq!(report.posts_returned, 0);
+}
+
+#[test]
+fn native_keyboard_refuses_before_using_an_unproven_focus() {
+    let mut driver = WindowsPlatformDriver::default();
+    for action in [
+        SyntheticAction::type_text("not posted"),
+        SyntheticAction::key_combination(SyntheticKey::Escape, SyntheticKeyModifiers::NONE),
+    ] {
+        assert!(driver.accept_fronted_dispatch_hooks(Box::new(Hooks::default())));
+        let report = driver
+            .dispatch_fronted(
+                FrontedDispatchRequest {
+                    synthetic: SyntheticDispatchRequest {
+                        target: ProcessGrant {
+                            pid: 0,
+                            bundle_identity: "unproven recipient".into(),
+                            process_generation_evidence: "unreadable".into(),
+                        },
+                        action,
+                    },
+                    maximum_interval_ms: 200,
+                    maximum_seize_detection_latency_ms: 50,
+                },
+                &|| panic!("a withheld payload must not enter the native bracket"),
+            )
+            .unwrap();
+        assert_eq!(report.stop, Some(BracketStop::ObserverUnavailable));
+        assert_eq!(report.posts_returned, 0);
+    }
 }
 
 #[test]

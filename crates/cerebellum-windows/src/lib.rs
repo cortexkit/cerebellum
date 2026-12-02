@@ -151,7 +151,8 @@ pub use named_pipe::{
 pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
 pub use pointer_facts::{
-    cursor_position, gui_thread_capture, mouse_wheel_routing, virtual_screen, window_at_point,
+    cursor_position, gui_thread_capture, mouse_wheel_routing, physical_cursor_position,
+    physical_display_modes, virtual_screen, window_at_point, PhysicalDisplayMode,
 };
 #[cfg(windows)]
 pub use process_readings::system_time_100ns;

@@ -33,8 +33,9 @@ impl BackgroundForeground {
         self,
         admitted: bool,
         target: &ProcessGrant,
+        may_restore: impl Fn() -> bool,
     ) -> Option<BackgroundRestore> {
-        self.finish(admitted, |after| {
+        self.finish(admitted, may_restore, |after| {
             after.pid() == target.pid
                 && generation(&after.target).is_some_and(|start| {
                     target.process_generation_evidence.parse::<u64>() == Ok(start)
@@ -49,27 +50,33 @@ impl BackgroundForeground {
         principal: &str,
         app_blocked: fn(&LiveIdentity) -> bool,
         deadline: Instant,
+        may_restore: impl Fn() -> bool,
     ) -> Option<BackgroundRestore> {
-        self.finish(admitted, |after| {
-            let Some((pid, started)) = opened else {
-                return false;
-            };
-            pid == after.pid()
-                && live_identity(pid, deadline).is_ok_and(|identity| {
-                    launch_focus_matches(
-                        &identity,
-                        principal,
-                        started,
-                        generation(&after.target),
-                        app_blocked,
-                    )
-                })
-        })
+        self.finish(
+            admitted,
+            || Instant::now() < deadline && may_restore(),
+            |after| {
+                let Some((pid, started)) = opened else {
+                    return false;
+                };
+                pid == after.pid()
+                    && live_identity(pid, deadline).is_ok_and(|identity| {
+                        launch_focus_matches(
+                            &identity,
+                            principal,
+                            started,
+                            generation(&after.target),
+                            app_blocked,
+                        )
+                    })
+            },
+        )
     }
 
     fn finish(
         self,
         admitted: bool,
+        may_restore: impl Fn() -> bool,
         belongs_to_target: impl FnOnce(&Binding) -> bool,
     ) -> Option<BackgroundRestore> {
         let after = Self::sample();
@@ -88,13 +95,13 @@ impl BackgroundForeground {
                 let (Some(before), Some(after)) = (&self.binding, &after.binding) else {
                     return BackgroundRestore::LeftInFront;
                 };
-                if !belongs_to_target(after) {
+                if !may_restore() || !belongs_to_target(after) {
                     return BackgroundRestore::LeftInFront;
                 }
                 let Some(_lane) = take_foreground_lane() else {
                     return BackgroundRestore::LeftInFront;
                 };
-                restore(before, after, input)
+                restore(before, after, input, may_restore)
             },
         ))
     }
@@ -127,7 +134,12 @@ fn after_change(
     }
 }
 
-fn restore(before: &Binding, after: &Binding, input: u32) -> BackgroundRestore {
+fn restore(
+    before: &Binding,
+    after: &Binding,
+    input: u32,
+    may_restore: impl FnOnce() -> bool,
+) -> BackgroundRestore {
     let changed_input = |now: Option<u32>| match now {
         Some(now) if now != input => Some(BackgroundRestore::SkippedPerson { input: true }),
         None => Some(BackgroundRestore::LeftInFront),
@@ -145,24 +157,51 @@ fn restore(before: &Binding, after: &Binding, input: u32) -> BackgroundRestore {
     if !after.is_foreground() {
         return BackgroundRestore::SkippedPerson { input: false };
     }
+    // Exactly one request, to the retained original HWND, followed by a
+    // reading. A refusal does not authorize another attempt.
+    if !desktop_safe() {
+        return BackgroundRestore::LeftInFront;
+    }
+    if !before.current() {
+        return BackgroundRestore::Failed;
+    }
+    if !after.is_foreground() {
+        return BackgroundRestore::SkippedPerson { input: false };
+    }
     if let Some(stop) = changed_input(last_input_tick()) {
         return stop;
     }
-    // Exactly one request, to the retained original HWND, followed by a
-    // reading. A refusal does not authorize another attempt.
-    if foreground_window_number() != Some(after.number) {
-        return BackgroundRestore::SkippedPerson { input: false };
-    }
-    if set_foreground_window(before.number) && before.is_foreground() {
-        BackgroundRestore::Restored
-    } else {
-        BackgroundRestore::Failed
+    attempt_restore(may_restore, || {
+        set_foreground_window(before.number) && before.is_foreground()
+    })
+}
+
+fn attempt_restore(
+    may_restore: impl FnOnce() -> bool,
+    write: impl FnOnce() -> bool,
+) -> BackgroundRestore {
+    match may_restore() {
+        false => BackgroundRestore::LeftInFront,
+        true if write() => BackgroundRestore::Restored,
+        true => BackgroundRestore::Failed,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_stop_after_preflight_does_not_write_foreground() {
+        let live = std::cell::Cell::new(true);
+        let permit = || live.get();
+        assert!(permit());
+        live.set(false);
+        assert_eq!(
+            attempt_restore(permit, || panic!("a stopped call may not restore")),
+            BackgroundRestore::LeftInFront
+        );
+    }
 
     #[test]
     fn windows_background_restore_refuses_blocked_or_recycled_launch_owner() {

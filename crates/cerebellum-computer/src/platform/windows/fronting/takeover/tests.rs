@@ -71,6 +71,29 @@ fn click_and_drag_are_withheld_before_desktop_or_observer_work() {
 }
 
 #[test]
+fn native_move_and_scroll_refuse_before_unproved_delivery() {
+    for (action, scope) in [
+        (
+            SyntheticAction::move_pointer(point(START)),
+            TakeoverAction::Move,
+        ),
+        (
+            SyntheticAction::scroll(SyntheticScrollUnit::Line, 1),
+            TakeoverAction::Scroll,
+        ),
+    ] {
+        assert_eq!(
+            dispatch_takeover(request(action, scope), Some(5), None, &|| {
+                panic!("a withheld pointer payload must not reach desktop checks")
+            }),
+            Err(DriverError::Unsupported(
+                "Windows global synthetic dispatch"
+            ))
+        );
+    }
+}
+
+#[test]
 fn absolute_coordinates_round_trip_on_a_negative_origin_virtual_desktop() {
     let screen = [-1920, -300, 4480, 1740];
     for point in [(-1920, -300), (-1, -1), (0, 0), (2559, 1439)] {

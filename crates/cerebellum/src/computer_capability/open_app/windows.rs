@@ -37,6 +37,7 @@ pub(super) fn foreground_change(
     process: Option<(u32, u64)>,
     principal: &str,
     deadline: Instant,
+    may_restore: impl Fn() -> bool,
 ) -> Option<Fronting> {
     before
         .after_launch(
@@ -45,6 +46,7 @@ pub(super) fn foreground_change(
             principal,
             crate::computer_capability::windows_identity::blocked,
             deadline,
+            may_restore,
         )
         .map(Fronting::windows_background)
 }

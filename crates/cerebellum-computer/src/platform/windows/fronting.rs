@@ -17,6 +17,11 @@ mod bracket;
 mod observer;
 mod pieces;
 mod takeover;
+
+// The low-level hooks cannot prove who receives the event, whether queued
+// events have cleared, or whether a key/button up safely pairs with its down
+// after the person takes over. Keep native payloads out of SendInput.
+const NATIVE_PAYLOAD_DELIVERY_PROVEN: bool = false;
 pub use background::{BackgroundForeground, BackgroundRestore};
 use bracket::Observer;
 pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};

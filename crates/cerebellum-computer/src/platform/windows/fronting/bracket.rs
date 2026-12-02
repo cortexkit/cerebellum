@@ -25,12 +25,15 @@ impl std::fmt::Debug for FrontedHookSlot {
     }
 }
 
+pub(super) type RestoreObservation = Box<dyn Fn() -> Option<HardwareInputSnapshot> + Send + Sync>;
+
 pub(super) trait Observer: Send + Sync {
     fn idle(&self) -> IdleReading;
     fn drain(&self) -> Vec<SourcedInputEvent>;
     fn probe(&self) -> HeartbeatProbe;
     fn echo(&self, probe: HeartbeatProbe, watcher: &mut SeizeWatcher) -> HeartbeatObservation;
     fn snapshot(&self) -> Option<HardwareInputSnapshot>;
+    fn restore_observation(&self) -> RestoreObservation;
     fn may_front(&self) -> bool {
         true
     }
@@ -251,7 +254,7 @@ impl<D: Desktop> RestoreHostSource for WindowsBracketHost<'_, D> {
             desk: Arc::clone(&self.desk),
             target: Arc::clone(&self.target),
             previous: Arc::clone(&self.previous),
-            observer: Arc::clone(&self.observer),
+            observe_input: self.observer.restore_observation(),
             remembered: false,
             attempted: false,
         })
@@ -262,7 +265,7 @@ struct WindowsRestoreHost<D: Desktop> {
     desk: Arc<D>,
     target: Arc<D::Window>,
     previous: Arc<D::Window>,
-    observer: Arc<dyn Observer>,
+    observe_input: RestoreObservation,
     remembered: bool,
     attempted: bool,
 }
@@ -315,7 +318,7 @@ impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
         self.desk.activate(&self.previous)
     }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
-        self.observer.snapshot()
+        (self.observe_input)()
     }
 }
 
@@ -435,6 +438,9 @@ pub(in crate::platform::windows) fn run_native(
         report_finished(hooks, &report, false);
         Ok(report)
     };
+    if matches!(work, NativeWork::Dispatch(_)) && !super::NATIVE_PAYLOAD_DELIVERY_PROVEN {
+        return refuse(hooks, BracketStop::ObserverUnavailable);
+    }
     if cancelled() {
         return refuse(hooks, BracketStop::Cancelled);
     }
@@ -571,7 +577,7 @@ pub(in crate::platform::windows) fn run_native(
         confirmed: sequence.confirmed,
         unverified: sequence.unverified,
         uncertain: sequence.uncertain,
-        person_input_swallowed: observer.person() && !observer.lost(),
+        person_input_swallowed: false,
     });
     Ok(report)
 }

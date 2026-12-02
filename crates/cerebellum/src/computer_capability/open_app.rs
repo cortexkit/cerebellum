@@ -242,6 +242,8 @@ where
             self.fronting_admission(&context.consent, false).mode == AppUse::Background;
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(windows)]
+        let restore_cancel = context.cancel.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let _ax = launch_work.bound_ax();
             #[cfg(windows)]
@@ -287,6 +289,7 @@ where
                     }),
                     &launching.bundle_identity,
                     launch_work.deadline(),
+                    || !launch_work.stopped() && !restore_cancel.is_cancelled(),
                 )
             });
             #[cfg(not(windows))]
