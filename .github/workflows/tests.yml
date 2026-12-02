@@ -233,7 +233,9 @@ jobs:
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
+    container:
+      image: ${{ matrix.container }}
+      options: ${{ matrix.container_options }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -244,6 +246,9 @@ jobs:
           - image: Debian Chromium
             runner: ubuntu-24.04
             container: debian:bookworm
+            # Docker's default namespace restrictions stop Chromium's zygote.
+            # Let its sandbox helper create namespaces; Chromium still runs non-root.
+            container_options: --cap-add=SYS_ADMIN
           - image: Windows Chrome Stable
             runner: windows-latest
     env:

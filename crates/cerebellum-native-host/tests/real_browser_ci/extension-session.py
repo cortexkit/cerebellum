@@ -70,9 +70,9 @@ def registration(host, env, manifest):
         yield
 
 
-def cdp_install(command, response, extension):
+def cdp_install(command, response, extension, *, linux_pid=None):
     replies = queue.Queue()
-    request = {"id": 1, "method": "Extensions.loadUnpacked", "params": {"path": str(extension)}}
+    install_id = 1 if linux_pid is None else 2
 
     def read_replies():
         buf = b""
@@ -81,23 +81,46 @@ def cdp_install(command, response, extension):
             while b"\x00" in buf:
                 frame, buf = buf.split(b"\x00", 1)
                 reply = json.loads(frame)
-                if reply.get("id") == request["id"]:
+                if "id" in reply:
                     replies.put(reply)
+                if reply.get("id") == install_id:
                     return
         replies.put(None)
 
     threading.Thread(target=read_replies, daemon=True).start()
-    command.write(json.dumps(request).encode() + b"\x00")
-    command.flush()
-    deadline = time.monotonic() + 20
+    def call(request_id, method, params, timeout):
+        request = {"id": request_id, "method": method, "params": params}
+        command.write(json.dumps(request).encode() + b"\x00")
+        command.flush()
+        try:
+            reply = replies.get(timeout=timeout)
+        except queue.Empty as error:
+            raise RuntimeError(f"CDP pipe did not answer {method}") from error
+        if reply is None:
+            raise RuntimeError(f"Chrome closed the CDP pipe during {method}")
+        assert reply.get("id") == request_id and "result" in reply, reply
+        return reply["result"]
+
     try:
-        reply = replies.get(timeout=max(0, deadline - time.monotonic()))
-    except queue.Empty as error:
-        raise RuntimeError("CDP pipe did not answer Extensions.loadUnpacked") from error
-    if reply is None:
-        raise RuntimeError("Chrome closed the CDP pipe during Extensions.loadUnpacked")
-    assert reply.get("result", {}).get("id") == EXTENSION_ID, reply
+        if linux_pid is not None:
+            version = call(1, "Browser.getVersion", {}, 15)
+            print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
+        installed = call(install_id, "Extensions.loadUnpacked", {"path": str(extension)}, 20)
+    except (OSError, RuntimeError, AssertionError):
+        if linux_pid is not None:
+            report_linux_pipe(linux_pid, command, response)
+        raise
+    assert installed.get("id") == EXTENSION_ID, installed
     print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+
+
+def report_linux_pipe(pid, command, response):
+    for fd, peer in ((3, command), (4, response)):
+        try:
+            inherited = os.path.samestat(os.stat(f"/proc/{pid}/fd/{fd}"), os.fstat(peer.fileno()))
+            print(f"Chrome PID {pid} fd {fd}: fixture pipe inherited={inherited}", flush=True)
+        except OSError as error:
+            print(f"Chrome PID {pid} fd {fd}: could not observe (errno={error.errno})", flush=True)
 
 
 @contextlib.contextmanager
@@ -207,7 +230,7 @@ def exercise(browser, method, root, env, profile, extension, listener):
         if method == "cdp":
             child_in.close()
             child_out.close()
-            cdp_install(command, response, extension)
+            cdp_install(command, response, extension, linux_pid=None if WINDOWS else pid)
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
@@ -262,11 +285,13 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     with registration(host, env, manifest), \
             (root / "listener.log").open("wb") as log:
         if not WINDOWS and method == "cdp":
-            # Keep the registration in its normal location and make the same
-            # manifest available under the explicitly selected profile as well.
+            # Chrome looks up the native host under the selected data directory.
             profile_manifest = profile / "NativeMessagingHosts" / manifest.name
             profile_manifest.parent.mkdir(parents=True, mode=0o700)
             shutil.copy2(manifest, profile_manifest)
+            # Model a profile whose user has already completed Chrome's first
+            # run, so an interactive welcome dialog cannot stall startup.
+            (profile / "First Run").touch(exist_ok=False)
         args = [listener, "--exact", LISTENER_TEST, "--ignored", "--nocapture"]
         with subprocess.Popen(args, env=listener_env, stdout=log, stderr=subprocess.STDOUT) as child:
             try:
