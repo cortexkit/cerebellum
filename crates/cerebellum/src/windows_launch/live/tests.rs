@@ -80,7 +80,7 @@ fn stage_finished_process(
     let mut locks = CustodyLocks::open(
         root,
         supervisor,
-        FilesystemProfileCustodyJournal::open(&root.join(".ck-browser-profile-custody")).unwrap(),
+        FilesystemProfileCustodyJournal::open(root.join(".ck-browser-profile-custody")).unwrap(),
         KernelSupervisorLiveness,
     )
     .unwrap();
