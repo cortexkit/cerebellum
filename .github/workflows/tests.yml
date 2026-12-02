@@ -74,8 +74,10 @@ jobs:
     # runner for the 6-hour Actions default. Every step below also carries its
     # own limit. A healthy run now takes about 27 minutes (28 Nov 2026: about
     # 17 for the test gate, 6.5 for nextest, then the native Linux desktop
-    # steps), so 40 leaves room without hiding a hang.
-    timeout-minutes: 40
+    # steps). The desktop steps download about 100 MB of packages, and on a
+    # slow Azure mirror that alone has taken over 12 minutes (2 Dec 2026), so
+    # 55 leaves room for one slow mirror without hiding a hang.
+    timeout-minutes: 55
     defaults:
       run:
         working-directory: cerebellum
@@ -155,16 +157,19 @@ jobs:
 
       - name: Native GTK semantic actions and X11 takeover
         if: ${{ !cancelled() }}
-        timeout-minutes: 12
+        # The step limit must cover the install limits below (5 + 15 minutes)
+        # plus about 5 minutes of tests, or a slow mirror ends the step before
+        # the install's own limit can.
+        timeout-minutes: 26
         shell: bash
         run: |
           if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
             echo 'Skipping desktop fixtures outside GitHub-hosted Ubuntu.'
             exit 0
           fi
-          # The GTK packages are about 100 MB. A slow Azure mirror (about 400 kB/s,
-          # seen 30 Nov) needs over 90 s, so the install gets 5 minutes; the step
-          # limit still bounds a stuck mirror.
+          # The GTK packages are about 100 MB. Azure mirrors have served them
+          # at 400 kB/s (30 Nov) and slower (2 Dec: over 12 minutes), so the
+          # install gets 15 minutes.
           timeout 300s sudo -n apt-get -o Acquire::Retries=3 update -q
           timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
           bash crates/cerebellum-computer/src/platform/linux/fixtures/run-semantic.sh
