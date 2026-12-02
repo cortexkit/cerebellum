@@ -26,16 +26,15 @@ const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row
 const COMPUTER_PAGE: &str = include_str!("../../resources/tool-views/computer-page.ui");
 
 /// The tool catalog the templates are written against, as `occipital-check
-/// --catalog` prints it. Catalog 1.1 has had more than one digest while it grew
-/// (only additions, so templates check and draw the same), and the display
-/// server refuses a template naming a retired one.
+/// --catalog` prints it. Catalog 1.1 can change without changing our template
+/// sources, but the display server refuses a template naming a retired digest.
 const TOOL_CATALOG_DIGEST: &str =
-    "sha256:f144092fdccf4813f84f84f034356532bc6770e7ae63dce3bf0fc2f7600f20d3";
+    "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654";
 
 /// Raised whenever a template changes. A pin's record schema and reads never
 /// change; the display server replaces a kept view only at a higher revision.
-pub(crate) const TEMPLATE_REVISION: u64 = 6;
-const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 7;
+pub(crate) const TEMPLATE_REVISION: u64 = 7;
+const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 8;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({

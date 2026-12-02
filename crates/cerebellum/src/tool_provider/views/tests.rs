@@ -176,6 +176,30 @@ fn browser_key_view_keeps_the_previous_pin_and_uses_its_own_revision() {
 }
 
 #[test]
+fn retained_views_use_the_new_catalog_at_the_next_revision() {
+    let served = published();
+    for (table, next_revision) in [
+        (PUBLISHED, 7),
+        (POINTER_FRONTING_PUBLISHED, 7),
+        (POINTER_MOVE_SCROLL_PUBLISHED, 7),
+        (BROWSER_FILTERED_WAIT_PUBLISHED, 7),
+        (BROWSER_KEYS_PUBLISHED, 8),
+    ] {
+        let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
+        for pin in kept.keys() {
+            let view = &served[pin];
+            assert_eq!(view.template_revision, next_revision, "{pin}");
+            for profile in ["row", "page"] {
+                assert_eq!(
+                    view.template[profile]["catalog"]["digest"], TOOL_CATALOG_DIGEST,
+                    "{pin} {profile}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_pin_outside_the_current_catalog_is_still_served_with_its_tool() {
     // A fixture table whose single pin no longer appears in the live catalog,
     // the situation a browser_use or computer_use definition change creates.
