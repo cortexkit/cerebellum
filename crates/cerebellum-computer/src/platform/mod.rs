@@ -1984,21 +1984,12 @@ pub trait FrontingRestoreHost: Send {
     /// to come to the front, for when [`Self::request_front`] has not taken
     /// effect. `false` when the host has none, `pid` is not the remembered
     /// process, or the request was refused.
-    fn request_front_fallback(&mut self, _pid: u32) -> bool {
-        false
+    fn request_front_fallback(&mut self, pid: u32) -> bool {
+        self.request_front_fallback_while(pid, &mut || true)
     }
-    /// The second restore route with the same final-write check.
-    #[cfg(not(windows))]
-    fn request_front_fallback_while(
-        &mut self,
-        pid: u32,
-        check: &mut dyn RestoreWriteCheck,
-    ) -> bool {
-        check.permit() && self.request_front_fallback(pid)
-    }
-    /// There is no default Windows fallback write. A host with a second route
-    /// must check the permit immediately before that write.
-    #[cfg(windows)]
+    /// The default host has no second route and does not take a write permit.
+    /// A host with a fallback must check the permit immediately before sending
+    /// the request, after any checks that can rule out a write.
     fn request_front_fallback_while(
         &mut self,
         _pid: u32,

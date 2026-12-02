@@ -449,8 +449,8 @@ use cerebellum_computer::platform::{
     FrontedDispatchHooks, FrontedDispatchRequest, FrontingRestoreHost, FrontingSession,
     FrontingSnapshot, GlobalDispatchRequest, HeldStateDisposition, InputObservationRequest,
     InputObservationResult, InputObserverLiveness, PlatformDriver, ProcessEventRefusal,
-    ProcessGrant, RestoreHostSource, SemanticDispatchRequest, SequencePostFailure,
-    SyntheticDispatchRequest,
+    ProcessGrant, RestoreHostSource, RestoreWriteCheck, SemanticDispatchRequest,
+    SequencePostFailure, SyntheticDispatchRequest,
 };
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
@@ -781,9 +781,13 @@ impl FrontingRestoreHost for FakeRestore {
         state.remembered_previous = Some(pid);
         true
     }
-    fn request_front_fallback(&mut self, pid: u32) -> bool {
+    fn request_front_fallback_while(
+        &mut self,
+        pid: u32,
+        check: &mut dyn RestoreWriteCheck,
+    ) -> bool {
         if self.0.state().fallback_works {
-            return self.0.front("fallback", pid);
+            return check.permit() && self.0.front("fallback", pid);
         }
         self.0.state().log.push(format!("fallback:{pid}"));
         false
