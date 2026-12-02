@@ -58,6 +58,7 @@ harness = false
 name = "background_keys_matrix"
 path = "examples/background_keys_matrix.rs"
 test = true
+required-features = ["desk-probe"]
 
 [[example]]
 name = "disclaim_launch"

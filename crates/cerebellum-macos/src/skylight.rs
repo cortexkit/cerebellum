@@ -48,6 +48,7 @@ mod imp {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn object_getClass(object: *mut c_void) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn class_respondsToSelector(cls: *mut c_void, sel: *mut c_void) -> bool;
         fn objc_msgSend();
@@ -109,7 +110,7 @@ mod imp {
             // sending an absent selector would raise instead of returning.
             let auth_selector = auth_class.and_then(|_| {
                 let sel = sel_registerName(c"messageWithEventRecord:pid:version:".as_ptr());
-                (!sel.is_null() && class_respondsToSelector(cls, sel)).then_some(sel as usize)
+                (!sel.is_null() && responds_to_class_selector(cls, sel)).then_some(sel as usize)
             });
 
             Symbols {
@@ -119,6 +120,15 @@ mod imp {
                 auth_selector,
             }
         }
+    }
+
+    /// # Safety
+    /// `cls` must be a live Objective-C class and `sel` a registered selector.
+    unsafe fn responds_to_class_selector(cls: *mut c_void, sel: *mut c_void) -> bool {
+        // The factory is sent to the class object, whose methods are stored
+        // on its metaclass. Looking on the class would check instance methods.
+        let metaclass = object_getClass(cls);
+        !metaclass.is_null() && class_respondsToSelector(metaclass, sel)
     }
 
     /// Look one symbol up in the default search order, or `None` if absent.
@@ -138,9 +148,16 @@ mod imp {
         symbols().post_to_pid.is_some()
     }
 
-    /// Whether the keyboard authentication path is fully present: the class,
-    /// its factory selector, and the setter that attaches the result.
+    /// Whether keyboard authentication is opted in for a desk probe and its
+    /// class, factory selector, and setter are all available.
     pub fn keyboard_auth_available() -> bool {
+        // Keep normal builds on the unauthenticated route until the private
+        // attachment path has been exercised in a controlled desk run.
+        if !cfg!(feature = "desk-probe")
+            || std::env::var("CK_DESK_PROBE_KEYBOARD_AUTH").as_deref() != Ok("1")
+        {
+            return false;
+        }
         let symbols = symbols();
         symbols.auth_class.is_some()
             && symbols.auth_selector.is_some()
@@ -376,6 +393,52 @@ mod imp {
                 auth_attached: attach_auth,
             }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{objc_getClass, responds_to_class_selector, sel_registerName};
+        use objc2::{define_class, ClassType};
+        use objc2_foundation::NSObject;
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[name = "CerebellumSkyLightSelectorTest"]
+            struct SelectorTest;
+
+            impl SelectorTest {
+                #[unsafe(method(ckClassOnly))]
+                fn class_only() {}
+
+                #[unsafe(method(ckInstanceOnly))]
+                fn instance_only(&self) {}
+            }
+        );
+
+        #[test]
+        fn responds_to_class_only_but_not_instance_only_selectors() {
+            let _ = SelectorTest::class();
+            // SAFETY: the test registered the class above, and the selectors
+            // are interned before the runtime is queried.
+            unsafe {
+                let class = objc_getClass(c"CerebellumSkyLightSelectorTest".as_ptr());
+                assert!(!class.is_null());
+                assert!(responds_to_class_selector(
+                    class,
+                    sel_registerName(c"ckClassOnly".as_ptr()),
+                ));
+                assert!(!responds_to_class_selector(
+                    class,
+                    sel_registerName(c"ckInstanceOnly".as_ptr()),
+                ));
+            }
+        }
+
+        #[cfg(not(feature = "desk-probe"))]
+        #[test]
+        fn keyboard_auth_stays_off_in_normal_builds() {
+            assert!(!super::keyboard_auth_available());
+        }
     }
 }
 
