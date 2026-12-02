@@ -5,6 +5,10 @@ use crate::session::Environment;
 use std::collections::{BTreeMap, HashSet};
 
 const ENTRY_LIMIT: u64 = 1024 * 1024;
+// Count all directory entries, not just launchable files: nested directories
+// and unrelated files also cost filesystem work.
+const DISCOVERY_ENTRIES: usize = 4096;
+const INCOMPLETE_SCAN: LaunchRefusal = LaunchRefusal::Identity(AppIdentityUnproven);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LaunchRefusal {
@@ -163,9 +167,15 @@ pub fn resolve(
     reader: &IdentityReader,
     env: &Environment,
     target: &str,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Snapshot, LaunchRefusal> {
+    let mut scan = Scan {
+        remaining: DISCOVERY_ENTRIES,
+        stopped,
+    };
+    scan.check()?;
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
-    resolve_at(reader, &root, env, target.trim())
+    resolve_at(reader, &root, env, target.trim(), &mut scan)
 }
 
 fn resolve_at(
@@ -173,6 +183,7 @@ fn resolve_at(
     root: &File,
     env: &Environment,
     target: &str,
+    scan: &mut Scan<'_>,
 ) -> Result<Snapshot, LaunchRefusal> {
     let qualified = is_subject(target);
     let data_dirs = env
@@ -189,14 +200,33 @@ fn resolve_at(
         .map(Path::new)
         .filter(|path| path.is_absolute())
     {
+        scan.count_entry()?;
         let applications = data.join("applications");
-        let Ok(directory) = walk(root, &applications, false) else {
-            continue;
+        let directory = match walk(root, &applications, false) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(INCOMPLETE_SCAN),
         };
+        scan.check()?;
         let export = data.ends_with("flatpak/exports/share")
             || fs::read_link(fd_path(&directory))
                 .is_ok_and(|path| path.ends_with("flatpak/exports/share/applications"));
-        for (id, path) in desktop_files(&directory, &applications) {
+        let base = fd_path(&directory);
+        for (id, path) in desktop_files(&applications, scan, |relative| {
+            Ok(fs::read_dir(base.join(relative))?.map(|child| {
+                let child = child?;
+                let kind = child.file_type()?;
+                let kind = if kind.is_dir() {
+                    ChildKind::Directory
+                } else if kind.is_file() || kind.is_symlink() {
+                    ChildKind::FileOrSymlink
+                } else {
+                    ChildKind::Other
+                };
+                Ok((child.file_name(), kind))
+            }))
+        })? {
+            scan.check()?;
             let id_match =
                 !qualified && (id == target || id.strip_suffix(".desktop") == Some(target));
             if export && id_match {
@@ -205,6 +235,7 @@ fn resolve_at(
             let (leaf, protected_path) = match walk(root, &path, true) {
                 Ok(leaf) => (leaf, true),
                 Err(_) if !qualified => {
+                    scan.check()?;
                     let Ok(leaf) = walk(root, &path, false) else {
                         continue;
                     };
@@ -212,6 +243,7 @@ fn resolve_at(
                 }
                 Err(_) => continue,
             };
+            scan.check()?;
             let Ok(entry) = Entry::read(path, &leaf) else {
                 continue;
             };
@@ -239,7 +271,10 @@ fn resolve_at(
             } else if name_match {
                 named.push((entry, name.unwrap_or(id)));
             } else if qualified {
-                if let Ok(snapshot) = snapshot(reader, root, entry, name.unwrap_or(id)) {
+                scan.check()?;
+                let candidate = snapshot(reader, root, entry, name.unwrap_or(id));
+                scan.check()?;
+                if let Ok(snapshot) = candidate {
                     if snapshot.subject() == target && found.replace(snapshot).is_some() {
                         return Err(LaunchRefusal::Ambiguous);
                     }
@@ -252,7 +287,10 @@ fn resolve_at(
     }
     let mut problem = None;
     for (entry, name) in named {
-        match snapshot(reader, root, entry, name) {
+        scan.check()?;
+        let candidate = snapshot(reader, root, entry, name);
+        scan.check()?;
+        match candidate {
             Ok(snapshot) => {
                 if found.is_some() {
                     return Err(LaunchRefusal::Ambiguous);
@@ -264,37 +302,71 @@ fn resolve_at(
             }
         }
     }
+    scan.check()?;
     found.ok_or(problem.unwrap_or(LaunchRefusal::NotInstalled))
 }
 
-fn desktop_files(directory: &File, applications: &Path) -> Vec<(String, PathBuf)> {
+struct Scan<'a> {
+    remaining: usize,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Scan<'_> {
+    fn check(&self) -> Result<(), LaunchRefusal> {
+        if (self.stopped)() {
+            return Err(INCOMPLETE_SCAN);
+        }
+        Ok(())
+    }
+
+    fn count_entry(&mut self) -> Result<(), LaunchRefusal> {
+        self.check()?;
+        self.remaining = self.remaining.checked_sub(1).ok_or(INCOMPLETE_SCAN)?;
+        Ok(())
+    }
+}
+
+enum ChildKind {
+    Directory,
+    FileOrSymlink,
+    Other,
+}
+
+fn desktop_files<I>(
+    applications: &Path,
+    scan: &mut Scan<'_>,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> Result<Vec<(String, PathBuf)>, LaunchRefusal>
+where
+    I: Iterator<Item = io::Result<(OsString, ChildKind)>>,
+{
     let mut result = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
-        let Ok(children) = fs::read_dir(fd_path(directory).join(&relative)) else {
-            continue;
-        };
-        for child in children.flatten() {
-            let name = child.file_name();
-            let path = relative.join(&name);
-            let Ok(kind) = child.file_type() else {
-                continue;
-            };
+        scan.check()?;
+        let mut children = read_dir(&relative).map_err(|_| INCOMPLETE_SCAN)?;
+        loop {
+            scan.check()?;
+            let Some(child) = children.next() else { break };
+            scan.count_entry()?;
+            let (name, kind) = child.map_err(|_| INCOMPLETE_SCAN)?;
+            let path = relative.join(name);
             // Do not follow directory symlinks (including loops). A desktop
             // file may itself be an export symlink to the installed entry.
-            if kind.is_dir() {
-                pending.push(path);
-            } else if (kind.is_file() || kind.is_symlink())
-                && path.extension() == Some(OsStr::new("desktop"))
-            {
-                if let Some(id) = path.to_str() {
-                    result.push((id.replace('/', "-"), applications.join(path)));
+            match kind {
+                ChildKind::Directory => pending.push(path),
+                ChildKind::FileOrSymlink if path.extension() == Some(OsStr::new("desktop")) => {
+                    if let Some(id) = path.to_str() {
+                        result.push((id.replace('/', "-"), applications.join(path)));
+                    }
                 }
+                _ => {}
             }
         }
     }
+    scan.check()?;
     result.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-    result
+    Ok(result)
 }
 
 fn fields(bytes: &[u8]) -> BTreeMap<&str, &str> {
@@ -617,6 +689,52 @@ fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn discovery_budget_counts_unrelated_entries_across_roots() {
+        let mut scan = Scan {
+            remaining: 3,
+            stopped: &|| false,
+        };
+        let read_dir = |_: &Path| {
+            Ok([
+                Ok(("fixture.desktop".into(), ChildKind::FileOrSymlink)),
+                Ok(("README".into(), ChildKind::FileOrSymlink)),
+            ]
+            .into_iter())
+        };
+        assert_eq!(
+            desktop_files(Path::new("/first"), &mut scan, read_dir).unwrap(),
+            [("fixture.desktop".into(), "/first/fixture.desktop".into())]
+        );
+        assert_eq!(
+            desktop_files(Path::new("/second"), &mut scan, read_dir),
+            Err(INCOMPLETE_SCAN)
+        );
+    }
+
+    #[test]
+    fn discovery_deadline_stops_before_reading_the_next_entry() {
+        let now = Cell::new(Instant::now());
+        let deadline = now.get() + Duration::from_secs(2);
+        let mut scan = Scan {
+            remaining: 8,
+            stopped: &|| now.get() >= deadline,
+        };
+        let reads = Cell::new(0);
+        let result = desktop_files(Path::new("/applications"), &mut scan, |_| {
+            Ok(std::iter::from_fn(|| {
+                reads.set(reads.get() + 1);
+                now.set(deadline);
+                Some(Ok(("fixture.desktop".into(), ChildKind::FileOrSymlink)))
+            })
+            .take(2))
+        });
+        assert_eq!(result, Err(INCOMPLETE_SCAN));
+        assert_eq!(reads.get(), 1);
+    }
 
     #[test]
     fn shared_launchers_cannot_identify_the_approved_application() {
@@ -718,8 +836,12 @@ mod tests {
         for data in flatpak.into_iter().chain(["/writable"]) {
             let env = Environment::from([("XDG_DATA_DIRS".into(), format!("/ordinary:{data}"))]);
             for target in ["org.example.Fixture", "Fixture"] {
+                let mut scan = Scan {
+                    remaining: DISCOVERY_ENTRIES,
+                    stopped: &|| false,
+                };
                 assert_eq!(
-                    resolve_at(&reader, &root, &env, target).err(),
+                    resolve_at(&reader, &root, &env, target, &mut scan).err(),
                     Some(AppIdentityUnproven.into()),
                     "{data}: {target}"
                 );

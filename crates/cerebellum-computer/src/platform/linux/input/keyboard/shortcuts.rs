@@ -23,6 +23,11 @@ struct Binding {
 }
 
 impl Shortcuts {
+    #[cfg(test)]
+    pub(super) fn with_no_bindings() -> Self {
+        Self(Some(Vec::new()))
+    }
+
     pub fn readable(&self) -> bool {
         self.0.is_some()
     }

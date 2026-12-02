@@ -265,13 +265,17 @@ impl<'a> DpkgStatus<'a> {
     }
 
     fn require_installed(&self, package: &str) -> Result<(), Refusal> {
+        let is_installed =
+            |status: &str| matches!(status, "install ok installed" | "hold ok installed");
         let installed = if let Some((name, arch)) = package.split_once(':') {
-            self.0.get(&(name, arch)) == Some(&"install ok installed")
+            self.0
+                .get(&(name, arch))
+                .is_some_and(|status| is_installed(status))
         } else {
             let mut matches = self.0.iter().filter(|((name, _), _)| *name == package);
             matches
                 .next()
-                .is_some_and(|(_, status)| *status == "install ok installed")
+                .is_some_and(|(_, status)| is_installed(status))
                 && matches.next().is_none()
         };
         if !installed {
@@ -1106,10 +1110,13 @@ mod tests {
     fn dpkg_requires_the_exact_installed_state_for_the_recorded_architecture() {
         for (state, result) in [
             ("install ok installed", Ok(())),
+            ("hold ok installed", Ok(())),
             ("install ok unpacked", Err(AppIdentityUnproven)),
             ("install ok half-installed", Err(AppIdentityUnproven)),
-            ("hold ok installed", Err(AppIdentityUnproven)),
+            ("hold ok half-configured", Err(AppIdentityUnproven)),
             ("install reinstreq installed", Err(AppIdentityUnproven)),
+            ("deinstall ok installed", Err(AppIdentityUnproven)),
+            ("purge ok installed", Err(AppIdentityUnproven)),
             ("install ok installed ", Err(AppIdentityUnproven)),
         ] {
             let text = format!("Package: sample\nStatus: {state}\nArchitecture: amd64\nDescription: sample\n continued\n");
@@ -1140,6 +1147,10 @@ mod tests {
                 "{malformed:?}"
             );
         }
+        let held = "Package: sample\nArchitecture: arm64\nStatus: hold ok installed\n";
+        let two_arches = format!("{installed}\n{held}");
+        let status = DpkgStatus::read(two_arches.as_bytes()).unwrap();
+        assert_eq!(status.require_installed("sample"), Err(AppIdentityUnproven));
     }
 
     #[test]

@@ -570,6 +570,7 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         &IdentityReader::new().unwrap(),
         &desktop().environment,
         &format!("dpkg:{PROGRAM_PACKAGE}"),
+        &|| false,
     );
     assert!(
         snapshot.is_ok(),
@@ -636,7 +637,7 @@ fn edit_between_pre_spawn_check_and_exec_stop(working: &str) {
     let identity = IdentityReader::new().unwrap();
     let saved = format!("{PROGRAM}.saved");
     for scenario in 0..3 {
-        let snapshot = desktop_entry::resolve(&identity, &environment, TARGET).unwrap();
+        let snapshot = desktop_entry::resolve(&identity, &environment, TARGET, &|| false).unwrap();
         let result = semantic::launch::release(
             &snapshot,
             &identity,

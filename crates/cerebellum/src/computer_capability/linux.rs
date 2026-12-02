@@ -41,6 +41,7 @@ use crate::{CancelHandle, ComputerReleaseInputs, JournalPersistence};
 
 pub(crate) const IDENTITY_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION");
+const LAUNCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn compiled_reviews() -> LinuxReleaseInputs {
     LinuxReleaseInputs {
@@ -1098,14 +1099,34 @@ where
         let Some(identity) = session.identity.clone() else {
             return launch_failure("route_not_reviewed");
         };
+        if context.cancel.is_cancelled() {
+            return launch_failure("cancelled");
+        }
+        let Some(permit) = self.serializer.permits.try_resolution() else {
+            return launch_failure("backend_unavailable");
+        };
         let target = request.target.clone();
         let resolve_identity = identity.clone();
         let resolve_environment = environment.clone();
-        let snapshot = match tokio::task::spawn_blocking(move || {
-            desktop_entry::resolve(&resolve_identity, &resolve_environment, &target)
-        })
-        .await
-        {
+        let cancel = context.cancel.clone();
+        let deadline = Instant::now() + LAUNCH_DISCOVERY_TIMEOUT;
+        let job = tokio::task::spawn_blocking(move || {
+            // Timing out the await cannot interrupt a filesystem call. Keep
+            // the slot until the blocking closure itself has finished.
+            let _permit = permit;
+            desktop_entry::resolve(&resolve_identity, &resolve_environment, &target, &|| {
+                cancel.is_cancelled() || Instant::now() >= deadline
+            })
+        });
+        let resolved = tokio::select! {
+            biased;
+            () = context.cancel.cancelled() => return launch_failure("cancelled"),
+            () = tokio::time::sleep_until(deadline) => {
+                return launch_failure(IdentityRefusal::AppIdentityUnproven.reason());
+            }
+            result = job => result,
+        };
+        let snapshot = match resolved {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(LaunchRefusal::NotInstalled)) => {
                 return json!({"outcome":"no_installed_app_named", "target":request.target, "remedy":"use an exact desktop file ID, display name, or verified package identity"})

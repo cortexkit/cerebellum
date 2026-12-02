@@ -35,6 +35,7 @@ unicode-segmentation = "=1.12.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cerebellum-linux = { path = "../cerebellum-linux" }
+xkeysym = { version = "=0.2.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["x11-test-support"] }
