@@ -1988,12 +1988,23 @@ pub trait FrontingRestoreHost: Send {
         false
     }
     /// The second restore route with the same final-write check.
+    #[cfg(not(windows))]
     fn request_front_fallback_while(
         &mut self,
         pid: u32,
         check: &mut dyn RestoreWriteCheck,
     ) -> bool {
         check.permit() && self.request_front_fallback(pid)
+    }
+    /// There is no default Windows fallback write. A host with a second route
+    /// must check the permit immediately before that write.
+    #[cfg(windows)]
+    fn request_front_fallback_while(
+        &mut self,
+        _pid: u32,
+        _check: &mut dyn RestoreWriteCheck,
+    ) -> bool {
+        false
     }
 }
 

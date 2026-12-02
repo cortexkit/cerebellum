@@ -1588,7 +1588,14 @@ impl TerminalArbiter {
             // that will eventually consume it.
             return;
         }
-        let execution = if matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown") {
+        let outcome_unknown = matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown");
+        #[cfg(windows)]
+        let outcome_unknown = outcome_unknown
+            || (outcome == "launch_failed"
+                && self.gate.0.load(std::sync::atomic::Ordering::SeqCst)
+                    & DispatchGate::POSSIBLY_DISPATCHED
+                    == DispatchGate::WINDOWS_SUBMITTING);
+        let execution = if outcome_unknown {
             Execution::OutcomeUnknown
         } else if body["effect_status"] == "not_dispatched" {
             Execution::ApprovedNotExecuted
@@ -2187,6 +2194,67 @@ mod consent_execution_tests {
         fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
             *self.0.lock().unwrap() = cards.to_vec();
             Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launch_failed_after_unconfirmed_resume_reports_unknown_to_consent() {
+        for (confirm, expected) in [
+            (false, Execution::OutcomeUnknown),
+            (true, Execution::Executed),
+        ] {
+            let store = Arc::new(Saved(std::sync::Mutex::new(vec![RaisedCard {
+                elicitation_id: "el_launch".into(),
+                session: SessionKey {
+                    owner: "owner".into(),
+                    scope_ref: "scope".into(),
+                    scope_epoch: 1,
+                },
+                kind: CardKind::AppControl,
+                subject: "target".into(),
+                grant_ids: vec!["allow".into()],
+                decline_id: "deny".into(),
+                next_steps: Default::default(),
+                applied: true,
+                lifecycle: CardLifecycle {
+                    answered: true,
+                    ..Default::default()
+                },
+            }])));
+            let desk = Arc::new(ConsentDesk::with_store(
+                Arc::new(ScriptedCingulate::new()),
+                store.clone(),
+            ));
+            let request = Frame::build(
+                FrameType::Request,
+                control_flags(),
+                1,
+                1,
+                1,
+                br#"{"name":"computer_use","arguments":{"action":"open_app"}}"#.to_vec(),
+            )
+            .unwrap();
+            let terminal = TerminalArbiter::new(request);
+            terminal.track_consent(desk, "el_launch");
+            assert!(terminal.gate.prepare_windows_mutation());
+            assert!(terminal.gate.claim_windows_submission());
+            if confirm {
+                terminal.gate.confirm_windows_submission();
+            }
+            let reply = Frame::build(
+                FrameType::Response,
+                control_flags(),
+                1,
+                1,
+                1,
+                br#"{"outcome":"launch_failed"}"#.to_vec(),
+            )
+            .unwrap();
+            assert!(terminal.choose(Some(reply), TerminalCause::Deadline));
+            terminal.finish_consent(&terminal.chosen_reply_for_windows_test());
+            let report = store.load().unwrap()[0].lifecycle.final_report.unwrap();
+            assert_eq!(report.execution, expected, "resume confirmed={confirm}");
         }
     }
 

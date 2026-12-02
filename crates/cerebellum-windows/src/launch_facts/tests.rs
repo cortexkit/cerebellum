@@ -130,7 +130,9 @@ fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
             let worker = scope.spawn(move || {
                 suspended_process_inner(
                     &path,
-                    CREATE_BREAKAWAY_FROM_JOB,
+                    // The fixture stays in the runner's Windows job object;
+                    // requesting breakaway could block creation for that reason alone.
+                    0,
                     || {
                         prepared.send(()).unwrap();
                         Ok(())
@@ -153,7 +155,10 @@ fn suspended_creation_checks_stop_after_waiting_for_the_spawn_lock() {
         match worker.join().unwrap() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
             Err(error) => panic!("creation reached Windows after stop: {error}"),
-            Ok(_) => panic!("Windows created a suspended child after stop"),
+            Ok(child) => {
+                drop(child);
+                panic!("Windows created a suspended child after stop");
+            }
         }
     });
 }

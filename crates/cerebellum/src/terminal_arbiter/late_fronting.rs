@@ -66,14 +66,17 @@ fn request_stop(stop: &AtomicU8, reason: u8) {
 mod windows_restore_tests {
     use super::*;
     use crate::computer::dispatch::{self, HardwareInputSnapshot, LateWatch, RestoreStatus};
-    use crate::computer::platform::{RestoreInputRefusal, RestoreWriteCheck};
+    use crate::computer::platform::{FrontingRestoreHost, RestoreInputRefusal, RestoreWriteCheck};
+    use crate::computer_capability::PlatformRestoreHost;
     use cerebellum_computer::fronting_clock::{advance, FakeClock};
+    use std::sync::atomic::AtomicUsize;
 
     struct Host<'a> {
         now: u64,
         front: u32,
         fronted_read: bool,
         snapshot: HardwareInputSnapshot,
+        quiet_samples: usize,
         stop_in_preparation: Option<&'a AtomicU8>,
         advance_in_preparation: Option<Duration>,
         input_at_write: Option<RestoreInputRefusal>,
@@ -114,7 +117,12 @@ mod windows_restore_tests {
             check.permit() && self.request_front(pid)
         }
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
-            Some(self.snapshot)
+            let mut snapshot = self.snapshot;
+            if self.quiet_samples > 0 {
+                self.quiet_samples -= 1;
+                snapshot.last_input_ms = None;
+            }
+            Some(snapshot)
         }
     }
 
@@ -143,6 +151,7 @@ mod windows_restore_tests {
                         stop_in_preparation: None,
                         advance_in_preparation: None,
                         input_at_write: None,
+                        quiet_samples: 0,
                         snapshot: HardwareInputSnapshot {
                             coverage_start_ms: 0,
                             last_input_ms: Some(6),
@@ -175,6 +184,7 @@ mod windows_restore_tests {
             stop_in_preparation: Some(&stop),
             advance_in_preparation: None,
             input_at_write: None,
+            quiet_samples: 0,
             snapshot: HardwareInputSnapshot {
                 coverage_start_ms: 0,
                 last_input_ms: None,
@@ -241,6 +251,86 @@ mod windows_restore_tests {
     }
 
     #[test]
+    fn windows_late_restore_noop_fallback_cannot_latch_the_write_permit() {
+        struct NoFallback {
+            start: std::time::Instant,
+            front: u32,
+            attempts: usize,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl FrontingRestoreHost for NoFallback {
+            fn now_ms(&mut self) -> u64 {
+                fronting_now().duration_since(self.start).as_millis() as u64
+            }
+            fn pause_ms(&mut self, ms: u64) {
+                assert!(advance(Duration::from_millis(ms)));
+            }
+            fn frontmost_pid(&mut self) -> Option<u32> {
+                Some(self.front)
+            }
+            fn request_front(&mut self, pid: u32) -> bool {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.front = pid;
+                true
+            }
+            fn request_front_while(&mut self, pid: u32, check: &mut dyn RestoreWriteCheck) -> bool {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    // The target may briefly lose foreground before the native write check.
+                    return false;
+                }
+                assert_eq!(self.attempts, 2);
+                assert!(self.now_ms() < 1_000, "retry must start before expiry");
+                self.pause_ms(1_000);
+                check.permit() && self.request_front(pid)
+            }
+            fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+                Some(HardwareInputSnapshot {
+                    coverage_start_ms: 0,
+                    last_input_ms: None,
+                })
+            }
+        }
+
+        FakeClock::frozen().run(|| {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let mut host = PlatformRestoreHost {
+                host: Box::new(NoFallback {
+                    start: fronting_now(),
+                    front: 2,
+                    attempts: 0,
+                    writes: Arc::clone(&writes),
+                }),
+                fallback: true,
+            };
+            let mut adapter = RestoreDecisionHost {
+                write_deadline: Some(late_write_deadline(&mut host, 0, 1_000)),
+                host: &mut host,
+                _target: 2,
+                quiet_since_ms: Some(0),
+                stopped: None,
+                input_refusal: None,
+            };
+            let end = dispatch::watch_late_activation_ending(
+                &mut adapter,
+                1,
+                2,
+                0,
+                1_000,
+                LateWatch::WholeWindow {
+                    already_restored: false,
+                },
+                &|| false,
+            );
+            assert_eq!(writes.load(Ordering::Relaxed), 0, "write after expiry");
+            assert!(matches!(end.restore, RestoreStatus::Failed { .. }));
+            assert_eq!(host.frontmost_pid(), Some(2));
+            assert!(host.now_ms() > 1_000, "retry must cross expiry");
+        });
+    }
+
+    #[test]
     fn windows_restore_reports_input_refused_at_the_focus_write() {
         for (refusal, person) in [
             (RestoreInputRefusal::Person, true),
@@ -267,11 +357,51 @@ mod windows_restore_tests {
         }
     }
 
+    #[test]
+    fn windows_route_close_records_input_seen_only_in_the_last_precheck() {
+        let mut host = quiet_host();
+        // The whole watch ends on route close with a quiet sample. Input first
+        // appears in the outer precheck before the one remaining attempt.
+        host.quiet_samples = 1;
+        host.snapshot.last_input_ms = Some(6);
+        let request = (0, 0, 16);
+        let cell = Arc::new(RestoreCell::new(
+            RestoreObligation {
+                previous_pid: 1,
+                target_pid: 2,
+                target_name: "fixture".into(),
+                mode: FrontingMode::Background,
+                purpose: FrontingPurpose::NeedsFront,
+                lock: Box::new(()),
+                host: Box::new(host),
+                gate: None,
+            },
+            usize::MAX - 1,
+            usize::MAX - 1,
+            request,
+        ));
+        cell.inner().pending_since = Some(5);
+        let (send, receive) = std::sync::mpsc::channel();
+        start(
+            &cell,
+            request,
+            usize::MAX - 1,
+            usize::MAX - 1,
+            Some(TerminalCause::RouteClosed),
+            Some(Arc::new(move |record| send.send(record).unwrap())),
+        );
+        let record = receive
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        assert_eq!(record["person_input_during_fronting"], true);
+    }
+
     fn quiet_host() -> Host<'static> {
         Host {
             now: 10,
             front: 2,
             fronted_read: false,
+            quiet_samples: 0,
             snapshot: HardwareInputSnapshot {
                 coverage_start_ms: 0,
                 last_input_ms: None,
@@ -527,13 +657,18 @@ pub(super) fn start(
         let mut coverage_lost = ended.coverage_lost;
         // Route close ends the task too, but first puts back a target that
         // has already landed if observation still proves no person input.
-        if stop.load(Ordering::Acquire) == 2
-            && adapter.frontmost_pid() == Some(target)
-            && !crate::computer::dispatch::hardware_input_since(
+        let route_close_on_target =
+            stop.load(Ordering::Acquire) == 2 && adapter.frontmost_pid() == Some(target);
+        let input_at_route_close = route_close_on_target
+            && crate::computer::dispatch::hardware_input_since(
                 adapter.hardware_input_snapshot(),
                 since,
-            )
+            );
+        #[cfg(windows)]
         {
+            input |= input_at_route_close;
+        }
+        if route_close_on_target && !input_at_route_close {
             #[cfg(windows)]
             {
                 adapter.stopped = Some(&route_close_no_longer_permits_restore);

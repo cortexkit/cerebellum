@@ -1595,8 +1595,12 @@ pub const fn recovery_entry_class(capability: ComputerCapability) -> ComputerRec
         ComputerCapability::Screenshot
         | ComputerCapability::Wait
         | ComputerCapability::ReadState
-        | ComputerCapability::ListApps
-        | ComputerCapability::OpenApp => ComputerRecoveryEntryClass::Capture,
+        | ComputerCapability::ListApps => ComputerRecoveryEntryClass::Capture,
+        // Windows writes its launch intent before attempting to resume the child.
+        #[cfg(windows)]
+        ComputerCapability::OpenApp => ComputerRecoveryEntryClass::Actuation,
+        #[cfg(not(windows))]
+        ComputerCapability::OpenApp => ComputerRecoveryEntryClass::Capture,
         ComputerCapability::Click
         | ComputerCapability::Type
         | ComputerCapability::Keys

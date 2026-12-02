@@ -113,6 +113,8 @@ mod app_use_approval;
 pub mod cursor;
 mod element_actions;
 mod fronting;
+#[cfg(all(test, windows))]
+pub(crate) use fronting::PlatformRestoreHost;
 #[cfg(test)]
 mod fronting_tests;
 pub mod image_freshness;
