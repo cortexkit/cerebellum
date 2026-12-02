@@ -71,12 +71,17 @@ mod windows_restore_tests {
     struct Host<'a> {
         now: u64,
         front: u32,
+        fronted_read: bool,
         snapshot: HardwareInputSnapshot,
         stop_in_preparation: Option<&'a AtomicU8>,
         writes: usize,
     }
 
     impl RestoreHost for Host<'_> {
+        fn windows_read_requires_quiet_restore(&self) -> bool {
+            self.fronted_read
+        }
+
         fn now_ms(&mut self) -> u64 {
             self.now
         }
@@ -104,30 +109,45 @@ mod windows_restore_tests {
 
     #[test]
     fn windows_confirmed_read_restore_leaves_focus_after_person_input() {
-        let mut host = Host {
-            now: 10,
-            front: 2,
-            writes: 0,
-            stop_in_preparation: None,
-            snapshot: HardwareInputSnapshot {
-                coverage_start_ms: 0,
-                last_input_ms: Some(6),
-            },
-        };
-        let mut adapter = RestoreDecisionHost {
-            host: &mut host,
-            _target: 2,
-            write_deadline: None,
-            quiet_since_ms: 5,
-            stopped: None,
-        };
-        let outcome = dispatch::restore_after_front_attempt(&mut adapter, 1, 2, 5, 200, true);
-        assert_eq!(
-            outcome.restore,
-            RestoreStatus::SkippedPerson { now_front: Some(2) }
-        );
-        assert!(outcome.person_input_during_fronting);
-        assert_eq!(host.writes, 0);
+        for (index, (fronted_read, expected)) in [
+            (true, RestoreStatus::SkippedPerson { now_front: Some(2) }),
+            (false, RestoreStatus::Restored),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cell = RestoreCell::new(
+                RestoreObligation {
+                    previous_pid: 1,
+                    target_pid: 2,
+                    target_name: "fixture".into(),
+                    mode: FrontingMode::Background,
+                    purpose: FrontingPurpose::NeedsFront,
+                    lock: Box::new(()),
+                    host: Box::new(Host {
+                        now: 10,
+                        front: 2,
+                        fronted_read,
+                        writes: 0,
+                        stop_in_preparation: None,
+                        snapshot: HardwareInputSnapshot {
+                            coverage_start_ms: 0,
+                            last_input_ms: Some(6),
+                        },
+                    }),
+                    gate: None,
+                },
+                usize::MAX,
+                index,
+                (0, 0, index as u64),
+            );
+            assert!(cell.begin_front_attempt(5));
+            cell.front_attempt_returned();
+            cell.front_confirmed();
+            let outcome = cell.decide();
+            assert_eq!(outcome.restore, expected, "fronted_read={fronted_read}");
+            assert!(outcome.person_input_during_fronting);
+        }
     }
 
     #[test]
@@ -137,6 +157,7 @@ mod windows_restore_tests {
         let mut host = Host {
             now: 10,
             front: 2,
+            fronted_read: false,
             writes: 0,
             stop_in_preparation: Some(&stop),
             snapshot: HardwareInputSnapshot {
@@ -148,7 +169,7 @@ mod windows_restore_tests {
             host: &mut host,
             _target: 2,
             write_deadline: None,
-            quiet_since_ms: 5,
+            quiet_since_ms: Some(5),
             stopped: Some(&stopped),
         };
         let _ = dispatch::watch_late_activation_ending(
@@ -364,7 +385,7 @@ pub(super) fn start(
             _target: target,
             write_deadline: None,
             #[cfg(windows)]
-            quiet_since_ms: since,
+            quiet_since_ms: Some(since),
             #[cfg(windows)]
             stopped: Some(&stopped),
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]

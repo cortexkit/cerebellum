@@ -174,6 +174,11 @@ type ReleaseJob = std::pin::Pin<Box<dyn std::future::Future<Output = HeldState> 
 /// Its clock must be the one the worker reads the front instant from, since
 /// the decision compares the two.
 pub trait RestoreHost: Send {
+    #[cfg(windows)]
+    fn windows_read_requires_quiet_restore(&self) -> bool {
+        false
+    }
+
     #[cfg(target_os = "linux")]
     fn restore_x11(
         &mut self,
@@ -651,12 +656,16 @@ impl RestoreCell {
             )
             .with_tail_from(entered)
         });
+        #[cfg(windows)]
+        let quiet_since_ms = host
+            .windows_read_requires_quiet_restore()
+            .then_some(front_instant_ms);
         let mut adapter = RestoreDecisionHost {
             host: host.as_mut(),
             _target: self.target_pid,
             write_deadline,
             #[cfg(windows)]
-            quiet_since_ms: front_instant_ms,
+            quiet_since_ms,
             #[cfg(windows)]
             stopped: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -900,7 +909,7 @@ impl RestoreCell {
                 _target: self.target_pid,
                 write_deadline: None,
                 #[cfg(windows)]
-                quiet_since_ms: since,
+                quiet_since_ms: None,
                 #[cfg(windows)]
                 stopped: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1134,7 +1143,7 @@ struct RestoreDecisionHost<'a> {
     /// late watch has none.
     write_deadline: Option<restore_preparation::WriteDeadline>,
     #[cfg(windows)]
-    quiet_since_ms: u64,
+    quiet_since_ms: Option<u64>,
     #[cfg(windows)]
     stopped: Option<&'a dyn Fn() -> bool>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1144,8 +1153,9 @@ struct RestoreDecisionHost<'a> {
 impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> {
     type Tap = ();
 
+    #[cfg(windows)]
     fn require_quiet_restore(&self) -> bool {
-        cfg!(windows)
+        self.quiet_since_ms.is_some()
     }
 
     fn restore_wait_left_ms(&mut self) -> Option<u64> {

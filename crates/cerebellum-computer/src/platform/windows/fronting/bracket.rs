@@ -123,6 +123,7 @@ struct WindowsBracketHost<'a, D: Desktop> {
     observer: Arc<dyn Observer>,
     bound_ms: u64,
     denied: bool,
+    fronted_read: bool,
     unit: Option<Unit<'a, D::Window>>,
 }
 
@@ -255,7 +256,7 @@ impl<D: Desktop> RestoreHostSource for WindowsBracketHost<'_, D> {
             target: Arc::clone(&self.target),
             previous: Arc::clone(&self.previous),
             observe_input: self.observer.restore_observation(),
-            registered_at_ms: self.desk.now(),
+            read_registered_at_ms: self.fronted_read.then(|| self.desk.now()),
             remembered: false,
             attempted: false,
         })
@@ -267,12 +268,16 @@ struct WindowsRestoreHost<D: Desktop> {
     target: Arc<D::Window>,
     previous: Arc<D::Window>,
     observe_input: RestoreObservation,
-    registered_at_ms: u64,
+    read_registered_at_ms: Option<u64>,
     remembered: bool,
     attempted: bool,
 }
 
 impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
+    fn windows_read_requires_quiet_restore(&self) -> bool {
+        self.read_registered_at_ms.is_some()
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.desk.now()
     }
@@ -315,12 +320,18 @@ impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
         {
             return false;
         }
-        // A caller without the exact front time still must prove quiet since
-        // acquiring restore custody, before it could have fronted the target.
-        let since = check.quiet_since_ms().unwrap_or(self.registered_at_ms);
-        let snapshot = (self.observe_input)();
-        if snapshot.is_none_or(|snapshot| snapshot.coverage_start_ms > since)
-            || crate::dispatch::hardware_input_since(snapshot, since)
+        // A picture read can restore only if no person input was seen since
+        // the front request. If that time is unavailable, use the earlier
+        // time we saved the previous window. A watcher that restores after
+        // the call has replied supplies the front request time directly.
+        if check
+            .quiet_since_ms()
+            .or(self.read_registered_at_ms)
+            .is_some_and(|since| {
+                let snapshot = (self.observe_input)();
+                snapshot.is_none_or(|snapshot| snapshot.coverage_start_ms > since)
+                    || crate::dispatch::hardware_input_since(snapshot, since)
+            })
             || !check.permit()
         {
             return false;
@@ -409,6 +420,7 @@ fn run<D: Desktop>(
         observer,
         bound_ms: plan.maximum_interval_ms,
         denied: false,
+        fronted_read: read.is_some(),
         unit,
     };
     let mut read = read.map(|read| {

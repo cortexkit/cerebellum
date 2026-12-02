@@ -696,6 +696,11 @@ pub(crate) struct PlatformRestoreHost {
 }
 
 impl RestoreHost for PlatformRestoreHost {
+    #[cfg(windows)]
+    fn windows_read_requires_quiet_restore(&self) -> bool {
+        self.host.windows_read_requires_quiet_restore()
+    }
+
     #[cfg(target_os = "linux")]
     fn restore_x11(
         &mut self,

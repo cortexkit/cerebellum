@@ -56,16 +56,32 @@ fn windows_restore_rechecks_person_input_at_the_focus_write() {
                 last_input_ms: (events.load(Ordering::Acquire) != 0).then_some(6),
             })
         }),
-        registered_at_ms: 4,
+        read_registered_at_ms: Some(4),
         remembered: true,
         attempted: false,
     };
     assert_eq!(host.hardware_input_snapshot().unwrap().last_input_ms, None);
     observed.store(1, Ordering::Release);
-    assert!(!host.request_front_while(desk.pid(&ORIGINAL), &mut QuietSinceFront));
+    let previous = desk.pid(&ORIGINAL);
+    assert!(host.windows_read_requires_quiet_restore());
+    assert!(
+        !host.request_front(previous),
+        "ordinary fronted read restore"
+    );
+    host.read_registered_at_ms = None;
+    assert!(!host.windows_read_requires_quiet_restore());
+    assert!(
+        !host.request_front_while(previous, &mut QuietSinceFront),
+        "detached restore"
+    );
+    assert!(desk.screen.lock().unwrap().writes.is_empty());
+    assert!(
+        host.request_front(previous),
+        "ordinary interrupted action restore"
+    );
     let screen = desk.screen.lock().unwrap();
-    assert_eq!(screen.front, Some(TARGET));
-    assert!(screen.writes.is_empty());
+    assert_eq!(screen.front, Some(ORIGINAL));
+    assert_eq!(screen.writes, [ORIGINAL]);
 }
 
 struct Screen {

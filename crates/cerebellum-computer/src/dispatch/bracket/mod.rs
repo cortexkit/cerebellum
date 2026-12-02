@@ -226,6 +226,7 @@ pub trait FrontingBracketHost {
 
     /// Some platform restores must leave focus in place after any observed
     /// person input, even when the action confirmed that activation landed.
+    #[cfg(windows)]
     fn require_quiet_restore(&self) -> bool {
         false
     }

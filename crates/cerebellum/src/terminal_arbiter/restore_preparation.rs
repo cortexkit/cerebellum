@@ -72,7 +72,7 @@ pub(crate) fn expired_internal() -> u64 {
 pub(super) struct NativeWriteCheck<'a> {
     pub(super) deadline: Option<&'a mut WriteDeadline>,
     #[cfg(windows)]
-    pub(super) quiet_since_ms: u64,
+    pub(super) quiet_since_ms: Option<u64>,
     #[cfg(windows)]
     pub(super) stopped: Option<&'a dyn Fn() -> bool>,
 }
@@ -88,7 +88,7 @@ impl RestoreWriteCheck for NativeWriteCheck<'_> {
 
     #[cfg(windows)]
     fn quiet_since_ms(&self) -> Option<u64> {
-        Some(self.quiet_since_ms)
+        self.quiet_since_ms
     }
 
     fn identity_read(&mut self, started: Instant, finished: Instant) {

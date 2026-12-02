@@ -1940,6 +1940,14 @@ pub trait PlatformDriver {
 /// is the clock of the session or bracket it came from, so a front instant
 /// read there can be compared with it.
 pub trait FrontingRestoreHost: Send {
+    /// A Windows picture read leaves the pictured app in front if the person
+    /// used input after the read brought it forward. An interrupted input
+    /// action still asks to put the previous app back.
+    #[cfg(windows)]
+    fn windows_read_requires_quiet_restore(&self) -> bool {
+        false
+    }
+
     /// Linux restores exact window records, not the process named in the
     /// obligation. Returning a decision consumes the obligation's only restore.
     #[cfg(target_os = "linux")]
