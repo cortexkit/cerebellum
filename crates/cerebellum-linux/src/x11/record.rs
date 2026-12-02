@@ -7,6 +7,10 @@ use x11rb::x11_utils::TryParse as _;
 
 use super::{BoundedStream, Connection, Error};
 
+#[cfg(test)]
+#[path = "record_tests.rs"]
+mod tests;
+
 type Wire = RustConnection<BoundedStream>;
 
 // RECORD reply categories, not event types (X Record Protocol §5.2).
@@ -16,9 +20,13 @@ const START_OF_DATA: u8 = 4;
 pub struct ButtonRecorder(Wire);
 
 pub struct ButtonCapture<'a> {
-    control: &'a Wire,
-    context: Option<u32>,
+    context: Context<'a>,
     replies: RecordEnableContextCookie<'a, Wire>,
+}
+
+struct Context<'a> {
+    control: &'a Connection,
+    id: Option<u32>,
 }
 
 pub struct ButtonDelivery {
@@ -48,9 +56,13 @@ impl Connection {
 }
 
 impl ButtonRecorder {
-    pub fn start<'a>(&'a self, connection: &'a Connection) -> Result<ButtonCapture<'a>, Error> {
-        let control = &connection.wire;
-        let context = control.generate_id()?;
+    pub fn start<'a>(&'a self, control: &'a Connection) -> Result<ButtonCapture<'a>, Error> {
+        let id = control.wire.generate_id()?;
+        // The server can create the context even if the request check fails.
+        let context = Context {
+            control,
+            id: Some(id),
+        };
         let range = record::Range {
             // XI2 uses GenericEvent for keys and motion as well as buttons.
             // RECORD only filters the outer type, so never select it.
@@ -60,39 +72,52 @@ impl ButtonRecorder {
             },
             ..Default::default()
         };
+        // During the press-to-release bracket, including a held drag, RECORD receives every current client's core button deliveries (coordinates and state mask); the packets stay in memory for the receipt check and are never logged or journalled.
         control
-            .record_create_context(context, 0, &[record::CS::CURRENT_CLIENTS.into()], &[range])?
+            .wire
+            .record_create_context(id, 0, &[record::CS::CURRENT_CLIENTS.into()], &[range])?
             .check()?;
-        let mut capture = match self.0.record_enable_context(context) {
-            Ok(replies) => ButtonCapture {
-                control,
-                context: Some(context),
-                replies,
-            },
+        match self.enable(id) {
+            Ok(replies) => Ok(ButtonCapture { context, replies }),
             Err(error) => {
-                let _ = free(control, context);
-                return Err(error.into());
+                drop(context);
+                control.disconnect();
+                Err(error)
             }
-        };
-        let start = capture.replies.next().ok_or(Error::Unreadable)??;
+        }
+    }
+
+    fn enable(&self, id: u32) -> Result<RecordEnableContextCookie<'_, Wire>, Error> {
+        let mut replies = self.0.record_enable_context(id)?;
+        let start = replies.next().ok_or(Error::Unreadable)??;
         if start.category != START_OF_DATA || !start.data.is_empty() {
             return Err(Error::Unreadable);
         }
-        Ok(capture)
+        Ok(replies)
     }
 }
 
-fn free(control: &Wire, context: u32) -> Result<(), Error> {
-    Ok(control.record_free_context(context)?.check()?)
+impl Context<'_> {
+    fn stop(&mut self) -> Result<(), Error> {
+        if let Some(id) = self.id {
+            self.control.wire.record_free_context(id)?.check()?;
+            self.id = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Context<'_> {
+    fn drop(&mut self) {
+        if self.stop().is_err() {
+            self.control.disconnect();
+        }
+    }
 }
 
 impl ButtonCapture<'_> {
     pub fn stop(&mut self) -> Result<(), Error> {
-        if let Some(context) = self.context {
-            free(self.control, context)?;
-            self.context = None;
-        }
-        Ok(())
+        self.context.stop()
     }
 
     pub fn deliveries(mut self) -> Result<Vec<ButtonDelivery>, Error> {
@@ -138,11 +163,5 @@ impl ButtonCapture<'_> {
             }
         }
         Err(Error::Unreadable)
-    }
-}
-
-impl Drop for ButtonCapture<'_> {
-    fn drop(&mut self) {
-        let _ = self.stop();
     }
 }

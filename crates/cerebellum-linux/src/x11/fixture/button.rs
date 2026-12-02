@@ -123,6 +123,24 @@ pub(super) fn release_event(event: &Event) -> Option<(&'static str, u32, u32)> {
     }
 }
 
+pub(super) fn grab_ancestor_button(client: &RustConnection, ancestor: u32) {
+    client
+        .grab_button(
+            false,
+            ancestor,
+            x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+            x::GrabMode::ASYNC,
+            x::GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x::ButtonIndex::M1,
+            x::ModMask::default(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 pub struct Tooltip {
     client: RustConnection,
     pub window: u32,
@@ -157,21 +175,15 @@ impl Tooltip {
     }
 
     pub fn grab_ancestor_button(&self, ancestor: u32) {
-        self.client
-            .grab_button(
-                false,
-                ancestor,
-                x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
-                x::GrabMode::ASYNC,
-                x::GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x::ButtonIndex::M1,
-                x::ModMask::default(),
-            )
-            .unwrap()
-            .check()
-            .unwrap();
+        grab_ancestor_button(&self.client, ancestor);
+    }
+
+    pub fn map_during_next_release(&self, posting: &Connection) {
+        let window = self.window;
+        // Only the posting connection can map the window under its server grab.
+        before_next_button_release(posting, move |x| {
+            x.wire.map_window(window).unwrap().check().unwrap();
+        });
     }
 
     pub fn open(display: &str, point: (i16, i16)) -> Self {

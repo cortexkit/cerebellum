@@ -1201,6 +1201,10 @@ impl Connection {
         })
     }
 
+    pub fn resource_id_mask(&self) -> u32 {
+        self.wire.setup().resource_id_mask
+    }
+
     pub fn resource_client(&self, window: u32) -> Result<u32, Error> {
         if !self.facilities.resource || window == 0 || window == self.root() {
             return Err(Error::Unreadable);

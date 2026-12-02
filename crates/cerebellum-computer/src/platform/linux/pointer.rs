@@ -581,7 +581,8 @@ impl Posting<'_> {
                             .capture
                             .take()
                             .and_then(|capture| capture.deliveries().ok());
-                        if !same_press_recipient(
+                        if !approved_press_recipient(
+                            release.and_then(|press| press.approved_client),
                             x.root(),
                             button,
                             press_time,
@@ -615,7 +616,8 @@ impl Posting<'_> {
     }
 }
 
-fn same_press_recipient(
+fn approved_press_recipient(
+    approved_client: Option<u32>,
     root: u32,
     button: u8,
     down_time: Option<u32>,
@@ -626,10 +628,11 @@ fn same_press_recipient(
         return false;
     };
     // The full-root catcher was under the pointer when the up was injected.
-    // A real delivery elsewhere to the same client is evidence of grab routing,
+    // Delivery elsewhere to the approved client is evidence of grab routing,
     // not an assumption that the leaf under the original point got the press.
     !release.caught_release
         && up.event != catcher
+        && Some(down.recipient) == approved_client
         && down.recipient == up.recipient
         && down.root == root
         && up.root == root
@@ -755,8 +758,14 @@ mod tests {
             .unwrap();
         assert!(buttons_match(&seat, None).unwrap());
         let deliveries = capture.unwrap().deliveries().unwrap();
-        let completed =
-            same_press_recipient(x.root(), LEFT, down.button_time, &up, Some(&deliveries));
+        let completed = approved_press_recipient(
+            press.approved_client,
+            x.root(),
+            LEFT,
+            down.button_time,
+            &up,
+            Some(&deliveries),
+        );
         let until = Instant::now() + Duration::from_secs(2);
         while events() != "1 1\n" && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));

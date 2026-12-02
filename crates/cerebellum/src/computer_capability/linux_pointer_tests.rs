@@ -314,14 +314,18 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                 "foreign",
                 "catcher",
                 "catcher_failure",
+                "catcher_failure_foreign",
+                "approved_ancestor",
                 "ancestor",
             ] {
                 if only_release_case.is_some_and(|selected| selected != case) {
                     continue;
                 }
                 button::start_recording(&seat.connection);
+                let fallback_window = (case == "catcher_failure_foreign")
+                    .then(|| Tooltip::open(&display, point(40, 20)));
                 match case {
-                    "foreign" | "catcher" => {
+                    "foreign" | "catcher" | "catcher_failure_foreign" => {
                         let desk = desk.clone();
                         let foreign = (case == "foreign").then(|| foreign.clone());
                         cerebellum_linux::x11::fixture::keyboard::after_next_button_press(
@@ -333,15 +337,24 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                                 }
                             },
                         );
+                        if let Some(window) = &fallback_window {
+                            button::fail_next_catcher(&seat.connection);
+                            window.map_during_next_release(&seat.connection);
+                        }
                     }
                     "catcher_failure" => button::fail_next_catcher(&seat.connection),
+                    "approved_ancestor" => desk.grab_ancestor_button(x.root(), true),
                     "ancestor" => foreign.grab_ancestor_button(x.root()),
                     _ => {}
                 }
                 let reply = wire(&planes, "takeover_click", click(40)).await;
                 let trace = button::finish_recording(&seat.connection);
                 assert_eq!(trace.grabs.len(), 1, "{case}: {reply}");
-                println!("{case}: release server-grab duration {:?}", trace.grabs[0]);
+                assert!(
+                    trace.grabs[0] < Duration::from_millis(5),
+                    "{case}: release server grab took {:?}",
+                    trace.grabs[0]
+                );
                 assert!(
                     all_up(&x.all_master_pointer_buttons().unwrap()),
                     "{case}: {reply}"
@@ -369,10 +382,23 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                         assert!(trace.releases.is_empty());
                         assert_unknown_release(&reply, "computer.takeover_click");
                     }
-                    "ancestor" => {
+                    "catcher_failure_foreign" => {
+                        let window = fallback_window.unwrap();
+                        assert_eq!(app, [(desk.target, 1, true)]);
+                        assert_eq!(window.buttons(), [("XI2", window.window, 1)]);
+                        assert!(trace.releases.is_empty());
+                        assert_unknown_release(&reply, "computer.takeover_click");
+                    }
+                    "approved_ancestor" => {
+                        desk.grab_ancestor_button(x.root(), false);
+                        assert_eq!(app, [(x.root(), 1, true), (x.root(), 1, false)]);
+                        assert!(other.is_empty());
                         assert_eq!(reply["outcome"], "completed", "{reply}");
+                    }
+                    "ancestor" => {
                         assert!(app.is_empty());
                         assert_eq!(other, [("core press", x.root(), 1), ("core", x.root(), 1)]);
+                        assert_unknown_release(&reply, "computer.takeover_click");
                     }
                     _ => unreachable!(),
                 }

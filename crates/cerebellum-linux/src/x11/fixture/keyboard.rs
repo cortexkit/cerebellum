@@ -388,6 +388,18 @@ impl Desk {
             .unwrap();
     }
 
+    pub fn grab_ancestor_button(&self, ancestor: u32, enabled: bool) {
+        if enabled {
+            super::button::grab_ancestor_button(&self.app, ancestor);
+        } else {
+            self.app
+                .ungrab_button(x::ButtonIndex::M1, ancestor, x::ModMask::default())
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
     pub fn expand_frame(&self) {
         self.wm
             .x

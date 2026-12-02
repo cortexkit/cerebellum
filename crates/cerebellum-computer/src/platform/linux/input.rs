@@ -505,6 +505,7 @@ pub struct WindowRecord {
 pub struct PointerPress {
     target: Arc<WindowRecord>,
     _leaf: Arc<WindowRecord>,
+    pub(super) approved_client: Option<u32>,
 }
 
 impl PointerPress {
@@ -512,10 +513,17 @@ impl PointerPress {
         if !Arc::ptr_eq(&target.seat, &leaf.seat) {
             return Err(Error::Unreadable);
         }
-        target.seat.connection.resource_client(target.id)?;
+        let x = &target.seat.connection;
+        let mask = x.resource_id_mask();
+        let client_base = target.id & !mask;
+        let approved_client = x
+            .resource_client(target.id)
+            .ok()
+            .filter(|&client| mask != 0 && client == client_base);
         Ok(Self {
             target,
             _leaf: leaf,
+            approved_client,
         })
     }
 
