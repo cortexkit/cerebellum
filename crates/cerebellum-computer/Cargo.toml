@@ -36,6 +36,9 @@ unicode-segmentation = "=1.12.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 cerebellum-linux = { path = "../cerebellum-linux" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cerebellum-linux = { path = "../cerebellum-linux", features = ["x11-test-support"] }
+
 # Tests read back the events the macOS driver would post, which needs the
 # framework event type the seam crate wraps. Dev-only and macOS-only, pinned
 # to the same version the seam uses: production code keeps its single

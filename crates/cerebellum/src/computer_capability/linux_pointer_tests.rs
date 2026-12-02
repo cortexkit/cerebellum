@@ -162,6 +162,8 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
             button::omit_record_extension(&seat.connection);
         }
         // No coordinate image exists when the named wheel action is served.
+        let seat = current_seat(&planes).await;
+        button::start_recording(&seat.connection);
         let scroll = wire_with_decision(
             &planes,
             "takeover_scroll",
@@ -170,13 +172,22 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
             || {},
         )
         .await;
+        let trace = button::finish_recording(&seat.connection);
+        let approved_events = desk.button_events();
+        let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
+        println!(
+            "x11 wire scroll: record_available={record_available} front={front} outcome={} \
+             routing: approved_events(window,button,down)={approved_events:?} catcher_releases={:?} \
+             all_buttons_up={buttons_up} grab_hold={:?}",
+            scroll["outcome"], trace.releases, trace.grabs,
+        );
         assert_eq!(
-            desk.button_events(),
+            approved_events,
             [(desk.target, 5, true), (desk.target, 5, false)]
         );
         if !record_available {
             assert_unknown_release(&scroll, "computer.takeover_scroll");
-            assert!(all_up(&x.all_master_pointer_buttons().unwrap()));
+            assert!(buttons_up);
             break;
         }
         assert_eq!(scroll["outcome"], "completed", "{scroll}");
@@ -349,18 +360,24 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                 }
                 let reply = wire(&planes, "takeover_click", click(40)).await;
                 let trace = button::finish_recording(&seat.connection);
+                let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
+                let app = desk.button_events();
+                let other = foreign.buttons();
+                let fallback = fallback_window.as_ref().map(Tooltip::buttons);
+                println!(
+                    "x11 wire {case}: outcome={} held_state={} all_buttons_up={buttons_up} \
+                     grab_hold={:?} routing: approved_events(window,button,down)={app:?} \
+                     foreign_events={other:?} fallback_foreign_events={fallback:?} \
+                     catcher_releases={:?}",
+                    reply["outcome"], reply["detail"]["held_state"], trace.grabs, trace.releases,
+                );
                 assert_eq!(trace.grabs.len(), 1, "{case}: {reply}");
                 assert!(
                     trace.grabs[0] < Duration::from_millis(5),
                     "{case}: release server grab took {:?}",
                     trace.grabs[0]
                 );
-                assert!(
-                    all_up(&x.all_master_pointer_buttons().unwrap()),
-                    "{case}: {reply}"
-                );
-                let app = desk.button_events();
-                let other = foreign.buttons();
+                assert!(buttons_up, "{case}: {reply}");
                 match case {
                     "ordinary" => {
                         assert_eq!(reply["outcome"], "completed", "{reply}");
@@ -385,7 +402,7 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                     "catcher_failure_foreign" => {
                         let window = fallback_window.unwrap();
                         assert_eq!(app, [(desk.target, 1, true)]);
-                        assert_eq!(window.buttons(), [("XI2", window.window, 1)]);
+                        assert_eq!(fallback.unwrap(), [("XI2", window.window, 1)]);
                         assert!(trace.releases.is_empty());
                         assert_unknown_release(&reply, "computer.takeover_click");
                     }
@@ -671,7 +688,8 @@ fn native_x11_unmapped_press_release_containment() {
         x.post_pointer_motion((left as i16 + 10, top as i16 + 10))
             .unwrap();
         x.post_pointer_button(code, true).unwrap();
-        assert_eq!(owner_events(), [(leaf, code, true)]);
+        let owner_press = owner_events();
+        assert_eq!(owner_press, [(leaf, code, true)]);
         assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
         match (&desk, &owner, withdraw) {
             (Some(d), _, true) => d.withdraw_target(),
@@ -687,22 +705,28 @@ fn native_x11_unmapped_press_release_containment() {
         let _ = catcher.trace();
         button::start_recording(x);
         press.release(code).unwrap();
-        let caught = button::finish_recording(x).releases;
+        let trace = button::finish_recording(x);
+        let foreign_events = foreign.buttons();
+        let owner_release = owner_events();
+        let root_frame_releases = window_releases(&catcher.trace());
+        let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
         let row = format!("button={code}, wm={wm}, withdrawn={withdraw}");
-        assert_eq!(foreign.buttons(), [], "{row}: foreign release");
-        assert_eq!(owner_events(), [], "{row}: owner release");
-        assert!(
-            window_releases(&catcher.trace()).is_empty(),
-            "{row}: root/frame release"
+        println!(
+            "x11 containment {row}: all_buttons_up={buttons_up} grab_hold={:?} \
+             routing: owner_press={owner_press:?} owner_release={owner_release:?} \
+             foreign_events={foreign_events:?} root_frame_releases={root_frame_releases:?} \
+             catcher_releases={:?}",
+            trace.grabs, trace.releases,
         );
+        assert_eq!(foreign_events, [], "{row}: foreign release");
+        assert_eq!(owner_release, [], "{row}: owner release");
+        assert!(root_frame_releases.is_empty(), "{row}: root/frame release");
         assert!(
-            matches!(caught.as_slice(), [(_, _, detail)] if *detail == u32::from(code)),
-            "{row}: {caught:?}"
+            matches!(trace.releases.as_slice(), [(_, _, detail)] if *detail == u32::from(code)),
+            "{row}: {:?}",
+            trace.releases,
         );
-        assert!(
-            all_up(&x.all_master_pointer_buttons().unwrap()),
-            "{row}: button still held"
-        );
+        assert!(buttons_up, "{row}: button still held");
     }
 }
 
@@ -912,48 +936,56 @@ async fn native_x11_openbox_gtk_takeover() {
     assert_eq!(events(), "0 0\n");
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
-    let click = wire_with_decision(
-        &planes,
-        "takeover_click",
-        json!({"image_id":image,"x":35,"y":35}),
-        "computer_30m",
-        || {},
-    )
-    .await;
-    let drag = wire(
-        &planes,
-        "takeover_drag",
-        json!({"image_id":image,"from":{"x":35,"y":35},"to":{"x":65,"y":55}}),
-    )
-    .await;
-    for (gesture, reply, action) in [
-        ("click", &click, "computer.takeover_click"),
-        ("drag", &drag, "computer.takeover_drag"),
-    ] {
-        if reply["outcome"] == "completed" {
-            println!("gtk3: {gesture}=completed (approved-client press/release receipt verified)");
+    let seat = current_seat(&planes).await;
+    for (gesture, expected_events) in [("click", "1 1\n"), ("drag", "2 2\n")] {
+        let before = events();
+        button::start_recording(&seat.connection);
+        let reply = if gesture == "click" {
+            wire_with_decision(
+                &planes,
+                "takeover_click",
+                json!({"image_id":image,"x":35,"y":35}),
+                "computer_30m",
+                || {},
+            )
+            .await
         } else {
-            assert_unknown_release(reply, action);
+            wire(
+                &planes,
+                "takeover_drag",
+                json!({"image_id":image,"from":{"x":35,"y":35},"to":{"x":65,"y":55}}),
+            )
+            .await
+        };
+        let trace = button::finish_recording(&seat.connection);
+        let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while events() != expected_events {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let received = events();
+        let detail = &reply["detail"];
+        println!(
+            "gtk3 {gesture}: wire outcome={} step={} reason={} held_state={} \
+             all_buttons_up={buttons_up} grab_hold={:?} routing: gtk3_window={window:#x} \
+             gtk3_press_release_totals={:?}->{:?} catcher_releases={:?}",
+            reply["outcome"],
+            detail["step"],
+            detail["reason"],
+            detail["held_state"],
+            trace.grabs,
+            before.trim(),
+            received.trim(),
+            trace.releases,
+        );
+        if reply["outcome"] != "completed" {
+            assert_unknown_release(&reply, &format!("computer.takeover_{gesture}"));
             assert!(reply["posts_returned"].as_u64().unwrap() >= 2, "{reply}");
-            let detail = &reply["detail"];
-            println!(
-                "gtk3: {gesture}=unknown (wire outcome={}, step={}, reason={}, held_state={})",
-                reply["outcome"], detail["step"], detail["reason"], detail["held_state"],
-            );
         }
+        assert_eq!(received, expected_events, "GTK 3 {gesture} deliveries");
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while events() != "2 2\n" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "GTK delivered {:?}, expected two presses and releases",
-            events()
-        )
-    });
 
     let password = wire(
         &planes,

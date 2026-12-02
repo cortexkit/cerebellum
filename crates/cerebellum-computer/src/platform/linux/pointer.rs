@@ -714,6 +714,7 @@ impl Drop for Held<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerebellum_linux::x11::fixture::button;
 
     #[test]
     #[ignore = "requires the hosted GTK 4 fixture and private Xvfb/Openbox"]
@@ -730,16 +731,28 @@ mod tests {
         let (left, top) = x.translate(id, x.root()).unwrap();
         let point = (left as i16 + 35, top as i16 + 35);
         let target = Arc::new(seat.record(id).unwrap());
-        let recorder = x.button_recorder().unwrap();
-        for (gesture, end, expected_events) in [
-            ("click", None, "1 1\n"),
-            ("drag", Some((point.0 + 30, point.1 + 20)), "2 2\n"),
+        let recorder = x.button_recorder();
+        for (gesture, end, expected_count) in [
+            ("click", None, 1),
+            ("drag", Some((point.0 + 30, point.1 + 20)), 2),
         ] {
+            let before_events = events();
             let press = PointerPress::new(target.clone(), target.clone()).unwrap();
             x.post_pointer_motion(point).unwrap();
             assert_eq!(x.window_at(point).unwrap(), id);
             let before = seat.sample().unwrap();
-            let mut capture = Some(recorder.start(x).unwrap());
+            let capture = recorder
+                .as_ref()
+                .map_err(|error| format!("RECORD setup failed: {error:?}"))
+                .and_then(|recorder| {
+                    recorder
+                        .start(x)
+                        .map_err(|error| format!("RECORD start failed: {error:?}"))
+                });
+            let (mut capture, mut recorder_error) = match capture {
+                Ok(capture) => (Some(capture), None),
+                Err(error) => (None, Some(error)),
+            };
             let down = seat
                 .post_pointer(
                     Event::Button(LEFT, true),
@@ -763,6 +776,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(x.pointer_position().unwrap(), end);
             }
+            button::start_recording(x);
             let up = seat
                 .post_pointer(
                     Event::Button(LEFT, false),
@@ -773,45 +787,83 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert!(buttons_match(&seat, None).unwrap());
-            let deliveries = capture.unwrap().deliveries().unwrap();
+            let trace = button::finish_recording(x);
+            let all_up = buttons_match(&seat, None).unwrap();
+            let deliveries = capture.and_then(|capture| match capture.deliveries() {
+                Ok(deliveries) => Some(deliveries),
+                Err(error) => {
+                    recorder_error = Some(format!("RECORD delivery read failed: {error:?}"));
+                    None
+                }
+            });
+            let deliveries = deliveries.as_deref();
             let completed = approved_press_recipient(
                 press.approved_client,
                 x.root(),
                 LEFT,
                 down.button_time,
                 &up,
-                Some(&deliveries),
+                deliveries,
             );
-            let (outcome, reason) = if completed {
+            let (outcome, reason) = if up.caught_release {
+                ("dispatch_failed", "release observed at catcher")
+            } else if !all_up {
+                ("dispatch_outcome_unknown", "all buttons up not confirmed")
+            } else if completed {
                 (
                     "completed",
                     "approved-client press/release receipt verified",
                 )
             } else {
-                let reason = match (press.approved_client, up.catcher, deliveries.as_slice()) {
-                    _ if up.caught_release => "release observed at catcher",
+                let reason = match (press.approved_client, up.catcher, deliveries) {
+                    (_, _, None) => recorder_error.as_deref().unwrap_or("no RECORD capture"),
                     (None, _, _) => "approved client not verified by XRes",
                     (_, None, _) => "release catcher not verified",
-                    (_, Some(catcher), [_, release]) if release.event == catcher => {
+                    (_, Some(catcher), Some([_, release])) if release.event == catcher => {
                         "release delivered to catcher"
                     }
-                    (Some(client), _, [down, up])
+                    (Some(client), _, Some([down, up]))
                         if down.recipient != client || up.recipient != client =>
                     {
                         "both core deliveries did not go to the approved client"
                     }
-                    (_, _, [_, _]) => "core button pair did not match the gesture",
+                    (_, _, Some([_, _])) => "core button pair did not match the gesture",
                     _ => "RECORD did not return exactly two core button deliveries",
                 };
-                ("unknown", reason)
+                ("dispatch_outcome_unknown", reason)
             };
-            println!("gtk4: {gesture}={outcome} ({reason}; posting/receipt layer only)");
+            let expected_events = format!("{expected_count} {expected_count}\n");
             let until = Instant::now() + Duration::from_secs(2);
             while events() != expected_events && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(events(), expected_events, "GTK 4 {gesture} deliveries");
+            let received = events();
+            let core_routes = deliveries.map(|deliveries| {
+                deliveries
+                    .iter()
+                    .map(|event| {
+                        (
+                            if event.down { "press" } else { "release" },
+                            event.recipient,
+                            event.event,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            println!(
+                "gtk4 {gesture}: posting-layer diagnosis only (not the wire outcome): \
+                 outcome={outcome} reason={reason:?} all_buttons_up={all_up} grab_hold={:?} \
+                 routing: gtk4_window={id:#x} gtk4_press_release_totals={:?}->{:?} \
+                 approved_client={:?} core_routes(direction,client,window)={core_routes:?} \
+                 catcher_releases={:?}",
+                trace.grabs,
+                before_events.trim(),
+                received.trim(),
+                press.approved_client,
+                trace.releases,
+            );
+            assert!(all_up, "GTK 4 {gesture} left a button held");
+            assert_eq!(received, expected_events, "GTK 4 {gesture} deliveries");
         }
     }
 
