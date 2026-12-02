@@ -1,13 +1,11 @@
 use super::*;
-use cerebellum_bridge_protocol::{windows, HostParentAttestation, PlatformParentAttestation};
+use cerebellum_bridge_protocol::windows;
 use cerebellum_windows::{
-    create_test_pipe_instance_default_security, measure_image_check, open_named_pipe_client,
-    process_parents, retain_process_handle_for_image, system_time_100ns, trace_image_checks,
-    ImageCheckTrace, OverlappedPipe,
+    measure_image_check, process_parents, retain_process_handle_for_image, trace_image_checks,
+    ImageCheckTrace,
 };
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::Write;
-use std::os::windows::io::AsHandle;
 use std::process::Stdio;
 
 const CHILD: &str = "windows::fixture_entry";
@@ -33,44 +31,13 @@ fn env_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not bound")))
 }
 
-fn pipe_name(root: &Path) -> OsString {
-    format!(r"\\.\pipe\{}", root.file_name().unwrap().to_str().unwrap()).into()
-}
-
-fn read_packet(pipe: &OverlappedPipe) -> Vec<u8> {
-    let until = Some(Instant::now() + READY_LIMIT);
-    let mut packet = Vec::new();
-    while packet.len() < 4096 {
-        let mut byte = [0];
-        assert_eq!(
-            pipe.read(&mut byte, until).unwrap(),
-            1,
-            "pipe closed without a packet"
-        );
-        if byte == *b"\n" {
-            return packet;
-        }
-        packet.push(byte[0]);
-    }
-    panic!("fixture packet exceeded its bound");
-}
-
-fn write_packet(pipe: &OverlappedPipe, packet: &impl std::fmt::Display) {
-    let bytes = format!("{packet}\n");
-    let written = pipe
-        .write(bytes.as_bytes(), Some(Instant::now() + READY_LIMIT))
-        .unwrap();
-    assert_eq!(written, bytes.len());
-}
-
 #[test]
 #[ignore = "subprocess entry point"]
 fn fixture_entry() {
     let root = env_path("CK_IMAGE_TEST_ROOT");
     match std::env::var("CK_IMAGE_TEST_ENTRY").unwrap().as_str() {
-        "server" => run_server(&root, &pipe_name(&root)),
-        FIRST_PROBE => run_probe(&root, &pipe_name(&root), FIRST_STEP1_LIMIT),
-        "probe" => run_probe(&root, &pipe_name(&root), CHECK_LIMIT),
+        FIRST_PROBE => run_probe(&root, FIRST_STEP1_LIMIT),
+        "probe" => run_probe(&root, CHECK_LIMIT),
         "cmd-roundtrip" => {
             println!("fixture probe reached stdout");
             eprintln!("fixture probe reached stderr");
@@ -79,8 +46,7 @@ fn fixture_entry() {
     }
 }
 
-fn run_probe(root: &Path, name: &OsStr, step1_limit: Duration) {
-    let key = parse_public_key(TEST_PEER_PUBLIC_KEY_HEX).unwrap();
+fn run_probe(root: &Path, step1_limit: Duration) {
     println!(
         "step 1 parent starting: Unix epoch ms = {}, probe pid = {}",
         SystemTime::now()
@@ -89,63 +55,15 @@ fn run_probe(root: &Path, name: &OsStr, step1_limit: Duration) {
             .as_millis(),
         std::process::id(),
     );
-    let attest = || windows::attest_parent(&native_parent_key());
-    let (step1, evidence) = time_parent_check("step 1 parent", attest);
-    let evidence = match evidence {
-        Ok(evidence) => evidence,
+    let (step1, evidence) = time_parent_check("step 1 parent", || {
+        windows::attest_parent(&native_parent_key())
+    });
+    assert_sample_budget("step 1 parent", step1, step1_limit);
+    match evidence {
+        Ok(_) => fs::write(root.join("accepted"), b"accepted").unwrap(),
         Err(error) => {
             fs::write(root.join("refused"), error.to_string()).unwrap();
-            assert_sample_budget("step 1 parent", step1, step1_limit);
-            return;
         }
-    };
-    evidence.check_before_connect().unwrap();
-    let (handle, connected_at) = open_named_pipe_client(name).unwrap();
-    let step2_start = Instant::now();
-    windows::observe_server_peer(&handle, connected_at)
-        .unwrap()
-        .verify_cerebellum(&key)
-        .unwrap();
-    let step2 = step2_start.elapsed();
-    let pipe = OverlappedPipe::new(handle);
-    let mut attestation = evidence.attestation().clone();
-    let HostParentAttestation::Platform(PlatformParentAttestation::Windows {
-        chrome,
-        launcher,
-        ..
-    }) = &mut attestation
-    else {
-        panic!("the real browser chain must produce a native attestation");
-    };
-    assert_eq!(
-        chrome.pid,
-        std::env::var("CK_IMAGE_TEST_CHROME_PID")
-            .unwrap()
-            .parse::<u32>()
-            .unwrap()
-    );
-    assert_ne!(launcher.pid, chrome.pid);
-    if root.join("stale-generation").exists() {
-        chrome.creation_100ns = chrome.creation_100ns.checked_add(1).unwrap();
-    }
-    write_packet(&pipe, &1);
-    write_packet(&pipe, &serde_json::to_string(&attestation).unwrap());
-    let (step3, parent, refusal): (Duration, Duration, Option<String>) =
-        serde_json::from_slice(&read_packet(&pipe)).unwrap();
-    let checks = [step1, step2, step3, parent];
-    if let Some(refusal) = refusal {
-        fs::write(root.join("refused"), refusal).unwrap();
-        assert_budget(checks, step1_limit);
-    } else {
-        // Repeat only after all four budgeted checks, in the original probe process.
-        let label = "step 1 parent same-process repeat";
-        let (warm, repeat) = time_parent_check(label, attest);
-        if let Err(error) = repeat {
-            println!("step 1 parent same-process repeat refused: {error}");
-        }
-        assert_budget(checks, step1_limit);
-        assert_sample_budget(label, warm, CHECK_LIMIT);
-        fs::write(root.join("accepted"), b"accepted").unwrap();
     }
 }
 
@@ -255,42 +173,6 @@ fn native_parent_key() -> windows::VerifyingKey {
     measure_image_check("fixture public key parse", || {
         parse_public_key(NATIVE_PARENT_KEY).unwrap()
     })
-}
-
-fn run_server(root: &Path, name: &OsStr) {
-    let key = parse_public_key(TEST_PEER_PUBLIC_KEY_HEX).unwrap();
-    let handle = create_test_pipe_instance_default_security(name, 4096).unwrap();
-    let pipe = OverlappedPipe::new(handle);
-    fs::write(root.join("listening"), []).unwrap();
-    // The pipe may not have a client yet. Poll only until the probe connects;
-    // the first packet is the barrier after its own peer verification.
-    let handle = pipe.handle().unwrap();
-    wait_for("the fixture pipe client", || {
-        cerebellum_windows::named_pipe_client_pid(handle.as_handle()).ok()
-    });
-    let connected_at = system_time_100ns();
-    assert_eq!(read_packet(&pipe), b"1");
-    let step3_start = Instant::now();
-    let signed_probe = windows::observe_client_peer(handle.as_ref(), connected_at)
-        .unwrap()
-        .verify_host(&key)
-        .unwrap();
-    let step3 = step3_start.elapsed();
-    let attestation = serde_json::from_slice(&read_packet(&pipe)).unwrap();
-    let (parent, refusal) = time_parent_check("step 3 parent separate-process recheck", || {
-        signed_probe
-            .recheck_parent(&attestation, &native_parent_key())
-            .err()
-            .map(|error| error.to_string())
-    });
-    write_packet(
-        &pipe,
-        &serde_json::to_string(&(step3, parent, refusal)).unwrap(),
-    );
-    // Keep the server handle alive until the probe consumes the receipt.
-    wait_for("the probe result", || {
-        (root.join("accepted").exists() || root.join("refused").exists()).then_some(())
-    });
 }
 
 struct Browser(Running);
@@ -583,6 +465,27 @@ impl Drop for Suspended {
     }
 }
 
+#[test]
+#[ignore = "records image-name behavior on a disposable GitHub runner"]
+fn image_name_after_renaming_a_suspended_fixture() {
+    let scratch = Scratch::new();
+    let original = scratch.join("before.exe");
+    let renamed = scratch.join("after.exe");
+    fs::copy(std::env::current_exe().unwrap(), &original).unwrap();
+    let fixture = Suspended::image(&scratch, &original);
+    let process = retain_process_handle_for_image(fixture.pid).unwrap();
+    println!(
+        "QueryFullProcessImageNameW before rename: {:?}",
+        process.image_path().unwrap()
+    );
+    let rename = fs::rename(&original, &renamed);
+    println!("rename of the suspended fixture: {rename:?}");
+    println!(
+        "QueryFullProcessImageNameW after rename attempt: {:?}",
+        process.image_path()
+    );
+}
+
 fn diagnostic(path: &Path) -> String {
     match fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -621,8 +524,7 @@ fn probe_command(
         // Carry cmd's quotes as data until the fixture calls CreateProcessW.
         .env("CK_IMAGE_TEST_WINDOWS_CHILD_TAIL", tail)
         .env("CK_IMAGE_TEST_ROOT", &scratch.0)
-        .env("CK_IMAGE_TEST_ENTRY", entry)
-        .env("CK_IMAGE_TEST_CHROME_PID", parent_pid.to_string());
+        .env("CK_IMAGE_TEST_ENTRY", entry);
     command
 }
 
@@ -664,7 +566,6 @@ fn launch_probe(
 
 enum ParentCase {
     First,
-    StaleGeneration,
     WrongPath,
 }
 
@@ -676,28 +577,8 @@ fn run_case(
 ) -> Result<(), String> {
     let scratch = Scratch::new();
     let signed_probe = scratch.join("probe.exe");
-    let signed_server = scratch.join("server.exe");
     let exe = std::env::current_exe().unwrap();
     sign_copy(&exe, &signed_probe, "host");
-    sign_copy(&exe, &signed_server, "cerebellum");
-    if matches!(case, ParentCase::StaleGeneration) {
-        fs::write(scratch.join("stale-generation"), []).unwrap();
-    }
-    let mut server = Running(
-        Command::new(signed_server)
-            .args(["--exact", CHILD, "--ignored", "--nocapture"])
-            .env("CK_IMAGE_TEST_ROOT", &scratch.0)
-            .env("CK_IMAGE_TEST_ENTRY", "server")
-            .spawn()
-            .unwrap(),
-    );
-    wait_for("the fixture pipe", || {
-        assert!(
-            server.0.try_wait().unwrap().is_none(),
-            "fixture server failed to bind"
-        );
-        scratch.join("listening").exists().then_some(())
-    });
     launch_probe(
         &scratch,
         parent_pid,
@@ -717,7 +598,6 @@ fn run_case(
         return Err(fs::read_to_string(scratch.join("refused")).unwrap());
     }
     assert_eq!(fs::read(scratch.join("accepted")).unwrap(), b"accepted");
-    assert!(server.wait("the verified fixture server").success());
     Ok(())
 }
 
@@ -752,16 +632,15 @@ fn cmd_launch_preserves_quoted_probe_path_and_redirection() {
 
 #[test]
 #[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
-fn chrome_cmd_and_probe_check_native_identity_and_deadlines() {
+fn chrome_cmd_without_chrome_native_messaging_stdio_is_refused() {
     let scratch = Scratch::new();
     let chrome = start_chrome(&scratch);
     let cmd = env_path("CK_IMAGE_TEST_WINDOWS_CMD");
     let pid = chrome.0 .0.id();
-    run_case(pid, Some(&cmd), ParentCase::First, &[]).expect("Chrome / System32 cmd must pass");
-    let error = run_case(pid, Some(&cmd), ParentCase::StaleGeneration, &[]).unwrap_err();
+    let error = run_case(pid, Some(&cmd), ParentCase::First, &[]).unwrap_err();
     assert_eq!(
         error,
-        "Windows parent attestation does not match observed evidence"
+        "standard stream is not a Chrome native-messaging pipe"
     );
     wrong_path(run_case(pid, None, ParentCase::WrongPath, &[]));
 

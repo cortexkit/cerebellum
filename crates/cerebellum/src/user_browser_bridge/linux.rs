@@ -36,7 +36,7 @@ fn bind_with(
     })?;
     probe()?;
     let (path, permissions) = endpoint()?;
-    let admission = Admission::linux(key);
+    let admission = Admission::linux(key, &bridge);
     match permissions {
         SocketPermissions::Private => SocketListener::bind(bridge, path, admission),
         #[cfg(feature = "bridge-test-identities")]

@@ -7,7 +7,8 @@ use crate::peer_trailer::{self, PeerRole};
 use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation};
 use cerebellum_linux::bridge::{
     observe_kernel_pidfds, open_executable, read_effective_uid, read_executable_metadata,
-    read_executable_path, read_parent_pid, read_peer_credentials, PidFd, ProcessStat,
+    read_executable_path, read_parent_pid, read_peer_credentials, read_process_environment,
+    read_process_threads, read_tracer_pid, PidFd, ProcessStat,
 };
 pub use ed25519_dalek::VerifyingKey;
 use std::fs::File;
@@ -89,18 +90,27 @@ impl PeerIdentity {
 
     /// Before reading the hello, verify the host and retain its identity for the parent re-check.
     pub fn verify_host(self, key: &VerifyingKey) -> io::Result<VerifiedHost> {
-        let stat = self.verify_image(key, PeerRole::Host)?;
-        Ok(VerifiedHost { peer: self, stat })
+        let image = self.verify_image(key, PeerRole::Host)?;
+        Ok(VerifiedHost { peer: self, image })
     }
 
-    fn verify_image(&self, key: &VerifyingKey, role: PeerRole) -> io::Result<ProcessStat> {
+    fn verify_image(&self, key: &VerifyingKey, role: PeerRole) -> io::Result<VerifiedImage> {
         let mut image = open_executable(self.pid)?;
         let stat = ProcessStat::read(self.pid)?;
         require_pid(&self.pidfd, self.pid)?;
         require_live(&self.pidfd)?;
+        require_peer_environment(&read_process_environment(self.pid)?)?;
         peer_trailer::verify(&mut image, key, role, TARGET)?;
+        let metadata = image.metadata()?;
+        // Keep only readings across the hello so all image I/O, including
+        // closing the file, stays on the blocking verifier.
+        let verified = VerifiedImage {
+            stat,
+            device_inode: (metadata.dev(), metadata.ino()),
+        };
+        verified.require_unchanged(self.pid)?;
         require_live(&self.pidfd)?;
-        Ok(stat)
+        Ok(verified)
     }
 }
 
@@ -114,13 +124,14 @@ pub struct ParentEvidence {
 /// Derive the current parent's Linux attestation without connecting.
 /// Call [`ParentEvidence::check_before_connect`] again at the connection decision.
 pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
-    let pid = read_parent_pid();
+    let child = ProcessStat::read(std::process::id())?;
+    let pid = child.parent_pid;
     let pidfd = PidFd::open_process(pid)?;
     if read_parent_pid() != pid {
         return Err(invalid("launching parent changed"));
     }
     let mut process = ParentProcess::observe(pid, pidfd)?;
-    let attestation = process.attest(key)?.into();
+    let attestation = process.attest(key, child.start_ticks)?.into();
     let evidence = ParentEvidence {
         process,
         attestation,
@@ -150,7 +161,7 @@ impl ParentEvidence {
 #[derive(Debug)]
 pub struct VerifiedHost {
     peer: PeerIdentity,
-    stat: ProcessStat,
+    image: VerifiedImage,
 }
 
 impl VerifiedHost {
@@ -161,24 +172,51 @@ impl VerifiedHost {
         attestation: &HostParentAttestation,
         key: &VerifyingKey,
     ) -> io::Result<()> {
-        let pid = self.stat.parent_pid;
+        let pid = self.image.stat.parent_pid;
         let pidfd = PidFd::open_process(pid)?;
-        self.require_unchanged()?;
+        self.image.require_unchanged(self.peer.pid)?;
         let mut parent = ParentProcess::observe(pid, pidfd)?;
-        require_matching_parent(attestation, parent.attest(key)?)?;
+        require_matching_parent(
+            attestation,
+            parent.attest(key, self.image.stat.start_ticks)?,
+        )?;
         parent.require_unchanged()?;
-        self.require_unchanged()?;
+        self.image.require_unchanged(self.peer.pid)?;
         // The host and parent must still be live after the final procfs lookup.
         require_live(&parent.pidfd)?;
         require_live(&self.peer.pidfd)
     }
+}
 
-    fn require_unchanged(&self) -> io::Result<()> {
-        if ProcessStat::read(self.peer.pid)? != self.stat {
-            return Err(invalid("host generation or its parent changed"));
-        }
-        Ok(())
+#[derive(Debug)]
+struct VerifiedImage {
+    stat: ProcessStat,
+    device_inode: (u64, u64),
+}
+
+impl VerifiedImage {
+    fn require_unchanged(&self, pid: u32) -> io::Result<()> {
+        let running = read_executable_metadata(pid)?;
+        require_same_peer(
+            self.stat,
+            ProcessStat::read(pid)?,
+            self.device_inode,
+            (running.dev(), running.ino()),
+        )?;
+        require_peer_environment(&read_process_environment(pid)?)
     }
+}
+
+fn require_same_peer(
+    verified: ProcessStat,
+    current: ProcessStat,
+    verified_image: (u64, u64),
+    current_image: (u64, u64),
+) -> io::Result<()> {
+    if verified != current || verified_image != current_image {
+        return Err(invalid("peer generation, parent or image changed"));
+    }
+    Ok(())
 }
 
 fn require_matching_parent(
@@ -219,22 +257,33 @@ impl ParentProcess {
         })
     }
 
-    fn attest(&mut self, _key: &VerifyingKey) -> io::Result<PlatformParentAttestation> {
+    fn attest(
+        &mut self,
+        _key: &VerifyingKey,
+        child_start_ticks: u64,
+    ) -> io::Result<PlatformParentAttestation> {
         let error = match dpkg::verify_image(&self.path, &self.image) {
             Ok((browser, package)) => {
+                self.require_clean_parent()?;
+                require_parent_thread(
+                    self.pid,
+                    child_start_ticks,
+                    &read_process_threads(self.pid)?,
+                )?;
                 return Ok(PlatformParentAttestation::Linux {
                     v: AttestationV1,
                     browser,
                     pid: self.pid,
                     start_ticks: self.start_ticks,
                     package,
-                })
+                });
             }
             Err(error) => error,
         };
         #[cfg(feature = "bridge-test-identities")]
         if peer_trailer::is_test_peer_key(_key) {
             peer_trailer::verify(&mut self.image, _key, PeerRole::TestParent, TARGET)?;
+            self.require_clean_parent()?;
             return Ok(PlatformParentAttestation::LinuxTest {
                 v: AttestationV1,
                 pid: self.pid,
@@ -254,8 +303,56 @@ impl ParentProcess {
         {
             return Err(invalid("launching process generation or image changed"));
         }
-        Ok(())
+        self.require_clean_parent()
     }
+
+    fn require_clean_parent(&self) -> io::Result<()> {
+        require_parent_environment(
+            read_tracer_pid(self.pid)?,
+            &read_process_environment(self.pid)?,
+        )
+    }
+}
+
+fn require_parent_thread(
+    pid: u32,
+    child_start_ticks: u64,
+    threads: &[(u32, u64)],
+) -> io::Result<()> {
+    if threads
+        .iter()
+        .any(|&(tid, start)| tid != pid && start < child_start_ticks)
+    {
+        Ok(())
+    } else {
+        Err(invalid("no non-leader parent thread predates the host"))
+    }
+}
+
+fn require_parent_environment(tracer_pid: u32, environment: &[u8]) -> io::Result<()> {
+    if tracer_pid != 0
+        || environment_keys(environment)
+            .any(|key| matches!(key, b"LD_PRELOAD" | b"LD_AUDIT" | b"LD_LIBRARY_PATH"))
+    {
+        return Err(invalid(
+            "launching process is traced or has loader overrides",
+        ));
+    }
+    Ok(())
+}
+
+fn require_peer_environment(environment: &[u8]) -> io::Result<()> {
+    if environment_keys(environment).any(|key| key.starts_with(b"LD_")) {
+        return Err(invalid("peer has dynamic loader environment variables"));
+    }
+    Ok(())
+}
+
+fn environment_keys(environment: &[u8]) -> impl Iterator<Item = &[u8]> {
+    environment.split(|&byte| byte == 0).filter_map(|entry| {
+        let delimiter = entry.iter().position(|&byte| byte == b'=')?;
+        Some(&entry[..delimiter])
+    })
 }
 
 fn require_pid(pidfd: &PidFd, pid: u32) -> io::Result<()> {

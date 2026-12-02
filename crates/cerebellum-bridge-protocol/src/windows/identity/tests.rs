@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn chrome_stdio_requires_both_the_server_pid_and_native_messaging_name() {
+    assert!(require_chrome_pipe_reading(42, 42, Some(r"\chrome.nativeMessaging.in.34")).is_ok());
+    assert!(require_chrome_pipe_reading(
+        42,
+        42,
+        Some(r"\Device\NamedPipe\Chrome.NativeMessaging.out.34")
+    )
+    .is_ok());
+    for (pid, name) in [
+        (41, Some(r"\chrome.nativeMessaging.in.34")),
+        (42, Some(r"\not-chrome.nativeMessaging.in.34")),
+        (42, Some(r"\chrome.nativeMessaging.")),
+        (42, Some(r"\other\chrome.nativeMessaging.in.34")),
+        (42, None),
+    ] {
+        assert!(require_chrome_pipe_reading(42, pid, name).is_err());
+    }
+}
+
+#[test]
+fn a_named_peer_image_cannot_substitute_for_its_mapped_image() {
+    assert!(require_mapped_image(ImageMappingReading::NtStatus(-1)).is_err());
+}
+
+#[test]
 fn peer_must_precede_the_connection_timestamp_before_verification() {
     let pid = std::process::id();
     let own_process = Process::open(pid).unwrap();

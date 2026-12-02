@@ -5,8 +5,9 @@ use super::{
 use crate::peer_trailer::{self, PeerRole};
 use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation, WindowsProcess};
 use cerebellum_windows::{
-    current_process_token_user_sid, measure_image_check, named_pipe_client_pid,
-    named_pipe_server_pid, ProcessStartTime,
+    current_process_token_user_sid, lock_image_file, measure_image_check, named_pipe_client_pid,
+    named_pipe_server_pid, read_named_pipe_name, retain_image_process, ImageMappingReading,
+    ProcessStartTime,
 };
 use std::{fmt, io, os::windows::io::AsHandle};
 
@@ -63,7 +64,7 @@ fn observe_peer(
 ) -> Result<PeerIdentity, PeerObservationError> {
     use PeerObservationError::{Observation, WrongUser};
     let pid = pid.map_err(Observation)?;
-    let handle = retain_process_handle_for_image(pid).map_err(|error| match error {
+    let handle = retain_image_process(pid).map_err(|error| match error {
         ProcessHandleError::AccessDenied => WrongUser,
         other => Observation(handle_error(other)),
     })?;
@@ -93,9 +94,20 @@ impl PeerIdentity {
     }
 
     fn verify_image(&self, key: &VerifyingKey, role: PeerRole) -> io::Result<()> {
-        let mut image = self.0.open_image()?.into_file();
-        peer_trailer::verify(&mut image, key, role, TARGET)?;
+        let process = &self.0.handle;
+        let image = lock_image_file(&process.image_path()?)?;
+        require_mapped_image(process.image_mapping(&image)?)?;
+        peer_trailer::verify(&mut image.read_only_handle(), key, role, TARGET)?;
         self.0.require_live()
+    }
+}
+
+fn require_mapped_image(mapping: ImageMappingReading) -> io::Result<()> {
+    match mapping {
+        ImageMappingReading::SameFile(_) => Ok(()),
+        ImageMappingReading::NtStatus(_) => {
+            Err(invalid("pipe peer does not map the verified image"))
+        }
     }
 }
 
@@ -155,9 +167,51 @@ impl ParentEvidence {
 
 pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
     let host = measure_image_check("host process open", || Process::open(std::process::id()))?;
-    measure_image_check("native parent launch-chain walk", || {
+    let evidence = measure_image_check("native parent launch-chain walk", || {
         attest_chain(&host, key)
-    })
+    })?;
+    // Only the native host can directly read its inherited standard handles.
+    // The listener independently verifies the host's mapped image before it
+    // accepts the result of this check.
+    if let Some(chrome) = &evidence.chrome {
+        require_chrome_pipe(chrome.generation.pid, &io::stdin())?;
+        require_chrome_pipe(chrome.generation.pid, &io::stdout())?;
+    }
+    Ok(evidence)
+}
+
+fn require_chrome_pipe(chrome_pid: u32, pipe: &impl AsHandle) -> io::Result<()> {
+    let pipe = pipe.as_handle();
+    let pipe_error = |_| invalid("standard stream is not a Chrome native-messaging pipe");
+    let pid = named_pipe_server_pid(pipe).map_err(pipe_error)?;
+    let name = read_named_pipe_name(pipe).map_err(pipe_error)?;
+    require_chrome_pipe_reading(chrome_pid, pid, name.to_str())
+}
+
+fn require_chrome_pipe_reading(
+    chrome_pid: u32,
+    server_pid: u32,
+    name: Option<&str>,
+) -> io::Result<()> {
+    const PREFIX: &str = "chrome.nativeMessaging.";
+    if chrome_pid != server_pid
+        || !name.is_some_and(|name| {
+            let name = name
+                .strip_prefix(r"\Device\NamedPipe\")
+                .or_else(|| name.strip_prefix(r"\"))
+                .unwrap_or(name);
+            name.get(..PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+                && name
+                    .get(PREFIX.len()..)
+                    .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['\\', '\0']))
+        })
+    {
+        return Err(invalid(
+            "standard stream is not a Chrome native-messaging pipe",
+        ));
+    }
+    Ok(())
 }
 
 fn attest_chain(host: &Process, _key: &VerifyingKey) -> io::Result<ParentEvidence> {

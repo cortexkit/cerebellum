@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_browser_bridge::admission::PeerEvidence;
+use crate::user_browser_bridge::admission::{PeerEvidence, WINDOWS_HELLO_LIMIT};
 use crate::user_browser_bridge::session::{read_frame, write_frame};
 use cerebellum_bridge_protocol::peer_trailer::{parse_public_key, TEST_PEER_PUBLIC_KEY_HEX};
 use cerebellum_bridge_protocol::{
@@ -60,6 +60,27 @@ fn attestation() -> HostParentAttestation {
         },
     }
     .into()
+}
+
+#[test]
+fn largest_windows_host_hello_fits_with_fourfold_headroom() {
+    let largest_process = WindowsProcess {
+        pid: u32::MAX,
+        creation_100ns: u64::MAX,
+    };
+    let frame = Frame::HostHello {
+        protocol: PROTOCOL_VERSION,
+        extension_origin: EXTENSION_ORIGIN.into(),
+        parent: PlatformParentAttestation::Windows {
+            v: AttestationV1,
+            chrome: largest_process,
+            launcher: largest_process,
+        }
+        .into(),
+    };
+    let length = cerebellum_bridge_protocol::encode(&frame).unwrap().len() - 4;
+    assert_eq!(length, 280);
+    assert!(4 * length <= WINDOWS_HELLO_LIMIT);
 }
 
 fn injected() -> Admission {
@@ -191,6 +212,37 @@ async fn ten_concurrent_busy_clients_all_reach_the_listener() {
 }
 
 #[tokio::test]
+async fn ninth_connected_client_waits_for_one_of_eight_session_slots() {
+    let endpoint = fixture_endpoint();
+    let name = endpoint.name.clone();
+    let first = endpoint.create(true).unwrap();
+    let release = Arc::new(Semaphore::new(0));
+    let waiting = release.clone();
+    let (handed_off, mut peers) = mpsc::unbounded_channel();
+    let accept = tokio::spawn(accept_peers(first, endpoint, move |pipe, _| {
+        handed_off.send(()).unwrap();
+        let waiting = waiting.clone();
+        async move {
+            waiting.acquire().await.unwrap().forget();
+            drop(pipe);
+        }
+    }));
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        clients.push(retry_busy(&name).await);
+        timeout(TEST_TIMEOUT, peers.recv()).await.unwrap().unwrap();
+    }
+    clients.push(retry_busy(&name).await);
+    assert!(timeout(Duration::from_millis(100), peers.recv())
+        .await
+        .is_err());
+    release.add_permits(1);
+    timeout(TEST_TIMEOUT, peers.recv()).await.unwrap().unwrap();
+    accept.abort();
+    assert!(accept.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn client_created_after_timestamp_is_refused() {
     let endpoint = fixture_endpoint();
     let stream = endpoint.create(true).unwrap();
@@ -212,7 +264,8 @@ async fn unsigned_client_is_refused_before_sending_hello() {
     let endpoint = fixture_endpoint();
     let name = endpoint.name.clone();
     let key = parse_public_key(TEST_PEER_PUBLIC_KEY_HEX).unwrap();
-    let _listener = PipeListener::bind(bridge.clone(), endpoint, Admission::windows(key)).unwrap();
+    let _listener =
+        PipeListener::bind(bridge.clone(), endpoint, Admission::windows(key, &bridge)).unwrap();
     let mut client = open(&name).unwrap();
     assert_eq!(
         reply(&mut client).await,
@@ -303,6 +356,27 @@ async fn named_pipe_uses_common_frame_admission_and_session_shutdown() {
     .await
     .expect("disconnect did not end the session");
     drop(listener);
+}
+
+#[tokio::test]
+async fn oversized_hello_is_refused_from_the_prefix_without_waiting_for_a_body() {
+    let endpoint = fixture_endpoint();
+    let name = endpoint.name.clone();
+    let _listener = PipeListener::bind(UserBrowserBridge::new(), endpoint, injected()).unwrap();
+    let mut client = open(&name).unwrap();
+    client
+        .write_u32(WINDOWS_HELLO_LIMIT as u32 + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), read_frame(&mut client))
+            .await
+            .unwrap()
+            .unwrap(),
+        Frame::HostRefused {
+            reason: "protocol_error".into()
+        },
+    );
 }
 
 #[tokio::test]

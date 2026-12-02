@@ -247,6 +247,8 @@ pub struct ConnectionGauges {
     disconnected_at_ms: AtomicU64,
     /// Index into [`DISCONNECT_REASONS`] plus one; 0 means none.
     last_reason: AtomicU8,
+    #[cfg(any(target_os = "linux", windows, test))]
+    verification_timeouts: AtomicU64,
 }
 
 impl ConnectionGauges {
@@ -257,6 +259,8 @@ impl ConnectionGauges {
             disconnects: AtomicU64::new(0),
             disconnected_at_ms: AtomicU64::new(0),
             last_reason: AtomicU8::new(0),
+            #[cfg(any(target_os = "linux", windows, test))]
+            verification_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -272,6 +276,11 @@ impl ConnectionGauges {
         self.disconnected_at_ms
             .store(wall_clock_ms(), Ordering::Relaxed);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(any(target_os = "linux", windows, test))]
+    fn record_verification_timeout(&self) {
+        self.verification_timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Add `userBrowserConnections`, `userBrowserConnectedAtMs`,
@@ -306,6 +315,11 @@ impl ConnectionGauges {
             time(&self.disconnected_at_ms),
         );
         metrics.insert("userBrowserLastDisconnectReason".into(), reason);
+        #[cfg(any(target_os = "linux", windows))]
+        metrics.insert(
+            "userBrowserVerificationTimeouts".into(),
+            Value::from(self.verification_timeouts.load(Ordering::Relaxed)),
+        );
     }
 }
 

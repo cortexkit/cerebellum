@@ -7,8 +7,10 @@ use cerebellum_bridge_protocol::{classify_bridge_gate, windows_pipe_name, HostPa
 use cerebellum_windows::{create_named_pipe_instance, system_time_100ns};
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 #[cfg(feature = "bridge-test-identities")]
@@ -18,6 +20,7 @@ mod tests;
 
 const REVISION: Option<&str> = option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION");
 const PUBLIC_KEY: Option<&str> = option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY");
+const PEER_LIMIT: usize = 8;
 
 pub(super) fn bind(bridge: UserBrowserBridge) -> io::Result<PipeListener> {
     bind_with(bridge, REVISION, PUBLIC_KEY, endpoint)
@@ -35,7 +38,8 @@ fn bind_with(
             "native messaging is not enabled in this build",
         )
     })?;
-    PipeListener::bind(bridge, endpoint()?, Admission::windows(key))
+    let admission = Admission::windows(key, &bridge);
+    PipeListener::bind(bridge, endpoint()?, admission)
 }
 
 fn endpoint() -> io::Result<PipeEndpoint> {
@@ -113,12 +117,13 @@ async fn accept_peers<F>(
     F: Future<Output = ()> + Send + 'static,
 {
     let mut peers = JoinSet::new();
+    let slots = Arc::new(Semaphore::new(PEER_LIMIT));
     loop {
         let connected_at = tokio::select! {
             connected = async {
                 listening.connect().await?;
                 Ok::<_, io::Error>(system_time_100ns())
-            } => connected,
+            }, if slots.available_permits() != 0 => connected,
             _ = peers.join_next(), if !peers.is_empty() => continue,
         };
 
@@ -138,8 +143,12 @@ async fn accept_peers<F>(
             }
         };
         let connected = std::mem::replace(&mut listening, next);
-        if let Ok(connected_at) = connected_at {
-            peers.spawn(hand_off(connected, connected_at));
+        if let (Ok(connected_at), Ok(slot)) = (connected_at, slots.clone().try_acquire_owned()) {
+            let session = hand_off(connected, connected_at);
+            peers.spawn(async move {
+                let _slot = slot;
+                session.await;
+            });
         }
     }
 }

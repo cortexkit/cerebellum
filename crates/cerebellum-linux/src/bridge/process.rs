@@ -185,6 +185,45 @@ pub fn read_executable_metadata(pid: u32) -> io::Result<Metadata> {
     fs::metadata(exe_path(pid))
 }
 
+/// Read the NUL-delimited initial environment from procfs.
+pub fn read_process_environment(pid: u32) -> io::Result<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/environ"))
+}
+
+/// Read the kernel's tracer PID, including zero for an untraced process.
+pub fn read_tracer_pid(pid: u32) -> io::Result<u32> {
+    let status = fs::read(format!("/proc/{pid}/status"))?;
+    status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"TracerPid:"))
+        .and_then(|pid| str::from_utf8(pid.trim_ascii()).ok())
+        .and_then(|pid| pid.parse().ok())
+        .ok_or_else(|| invalid("invalid tracer PID"))
+}
+
+/// Read the surviving task IDs and their start ticks. A thread can exit between
+/// enumeration and the stat read; no timestamp is returned for that thread.
+pub fn read_process_threads(pid: u32) -> io::Result<Vec<(u32, u64)>> {
+    let mut threads = Vec::new();
+    for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
+        let entry = entry?;
+        let tid: u32 = entry
+            .file_name()
+            .to_str()
+            .and_then(|tid| tid.parse().ok())
+            .ok_or_else(|| invalid("invalid task ID"))?;
+        match fs::read(entry.path().join("stat")) {
+            Ok(raw) => {
+                let stat = parse_stat(&raw).ok_or_else(|| invalid("invalid task stat record"))?;
+                threads.push((tid, stat.start_ticks));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(threads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

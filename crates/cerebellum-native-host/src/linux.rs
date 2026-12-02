@@ -35,16 +35,22 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
         // SAFETY: geteuid takes no inputs and does not access caller-owned memory.
         check_endpoint(&path, unsafe { libc::geteuid() })?;
         let connection = connect::PendingConnection::new(&path)?;
-        parent.check_before_connect()?;
         Ok((parent, connection))
     })?;
 
+    let attestation = parent.attestation().clone();
     let (socket, epoch) = establish_session(
         origin,
-        || Ok(parent.attestation().clone()),
-        // Keep the final parent decision on the worker. Only this thread can
-        // connect, so a check that completes after the deadline cannot do so.
-        || connection.open(),
+        || Ok(attestation),
+        || {
+            // Only the caller connects. A late procfs check cannot open the
+            // socket, and the checked parent stays pinned across connect.
+            let _parent = check_on_worker(move || {
+                parent.check_before_connect()?;
+                Ok(parent)
+            })?;
+            connection.open()
+        },
         |socket| {
             let socket = socket.try_clone()?;
             check_on_worker(move || {
@@ -56,7 +62,6 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
             })
         },
     )?;
-    drop(parent);
     relay(socket, epoch, io::stdin(), &mut io::stdout().lock()).into_result()
 }
 

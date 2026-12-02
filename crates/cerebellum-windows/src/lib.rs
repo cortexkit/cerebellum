@@ -144,8 +144,8 @@ pub use launch_facts::{
 pub use named_pipe::create_test_pipe_instance_default_security;
 #[cfg(windows)]
 pub use named_pipe::{
-    named_pipe_client_pid, named_pipe_server_pid, open_named_pipe_client, wait_named_pipe,
-    OverlappedPipe, ERROR_PIPE_BUSY,
+    named_pipe_client_pid, named_pipe_server_pid, open_named_pipe_client, read_named_pipe_name,
+    wait_named_pipe, OverlappedPipe, ERROR_PIPE_BUSY,
 };
 #[cfg(windows)]
 pub use named_pipe_server::create_named_pipe_instance;

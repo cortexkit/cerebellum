@@ -12,7 +12,8 @@ pub use dpkg::{
 };
 pub use process::{
     open_executable, read_effective_uid, read_executable_metadata, read_executable_path,
-    read_parent_pid, read_peer_credentials, PeerCredentials, PidFd, ProcessStat,
+    read_parent_pid, read_peer_credentials, read_process_environment, read_process_threads,
+    read_tracer_pid, PeerCredentials, PidFd, ProcessStat,
 };
 
 /// Try both pidfd primitives on this kernel without reading procfs.

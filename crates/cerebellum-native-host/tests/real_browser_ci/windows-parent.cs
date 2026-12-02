@@ -87,7 +87,12 @@ internal static class ParentFixture {
                 var pid = UInt32.Parse(args[0]);
                 Console.Error.WriteLine("Synthetic Chrome parent PID: {0}", pid);
                 parent = OpenProcess(ProcessCreateProcess, false, pid);
-                Require(parent != IntPtr.Zero);
+                if (parent == IntPtr.Zero) {
+                    int error = Marshal.GetLastWin32Error();
+                    Console.Error.WriteLine("PROCESS_CREATE_PROCESS on Chrome: Win32 error {0}", error);
+                    throw new Win32Exception(error);
+                }
+                Console.Error.WriteLine("PROCESS_CREATE_PROCESS on Chrome: granted");
                 var size = IntPtr.Zero;
                 InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
                 list = Marshal.AllocHGlobal(size);

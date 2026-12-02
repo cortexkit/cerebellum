@@ -53,6 +53,8 @@ try {
         --test real_browser_ci windows:: -- --ignored --skip windows::fixture_entry `
         --skip windows::chrome_startup_diagnostics --nocapture --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw "Windows browser predicate tests failed (exit $LASTEXITCODE)." }
+    cargo test --locked --release -p cerebellum-windows --lib named_pipe::tests::
+    if ($LASTEXITCODE -ne 0) { throw "Windows pipe reading tests failed (exit $LASTEXITCODE)." }
     return
     }
 
@@ -70,6 +72,9 @@ try {
     Copy-Item -LiteralPath $server -Destination $env:CK_BRIDGE_CI_SERVER
     & $env:CK_IMAGE_TEST_TRAILER sign --test-key $env:CK_BRIDGE_CI_SERVER cerebellum x86_64-pc-windows-msvc ci
     if ($LASTEXITCODE -ne 0) { throw "Could not sign the release daemon fixture (exit $LASTEXITCODE)." }
+
+    cargo test --locked --release -p cerebellum --lib user_browser_bridge::windows::tests::
+    if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }
 
     $daemonOutput = Join-Path $scratch 'daemon.out'
     $daemonError = Join-Path $scratch 'daemon.err'

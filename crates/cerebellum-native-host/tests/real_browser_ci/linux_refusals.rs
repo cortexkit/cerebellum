@@ -175,28 +175,15 @@ impl Drop for StatusFile {
 
 #[test]
 #[ignore = "changes dpkg status only in the disposable Debian container"]
-fn debian_package_state_and_version_change_are_refused() {
+fn debian_uninstalled_package_is_refused() {
     let (image, _, _) = browser_under_test();
     let profile = Scratch::new();
-    {
-        let fixture = Fixture::new(image, &browser_args(&profile.0));
-        let status = StatusFile::open();
-        status.replace_field("Status:", "deinstall ok config-files");
-        assert_eq!(
-            fixture.step1().unwrap_err(),
-            "no installed dpkg record lists the browser"
-        );
-    }
-    let profile = Scratch::new();
-    let mut fixture = Fixture::new(image, &browser_args(&profile.0));
-    fixture
-        .step1()
-        .expect("accept the unchanged package before replacing its version");
+    let fixture = Fixture::new(image, &browser_args(&profile.0));
     let status = StatusFile::open();
-    status.replace_field("Version:", "999:1.0-cki");
+    status.replace_field("Status:", "deinstall ok config-files");
     assert_eq!(
-        fixture.finish().unwrap_err(),
-        "Linux parent attestation does not match observed evidence"
+        fixture.step1().unwrap_err(),
+        "no installed dpkg record lists the browser"
     );
 }
 

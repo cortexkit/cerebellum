@@ -198,40 +198,40 @@ async fn stalled_verifiers_are_bounded_and_do_not_delay_cancel_or_admit_late() {
     .unwrap();
     let (mut session, epoch) = accepted(&path).await;
 
-    let mut refused = Vec::new();
     let mut observed_handles = Vec::new();
-    for index in 0..10 {
-        let mut client = connect(&path).await;
-        if index < 4 {
+    for wave in 0..2 {
+        let mut refused = Vec::new();
+        for _ in 0..4 {
+            refused.push(connect(&path).await);
             let observer = timeout(HANG_GUARD, monitors.recv()).await.unwrap().unwrap();
             observed_handles.push(UnixStream::from_std(observer).unwrap());
-            if index == 0 {
-                write_frame(&mut client, &hello()).await.unwrap();
-                let ((), refusal) = tokio::join!(
-                    assert_cancel_served(&bridge, &mut session),
-                    timeout(
-                        VERIFICATION_GUARD,
-                        assert_refused(&mut client, "unsigned_peer")
-                    ),
-                );
-                // A timed-out worker must still occupy its slot after refusal.
-                refusal.expect("the stalled verifier exceeded its one-second deadline");
-                assert_closed(&mut client, HANG_GUARD).await;
-            } else {
-                refused.push(client);
-            }
-        } else {
-            assert_closed(&mut client, Duration::from_millis(750)).await;
+        }
+        let mut excess = connect(&path).await;
+        assert_closed(&mut excess, Duration::from_millis(750)).await;
+        if wave == 0 {
+            write_frame(&mut refused[0], &hello()).await.unwrap();
+            let ((), refusal) = tokio::join!(
+                assert_cancel_served(&bridge, &mut session),
+                timeout(
+                    VERIFICATION_GUARD,
+                    assert_refused(&mut refused[0], "unsigned_peer")
+                ),
+            );
+            refusal.expect("the stalled verifier exceeded its one-second deadline");
+            assert_closed(&mut refused[0], HANG_GUARD).await;
+            refused.remove(0);
+        }
+        for client in &mut refused {
+            assert_refused(client, "unsigned_peer").await;
+            assert_closed(client, HANG_GUARD).await;
         }
     }
-    for client in &mut refused {
-        assert_refused(client, "unsigned_peer").await;
-        assert_closed(client, HANG_GUARD).await;
-    }
+    let mut excess = connect(&path).await;
+    assert_closed(&mut excess, Duration::from_millis(750)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        5,
-        "one control and four stalled workers"
+        9,
+        "one control and two waves of four stalled workers"
     );
     assert_eq!(bridge.connected_epoch(), Some(epoch));
     for observer in &mut observed_handles {

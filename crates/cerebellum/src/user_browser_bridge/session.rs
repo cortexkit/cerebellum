@@ -1,5 +1,7 @@
 use super::*;
-use cerebellum_bridge_protocol::{checked_length, decode_body, encode, Frame, PROTOCOL_VERSION};
+use cerebellum_bridge_protocol::{
+    checked_length, decode_body, encode, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -126,9 +128,20 @@ pub(super) async fn refuse(stream: &mut (impl AsyncWrite + Unpin), reason: Reaso
 }
 
 pub(super) async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> {
+    read_bounded_frame(reader, MAX_FRAME_BYTES).await
+}
+
+pub(super) async fn read_bounded_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> io::Result<Frame> {
     let mut prefix = [0; 4];
     reader.read_exact(&mut prefix).await?;
-    let mut body = vec![0; checked_length(prefix)?];
+    let length = checked_length(prefix)?;
+    if length > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).await?;
     decode_body(&body)
 }
@@ -141,4 +154,22 @@ pub(super) async fn write_frame(
     tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&bytes))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge write deadline"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_hello_refuses_length_prefix_before_body() {
+        let (mut reader, mut writer) = tokio::io::duplex(16);
+        writer.write_u32(4097).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(1),
+            read_bounded_frame(&mut reader, 4096),
+        )
+        .await
+        .expect("oversized hello waited for a body");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }

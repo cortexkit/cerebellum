@@ -2,6 +2,50 @@ use super::*;
 use std::os::unix::net::UnixStream;
 
 #[test]
+fn parent_requires_a_strictly_older_nonleader_thread() {
+    assert!(require_parent_thread(10, 100, &[(10, 80), (11, 99)]).is_ok());
+    for threads in [&[(10, 80)][..], &[(10, 80), (11, 100), (12, 101)]] {
+        assert!(require_parent_thread(10, 100, threads).is_err());
+    }
+}
+
+#[test]
+fn parent_refuses_tracing_and_the_three_loader_overrides() {
+    assert!(require_parent_environment(0, b"OTHER=LD_PRELOAD\0LD_DEBUG=\0").is_ok());
+    assert!(require_parent_environment(42, b"").is_err());
+    for env in [
+        &b"LD_PRELOAD=\0"[..],
+        b"LD_AUDIT=x\0",
+        b"LD_LIBRARY_PATH=:\0",
+    ] {
+        assert!(require_parent_environment(0, env).is_err());
+    }
+}
+
+#[test]
+fn peer_refuses_loader_environment_variables_regardless_of_value() {
+    assert!(require_peer_environment(b"OTHER=LD_PRELOAD=x\0NOT_LD_AUDIT=\xff\0").is_ok());
+    for env in [
+        &b"LD_PRELOAD=x\0"[..],
+        b"OTHER=\xff\0LD_AUDIT=\0",
+        b"LD_DEBUG=\0",
+    ] {
+        assert!(require_peer_environment(env).is_err());
+    }
+}
+
+#[test]
+fn same_process_generation_is_not_enough_when_the_image_changed() {
+    let stat = ProcessStat {
+        parent_pid: 8,
+        start_ticks: 100,
+    };
+    assert!(require_same_peer(stat, stat, (1, 2), (1, 2)).is_ok());
+    assert!(require_same_peer(stat, stat, (1, 2), (2, 2)).is_err());
+    assert!(require_same_peer(stat, stat, (1, 2), (1, 3)).is_err());
+}
+
+#[test]
 fn peer_observation_keeps_read_errors_distinct_from_wrong_user_and_kernel_floor() {
     use std::error::Error;
 
@@ -127,7 +171,7 @@ fn signed_test_parent_is_admitted_only_with_the_test_feature_and_role() {
         image: image_with_trailer(&test_signer, PeerRole::TestParent),
         path: "/not/a/packaged/browser".into(),
     };
-    let result = candidate.attest(&key);
+    let result = candidate.attest(&key, 2000);
     #[cfg(feature = "bridge-test-identities")]
     assert_eq!(
         result.unwrap(),
@@ -141,8 +185,10 @@ fn signed_test_parent_is_admitted_only_with_the_test_feature_and_role() {
     assert!(result.is_err());
 
     candidate.image = image_with_trailer(&test_signer, PeerRole::Host);
-    assert!(candidate.attest(&key).is_err());
+    assert!(candidate.attest(&key, 2000).is_err());
     candidate.image = image_with_trailer(&other_signer, PeerRole::TestParent);
-    assert!(candidate.attest(&key).is_err());
-    assert!(candidate.attest(&other_signer.verifying_key()).is_err());
+    assert!(candidate.attest(&key, 2000).is_err());
+    assert!(candidate
+        .attest(&other_signer.verifying_key(), 2000)
+        .is_err());
 }

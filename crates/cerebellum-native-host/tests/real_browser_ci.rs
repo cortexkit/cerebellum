@@ -17,7 +17,9 @@ mod release_sessions;
 mod windows;
 
 const READY_LIMIT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
 const CHECK_LIMIT: Duration = Duration::from_millis(500);
+#[cfg(windows)]
 const SEQUENCE_LIMIT: Duration = Duration::from_secs(2);
 
 // Use another RFC 8032 vector's public key for the parent predicates. This
@@ -123,6 +125,7 @@ fn sign_copy(source: &Path, destination: &Path, role: &str) {
     );
 }
 
+#[cfg(windows)]
 fn assert_budget(checks: [Duration; 4], step1_limit: Duration) {
     let named_checks = [
         ("step 1 parent", step1_limit),

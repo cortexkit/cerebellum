@@ -1,4 +1,6 @@
-use super::session::{read_frame, refuse, serve_session};
+#[cfg(test)]
+use super::session::read_frame;
+use super::session::{read_bounded_frame, refuse, serve_session};
 use super::{Reason, UserBrowserBridge, HOST_HELLO_DEADLINE};
 #[cfg(target_os = "linux")]
 use cerebellum_bridge_protocol::linux;
@@ -74,6 +76,9 @@ enum Rejection {
     Close,
 }
 
+#[cfg(windows)]
+pub(super) const WINDOWS_HELLO_LIMIT: usize = 4 * 1024;
+
 impl From<Reason> for Rejection {
     fn from(reason: Reason) -> Self {
         Self::Refuse(reason)
@@ -100,7 +105,11 @@ async fn authenticate(
 ) -> Result<(), Rejection> {
     // Reject a different user before opening or verifying the peer's executable.
     let evidence = admission.verify_peer(identity?).await?;
-    let hello = tokio::time::timeout(HOST_HELLO_DEADLINE, read_frame(stream)).await;
+    #[cfg(windows)]
+    let limit = WINDOWS_HELLO_LIMIT;
+    #[cfg(not(windows))]
+    let limit = cerebellum_bridge_protocol::MAX_FRAME_BYTES;
+    let hello = tokio::time::timeout(HOST_HELLO_DEADLINE, read_bounded_frame(stream, limit)).await;
     let Ok(Ok(Frame::HostHello {
         protocol,
         extension_origin,
@@ -120,27 +129,28 @@ async fn authenticate(
 
 impl Admission {
     #[cfg(target_os = "linux")]
-    pub(super) fn linux(key: linux::VerifyingKey) -> Self {
+    pub(super) fn linux(key: linux::VerifyingKey, bridge: &UserBrowserBridge) -> Self {
         Self::Linux {
             key,
-            workers: blocking::VerificationWorkers::new(),
+            workers: blocking::VerificationWorkers::new(bridge.0.gauges),
         }
     }
 
     #[cfg(windows)]
-    pub(super) fn windows(key: windows::VerifyingKey) -> Self {
+    pub(super) fn windows(key: windows::VerifyingKey, bridge: &UserBrowserBridge) -> Self {
         Self::Windows {
             key,
-            workers: blocking::VerificationWorkers::new(),
+            workers: blocking::VerificationWorkers::new(bridge.0.gauges),
         }
     }
 
     #[cfg(test)]
     pub(super) fn injected(verify_peer: VerifyPeer, check_parent: CheckParent) -> Self {
+        static GAUGES: super::ConnectionGauges = super::ConnectionGauges::new();
         Self::Injected {
             verify_peer,
             check_parent,
-            workers: blocking::VerificationWorkers::new(),
+            workers: blocking::VerificationWorkers::isolated(&GAUGES),
         }
     }
 
