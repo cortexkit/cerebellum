@@ -17,6 +17,7 @@ use crate::platform::{
 
 pub const UNVERIFIABLE: &str = "pointer_target_unverifiable";
 pub const NOT_FRONTMOST: &str = "target_focus_mismatch";
+pub const RELEASE_OUTCOME_UNKNOWN: &str = "dispatch_outcome_unknown";
 const LEFT: u8 = 1;
 const SHOWING: usize = 25;
 type Point = (i16, i16);
@@ -399,11 +400,20 @@ impl Posting<'_> {
     ) -> Result<(), SequencePostFailure> {
         let seat = target.seat;
         let x = &seat.connection;
+        let recorder = self
+            .gesture
+            .steps
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Button(_, true)))
+            .then(|| x.button_recorder().ok())
+            .flatten();
         let mut held = Held {
             seat,
             press: None,
             release_attempted: false,
+            capture: None,
         };
+        let mut press_time = None;
         let mut last_post: Option<Instant> = None;
         let stop = || {
             if stopped() {
@@ -416,6 +426,16 @@ impl Posting<'_> {
         };
         let result = (|| {
             stop()?;
+            // A single catcher cannot contain motion to a different X root.
+            if x.root_screen_count() != 1
+                && self
+                    .gesture
+                    .steps
+                    .iter()
+                    .any(|(_, event)| matches!(event, Event::Button(_, true)))
+            {
+                return Err(UNVERIFIABLE);
+            }
             let baseline = bracket::observe_idle(seat)?;
             let person = || {
                 if seat.sample()?.inputs != baseline.inputs {
@@ -506,8 +526,17 @@ impl Posting<'_> {
                     .as_ref()
                     .filter(|_| up)
                     .map(|(_, press)| press.clone());
-                let observed =
-                    seat.post_pointer(event, baseline.inputs, release.as_ref(), || {
+                if down {
+                    held.capture = recorder
+                        .as_ref()
+                        .and_then(|recorder| recorder.start(x).ok());
+                }
+                let observed = seat.post_pointer(
+                    event,
+                    baseline.inputs,
+                    release.as_ref(),
+                    &mut held.capture,
+                    || {
                         stop()?;
                         if cutoff.is_some_and(|gate| !gate.begin_post(down)) {
                             return Err("fronting_bound_exceeded");
@@ -515,24 +544,56 @@ impl Posting<'_> {
                         if let (Event::Button(button, true), Some(press)) = (event, &new_press) {
                             held.press = Some((button, press.clone()));
                         }
-                        held.release_attempted = up;
                         Ok(())
-                    })?;
+                    },
+                )?;
+                held.release_attempted = up;
                 last_post = Some(Instant::now());
                 report.posts_returned += 1;
                 report.generation_verifications += 1;
                 if up {
-                    if !buttons_match(seat, None)? {
-                        return Err(UNVERIFIABLE);
+                    if buttons_match(seat, None) == Ok(true) {
+                        held.press = None;
+                    } else {
+                        return Err(
+                            if observed.as_ref().is_ok_and(|event| event.caught_release) {
+                                UNVERIFIABLE
+                            } else {
+                                RELEASE_OUTCOME_UNKNOWN
+                            },
+                        );
                     }
-                    held.press = None;
                 }
                 if held.press.is_none() {
                     if let Some(gate) = cutoff {
                         gate.all_released();
                     }
                 }
-                observed?;
+                let observed =
+                    observed.map_err(|reason| if up { RELEASE_OUTCOME_UNKNOWN } else { reason })?;
+                match event {
+                    Event::Button(_, true) => press_time = observed.button_time,
+                    Event::Button(button, false) => {
+                        if observed.caught_release {
+                            return Err(UNVERIFIABLE);
+                        }
+                        let deliveries = held
+                            .capture
+                            .take()
+                            .and_then(|capture| capture.deliveries().ok());
+                        if !approved_press_recipient(
+                            release.and_then(|press| press.approved_client),
+                            x.root(),
+                            button,
+                            press_time,
+                            &observed,
+                            deliveries.as_deref(),
+                        ) {
+                            return Err(RELEASE_OUTCOME_UNKNOWN);
+                        }
+                    }
+                    Event::Motion(_) => {}
+                }
                 person()?;
                 if matches!(event, Event::Motion(_)) && x.pointer_position().ok() != Some(point) {
                     return Err(UNVERIFIABLE);
@@ -555,6 +616,34 @@ impl Posting<'_> {
     }
 }
 
+fn approved_press_recipient(
+    approved_client: Option<u32>,
+    root: u32,
+    button: u8,
+    down_time: Option<u32>,
+    release: &super::input::Observation,
+    deliveries: Option<&[cerebellum_linux::x11::ButtonDelivery]>,
+) -> bool {
+    let (Some([down, up]), Some(catcher)) = (deliveries, release.catcher) else {
+        return false;
+    };
+    // The full-root catcher was under the pointer when the up was injected.
+    // Delivery elsewhere to the approved client is evidence of grab routing,
+    // not an assumption that the leaf under the original point got the press.
+    !release.caught_release
+        && up.event != catcher
+        && Some(down.recipient) == approved_client
+        && down.recipient == up.recipient
+        && down.root == root
+        && up.root == root
+        && down.detail == button
+        && up.detail == button
+        && down.down
+        && !up.down
+        && Some(down.time) == down_time
+        && Some(up.time) == release.button_time
+}
+
 fn buttons_match(seat: &Seat, held: Option<u8>) -> Result<bool, &'static str> {
     let mut mask = seat.pointer_buttons()?;
     if let Some(button) = held {
@@ -573,6 +662,7 @@ struct Held<'a> {
     seat: &'a Seat,
     press: Option<(u8, PointerPress)>,
     release_attempted: bool,
+    capture: Option<cerebellum_linux::x11::ButtonCapture<'a>>,
 }
 
 impl Held<'_> {
@@ -584,12 +674,8 @@ impl Held<'_> {
         let Some((button, press)) = self.press.take() else {
             return HeldStateDisposition::NoneHeld;
         };
-        // Don't retry a release that may have posted, or that was withheld
-        // because the catcher wasn't the pointer child.
-        if !self.release_attempted
-            && press.release(button).is_ok()
-            && self
-                .seat
+        let all_up = || {
+            self.seat
                 .connection
                 .all_master_pointer_buttons()
                 .is_ok_and(|masters| {
@@ -597,6 +683,20 @@ impl Held<'_> {
                         .iter()
                         .all(|(_, mask)| mask.iter().all(|&word| word == 0))
                 })
+        };
+        // A grab can queue a press that has not changed the button state yet.
+        // Pair it unless the release was already confirmed sent.
+        if self.release_attempted {
+            return if all_up() {
+                HeldStateDisposition::NoneHeld
+            } else {
+                HeldStateDisposition::Unknown
+            };
+        }
+        if press
+            .release_with_capture(button, &mut self.capture)
+            .is_ok()
+            && all_up()
         {
             HeldStateDisposition::Released { posts_returned: 1 }
         } else {
@@ -614,6 +714,158 @@ impl Drop for Held<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerebellum_linux::x11::fixture::button;
+
+    #[test]
+    #[ignore = "requires the hosted GTK 4 fixture and private Xvfb/Openbox"]
+    fn native_x11_gtk4_release_receipt() {
+        // GTK 4.14's accessibility API reports a zero screen origin. Measure
+        // delivery without changing the production check that rejects it.
+        let display = std::env::var("DISPLAY").unwrap();
+        let state = std::env::var("CK_GTK_POINTER_STATE").unwrap();
+        let events = || std::fs::read_to_string(&state).unwrap();
+        assert_eq!(events(), "0 0\n");
+        let seat = Arc::new(Seat::open(&display, None).unwrap());
+        let x = &seat.connection;
+        let id = x.active_window().unwrap().unwrap();
+        let (left, top) = x.translate(id, x.root()).unwrap();
+        let point = (left as i16 + 35, top as i16 + 35);
+        let target = Arc::new(seat.record(id).unwrap());
+        let recorder = x.button_recorder();
+        for (gesture, end, expected_count) in [
+            ("click", None, 1),
+            ("drag", Some((point.0 + 30, point.1 + 20)), 2),
+        ] {
+            let before_events = events();
+            let press = PointerPress::new(target.clone(), target.clone()).unwrap();
+            x.post_pointer_motion(point).unwrap();
+            assert_eq!(x.window_at(point).unwrap(), id);
+            let before = seat.sample().unwrap();
+            let capture = recorder
+                .as_ref()
+                .map_err(|error| format!("RECORD setup failed: {error:?}"))
+                .and_then(|recorder| {
+                    recorder
+                        .start(x)
+                        .map_err(|error| format!("RECORD start failed: {error:?}"))
+                });
+            let (mut capture, mut recorder_error) = match capture {
+                Ok(capture) => (Some(capture), None),
+                Err(error) => (None, Some(error)),
+            };
+            let down = seat
+                .post_pointer(
+                    Event::Button(LEFT, true),
+                    before.inputs,
+                    None,
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            if let Some(end) = end {
+                assert!(buttons_match(&seat, Some(LEFT)).unwrap());
+                seat.post_pointer(
+                    Event::Motion(end),
+                    before.inputs,
+                    None,
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(x.pointer_position().unwrap(), end);
+            }
+            button::start_recording(x);
+            let up = seat
+                .post_pointer(
+                    Event::Button(LEFT, false),
+                    before.inputs,
+                    Some(&press),
+                    &mut capture,
+                    || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let trace = button::finish_recording(x);
+            let all_up = buttons_match(&seat, None).unwrap();
+            let deliveries = capture.and_then(|capture| match capture.deliveries() {
+                Ok(deliveries) => Some(deliveries),
+                Err(error) => {
+                    recorder_error = Some(format!("RECORD delivery read failed: {error:?}"));
+                    None
+                }
+            });
+            let deliveries = deliveries.as_deref();
+            let completed = approved_press_recipient(
+                press.approved_client,
+                x.root(),
+                LEFT,
+                down.button_time,
+                &up,
+                deliveries,
+            );
+            let (outcome, reason) = if up.caught_release {
+                ("dispatch_failed", "release observed at catcher")
+            } else if !all_up {
+                ("dispatch_outcome_unknown", "all buttons up not confirmed")
+            } else if completed {
+                (
+                    "completed",
+                    "approved-client press/release receipt verified",
+                )
+            } else {
+                let reason = match (press.approved_client, up.catcher, deliveries) {
+                    (_, _, None) => recorder_error.as_deref().unwrap_or("no RECORD capture"),
+                    (None, _, _) => "approved client not verified by XRes",
+                    (_, None, _) => "release catcher not verified",
+                    (_, Some(catcher), Some([_, release])) if release.event == catcher => {
+                        "release delivered to catcher"
+                    }
+                    (Some(client), _, Some([down, up]))
+                        if down.recipient != client || up.recipient != client =>
+                    {
+                        "both core deliveries did not go to the approved client"
+                    }
+                    (_, _, Some([_, _])) => "core button pair did not match the gesture",
+                    _ => "RECORD did not return exactly two core button deliveries",
+                };
+                ("dispatch_outcome_unknown", reason)
+            };
+            let expected_events = format!("{expected_count} {expected_count}\n");
+            let until = Instant::now() + Duration::from_secs(2);
+            while events() != expected_events && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let received = events();
+            let core_routes = deliveries.map(|deliveries| {
+                deliveries
+                    .iter()
+                    .map(|event| {
+                        (
+                            if event.down { "press" } else { "release" },
+                            event.recipient,
+                            event.event,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            println!(
+                "gtk4 {gesture}: posting-layer diagnosis only (not the wire outcome): \
+                 outcome={outcome} reason={reason:?} all_buttons_up={all_up} grab_hold={:?} \
+                 routing: gtk4_window={id:#x} gtk4_press_release_totals={:?}->{:?} \
+                 approved_client={:?} core_routes(direction,client,window)={core_routes:?} \
+                 catcher_releases={:?}",
+                trace.grabs,
+                before_events.trim(),
+                received.trim(),
+                press.approved_client,
+                trace.releases,
+            );
+            assert!(all_up, "GTK 4 {gesture} left a button held");
+            assert_eq!(received, expected_events, "GTK 4 {gesture} deliveries");
+        }
+    }
 
     const ROOT: u32 = 1;
     const CLIENT: u32 = 10;

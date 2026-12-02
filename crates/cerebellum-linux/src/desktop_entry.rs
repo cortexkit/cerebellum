@@ -104,8 +104,11 @@ impl Snapshot {
 
     fn recheck_at(&self, reader: &IdentityReader, root: &File) -> Result<(), Refusal> {
         let leaf = walk(root, &self.entry_path, true).map_err(|_| StaleReference)?;
-        let entry = Entry::read(self.entry_path.clone(), &leaf).map_err(|_| StaleReference)?;
+        let mut entry = Entry::read(self.entry_path.clone(), &leaf).map_err(|_| StaleReference)?;
         if entry.key != self.entry_key || entry.sha256() != self.entry_sha256 {
+            return Err(StaleReference);
+        }
+        if entry_subject(reader, root, &mut entry).as_deref() != Ok(self.subject()) {
             return Err(StaleReference);
         }
         let program =
@@ -331,6 +334,41 @@ fn snapshot(
     if fields.get("Type") != Some(&"Application") || flag(&fields, "Terminal") {
         return Err(LaunchRefusal::Unsupported);
     }
+    let exec = fields.get("Exec").map(|exec| exec_line(exec));
+    let entry_subject = entry_subject(reader, root, &mut entry)?;
+    let (path, arguments) = exec.ok_or(LaunchRefusal::Unsupported)??;
+    let program = if path.is_absolute() {
+        program_at(reader, root, &path)?
+    } else {
+        let usr = Path::new("/usr/bin").join(&path);
+        match walk(root, &usr, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                program_at(reader, root, &Path::new("/bin").join(path))?
+            }
+            _ => program_at(reader, root, &usr)?,
+        }
+    };
+    // A grant for the executable's package must not let other packages
+    // launch their desktop entries through a shared executable.
+    if program.subject != entry_subject {
+        return Err(LaunchRefusal::Unsupported);
+    }
+    Ok(Snapshot {
+        name,
+        entry_path: entry.path.clone(),
+        entry_key: entry.key,
+        entry_sha256: entry.sha256(),
+        _entry: entry.file,
+        program,
+        arguments,
+    })
+}
+
+fn entry_subject(
+    reader: &IdentityReader,
+    root: &File,
+    entry: &mut Entry,
+) -> Result<String, LaunchRefusal> {
     let mut packages = reader.packages.lock().map_err(|_| AppIdentityUnproven)?;
     let entry_fd = entry.file.as_raw_fd();
     let checksum = |file: &mut File, key, algorithm| {
@@ -349,35 +387,13 @@ fn snapshot(
         // The RPM reader also checks the rpm program against its own record.
         reader.digest(file, key, algorithm)
     };
-    packages
+    let subject = packages
         .launch_subject(root, &entry.path, &mut entry.file, checksum)?
         .ok_or(LaunchRefusal::Unsupported)?;
     if image_key(&entry.file.metadata().map_err(|_| StaleReference)?) != entry.key {
         return Err(StaleReference.into());
     }
-    drop(packages);
-    let exec = fields.get("Exec").ok_or(LaunchRefusal::Unsupported)?;
-    let (path, arguments) = exec_line(exec)?;
-    let program = if path.is_absolute() {
-        program_at(reader, root, &path)?
-    } else {
-        let usr = Path::new("/usr/bin").join(&path);
-        match walk(root, &usr, true) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                program_at(reader, root, &Path::new("/bin").join(path))?
-            }
-            _ => program_at(reader, root, &usr)?,
-        }
-    };
-    Ok(Snapshot {
-        name,
-        entry_path: entry.path.clone(),
-        entry_key: entry.key,
-        entry_sha256: entry.sha256(),
-        _entry: entry.file,
-        program,
-        arguments,
-    })
+    Ok(subject)
 }
 
 pub use super::packages::PackageReading;
@@ -421,6 +437,41 @@ pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> io::Result<Sy
     })
 }
 
+fn launch_wrapper(name: &str) -> bool {
+    // The grant belongs to the executable's package, not the application
+    // named in the desktop entry. A shared launcher cannot identify that app.
+    name.starts_with("kioclient")
+        || matches!(
+            name,
+            "env"
+                | "busybox"
+                | "fish"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "ash"
+                | "pkexec"
+                | "sudo"
+                | "su"
+                | "doas"
+                | "systemd-run"
+                | "flatpak"
+                | "snap"
+                | "gio"
+                | "gtk-launch"
+                | "xdg-open"
+                | "setsid"
+                | "nohup"
+                | "nice"
+                | "ionice"
+                | "chrt"
+                | "taskset"
+                | "timeout"
+                | "stdbuf"
+                | "firejail"
+        )
+}
+
 fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {
     if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
         return Err(LaunchRefusal::Unsupported);
@@ -432,12 +483,7 @@ fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Progr
             || path
                 .file_name()
                 .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        "env" | "busybox" | "fish" | "ksh" | "csh" | "tcsh" | "ash"
-                    )
-                })
+                .is_some_and(launch_wrapper)
         {
             return Err(LaunchRefusal::Unsupported);
         }
@@ -571,6 +617,41 @@ fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_launchers_cannot_identify_the_approved_application() {
+        let wrappers = [
+            "pkexec",
+            "sudo",
+            "su",
+            "doas",
+            "systemd-run",
+            "flatpak",
+            "snap",
+            "env",
+            "gio",
+            "gtk-launch",
+            "kioclient",
+            "kioclient5",
+            "kioclient6",
+            "xdg-open",
+            "setsid",
+            "nohup",
+            "nice",
+            "ionice",
+            "chrt",
+            "taskset",
+            "timeout",
+            "stdbuf",
+            "firejail",
+        ];
+        let allowed: Vec<_> = wrappers
+            .into_iter()
+            .filter(|name| !launch_wrapper(name))
+            .collect();
+        assert!(allowed.is_empty(), "shared launchers allowed: {allowed:?}");
+        assert!(!launch_wrapper("gio-viewer"));
+    }
 
     #[test]
     fn exec_is_literal_and_removes_file_codes_without_adding_empty_arguments() {

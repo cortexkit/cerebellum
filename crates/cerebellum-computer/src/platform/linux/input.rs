@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::x11::{Connection, Error, InputDevices, InputReading, KeyboardMap, RawInput};
+use cerebellum_linux::x11::{
+    ButtonCapture, Connection, Error, InputDevices, InputReading, KeyboardMap, RawInput,
+};
 
 use crate::dispatch::UserIdleEstimator;
 use crate::platform::{IdleReading, IdleUnreadable, InputObserverLiveness, ProcessGrant};
@@ -59,7 +61,7 @@ impl Seat {
     }
 
     pub fn is_live(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.live.load(Ordering::Acquire) && !self.connection.is_disconnected()
     }
 
     pub fn liveness(&self) -> InputObserverLiveness {
@@ -96,18 +98,48 @@ impl Seat {
         echo: Option<Echo>,
         pivot_map: Option<&KeyboardMap>,
     ) -> Result<bool, &'static str> {
+        self.consume_observation(observer, echo, pivot_map)
+            .map(|observation| observation.pivoted)
+    }
+
+    fn consume_observation(
+        &self,
+        observer: &mut Observer,
+        echo: Option<Echo>,
+        pivot_map: Option<&KeyboardMap>,
+    ) -> Result<Observation, &'static str> {
         if !self.is_live() {
             return Err(UNAVAILABLE);
         }
         let result = self.connection.drain_input().and_then(|readings| {
-            observer.observe(readings, echo, |master| {
-                pivot_map.is_some_and(|map| {
-                    self.connection.keyboard_device_map_matches(master, map) == Ok(true)
+            let button_time = echo.and_then(|echo| match echo.raw {
+                RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {
+                    InputReading::Raw(source, input, time)
+                        if source == observer.devices.pointer && input == echo.raw =>
+                    {
+                        Some(time)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            });
+            let caught_release =
+                echo.is_some_and(|echo| echo.caught_release(&readings, button_time));
+            observer
+                .observe(readings, echo, |master| {
+                    pivot_map.is_some_and(|map| {
+                        self.connection.keyboard_device_map_matches(master, map) == Ok(true)
+                    })
                 })
-            })
+                .map(|pivoted| Observation {
+                    pivoted,
+                    button_time,
+                    caught_release,
+                    catcher: echo.and_then(|echo| echo.release_catcher),
+                })
         });
         match result {
-            Ok(pivoted) => Ok(pivoted),
+            Ok(observation) => Ok(observation),
             Err(_) => {
                 observer.watches.clear();
                 self.live.store(false, Ordering::Release);
@@ -204,44 +236,42 @@ impl Seat {
         &self,
         event: super::pointer::Event,
         inputs: u64,
-        press: Option<&PointerPress>,
+        release: Option<&PointerPress>,
+        capture: &mut Option<ButtonCapture<'_>>,
         commit: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<Result<(), &'static str>, &'static str> {
-        use super::pointer::{Event, UNVERIFIABLE};
+    ) -> Result<Result<Observation, &'static str>, &'static str> {
+        use super::pointer::{Event, RELEASE_OUTCOME_UNKNOWN, UNVERIFIABLE};
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
         if observer.inputs != inputs {
             return Err(PERSON);
         }
         commit()?;
-        let mut route = ReleaseRoute::PressClient;
-        let raw = match event {
+        let echo = match event {
             Event::Motion(point) => {
                 self.connection
                     .post_pointer_motion(point)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Motion(point.0.into(), point.1.into())
+                Echo::exact(RawInput::Motion(point.0.into(), point.1.into()))
             }
             Event::Button(button, true) => {
                 self.connection
                     .post_pointer_button(button, true)
                     .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Button(button.into(), true)
+                Echo::exact(RawInput::Button(button.into(), true))
             }
             Event::Button(button, false) => {
-                route = press
+                let catcher = release
                     .ok_or(UNVERIFIABLE)?
-                    .post_release(&observer, button)
-                    .map_err(|_| UNVERIFIABLE)?;
-                RawInput::Button(button.into(), false)
+                    .post_release(button, capture)
+                    .map_err(|_| RELEASE_OUTCOME_UNKNOWN)?;
+                Echo {
+                    release_catcher: catcher,
+                    ..Echo::exact(RawInput::Button(button.into(), false))
+                }
             }
         };
-        Ok(self
-            .consume(&mut observer, Some(Echo::exact(raw)), None)
-            .and(match route {
-                ReleaseRoute::PressClient => Ok(()),
-                ReleaseRoute::Catcher => Err(UNVERIFIABLE),
-            }))
+        Ok(self.consume_observation(&mut observer, Some(echo), None))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
@@ -281,6 +311,14 @@ impl Drop for SeatGuard {
 struct Echo {
     raw: RawInput,
     pivot_sequence: Option<u64>,
+    release_catcher: Option<u32>,
+}
+
+pub(super) struct Observation {
+    pivoted: bool,
+    pub button_time: Option<u32>,
+    pub caught_release: bool,
+    pub catcher: Option<u32>,
 }
 
 impl Echo {
@@ -288,7 +326,21 @@ impl Echo {
         Self {
             raw,
             pivot_sequence: None,
+            release_catcher: None,
         }
+    }
+
+    fn caught_release(self, readings: &[InputReading], time: Option<u32>) -> bool {
+        let (Some(window), RawInput::Button(detail, false), Some(time)) =
+            (self.release_catcher, self.raw, time)
+        else {
+            return false;
+        };
+        readings.contains(&InputReading::ButtonReleased {
+            window,
+            detail,
+            time,
+        })
     }
 }
 
@@ -303,6 +355,7 @@ impl KeyboardPivot {
         Echo {
             raw,
             pivot_sequence: (!self.accepted).then_some(sequence),
+            release_catcher: None,
         }
     }
 
@@ -341,7 +394,7 @@ impl Observer {
         let mut pivoted = false;
         for reading in readings {
             match reading {
-                InputReading::Raw(source, event) => {
+                InputReading::Raw(source, event, _) => {
                     let xtest = match event {
                         RawInput::Key(..) => self.devices.keyboard,
                         RawInput::Button(..) | RawInput::Motion(..) | RawInput::OtherMotion => {
@@ -387,6 +440,7 @@ impl Observer {
                 InputReading::Destroyed(id) => {
                     self.watches.remove(&id);
                 }
+                InputReading::ButtonReleased { .. } => {}
                 InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
                 InputReading::Group(group) if group != self.last_group => {
                     self.last_group = group;
@@ -450,13 +504,8 @@ pub struct WindowRecord {
 #[derive(Clone)]
 pub struct PointerPress {
     target: Arc<WindowRecord>,
-    leaf: Arc<WindowRecord>,
-    target_client: u32,
-}
-
-enum ReleaseRoute {
-    PressClient,
-    Catcher,
+    _leaf: Arc<WindowRecord>,
+    pub(super) approved_client: Option<u32>,
 }
 
 impl PointerPress {
@@ -464,55 +513,60 @@ impl PointerPress {
         if !Arc::ptr_eq(&target.seat, &leaf.seat) {
             return Err(Error::Unreadable);
         }
-        let target_client = target.seat.connection.resource_client(target.id)?;
+        let x = &target.seat.connection;
+        let mask = x.resource_id_mask();
+        let client_base = target.id & !mask;
+        let approved_client = x
+            .resource_client(target.id)
+            .ok()
+            .filter(|&client| mask != 0 && client == client_base);
         Ok(Self {
             target,
-            leaf,
-            target_client,
+            _leaf: leaf,
+            approved_client,
         })
     }
 
-    fn post_release(&self, observer: &Observer, button: u8) -> Result<ReleaseRoute, Error> {
+    fn post_release(
+        &self,
+        button: u8,
+        capture: &mut Option<ButtonCapture<'_>>,
+    ) -> Result<Option<u32>, Error> {
         let x = &self.target.seat.connection;
-        let watched =
-            |window: &WindowRecord| observer.watches.get(&window.id) == Some(&window.stamp);
-        let grab = x.grab_server()?;
-        if watched(&self.leaf) && x.window_attributes(self.leaf.id).is_ok() {
-            x.post_pointer_button(button, false)?;
-            return Ok(ReleaseRoute::PressClient);
-        }
-
-        let (point, child) = x.root_pointer()?;
-        if watched(&self.target)
-            && child != 0
-            && x.window_path_at(point).is_ok_and(|path| {
-                path.contains(&self.target.id)
-                    && path
-                        .last()
-                        .is_some_and(|&id| x.resource_client(id) == Ok(self.target_client))
-            })
-        {
-            x.post_pointer_button(button, false)?;
-            return Ok(ReleaseRoute::PressClient);
-        }
-
-        // The press recipient is gone and the pointer can be over another
-        // client. Only a release into our own window may clear that hold.
-        let catcher = grab.release_window(point)?;
-        if x.root_pointer()?.1 != catcher.id() {
-            return Err(Error::Unreadable);
-        }
+        let grab = x.grab_server().ok();
+        let catcher = grab
+            .as_ref()
+            .and_then(|grab| grab.release_window().ok())
+            .filter(|window| {
+                x.root_pointer()
+                    .is_ok_and(|(_, child)| child == window.id())
+            });
+        // Even without a verified catcher, clear the hold: leaving the button
+        // down would turn the person's next pointer movements into drags.
         x.post_pointer_button(button, false)?;
-        Ok(ReleaseRoute::Catcher)
+        if capture
+            .as_mut()
+            .is_some_and(|capture| capture.stop().is_err())
+        {
+            *capture = None;
+        }
+        Ok(catcher.map(|window| window.id()))
     }
 
     pub fn release(&self, button: u8) -> Result<(), Error> {
+        self.release_with_capture(button, &mut None)
+    }
+
+    pub(super) fn release_with_capture(
+        &self,
+        button: u8,
+        capture: &mut Option<ButtonCapture<'_>>,
+    ) -> Result<(), Error> {
         let seat = &self.target.seat;
         let mut observer = seat.observer.lock().map_err(|_| Error::Unreadable)?;
-        // Even if observation has failed, pair the press only after the
-        // server grab and window checks establish a release destination.
+        // Pair the press even when its release destination cannot be verified.
         let _ = seat.consume(&mut observer, None, None);
-        self.post_release(&observer, button)?;
+        self.post_release(button, capture)?;
         let _ = seat.consume(
             &mut observer,
             Some(Echo::exact(RawInput::Button(button.into(), false))),
@@ -636,7 +690,7 @@ mod pivot_tests {
     const PHYSICAL: u16 = 52;
     const POST: u64 = 0x1_0123;
     const KEY: RawInput = RawInput::Key(38, true);
-    const ECHO: InputReading = InputReading::Raw(XTEST, KEY);
+    const ECHO: InputReading = InputReading::Raw(XTEST, KEY, 0);
     const MAP: &[u8] = &[38, b'a', b'A', 0];
 
     fn observer() -> Observer {
@@ -763,7 +817,7 @@ mod pivot_tests {
     #[test]
     fn next_raw_event_from_the_physical_keyboard_is_person_input() {
         let mut guard = KeyboardPivot::default();
-        let events = [notify(POST), InputReading::Raw(PHYSICAL, KEY), ECHO];
+        let events = [notify(POST), InputReading::Raw(PHYSICAL, KEY, 0), ECHO];
         assert_eq!(
             post(&mut observer(), &mut guard, POST, &events, MAP),
             Err(PERSON)

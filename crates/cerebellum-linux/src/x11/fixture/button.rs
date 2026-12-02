@@ -18,6 +18,10 @@ type MapHook = Box<dyn FnOnce(&Connection) + Send>;
 pub(in crate::x11) struct Probe {
     pub(in crate::x11) after_grab: Option<Hook>,
     pub(in crate::x11) after_map: Option<MapHook>,
+    pub(in crate::x11) before_release: Option<MapHook>,
+    pub(in crate::x11) fail_catcher: bool,
+    #[cfg(debug_assertions)]
+    pub(in crate::x11) omit_record: bool,
     sample: Option<Sample>,
 }
 
@@ -89,6 +93,28 @@ pub fn after_next_release_window_map(
         .is_none());
 }
 
+pub fn before_next_button_release(
+    connection: &Connection,
+    hook: impl FnOnce(&Connection) + Send + 'static,
+) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_release
+        .replace(Box::new(hook))
+        .is_none());
+}
+
+pub fn fail_next_catcher(connection: &Connection) {
+    connection.button_probe.lock().unwrap().fail_catcher = true;
+}
+
+#[cfg(debug_assertions)]
+pub fn omit_record_extension(connection: &Connection) {
+    connection.button_probe.lock().unwrap().omit_record = true;
+}
+
 pub(super) fn release_event(event: &Event) -> Option<(&'static str, u32, u32)> {
     match event {
         Event::ButtonRelease(e) => Some(("core", e.event, e.detail.into())),
@@ -97,12 +123,69 @@ pub(super) fn release_event(event: &Event) -> Option<(&'static str, u32, u32)> {
     }
 }
 
+pub(super) fn grab_ancestor_button(client: &RustConnection, ancestor: u32) {
+    client
+        .grab_button(
+            false,
+            ancestor,
+            x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+            x::GrabMode::ASYNC,
+            x::GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x::ButtonIndex::M1,
+            x::ModMask::default(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 pub struct Tooltip {
     client: RustConnection,
     pub window: u32,
 }
 
 impl Tooltip {
+    pub fn grab_pointer(&self) {
+        let reply = self
+            .client
+            .grab_pointer(
+                false,
+                self.window,
+                x::EventMask::BUTTON_RELEASE,
+                x::GrabMode::ASYNC,
+                x::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.status, x::GrabStatus::SUCCESS);
+    }
+
+    pub fn ungrab_pointer(&self) {
+        self.client
+            .ungrab_pointer(x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn grab_ancestor_button(&self, ancestor: u32) {
+        grab_ancestor_button(&self.client, ancestor);
+    }
+
+    pub fn map_during_next_release(&self, posting: &Connection) {
+        let window = self.window;
+        // Only the posting connection can map the window under its server grab.
+        before_next_button_release(posting, move |x| {
+            x.wire.map_window(window).unwrap().check().unwrap();
+        });
+    }
+
     pub fn open(display: &str, point: (i16, i16)) -> Self {
         let (client, screen) = x11rb::connect(Some(display)).unwrap();
         let window = client.generate_id().unwrap();

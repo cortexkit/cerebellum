@@ -70,6 +70,14 @@ wm_ready() {
     [[ $reply == *'window id # 0x'* ]]
 }
 
+pointer_active() {
+    local active title
+    active=$(timeout 1s xprop -root _NET_ACTIVE_WINDOW 2>/dev/null) || return 1
+    [[ $active == *'window id # 0x'* ]] || return 1
+    title=$(timeout 1s xprop -id "${active##* }" _NET_WM_NAME 2>/dev/null) || return 1
+    [[ $title == *"\"$1\"" ]]
+}
+
 registry_ready() {
     timeout 2s busctl --address="$AT_SPI_BUS_ADDRESS" --auto-start=no --timeout=1s call \
         org.a11y.atspi.Registry /org/a11y/atspi/accessible/root \
@@ -84,7 +92,9 @@ cp -- "$root/editor" "$root/pinentry-semantic-fixture"
 gtk_pointer_flags=$(pkg-config --cflags --libs gtk+-3.0)
 # GTK 3 exposes X11 screen coordinates through its accessibility Component interface.
 # shellcheck disable=SC2086
-timeout 45s cc -Wall -Wextra -Werror "$fixture_dir/pointer.c" $gtk_pointer_flags -o "$root/pointer"
+timeout 45s cc -Wall -Wextra -Werror "$fixture_dir/pointer.c" $gtk_pointer_flags -o "$root/pointer-gtk3"
+# shellcheck disable=SC2086
+timeout 45s cc -Wall -Wextra -Werror "$fixture_dir/pointer.c" $gtk_flags -o "$root/pointer-gtk4"
 
 for kind in x11 wayland; do
     printf '\nNative semantic fixture: %s\n' "$kind"
@@ -135,11 +145,25 @@ for kind in x11 wayland; do
     timeout --kill-after=10s 6m cargo test --locked -p cerebellum --lib \
         computer_capability::linux::semantic_tests::native_gtk_semantic_actions -- --ignored --exact --nocapture
     if [[ $kind == x11 ]]; then
-        export CK_GTK_POINTER_STATE="$dir/pointer"
-        start "$dir/pointer.log" "$root/pointer" "$CK_GTK_POINTER_STATE"
-        await test -s "$CK_GTK_POINTER_STATE"
-        timeout --kill-after=10s 4m cargo test --locked -p cerebellum --lib \
-            computer_capability::linux::semantic_tests::pointer_tests::native_x11_openbox_gtk_takeover -- --ignored --exact --nocapture
+        for toolkit in gtk3 gtk4; do
+            export CK_GTK_POINTER_STATE="$dir/pointer-$toolkit"
+            start "$dir/pointer-$toolkit.log" "$root/pointer-$toolkit" "$CK_GTK_POINTER_STATE"
+            index=$((${#children[@]} - 1))
+            pointer_pid=${children[index]}
+            await test -s "$CK_GTK_POINTER_STATE"
+            if [[ $toolkit == gtk3 ]]; then
+                await pointer_active 'Native Pointer Fixture'
+                timeout --kill-after=10s 4m cargo test --locked -p cerebellum --lib \
+                    computer_capability::linux::semantic_tests::pointer_tests::native_x11_openbox_gtk_takeover -- --ignored --exact --nocapture
+            else
+                await pointer_active 'Native Pointer Fixture (GTK 4)'
+                timeout --kill-after=10s 4m cargo test --locked -p cerebellum-computer --lib \
+                    platform::linux::pointer::tests::native_x11_gtk4_release_receipt -- --ignored --exact --nocapture
+            fi
+            kill "$pointer_pid"
+            wait "$pointer_pid" || true
+            unset 'children[index]'
+        done
     fi
     cleanup_children
 done
