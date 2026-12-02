@@ -3875,6 +3875,13 @@ fn struck_gates_remain_recorded_and_are_not_evaluated() {
 #[test]
 fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     let historical = |mut manifest: Value| {
+        // The fleet display name rides every current HELLO; the pinned
+        // digests below predate it. Remove exactly that addition so they
+        // still pin every other field.
+        assert_eq!(
+            manifest.as_object_mut().unwrap().remove("display_name"),
+            Some(json!("Browser and Computer Use"))
+        );
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();

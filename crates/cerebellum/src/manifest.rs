@@ -439,6 +439,11 @@ fn build_with_browser_config_and_provenance(
     // it does not open. Absence is the honest form; an old daemon that still
     // decodes them treats absence as it treated the fabricated values.
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
+        // The plain name every CortexKit app and `ck` shows for this module.
+        // The literal already meets the builder's bounds (trimmed, short, no
+        // control characters), so a rejection here is a bug, not input.
+        .display_name(Some("Browser and Computer Use".to_string()))
+        .expect("the hardcoded module display name is valid display text")
         .registration_channel(true)
         .provenance(provenance)
         .self_signals(Some(self_signals()))
@@ -840,6 +845,19 @@ mod tests {
             _ => panic!("second role must be the management surface"),
         };
         assert_eq!(tool_concurrency, management_concurrency);
+    }
+
+    /// HELLO carries the module's plain name exactly as the apps show it.
+    ///
+    /// Asserted against the builder rather than the wire bytes so the pin
+    /// stays readable when unrelated manifest fields move.
+    #[test]
+    fn the_manifest_carries_the_fleet_display_name() {
+        let manifest = super::build("cerebellum");
+        assert_eq!(
+            manifest.display_name.as_deref(),
+            Some("Browser and Computer Use")
+        );
     }
 
     /// A dirty tree names no commit.
