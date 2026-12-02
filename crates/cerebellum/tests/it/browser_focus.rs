@@ -9,6 +9,7 @@ use std::{
 use crate::support::source_scan;
 
 const CDP_PRESENT: &str = "browser/navigation/present.rs";
+const WINDOWS_CAPTURE: &str = "windows_launch/capture.rs";
 const WINDOWS_PRESENT: &str = "windows_launch/present.rs";
 const WINDOWS_PROCESS: &str = "windows_launch/teardown.rs";
 
@@ -47,8 +48,13 @@ const HANDOFF: &[(&str, &str, &[&str])] = &[
     ),
     (WINDOWS_PROCESS, "fn present(", &["present_window"]),
     (
+        WINDOWS_CAPTURE,
+        "fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError>",
+        &["present_window"],
+    ),
+    (
         WINDOWS_PRESENT,
-        "pub(super) fn present_window(",
+        "pub(crate) fn present_window(",
         &[
             "present_window",
             "present_windowed",
@@ -240,7 +246,7 @@ fn type_field() { command("Page.bringToFront"); }
 
 #[test]
 fn browser_focus_scanner_sees_windows_fronting_outside_the_handoff() {
-    let source = r#"pub(super) fn present_window() {
+    let source = r#"pub(crate) fn present_window() {
     driver.present_windowed();
     cerebellum_windows::set_foreground_window(1);
     cerebellum_windows::flash_taskbar_button(1);
