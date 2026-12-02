@@ -1,5 +1,6 @@
-//! Checkpoint versions: this build writes version 1 and reads version 2, whose
-//! `last` member records each agent's flags at its last export or import.
+//! Checkpoint versions: this build reads and writes version 2, whose `last`
+//! member records each agent's flags at its last export or import, and still
+//! reads version 1.
 
 use super::*;
 
@@ -13,8 +14,21 @@ fn durable(door: &Arc<FakeDoor>, path: &Path) -> Planes {
     planes
 }
 
+fn saved(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn floor(scratch: &Scratch) -> u64 {
+    cerebellum_core::format_floor::read_floors(
+        &scratch
+            .0
+            .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE),
+    )
+    .unwrap()["agent-data-cuts"]
+}
+
 #[tokio::test]
-async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags_and_is_kept() {
+async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags() {
     let scratch = Scratch::new();
     let path = scratch.0.join("cuts.json");
     std::fs::write(
@@ -44,27 +58,8 @@ async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags_and_is_
     );
     assert!(door.calls.lock().unwrap().is_empty());
 
-    // Another agent's import rewrites the file in version 2 and keeps the record.
-    let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let mut abort = params();
-    abort["cutId"] = json!(other);
-    call(&receiver, "agent_data.abort", abort).await;
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["format_version"], 2);
-    assert_eq!(
-        saved["last"],
-        json!({"agent-x":["person_browser","desktop_app"]})
-    );
-    let floors = cerebellum_core::format_floor::read_floors(
-        &scratch
-            .0
-            .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE),
-    )
-    .unwrap();
-    assert_eq!(floors["agent-data-cuts"], 2);
-
-    // An import here makes the record stale, since this build doesn't
-    // update it, so the agent's entry goes and diverged reads the cut again.
+    // An import records the flags held here after the union, not the
+    // incoming set alone.
     let source = planes(&door);
     source
         .private_content
@@ -73,18 +68,25 @@ async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags_and_is_
     let prepared = call(&source, "agent_data.prepare", params()).await;
     seal(&door, CUT, &prepared);
     call(&receiver, "agent_data.import", params()).await;
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let saved = saved(&path);
     assert_eq!(saved["format_version"], 2);
-    assert!(saved.get("last").is_none(), "{saved}");
+    assert_eq!(
+        saved["last"],
+        json!({"agent-x":["person_browser","desktop_app","unattributed"]})
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", params()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
 }
 
 #[tokio::test]
-async fn an_export_forgets_the_agents_recorded_flags() {
+async fn an_export_records_the_prepared_snapshot_for_its_agent_only() {
     let scratch = Scratch::new();
     let path = scratch.0.join("cuts.json");
     std::fs::write(
         &path,
-        br#"{"format_version":2,"cuts":{},"last":{"agent-x":["person_browser"],"agent-y":["desktop_app"]}}"#,
+        br#"{"format_version":2,"cuts":{},"last":{"agent-x":["desktop_app"],"agent-y":["desktop_app"]}}"#,
     )
     .unwrap();
     let door = Arc::new(FakeDoor::default());
@@ -94,9 +96,49 @@ async fn an_export_forgets_the_agents_recorded_flags() {
         .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
         .await;
     call(&source, "agent_data.prepare", params()).await;
+    assert_eq!(
+        saved(&path)["last"],
+        json!({"agent-x":["desktop_app"],"agent-y":["desktop_app"]})
+    );
+    // Flags written between prepare and export are past the cut.
+    source
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+        .await;
     call(&source, "agent_data.export", params()).await;
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["last"], json!({"agent-y":["desktop_app"]}));
+    assert_eq!(
+        saved(&path)["last"],
+        json!({"agent-x":["person_browser"],"agent-y":["desktop_app"]})
+    );
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await,
+        json!({"refs":[{"state":"advanced"}]})
+    );
+}
+
+#[tokio::test]
+async fn a_version_1_checkpoint_is_read_and_written_back_as_version_2() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(
+        &path,
+        br#"{"format_version":1,"cuts":{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"step":"aborted","refs":null,"payloads":{},"replies":{}}}}"#,
+    )
+    .unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &path);
+    assert_eq!(
+        call(&planes, "agent_data.status", params()).await,
+        json!({"step":"aborted"})
+    );
+    let mut abort = params();
+    abort["cutId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    call(&planes, "agent_data.abort", abort).await;
+    let saved = saved(&path);
+    assert_eq!(saved["format_version"], 2);
+    assert_eq!(saved["cuts"][CUT]["step"], "aborted");
+    assert!(saved.get("last").is_none());
+    assert_eq!(floor(&scratch), 2);
 }
 
 #[tokio::test]

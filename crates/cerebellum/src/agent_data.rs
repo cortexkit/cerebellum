@@ -33,8 +33,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The highest checkpoint version this build reads. It still writes version
-/// 1; see `checkpoint::WRITE_FORMAT`.
+/// The checkpoint version this build reads and writes. Version 2 records each
+/// agent's flags at its last export or import (`checkpoint::Document::last`).
 pub const CHECKPOINT_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
 const FORMAT: &str = "cerebellum-marks/v1";
 /// The format `describe` names for the agent ref kind, so entorhinal can check
@@ -292,11 +292,14 @@ impl Participant {
                     let item = self.upload(payload, id, step).await?;
                     items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset}));
                 }
-                // This build doesn't record flags at a cut, so a recorded set
-                // a newer build left in the checkpoint would now describe an
-                // older cut. Forget it; diverged then reads the incoming cut.
+                // Record the flags this cut carries away, the snapshot taken
+                // at prepare: diverged on a later move back or restore
+                // compares this computer's flags with them.
                 for r in refs.as_slice() {
-                    document.last.remove(&r.r#ref);
+                    let payload = cut.payloads.get(&r.r#ref).expect("snapshot for ref");
+                    document
+                        .last
+                        .insert(r.r#ref.clone(), payload.sources.clone());
                 }
                 json!({"items":items})
             }
@@ -326,9 +329,13 @@ impl Participant {
                 }
                 cut.refs = Some(refs.clone());
                 cut.payloads = payloads;
-                // As on export: a recorded set from a newer build is now stale.
+                // Record the flags held here once the union is in: these,
+                // not the incoming set, are the copy a later diverged
+                // compares with.
                 for r in refs.as_slice() {
-                    document.last.remove(&r.r#ref);
+                    document
+                        .last
+                        .insert(r.r#ref.clone(), marks.export_agent(&r.r#ref));
                 }
                 json!({"items":items})
             }

@@ -946,7 +946,7 @@ async fn release_vectors_validate_before_save_and_compare_holder_box_after_resta
         assert_eq!(&call(&source, method, release.clone()).await, expected);
         let saved = std::fs::read(&path).unwrap();
         let checkpoint: Value = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(checkpoint["format_version"], 1);
+        assert_eq!(checkpoint["format_version"], 2);
         // A request without holderBox must keep the old v1 shape, with no null field.
         assert_eq!(
             checkpoint["cuts"][cut_id]["replies"][method],

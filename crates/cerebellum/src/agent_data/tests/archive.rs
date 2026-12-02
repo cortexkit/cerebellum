@@ -104,8 +104,9 @@ async fn archive_release_is_recorded_like_a_holder_release_and_survives_restart(
     );
     let saved = std::fs::read(&path).unwrap();
     let checkpoint: Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(checkpoint["format_version"], 1);
-    assert!(checkpoint.get("last").is_none());
+    assert_eq!(checkpoint["format_version"], 2);
+    // The flags this cut carried away, for a later restore's diverged.
+    assert_eq!(checkpoint["last"], json!({"agent-x":["person_browser"]}));
     assert_eq!(
         checkpoint["cuts"][ARCHIVE_CUT]["replies"]["agent_data.release"],
         json!({"request":archive_release(),"reply":{"enforced":false}})
@@ -182,28 +183,71 @@ async fn restore_on_a_new_computer_imports_archived_flags_through_the_door() {
 }
 
 #[tokio::test]
-async fn restore_on_the_writing_computer_keeps_its_flags() {
+async fn restore_on_the_writing_computer_is_at_cut_and_keeps_its_flags() {
     let door = Arc::new(FakeDoor::default());
     let writer = planes(&door);
     let flags = BTreeSet::from([Source::PersonBrowser, Source::DesktopApp]);
     archive(&writer, &door, &[Source::PersonBrowser, Source::DesktopApp]).await;
-    // This build records no flags at a cut, so diverged compares with the
-    // incoming cut's item. diverged carries no sourceCutId, so the item of a
-    // restored cut isn't found and the flags kept here answer `advanced`.
+    // The flags here are still the ones the archive carried away, so the
+    // restore is at the cut, decided without reading the restored cut.
+    let before = door.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&writer, "agent_data.diverged", cut(RESTORE_CUT)).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert_eq!(door.calls.lock().unwrap().len(), before);
+    call(&writer, "agent_data.import", restore_step()).await;
+    call(&writer, "agent_data.activate", restore_step()).await;
+    assert_eq!(writer.private_content.export_agent(AGENT), flags);
+    // A flag written after the last import is data no cut carried.
+    writer
+        .private_content
+        .mark("after-restore", Retention::Head, Source::Unattributed)
+        .await;
     assert_eq!(
         call(&writer, "agent_data.diverged", cut(RESTORE_CUT)).await,
         json!({"refs":[{"state":"advanced"}]})
     );
-    call(&writer, "agent_data.import", restore_step()).await;
-    call(&writer, "agent_data.activate", restore_step()).await;
-    assert_eq!(writer.private_content.export_agent(AGENT), flags);
 }
 
-/// A computer that holds the agent's flags without a record of them at a cut
-/// can't find a restored cut's item, since diverged carries no sourceCutId,
-/// so its local flags answer `advanced` and the restore is refused there.
+/// The agent moved from this computer to another, which archived it. The
+/// flags kept here are the ones that earlier move carried away, so a restore
+/// here is at the cut although this computer didn't write the archive.
 #[tokio::test]
-async fn restore_on_another_flagged_computer_answers_advanced() {
+async fn restore_on_a_computer_the_agent_moved_away_from_is_at_cut() {
+    let door = Arc::new(FakeDoor::default());
+    let first = planes(&door);
+    first
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
+        .await;
+    let prepared = call(&first, "agent_data.prepare", params()).await;
+    call(&first, "agent_data.export", params()).await;
+    seal(&door, CUT, &prepared);
+    let writer = planes(&door);
+    call(&writer, "agent_data.import", params()).await;
+    call(&writer, "agent_data.activate", params()).await;
+    let mut release = params();
+    release["holder"] = json!("02020202020202020202020202020202");
+    call(&first, "agent_data.release", release).await;
+    archive(&writer, &door, &[Source::DesktopApp]).await;
+    assert_eq!(
+        call(&first, "agent_data.diverged", cut(RESTORE_CUT)).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    call(&first, "agent_data.import", restore_step()).await;
+    assert_eq!(
+        first.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser, Source::DesktopApp])
+    );
+}
+
+/// A computer holding the agent's flags with no record of them at a cut (for
+/// example, flagged before this build recorded them) falls back to comparing
+/// with the incoming cut's item. diverged carries no sourceCutId, so a
+/// restored cut's item isn't found, and its flags answer `advanced`.
+#[tokio::test]
+async fn restore_on_a_flagged_computer_without_a_record_answers_advanced() {
     let door = Arc::new(FakeDoor::default());
     let writer = planes(&door);
     archive(&writer, &door, &[Source::PersonBrowser]).await;
