@@ -269,6 +269,10 @@ pub(super) async fn handle_keyed_tool_request(
         writer: writer.clone(),
         route: (frame.header.channel, frame.header.epoch),
     };
+    let request = tool_result::KEYS_POSTED.scope(
+        std::cell::Cell::new(false),
+        handle_keyed_tool_request_inner(frame, writer, planes),
+    );
     tool_result::RESULT_BIND
         .scope(
             result_bind,
@@ -280,10 +284,8 @@ pub(super) async fn handle_keyed_tool_request(
                         std::cell::RefCell::new(None),
                         codemode::CALL_RECORDS.scope(
                             Arc::clone(&planes.calls),
-                            computer_capability::operator_confirm::CALL.scope(
-                                operator_call,
-                                handle_keyed_tool_request_inner(frame, writer, planes),
-                            ),
+                            computer_capability::operator_confirm::CALL
+                                .scope(operator_call, request),
                         ),
                     ),
                 ),

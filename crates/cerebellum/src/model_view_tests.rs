@@ -19,7 +19,7 @@ const EPOCH: u32 = 1;
 
 /// Bind the test route as a session caller whose consumer declares that it
 /// reads tool-result/v1 results (and can relay a consent question).
-fn bind_content_reader(planes: &Planes) {
+pub(super) fn bind_content_reader(planes: &Planes) {
     planes.routes.insert(
         CHANNEL,
         EPOCH,

@@ -1764,6 +1764,7 @@ fn command_chord() -> Value {
 #[tokio::test]
 async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_bracket() {
     let mut planes = crate::computer_consent_wire_tests::planes();
+    crate::model_view_tests::bind_content_reader(&planes);
     let desk = mail_desk();
     let screen = Screen::new(&desk);
     let driver_screen = screen.clone();
@@ -1807,19 +1808,21 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
         )
         .await
         .unwrap();
-    let request = subc_protocol::Frame::build_with_version(
-        crate::PROTOCOL_VERSION,
-        subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
-        7,
-        1,
-        809,
-        serde_json::to_vec(&json!({"name":"computer_use","arguments":{
-            "action":"keys","target":support::TARGET_BUNDLE_ID,"keys":["command","c"]}}))
-        .unwrap(),
-    )
-    .unwrap();
-    crate::handle_frame_for_test(request, &tx, &planes)
+    let request = |corr, keys: &[&str]| {
+        subc_protocol::Frame::build_with_version(
+            crate::PROTOCOL_VERSION,
+            subc_protocol::FrameType::Request,
+            crate::wire::control_flags(),
+            7,
+            1,
+            corr,
+            serde_json::to_vec(&json!({"name":"computer_use","arguments":{
+                "action":"keys","target":support::TARGET_BUNDLE_ID,"keys":keys}}))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    crate::handle_frame_for_test(request(809, &["command", "c"]), &tx, &planes)
         .await
         .unwrap();
     let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
@@ -1827,8 +1830,33 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
         .unwrap()
         .unwrap();
     let reply: Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
-    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    let body = &reply["structuredContent"];
+    assert_eq!(body["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(body["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(body["fronting"]["restore"], "restored", "{reply}");
+    assert!(reply.get("isError").is_none(), "{reply}");
+    assert!(reply.get("errorCode").is_none(), "{reply}");
+    assert!(reply["content"].as_array().unwrap().iter().any(|part| {
+        part["text"].as_str().is_some_and(|text| text.contains(
+            "Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."
+        ))
+    }), "{reply}");
+    assert_eq!(screen.log(), ["front:4242", "post", "restore:100"]);
+
+    crate::handle_frame_for_test(request(810, &[]), &tx, &planes)
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(refused["errorCode"], "invalid_request", "{refused}");
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["effect_status"], "not_dispatched",
+        "{refused}"
+    );
     assert_eq!(screen.log(), ["front:4242", "post", "restore:100"]);
     assert!(rx.try_recv().is_err());
 }

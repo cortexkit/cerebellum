@@ -27,6 +27,13 @@ tokio::task_local! {
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
     pub(crate) static IMAGE_HANDLE_NOTE: RefCell<Option<String>>;
+    /// Set after a `keys` post returns, not when Select All changes the
+    /// selection directly through accessibility without posting a key.
+    pub(crate) static KEYS_POSTED: Cell<bool>;
+}
+
+pub(crate) fn record_keys_posted() {
+    let _ = KEYS_POSTED.try_with(|posted| posted.set(true));
 }
 
 pub(crate) fn app_use_note(note: String) {
@@ -183,6 +190,10 @@ fn project(reply: Value) -> ToolResult {
         };
         return ToolResult::new(vec![ContentPart::text(text)]);
     };
+    let code = object.get("outcome").and_then(Value::as_str);
+    let keys_sent_unconfirmed =
+        code == Some("delivery_unconfirmed") && KEYS_POSTED.try_with(Cell::get).unwrap_or(false);
+    let error = code.filter(|code| !is_success(code) && !keys_sent_unconfirmed);
     // The text parts are the whole model view: a reader shows only them, and
     // keeps structuredContent for programs. They are written as sentences and
     // short lines, never as JSON (see `plain`).
@@ -191,7 +202,12 @@ fn project(reply: Value) -> ToolResult {
         content.push(ContentPart::text(body));
     }
     let projected_image = object.get("image").map(image_projection);
-    let mut facts = plain::facts(object, login_notice(object), settlement_note(object));
+    let mut facts = plain::facts(
+        object,
+        login_notice(object),
+        settlement_note(object),
+        keys_sent_unconfirmed,
+    );
     if let Some(note) = APP_USE_NOTE
         .try_with(|slot| slot.borrow().clone())
         .ok()
@@ -215,15 +231,14 @@ fn project(reply: Value) -> ToolResult {
         }
         image
     });
-    let code = object.get("outcome").and_then(Value::as_str);
     // A reader that finds no text shows structuredContent as JSON instead, so
     // even a plain success with nothing else to say carries one line.
     if !content.iter().any(|part| match part {
         ContentPart::Text { text } => !text.trim().is_empty(),
         _ => false,
     }) {
-        content.push(ContentPart::text(match code {
-            Some(code) if !is_success(code) => plain::sentence(&code.replace('_', " ")),
+        content.push(ContentPart::text(match error {
+            Some(code) => plain::sentence(&code.replace('_', " ")),
             _ => GENERIC_SUCCESS_FALLBACK.to_string(),
         }));
     }
@@ -235,7 +250,7 @@ fn project(reply: Value) -> ToolResult {
         }
     }
     let mut result = ToolResult::new(content).with_structured_content(structured);
-    if let Some(code) = code.filter(|code| !is_success(code)) {
+    if let Some(code) = error {
         result = result.with_error(code);
     }
     if let Some(image) = image {
@@ -441,6 +456,55 @@ mod tests {
 
     fn decoded(reply: Value) -> Value {
         serde_json::from_slice(&encode(reply).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn posted_unconfirmed_keys_are_not_an_error_and_ask_for_a_read_before_retrying() {
+        let reply = json!({
+            "outcome": "delivery_unconfirmed",
+            "effect_status": "effect_indeterminate",
+            "containment_rung": "pid_structural",
+            "target_fronted": false,
+        });
+        let result = KEYS_POSTED.sync_scope(Cell::new(true), || decoded(reply.clone()));
+        assert!(result.get("isError").is_none(), "{result}");
+        assert!(result.get("errorCode").is_none(), "{result}");
+        assert_eq!(result["structuredContent"], reply);
+        assert_eq!(
+            texts(&result),
+            ["Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."]
+        );
+    }
+
+    #[test]
+    fn not_sent_keys_remain_an_error() {
+        let reply = json!({
+            "outcome": "dispatch_failed",
+            "effect_status": "not_dispatched",
+            "posts_returned": 0,
+        });
+        let result = KEYS_POSTED.sync_scope(Cell::new(false), || decoded(reply.clone()));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["errorCode"], "dispatch_failed");
+        assert_eq!(result["structuredContent"], reply);
+        assert_eq!(
+            texts(&result),
+            ["Dispatch failed.\nNothing reached the app, so it is safe to retry."]
+        );
+    }
+
+    #[test]
+    fn unconfirmed_reply_without_a_keys_post_keeps_its_error_and_words() {
+        let reply =
+            json!({"outcome": "delivery_unconfirmed", "effect_status": "effect_indeterminate"});
+        let result = KEYS_POSTED.sync_scope(Cell::new(false), || decoded(reply.clone()));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["errorCode"], "delivery_unconfirmed");
+        assert_eq!(result["structuredContent"], reply);
+        assert_eq!(
+            texts(&result),
+            ["Delivery unconfirmed.\nWhether it took effect is unknown."]
+        );
     }
 
     fn texts(result: &Value) -> Vec<String> {

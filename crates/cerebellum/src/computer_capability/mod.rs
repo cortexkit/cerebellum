@@ -2185,6 +2185,11 @@ where
                             .map(|reason| reason.as_str()),
                     ),
                 };
+                if capability == ComputerCapability::Keys
+                    && report.platform_result.delivery_posts_returned > 0
+                {
+                    crate::tool_result::record_keys_posted();
+                }
                 synthetic_success_reply(
                     DispatchContainmentRung::as_str(containment_rung),
                     target_fronted,

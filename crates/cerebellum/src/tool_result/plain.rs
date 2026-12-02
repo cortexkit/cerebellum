@@ -548,11 +548,15 @@ pub(super) fn facts(
     object: &Map<String, Value>,
     login_notice: Option<String>,
     settlement_note: bool,
+    keys_sent_unconfirmed: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
-    let failed = outcome.is_some_and(|code| !super::is_success(code));
-    if let Some(notice) = login_notice {
+    let failed = !keys_sent_unconfirmed && outcome.is_some_and(|code| !super::is_success(code));
+    if keys_sent_unconfirmed {
+        lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
+        lines.push("Read the app again before retrying.".into());
+    } else if let Some(notice) = login_notice {
         lines.push(notice);
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
         lines.push(line);
@@ -584,7 +588,9 @@ pub(super) fn facts(
         Some(count) if count > 1 => lines.push(format!("{count} parts couldn't be read.")),
         _ => {}
     }
-    if let Some(line) = text(object, "effect_status").and_then(|status| effect_line(status, object))
+    if let Some(line) = text(object, "effect_status")
+        .filter(|status| !keys_sent_unconfirmed || *status != "effect_indeterminate")
+        .and_then(|status| effect_line(status, object))
     {
         lines.push(line);
     }
@@ -966,7 +972,7 @@ mod tests {
     use serde_json::json;
 
     fn fact_lines(reply: Value) -> Vec<String> {
-        facts(reply.as_object().unwrap(), None, true)
+        facts(reply.as_object().unwrap(), None, true, false)
     }
 
     #[test]
@@ -1001,7 +1007,7 @@ mod tests {
     fn launch_identity_refusals_point_to_browser_settings() {
         for outcome in ["identity_unverifiable", "executable_identity_mismatch"] {
             let reply = json!({"outcome": outcome});
-            let facts = facts(reply.as_object().unwrap(), None, true);
+            let facts = fact_lines(reply);
             assert!(
                 facts
                     .iter()
