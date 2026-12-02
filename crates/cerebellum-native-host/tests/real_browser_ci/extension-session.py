@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Run the shipped extension, signed host and real listener on a disposable CI runner."""
+
+import base64
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+EXTENSION_ID = "bfmlflnlaflnibiellpjjifdbcifciei"
+HOST_NAME = "com.cortexkit.cerebellum"
+LISTENER_TEST = "signed_listener_round_trips_with_real_extension"
+WINDOWS = sys.platform == "win32"
+DIAGNOSTICS = "CK_BRIDGE_CI_HOST_DIAGNOSTICS"
+
+
+def scan_release(image):
+    contents = image.read_bytes()
+    for marker in (DIAGNOSTICS, "windows-stdio.json", "parent-refusal.json", "handshake-failure.json"):
+        assert marker.encode() not in contents, f"release host contains {marker}"
+        assert marker.encode("utf-16-le") not in contents, f"release host contains {marker}"
+    print("Non-fixture release host excludes the browser diagnostics path and filenames.", flush=True)
+
+
+def check_extension_key(extension):
+    key = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))["key"]
+    digest = hashlib.sha256(base64.b64decode(key, validate=True)).hexdigest()[:32]
+    assert digest.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop")) == EXTENSION_ID
+
+
+@contextlib.contextmanager
+def registration(host, env, manifest):
+    with contextlib.ExitStack() as stack:
+        if WINDOWS:
+            import winreg
+
+            key = rf"Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"
+            views = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
+            for view in views:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | view):
+                        raise RuntimeError(f"not replacing an existing registration: {key}")
+                except FileNotFoundError:
+                    pass
+
+            def cleanup():
+                for view in views:
+                    try:
+                        winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key, view)
+                    except FileNotFoundError:
+                        pass
+
+            stack.callback(cleanup)
+        subprocess.run([host, "--register"], env=env, check=True, timeout=15)
+        registered = json.loads(manifest.read_text(encoding="utf-8"))
+        assert Path(registered["path"]).samefile(host), registered
+        assert registered["allowed_origins"] == [f"chrome-extension://{EXTENSION_ID}/"], registered
+        assert (registered["type"], registered["name"]) == ("stdio", HOST_NAME), registered
+        yield
+
+
+def cdp_install(command, response, extension):
+    replies = queue.Queue()
+    request = {"id": 1, "method": "Extensions.loadUnpacked", "params": {"path": str(extension)}}
+
+    def read_replies():
+        buf = b""
+        while chunk := response.read1(65536):
+            buf += chunk
+            while b"\x00" in buf:
+                frame, buf = buf.split(b"\x00", 1)
+                reply = json.loads(frame)
+                if reply.get("id") == request["id"]:
+                    replies.put(reply)
+                    return
+        replies.put(None)
+
+    threading.Thread(target=read_replies, daemon=True).start()
+    command.write(json.dumps(request).encode() + b"\x00")
+    command.flush()
+    deadline = time.monotonic() + 20
+    try:
+        reply = replies.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty as error:
+        raise RuntimeError("CDP pipe did not answer Extensions.loadUnpacked") from error
+    if reply is None:
+        raise RuntimeError("Chrome closed the CDP pipe during Extensions.loadUnpacked")
+    assert reply.get("result", {}).get("id") == EXTENSION_ID, reply
+    print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+
+
+@contextlib.contextmanager
+def posix_browser(args, env, stderr, child_ends):
+    import fcntl
+
+    actions = [(os.POSIX_SPAWN_DUP2, stderr.fileno(), 2)]
+    with contextlib.ExitStack() as stack:
+        for destination, source in enumerate(child_ends, 3):
+            # Keep remapping sources above Chrome's two fixed descriptors.
+            fd = fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 5)
+            stack.callback(os.close, fd)
+            actions.append((os.POSIX_SPAWN_DUP2, fd, destination))
+        pid = os.posix_spawn(args[0], args, env, file_actions=actions, setpgroup=0)
+    try:
+        yield pid, lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while os.waitpid(pid, os.WNOHANG)[0] == 0:
+            if time.monotonic() >= deadline:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                break
+            time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def windows_browser(args, env, stderr, child_ends):
+    import msvcrt
+
+    handles = [msvcrt.get_osfhandle(fd) for fd in child_ends]
+    startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+    args.append(f"--remote-debugging-io-pipes={handles[0]},{handles[1]}")
+    try:
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        child = subprocess.Popen(args, env=env, stderr=stderr, startupinfo=startup, close_fds=True)
+    finally:
+        for handle in handles:
+            os.set_handle_inheritable(handle, False)
+    try:
+        yield child.pid, lambda: child.poll() is not None
+    finally:
+        if child.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)],
+                           stdout=subprocess.DEVNULL, timeout=10)
+            if child.poll() is None:
+                child.kill()
+        child.wait(timeout=10)
+
+
+def wait_for(description, ready, exited, timeout):
+    deadline = time.monotonic() + timeout
+    while not ready():
+        if exited():
+            raise RuntimeError(f"process exited while waiting for {description}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {description}")
+        time.sleep(0.05)
+
+
+def assert_windows_stdio(path, pid):
+    stdio = json.loads(path.read_text(encoding="utf-8"))
+    for direction in ("stdin", "stdout"):
+        pipe = stdio[direction]
+        assert pipe.get("server_pid") == pid, (direction, pipe, pid)
+        pattern = r"(?:\\Device\\NamedPipe\\|\\)?chrome\.nativeMessaging\.[^\\\0]+"
+        assert re.fullmatch(pattern, pipe.get("name") or "", re.IGNORECASE), (direction, pipe)
+
+
+def print_evidence(root):
+    for name in ("browser.stderr", "listener.log", "host-step", "server-step",
+                 "windows-stdio.json", "parent-refusal.json", "handshake-failure.json"):
+        path = root / name
+        try:
+            with path.open("rb") as file:
+                file.seek(max(0, path.stat().st_size - 8192))
+                data = file.read().decode("utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            continue
+        if data:
+            print(f"{name}:\n{data}", flush=True)
+
+
+def exercise(browser, method, root, env, profile, extension, listener):
+    args = [str(browser), f"--user-data-dir={profile}"]
+    with contextlib.ExitStack() as stack:
+        child_ends = []
+        if method == "cdp":
+            args.extend(("--remote-debugging-pipe", "--enable-unsafe-extension-debugging"))
+            command_read, command_write = os.pipe()
+            response_read, response_write = os.pipe()
+            child_in = stack.enter_context(os.fdopen(command_read, "rb"))
+            child_out = stack.enter_context(os.fdopen(response_write, "wb"))
+            command = stack.enter_context(os.fdopen(command_write, "wb"))
+            response = stack.enter_context(os.fdopen(response_read, "rb"))
+            child_ends = [child_in.fileno(), child_out.fileno()]
+        else:
+            args.append(f"--load-extension={extension}")
+        stderr = stack.enter_context((root / "browser.stderr").open("wb"))
+        launch = windows_browser if WINDOWS else posix_browser
+        pid, exited = stack.enter_context(launch(args, env, stderr, child_ends))
+        print(f"Started {browser} PID {pid}; extension install method: {method}", flush=True)
+        if method == "cdp":
+            child_in.close()
+            child_out.close()
+            cdp_install(command, response, extension)
+        # The shipped service worker opens its port when it starts, so Chrome
+        # launches the host without any further calls to the debugger.
+        refusal = root / "parent-refusal.json"
+
+        def finished():
+            if refusal.exists() and refusal.stat().st_size:
+                raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+            return listener.poll() is not None
+
+        wait_for("host_accepted and extension status", finished, exited, 45)
+        assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
+        if WINDOWS:
+            assert_windows_stdio(root / "windows-stdio.json", pid)
+
+
+def fixture(browser, method, signer, host_image, listener_image, extension, root):
+    check_extension_key(extension)
+    cfg = root / "config"
+    appdata = root / "local-app-data"
+    home = root / "home"
+    for directory in (cfg, appdata, home):
+        directory.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(cfg), CHROME_CONFIG_HOME=str(cfg),
+               LOCALAPPDATA=str(appdata), CK_BRIDGE_CI_COORD=str(root))
+    if WINDOWS:
+        profile = root / "chrome-profile"
+        target = "x86_64-pc-windows-msvc"
+        env["CK_BRIDGE_TEST_PIPE"] = rf"\\.\pipe\{root.name}"
+        manifest_dir = appdata / "CortexKit" / "cerebellum"
+    else:
+        # Branded Chrome does not allow CDP on its default data directory.
+        profile = root / "chrome-profile" if method == "cdp" else cfg / "chromium"
+        target = "x86_64-unknown-linux-gnu"
+        (root / "bridge").mkdir(mode=0o700)
+        env["CK_BRIDGE_TEST_SOCKET"] = str(root / "bridge" / "bridge.sock")
+        manifest_dir = cfg / ("google-chrome" if method == "cdp" else "chromium") / "NativeMessagingHosts"
+
+    suffix = ".exe" if WINDOWS else ""
+    host = root / f"ck-cerebellum-native-host{suffix}"
+    listener = root / f"signed-listener{suffix}"
+    for source, destination, role in ((host_image, host, "host"),
+                                      (listener_image, listener, "cerebellum")):
+        shutil.copy2(source, destination)
+        subprocess.run([signer, "sign", "--test-key", destination, role, target, "ci"],
+                       env=env, check=True, timeout=30)
+
+    browser_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "host-step"))
+    browser_env[DIAGNOSTICS] = str(root)
+    listener_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "server-step"))
+    manifest = manifest_dir / f"{HOST_NAME}.json"
+    with registration(host, env, manifest), \
+            (root / "listener.log").open("wb") as log:
+        if not WINDOWS and method == "cdp":
+            # Keep the registration in its normal location and make the same
+            # manifest available under the explicitly selected profile as well.
+            profile_manifest = profile / "NativeMessagingHosts" / manifest.name
+            profile_manifest.parent.mkdir(parents=True, mode=0o700)
+            shutil.copy2(manifest, profile_manifest)
+        args = [listener, "--exact", LISTENER_TEST, "--ignored", "--nocapture"]
+        with subprocess.Popen(args, env=listener_env, stdout=log, stderr=subprocess.STDOUT) as child:
+            try:
+                wait_for("signed listener to bind", (root / "listener-ready").exists,
+                         lambda: child.poll() is not None, 15)
+                exercise(browser, method, root, browser_env, profile, extension, child)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
+def main(args):
+    if len(args) == 2 and args[0] == "--scan-release":
+        scan_release(Path(args[1]))
+        return
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("run this fixture only on a disposable GitHub-hosted runner")
+    method, *paths = args
+    browser, signer, host, listener, extension = map(Path, paths)
+    assert method in ("cdp", "load-extension")
+    if not WINDOWS:
+        assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
+    base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
+    with tempfile.TemporaryDirectory(prefix="ck-real-", dir=base) as scratch:
+        root = Path(scratch)
+        try:
+            fixture(browser, method, signer, host, listener, extension, root)
+        finally:
+            print_evidence(root)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

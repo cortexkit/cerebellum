@@ -58,9 +58,19 @@ try {
     return
     }
 
-    cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
-        --test real_browser_ci --no-run
+    Set-FixtureChrome
+    $artifacts = cargo build --locked --release -p cerebellum-native-host --no-default-features `
+        --bin ck-cerebellum-native-host --message-format=json
+    if ($LASTEXITCODE -ne 0) { throw "Could not build the host without fixture diagnostics (exit $LASTEXITCODE)." }
+    $plainHost = Find-CargoExecutable $artifacts 'ck-cerebellum-native-host'
+    $extensionFixture = Join-Path $PSScriptRoot 'extension-session.py'
+    python $extensionFixture --scan-release $plainHost
+    if ($LASTEXITCODE -ne 0) { throw "Release host diagnostics scan failed (exit $LASTEXITCODE)." }
+
+    $artifacts = cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
+        --test real_browser_ci --no-run --message-format=json
     if ($LASTEXITCODE -ne 0) { throw "Could not build the release host fixtures (exit $LASTEXITCODE)." }
+    $hostImage = Find-CargoExecutable $artifacts 'ck-cerebellum-native-host'
 
     $artifacts = cargo test --locked --release -p cerebellum --features bridge-test-identities `
         --test bridge_peer_ci --no-run --message-format=json
@@ -108,3 +118,9 @@ try {
     if ($daemonTimedOut) { throw 'The scratch Subc daemon timed out during shutdown.' }
     if ($daemonCode -ne 0) { throw "The scratch Subc daemon failed (exit $daemonCode)." }
 }
+
+# Chrome Stable removed --load-extension in branded builds. The private CDP
+# pipe installs the unchanged unpacked tree, then the extension starts itself.
+python $extensionFixture cdp $env:CK_IMAGE_TEST_WINDOWS_CHROME $env:CK_IMAGE_TEST_TRAILER `
+    $hostImage $testExe (Join-Path $PWD 'extension')
+if ($LASTEXITCODE -ne 0) { throw "Chrome extension handoff failed (exit $LASTEXITCODE)." }

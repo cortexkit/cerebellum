@@ -30,7 +30,10 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
     let (parent, connection) = check_on_worker(move || {
         #[cfg(feature = "bridge-test-identities")]
         test_hooks::checkpoint("step-1")?;
-        let parent = attest_parent(&key)?;
+        let parent = attest_parent(&key);
+        #[cfg(feature = "bridge-test-identities")]
+        let parent = parent.inspect_err(crate::ci_diagnostics::parent_refusal);
+        let parent = parent?;
         let path = socket_path()?;
         // SAFETY: geteuid takes no inputs and does not access caller-owned memory.
         check_endpoint(&path, unsafe { libc::geteuid() })?;
@@ -39,7 +42,7 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
     })?;
 
     let attestation = parent.attestation().clone();
-    let (socket, epoch) = establish_session(
+    let session = establish_session(
         origin,
         || Ok(attestation),
         || {
@@ -61,7 +64,10 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
                 peer.verify_cerebellum(&key)
             })
         },
-    )?;
+    );
+    #[cfg(feature = "bridge-test-identities")]
+    let session = session.inspect_err(crate::ci_diagnostics::handshake_failure);
+    let (socket, epoch) = session?;
     relay(socket, epoch, io::stdin(), &mut io::stdout().lock()).into_result()
 }
 

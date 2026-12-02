@@ -12,6 +12,47 @@ use std::{fs, time::Duration};
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the real-browser job's signed listener and installed extension"]
+async fn signed_listener_round_trips_with_real_extension() {
+    use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal, UserBrowserBridge};
+
+    let coord = PathBuf::from(std::env::var_os("CK_BRIDGE_CI_COORD").unwrap());
+    let bridge = UserBrowserBridge::new();
+    let _listener = BridgeListener::bind(bridge.clone()).expect("bind the real bridge listener");
+    fs::write(coord.join("listener-ready"), []).unwrap();
+    let epoch = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            if let Some(epoch) = bridge.connected_epoch() {
+                break epoch;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the real Chrome native host did not reach admission");
+    let outcome = bridge
+        .invoke(
+            Route {
+                channel: 1,
+                epoch: 1,
+            },
+            json!({"version": 2, "action": "status"}),
+            cerebellum::CancelHandle::pending(),
+        )
+        .await;
+    assert_eq!(outcome.terminal, Terminal::Completed, "{outcome:?}");
+    assert_eq!(outcome.epoch, epoch);
+    assert_eq!(outcome.input_dispatched, Some(false));
+    let result = outcome.result.expect("the extension's status reply");
+    assert_eq!(result["connection_epoch"], epoch);
+    assert_eq!(result["tabs"], json!([]));
+    assert!(result["extension_revision"].as_u64().is_some_and(|n| n > 0));
+    // A successful status request with this epoch proves the extension consumed
+    // host_accepted; it ignores attach and dispatch frames until then.
+    println!("host_accepted epoch={epoch}; extension status round trip completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scratch_subc_serves_the_signed_bridge() {
     // The probe job supplies the rendezvous directory. Feature-enabled unit
     // tests do not start a supervised daemon unless that job is running.

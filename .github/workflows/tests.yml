@@ -256,7 +256,8 @@ jobs:
         if: ${{ matrix.container != '' }}
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates chromium curl gcc git libc6-dev pkg-config python3
+          apt-get install -y --no-install-recommends ca-certificates chromium chromium-sandbox curl gcc git libc6-dev passwd pkg-config python3 util-linux xauth xvfb
+          useradd --system --create-home ck-browser-ci
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -268,7 +269,7 @@ jobs:
           chrome_deb="$RUNNER_TEMP/google-chrome-stable.deb"
           curl --fail --location --retry 3 -o "$chrome_deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y "$chrome_deb"
+          sudo apt-get install -y "$chrome_deb" xauth xvfb
           # Skip only the snap-refusal test, and only if all three failed installs
           # show snapd network errors downloading chromium/core* snaps, fetching
           # their assertions, or refreshing a Chromium prerequisite via the Snap
@@ -333,6 +334,10 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1
+      - uses: actions/setup-python@v6
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        with:
+          python-version: '3.12'
       - name: Windows signed release process boundaries
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh

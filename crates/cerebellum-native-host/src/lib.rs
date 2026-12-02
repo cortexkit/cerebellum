@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::io;
 
 pub mod browsers;
+#[cfg(all(feature = "bridge-test-identities", any(target_os = "linux", windows)))]
+mod ci_diagnostics;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod framing;
 #[cfg(target_os = "linux")]

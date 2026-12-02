@@ -5,6 +5,25 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 
+pub(super) fn record_chrome_stdio() {
+    use std::os::windows::io::AsHandle;
+
+    fn observation(pipe: &impl AsHandle) -> serde_json::Value {
+        let result = (|| {
+            let handle = pipe.as_handle();
+            let pid = cerebellum_windows::named_pipe_server_pid(handle)?;
+            let name = cerebellum_windows::read_named_pipe_name(handle)?;
+            Ok::<_, io::Error>(serde_json::json!({ "server_pid": pid, "name": name.to_str() }))
+        })();
+        result.unwrap_or_else(|error| serde_json::json!({"os_error": error.raw_os_error()}))
+    }
+
+    crate::ci_diagnostics::record(
+        "windows-stdio.json",
+        || serde_json::json!({"stdin": observation(&io::stdin()), "stdout": observation(&io::stdout())}),
+    );
+}
+
 pub(super) fn pipe_override() -> io::Result<Option<OsString>> {
     std::env::var_os("CK_BRIDGE_TEST_PIPE")
         .map(local_pipe)

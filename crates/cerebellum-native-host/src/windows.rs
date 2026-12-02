@@ -25,14 +25,19 @@ pub(super) fn build_key() -> io::Result<VerifyingKey> {
 
 pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
     let origin = crate::extension_origin(std::env::args_os())?;
+    #[cfg(feature = "bridge-test-identities")]
+    test_hooks::record_chrome_stdio();
     let (parent, name, deadline) = check_on_worker(move || {
         #[cfg(feature = "bridge-test-identities")]
         test_hooks::checkpoint("step-1")?;
         let name = pipe_name()?;
-        let parent = attest_parent(&key)?;
+        let parent = attest_parent(&key);
+        #[cfg(feature = "bridge-test-identities")]
+        let parent = parent.inspect_err(crate::ci_diagnostics::parent_refusal);
+        let parent = parent?;
         Ok((parent, name, Instant::now() + CONNECT_TIMEOUT))
     })?;
-    let (stream, epoch) = establish_session(
+    let session = establish_session(
         origin,
         || Ok(parent.attestation().clone()),
         || pipe::connect(&name, deadline, || parent.check_before_connect()),
@@ -48,7 +53,10 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
                 peer.verify_cerebellum(&key)
             })
         },
-    )?;
+    );
+    #[cfg(feature = "bridge-test-identities")]
+    let session = session.inspect_err(crate::ci_diagnostics::handshake_failure);
+    let (stream, epoch) = session?;
     drop(parent);
     relay(stream, epoch, io::stdin(), &mut io::stdout().lock()).into_result()
 }
