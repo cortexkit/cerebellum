@@ -320,20 +320,7 @@ impl<D: Desktop> FrontingRestoreHost for WindowsRestoreHost<D> {
         {
             return false;
         }
-        // A picture read can restore only if no person input was seen since
-        // the front request. If that time is unavailable, use the earlier
-        // time we saved the previous window. A watcher that restores after
-        // the call has replied supplies the front request time directly.
-        if check
-            .quiet_since_ms()
-            .or(self.read_registered_at_ms)
-            .is_some_and(|since| {
-                let snapshot = (self.observe_input)();
-                snapshot.is_none_or(|snapshot| snapshot.coverage_start_ms > since)
-                    || crate::dispatch::hardware_input_since(snapshot, since)
-            })
-            || !check.permit()
-        {
+        if !check.permit() {
             return false;
         }
         self.attempted = true;

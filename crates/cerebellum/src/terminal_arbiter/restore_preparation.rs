@@ -80,9 +80,7 @@ pub(super) struct NativeWriteCheck<'a> {
 impl RestoreWriteCheck for NativeWriteCheck<'_> {
     fn permit(&mut self) -> bool {
         #[cfg(windows)]
-        if self.stopped.is_some_and(|stop| stop()) {
-            return false;
-        }
+        let _ = self.stopped;
         self.deadline.as_mut().is_none_or(|guard| guard.permit())
     }
 

@@ -234,8 +234,6 @@ fn untimed_restore_attempt<H: FrontingBracketHost + ?Sized>(
 ) -> RestoreOutcome {
     let started = host.now_ms();
     let require_quiet = !matches!(activation, Activation::ConfirmedByAction);
-    #[cfg(windows)]
-    let require_quiet = require_quiet || host.require_quiet_restore();
     let mut landing_seen = matches!(
         activation,
         Activation::ConfirmedByAction | Activation::ObservedByWatcher
