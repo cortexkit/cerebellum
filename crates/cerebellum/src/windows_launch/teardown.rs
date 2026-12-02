@@ -501,6 +501,14 @@ impl OwnedBrowserProcess for LiveProcess {
         });
         #[cfg(test)]
         self.trace.mark("root wait");
+        #[cfg(test)]
+        if let Some(trace) = super::real_browser_tests::current_trace() {
+            // A real-browser guard test installs its trace around close and
+            // reads this back to tell a graceful exit from a forced kill in
+            // failure messages. Production learns nothing new: both paths
+            // drain the same job before the close returns.
+            *trace.graceful_close.lock().unwrap() = Some(matches!(result, Ok(true)));
+        }
         result
     }
 

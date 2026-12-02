@@ -1,11 +1,49 @@
 //! Real-browser proofs for the checks made on the Chrome install and on the
 //! agent profile before Chrome starts.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use super::*;
 
 fn preferences(profile: &Path) -> Value {
     let path = profile.join(r"Default\Preferences");
     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+}
+
+/// Wait until Chrome itself has committed `Preferences` while running.
+///
+/// The launcher seeds `Preferences` with two keys before Chrome starts, and
+/// Chrome rewrites the file on its own cadence while running. A slow runner
+/// can otherwise close Chrome before it ever commits, leaving only the
+/// launcher's keys behind and failing the post-close assertions without
+/// saying anything about the product.
+async fn wait_for_chrome_preferences(profile: &Path) {
+    const DEADLINE: Duration = Duration::from_secs(60);
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    let path = profile.join(r"Default\Preferences");
+    let start = Instant::now();
+    loop {
+        let contents = fs::read(&path)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if contents
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|saved| saved.as_object().is_some_and(|object| object.len() > 2))
+        {
+            return;
+        }
+        if start.elapsed() >= DEADLINE {
+            panic!(
+                "Chrome did not rewrite Preferences within {DEADLINE:?}: {}",
+                contents
+                    .as_deref()
+                    .unwrap_or("<Preferences could not be read>"),
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 #[tokio::test]
@@ -52,22 +90,39 @@ async fn windows_browser_real_agent_profile_keeps_password_saving_off() {
     );
     let session = fixture.launch("durable").await;
     let profile = profile_path(&fixture.intent(1, LifecycleState::Dispatched));
+    // Wait for Chrome itself to commit Preferences while it is still running.
+    // Closing first lets a slow runner shut Chrome down before it ever
+    // writes, leaving only the launcher's seed keys behind.
+    wait_for_chrome_preferences(&profile).await;
+    // Install the trace while closing so the test-only close recording
+    // reports whether Chrome exited after the graceful request.
+    let _trace = setup_trace(Some(Arc::clone(&fixture.trace)));
     fixture.close(&session, 1).await;
+    let close = match *fixture.trace.graceful_close.lock().unwrap() {
+        Some(true) => "graceful",
+        // A forced close of a healthy Chrome is a separate problem worth
+        // seeing, so the failure messages below name it.
+        Some(false) => "forced",
+        None => "unknown",
+    };
     let saved = preferences(&profile);
-    assert_eq!(saved["credentials_enable_service"], false, "{saved}");
+    assert_eq!(
+        saved["credentials_enable_service"], false,
+        "after a {close} close: {saved}"
+    );
     assert_eq!(
         saved["profile"]["password_manager_enabled"], false,
-        "{saved}"
+        "after a {close} close: {saved}"
     );
     // Chrome rewrote the file at shutdown, so the values are what Chrome kept,
     // not only what the launcher wrote before starting it.
     assert!(
         saved.as_object().unwrap().len() > 2,
-        "Chrome did not rewrite Preferences: {saved}"
+        "Chrome did not rewrite Preferences after a {close} close: {saved}"
     );
     assert!(
         saved.pointer("/prefs/preference_reset_time").is_none(),
-        "Chrome reset tampered preferences: {saved}"
+        "Chrome reset tampered preferences after a {close} close: {saved}"
     );
 }
 

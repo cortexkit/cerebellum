@@ -41,6 +41,13 @@ pub(crate) struct LaunchTrace {
     root_primary_tid: Mutex<Option<u32>>,
     live_process: Mutex<Weak<DevToolsProcess>>,
     startup: startup_diagnostics::StartupDiagnostics,
+    /// How the close under an installed trace guard ended: true when the
+    /// browser root exited during the graceful wait, false when the grace
+    /// expired first and the close fell through to the forced job kill.
+    /// Stays None when no close ran under this trace, or when the graceful
+    /// wait never ran. Only the real-browser guard tests install the guard
+    /// around close and read this back for failure messages.
+    pub(crate) graceful_close: Mutex<Option<bool>>,
 }
 
 thread_local! {
