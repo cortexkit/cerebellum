@@ -243,15 +243,17 @@ pub trait RestoreHost: Send {
     /// A second way to ask for `pid`, the application a restore puts back,
     /// to come to the front, for when [`Self::request_front`] has not taken
     /// effect. `false` when the host has none or the request was refused.
-    fn request_front_fallback(&mut self, _pid: u32) -> bool {
-        false
+    fn request_front_fallback(&mut self, pid: u32) -> bool {
+        self.request_front_fallback_while(pid, &mut || true)
     }
+    /// A host with no fallback returns without taking a write permit. Hosts
+    /// with a fallback check the permit only when ready to issue the request.
     fn request_front_fallback_while(
         &mut self,
-        pid: u32,
-        check: &mut dyn crate::computer::platform::RestoreWriteCheck,
+        _pid: u32,
+        _check: &mut dyn crate::computer::platform::RestoreWriteCheck,
     ) -> bool {
-        check.permit() && self.request_front_fallback(pid)
+        false
     }
     /// The process-wide session observer's hardware input timestamps, on
     /// this host's clock. `None` when unavailable, which the decision reads
@@ -3387,6 +3389,19 @@ mod restore_slot_tests {
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
             self.0.lock().unwrap().snapshot
         }
+    }
+
+    #[test]
+    fn a_host_without_a_fallback_leaves_the_write_permit_unused() {
+        let screen = screen(true);
+        let mut host = FakeHost(Arc::clone(&screen));
+        let mut permits = 0;
+        assert!(!host.request_front_fallback_while(PREVIOUS, &mut || {
+            permits += 1;
+            true
+        }));
+        assert_eq!(permits, 0, "no fallback write to admit");
+        assert!(screen.lock().unwrap().requests.is_empty());
     }
 
     /// Stands in for the fronting lock's guard; counts its releases.

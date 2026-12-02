@@ -573,6 +573,7 @@ fn drain(attempts: &Mutex<Vec<Arc<Mutex<State>>>>) -> Vec<FrontingTiming> {
 mod tests {
     use super::*;
     use crate::computer::dispatch::{watch_late_activation, HardwareInputSnapshot, LateWatch};
+    use crate::computer::platform::RestoreWriteCheck;
     use crate::terminal_arbiter::{RestoreDecisionHost, RestoreHost};
 
     #[test]
@@ -771,7 +772,17 @@ mod tests {
         fn request_front(&mut self, _pid: u32) -> bool {
             false
         }
-        fn request_front_fallback(&mut self, pid: u32) -> bool {
+        fn request_front_while(&mut self, _pid: u32, _check: &mut dyn RestoreWriteCheck) -> bool {
+            false
+        }
+        fn request_front_fallback_while(
+            &mut self,
+            pid: u32,
+            check: &mut dyn RestoreWriteCheck,
+        ) -> bool {
+            if !check.permit() {
+                return false;
+            }
             self.front = pid;
             true
         }
@@ -797,7 +808,7 @@ mod tests {
             &mut RestoreDecisionHost {
                 host: &mut host,
                 _target: 42,
-                requested_at: None,
+                write_deadline: None,
                 probe_timing: &probe,
             },
             7,
@@ -960,7 +971,14 @@ mod tests {
             self.0.push("ax");
             false
         }
-        fn request_front_fallback(&mut self, _pid: u32) -> bool {
+        fn request_front_fallback_while(
+            &mut self,
+            _pid: u32,
+            check: &mut dyn RestoreWriteCheck,
+        ) -> bool {
+            if !check.permit() {
+                return false;
+            }
             self.0.push("activate");
             true
         }
@@ -997,8 +1015,8 @@ mod tests {
             );
             probe.begin();
             let mut host = RouteCalls(Vec::new());
-            request_restore(&mut host, &probe, 7, RestoreSlot::First);
-            request_restore(&mut host, &probe, 7, RestoreSlot::Second);
+            request_restore(&mut host, &probe, 7, RestoreSlot::First, &mut || true);
+            request_restore(&mut host, &probe, 7, RestoreSlot::Second, &mut || true);
             assert_eq!(host.0, calls);
             let timing = probe.0.lock().unwrap().timing.clone();
             let lines = timing.record_lines(1);

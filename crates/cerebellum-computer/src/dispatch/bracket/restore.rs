@@ -94,6 +94,22 @@ fn covers(snapshot: Option<HardwareInputSnapshot>, since_ms: u64) -> bool {
     snapshot.is_some_and(|snapshot| snapshot.coverage_start_ms <= since_ms)
 }
 
+/// Distinguish observed input from incomplete coverage at a restore precheck.
+#[cfg(windows)]
+pub fn restore_input_refusal(
+    snapshot: Option<HardwareInputSnapshot>,
+    since_ms: u64,
+) -> Option<crate::platform::RestoreInputRefusal> {
+    use crate::platform::RestoreInputRefusal;
+    if observed_input_since(snapshot, since_ms) {
+        Some(RestoreInputRefusal::Person)
+    } else if !covers(snapshot, since_ms) {
+        Some(RestoreInputRefusal::Coverage)
+    } else {
+        None
+    }
+}
+
 /// What to do about the previous application once a temporary front ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDecision {

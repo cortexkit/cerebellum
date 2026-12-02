@@ -2392,6 +2392,9 @@ where
             if record.recovery_supplied_terminal
                 && terminal_kind == TerminalKind::RecoveryDispatchFinalized
             {
+                // Older raw Windows launch recovery rows can still say
+                // `recovery_dispatch_finalized` and `settled: true`. They
+                // finalize the obligation but do not prove a launch occurred.
                 recovery_surface(
                     recovery_entry_class(descriptor.capability),
                     RecoveryClassification::ProvisionalDispatched,

@@ -69,6 +69,7 @@ mod windows_restore_tests {
     use crate::computer::platform::{FrontingRestoreHost, RestoreInputRefusal, RestoreWriteCheck};
     use crate::computer_capability::PlatformRestoreHost;
     use cerebellum_computer::fronting_clock::{advance, FakeClock};
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
     struct Host<'a> {
@@ -76,11 +77,11 @@ mod windows_restore_tests {
         front: u32,
         fronted_read: bool,
         snapshot: HardwareInputSnapshot,
-        quiet_samples: usize,
+        snapshots: VecDeque<Option<HardwareInputSnapshot>>,
         stop_in_preparation: Option<&'a AtomicU8>,
         advance_in_preparation: Option<Duration>,
         input_at_write: Option<RestoreInputRefusal>,
-        writes: usize,
+        writes: Arc<AtomicUsize>,
     }
 
     impl RestoreHost for Host<'_> {
@@ -98,7 +99,7 @@ mod windows_restore_tests {
             Some(self.front)
         }
         fn request_front(&mut self, pid: u32) -> bool {
-            self.writes += 1;
+            self.writes.fetch_add(1, Ordering::Relaxed);
             self.front = pid;
             true
         }
@@ -117,12 +118,7 @@ mod windows_restore_tests {
             check.permit() && self.request_front(pid)
         }
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
-            let mut snapshot = self.snapshot;
-            if self.quiet_samples > 0 {
-                self.quiet_samples -= 1;
-                snapshot.last_input_ms = None;
-            }
-            Some(snapshot)
+            self.snapshots.pop_front().unwrap_or(Some(self.snapshot))
         }
     }
 
@@ -147,11 +143,11 @@ mod windows_restore_tests {
                         now: 10,
                         front: 2,
                         fronted_read,
-                        writes: 0,
+                        writes: Arc::default(),
                         stop_in_preparation: None,
                         advance_in_preparation: None,
                         input_at_write: None,
-                        quiet_samples: 0,
+                        snapshots: VecDeque::new(),
                         snapshot: HardwareInputSnapshot {
                             coverage_start_ms: 0,
                             last_input_ms: Some(6),
@@ -180,11 +176,11 @@ mod windows_restore_tests {
             now: 10,
             front: 2,
             fronted_read: false,
-            writes: 0,
+            writes: Arc::default(),
             stop_in_preparation: Some(&stop),
             advance_in_preparation: None,
             input_at_write: None,
-            quiet_samples: 0,
+            snapshots: VecDeque::new(),
             snapshot: HardwareInputSnapshot {
                 coverage_start_ms: 0,
                 last_input_ms: None,
@@ -210,7 +206,7 @@ mod windows_restore_tests {
             &stopped,
         );
         assert!(stopped());
-        assert_eq!(host.writes, 0);
+        assert_eq!(host.writes.load(Ordering::Relaxed), 0);
         assert_eq!(host.front, 2);
     }
 
@@ -244,7 +240,7 @@ mod windows_restore_tests {
                     &|| false,
                 );
                 assert!(matches!(end.restore, RestoreStatus::Failed { .. }));
-                assert_eq!(host.writes, 0, "{watch:?}");
+                assert_eq!(host.writes.load(Ordering::Relaxed), 0, "{watch:?}");
                 assert_eq!(host.front, 2);
             }
         });
@@ -353,18 +349,54 @@ mod windows_restore_tests {
             );
             assert_eq!(outcome.person_input_during_fronting, person);
             assert_eq!(outcome.input_coverage_unavailable, !person);
-            assert_eq!(host.writes, 0);
+            assert_eq!(host.writes.load(Ordering::Relaxed), 0);
         }
     }
 
     #[test]
     fn windows_route_close_records_input_seen_only_in_the_last_precheck() {
+        let record = route_close_record(
+            16,
+            Some(HardwareInputSnapshot {
+                coverage_start_ms: 0,
+                last_input_ms: Some(6),
+            }),
+        );
+        assert_eq!(record["person_input_during_fronting"], true);
+    }
+
+    #[test]
+    fn windows_route_close_records_lost_coverage_without_person_input() {
+        for (index, snapshot) in [
+            None,
+            Some(HardwareInputSnapshot {
+                coverage_start_ms: 6,
+                last_input_ms: None,
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = route_close_record(17 + index, snapshot);
+            assert_eq!(
+                record["person_input_during_fronting"], false,
+                "{snapshot:?}"
+            );
+            assert_eq!(record["restore"], "skipped_coverage", "{snapshot:?}");
+        }
+    }
+
+    fn route_close_record(
+        fixture: usize,
+        precheck: Option<HardwareInputSnapshot>,
+    ) -> serde_json::Value {
         let mut host = quiet_host();
-        // The whole watch ends on route close with a quiet sample. Input first
-        // appears in the outer precheck before the one remaining attempt.
-        host.quiet_samples = 1;
-        host.snapshot.last_input_ms = Some(6);
-        let request = (0, 0, 16);
+        // Only the route-close precheck sees the supplied sample. If it
+        // lets the retry through, the host reverts to quiet coverage.
+        host.snapshots.extend([Some(host.snapshot), precheck]);
+        let writes = Arc::clone(&host.writes);
+        let domain = usize::MAX - fixture;
+        let request = (0, 0, fixture as u64);
         let cell = Arc::new(RestoreCell::new(
             RestoreObligation {
                 previous_pid: 1,
@@ -376,8 +408,8 @@ mod windows_restore_tests {
                 host: Box::new(host),
                 gate: None,
             },
-            usize::MAX - 1,
-            usize::MAX - 1,
+            domain,
+            domain,
             request,
         ));
         cell.inner().pending_since = Some(5);
@@ -385,15 +417,16 @@ mod windows_restore_tests {
         start(
             &cell,
             request,
-            usize::MAX - 1,
-            usize::MAX - 1,
+            domain,
+            domain,
             Some(TerminalCause::RouteClosed),
             Some(Arc::new(move |record| send.send(record).unwrap())),
         );
         let record = receive
             .recv_timeout(crate::test_support::HANG_GUARD)
             .unwrap();
-        assert_eq!(record["person_input_during_fronting"], true);
+        assert_eq!(writes.load(Ordering::Relaxed), 0, "{precheck:?}");
+        record
     }
 
     fn quiet_host() -> Host<'static> {
@@ -401,7 +434,7 @@ mod windows_restore_tests {
             now: 10,
             front: 2,
             fronted_read: false,
-            quiet_samples: 0,
+            snapshots: VecDeque::new(),
             snapshot: HardwareInputSnapshot {
                 coverage_start_ms: 0,
                 last_input_ms: None,
@@ -409,7 +442,7 @@ mod windows_restore_tests {
             stop_in_preparation: None,
             advance_in_preparation: None,
             input_at_write: None,
-            writes: 0,
+            writes: Arc::default(),
         }
     }
 }
@@ -659,16 +692,32 @@ pub(super) fn start(
         // has already landed if observation still proves no person input.
         let route_close_on_target =
             stop.load(Ordering::Acquire) == 2 && adapter.frontmost_pid() == Some(target);
-        let input_at_route_close = route_close_on_target
+        #[cfg(not(windows))]
+        let route_close_blocked = route_close_on_target
             && crate::computer::dispatch::hardware_input_since(
                 adapter.hardware_input_snapshot(),
                 since,
             );
         #[cfg(windows)]
-        {
-            input |= input_at_route_close;
-        }
-        if route_close_on_target && !input_at_route_close {
+        let route_close_blocked = route_close_on_target && {
+            use crate::computer::dispatch::{restore_input_refusal, RestoreStatus};
+            use crate::computer::platform::RestoreInputRefusal;
+            match restore_input_refusal(adapter.hardware_input_snapshot(), since) {
+                Some(RestoreInputRefusal::Person) => {
+                    input = true;
+                    true
+                }
+                Some(RestoreInputRefusal::Coverage) => {
+                    coverage_lost = true;
+                    restore = RestoreStatus::SkippedPerson {
+                        now_front: Some(target),
+                    };
+                    true
+                }
+                None => false,
+            }
+        };
+        if route_close_on_target && !route_close_blocked {
             #[cfg(windows)]
             {
                 adapter.stopped = Some(&route_close_no_longer_permits_restore);
