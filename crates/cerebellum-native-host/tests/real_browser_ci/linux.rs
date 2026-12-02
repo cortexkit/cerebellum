@@ -4,6 +4,8 @@ use std::os::unix::process::CommandExt;
 
 const CHILD: &str = "linux::fixture_entry";
 
+#[path = "linux_diagnostics.rs"]
+pub(crate) mod diagnostics;
 #[path = "linux_refusals.rs"]
 mod refusals;
 
@@ -36,7 +38,7 @@ impl Drop for Browser {
 }
 
 struct Fixture {
-    _browser: Browser,
+    browser: Browser,
     scratch: Scratch,
 }
 
@@ -73,6 +75,9 @@ os.execv(sys.argv[3], sys.argv[3:])
             .env("XDG_DATA_HOME", scratch.join("data"))
             .current_dir(&scratch.0)
             .process_group(0);
+        // Cargo supplies LD_LIBRARY_PATH to the test process. Keep that out
+        // of the fixture so a refusal tests the intended parent predicate.
+        diagnostics::clear_inherited_loader_variables(&mut command);
         if stop_on_exec {
             // SAFETY: the closure only uses ptrace and reads errno. It runs
             // in the forked fixture before exec, not in the test process.
@@ -96,10 +101,7 @@ os.execv(sys.argv[3], sys.argv[3:])
                     .then_some(())
             });
         }
-        Self {
-            _browser: browser,
-            scratch,
-        }
+        Self { browser, scratch }
     }
 
     fn step1(&self) -> Result<HostParentAttestation, String> {
@@ -149,6 +151,7 @@ fn browser_exec_after_child_start_is_refused() {
     let (path, _, _) = browser_under_test();
     let profile = Scratch::new();
     let fixture = Fixture::new(path, &browser_args(&profile.0));
+    diagnostics::report("exec-after-child fixture parent", fixture.browser.0 .0.id());
     assert_eq!(
         fixture.step1().unwrap_err(),
         "no non-leader parent thread predates the host"

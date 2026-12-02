@@ -19,6 +19,8 @@ fn launch_release_host() {
         // SAFETY: changes only this short-lived fixture process.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
     }
+    #[cfg(target_os = "linux")]
+    crate::linux::diagnostics::report("release fixture parent", std::process::id());
     let started = Instant::now();
     let mut child = Running(
         Command::new(root.join(format!("host{}", std::env::consts::EXE_SUFFIX)))
@@ -127,20 +129,22 @@ impl Session {
     }
 
     fn start(&self, endpoint: &str) -> Running {
-        Running(
-            Command::new(&self.parent)
-                .args(["--exact", PARENT_TEST, "--ignored", "--nocapture"])
-                .envs(cortexkit_test_support::fenced_subc_daemon_env(
-                    &self.scratch.0,
-                ))
-                .env(ENDPOINT_ENV, endpoint)
-                .env("CK_BRIDGE_CI_PARENT_ROOT", &self.scratch.0)
-                .env("CK_BRIDGE_TEST_CHECKPOINT", self.scratch.join("host-step"))
-                .env_remove("CK_BRIDGE_TEST_PAUSE")
-                .current_dir(&self.scratch.0)
-                .spawn()
-                .unwrap(),
-        )
+        let mut command = Command::new(&self.parent);
+        command
+            .args(["--exact", PARENT_TEST, "--ignored", "--nocapture"])
+            .envs(cortexkit_test_support::fenced_subc_daemon_env(
+                &self.scratch.0,
+            ))
+            .env(ENDPOINT_ENV, endpoint)
+            .env("CK_BRIDGE_CI_PARENT_ROOT", &self.scratch.0)
+            .env("CK_BRIDGE_TEST_CHECKPOINT", self.scratch.join("host-step"))
+            .env_remove("CK_BRIDGE_TEST_PAUSE")
+            .current_dir(&self.scratch.0);
+        // The signed parent and host model a normal launch, not one with
+        // Cargo's LD_LIBRARY_PATH inherited from the running test.
+        #[cfg(target_os = "linux")]
+        crate::linux::diagnostics::clear_inherited_loader_variables(&mut command);
+        Running(command.spawn().unwrap())
     }
 
     fn outcome(
@@ -156,11 +160,15 @@ impl Session {
         );
         let (actual, elapsed): (bool, Duration) =
             serde_json::from_slice(&fs::read(self.scratch.join("result")).unwrap()).unwrap();
-        assert_eq!(actual, accepted, "unexpected host result in {label}");
+        let step = fs::read_to_string(self.scratch.join("host-step")).unwrap();
         assert_eq!(
-            fs::read_to_string(self.scratch.join("host-step"))
-                .unwrap()
-                .trim(),
+            actual,
+            accepted,
+            "unexpected host result in {label} at {}",
+            step.trim()
+        );
+        assert_eq!(
+            step.trim(),
             last_host_step,
             "unexpected host step in {label}"
         );
@@ -278,6 +286,7 @@ fn signed_release_host_sends_no_hello_to_a_squatter() {
     let session = Session::new(Image::Signed, true);
     let endpoint = Squatter::bind(&session.scratch);
     let parent = session.start(endpoint.name());
+    #[cfg(windows)]
     endpoint.assert_no_hello();
     session.outcome(
         parent,
@@ -285,6 +294,8 @@ fn signed_release_host_sends_no_hello_to_a_squatter() {
         false,
         "step-2",
     );
+    #[cfg(target_os = "linux")]
+    endpoint.assert_no_hello();
 }
 
 #[cfg(target_os = "linux")]
