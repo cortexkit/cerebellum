@@ -161,11 +161,21 @@ async fn own_press_key_refuses_payment_month_edits_without_focusing() {
     )
     .await;
     for name in [
-        "up", "down", "left", "right", "page_up", "page_down", "home", "end", "backspace", "delete",
+        "up",
+        "down",
+        "left",
+        "right",
+        "page_up",
+        "page_down",
+        "home",
+        "end",
+        "backspace",
+        "delete",
     ] {
         let reply = decode(exchange(&planes, 9, 3, key(&read, "e1", name, name)).await);
         assert_eq!(
-            model_body(&reply)["detail"]["reason_code"], "payment_field",
+            model_body(&reply)["detail"]["reason_code"],
+            "payment_field",
             "{name}: {reply}"
         );
     }

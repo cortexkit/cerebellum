@@ -108,7 +108,16 @@ async fn press_key_refuses_payment_month_edits_without_focusing() {
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let month = reference(&snapshot, "Message");
     for name in [
-        "up", "down", "left", "right", "page_up", "page_down", "home", "end", "backspace", "delete",
+        "up",
+        "down",
+        "left",
+        "right",
+        "page_up",
+        "page_down",
+        "home",
+        "end",
+        "backspace",
+        "delete",
     ] {
         let (reply, _) = fixture
             .call(1, key(&tab, &snapshot, &month, name), "allow_30m")
