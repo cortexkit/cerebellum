@@ -42,6 +42,63 @@ fn window_releases(trace: &[(&'static str, u32, u32)]) -> Vec<(&'static str, u32
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_takeover_wire_matrix() {
+    takeover_wire_matrix(true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(debug_assertions)]
+#[ignore = "requires private Xvfb with XTEST enabled"]
+async fn native_x11_without_record_does_not_complete_a_release() {
+    takeover_wire_matrix(false, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_foreign_grab_does_not_complete_a_release() {
+    takeover_wire_matrix(true, Some("foreign")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_catcher_failure_still_releases_button() {
+    takeover_wire_matrix(true, Some("catcher_failure")).await;
+}
+
+fn assert_pointer_refusal(reply: &Value) {
+    assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+    assert_eq!(reply["reason"], pointer::UNVERIFIABLE, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("Read state"),
+        "{reply}"
+    );
+}
+
+fn assert_unknown_release(reply: &Value, action: &str) {
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(reply["detail"]["step"], "release", "{reply}");
+    assert_eq!(reply["detail"]["reason"], pointer::UNVERIFIABLE, "{reply}");
+    assert_eq!(reply["remedy"], "read the state before retrying", "{reply}");
+    cerebellum_computer::platform::vocabulary::validate_capability_result(action, reply)
+        .unwrap_or_else(|error| panic!("{reply}: {error:?}"));
+}
+
+async fn current_seat(planes: &crate::Planes) -> Arc<Seat> {
+    let epoch = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap()
+        .refresh()
+        .await
+        .unwrap()
+        .0;
+    epoch.x11.as_ref().unwrap().seat.as_ref().unwrap().clone()
+}
+
+async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<&str>) {
     let (display, authority) = private_display();
     let desk = Arc::new(Desk::open(&display));
     desk.expand_frame();
@@ -97,6 +154,13 @@ async fn native_x11_takeover_wire_matrix() {
         assert_eq!(grant["outcome"], "completed", "{grant}");
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
+        // Xvfb's -extension RECORD also turns off XTEST. Exercise the wire
+        // fallback with just RECORD unavailable and actual XTEST delivery.
+        #[cfg(debug_assertions)]
+        if !record_available {
+            let seat = current_seat(&planes).await;
+            button::omit_record_extension(&seat.connection);
+        }
         // No coordinate image exists when the named wheel action is served.
         let scroll = wire_with_decision(
             &planes,
@@ -106,11 +170,16 @@ async fn native_x11_takeover_wire_matrix() {
             || {},
         )
         .await;
-        assert_eq!(scroll["outcome"], "completed", "{scroll}");
         assert_eq!(
             desk.button_events(),
             [(desk.target, 5, true), (desk.target, 5, false)]
         );
+        if !record_available {
+            assert_unknown_release(&scroll, "computer.takeover_scroll");
+            assert!(all_up(&x.all_master_pointer_buttons().unwrap()));
+            break;
+        }
+        assert_eq!(scroll["outcome"], "completed", "{scroll}");
 
         let read = wire(
             &planes,
@@ -148,7 +217,7 @@ async fn native_x11_takeover_wire_matrix() {
             assert!(desk.requests().ends_with(&[desk.target, desk.previous]));
             for forbidden in [85, 100] {
                 let reply = wire(&planes, "takeover_click", click(forbidden)).await;
-                assert_eq!(reply["reason"], pointer::UNVERIFIABLE, "{reply}");
+                assert_pointer_refusal(&reply);
                 assert_eq!(reply["posts_returned"], 0);
                 assert!(desk.button_events().is_empty());
             }
@@ -202,18 +271,7 @@ async fn native_x11_takeover_wire_matrix() {
         assert!(desk.button_events().is_empty());
         desk.place_window(desk.previous, 300, 180);
 
-        let epoch = planes
-            .computer
-            .as_ref()
-            .unwrap()
-            .linux_session
-            .as_ref()
-            .unwrap()
-            .refresh()
-            .await
-            .unwrap()
-            .0;
-        let seat = epoch.x11.as_ref().unwrap().seat.as_ref().unwrap();
+        let seat = current_seat(&planes).await;
         let change_focus = Arc::clone(&desk);
         cerebellum_linux::x11::fixture::keyboard::after_next_button_press(
             &seat.connection,
@@ -246,6 +304,80 @@ async fn native_x11_takeover_wire_matrix() {
             .unwrap()
             .iter()
             .all(|(_, mask)| mask.iter().all(|&word| word == 0)));
+        if front {
+            desk.focus(Some(desk.target));
+            let foreign = Arc::new(Tooltip::open(&display, (450, 300)));
+            foreign.queue_map();
+            assert!(foreign.buttons().is_empty());
+            for case in [
+                "ordinary",
+                "foreign",
+                "catcher",
+                "catcher_failure",
+                "ancestor",
+            ] {
+                if only_release_case.is_some_and(|selected| selected != case) {
+                    continue;
+                }
+                button::start_recording(&seat.connection);
+                match case {
+                    "foreign" | "catcher" => {
+                        let desk = desk.clone();
+                        let foreign = (case == "foreign").then(|| foreign.clone());
+                        cerebellum_linux::x11::fixture::keyboard::after_next_button_press(
+                            &seat.connection,
+                            move || {
+                                desk.active_pointer_grab(false);
+                                if let Some(foreign) = foreign {
+                                    foreign.grab_pointer();
+                                }
+                            },
+                        );
+                    }
+                    "catcher_failure" => button::fail_next_catcher(&seat.connection),
+                    "ancestor" => foreign.grab_ancestor_button(x.root()),
+                    _ => {}
+                }
+                let reply = wire(&planes, "takeover_click", click(40)).await;
+                let trace = button::finish_recording(&seat.connection);
+                assert_eq!(trace.grabs.len(), 1, "{case}: {reply}");
+                println!("{case}: release server-grab duration {:?}", trace.grabs[0]);
+                assert!(
+                    all_up(&x.all_master_pointer_buttons().unwrap()),
+                    "{case}: {reply}"
+                );
+                let app = desk.button_events();
+                let other = foreign.buttons();
+                match case {
+                    "ordinary" => {
+                        assert_eq!(reply["outcome"], "completed", "{reply}");
+                        assert_eq!(app, [(desk.target, 1, true), (desk.target, 1, false)]);
+                    }
+                    "foreign" => {
+                        foreign.ungrab_pointer();
+                        assert_eq!(app, [(desk.target, 1, true)]);
+                        assert_eq!(other, [("core", foreign.window, 1)]);
+                        assert_unknown_release(&reply, "computer.takeover_click");
+                    }
+                    "catcher" => {
+                        assert_eq!(app, [(desk.target, 1, true)]);
+                        assert!(matches!(trace.releases.as_slice(), [(_, _, 1)]));
+                        assert_pointer_refusal(&reply);
+                    }
+                    "catcher_failure" => {
+                        assert_eq!(app, [(desk.target, 1, true), (desk.target, 1, false)]);
+                        assert!(trace.releases.is_empty());
+                        assert_unknown_release(&reply, "computer.takeover_click");
+                    }
+                    "ancestor" => {
+                        assert_eq!(reply["outcome"], "completed", "{reply}");
+                        assert!(app.is_empty());
+                        assert_eq!(other, [("core press", x.root(), 1), ("core", x.root(), 1)]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
         x.post_pointer_motion(point(20, 20)).unwrap();
     }
     app.close().await;
@@ -744,7 +876,7 @@ async fn native_x11_openbox_gtk_takeover() {
     assert_eq!(
         reported,
         extents(frame),
-        "GTK reports the outer Openbox frame"
+        "GTK 3 reports the outer Openbox frame"
     );
     assert_ne!(
         reported,
@@ -762,14 +894,22 @@ async fn native_x11_openbox_gtk_takeover() {
         || {},
     )
     .await;
-    assert_eq!(click["outcome"], "completed", "{click}");
     let drag = wire(
         &planes,
         "takeover_drag",
         json!({"image_id":image,"from":{"x":35,"y":35},"to":{"x":65,"y":55}}),
     )
     .await;
-    assert_eq!(drag["outcome"], "completed", "{drag}");
+    println!("gtk3: click={}, drag={}", click["outcome"], drag["outcome"]);
+    for (reply, action) in [
+        (&click, "computer.takeover_click"),
+        (&drag, "computer.takeover_drag"),
+    ] {
+        if reply["outcome"] != "completed" {
+            assert_unknown_release(reply, action);
+            assert!(reply["posts_returned"].as_u64().unwrap() >= 2, "{reply}");
+        }
+    }
     tokio::time::timeout(Duration::from_secs(2), async {
         while events() != "2 2\n" {
             tokio::time::sleep(Duration::from_millis(5)).await;

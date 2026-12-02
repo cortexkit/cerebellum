@@ -166,8 +166,24 @@ jobs:
           # seen 30 Nov) needs over 90 s, so the install gets 5 minutes; the step
           # limit still bounds a stuck mirror.
           timeout 300s sudo -n apt-get -o Acquire::Retries=3 update -q
-          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
+          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xauth xvfb
           bash crates/cerebellum-computer/src/platform/linux/fixtures/run-semantic.sh
+
+      - name: Native X11 release receipt and containment fixtures
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+            echo 'Skipping X11 release fixtures outside GitHub-hosted Ubuntu.'
+            exit 0
+          fi
+          prefix=computer_capability::linux::semantic_tests::pointer_tests::
+          for test in native_x11_takeover_wire_matrix native_x11_unmapped_press_release_containment native_x11_without_record_does_not_complete_a_release; do
+            xvfb-run -a bash -c 'export CK_X11_POINTER_DISPLAY="$DISPLAY"; exec cargo test --locked -p cerebellum --lib "$1" -- --ignored --exact --nocapture' _ "$prefix$test"
+          done
+          xvfb-run -a -s '-screen 0 1024x768x24 -extension RECORD' cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_without_record_extension_cannot_open_recorder -- --ignored --exact
+          xvfb-run -a cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_passive_key_probe_clears_activated_core_and_xi_grabs -- --ignored --exact
 
       - name: Native X11 window pictures
         if: ${{ !cancelled() }}

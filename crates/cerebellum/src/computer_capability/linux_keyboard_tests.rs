@@ -71,9 +71,9 @@ async fn native_x11_keyboard_matrix() {
             let seen = x.drain_input().unwrap();
             assert!(seen.iter().any(|event| matches!(event, x11::InputReading::NewKeyboard { destination, .. } if *destination == devices.keyboard_master)), "{seen:?}");
             assert!(
-                seen.contains(&x11::InputReading::Raw(
-                    physical,
-                    x11::RawInput::Key(u32::from(b), true)
+                seen.iter().any(|event| matches!(event,
+                    x11::InputReading::Raw(source, x11::RawInput::Key(code, true), _)
+                    if *source == physical && *code == u32::from(b)
                 )),
                 "{seen:?}"
             );
@@ -357,7 +357,7 @@ impl KeyboardRig {
             .unwrap()
             .into_iter()
             .filter_map(|reading| match reading {
-                x11::InputReading::Raw(source, x11::RawInput::Key(code, down))
+                x11::InputReading::Raw(source, x11::RawInput::Key(code, down), _)
                     if source == self.devices.keyboard =>
                 {
                     Some((code, down))

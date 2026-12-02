@@ -19,6 +19,9 @@ pub(in crate::x11) struct Probe {
     pub(in crate::x11) after_grab: Option<Hook>,
     pub(in crate::x11) after_map: Option<MapHook>,
     pub(in crate::x11) before_release: Option<MapHook>,
+    pub(in crate::x11) fail_catcher: bool,
+    #[cfg(debug_assertions)]
+    pub(in crate::x11) omit_record: bool,
     sample: Option<Sample>,
 }
 
@@ -103,6 +106,15 @@ pub fn before_next_button_release(
         .is_none());
 }
 
+pub fn fail_next_catcher(connection: &Connection) {
+    connection.button_probe.lock().unwrap().fail_catcher = true;
+}
+
+#[cfg(debug_assertions)]
+pub fn omit_record_extension(connection: &Connection) {
+    connection.button_probe.lock().unwrap().omit_record = true;
+}
+
 pub(super) fn release_event(event: &Event) -> Option<(&'static str, u32, u32)> {
     match event {
         Event::ButtonRelease(e) => Some(("core", e.event, e.detail.into())),
@@ -117,6 +129,51 @@ pub struct Tooltip {
 }
 
 impl Tooltip {
+    pub fn grab_pointer(&self) {
+        let reply = self
+            .client
+            .grab_pointer(
+                false,
+                self.window,
+                x::EventMask::BUTTON_RELEASE,
+                x::GrabMode::ASYNC,
+                x::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.status, x::GrabStatus::SUCCESS);
+    }
+
+    pub fn ungrab_pointer(&self) {
+        self.client
+            .ungrab_pointer(x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn grab_ancestor_button(&self, ancestor: u32) {
+        self.client
+            .grab_button(
+                false,
+                ancestor,
+                x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+                x::GrabMode::ASYNC,
+                x::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x::ButtonIndex::M1,
+                x::ModMask::default(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
     pub fn open(display: &str, point: (i16, i16)) -> Self {
         let (client, screen) = x11rb::connect(Some(display)).unwrap();
         let window = client.generate_id().unwrap();

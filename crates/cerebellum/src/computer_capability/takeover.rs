@@ -485,17 +485,24 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
     else {
         return refusal_reply(refusal);
     };
+    let held_state = match held_state {
+        HeldStateDisposition::NoneHeld => "none_held",
+        HeldStateDisposition::Released { .. } => "released",
+        HeldStateDisposition::Unknown => "unknown",
+    };
     let (outcome, remedy) = match reason.as_str() {
+        pointer::RELEASE_OUTCOME_UNKNOWN => return json!({
+            "outcome": pointer::RELEASE_OUTCOME_UNKNOWN,
+            "effect_status": "effect_indeterminate",
+            "posts_returned": posts_returned,
+            "detail": {"reason": pointer::UNVERIFIABLE, "dispatched": true, "step": "release", "held_state": held_state},
+            "remedy": "read the state before retrying",
+        }),
         pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
         pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Read state before retrying."),
         "user_idle_below_threshold" => ("not_idle", "Wait until the person has stepped away before retrying."),
         "human_or_ambiguous_input" => ("user_seized_control", "The person or another input source took the seat. Ask before trying again."),
         _ => ("dispatch_failed", "The pointer sequence stopped. Read state before retrying."),
-    };
-    let held_state = match held_state {
-        HeldStateDisposition::NoneHeld => "none_held",
-        HeldStateDisposition::Released { .. } => "released",
-        HeldStateDisposition::Unknown => "unknown",
     };
     let remedy = if held_state == "unknown" {
         format!("A button may still be held. {remedy}")

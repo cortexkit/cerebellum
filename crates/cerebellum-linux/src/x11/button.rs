@@ -34,6 +34,10 @@ pub struct ServerGrab<'a> {
 impl ServerGrab<'_> {
     pub fn release_window(&self) -> Result<ReleaseWindow<'_>, Error> {
         let x = self.x;
+        #[cfg(feature = "x11-test-support")]
+        if std::mem::take(&mut x.button_probe.lock().unwrap().fail_catcher) {
+            return Err(Error::Unreadable);
+        }
         let root = x.root();
         // RandR can resize the root after the connection's setup reply.
         let geometry = x.wire.get_geometry(root)?.reply()?;
