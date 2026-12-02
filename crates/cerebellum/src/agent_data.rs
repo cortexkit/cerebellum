@@ -1,5 +1,14 @@
 //! The move driver's private-content participant. Import adds provenance before
 //! replying; activation is bookkeeping, and release never removes provenance.
+//!
+//! Archiving and restoring an agent reuse the same steps. Releasing a cut to an
+//! archive file is recorded exactly like releasing it to another computer: the
+//! cut reads `released` and the local flags stay. A restore is a move back
+//! whose cut comes from the file: `import` applies the union of the archived
+//! flags at once, as on any move, while `activate` and `abort` are bookkeeping.
+//! Abort therefore removes nothing, neither the flags held here before the
+//! archive nor the ones the restore added; an extra flag only makes content
+//! more private.
 
 mod checkpoint;
 pub(crate) mod door;
@@ -24,8 +33,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const CHECKPOINT_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 1);
+/// The highest checkpoint version this build reads. It still writes version
+/// 1; see `checkpoint::WRITE_FORMAT`.
+pub const CHECKPOINT_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
 const FORMAT: &str = "cerebellum-marks/v1";
+/// The format `describe` names for the agent ref kind, so entorhinal can check
+/// that a receiving computer reads what this one writes.
+const FLAGS_FORMAT: &str = "cerebellum-flags/1";
 const STREAM: &str = "reserved:cerebellum";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,9 +142,13 @@ impl Participant {
         let mut memory = self.state.clone().lock_owned().await;
         let mut document = self.load(&memory).await?;
         if op == Op::Describe {
-            return Ok(
-                json!({"ref_kinds":["agent"],"stores":[{"name":FORMAT,"sync_class":"agent"}],"external":false}),
-            );
+            return Ok(json!({
+                "ref_kinds":["agent"],
+                "stores":[{"name":FORMAT,"sync_class":"agent"}],
+                "external":false,
+                "archive":true,
+                "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
+            }));
         }
         let refs = request.refs().expect("non-describe has refs");
         for r in refs.as_slice() {
@@ -154,20 +172,38 @@ impl Participant {
             );
         }
         let id = request.cut_id().expect("cut operation").as_str();
+        // The door stream for an agent's flags is named after the cut that
+        // wrote it. A restore reads the restored cut under its own cutId, but
+        // finds the flags under the stream the archived cut wrote, which
+        // sourceCutId names. Nothing else here uses sourceCutId.
+        let stream_cut = match &request {
+            Request::Import(r) | Request::Activate(r) | Request::Abort(r) => {
+                r.source_cut_id.as_ref().map_or(id, |c| c.as_str())
+            }
+            _ => id,
+        };
         let current = document.cuts.get(id);
         if op == Op::Status {
             return Ok(json!({"step":current.map_or(Step::None, |c| c.step)}));
         }
         if op == Op::Diverged {
+            // A ref answers from this computer's own copy where it can: the
+            // contract's `at_cut` for a row store means its rows still match
+            // the last cut it exported or imported. Flags recorded at that cut
+            // (a version 2 checkpoint) settle it without reading the incoming
+            // cut. Without a record, compare with the incoming cut's item.
             let mut answers = Vec::new();
             for r in refs.as_slice() {
                 let local = marks.export_agent(&r.r#ref);
-                if local.is_empty() {
-                    answers.push(json!({"state":"at_cut"}));
+                let at_cut = if local.is_empty() {
+                    true
+                } else if let Some(last) = document.last.get(&r.r#ref) {
+                    local.is_subset(last)
                 } else {
-                    let (_, incoming) = self.download(op, &r.r#ref, id).await?;
-                    answers.push(json!({"state":if local.is_subset(&incoming.sources) {"at_cut"} else {"advanced"}}));
-                }
+                    let (_, incoming) = self.download(op, &r.r#ref, id, id).await?;
+                    local.is_subset(&incoming.sources)
+                };
+                answers.push(json!({"state":if at_cut {"at_cut"} else {"advanced"}}));
             }
             return Ok(json!({"refs":answers}));
         }
@@ -256,21 +292,30 @@ impl Participant {
                     let item = self.upload(payload, id, step).await?;
                     items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset}));
                 }
+                // This build doesn't record flags at a cut, so a recorded set
+                // a newer build left in the checkpoint would now describe an
+                // older cut. Forget it; diverged then reads the incoming cut.
+                for r in refs.as_slice() {
+                    document.last.remove(&r.r#ref);
+                }
                 json!({"items":items})
             }
             Op::Import => {
                 let mut items = Vec::new();
                 let mut payloads = BTreeMap::new();
                 for r in refs.as_slice() {
-                    let (item, payload) = self.download(op, &r.r#ref, id).await?;
+                    let (item, payload) = self.download(op, &r.r#ref, id, stream_cut).await?;
                     payloads.insert(r.r#ref.clone(), payload);
                     if let Some(item) = item {
                         items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset,"digest":item.digest}));
                     }
                 }
-                // No replacement or staging: importing only adds marks, so it
-                // cannot discard anything recorded here, even reads made after
-                // this computer answered the driver's divergence check.
+                // No replacement or staging: importing applies the union of
+                // the incoming flags here and now, on a move and on a restore
+                // alike, so activate and abort are bookkeeping. A union only
+                // adds marks, so it cannot discard anything recorded here,
+                // even reads made after this computer answered the driver's
+                // divergence check.
                 for payload in payloads.values().filter(|p| !p.sources.is_empty()) {
                     if !marks
                         .import_agent(&payload.agent_id, &payload.sources)
@@ -281,9 +326,16 @@ impl Participant {
                 }
                 cut.refs = Some(refs.clone());
                 cut.payloads = payloads;
+                // As on export: a recorded set from a newer build is now stale.
+                for r in refs.as_slice() {
+                    document.last.remove(&r.r#ref);
+                }
                 json!({"items":items})
             }
             Op::Activate | Op::Abort => json!({}),
+            // Both release targets, another computer or an archive file, are
+            // recorded the same way: the saved request names the target, and
+            // the local flags stay.
             Op::Release => json!({"enforced":false}),
             _ => unreachable!("reads returned above"),
         };

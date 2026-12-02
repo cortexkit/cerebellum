@@ -6,6 +6,9 @@ use crate::{
 use sha2::{Digest, Sha256};
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
+mod archive;
+mod versions;
+
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const AGENT: &str = "agent-x";
 
@@ -878,11 +881,11 @@ fn pinned_release_vector_file(name: &str, sha256: &str) -> Value {
 async fn release_vectors_validate_before_save_and_compare_holder_box_after_restart() {
     let requests = pinned_release_vector_file(
         "requests.json",
-        "1f09e1ce476f4db143536c9900fd7e9906460a3f839fd3928fa490cbd8a472b0",
+        "a791ae30a9cf2d1957758cef2b507791a491bf3f3873c4bce15cbde4b3a54086",
     );
     let replies = pinned_release_vector_file(
         "replies.json",
-        "7431aab0a16df7b36974d0ad0499b0a524dac2496d3786bc58a2030a8488366c",
+        "674456a4bdcdc7fa7022366bb72fc7ac2dae57b0df6e324996e8aa10d932aa74",
     );
     let method = "agent_data.release";
     let adapt = |section: &str, name: &str| {

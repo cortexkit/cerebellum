@@ -119,9 +119,13 @@ impl Participant {
         op: Op,
         agent: &str,
         cut: &str,
+        stream_cut: &str,
     ) -> Result<(Option<Item>, Payload), ErrorBody> {
         let door = self.door().map_err(|_| cut_not_ready())?;
-        let session = session_ref(agent, cut);
+        // `cut` is the published cut the door reads from. `stream_cut` is the
+        // cut whose prepare wrote the stream: the same cut on a move, and the
+        // archived cut on a restore from an archive file.
+        let session = session_ref(agent, stream_cut);
         let read_page = |offset, limit| {
             door.call(
                 "session.read",

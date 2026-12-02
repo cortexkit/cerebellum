@@ -14,6 +14,11 @@ use super::*;
 use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
 use std::{fs::File, io::Read};
 
+/// The version a new checkpoint is written in. This build reads up to
+/// [`CHECKPOINT_FORMAT`], one version further, so that a later build can start
+/// writing version 2 while a rollback to this build still reads its files.
+pub(super) const WRITE_FORMAT: DurableFormat = DurableFormat::new(CHECKPOINT_FORMAT.name, 1);
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reply {
@@ -46,13 +51,20 @@ impl Default for Cut {
 pub(super) struct Document {
     format_version: u64,
     pub cuts: BTreeMap<String, Cut>,
+    /// Version 2 only: each agent's local flag set right after its last
+    /// export or import on this computer. `diverged` answers `at_cut` while
+    /// the agent's flags here are still within that set. Version 1 files have
+    /// no such member, and this build keeps whatever a version 2 file holds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last: BTreeMap<String, BTreeSet<Source>>,
 }
 
 impl Default for Document {
     fn default() -> Self {
         Self {
-            format_version: CHECKPOINT_FORMAT.version,
+            format_version: WRITE_FORMAT.version,
             cuts: BTreeMap::new(),
+            last: BTreeMap::new(),
         }
     }
 }
@@ -78,7 +90,12 @@ impl Participant {
                 return Err(unavailable("checkpoint file exceeds size limit"));
             }
             let document: Document = serde_json::from_slice(&bytes).map_err(unavailable)?;
-            if document.format_version != CHECKPOINT_FORMAT.version {
+            if document.format_version == 0
+                || CHECKPOINT_FORMAT
+                    .refuse_newer(document.format_version)
+                    .is_err()
+                || (document.format_version < 2 && !document.last.is_empty())
+            {
                 return Err(unavailable("unsupported checkpoint version"));
             }
             Ok(document)
@@ -108,12 +125,19 @@ impl Participant {
             }
             // Keep the checkpoint lock held until the actual disk write ends,
             // even when the request waiting for this thread is cancelled.
+            // A document is written back in the version it was read in, so
+            // the floor names that version; raising never lowers it.
             let floor = FormatFloor::at(
                 path.parent()
                     .expect("checkpoint directory")
                     .join(FORMAT_FLOOR_FILE),
             );
-            floor.raise(CHECKPOINT_FORMAT).map_err(unavailable)?;
+            floor
+                .raise(DurableFormat::new(
+                    CHECKPOINT_FORMAT.name,
+                    document.format_version,
+                ))
+                .map_err(unavailable)?;
             crate::private_content::write_atomically(&path, &bytes).map_err(unavailable)?;
             Ok((guard, document))
         })

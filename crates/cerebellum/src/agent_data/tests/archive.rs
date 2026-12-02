@@ -1,0 +1,389 @@
+//! Archiving an agent to a file and restoring it from that file.
+//!
+//! The archive is sealed under `ARCHIVE_CUT`. A restore runs under its own
+//! `RESTORE_CUT`: the fake door publishes the archived items under that cut,
+//! and the driver names the archived cut as `sourceCutId` on import, activate
+//! and abort.
+
+use super::*;
+
+const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
+const ARCHIVE_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn cut(id: &str) -> Value {
+    json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":id})
+}
+
+fn archive_release() -> Value {
+    let mut release = cut(ARCHIVE_CUT);
+    release["archive"] = json!(ARCHIVE_ID);
+    release
+}
+
+fn restore_step() -> Value {
+    let mut step = cut(RESTORE_CUT);
+    step["sourceCutId"] = json!(ARCHIVE_CUT);
+    step
+}
+
+async fn refused(planes: &Planes, method: &str, params: Value) -> Value {
+    let (ty, e) = wire(
+        planes,
+        facts("entorhinal"),
+        json!({"method":method,"params":params}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{method}: {e}");
+    e
+}
+
+/// Flag the agent, then archive it: prepare, export and release to the
+/// archive file. The door publishes the archived items under the restore cut.
+async fn archive(writer: &Planes, door: &FakeDoor, flags: &[Source]) -> Value {
+    writer
+        .private_content
+        .import_agent(AGENT, &flags.iter().copied().collect())
+        .await;
+    let prepared = call(writer, "agent_data.prepare", cut(ARCHIVE_CUT)).await;
+    call(writer, "agent_data.export", cut(ARCHIVE_CUT)).await;
+    assert_eq!(
+        call(writer, "agent_data.release", archive_release()).await,
+        json!({"enforced":false})
+    );
+    seal(door, RESTORE_CUT, &prepared);
+    prepared
+}
+
+#[tokio::test]
+async fn describe_declares_archive_support_and_flags_formats() {
+    let door = Arc::new(FakeDoor::default());
+    let planes = planes(&door);
+    let reply = call(&planes, "agent_data.describe", json!({})).await;
+    assert_eq!(
+        reply,
+        json!({
+            "ref_kinds":["agent"],
+            "stores":[{"name":"cerebellum-marks/v1","sync_class":"agent"}],
+            "external":false,
+            "archive":true,
+            "formats":{"writes":{"agent":"cerebellum-flags/1"},"reads":["cerebellum-flags/1"]},
+        })
+    );
+    let decoded: cortexkit_role_agent_data::describe::DescribeReply =
+        serde_json::from_value(reply).unwrap();
+    assert!(decoded.archive);
+    let formats = decoded.formats.unwrap();
+    // The format written for the declared ref kind must be one this module reads.
+    assert!(decoded.ref_kinds.iter().all(|kind| formats
+        .writes
+        .get(kind)
+        .is_some_and(|written| formats.reads.contains(written))));
+}
+
+#[tokio::test]
+async fn archive_release_is_recorded_like_a_holder_release_and_survives_restart() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let mut writer = planes(&door);
+    let open = |door: &Arc<FakeDoor>| {
+        let participant = Arc::new(Participant {
+            path: Some(path.clone()),
+            ..Participant::in_memory()
+        });
+        participant.set_door(door.clone());
+        participant
+    };
+    writer.agent_data = open(&door);
+    archive(&writer, &door, &[Source::PersonBrowser]).await;
+    // Releasing to an archive keeps this computer's flags, as a holder release does.
+    assert_eq!(
+        writer.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
+    );
+    let saved = std::fs::read(&path).unwrap();
+    let checkpoint: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(checkpoint["format_version"], 1);
+    assert!(checkpoint.get("last").is_none());
+    assert_eq!(
+        checkpoint["cuts"][ARCHIVE_CUT]["replies"]["agent_data.release"],
+        json!({"request":archive_release(),"reply":{"enforced":false}})
+    );
+
+    writer.agent_data = open(&door);
+    assert_eq!(
+        call(&writer, "agent_data.status", cut(ARCHIVE_CUT)).await,
+        json!({"step":"released"})
+    );
+    assert_eq!(
+        call(&writer, "agent_data.release", archive_release()).await,
+        json!({"enforced":false})
+    );
+    let mut other_archive = archive_release();
+    other_archive["archive"] = json!("fedcba9876543210fedcba9876543210");
+    let mut holder = cut(ARCHIVE_CUT);
+    holder["holder"] = json!("02020202020202020202020202020202");
+    for repeat in [other_archive, holder] {
+        let e = refused(&writer, "agent_data.release", repeat).await;
+        assert_eq!(e["code"], "id_reused");
+    }
+    // Abort after the archive release is refused and the flags stay.
+    let e = refused(&writer, "agent_data.abort", cut(ARCHIVE_CUT)).await;
+    assert_eq!(e["code"], "invalid_state");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn restore_on_a_new_computer_imports_archived_flags_through_the_door() {
+    let door = Arc::new(FakeDoor::default());
+    let writer = planes(&door);
+    let prepared = archive(&writer, &door, &[Source::PersonBrowser]).await;
+    let fresh = planes(&door);
+    assert_eq!(
+        call(&fresh, "agent_data.diverged", cut(RESTORE_CUT)).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    let imported = call(&fresh, "agent_data.import", restore_step()).await;
+    // The restore finds the stream the archived cut wrote, read under the restore cut.
+    assert_eq!(imported["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        imported["items"][0]["sessionRef"],
+        prepared["items"][0]["sessionRef"]
+    );
+    assert_eq!(
+        imported["items"][0]["digest"],
+        prepared["items"][0]["digest"]
+    );
+    assert!(door.calls.lock().unwrap().iter().any(|(method, p)| {
+        method == "session.read"
+            && p["cutId"] == RESTORE_CUT
+            && p["sessionRef"] == prepared["items"][0]["sessionRef"]
+    }));
+    assert_eq!(
+        fresh.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
+    );
+    assert_eq!(
+        call(&fresh, "agent_data.activate", restore_step()).await,
+        json!({})
+    );
+    assert_eq!(
+        call(&fresh, "agent_data.status", cut(RESTORE_CUT)).await,
+        json!({"step":"activated"})
+    );
+    // sourceCutId is part of the recorded request: a repeat without it differs.
+    assert_eq!(
+        call(&fresh, "agent_data.import", restore_step()).await,
+        imported
+    );
+    let e = refused(&fresh, "agent_data.import", cut(RESTORE_CUT)).await;
+    assert_eq!(e["code"], "id_reused");
+}
+
+#[tokio::test]
+async fn restore_on_the_writing_computer_keeps_its_flags() {
+    let door = Arc::new(FakeDoor::default());
+    let writer = planes(&door);
+    let flags = BTreeSet::from([Source::PersonBrowser, Source::DesktopApp]);
+    archive(&writer, &door, &[Source::PersonBrowser, Source::DesktopApp]).await;
+    // This build records no flags at a cut, so diverged compares with the
+    // incoming cut's item. diverged carries no sourceCutId, so the item of a
+    // restored cut isn't found and the flags kept here answer `advanced`.
+    assert_eq!(
+        call(&writer, "agent_data.diverged", cut(RESTORE_CUT)).await,
+        json!({"refs":[{"state":"advanced"}]})
+    );
+    call(&writer, "agent_data.import", restore_step()).await;
+    call(&writer, "agent_data.activate", restore_step()).await;
+    assert_eq!(writer.private_content.export_agent(AGENT), flags);
+}
+
+/// A computer that holds the agent's flags without a record of them at a cut
+/// can't find a restored cut's item, since diverged carries no sourceCutId,
+/// so its local flags answer `advanced` and the restore is refused there.
+#[tokio::test]
+async fn restore_on_another_flagged_computer_answers_advanced() {
+    let door = Arc::new(FakeDoor::default());
+    let writer = planes(&door);
+    archive(&writer, &door, &[Source::PersonBrowser]).await;
+    let earlier_holder = planes(&door);
+    earlier_holder
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
+        .await;
+    assert_eq!(
+        call(&earlier_holder, "agent_data.diverged", cut(RESTORE_CUT)).await,
+        json!({"refs":[{"state":"advanced"}]})
+    );
+}
+
+#[tokio::test]
+async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
+    let door = Arc::new(FakeDoor::default());
+    let writer = planes(&door);
+    archive(&writer, &door, &[Source::PersonBrowser]).await;
+    let receiver = planes(&door);
+    receiver
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+        .await;
+    call(&receiver, "agent_data.import", restore_step()).await;
+    let before = door.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&receiver, "agent_data.abort", restore_step()).await,
+        json!({})
+    );
+    assert_eq!(
+        door.calls.lock().unwrap().len(),
+        before,
+        "abort reads nothing"
+    );
+    // Import applied the union at once; abort is bookkeeping and removes nothing.
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser, Source::DesktopApp])
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.status", cut(RESTORE_CUT)).await,
+        json!({"step":"aborted"})
+    );
+    let e = refused(&receiver, "agent_data.activate", restore_step()).await;
+    assert_eq!(e["code"], "invalid_state");
+}
+
+#[tokio::test]
+async fn source_cut_id_decodes_on_import_activate_and_abort_only() {
+    let door = Arc::new(FakeDoor::default());
+    let planes = planes(&door);
+    // The restore cut publishes no cerebellum item, so import finds nothing.
+    door.sealed
+        .lock()
+        .unwrap()
+        .insert(RESTORE_CUT.into(), json!([]));
+    // An abort of a cut never seen succeeds whatever it carries.
+    let mut abort = restore_step();
+    abort["cutId"] = json!(ARCHIVE_CUT);
+    assert_eq!(call(&planes, "agent_data.abort", abort).await, json!({}));
+    call(&planes, "agent_data.import", restore_step()).await;
+    call(&planes, "agent_data.activate", restore_step()).await;
+    for method in [
+        "agent_data.status",
+        "agent_data.prepare",
+        "agent_data.export",
+        "agent_data.diverged",
+    ] {
+        let e = refused(&planes, method, restore_step()).await;
+        assert_eq!(e["code"], "invalid_request", "{method}");
+        assert!(e["message"].as_str().unwrap().contains("sourceCutId"));
+    }
+    let mut malformed = restore_step();
+    malformed["sourceCutId"] = json!("BBBB");
+    let e = refused(&planes, "agent_data.import", malformed).await;
+    assert_eq!(e["code"], "invalid_request");
+    let state = planes.agent_data.state.lock().await;
+    for op in ["agent_data.import", "agent_data.activate"] {
+        assert_eq!(
+            state.cuts[RESTORE_CUT].replies[op].request["sourceCutId"],
+            ARCHIVE_CUT
+        );
+    }
+}
+
+#[tokio::test]
+async fn unflagged_agent_archives_no_item_and_restores_nothing() {
+    let door = Arc::new(FakeDoor::default());
+    let writer = planes(&door);
+    let prepared = archive(&writer, &door, &[]).await;
+    assert_eq!(prepared["items"], json!([]));
+    assert!(door.streams.lock().unwrap().is_empty());
+    let fresh = planes(&door);
+    assert_eq!(
+        call(&fresh, "agent_data.import", restore_step()).await,
+        json!({"items":[]})
+    );
+    call(&fresh, "agent_data.activate", restore_step()).await;
+    assert!(fresh.private_content.export_agent(AGENT).is_empty());
+}
+
+/// The crate's own archive and restore samples, with their refs adapted to
+/// cerebellum's agent ref kind, are answered or refused as published.
+#[tokio::test]
+async fn published_archive_and_restore_samples_are_answered() {
+    let requests = pinned_release_vector_file(
+        "requests.json",
+        "a791ae30a9cf2d1957758cef2b507791a491bf3f3873c4bce15cbde4b3a54086",
+    );
+    let sample = |section: &str, name: &str| {
+        let mut sample = requests[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["name"] == name)
+            .unwrap_or_else(|| panic!("no sample {name:?}"))
+            .clone();
+        sample["params"]["refs"] = params()["refs"].clone();
+        sample
+    };
+    let door = Arc::new(FakeDoor::default());
+
+    let archived = sample("requests", "release to an archive file");
+    let writer = planes(&door);
+    let archive_cut = json!({"refs":params()["refs"],"cutId":archived["params"]["cutId"]});
+    call(&writer, "agent_data.prepare", archive_cut.clone()).await;
+    call(&writer, "agent_data.export", archive_cut).await;
+    assert_eq!(
+        call(&writer, "agent_data.release", archived["params"].clone()).await,
+        json!({"enforced":false})
+    );
+    let other = sample(
+        "requests",
+        "release to an archive whose id differs from the cut id",
+    );
+    let e = refused(&writer, "agent_data.release", other["params"].clone()).await;
+    assert_eq!(e["code"], "id_reused");
+
+    let import = sample("requests", "import from an archive file");
+    door.sealed.lock().unwrap().insert(
+        import["params"]["cutId"].as_str().unwrap().into(),
+        json!([]),
+    );
+    let receiver = planes(&door);
+    for name in [
+        "import from an archive file",
+        "activate a restore from an archive file",
+    ] {
+        let step = sample("requests", name);
+        call(
+            &receiver,
+            step["method"].as_str().unwrap(),
+            step["params"].clone(),
+        )
+        .await;
+    }
+    let abort = sample("requests", "abort a restore from an archive file");
+    let aborted = planes(&door);
+    call(&aborted, "agent_data.abort", abort["params"].clone()).await;
+    let e = refused(&receiver, "agent_data.abort", abort["params"].clone()).await;
+    assert_eq!(e["code"], "invalid_state");
+
+    for name in [
+        "uppercase sourceCutId",
+        "sourceCutId on export",
+        "release with both holder and archive",
+        "release with neither holder nor archive",
+        "release with holderBox beside archive",
+        "release with uppercase archive id",
+        "release with short archive id",
+        "release with non-hex archive id",
+    ] {
+        let bad = sample("refused", name);
+        let e = refused(
+            &writer,
+            bad["method"].as_str().unwrap(),
+            bad["params"].clone(),
+        )
+        .await;
+        assert_eq!(e["code"], bad["code"], "{name}");
+    }
+}
