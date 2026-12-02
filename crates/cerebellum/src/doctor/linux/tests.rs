@@ -110,6 +110,25 @@ fn config(launcher: &Path, pin: &str) -> String {
 }
 
 #[test]
+fn an_explicit_browser_without_a_pin_has_no_automatic_fix() {
+    let fixture = Fixture::new(false);
+    let text = serde_json::json!({"browser": {"executable_path": fixture.launcher}});
+    fs::write(&fixture.doctor.config_path, text.to_string()).unwrap();
+
+    let findings = fixture.doctor.check().unwrap();
+    let [finding] = findings.as_slice() else {
+        panic!("expected one finding for the unpinned browser");
+    };
+    assert_eq!(finding.id().as_str(), "browser.expected_identity_required");
+    assert_eq!(finding.severity(), Severity::Error);
+    assert_eq!(
+        finding.summary(),
+        "browser.expected_identity: required when browser.executable_path is set"
+    );
+    assert_eq!(finding.fix().class(), FixClass::None);
+}
+
+#[test]
 fn a_changed_image_is_diagnosed_and_the_fix_changes_only_the_pin() {
     let fixture = Fixture::new(false);
     assert!(fixture.doctor.check().unwrap().is_empty());

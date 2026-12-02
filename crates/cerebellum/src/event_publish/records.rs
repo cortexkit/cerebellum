@@ -144,7 +144,7 @@ impl Records {
         Self::open_at(directory, gauges, crate::wall_clock_ms())
     }
 
-    fn open_at(directory: PathBuf, gauges: &Gauges, now: u64) -> Self {
+    pub(super) fn open_at(directory: PathBuf, gauges: &Gauges, now: u64) -> Self {
         let mut records = Self {
             directory: Some(directory.clone()),
             now_at_start: now,
@@ -339,31 +339,33 @@ impl Records {
         Ok(true)
     }
 
-    pub(super) fn read(
-        &mut self,
-        id: &str,
-        now: u64,
-        gauges: &Gauges,
-    ) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn read(&mut self, id: &str, now: u64, gauges: &Gauges) -> Option<Vec<u8>> {
         // A failed expiry deletion must not hide unrelated, live records.
         if self.expire(now, gauges).is_err() {
             gauges.display_disk_failures.fetch_add(1, Relaxed);
         }
-        let Some(entry) = self.entries.get(id).filter(|entry| entry.deadline() > now) else {
-            return Ok(None);
+        self.entries
+            .get(id)
+            .filter(|entry| entry.deadline() > now)
+            .map(|entry| entry.bytes.clone())
+    }
+
+    pub(super) fn confirm_read(&mut self, id: &str, now: u64) -> io::Result<()> {
+        let Some(entry) = self
+            .entries
+            .get(id)
+            .filter(|entry| entry.confirmed == 0 && entry.deadline() > now)
+        else {
+            return Ok(());
         };
-        if entry.confirmed != 0 {
-            return Ok(Some(entry.bytes.clone()));
-        }
         let confirmed = Entry {
             written: entry.written,
             confirmed: now.max(entry.written).max(1),
             bytes: entry.bytes.clone(),
         };
         self.persist(id, &confirmed)?;
-        let bytes = confirmed.bytes.clone();
         self.track(id.to_owned(), confirmed);
-        Ok(Some(bytes))
+        Ok(())
     }
 }
 

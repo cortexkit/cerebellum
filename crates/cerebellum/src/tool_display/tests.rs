@@ -1761,6 +1761,15 @@ async fn read_request(planes: &Planes, principal: Principal, params: Value) -> F
 }
 
 async fn read_request_body(planes: &Planes, principal: Principal, body: Value) -> Frame {
+    bind_display_reader(planes, principal);
+    let (writer, mut replies) = mpsc::channel(8);
+    handle_route_request(frame(body), &writer, planes)
+        .await
+        .unwrap();
+    replies.recv().await.unwrap()
+}
+
+fn bind_display_reader(planes: &Planes, principal: Principal) {
     let facts = AcceptedBindFacts::from_bind(
         &subc_protocol::BindIdentity::new("test", "reader"),
         Some(principal),
@@ -1771,11 +1780,6 @@ async fn read_request_body(planes: &Planes, principal: Principal, body: Value) -
         },
     );
     planes.routes.insert(7, 1, facts);
-    let (writer, mut replies) = mpsc::channel(8);
-    handle_route_request(frame(body), &writer, planes)
-        .await
-        .unwrap();
-    replies.recv().await.unwrap()
 }
 
 #[tokio::test]
@@ -1869,6 +1873,105 @@ async fn display_read_also_answers_cerebellum_management_envelope() {
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         vector["reply"]
     );
+}
+
+#[tokio::test]
+async fn display_read_with_a_lost_reply_keeps_its_pointer_readable_after_restart() {
+    use crate::event_publish::{tests::Fake, Publisher};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("display-read-lost-reply");
+    let directory = scratch.path().join("display-records");
+    let start = 1_000;
+    let an_hour_later = start + 60 * 60 * 1_000;
+    let reader = || Principal::Reserved {
+        module_id: "reader".into(),
+    };
+    let open = |now| {
+        let events = Arc::new(Publisher::with_display_directory_at(directory.clone(), now));
+        let mut planes = planes();
+        planes.routes = Arc::new(RouteBindings {
+            display: Arc::new(Records::with_events(events.clone())),
+            ..Default::default()
+        });
+        planes.egress_deadlines = Arc::default();
+        planes
+            .egress_deadlines
+            .install_display(planes.routes.display.clone());
+        planes
+            .routes
+            .display
+            .connect(CatalogDouble::new(&["reader"]));
+        bind_display_reader(&planes, reader());
+        (planes, events)
+    };
+    let request = |planes: &Planes, pointer: &Value| {
+        let frame =
+            frame(json!({"name":cortexkit_role_tool_display::DISPLAY_READ,"arguments":pointer}));
+        planes.egress_deadlines.arm(
+            request_id(&frame),
+            tokio::time::Instant::now() + crate::test_support::HANG_GUARD,
+        );
+        frame
+    };
+    let write = DisplayWrite::new(
+        reader(),
+        "lost-reply",
+        DisplayKind::Record,
+        "served-pin",
+        json!({"outcome":"success","plane":"browser","action":"status","durationMs":12,"queuedMs":0})
+            .as_object().unwrap().clone(),
+    );
+    let pointer: Value = {
+        let (planes, events) = open(start);
+        let bus = Arc::new(Fake::default());
+        events.connect(Arc::new(bus.clone()));
+        events.tool_display(&write);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, bus.wrote.notified())
+            .await
+            .expect("the stored record's pointer was not published");
+        let pointer = serde_json::from_slice(&bus.writes.lock().unwrap()[0].bytes).unwrap();
+
+        let (tx, rx) = mpsc::channel(8);
+        handle_route_request(request(&planes, &pointer), &tx, &planes)
+            .await
+            .unwrap();
+        drop(tx);
+        let (sink, client) = tokio::io::duplex(4096);
+        drop(client);
+        assert!(
+            crate::egress::drain_writer(sink, rx, planes.egress_deadlines.clone())
+                .await
+                .is_err()
+        );
+        pointer
+    };
+
+    let (planes, events) = open(an_hour_later);
+    let (tx, rx) = mpsc::channel(8);
+    handle_route_request(request(&planes, &pointer), &tx, &planes)
+        .await
+        .unwrap();
+    drop(tx);
+    let (sink, mut client) = tokio::io::duplex(4096);
+    crate::egress::drain_writer(sink, rx, planes.egress_deadlines.clone())
+        .await
+        .unwrap();
+    let reply = subc_transport::read_frame(&mut client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        serde_json::to_value(&write).unwrap()
+    );
+
+    let id = pointer["record_id"].as_str().unwrap();
+    // A read queued after the flush waits for the disk worker's confirmation.
+    assert!(events.display_read(id).await.unwrap().is_some());
+    drop((planes, events));
+    let (_, expired) = open(an_hour_later + 11 * 60 * 1_000);
+    assert!(expired.display_read(id).await.unwrap().is_none());
 }
 
 #[tokio::test]

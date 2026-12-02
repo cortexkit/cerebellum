@@ -136,7 +136,7 @@ pub(crate) struct Gauges {
     failed: AtomicU64,
     /// `busEventsLastFailureReason`: the reason word of the latest failure.
     last_failure: AtomicU8,
-    /// First and latest failed opens since the last successful open.
+    /// First and latest failed opens in the current run of recent failures.
     failed_open_run: Mutex<Option<FailedOpenRun>>,
     live_connections: health::LiveConnections,
     /// `displayRecordsHeld`: display records the store holds right now.
@@ -167,11 +167,10 @@ impl Gauges {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if result.is_err() {
             let now = Instant::now();
-            run.get_or_insert(FailedOpenRun {
-                first: now,
-                latest: now,
-            })
-            .latest = now;
+            let first = run
+                .filter(|run| now.saturating_duration_since(run.latest) <= BUS_UNREACHABLE_AFTER)
+                .map_or(now, |run| run.first);
+            *run = Some(FailedOpenRun { first, latest: now });
         } else {
             *run = None;
         }
@@ -311,6 +310,16 @@ impl Publisher {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_display_directory_at(directory: PathBuf, now: u64) -> Self {
+        let gauges = Arc::default();
+        let records = records::Records::open_at(directory, &gauges, now);
+        Self::with_store(
+            gauges,
+            DisplayStore::Disk(records::DiskWorker::new(records)),
+        )
+    }
+
     fn new(gauges: Arc<Gauges>) -> Self {
         Self::with_store(gauges, DisplayStore::Memory(Mutex::default()))
     }
@@ -412,13 +421,31 @@ impl Publisher {
             DisplayStore::Memory(records) => {
                 let mut records = records.try_lock().map_err(|_| ())?;
                 let now = records.now();
-                records.read(id, now, &self.gauges).map_err(|_| ())
+                Ok(records.read(id, now, &self.gauges))
             }
             DisplayStore::Disk(records) => {
                 records.start(self.sender.clone(), self.gauges.clone());
                 records.read(id).await
             }
             DisplayStore::Unavailable => Err(()),
+        }
+    }
+
+    pub(crate) fn confirm_display_read(&self, id: String) {
+        let result = match &self.records {
+            DisplayStore::Memory(records) => {
+                records.try_lock().map_err(|_| ()).and_then(|mut records| {
+                    let now = records.now();
+                    records.confirm_read(&id, now).map_err(|_| ())
+                })
+            }
+            DisplayStore::Disk(records) => records.confirm_read(id),
+            DisplayStore::Unavailable => Err(()),
+        };
+        // If the worker cannot accept a confirmation, keep unread retention
+        // rather than blocking the connection writer or losing the record.
+        if result.is_err() {
+            self.gauges.display_disk_failures.fetch_add(1, Relaxed);
         }
     }
 

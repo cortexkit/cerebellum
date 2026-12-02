@@ -19,7 +19,7 @@ use crate::browser_config::{
 use crate::BrowserSurface;
 
 mod session;
-pub(crate) use session::Session;
+pub(crate) use session::{ApplyReport, Session};
 
 const PATH: &str = "/browser/executable_path";
 const IDENTITY: &str = "/browser/expected_identity";

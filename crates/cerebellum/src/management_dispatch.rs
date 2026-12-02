@@ -83,8 +83,7 @@ pub(super) async fn handle_management_request(
     handle_management_request_observed(frame, writer, &facts, planes, None).await
 }
 
-/// Serve one tool-display pull: the caller check and the record lookup live in
-/// `Records::read`; this only frames its answer or refusal.
+/// Serve one tool-display pull and leave confirmation to the connection writer.
 pub(super) async fn send_display_read(
     writer: &mpsc::Sender<Frame>,
     (ver, channel, epoch, corr): (u8, u16, u32, u64),
@@ -98,16 +97,16 @@ pub(super) async fn send_display_read(
         .read(facts.principal.as_ref(), params)
         .await
     {
-        Ok(bytes) => {
-            send_tool_response(
-                writer,
+        Ok((id, bytes)) => {
+            let reply = tool_response_frame(
                 ver,
                 channel,
                 epoch,
                 corr,
                 serde_json::from_slice(&bytes).expect("stored display arguments are JSON"),
-            )
-            .await
+            )?;
+            planes.egress_deadlines.track_display_read(&reply, id);
+            send(writer, reply).await
         }
         Err(error) => tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await,
     }

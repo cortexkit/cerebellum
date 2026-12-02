@@ -29,7 +29,7 @@ pub(crate) struct Fake {
     hang_open: AtomicBool,
     pub(crate) hang_publish: AtomicBool,
     pub(crate) readable: Mutex<Option<std::sync::Weak<Publisher>>>,
-    wrote: tokio::sync::Notify,
+    pub(crate) wrote: tokio::sync::Notify,
     state: Mutex<Option<tokio::sync::watch::Receiver<ConnectionState>>>,
 }
 
@@ -415,6 +415,23 @@ async fn one_failed_open_does_not_degrade_health_after_ten_minutes_idle() {
 
     assert_eq!(
         failed_open_health_at(&gauges, first + Duration::from_secs(600)),
+        (HealthStatus::Ok, None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_open_after_idle_starts_a_new_failure_run() {
+    let gauges = Gauges::default();
+    gauges
+        .record_connect(Err::<(), _>(Failure::Unavailable))
+        .unwrap_err();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    gauges
+        .record_connect(Err::<(), _>(Failure::Unavailable))
+        .unwrap_err();
+
+    assert_eq!(
+        failed_open_health_at(&gauges, Instant::now()),
         (HealthStatus::Ok, None)
     );
 }

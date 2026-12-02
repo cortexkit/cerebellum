@@ -17,8 +17,9 @@ enum Command {
     },
     Read {
         id: String,
-        reply: oneshot::Sender<Result<Option<Vec<u8>>, ()>>,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
+    ConfirmRead(String),
 }
 
 impl DiskWorker {
@@ -58,7 +59,13 @@ impl DiskWorker {
                 reply,
             })
             .map_err(|_| ())?;
-        receiver.await.map_err(|_| ())?
+        receiver.await.map_err(|_| ())
+    }
+
+    pub(in crate::event_publish) fn confirm_read(&self, id: String) -> Result<(), ()> {
+        self.commands
+            .try_send(Command::ConfirmRead(id))
+            .map_err(|_| ())
     }
 }
 
@@ -109,12 +116,15 @@ async fn run(
                 }
                 Some(Command::Read { id, reply }) => {
                     if !reply.is_closed() {
-                        let answer = records.read(&id, now, &metrics).map_err(|_| {
-                            metrics.display_disk_failures.fetch_add(1, Relaxed);
-                        });
-                        let _ = reply.send(answer);
+                        let _ = reply.send(records.read(&id, now, &metrics));
                     }
                     // If a deletion failed, the timer retries it with backoff.
+                    false
+                }
+                Some(Command::ConfirmRead(id)) => {
+                    if records.confirm_read(&id, now).is_err() {
+                        metrics.display_disk_failures.fetch_add(1, Relaxed);
+                    }
                     false
                 }
                 None => records.expire(now, &metrics).is_err_and(|_| {

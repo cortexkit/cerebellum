@@ -13,6 +13,7 @@ use subc_protocol::{
     ErrorBody, Frame, FrameType,
 };
 use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::time::Instant;
 
 use super::{config_apply, config_review, LiveSettings, StartupSettings};
 use crate::scope_watch::{ControlAnswer, ControlRequests};
@@ -26,6 +27,10 @@ const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
 /// than leaving the module on an older view until the daemon hints again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+// The daemon starts this window when it delivers the pending view; on expiry
+// the daemon records a negative acknowledgment (subc-daemon, config_gate/delivery.rs).
+const APPLY_WINDOW: Duration = Duration::from_secs(30);
+const APPLY_REFRESH_DELAYS: [u64; 4] = [1, 2, 4, 8];
 /// How long a startup exchange may wait for its reply. Generous, since a slow
 /// daemon is not refusing, but bounded, so one lost reply cannot leave the
 /// module answering `not_ready` for good.
@@ -42,6 +47,32 @@ pub(crate) struct Session {
     version: u8,
     health: Mutex<SettingsHealth>,
     reviews: Arc<Semaphore>,
+}
+
+struct FetchedView {
+    reply: ConfigGetReply,
+    received_at: Instant,
+}
+
+pub(crate) struct ApplyReport {
+    pub(crate) request: ConfigAppliedRequest,
+    end: Instant,
+    needs_refresh: bool,
+}
+
+impl ApplyReport {
+    fn exchange_time(&self) -> Option<Duration> {
+        let remaining = self.end.saturating_duration_since(Instant::now());
+        (!remaining.is_zero()).then(|| remaining.min(CONTROL_DEADLINE))
+    }
+
+    fn matches_pending(&self, reply: &ConfigGetReply) -> bool {
+        reply.pending.as_ref().is_some_and(|view| {
+            view.generation == self.request.generation
+                && view.attempt == Some(self.request.attempt)
+                && view.project_id == self.request.project_id
+        })
+    }
 }
 
 enum SettingsHealth {
@@ -216,7 +247,7 @@ impl Session {
         &self,
         writer: &mpsc::Sender<Frame>,
         declaration: ConfigDeclareRequest,
-    ) -> (StartupSettings, Option<ConfigAppliedRequest>) {
+    ) -> (StartupSettings, Option<ApplyReport>) {
         // A slow or missing reply is not a refusal: go on to read the view,
         // which says whether the declaration took effect.
         match self
@@ -233,33 +264,42 @@ impl Session {
         // Set after a GET that failed or went unanswered, so the next one is
         // tried without waiting for a hint the daemon may never send.
         let mut retry = None;
+        let mut refreshed = None;
         loop {
-            match self.get(writer, Some(STARTUP_DEADLINE)).await {
-                Ok(reply) => {
+            let fetched = match refreshed.take() {
+                Some(view) => Ok(view),
+                None => self.get(writer, Some(STARTUP_DEADLINE)).await,
+            };
+            match fetched {
+                Ok(FetchedView { reply, received_at }) => {
                     retry = None;
                     self.set_waiting_health(None);
-                    let mut view = reply.pending.or_else(|| reply.active.clone());
-                    while let Some(candidate) = view {
+                    if let Some(candidate) = reply.pending.or_else(|| reply.active.clone()) {
                         let startup = StartupSettings::from_view(&candidate);
                         let report = report(
                             &candidate,
                             startup.as_ref().map(|_| ()).map_err(Clone::clone),
+                            received_at,
                         );
                         if let Ok(startup) = startup {
                             return (startup, report);
                         }
                         if let Some(report) = report {
-                            let _ = self
-                                .call::<serde_json::Value>(writer, &report, Some(CONTROL_DEADLINE))
-                                .await;
+                            let unanswered = self.first_report(writer, report).await;
                             // The first valid view freezes the restart-only settings.
                             // If this replacement was unusable, recover the last approved view.
-                            view = reply
+                            if let Some(startup) = reply
                                 .active
-                                .clone()
-                                .filter(|active| active.status == ConfigStatus::Active);
-                        } else {
-                            break;
+                                .as_ref()
+                                .filter(|active| active.status == ConfigStatus::Active)
+                                .and_then(|active| StartupSettings::from_view(active).ok())
+                            {
+                                return (startup, unanswered);
+                            }
+                            if let Some(report) = unanswered {
+                                refreshed = Some(self.refresh_after_report(writer, &report).await);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -282,7 +322,7 @@ impl Session {
     pub(crate) async fn live(
         &self,
         writer: &mpsc::Sender<Frame>,
-        mut pending_report: Option<ConfigAppliedRequest>,
+        mut pending_report: Option<ApplyReport>,
         apply: impl Fn(LiveSettings),
     ) {
         // Set while a refresh is owed: the hint that asked for it was consumed
@@ -290,18 +330,18 @@ impl Session {
         // for another hint.
         let mut retry = None;
         loop {
-            let mut changed_while_reporting = false;
-            if let Some(report) = pending_report.take() {
-                while matches!(self.call::<serde_json::Value>(writer, &report, Some(CONTROL_DEADLINE)).await, Err(Some(code)) if code == "anchor_pending")
-                {
-                    self.changed.notified().await;
-                    changed_while_reporting = true;
-                }
-            }
-            if !changed_while_reporting {
+            let unanswered = match pending_report.take() {
+                Some(report) if report.needs_refresh => Some(report),
+                Some(report) => self.first_report(writer, report).await,
+                None => None,
+            };
+            let fetched = if let Some(report) = unanswered {
+                Ok(self.refresh_after_report(writer, &report).await)
+            } else {
                 self.changed_or_retry(retry).await;
-            }
-            let reply = match self.get(writer, Some(CONTROL_DEADLINE)).await {
+                self.get(writer, Some(CONTROL_DEADLINE)).await
+            };
+            let FetchedView { reply, received_at } = match fetched {
                 Ok(reply) => reply,
                 // No usable reply (timed out, lost, or malformed): retry. A
                 // refusal is an answer; the daemon hints when that changes.
@@ -318,7 +358,75 @@ impl Session {
             if result.is_ok() {
                 self.mark_applied();
             }
-            pending_report = report(&view, result);
+            pending_report = report(&view, result, received_at);
+        }
+    }
+
+    async fn first_report(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        mut report: ApplyReport,
+    ) -> Option<ApplyReport> {
+        if let Some(wait) = report.exchange_time() {
+            match self
+                .call::<ConfigAppliedReply>(writer, &report.request, Some(wait))
+                .await
+            {
+                Ok(_) => return None,
+                Err(Some(code)) if code != "anchor_pending" => return None,
+                Err(_) => {}
+            }
+        }
+        report.needs_refresh = true;
+        Some(report)
+    }
+
+    async fn refresh_after_report(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        report: &ApplyReport,
+    ) -> FetchedView {
+        for seconds in APPLY_REFRESH_DELAYS {
+            let refresh_at = Instant::now() + Duration::from_secs(seconds);
+            if refresh_at >= report.end {
+                break;
+            }
+            tokio::time::sleep_until(refresh_at).await;
+            let Some(wait) = report.exchange_time() else {
+                break;
+            };
+            if let Ok(view) = self.get(writer, Some(wait)).await {
+                if !report.matches_pending(&view.reply) {
+                    return view;
+                }
+                if let Some(wait) = report.exchange_time() {
+                    // Duplicate/stale outcomes cannot move active pointers
+                    // (subc-protocol, config.rs:429–432). Only a new view says
+                    // whether the attempt settled; the resend receipt does not.
+                    let _ = self
+                        .call::<ConfigAppliedReply>(writer, &report.request, Some(wait))
+                        .await;
+                }
+            }
+        }
+
+        // After the delivery window, follow the daemon's view without ever
+        // turning the expired attempt into a new locally timed report.
+        tokio::time::sleep_until(report.end).await;
+        let mut retry = None;
+        loop {
+            match self.get(writer, Some(CONTROL_DEADLINE)).await {
+                Ok(mut view) => {
+                    if report.matches_pending(&view.reply) {
+                        view.reply.pending = None;
+                    }
+                    return view;
+                }
+                Err(_) => {
+                    retry = Some(next_retry(retry));
+                    self.changed_or_retry(retry).await;
+                }
+            }
         }
     }
 
@@ -326,7 +434,7 @@ impl Session {
         &self,
         writer: &mpsc::Sender<Frame>,
         deadline: Option<Duration>,
-    ) -> Result<ConfigGetReply, Option<String>> {
+    ) -> Result<FetchedView, Option<String>> {
         let reply = self
             .call::<ConfigGetReply>(writer, &ConfigGetRequest::new(), deadline)
             .await?;
@@ -340,7 +448,10 @@ impl Session {
         }) {
             return Err(None);
         }
-        Ok(reply)
+        Ok(FetchedView {
+            reply,
+            received_at: Instant::now(),
+        })
     }
 
     async fn call<T: DeserializeOwned>(
@@ -364,7 +475,11 @@ impl Session {
     }
 }
 
-fn report(view: &ConfigView, result: Result<(), String>) -> Option<ConfigAppliedRequest> {
+fn report(
+    view: &ConfigView,
+    result: Result<(), String>,
+    received_at: Instant,
+) -> Option<ApplyReport> {
     if view.status != ConfigStatus::Pending {
         return None;
     }
@@ -372,12 +487,11 @@ fn report(view: &ConfigView, result: Result<(), String>) -> Option<ConfigApplied
         Ok(()) => (ConfigApplyResult::Ack, vec![]),
         Err(reason) => (ConfigApplyResult::Nack, vec![reason]),
     };
-    Some(ConfigAppliedRequest::new(
-        view.generation,
-        view.attempt?,
-        result,
-        reasons,
-    ))
+    Some(ApplyReport {
+        request: ConfigAppliedRequest::new(view.generation, view.attempt?, result, reasons),
+        end: received_at + APPLY_WINDOW,
+        needs_refresh: false,
+    })
 }
 
 fn is_op(frame: &Frame, expected: &str) -> bool {

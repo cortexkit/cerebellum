@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 
-use subc_protocol::config::{ConfigAppliedRequest, CONFIG_GATE_CAPABILITY};
+use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -19,7 +19,7 @@ pub(super) struct Prepared {
     pub(super) _user_browser_listener: Option<user_browser_bridge::BridgeListener>,
 }
 
-type Preparation = (ModuleConfig, Prepared, Option<ConfigAppliedRequest>);
+type Preparation = (ModuleConfig, Prepared, Option<settings::ApplyReport>);
 
 const REQUIRED_DAEMON_OPS: &[&str] = &[
     "claim.mint",
@@ -198,6 +198,8 @@ pub(super) async fn run(
             connection_control,
         ));
         if let Some(session) = &session {
+            // The daemon binds apply attempts to this connection. Ending the
+            // serve loop drops any unconfirmed report with the settings session.
             tokio::select! {
                 result = serve => result,
                 () = session.live(&writer, report, move |settings| apply_live(&planes, settings)) => unreachable!("settings live loop ends with the connection"),

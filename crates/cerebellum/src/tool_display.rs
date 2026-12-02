@@ -410,7 +410,7 @@ impl Records {
         &self,
         principal: Option<&Principal>,
         params: Value,
-    ) -> Result<Vec<u8>, subc_protocol::ErrorBody> {
+    ) -> Result<(String, Vec<u8>), subc_protocol::ErrorBody> {
         use cortexkit_role_tool_display::{
             DisplayRead, DISPLAY_READ_DENIED, DISPLAY_RECORD_UNKNOWN, NOT_READY,
         };
@@ -426,13 +426,19 @@ impl Records {
         let read: DisplayRead = serde_json::from_value(params)
             .map_err(|_| cortexkit_role_tool_display::InvalidParams::new("record_id").refusal())?;
         read.validate().map_err(|error| error.refusal())?;
-        self.events
+        let bytes = self
+            .events
             .display_read(&read.record_id)
             .await
             .map_err(|_| subc_protocol::ErrorBody::new(NOT_READY, "provider is not ready"))?
             .ok_or_else(|| {
                 subc_protocol::ErrorBody::new(DISPLAY_RECORD_UNKNOWN, "display record is unknown")
-            })
+            })?;
+        Ok((read.record_id, bytes))
+    }
+
+    pub(crate) fn confirm_read(&self, id: String) {
+        self.events.confirm_display_read(id);
     }
 
     pub(crate) fn arm(

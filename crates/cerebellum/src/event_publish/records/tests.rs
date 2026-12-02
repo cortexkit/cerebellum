@@ -28,11 +28,11 @@ fn insert(records: &mut Records, key: &str, gauges: &Gauges) -> (String, bool) {
 }
 
 fn read(records: &mut Records, id: &str, gauges: &Gauges) -> Option<Vec<u8>> {
-    records.read(id, records.now(), gauges).unwrap()
+    records.read(id, records.now(), gauges)
 }
 
 #[tokio::test(start_paused = true)]
-async fn confirmed_display_record_expires_ten_minutes_after_first_read_across_restart() {
+async fn confirmed_display_record_expires_ten_minutes_after_confirmation_across_restart() {
     let scratch = ScratchDir::new("display-confirmed-retention");
     let directory = scratch.path().join("display-records");
     let gauges = Gauges::default();
@@ -44,6 +44,7 @@ async fn confirmed_display_record_expires_ten_minutes_after_first_read_across_re
         read(&mut records, &id, &gauges).is_some(),
         "read after a 15 minute outage"
     );
+    records.confirm_read(&id, records.now()).unwrap();
     let now = records.now();
     drop(records);
     let mut restarted = Records::open_at(directory, &gauges, now);
@@ -97,6 +98,7 @@ async fn disk_count_and_byte_bounds_preserve_protected_records() {
         );
         assert!(!records.path(&b).unwrap().exists());
         assert!(read(&mut records, &a, &gauges).is_some());
+        records.confirm_read(&a, records.now()).unwrap();
         tokio::time::advance(Duration::from_millis(CONFIRMED_MS - 1)).await;
         assert!(
             !insert(&mut records, "b", &gauges).1,

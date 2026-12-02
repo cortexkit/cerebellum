@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use subc_protocol::{Frame, FrameType};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
@@ -18,10 +19,19 @@ pub(crate) fn request_id(frame: &Frame) -> RequestId {
 
 #[derive(Default)]
 pub(crate) struct ConnectionDeadlines {
-    pub(crate) pending:
-        std::sync::Mutex<std::collections::BTreeMap<RequestId, tokio::time::Instant>>,
+    pub(crate) pending: std::sync::Mutex<std::collections::BTreeMap<RequestId, PendingDelivery>>,
     pub(crate) changed: tokio::sync::Notify,
     display: OnceLock<Arc<crate::tool_display::Records>>,
+}
+
+pub(crate) struct PendingDelivery {
+    end: tokio::time::Instant,
+    display_read: Option<DisplayReadReply>,
+}
+
+struct DisplayReadReply {
+    id: String,
+    body_digest: [u8; 32],
 }
 
 impl ConnectionDeadlines {
@@ -35,8 +45,35 @@ impl ConnectionDeadlines {
     }
 
     pub(crate) fn arm(&self, request: RequestId, end: tokio::time::Instant) {
-        self.pending.lock().unwrap().entry(request).or_insert(end);
+        self.pending
+            .lock()
+            .unwrap()
+            .entry(request)
+            .or_insert(PendingDelivery {
+                end,
+                display_read: None,
+            });
         self.changed.notify_waiters();
+    }
+
+    /// Keep the confirmation with the delivery deadline, so losing a route
+    /// also discards unflushed confirmations. Match the body as arbitration
+    /// can replace a reply with a refusal on the same correlation.
+    pub(crate) fn track_display_read(&self, reply: &Frame, id: String) {
+        let body_digest = Sha256::digest(&reply.body).into();
+        if let Some(pending) = self.pending.lock().unwrap().get_mut(&request_id(reply)) {
+            pending.display_read = Some(DisplayReadReply { id, body_digest });
+        }
+    }
+
+    fn prepare_display_read(&self, frame: &Frame) -> Option<String> {
+        if frame.header.ty != FrameType::Response {
+            return None;
+        }
+        let pending = self.pending.lock().unwrap();
+        let read = pending.get(&request_id(frame))?.display_read.as_ref()?;
+        let digest: [u8; 32] = Sha256::digest(&frame.body).into();
+        (digest == read.body_digest).then(|| read.id.clone())
     }
 
     pub(crate) fn delivered(&self, requests: &[RequestId]) {
@@ -65,7 +102,13 @@ impl ConnectionDeadlines {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let end = self.pending.lock().unwrap().values().copied().min();
+            let end = self
+                .pending
+                .lock()
+                .unwrap()
+                .values()
+                .map(|delivery| delivery.end)
+                .min();
             match end {
                 Some(end) => tokio::select! {
                     biased;
@@ -73,7 +116,7 @@ impl ConnectionDeadlines {
                         // A flush ready at the same clock tick must get one
                         // poll before its delivery acknowledgement is checked.
                         tokio::task::yield_now().await;
-                        if self.pending.lock().unwrap().values().any(|end| *end <= tokio::time::Instant::now()) {
+                        if self.pending.lock().unwrap().values().any(|delivery| delivery.end <= tokio::time::Instant::now()) {
                             return;
                         }
                     },
@@ -163,10 +206,12 @@ where
 {
     let mut delivered = Vec::new();
     let mut displays = Vec::new();
+    let mut display_reads = Vec::new();
     if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
         delivered.push(request_id(&frame));
         if let Some(display) = deadlines.display.get() {
             displays.extend(display.prepare(&frame));
+            display_reads.extend(deadlines.prepare_display_read(&frame));
         }
     }
     write_frame(writer, &frame)
@@ -183,6 +228,7 @@ where
             delivered.push(request_id(&frame));
             if let Some(display) = deadlines.display.get() {
                 displays.extend(display.prepare(&frame));
+                display_reads.extend(deadlines.prepare_display_read(&frame));
             }
         }
         write_frame(writer, &frame)
@@ -195,6 +241,9 @@ where
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     deadlines.delivered(&delivered);
     if let Some(records) = deadlines.display.get() {
+        for id in display_reads {
+            records.confirm_read(id);
+        }
         for display in displays {
             records.delivered(display);
         }

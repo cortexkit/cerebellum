@@ -375,6 +375,10 @@ pub trait CallRecordStorage: Send + Sync {
     fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError>;
     /// Replace the file atomically after recording its minimum reader `version`.
     fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError>;
+    /// Durably discard an incomplete append, preserving the complete prefix.
+    fn truncate_tail(&self, complete: &[u8], version: u64) -> Result<(), CallRecordError> {
+        self.replace(complete, version)
+    }
 }
 
 /// The file held in memory. Clones share it, so opening a second
@@ -485,6 +489,19 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
         let mut file = cerebellum_core::private_fs::open_append(&self.path).map_err(failed)?;
         file.write_all(bytes).map_err(failed)?;
         file.sync_data().map_err(failed)
+    }
+
+    fn truncate_tail(&self, complete: &[u8], _version: u64) -> Result<(), CallRecordError> {
+        let failed = |error: std::io::Error| CallRecordError::WriteFailed(error.to_string());
+        let file = cerebellum_core::private_fs::open_lock(&self.path).map_err(failed)?;
+        let len = complete.len() as u64;
+        if file.metadata().map_err(failed)?.len() <= len {
+            return Err(CallRecordError::WriteFailed(
+                "the call journal changed before truncation".to_owned(),
+            ));
+        }
+        file.set_len(len).map_err(failed)?;
+        file.sync_all().map_err(failed)
     }
 
     fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
@@ -865,22 +882,11 @@ fn line(record: &CallRecord) -> Result<Vec<u8>, CallRecordError> {
     Ok(line)
 }
 
-/// Read the file into records, latest line per key winning.
-///
-/// A last line without its newline is a write the crash interrupted. It is
-/// ignored: the record is written before the call acts, so an interrupted
-/// write means the call never went ahead.
-///
-/// Also says which version the file's header names (the current one for an
-/// empty file), so an older file can be rewritten under the current header.
+/// Decode the complete, newline-terminated prefix and read its header version.
 fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordError> {
     let text =
         std::str::from_utf8(bytes).map_err(|error| CallRecordError::Corrupt(error.to_string()))?;
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    // `split` leaves the text after the last newline: empty for a whole file,
-    // a torn record otherwise. Either way it is not a record.
-    lines.pop();
-    let mut lines = lines.into_iter();
+    let mut lines = text.split_terminator('\n');
     let Some(first) = lines.next() else {
         return Ok((ORDINARY_CALL_RECORD_VERSION, Vec::new()));
     };
@@ -960,7 +966,8 @@ impl CallRecords {
     /// If anything changed the file is rewritten at once, so the reconciled
     /// state is what the next start reads too.
     ///
-    /// Files with headers 1 or 2 are left unchanged until a record is written.
+    /// Apart from truncating a torn tail, files with headers 1 or 2 stay
+    /// unchanged until a record is written.
     /// Ordinary writes keep version 2 (migrating v1 as before), which builds
     /// with version 2 readers can still read. Present requires reader 3 and
     /// capture requires reader 4. Saving that minimum reader in the format
@@ -980,8 +987,22 @@ impl CallRecords {
     ) -> Self {
         let loaded = storage.load().and_then(|bytes| match bytes {
             None => Ok(None),
-            Some(bytes) if bytes.is_empty() => Ok(None),
-            Some(bytes) => parse_versioned(&bytes).map(Some),
+            Some(bytes) => {
+                // A torn row can end mid-character. Decode and validate the
+                // complete prefix first so unsupported versions stay untouched.
+                let end = bytes
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map_or(0, |i| i + 1);
+                let complete = &bytes[..end];
+                let (version, records) = parse_versioned(complete)?;
+                if end < bytes.len() {
+                    // The next append must not turn the torn row into a complete
+                    // but invalid one. Do not admit writes if truncation fails.
+                    storage.truncate_tail(complete, version)?;
+                }
+                Ok((end != 0).then_some((version, records)))
+            }
         });
         let (records, existed, file_version) = match loaded {
             Ok(Some((version, records))) => (records, true, version),
@@ -1608,21 +1629,38 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_last_line_is_ignored_and_a_newer_version_is_refused() {
+    fn a_torn_last_line_does_not_corrupt_the_next_admission() {
         let storage = InMemoryCallRecordStorage::new();
-        storage
-            .replace(
-                format!(
-                    "{}{{\"principal\":\"dir",
-                    String::from_utf8(header(2)).unwrap()
-                )
-                .as_bytes(),
-                2,
-            )
-            .unwrap();
-        let records = CallRecords::open(Box::new(storage), 0);
-        assert!(matches!(records.lookup("direct", "k"), Lookup::Unknown));
+        let first = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let ticket = executed(first.begin("direct", "earlier", "c", 1_000));
+        first.settle(
+            ticket,
+            Settlement::from_reply(&reply(json!({"outcome": "delivery_unconfirmed"})), ran()),
+            1_001,
+        );
+        drop(first);
 
+        let complete = storage.contents().unwrap();
+        assert!(complete.starts_with(&header(2)));
+        let mut torn = complete.clone();
+        torn.extend_from_slice(b"{\"principal\":\"dir\xff");
+        storage.replace(&torn, 2).unwrap();
+
+        let reopened = CallRecords::open(Box::new(storage.clone()), 2_000);
+        let _unfinished = executed(reopened.begin("direct", "new", "c", 2_000));
+        drop(reopened);
+
+        let final_open = CallRecords::open(Box::new(storage.clone()), 3_000);
+        assert!(matches!(
+            final_open.lookup("direct", "earlier"),
+            Lookup::Own(_)
+        ));
+        assert!(matches!(final_open.lookup("direct", "new"), Lookup::Own(_)));
+        assert!(storage.contents().unwrap().starts_with(&header(2)));
+    }
+
+    #[test]
+    fn a_newer_call_journal_version_is_refused() {
         let newer = InMemoryCallRecordStorage::new();
         let future_version = CALL_RECORD_VERSION + 1;
         let future_bytes = header(future_version);

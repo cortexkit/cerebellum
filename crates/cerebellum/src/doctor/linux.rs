@@ -10,6 +10,8 @@ use rustix::io::Errno;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::browser_config::{BrowserConfigError, BrowserConfigReason};
+
 mod edit;
 
 const IDENTITY_CHANGED: &str = "browser.identity_changed";
@@ -159,6 +161,22 @@ pub(super) fn identity_finding(
     applied: Option<&AppliedBrowser>,
     trust: ImageTrust,
 ) -> Option<IdentityFinding> {
+    if settings.executable_path.is_some() && settings.expected_identity.is_none() {
+        let error = BrowserConfigError {
+            field: "browser.expected_identity".to_owned(),
+            reason: BrowserConfigReason::ExpectedIdentityRequired,
+        };
+        return Some(IdentityFinding {
+            finding: finding(
+                "browser.expected_identity_required",
+                Severity::Error,
+                &error.to_string(),
+                vec![],
+                Fix::none(false),
+            ),
+            image: None,
+        });
+    }
     let pin = settings
         .expected_identity
         .as_deref()

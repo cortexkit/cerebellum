@@ -258,7 +258,7 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     assert_eq!(startup.health.queue_age_stale_ms, 1234);
     assert!(!startup.agent_cursor);
     assert!(startup.live.approved);
-    let report = report.unwrap();
+    let report = report.unwrap().request;
     assert_eq!(report.generation, 12);
     assert_eq!(report.attempt, 34);
     assert!(report.result.is_ack());
@@ -516,7 +516,7 @@ async fn settings_declare_refusal_waits_for_a_complete_view() {
             approved: true
         }
     );
-    assert!(report.unwrap().result.is_ack());
+    assert!(report.unwrap().request.result.is_ack());
     let mut health = HealthState::new().report();
     session.annotate_health(&mut health);
     assert_eq!(serde_json::to_value(health).unwrap()["status"], "ok");
@@ -611,6 +611,183 @@ async fn settings_live_retries_a_refresh_whose_reply_never_came() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_live_refreshes_before_resending_an_unanswered_apply_report() {
+    let (writer, mut sent) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
+    let driver = session.live(&writer, None, move |settings| {
+        installed.send_replace(settings);
+    });
+    let daemon = async {
+        offer_settings_attempt(&session, &mut sent, 34).await;
+        updates.changed().await.unwrap();
+        assert_eq!(
+            updates.borrow().app_use,
+            cerebellum_core::config::AppUse::Foreground
+        );
+        let lost = next_settings_request(&mut sent, "config.applied").await;
+        let original = body(&lost);
+        assert_eq!(original["generation"], 12);
+        assert_eq!(original["attempt"], 34);
+        assert_eq!(original["result"], "ack");
+
+        let refresh = next_settings_request(&mut sent, "config.get").await;
+        answer_settings(&session, &refresh, settings_view(Some(34)));
+        let resent = next_settings_request(&mut sent, "config.applied").await;
+        assert_ne!(resent.header.corr, lost.header.corr);
+        assert_eq!(body(&resent), original);
+        assert!(
+            !updates.has_changed().unwrap(),
+            "do not apply the same attempt twice"
+        );
+        answer_settings(&session, &resent, json!({"op":"config.applied"}));
+        let refresh = next_settings_request(&mut sent, "config.get").await;
+        answer_settings(&session, &refresh, settings_view(None));
+        updates.changed().await.unwrap();
+        assert!(sent.try_recv().is_err(), "an active view needs no report");
+    };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::select! { () = daemon => {}, () = driver => panic!("live watcher exited") }
+    })
+    .await
+    .expect("an unanswered report must prompt a fresh view without a hint");
+}
+
+fn settings_view(attempt: Option<u64>) -> Value {
+    let status = if attempt.is_some() {
+        ConfigStatus::Pending
+    } else {
+        ConfigStatus::Active
+    };
+    let mut view = ConfigView::new(
+        12,
+        json!({"computer_use":{"app_use":"foreground"}}),
+        Default::default(),
+        vec![],
+        status,
+    );
+    view.attempt = attempt;
+    let reply = if attempt.is_some() {
+        ConfigGetReply::new(None, Some(view))
+    } else {
+        ConfigGetReply::new(Some(view), None)
+    };
+    serde_json::to_value(reply).unwrap()
+}
+
+fn answer_settings(session: &Session, request: &Frame, value: Value) {
+    assert!(session.take(&frame(
+        FrameType::Response,
+        0,
+        0,
+        request.header.corr,
+        value
+    )));
+}
+
+async fn next_settings_request(sent: &mut mpsc::Receiver<Frame>, op: &str) -> Frame {
+    let request = sent.recv().await.unwrap();
+    assert_eq!(body(&request)["op"], op);
+    request
+}
+
+async fn offer_settings_attempt(session: &Session, sent: &mut mpsc::Receiver<Frame>, attempt: u64) {
+    assert!(session.take(&frame(
+        FrameType::Push,
+        0,
+        0,
+        0,
+        json!({"op":"config.changed","generation":12,"fields":["/computer_use/app_use"]})
+    )));
+    let get = next_settings_request(sent, "config.get").await;
+    answer_settings(session, &get, settings_view(Some(attempt)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_live_does_not_resend_when_the_unanswered_ack_had_landed() {
+    let (writer, mut sent) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
+    let driver = session.live(&writer, None, move |settings| {
+        installed.send_replace(settings);
+    });
+    let daemon = async {
+        offer_settings_attempt(&session, &mut sent, 34).await;
+        updates.changed().await.unwrap();
+        next_settings_request(&mut sent, "config.applied").await;
+        let refresh = next_settings_request(&mut sent, "config.get").await;
+        answer_settings(&session, &refresh, settings_view(None));
+        updates.changed().await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            sent.try_recv().is_err(),
+            "do not resend after the view is active"
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::select! { () = daemon => {}, () = driver => panic!("live watcher exited") }
+    })
+    .await
+    .expect("the refresh must discover that the ACK landed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_live_stops_resending_after_the_delivery_window() {
+    let (writer, mut sent) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    let driver = session.live(&writer, None, |_| {});
+    let daemon = async {
+        offer_settings_attempt(&session, &mut sent, 34).await;
+        let first = next_settings_request(&mut sent, "config.applied").await;
+        let start = tokio::time::Instant::now();
+        for earliest in [6, 8, 12, 20] {
+            let refresh = next_settings_request(&mut sent, "config.get").await;
+            assert!(start.elapsed() >= Duration::from_secs(earliest));
+            assert!(start.elapsed() < Duration::from_secs(30));
+            answer_settings(&session, &refresh, settings_view(Some(34)));
+            let resent = next_settings_request(&mut sent, "config.applied").await;
+            assert_eq!(body(&resent), body(&first));
+            answer_settings(&session, &resent, json!({"op":"config.applied"}));
+        }
+        let refresh = next_settings_request(&mut sent, "config.get").await;
+        assert!(start.elapsed() >= Duration::from_secs(30));
+        answer_settings(&session, &refresh, settings_view(Some(35)));
+        let report = next_settings_request(&mut sent, "config.applied").await;
+        assert_eq!(body(&report)["attempt"], 35);
+        answer_settings(&session, &report, json!({"op":"config.applied"}));
+    };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::select! { () = daemon => {}, () = driver => panic!("live watcher exited") }
+    })
+    .await
+    .expect("the expired delivery must give way to the new attempt");
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_live_drops_an_unanswered_report_on_reconnect() {
+    for (attempt, disconnect) in [(34, true), (35, false)] {
+        let (writer, mut sent) = mpsc::channel(8);
+        let session = Session::new(PROTOCOL_VERSION);
+        let driver = session.live(&writer, None, |_| {});
+        let daemon = async {
+            offer_settings_attempt(&session, &mut sent, attempt).await;
+            let report = next_settings_request(&mut sent, "config.applied").await;
+            assert_eq!(body(&report)["attempt"], attempt);
+            if disconnect {
+                next_settings_request(&mut sent, "config.get").await;
+            } else {
+                answer_settings(&session, &report, json!({"op":"config.applied"}));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! { () = daemon => {}, () = driver => panic!("live watcher exited") }
+        })
+        .await
+        .expect("each session owns only its own pending report");
+    }
 }
 
 #[tokio::test]
