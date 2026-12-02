@@ -90,6 +90,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.verify.outputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate release inputs and select the matrix before any target builds
@@ -103,9 +104,10 @@ jobs:
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            rehearsal_revision="release-rehearsal/v1@$(git rev-parse --verify HEAD)"
             case "$REHEARSAL" in
-              linux) CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION=release-rehearsal ;;
-              windows) CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION=release-rehearsal ;;
+              linux) CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION="$rehearsal_revision" ;;
+              windows) CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION="$rehearsal_revision" ;;
               unbound) ;;
               *) echo '::error::Unknown release rehearsal'; exit 1 ;;
             esac
@@ -213,6 +215,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.verify.outputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
         env:
           # The release scripts need LF line endings under Git Bash on Windows.

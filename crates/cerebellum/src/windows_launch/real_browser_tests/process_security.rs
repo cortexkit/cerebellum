@@ -90,6 +90,7 @@ struct TargetAccess {
     description: Option<String>,
     start_address: Option<usize>,
     start_module: Option<String>,
+    starts_in_production_image: bool,
     opens: Vec<(String, String)>,
 }
 
@@ -269,12 +270,28 @@ fn windows_browser_real_production_entry_restricts_dup_handle() {
     })
     .unwrap();
     report_targets(&readings.targets);
-    report_post_close_threads(
-        &readings
-            .post_close_threads
-            .expect("required post-close thread snapshot"),
-    );
-    assert_production_thread_access(&readings.targets);
+    let post_close = readings
+        .post_close_threads
+        .expect("required post-close thread snapshot");
+    report_post_close_threads(&post_close);
+    // The fixture withholds the HELLO reply while the entry thread and Tokio
+    // workers are already live but the browser service hasn't started yet.
+    for description in ["main", "tokio-rt-worker"] {
+        assert!(
+            readings
+                .targets
+                .iter()
+                .any(|target| target.description.as_deref() == Some(description)),
+            "no cerebellum {description} thread in the production HELLO snapshot"
+        );
+    }
+    for (phase, threads) in [
+        ("HELLO", readings.targets.as_slice()),
+        ("after close", &post_close),
+    ] {
+        let failures = production_thread_access_failures(threads);
+        assert!(failures.is_empty(), "{phase}: {}", failures.join("; "));
+    }
 }
 
 #[cfg(test)]
@@ -284,7 +301,7 @@ fn report_post_close_threads(threads: &[TargetAccess]) {
         .filter(|thread| any_right_opened(&thread.opens))
         .count();
     eprintln!(
-        "same-user cerebellum after Chrome close (advisory): {open} of {} threads opened for at least one of the four rights",
+        "same-user cerebellum after Chrome close: {open} of {} threads opened for at least one of the four rights (threads outside the covered set are advisory)",
         threads.len()
     );
     for row in threads.iter().filter(|row| {
@@ -303,39 +320,76 @@ fn any_right_opened(opens: &[(String, String)]) -> bool {
     opens.iter().any(|(_, reading)| reading == "opened")
 }
 
-fn assert_production_thread_access(targets: &[TargetAccess]) {
-    // At HELLO only the module entry thread and its Tokio pool have started;
-    // the fixture withholds the reply that lets the browser service start.
-    for description in ["main", "tokio-rt-worker"] {
-        assert!(
-            targets
-                .iter()
-                .any(|target| target.description.as_deref() == Some(description)),
-            "no cerebellum {description} thread in the production snapshot"
-        );
-    }
-    let failures: Vec<_> = targets
+fn is_named_production_thread(description: Option<&str>) -> bool {
+    matches!(description, Some("main" | "tokio-rt-worker"))
+}
+
+fn production_thread_access_failures(targets: &[TargetAccess]) -> Vec<String> {
+    targets
         .iter()
         .filter(|target| {
-            matches!(
-                target.description.as_deref(),
-                Some("main" | "tokio-rt-worker")
-            )
+            is_named_production_thread(target.description.as_deref())
+                || target.starts_in_production_image
         })
         .flat_map(|target| {
-            target
-                .opens
-                .iter()
-                .filter(|(_, reading)| reading != "AccessDenied")
-                .map(move |(name, reading)| {
-                    format!(
-                        "OpenThread({}, {name}) for {:?}: expected access denied, got {reading}",
-                        target.id, target.description
-                    )
-                })
+            target.opens.iter().filter_map(move |(name, reading)| {
+                let failure = match reading.as_str() {
+                    "AccessDenied" => return None,
+                    "opened" => "unexpectedly granted access".into(),
+                    error => format!("access observation failed: {error}"),
+                };
+                Some(format!(
+                    "OpenThread({}, {name}) for {:?} in {:?}: {failure}",
+                    target.id, target.description, target.start_module
+                ))
+            })
         })
-        .collect();
-    assert!(failures.is_empty(), "{}", failures.join("; "));
+        .collect()
+}
+
+#[test]
+fn post_close_requires_denials_for_named_and_production_image_threads() {
+    let binary = Path::new(r"\\?\C:\fixture\ck-cerebellum.exe");
+    let threads = [
+        (1, Some("main"), None, "AccessDenied"),
+        (
+            2,
+            Some("tokio-rt-worker"),
+            Some(r"C:\Windows\System32\ntdll.dll"),
+            "The parameter is incorrect. (os error 87)",
+        ),
+        (3, None, Some(r"c:\fixture\CK-CEREBELLUM.EXE"), "opened"),
+        (4, None, Some(r"C:\another\ck-cerebellum.exe"), "opened"),
+    ]
+    .map(|(id, description, image, write_dac)| TargetAccess {
+        object: "cerebellum OpenThread".into(),
+        id,
+        description: description.map(str::to_owned),
+        start_address: None,
+        start_module: image.map(str::to_owned),
+        starts_in_production_image: image.is_some_and(|image| same_production_image(image, binary)),
+        opens: THREAD_PROBE_RIGHTS
+            .into_iter()
+            .map(|(name, _)| {
+                (
+                    name.into(),
+                    if name == "WRITE_DAC" {
+                        write_dac
+                    } else {
+                        "AccessDenied"
+                    }
+                    .into(),
+                )
+            })
+            .collect(),
+    });
+    let failures = production_thread_access_failures(&threads);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(failures[0].starts_with("OpenThread(2, WRITE_DAC)"));
+    assert!(failures[0]
+        .ends_with("access observation failed: The parameter is incorrect. (os error 87)"));
+    assert!(failures[1].starts_with("OpenThread(3, WRITE_DAC)"));
+    assert!(failures[1].ends_with("unexpectedly granted access"));
 }
 
 fn run_medium_helper(request: Request) -> ProbeReply {
@@ -455,6 +509,7 @@ fn check_process_access(pid: u32, object: &str) -> Result<TargetAccess, String> 
             description: None,
             start_address: None,
             start_module: None,
+            starts_in_production_image: false,
             opens,
         })
     } else {
@@ -516,21 +571,26 @@ fn check_threads(
             }
             opens.push((name.into(), reading));
         }
-        let (description, start_address) = if after_close && any_right_opened(&opens) {
+        let description = query
+            .ok()
+            .and_then(|handle| thread_description(&handle).ok());
+        // All-denied rows already meet the invariant. For a different result,
+        // resolve an unnamed thread's start image before treating it as advisory.
+        let (description, start_address) = if after_close
+            && !is_named_production_thread(description.as_deref())
+            && opens.iter().any(|(_, reading)| reading != "AccessDenied")
+        {
             let query = open_thread_with_access(tid, THREAD_QUERY_INFORMATION)
-                .map_err(|error| format!("OpenThread({tid}, THREAD_QUERY_INFORMATION): {error}"))?;
+                .map_err(|error| {
+                    format!("OpenThread({tid}, THREAD_QUERY_INFORMATION) failed while locating a thread with readings {opens:?}: {error}")
+                })?;
             let start = thread_start_address(&query, pid)
                 .map_err(|error| format!("start address of thread {tid}: {error}"))?;
             let description = thread_description(&query)
                 .map_err(|error| format!("description of thread {tid}: {error}"))?;
             (Some(description), Some(start))
         } else {
-            (
-                query
-                    .ok()
-                    .and_then(|handle| thread_description(&handle).ok()),
-                None,
-            )
+            (description, None)
         };
         rows.push(TargetAccess {
             object: object.into(),
@@ -538,6 +598,7 @@ fn check_threads(
             description,
             start_address,
             start_module: None,
+            starts_in_production_image: false,
             opens,
         });
     }
@@ -596,6 +657,7 @@ fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<Prob
     };
     connection_file::write_atomic(&connection_path, &connection).map_err(io::Error::other)?;
     let binary = stage_production_binary(exe)?;
+    let production_image = fs::canonicalize(&binary)?;
     let stderr = home.join("module-stderr.txt");
     let mut command = Command::new(&binary);
     command
@@ -657,16 +719,19 @@ fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<Prob
     let mut threads = sibling_probe(home.join("sibling-after-close"), module.0.id(), true)
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?
         .targets;
-    let opened: Vec<_> = threads
+    let located: Vec<_> = threads
         .iter_mut()
         .filter_map(|row| row.start_address.take().map(|address| (address, row)))
         .collect();
-    let addresses: Vec<_> = opened.iter().map(|(address, _)| *address).collect();
+    let addresses: Vec<_> = located.iter().map(|(address, _)| *address).collect();
     // The sibling still probes fresh opens without this handle. Resolve the
     // addresses here on the handle we already owned before the module hardened.
     let images = thread_start_modules(module.0.as_handle(), &addresses)
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
-    for ((_, row), image) in opened.into_iter().zip(images) {
+    for ((_, row), image) in located.into_iter().zip(images) {
+        row.starts_in_production_image = image
+            .as_deref()
+            .is_some_and(|image| same_production_image(image, &production_image));
         row.start_module = image;
     }
     readings.post_close_threads = Some(threads);
@@ -679,6 +744,15 @@ fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<Prob
     }
     drop(registration);
     Ok(readings)
+}
+
+fn same_production_image(image: &str, binary: &Path) -> bool {
+    // PSAPI can return a DOS path where canonicalize used the extended prefix.
+    let binary = binary.to_string_lossy();
+    image
+        .strip_prefix(r"\\?\")
+        .unwrap_or(image)
+        .eq_ignore_ascii_case(binary.strip_prefix(r"\\?\").unwrap_or(&binary))
 }
 
 fn sibling_probe(sibling_home: PathBuf, pid: u32, threads_only: bool) -> io::Result<ProbeReadings> {

@@ -27,9 +27,9 @@ cd "$(dirname "$0")/.."
 
 # The capture surface reviewed at source by the reviewer who owns that gate:
 # entry points, refusal-path mutations, and a real-capture run record. The
-# revision names the commit reviewed, so it cannot be carried forward silently
-# onto later code -- a subsequent change to the capture surface needs a new
-# review and a new revision.
+# revision names the commit reviewed. The ancestry check does not attest to
+# changes made after that review; a change to the capture surface needs a new
+# review and revision.
 export CEREBELLUM_CAPTURE_REVIEW_REVISION="cerebellum-capture-review/v1@cb1f669"
 
 # The semantic click path, reviewed at c8e7d2f and amended at 928cf90. It
@@ -361,12 +361,50 @@ if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-
   exit 1
 fi
 
-linux_review=${CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION:-}
-windows_review=${CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION:-}
-if [[ $linux_review == ci-unreviewed || $windows_review == ci-unreviewed ]]; then
-  echo 'error: ci-unreviewed is forbidden in a release build.' >&2
+worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
+if [[ -n $worktree_status ]]; then
+  echo 'error: release builds require a clean Git worktree.' >&2
   exit 1
 fi
+build_commit=$(git rev-parse --verify HEAD)
+
+for name in "${ATTESTATIONS[@]}"; do
+  [[ $name == *_REVIEW_REVISION ]] || continue
+  value=${!name:-}
+  [[ -n $value ]] || continue
+  # Only these exact name/value pairs are exempt from the ancestry check:
+  # minted before the 26 Nov 2026 history rewrite; the sha names pre-rewrite or rebased review commits.
+  case "$name=$value" in
+    'CEREBELLUM_CAPTURE_REVIEW_REVISION=cerebellum-capture-review/v1@cb1f669' | \
+    'CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION=semantic-actuation-review/v2@928cf90' | \
+    'CEREBELLUM_WINDOWS_ACTUATION_REVIEW_REVISION=windows-actuation-review/v1@9b59170' | \
+    'CEREBELLUM_INPUT_REVIEW_REVISION=synthetic-input-review/v1@a39a2373' | \
+    'CEREBELLUM_GLOBAL_DISPATCH_REVIEW_REVISION=global-dispatch/v1@5a89716c' | \
+    'CEREBELLUM_APP_STATE_REVIEW_REVISION=app-state-review/v1@b3f42392' | \
+    'CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION=element-addressed-review/v1@b3f42392' | \
+    'CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION=takeover-dispatch-review/v2@454cef4b' | \
+    'CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION=private-input-route-review/v1@b3f42392' | \
+    'CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION=app-use-fronting-review/v2@c4310e1a' | \
+    'CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION=takeover-pointer-fronting-review/v2@c1b894e8')
+      continue ;;
+  esac
+  if [[ ! $value =~ ^[^@]+@([0-9a-f]{4,64})$ ]]; then
+    printf 'error: %s (%q) must end in @<commit sha>.\n' "$name" "$value" >&2
+    exit 1
+  fi
+  sha=${BASH_REMATCH[1]}
+  if ! reviewed_commit=$(git rev-parse --verify --quiet "$sha^{commit}") || [[ $reviewed_commit != "$sha"* ]]; then
+    printf 'error: %s (%q) names an unknown or ambiguous commit sha.\n' "$name" "$value" >&2
+    exit 1
+  fi
+  if ! git merge-base --is-ancestor "$reviewed_commit" "$build_commit"; then
+    printf 'error: %s (%q) does not name an ancestor of build commit %s.\n' "$name" "$value" "$build_commit" >&2
+    exit 1
+  fi
+done
+
+linux_review=${CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION:-}
+windows_review=${CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION:-}
 
 # The verifier checks the decoded Ed25519 key, including the test-key ban.
 # Refuse Cargo path dependencies outside this checkout before compiling the tool.

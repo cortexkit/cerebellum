@@ -250,28 +250,51 @@ jobs:
           curl --fail --location --retry 3 -o "$chrome_deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
           sudo apt-get install -y "$chrome_deb"
-          # Ubuntu's chromium-browser package installs the Chromium snap, which
-          # downloads from the Snap Store at install time. Only the snap-refusal
-          # test needs it. A failure whose output names the Snap Store skips
-          # that one test, loudly; any other failure (package scripts, apt,
-          # dpkg, the runner) fails the job.
+          # Skip only the snap-refusal test, and only if all three failed installs
+          # show snapd network errors downloading chromium/core* snaps, fetching
+          # their assertions, or refreshing a Chromium prerequisite via the Snap
+          # Store API. Apt and dpkg may report the Chromium wrapper's failure but
+          # no other error; apply the same check to a failed dpkg recovery.
+          classifier=scripts/lib/snap-store-failure.py
+          python3 "$classifier" --self-test
           snap_chrome=/snap/chromium/current/usr/lib/chromium-browser/chrome
           install_log="$RUNNER_TEMP/chromium-browser-install.log"
+          configure_log="$RUNNER_TEMP/chromium-browser-configure.log"
+          snap_chromium_ready() {
+            local path status
+            path=$(realpath -e -- "$snap_chrome") && [[ $path == /snap/chromium/* && -x $path ]] &&
+              status=$(dpkg-query --show --showformat='${Status}' chromium-browser 2>/dev/null) &&
+              [[ $status == 'install ok installed' ]]
+          }
           for attempt in 1 2 3; do
-            if sudo apt-get install -y chromium-browser 2>&1 | tee "$install_log"; then
+            if sudo env LC_ALL=C apt-get -o Dpkg::Use-Pty=0 install -y chromium-browser 2>&1 | tee "$install_log"; then
+              if ! snap_chromium_ready; then
+                echo 'chromium-browser install succeeded but the snap fixture is not usable.' >&2
+                exit 1
+              fi
               break
+            else
+              pipe_status=("${PIPESTATUS[@]}")
+              if [[ ${pipe_status[1]} != 0 ]] || ! python3 "$classifier" "$install_log"; then
+                echo 'chromium-browser install failed without a conclusive Snap Store network error.' >&2
+                exit 1
+              fi
             fi
-            sudo dpkg --configure -a || true
-            if [ -x "$snap_chrome" ]; then
+            if sudo env LC_ALL=C dpkg --configure -a 2>&1 | tee "$configure_log"; then
+              :
+            else
+              pipe_status=("${PIPESTATUS[@]}")
+              if [[ ${pipe_status[1]} != 0 ]] || ! python3 "$classifier" "$configure_log"; then
+                echo 'dpkg recovery failed without a conclusive Snap Store network error.' >&2
+                exit 1
+              fi
+            fi
+            if snap_chromium_ready; then
               echo "Chromium snap is usable after dpkg --configure -a (attempt $attempt)."
               break
             fi
-            if ! grep -q 'api\.snapcraft\.io' "$install_log"; then
-              echo 'chromium-browser install failed for a reason other than the Snap Store:' >&2
-              exit 1
-            fi
             if [ "$attempt" = 3 ]; then
-              echo '::warning title=NOT VERIFIED::Snap Chromium refusal not tested: the Snap Store (api.snapcraft.io) failed all 3 install attempts.'
+              echo '::warning title=NOT VERIFIED::Snap Chromium refusal not tested: Snap Store network errors blocked all 3 install attempts.'
               echo 'CK_SNAP_CHROMIUM_UNAVAILABLE=1' >> "$GITHUB_ENV"
             fi
           done
