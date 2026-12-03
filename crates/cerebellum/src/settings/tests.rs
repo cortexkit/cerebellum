@@ -341,38 +341,35 @@ fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discov
 
 /// The public module page documents every setting under its own heading, so a
 /// setting added to the schema can't ship without one. A heading is the key
-/// path in a code span, `### `/group/key``; array indexes are left out, so a
-/// key under `/a/0/b` is documented as `/a/b`.
+/// path in a code span, `### `/group/key``, inside the `## Settings` section;
+/// array indexes and map keys are left out, so a key under `/a/0/b` is
+/// documented as `/a/b`. Containers may have headings but don't need them.
 #[test]
 fn every_declared_setting_has_a_heading_in_the_module_page() {
-    fn leaves(schema: &Value, pointer: &str, out: &mut Vec<String>) {
-        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for (key, child) in properties {
-                leaves(child, &format!("{pointer}/{key}"), out);
-            }
-        } else if let Some(items) = schema.get("items") {
-            leaves(items, pointer, out);
-        } else {
-            out.push(pointer.to_owned());
-        }
-    }
     let page = include_str!("../../../../docs/module/cerebellum.md");
-    let headings: Vec<&str> = page
-        .lines()
-        .filter_map(|line| line.strip_prefix("### `")?.strip_suffix('`'))
-        .collect();
-    let mut declared = Vec::new();
-    leaves(&schema_declaration(), "", &mut declared);
+    // The page documents every platform. The publisher setting exists only in
+    // Windows builds with the agent-browser review key bound, so other builds
+    // report its heading as unknown. Filter exactly it, after proving it is
+    // still on the page so the filter can't go stale if the page drops it.
+    const WINDOWS_ONLY_KEY: &str = "/browser/expected_identity/windows_publisher";
     assert!(
-        declared.len() >= 11,
-        "the schema walk found too few settings: {declared:?}"
+        page.contains(&format!("### `{WINDOWS_ONLY_KEY}`")),
+        "docs/module/cerebellum.md lost its Windows-only heading; update the filter"
     );
-    let missing: Vec<&String> = declared
-        .iter()
-        .filter(|leaf| !headings.contains(&leaf.as_str()))
+    let coverage = subc_config::settings_coverage(&schema_declaration(), page)
+        .expect("the settings schema root is an object");
+    assert!(
+        coverage.missing.is_empty(),
+        "docs/module/cerebellum.md has no `### `<key>`` heading for {:?}",
+        coverage.missing
+    );
+    let unknown: Vec<String> = coverage
+        .unknown
+        .into_iter()
+        .filter(|heading| heading != WINDOWS_ONLY_KEY)
         .collect();
     assert!(
-        missing.is_empty(),
-        "docs/module/cerebellum.md has no `### `<key>`` heading for {missing:?}"
+        unknown.is_empty(),
+        "docs/module/cerebellum.md has a `### `<key>`` heading for no setting: {unknown:?}"
     );
 }
