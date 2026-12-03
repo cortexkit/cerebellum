@@ -26,7 +26,7 @@ subc-protocol = "=0.39.0"
 subc-transport = "=0.19.0"
 subc-os = { version = "=0.1.61", features = ["tokio"] }
 # Test-only in-process daemon and client control types.
-subc-control = "=0.47.0"
+subc-control = "=0.47.1"
 subc-daemon = "=0.56.2"
 subc-jsonc = "=0.1.5"
 cortexkit-store-types = "=0.2.3"
