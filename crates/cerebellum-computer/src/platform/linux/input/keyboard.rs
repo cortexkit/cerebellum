@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use cerebellum_linux::x11::{KeyboardMap, KeyboardState};
+use cerebellum_linux::x11::{KeyLevel, KeyboardMap, KeyboardState};
+use xkeysym::Keysym;
 
 use crate::platform::blocked_chord::{
     linux_blocked_chord, LinuxChordInput, LinuxFloorKeysym, LinuxResolvedKey,
@@ -175,8 +176,23 @@ impl Plan {
     }
 }
 
-struct Planner<'a> {
-    map: &'a KeyboardMap,
+trait PlanMap {
+    fn codes(&self) -> impl Iterator<Item = u8> + '_;
+    fn level(&self, code: u8, group: u8, modifiers: u8) -> Option<KeyLevel>;
+}
+
+impl PlanMap for KeyboardMap {
+    fn codes(&self) -> impl Iterator<Item = u8> + '_ {
+        KeyboardMap::codes(self)
+    }
+
+    fn level(&self, code: u8, group: u8, modifiers: u8) -> Option<KeyLevel> {
+        KeyboardMap::level(self, code, group, modifiers)
+    }
+}
+
+struct Planner<'a, M> {
+    map: &'a M,
     start: KeyboardState,
     pressed: [u8; 32],
     shortcuts: &'a Shortcuts,
@@ -186,13 +202,12 @@ pub fn is_down(pressed: &[u8; 32], code: u8) -> bool {
     pressed[usize::from(code / 8)] & (1 << (code % 8)) != 0
 }
 
-impl Planner<'_> {
+impl<M: PlanMap> Planner<'_, M> {
     fn text(&self, ch: char) -> Result<Vec<Step>, Refusal> {
-        let wanted = match ch {
-            '\n' | '\r' => 0xff0d,
-            '\t' => 0xff09,
-            ch if ch as u32 <= 0xff => ch as u32,
-            ch => 0x0100_0000 | ch as u32,
+        let matches_text = |sym| match ch {
+            '\n' | '\r' => sym == 0xff0d,
+            '\t' => sym == 0xff09,
+            ch => !ch.is_control() && Keysym::new(sym).key_char() == Some(ch),
         };
         let level3 = self
             .map
@@ -215,7 +230,7 @@ impl Planner<'_> {
             let effective = self.start.effective | unit.held;
             let Some((code, sym)) = self.map.codes().find_map(|code| {
                 let resolved = self.map.level(code, self.start.group, effective)?;
-                (resolved.keysym == wanted && !is_down(&self.pressed, code))
+                (matches_text(resolved.keysym) && !is_down(&self.pressed, code))
                     .then_some((code, resolved))
             }) else {
                 continue;
@@ -529,6 +544,84 @@ fn keysym(key: SyntheticKey) -> u32 {
                     .iter()
                     .position(|k| *k == key)
                     .expect("listed function key") as u32
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SingleKey(u32);
+
+    impl PlanMap for SingleKey {
+        fn codes(&self) -> impl Iterator<Item = u8> + '_ {
+            [42].into_iter()
+        }
+
+        fn level(&self, code: u8, group: u8, modifiers: u8) -> Option<KeyLevel> {
+            (code == 42 && group == 0 && modifiers == 0).then_some(KeyLevel {
+                keysym: self.0,
+                sets_modifiers: Some(0),
+                clears_locks: false,
+            })
+        }
+    }
+
+    fn plan_char(keysym: u32, ch: char) -> Result<Vec<(u8, bool, u8)>, Refusal> {
+        Planner {
+            map: &SingleKey(keysym),
+            start: KeyboardState {
+                group: 0,
+                locked_group: 0,
+                base_group: 0,
+                latched_group: 0,
+                effective: 0,
+                base: 0,
+                latched: 0,
+                locked: 0,
+            },
+            pressed: [0; 32],
+            shortcuts: &Shortcuts::with_no_bindings(),
+        }
+        .text(ch)
+        .map(|steps| {
+            steps
+                .into_iter()
+                .map(|s| (s.code, s.down, s.own_mods))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn typing_plan_accepts_legacy_and_unicode_keysyms() {
+        for (ch, legacy, unicode) in [('€', 0x20ac, 0x0100_20ac), ('Ł', 0x01a3, 0x0100_0141)] {
+            for keysym in [unicode, legacy] {
+                assert_eq!(
+                    plan_char(keysym, ch).unwrap(),
+                    [(42, true, 0), (42, false, 0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typing_plan_refuses_a_character_not_in_the_map() {
+        assert_eq!(plan_char(0x20ac, '雪'), Err(Refusal::Reason(UNTYPABLE)));
+    }
+
+    #[test]
+    fn typing_plan_requires_explicit_return_and_tab_keysyms() {
+        for (ch, keysym, keypad) in [
+            ('\n', 0xff0d, 0xff8d),
+            ('\r', 0xff0d, 0xff8d),
+            ('\t', 0xff09, 0xff89),
+        ] {
+            assert_eq!(
+                plan_char(keysym, ch).unwrap(),
+                [(42, true, 0), (42, false, 0)]
+            );
+            assert_eq!(plan_char(keypad, ch), Err(Refusal::Reason(UNTYPABLE)));
         }
     }
 }

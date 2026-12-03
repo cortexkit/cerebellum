@@ -632,6 +632,11 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
         reader.prove(aliased.0.id()).unwrap().subject,
         "dpkg:coreutils-fixture"
     );
+    write_status("hold ok installed");
+    assert_eq!(
+        reader.prove(aliased.0.id()).unwrap().subject,
+        "dpkg:coreutils-fixture"
+    );
     write_status("install ok unpacked");
     assert_eq!(reader.prove(aliased.0.id()), Err(AppIdentityUnproven));
     write_status("install ok installed");

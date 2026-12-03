@@ -103,7 +103,7 @@ fn package_version(
         let arch = record.architecture;
         let version = record.version;
         if record.name != package
-            || record.status != "install ok installed"
+            || !matches!(record.status, "install ok installed" | "hold ok installed")
             || arch.is_empty()
             || !arch
                 .bytes()
@@ -159,12 +159,25 @@ mod tests {
     }
 
     #[test]
+    fn held_installed_record_preserves_debian_version() {
+        let held = CHROMIUM_RECORD.replace("install ok installed", "hold ok installed");
+        for list in [None, Some("amd64")] {
+            assert_eq!(
+                listed_version(&held, list).unwrap(),
+                "2:132.0.0-1~deb12u1+test"
+            );
+        }
+    }
+
+    #[test]
     fn noninstalled_missing_or_ambiguous_package_states_refuse() {
         for state in [
             "deinstall ok config-files",
             "install ok unpacked",
-            "hold ok installed",
+            "hold ok half-configured",
             "install reinstreq installed",
+            "deinstall ok installed",
+            "purge ok installed",
         ] {
             let status = CHROMIUM_RECORD.replace("install ok installed", state);
             assert!(listed_version(&status, None).is_err(), "{state}");
@@ -178,6 +191,10 @@ mod tests {
                 "Architecture: arm64\nArchitecture: amd64",
             ),
             format!("{CHROMIUM_RECORD}\n{CHROMIUM_RECORD}"),
+            format!(
+                "{CHROMIUM_RECORD}\n{}",
+                CHROMIUM_RECORD.replace("install ok installed", "hold ok installed")
+            ),
         ] {
             assert!(listed_version(&malformed, None).is_err(), "{malformed}");
         }

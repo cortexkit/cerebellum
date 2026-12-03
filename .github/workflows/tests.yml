@@ -70,14 +70,14 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
-    # A wedged test must surface as a fast red run rather than burning the
-    # runner for the 6-hour Actions default. Every step below also carries its
-    # own limit. A healthy run now takes about 27 minutes (28 Nov 2026: about
-    # 17 for the test gate, 6.5 for nextest, then the native Linux desktop
-    # steps). The desktop steps download about 100 MB of packages, and on a
-    # slow Azure mirror that alone has taken over 12 minutes (2 Dec 2026), so
-    # 55 leaves room for one slow mirror without hiding a hang.
-    timeout-minutes: 55
+    # A healthy run takes about 27 minutes. A new runner image needs a cold
+    # APT cache fill; leave room for that without using Actions' 6-hour default.
+    timeout-minutes: 90
+    env:
+      IDENTITY_APT_PACKAGES: rpm btrfs-progs squashfs-tools
+      SEMANTIC_APT_PACKAGES: at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
+      PICTURE_APT_PACKAGES: xvfb xauth libjpeg-dev
+      KEYBOARD_APT_PACKAGES: xvfb xauth dbus-daemon python3
     defaults:
       run:
         working-directory: cerebellum
@@ -137,17 +137,49 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo nextest run --workspace
 
+      - name: Key the native Linux APT cache
+        id: fixture-apt-key
+        if: ${{ !cancelled() && runner.environment == 'github-hosted' }}
+        shell: bash
+        run: |
+          archives="$RUNNER_TEMP/cerebellum-apt-archives"
+          install -d -m 0755 "$archives"
+          printf 'FIXTURE_APT_ARCHIVES=%s\n' "$archives" >> "$GITHUB_ENV"
+          lists_hash=$(printf '%s\n' "$IDENTITY_APT_PACKAGES" "$SEMANTIC_APT_PACKAGES" \
+            "$PICTURE_APT_PACKAGES" "$KEYBOARD_APT_PACKAGES" | sha256sum)
+          printf 'key=ubuntu-24.04-apt-v1-%s-%s\n' "${ImageVersion:?}" "${lists_hash%% *}" >> "$GITHUB_OUTPUT"
+
+      # Restore only complete .debs; APT still refreshes indexes and installs
+      # against the runner's own package database.
+      - name: Restore native Linux APT archives
+        id: fixture-apt-cache
+        if: ${{ !cancelled() && steps.fixture-apt-key.outcome == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.FIXTURE_APT_ARCHIVES }}/*.deb
+          key: ${{ steps.fixture-apt-key.outputs.key }}
+
+      - name: Update native Linux APT indexes
+        id: fixture-apt-index
+        if: ${{ !cancelled() && steps.fixture-apt-key.outcome == 'success' }}
+        timeout-minutes: 6
+        run: timeout -k 10s 300s sudo -n apt-get -o Acquire::Retries=3 update -q
+
+      - name: Install native Linux identity fixture packages
+        id: identity-apt
+        if: ${{ !cancelled() && steps.fixture-apt-index.outcome == 'success' }}
+        timeout-minutes: 16
+        shell: bash
+        run: |
+          read -r -a packages <<< "$IDENTITY_APT_PACKAGES"
+          timeout -k 10s 900s sudo -n apt-get -o Acquire::Retries=3 \
+            -o Dir::Cache::archives="$FIXTURE_APT_ARCHIVES" install -qy --no-install-recommends "${packages[@]}"
+
       - name: Native Linux app identity fixtures
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.identity-apt.outcome == 'success' }}
         timeout-minutes: 6
         shell: bash
         run: |
-          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
-            echo 'Skipping privileged fixtures outside GitHub-hosted Ubuntu.'
-            exit 0
-          fi
-          timeout 300s sudo -n apt-get -o Acquire::Retries=3 update -q
-          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends rpm btrfs-progs squashfs-tools
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT unshare --mount --propagation private --'
           cargo test --locked -p cerebellum-linux --lib identity::tests::native_btrfs_private_namespace_and_package_upgrade -- --ignored --exact
           cargo test --locked -p cerebellum-linux --lib identity::tests::native_snap_loop_requires_snapd_backing_and_suid_mount -- --ignored --exact
@@ -155,27 +187,38 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER env PATH=/mnt/ck-launch-fixture/home/.local/bin:/usr/bin:/bin" \
             cargo test --locked -p cerebellum --lib computer_capability::linux::launch_tests::native_open_app_checks_package_grant_scope_lock_and_release -- --ignored --exact
 
-      - name: Native GTK semantic actions and X11 takeover
-        if: ${{ !cancelled() }}
-        # The step limit must cover the install limits below (5 + 15 minutes)
-        # plus about 5 minutes of tests, or a slow mirror ends the step before
-        # the install's own limit can.
-        timeout-minutes: 26
+      - name: Install native GTK and desktop fixture packages
+        id: semantic-apt
+        if: ${{ !cancelled() && steps.fixture-apt-index.outcome == 'success' }}
+        # Both GTK -dev packages compile the C fixtures. Weston's libweston
+        # bundles multiple backends; its VNC dependency (libneatvnc0) pulls
+        # in FFmpeg even though the fixture uses only the nested X11 backend.
+        # A cold download of about 100 MB at 50 kB/s takes over 30 minutes.
+        timeout-minutes: 41
         shell: bash
         run: |
-          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
-            echo 'Skipping desktop fixtures outside GitHub-hosted Ubuntu.'
-            exit 0
-          fi
-          # The GTK packages are about 100 MB. Azure mirrors have served them
-          # at 400 kB/s (30 Nov) and slower (2 Dec: over 12 minutes), so the
-          # install gets 15 minutes.
-          timeout 300s sudo -n apt-get -o Acquire::Retries=3 update -q
-          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xauth xvfb
-          bash crates/cerebellum-computer/src/platform/linux/fixtures/run-semantic.sh
+          read -r -a packages <<< "$SEMANTIC_APT_PACKAGES"
+          timeout -k 10s 2400s sudo -n apt-get -o Acquire::Retries=3 \
+            -o Dir::Cache::archives="$FIXTURE_APT_ARCHIVES" install -qy --no-install-recommends "${packages[@]}"
 
+      - name: Native GTK semantic actions and X11 takeover
+        if: ${{ !cancelled() && steps.semantic-apt.outcome == 'success' }}
+        timeout-minutes: 26
+        run: bash crates/cerebellum-computer/src/platform/linux/fixtures/run-semantic.sh
+
+      - name: Install native X11 picture fixture packages
+        id: picture-apt
+        if: ${{ !cancelled() && steps.fixture-apt-index.outcome == 'success' }}
+        timeout-minutes: 16
+        shell: bash
+        run: |
+          read -r -a packages <<< "$PICTURE_APT_PACKAGES"
+          timeout -k 10s 900s sudo -n apt-get -o Acquire::Retries=3 \
+            -o Dir::Cache::archives="$FIXTURE_APT_ARCHIVES" install -qy --no-install-recommends "${packages[@]}"
+
+      # Uses Xvfb from the desktop fixture packages above.
       - name: Native X11 release receipt and containment fixtures
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.semantic-apt.outcome == 'success' }}
         timeout-minutes: 8
         shell: bash
         run: |
@@ -191,28 +234,35 @@ jobs:
           xvfb-run -a cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_passive_key_probe_clears_activated_core_and_xi_grabs -- --ignored --exact
 
       - name: Native X11 window pictures
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.picture-apt.outcome == 'success' }}
         timeout-minutes: 8
+        run: bash crates/cerebellum-computer/src/platform/linux/fixtures/run-picture.sh
+
+      - name: Install native X11 keyboard fixture packages
+        id: keyboard-apt
+        if: ${{ !cancelled() && steps.fixture-apt-index.outcome == 'success' }}
+        timeout-minutes: 16
         shell: bash
         run: |
-          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
-            echo 'Skipping X11 pictures outside GitHub-hosted Ubuntu.'
-            exit 0
-          fi
-          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends xvfb xauth libjpeg-dev
-          bash crates/cerebellum-computer/src/platform/linux/fixtures/run-picture.sh
+          read -r -a packages <<< "$KEYBOARD_APT_PACKAGES"
+          timeout -k 10s 900s sudo -n apt-get -o Acquire::Retries=3 \
+            -o Dir::Cache::archives="$FIXTURE_APT_ARCHIVES" install -qy --no-install-recommends "${packages[@]}"
+
+      # Save downloads even if a test failed, but never save a partial setup.
+      - name: Save native Linux APT archives
+        if: >-
+          ${{ !cancelled() && steps.fixture-apt-cache.outputs.cache-hit != 'true' &&
+              steps.identity-apt.outcome == 'success' && steps.semantic-apt.outcome == 'success' &&
+              steps.picture-apt.outcome == 'success' && steps.keyboard-apt.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.FIXTURE_APT_ARCHIVES }}/*.deb
+          key: ${{ steps.fixture-apt-key.outputs.key }}
 
       - name: Native X11 keyboard and fronting safety
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.keyboard-apt.outcome == 'success' }}
         timeout-minutes: 8
-        shell: bash
-        run: |
-          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
-            echo 'Skipping X11 keyboard tests outside GitHub-hosted Ubuntu.'
-            exit 0
-          fi
-          timeout 900s sudo -n apt-get -o Acquire::Retries=3 install -qy --no-install-recommends xvfb xauth dbus-daemon python3
-          bash crates/cerebellum-computer/src/platform/linux/fixtures/run-keyboard.sh
+        run: bash crates/cerebellum-computer/src/platform/linux/fixtures/run-keyboard.sh
 
   test-windows:
     name: Test (${{ matrix.runner }})
