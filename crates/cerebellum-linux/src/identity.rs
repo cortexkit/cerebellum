@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use md5::Md5;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
+use crate::bridge::PidFd;
 use crate::linux::process_generation_from_readings;
 use crate::{ProcessGeneration, ProcessGenerationReading};
 
@@ -353,6 +354,66 @@ impl PidNamespace {
 #[derive(Debug)]
 pub(crate) struct Procfs(File);
 
+#[derive(Debug)]
+pub(crate) struct SocketPeerProcess {
+    pub(crate) procfs: Procfs,
+    dir: ProcessDirectory,
+    pub(crate) pidfd: Option<PidFd>,
+}
+
+pub(crate) fn socket_pidfd(reading: io::Result<PidFd>) -> Result<Option<PidFd>, Refusal> {
+    match reading {
+        Ok(pidfd) => Ok(Some(pidfd)),
+        // Without SO_PEERPIDFD (added in Linux 6.5), a held directory and
+        // generation checks cannot rule out reuse before the directory open.
+        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
+        Err(_) => Err(StaleReference),
+    }
+}
+
+impl SocketPeerProcess {
+    pub(crate) fn open(socket: BorrowedFd<'_>, pid: u32) -> Result<Self, Refusal> {
+        Self::bind(pid, socket_pidfd(PidFd::open_peer(socket))?)
+    }
+
+    pub(crate) fn bind(pid: u32, pidfd: Option<PidFd>) -> Result<Self, Refusal> {
+        let procfs = Procfs::open().map_err(|_| StaleReference)?;
+        let dir = procfs.open_process(pid)?;
+        let process = Self { procfs, dir, pidfd };
+        // fdinfo and /proc/<pid> use the same procfs mount. A live pidfd that
+        // names this slot after open rules out reuse before the directory was held.
+        if let Some(pidfd) = &process.pidfd {
+            let observed = pidfd
+                .read_pid_with(|fd| process.procfs.read_fdinfo(fd))
+                .map_err(|_| StaleReference)?;
+            if observed.and_then(|pid| u32::try_from(pid).ok()) != Some(pid) {
+                return Err(StaleReference);
+            }
+            process.check_live()?;
+        }
+        Ok(process)
+    }
+
+    pub(crate) fn check_live(&self) -> Result<(), Refusal> {
+        if let Some(pidfd) = &self.pidfd {
+            if pidfd.read_ready().map_err(|_| StaleReference)? {
+                return Err(StaleReference);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        read: impl FnOnce(&ProcessDirectory) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.check_live()?;
+        let result = read(&self.dir)?;
+        self.check_live()?;
+        Ok(result)
+    }
+}
+
 impl Procfs {
     pub(crate) fn open() -> io::Result<Self> {
         OpenOptions::new()
@@ -454,7 +515,7 @@ impl ProcessDirectory {
         Ok(bytes)
     }
 
-    fn generation(&self) -> Result<ProcessGeneration, Refusal> {
+    pub(crate) fn generation(&self) -> Result<ProcessGeneration, Refusal> {
         match process_generation_from_readings(
             fs::read_to_string("/proc/sys/kernel/random/boot_id"),
             || {

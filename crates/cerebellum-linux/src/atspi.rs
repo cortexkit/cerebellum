@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
@@ -17,9 +17,12 @@ use zbus::address::transport::UnixSocket;
 use zbus::address::Transport;
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
+#[cfg(all(test, feature = "atspi-test-support"))]
 use crate::bridge::PidFd;
+#[cfg(test)]
+use crate::identity::socket_pidfd;
 use crate::identity::{
-    IdentityReader, PidNamespace, ProcessDirectory, Procfs, Refusal, VerifiedApp,
+    IdentityReader, PidNamespace, ProcessDirectory, Refusal, SocketPeerProcess, VerifiedApp,
 };
 use crate::session::AccessibilityBus;
 
@@ -188,73 +191,13 @@ pub fn bounded<T>(
 }
 
 #[derive(Clone, Debug)]
-pub struct Bus(Connection, DaemonPeer, Arc<DaemonProcess>);
+pub struct Bus(Connection, DaemonPeer, Arc<SocketPeerProcess>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonPeer {
     pub pid: u32,
     pub uid: u32,
     pub generation: String,
-}
-
-#[derive(Debug)]
-struct DaemonProcess {
-    procfs: Procfs,
-    dir: ProcessDirectory,
-    pidfd: Option<PidFd>,
-}
-
-fn socket_pidfd(reading: io::Result<PidFd>) -> Result<Option<PidFd>, Refusal> {
-    match reading {
-        Ok(pidfd) => Ok(Some(pidfd)),
-        // Without SO_PEERPIDFD (added in Linux 6.5), a held directory and
-        // generation checks cannot rule out reuse before the directory open.
-        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
-        Err(_) => Err(Refusal::StaleReference),
-    }
-}
-
-impl DaemonProcess {
-    fn open(socket: BorrowedFd<'_>, pid: u32) -> Result<Self, Refusal> {
-        Self::bind(pid, socket_pidfd(PidFd::open_peer(socket))?)
-    }
-
-    fn bind(pid: u32, pidfd: Option<PidFd>) -> Result<Self, Refusal> {
-        let procfs = Procfs::open().map_err(|_| Refusal::StaleReference)?;
-        let dir = procfs.open_process(pid)?;
-        let process = Self { procfs, dir, pidfd };
-        // fdinfo and /proc/<pid> use the same procfs mount. A live pidfd that
-        // names this slot after open rules out reuse before the directory was held.
-        if let Some(pidfd) = &process.pidfd {
-            let observed = pidfd
-                .read_pid_with(|fd| process.procfs.read_fdinfo(fd))
-                .map_err(|_| Refusal::StaleReference)?;
-            if observed.and_then(|pid| u32::try_from(pid).ok()) != Some(pid) {
-                return Err(Refusal::StaleReference);
-            }
-            process.check_live()?;
-        }
-        Ok(process)
-    }
-
-    fn check_live(&self) -> Result<(), Refusal> {
-        if let Some(pidfd) = &self.pidfd {
-            if pidfd.read_ready().map_err(|_| Refusal::StaleReference)? {
-                return Err(Refusal::StaleReference);
-            }
-        }
-        Ok(())
-    }
-
-    fn read<T>(
-        &self,
-        read: impl FnOnce(&ProcessDirectory) -> Result<T, Refusal>,
-    ) -> Result<T, Refusal> {
-        self.check_live()?;
-        let result = read(&self.dir)?;
-        self.check_live()?;
-        Ok(result)
-    }
 }
 
 impl Bus {
@@ -301,7 +244,7 @@ impl Bus {
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid != 0)
             .ok_or(Error::Unreadable)?;
-        let daemon = DaemonProcess::open(stream.as_fd(), pid).map_err(|_| Error::Unreadable)?;
+        let daemon = SocketPeerProcess::open(stream.as_fd(), pid).map_err(|_| Error::Unreadable)?;
         let peer = DaemonPeer {
             pid,
             uid: credentials.uid(),
@@ -597,7 +540,7 @@ mod tests {
     async fn message_bus() -> (Bus, reply_fixture::ReplyFixture) {
         let (connection, fixture) = reply_fixture::ReplyFixture::new().await;
         let pid = std::process::id();
-        let daemon = DaemonProcess::bind(pid, None).unwrap();
+        let daemon = SocketPeerProcess::bind(pid, None).unwrap();
         let peer = DaemonPeer {
             pid,
             uid: 0,
@@ -705,7 +648,7 @@ mod tests {
             );
         }
         let pid = std::process::id();
-        let process = DaemonProcess::bind(pid, None).unwrap();
+        let process = SocketPeerProcess::bind(pid, None).unwrap();
         assert_eq!(
             process.read(ProcessDirectory::image_generation).unwrap(),
             crate::identity::process_image_generation(pid).unwrap()
@@ -737,7 +680,7 @@ mod tests {
         let other_pid = std::process::id();
         let other = PidFd::open_process(other_pid).unwrap();
         assert_eq!(
-            DaemonProcess::bind(pid, Some(other)).unwrap_err(),
+            SocketPeerProcess::bind(pid, Some(other)).unwrap_err(),
             Refusal::StaleReference
         );
         let during_read = bus.2.read(|_| {

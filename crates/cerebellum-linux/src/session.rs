@@ -1,12 +1,16 @@
 //! Read-only logind and session-bus queries. No query starts a D-Bus service.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
 use crate::atspi::{guarded_call, unique_owner, CallError};
+use crate::bridge::read_peer_credentials;
+use crate::identity::{ProcessDirectory, SocketPeerProcess};
+use crate::x11::{connect_display_socket, SOCKET_DIRECTORY};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
@@ -38,11 +42,21 @@ pub struct DesktopSession {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoSupportedSession;
+pub enum SessionRefusal {
+    NoSupportedSession,
+    RootX11Server,
+}
+
+pub use SessionRefusal::NoSupportedSession;
+
+struct SocketPaths<'a> {
+    runtime: &'a Path,
+    x11: &'a Path,
+}
 
 /// Re-read the manager's environment even if the logind session has not changed.
 /// The process environment is only a fallback for an unreachable user manager.
-pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, NoSupportedSession> {
+pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, SessionRefusal> {
     // Use the real system bus rather than treating a launcher's environment as
     // authority for logind's session and lock-state readings.
     let system = connect("unix:path=/run/dbus/system_bus_socket")
@@ -58,7 +72,10 @@ pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, NoSu
         user.as_ref(),
         uid,
         std::process::id(),
-        &runtime,
+        &SocketPaths {
+            runtime: &runtime,
+            x11: Path::new(SOCKET_DIRECTORY),
+        },
         || {
             std::env::vars_os()
                 .filter_map(|(key, value)| {
@@ -81,7 +98,7 @@ async fn property<T: TryFrom<OwnedVariant>>(
     path: &str,
     interface: &str,
     name: &str,
-) -> Result<T, NoSupportedSession> {
+) -> Result<T, SessionRefusal> {
     let value: OwnedVariant = guarded_call(
         system,
         destination,
@@ -129,7 +146,7 @@ async fn selected_session(
     owner: &str,
     uid: u32,
     pid: u32,
-) -> Result<OwnedObjectPath, NoSupportedSession> {
+) -> Result<OwnedObjectPath, SessionRefusal> {
     match session_of(system, owner, pid).await {
         Ok(path) => Ok(path),
         Err(CallError::Method(name))
@@ -157,7 +174,7 @@ async fn session_property<T: TryFrom<OwnedVariant>>(
     owner: &str,
     path: &OwnedObjectPath,
     name: &str,
-) -> Result<T, NoSupportedSession> {
+) -> Result<T, SessionRefusal> {
     property(
         system,
         owner,
@@ -168,15 +185,71 @@ async fn session_property<T: TryFrom<OwnedVariant>>(
     .await
 }
 
+fn x11_display_number(display: &str) -> Option<u16> {
+    let display = display.strip_prefix(':')?;
+    let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
+    if [number, screen]
+        .iter()
+        .any(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    screen.parse::<u16>().ok()?;
+    number.parse().ok()
+}
+
+fn require_x11_peer_uid(peer_uid: u32, session_uid: u32) -> Result<(), SessionRefusal> {
+    match peer_uid {
+        0 => Err(SessionRefusal::RootX11Server),
+        uid if uid == session_uid => Ok(()),
+        _ => Err(NoSupportedSession),
+    }
+}
+
+async fn bind_x11_display(
+    system: &Connection,
+    logind_owner: &str,
+    selected: &OwnedObjectPath,
+    uid: u32,
+    socket_directory: &Path,
+    manager_display: &str,
+) -> Result<(), SessionRefusal> {
+    let number = x11_display_number(manager_display).ok_or(NoSupportedSession)?;
+    let socket =
+        connect_display_socket(socket_directory, number).map_err(|_| NoSupportedSession)?;
+    let peer = read_peer_credentials(socket.as_fd()).map_err(|_| NoSupportedSession)?;
+    let pid = u32::try_from(peer.pid)
+        .ok()
+        .filter(|&pid| pid != 0)
+        .ok_or(NoSupportedSession)?;
+    require_x11_peer_uid(peer.uid, uid)?;
+    let process = SocketPeerProcess::open(socket.as_fd(), pid).map_err(|_| NoSupportedSession)?;
+    let generation = || {
+        process
+            .read(ProcessDirectory::generation)
+            .map_err(|_| NoSupportedSession)
+    };
+    // logind takes a numeric PID. Read the held process on both sides of the
+    // call so a session reply about a reused PID cannot pass.
+    let before = generation()?;
+    let peer_session = session_of(system, logind_owner, pid)
+        .await
+        .map_err(|_| NoSupportedSession)?;
+    if generation()? != before || &peer_session != selected {
+        return Err(NoSupportedSession);
+    }
+    Ok(())
+}
+
 async fn resolve_on(
     system: &Connection,
     user: Option<&Connection>,
     uid: u32,
     pid: u32,
-    runtime: &Path,
+    sockets: &SocketPaths<'_>,
     fallback: impl FnOnce() -> Environment,
     require_accessibility: bool,
-) -> Result<DesktopSession, NoSupportedSession> {
+) -> Result<DesktopSession, SessionRefusal> {
     let logind_owner = unique_owner(system, LOGIN)
         .await
         .map_err(|_| NoSupportedSession)?;
@@ -208,7 +281,9 @@ async fn resolve_on(
         graphical = Some((id, kind));
     }
     let (id, kind) = graphical.ok_or(NoSupportedSession)?;
-    let environment = manager_environment(user).await?.unwrap_or_else(fallback);
+    let manager = manager_environment(user).await?;
+    let manager_read = manager.is_some();
+    let environment = manager.unwrap_or_else(fallback);
     let session_type = match kind {
         SessionKind::X11 => "x11",
         SessionKind::Wayland => "wayland",
@@ -223,10 +298,26 @@ async fn resolve_on(
         SessionKind::X11 => {
             let display: String =
                 session_property(system, &logind_owner, &selected, "Display").await?;
-            if display.is_empty()
-                || environment.get("DISPLAY") != Some(&display)
-                || environment.contains_key("WAYLAND_DISPLAY")
-            {
+            if environment.contains_key("WAYLAND_DISPLAY") {
+                return Err(NoSupportedSession);
+            }
+            if display.is_empty() {
+                // GDM can start Xorg after logind has created the session.
+                // Only the user manager may supply a candidate in that case.
+                if !manager_read {
+                    return Err(NoSupportedSession);
+                }
+                let manager_display = environment.get("DISPLAY").ok_or(NoSupportedSession)?;
+                bind_x11_display(
+                    system,
+                    &logind_owner,
+                    &selected,
+                    uid,
+                    sockets.x11,
+                    manager_display,
+                )
+                .await?;
+            } else if environment.get("DISPLAY") != Some(&display) {
                 return Err(NoSupportedSession);
             }
         }
@@ -242,7 +333,7 @@ async fn resolve_on(
                 let runtime = environment
                     .get("XDG_RUNTIME_DIR")
                     .map(Path::new)
-                    .unwrap_or(runtime);
+                    .unwrap_or(sockets.runtime);
                 if !runtime.is_absolute() {
                     return Err(NoSupportedSession);
                 }
@@ -284,7 +375,7 @@ async fn resolve_on(
 
 async fn manager_environment(
     user: Option<&Connection>,
-) -> Result<Option<Environment>, NoSupportedSession> {
+) -> Result<Option<Environment>, SessionRefusal> {
     let Some(user) = user else {
         return Ok(None);
     };
@@ -312,9 +403,7 @@ async fn manager_environment(
     Ok(Some(environment))
 }
 
-async fn accessibility_bus(
-    environment: &Environment,
-) -> Result<AccessibilityBus, NoSupportedSession> {
+async fn accessibility_bus(environment: &Environment) -> Result<AccessibilityBus, SessionRefusal> {
     let address = if let Some(address) = environment.get("AT_SPI_BUS_ADDRESS") {
         address.clone()
     } else {
@@ -331,7 +420,7 @@ async fn accessibility_bus(
         .map_err(|_| NoSupportedSession)
 }
 
-async fn accessibility_address_on(session: &Connection) -> Result<String, NoSupportedSession> {
+async fn accessibility_address_on(session: &Connection) -> Result<String, SessionRefusal> {
     let owner = unique_owner(session, A11Y)
         .await
         .map_err(|_| NoSupportedSession)?;
@@ -344,7 +433,10 @@ async fn accessibility_address_on(session: &Connection) -> Result<String, NoSupp
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -362,6 +454,16 @@ mod tests {
     const DAEMON: &str = "org.freedesktop.DBus";
     const SERVICE: &str = ":1.42";
     const OTHER: &str = ":1.43";
+
+    #[test]
+    fn x11_peer_uid_must_be_the_session_user_and_not_root() {
+        assert_eq!(require_x11_peer_uid(1001, 1001), Ok(()));
+        assert_eq!(require_x11_peer_uid(1002, 1001), Err(NoSupportedSession));
+        assert_eq!(
+            require_x11_peer_uid(0, 1001),
+            Err(SessionRefusal::RootX11Server)
+        );
+    }
 
     async fn reply_owner(fixture: &mut ReplyFixture, name: &str, sender: &str, owner: &str) {
         let request = fixture.request(DAEMON, "GetNameOwner").await;
@@ -532,7 +634,7 @@ mod tests {
 
     struct Fixture {
         selected: Option<&'static str>,
-        peer: &'static str,
+        peer: Option<&'static str>,
         first: Seat,
         second: Seat,
         environment: Vec<String>,
@@ -559,7 +661,7 @@ mod tests {
             let selected = if pid == CALLER {
                 fixture.selected
             } else {
-                Some(fixture.peer)
+                fixture.peer
             };
             selected.map(path).ok_or(SessionError::NoSessionForPID)
         }
@@ -657,8 +759,19 @@ mod tests {
             }
         }
         let directory = TempDir(directory);
+        let sockets = SocketPaths {
+            runtime: &directory.0,
+            x11: &directory.0,
+        };
         let wayland = tokio::net::UnixListener::bind(directory.0.join("wayland-0")).unwrap();
         let accept = tokio::spawn(async move { while wayland.accept().await.is_ok() {} });
+        let x11 = tokio::net::UnixListener::bind(directory.0.join("X1")).unwrap();
+        let accept_x11 = tokio::spawn(async move { while x11.accept().await.is_ok() {} });
+        let abstract_name = directory.0.join("X2");
+        let _abstract_only = UnixListener::bind_addr(
+            &SocketAddr::from_abstract_name(abstract_name.as_os_str().as_bytes()).unwrap(),
+        )
+        .unwrap();
         let address = format!("unix:abstract={prefix}-logind");
         let accessibility = format!("unix:abstract={prefix}-a11y");
         let _manager_bus = Bus::start(&address);
@@ -684,7 +797,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(Fixture {
             selected: Some(FIRST),
-            peer: SECOND,
+            peer: Some(SECOND),
             first,
             second,
             environment: x11_env.clone(),
@@ -709,7 +822,7 @@ mod tests {
                 Some(&connection),
                 uid,
                 CALLER,
-                &directory.0,
+                &sockets,
                 || panic!("the reachable manager's environment must win"),
                 require,
             )
@@ -747,6 +860,62 @@ mod tests {
             Err(NoSupportedSession),
             "inactive session owns these endpoints"
         );
+        {
+            let mut f = state.lock().unwrap();
+            f.peer = Some(FIRST);
+            f.environment[0] = "DISPLAY=:1.0".into();
+        }
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "a non-empty logind Display must match exactly even with a peer in the session"
+        );
+        state.lock().unwrap().first.display = "";
+        assert_eq!(
+            resolve(false).await.map(|session| session.id),
+            Ok("first".into()),
+            "an X11 socket peer in the selected session can prove an empty logind Display"
+        );
+        state.lock().unwrap().environment[0] = "DISPLAY=:1".into();
+        assert_eq!(resolve(false).await.unwrap().id, "first");
+        assert_eq!(
+            resolve_on(
+                &connection,
+                None,
+                uid,
+                CALLER,
+                &sockets,
+                || Environment::from([("DISPLAY".into(), ":1".into())]),
+                false,
+            )
+            .await,
+            Err(NoSupportedSession),
+            "process DISPLAY cannot replace the manager reading when logind Display is empty"
+        );
+        for display in ["localhost:1", "unix:1", "unix/:1", ":1.", ":+1", ":3"] {
+            state.lock().unwrap().environment[0] = format!("DISPLAY={display}");
+            assert_eq!(resolve(false).await, Err(NoSupportedSession), "{display}");
+        }
+        state.lock().unwrap().environment[0] = "DISPLAY=:2".into();
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "an abstract listener is no substitute for the filesystem socket"
+        );
+        state.lock().unwrap().environment = x11_env.clone();
+        state.lock().unwrap().peer = Some(SECOND);
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "the peer belongs to a different session"
+        );
+        state.lock().unwrap().peer = None;
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "logind could not read the peer's session"
+        );
+        state.lock().unwrap().first.display = ":1";
         state.lock().unwrap().environment = x11_env.clone();
         state.lock().unwrap().environment[1] = "XDG_SESSION_TYPE=wayland".into();
         assert_eq!(resolve(false).await, Err(NoSupportedSession));
@@ -775,16 +944,26 @@ mod tests {
                 locked: Some(false),
             };
             f.selected = Some(SECOND);
+            f.environment = vec!["DISPLAY=:1".into(), "XDG_SESSION_TYPE=wayland".into()];
+            f.peer = Some(SECOND);
+        }
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "Wayland cannot use the empty-Display X11 fallback in place of its own socket"
+        );
+        {
+            let mut f = state.lock().unwrap();
             f.environment = vec![
                 "WAYLAND_DISPLAY=wayland-0".into(),
                 "DISPLAY=:3".into(),
                 "XDG_SESSION_TYPE=wayland".into(),
                 format!("DBUS_SESSION_BUS_ADDRESS={address}"),
             ];
-            f.peer = FIRST;
+            f.peer = Some(FIRST);
         }
         assert_eq!(resolve(true).await, Err(NoSupportedSession));
-        state.lock().unwrap().peer = SECOND;
+        state.lock().unwrap().peer = Some(SECOND);
         let found = resolve(true).await.unwrap();
         assert_eq!(
             (found.id.as_str(), found.kind),
@@ -795,5 +974,6 @@ mod tests {
             "Xwayland does not select the X11 route"
         );
         accept.abort();
+        accept_x11.abort();
     }
 }

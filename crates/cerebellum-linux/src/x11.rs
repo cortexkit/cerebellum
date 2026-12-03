@@ -5,7 +5,8 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, IoSlice, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,9 @@ use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
 use x11rb::x11_utils::Serialize as _;
 
+use crate::bridge::read_peer_credentials;
+
+pub(crate) const SOCKET_DIRECTORY: &str = "/tmp/.X11-unix";
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
@@ -144,16 +148,19 @@ fn local_display(display: &str) -> Result<(u16, usize), Error> {
     ))
 }
 
-fn connect_local(path: &[u8], abstract_name: bool) -> io::Result<UnixStream> {
+pub(crate) fn connect_display_socket(directory: &Path, number: u16) -> io::Result<UnixStream> {
+    // Both session discovery and the X11 wire use the filesystem socket.
+    // Any local user can bind the abstract name when Xorg does not listen there.
+    let path = directory.join(format!("X{number}"));
+    let path = path.as_os_str().as_bytes();
     let mut address = libc::sockaddr_un {
         sun_family: libc::AF_UNIX as _,
         sun_path: [0; 108],
     };
-    let offset = usize::from(abstract_name);
     if path.len() + 1 > address.sun_path.len() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    for (dest, &byte) in address.sun_path[offset..].iter_mut().zip(path) {
+    for (dest, &byte) in address.sun_path.iter_mut().zip(path) {
         *dest = byte as _;
     }
     let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
@@ -181,30 +188,6 @@ fn connect_local(path: &[u8], abstract_name: bool) -> io::Result<UnixStream> {
     } != 0
     {
         return Err(io::Error::last_os_error());
-    }
-    let mut peer = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
-    // SAFETY: both output pointers name initialized writable storage of the
-    // supplied size. getuid has no pointer arguments.
-    let uid = unsafe { libc::getuid() };
-    if unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut peer).cast(),
-            &mut size,
-        )
-    } != 0
-        || size as usize != std::mem::size_of_val(&peer)
-        || peer.pid <= 0
-        || (peer.uid != 0 && peer.uid != uid)
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(UnixStream::from(fd))
 }
@@ -345,16 +328,14 @@ impl Connection {
         authority: Option<&Path>,
     ) -> Result<(RustConnection<BoundedStream>, usize), Error> {
         let (number, screen) = local_display(display)?;
-        let path = format!("/tmp/.X11-unix/X{number}");
-        let stream = connect_local(path.as_bytes(), false)
-            .or_else(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    connect_local(path.as_bytes(), true)
-                } else {
-                    Err(e)
-                }
-            })
+        let stream = connect_display_socket(Path::new(SOCKET_DIRECTORY), number)
             .map_err(|_| Error::Connection)?;
+        let peer = read_peer_credentials(stream.as_fd()).map_err(|_| Error::Connection)?;
+        // SAFETY: getuid has no arguments and returns the caller's real uid.
+        let uid = unsafe { libc::getuid() };
+        if peer.pid <= 0 || (peer.uid != 0 && peer.uid != uid) {
+            return Err(Error::Connection);
+        }
         let (stream, (family, host)) =
             DefaultStream::from_unix_stream(stream).map_err(|_| Error::Connection)?;
         let cookie =

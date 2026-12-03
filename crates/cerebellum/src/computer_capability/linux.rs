@@ -116,7 +116,7 @@ pub(crate) fn plane(
 const SESSION_READ_LIMIT: Duration = Duration::from_millis(250);
 const DAEMON_PROOF_LIMIT: Duration = Duration::from_secs(5);
 
-type ReadResult = Result<SessionReading, session::NoSupportedSession>;
+type ReadResult = Result<SessionReading, session::SessionRefusal>;
 type SessionReader = dyn Fn() -> Pin<Box<dyn Future<Output = ReadResult> + Send>> + Send + Sync;
 #[cfg(test)]
 type ScopePlacer = dyn Fn(ProcessGeneration) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>>
