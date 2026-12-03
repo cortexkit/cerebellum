@@ -76,6 +76,12 @@ fn parse<'a>(id: &'a str, process: &ProcessIdentity) -> Option<(&'a str, &'a str
 
 impl ProfileLifecycle {
     #[cfg(windows_agent_browser_reviewed)]
+    pub(crate) fn retain_capture_attachment_until_delete(mut self) -> Self {
+        self.retain_capture_attachment = true;
+        self
+    }
+
+    #[cfg(windows_agent_browser_reviewed)]
     pub(crate) fn prepare_windows_capture(
         &mut self,
         invocation: &super::InvocationToken,
@@ -143,11 +149,38 @@ impl ProfileLifecycle {
             || stored_attempt != attempt
             || pid != supervisor.pid
             || supervisor.windows_filetime() != Some(ticks)
-            || self.registry.open_pinned_profile(&record, false)?.path() != directory
-            || !still_gone()
         {
             return Err(RegistryError::Conflict);
         }
+        self.registry.root.revalidate()?;
+        let target = Path::new(&record.target);
+        let held = self
+            .registry
+            .root
+            .native
+            .inspect_profile_if_present(target)
+            .map_err(super::RootError::from)?;
+        let Some(held) = held else {
+            let pinned_path_matches = record
+                .windows_pin
+                .as_ref()
+                .zip(directory.to_str())
+                .and_then(|(pin, path)| super::windows_fs::path_order(&pin.path, path))
+                == Some(std::cmp::Ordering::Equal);
+            if self.registry.root.canonical_path().join(target) != directory
+                || !pinned_path_matches
+                || !still_gone()
+            {
+                return Err(RegistryError::Conflict);
+            }
+            // A previous cleanup can remove the directory but leave its registry row.
+            return self.registry.remove_record_locked(&record.transaction_id);
+        };
+        self.registry.check_profile_pin(&record, &held)?;
+        if held.path() != directory || !still_gone() {
+            return Err(RegistryError::Conflict);
+        }
+        drop(held);
         self.remove_windows_disposable_locked(&record)
             .map_err(|_| RegistryError::Conflict)
     }

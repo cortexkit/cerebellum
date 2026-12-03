@@ -24,15 +24,15 @@ use crate::{
     },
     login_capture::{
         CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs, CaptureLaunchRefusal,
-        CaptureLauncher, CapturePlacement, CookieHeader, CookieHeaderError, HostFs, ResidueEntry,
-        SessionProbe,
+        CaptureLauncher, CapturePlacement, CapturePresentError, CookieHeader, CookieHeaderError,
+        HostFs, ResidueEntry, SessionProbe,
     },
     profile::{HeldManagedRoot, ProfileLifecycle, RootError},
     profile_custody::{GenerationObservation, ProfileCustodyKey, SupervisorGeneration},
     windows_launch::{
         data_root,
         recovery::{canonical_profile_path, CustodyLocks, WindowsOrphanProcessControl},
-        teardown::LiveProcess,
+        teardown::{LiveProcess, WindowPresentationError},
     },
     Value,
 };
@@ -53,7 +53,9 @@ pub(crate) fn capture_env(deadline_ms: u64, root: Option<PathBuf>) -> CaptureEnv
 
 pub(super) fn open_lifecycle(root: &Path) -> io::Result<ProfileLifecycle> {
     let held = checked_root(root)?;
-    data_root::open_profile_root(held).map_err(|error| io::Error::other(format!("{error:?}")))
+    data_root::open_profile_root(held)
+        .map(ProfileLifecycle::retain_capture_attachment_until_delete)
+        .map_err(|error| io::Error::other(format!("{error:?}")))
 }
 
 fn checked_root(root: &Path) -> io::Result<HeldManagedRoot> {
@@ -95,6 +97,11 @@ fn descriptor_parts(sddl: &str) -> (&str, Vec<&str>) {
 }
 
 struct WindowsCaptureFs;
+
+#[cfg(test)]
+pub(super) fn prepare_root_for_test(root: &Path) -> io::Result<()> {
+    WindowsCaptureFs.prepare_root(root)
+}
 
 impl CaptureFs for WindowsCaptureFs {
     fn registry_manages_profile(&self) -> bool {
@@ -417,14 +424,15 @@ impl CaptureBrowser for WindowsCaptureBrowser {
         ))
     }
 
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CaptureDriveError> {
-        // Capture hands off its own temporary Chrome over CDP. It does not
-        // require the native foreground verification used by browser.present.
-        drive(
-            self.process()?
-                .capture_driver()
-                .present(CONTEXT, deadline_ms),
-        )
+    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
+        self.process()?
+            .present_window(CONTEXT, deadline_ms)
+            .map_err(|error| match error {
+                WindowPresentationError::ForegroundDenied => {
+                    CapturePresentError::WindowsForegroundDenied
+                }
+                WindowPresentationError::Navigation(_) => CapturePresentError::Unavailable,
+            })
     }
 
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError> {

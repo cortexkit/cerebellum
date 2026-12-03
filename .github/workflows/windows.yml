@@ -100,6 +100,26 @@ jobs:
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           cargo clippy --locked --workspace --all-targets
 
+      - name: Refuse the CI review marker in a Windows release build
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
+          cargo check --locked --release -p cerebellum
+          if ($LASTEXITCODE -ne 0) { throw 'The unbound Windows release check failed' }
+
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = 'windows-browser-ci'
+          $output = cargo check --locked --release -p cerebellum 2>&1
+          $status = $LASTEXITCODE
+          $output | Write-Host
+          if ($status -eq 0) { throw 'The Windows release check accepted the CI review marker' }
+          $refusal = 'CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION=windows-browser-ci is for CI tests only and must not be used in a Windows release build'
+          if (-not ($output | Where-Object { "$_".Trim() -ceq $refusal })) {
+            throw 'The Windows release check failed without the build.rs CI review marker refusal'
+          }
+          exit 0
+
       - name: Key bound workspace tests
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci

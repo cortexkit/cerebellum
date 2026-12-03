@@ -3181,6 +3181,8 @@ pub struct ProfileLifecycle {
     registry: ProfileRegistry,
     #[cfg(windows)]
     held_profiles: HashMap<String, windows_fs::HeldProfile>,
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    retain_capture_attachment: bool,
     namespace: u64,
     prepared: HashMap<u64, PreparedState>,
     opened: HashMap<u64, OpenedState>,
@@ -3220,6 +3222,8 @@ impl ProfileLifecycle {
             registry,
             #[cfg(windows)]
             held_profiles: HashMap::new(),
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
+            retain_capture_attachment: false,
             namespace,
             prepared: HashMap::new(),
             opened: HashMap::new(),
@@ -3254,6 +3258,8 @@ impl ProfileLifecycle {
             registry,
             #[cfg(windows)]
             held_profiles: HashMap::new(),
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
+            retain_capture_attachment: false,
             namespace,
             prepared: HashMap::new(),
             opened: HashMap::new(),
@@ -4059,7 +4065,17 @@ impl ProfileLifecycle {
                 if record.profile_uuid != uuid || record.kind != kind {
                     return Err(RegistryError::Conflict);
                 }
-                release_attachment(record);
+                #[cfg(all(windows, windows_agent_browser_reviewed))]
+                let retain = self.retain_capture_attachment
+                    && kind == ProfileKind::Disposable
+                    && record.state == ProfileState::Attached;
+                #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+                let retain = false;
+                // Recovery needs the exact attachment until the pinned capture
+                // directory and its registry record have both been removed.
+                if !retain {
+                    release_attachment(record);
+                }
                 record.deletion_pending = kind == ProfileKind::Disposable;
                 Ok(())
             })

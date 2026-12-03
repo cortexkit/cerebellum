@@ -504,6 +504,21 @@ pub trait CaptureFs: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureDriveError;
 
+pub(crate) const WINDOWS_FOREGROUND_REFUSAL: &str =
+    "Windows kept the browser window behind other windows; its taskbar button is flashing";
+
+#[derive(Clone, Copy, Debug)]
+pub enum CapturePresentError {
+    Unavailable,
+    WindowsForegroundDenied,
+}
+
+impl From<CaptureDriveError> for CapturePresentError {
+    fn from(_: CaptureDriveError) -> Self {
+        Self::Unavailable
+    }
+}
+
 /// Where a verification load of `fetch_url` ended. Carries no cookie, header
 /// or page text: only the URL the tab settled on, the HTTP status of the main
 /// document it settled on, and whether that page asks for a credential.
@@ -600,7 +615,7 @@ pub fn session_verified(fetch_url: &str, probe: &SessionProbe) -> Result<(), Ver
 pub trait CaptureBrowser: Send {
     fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureDriveError>;
     /// Front the window for the person.
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CaptureDriveError>;
+    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError>;
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError>;
     fn has_credential_field(&mut self, deadline_ms: u64) -> Result<bool, CaptureDriveError>;
     /// Cookie NAMES for the login origin, for the login observation.
@@ -993,6 +1008,28 @@ pub(crate) struct CaptureHandoff {
     pub origin: String,
     pub expires_in_ms: u64,
     pub proceed: tokio::sync::oneshot::Sender<bool>,
+}
+
+enum HandoffFailure {
+    Present(CapturePresentError),
+    Stage(&'static str),
+}
+
+impl HandoffFailure {
+    fn refusal(self) -> Value {
+        let stage = match self {
+            Self::Present(_) => "present",
+            Self::Stage(stage) => stage,
+        };
+        let mut reply = json!({"stage": stage, "remedy": "retry the capture"});
+        if matches!(
+            self,
+            Self::Present(CapturePresentError::WindowsForegroundDenied)
+        ) {
+            reply["message"] = Value::String(WINDOWS_FOREGROUND_REFUSAL.into());
+        }
+        reply
+    }
 }
 
 enum HandoffEnd {
@@ -1507,12 +1544,11 @@ impl CaptureModule {
             .await;
         let end = match end {
             Ok(end) => end,
-            Err(stage) => {
+            Err(error) => {
                 let disposal = self.dispose(browser, &placement).await;
-                return record.with_deletion(disposal.deleted).refused(
-                    "capture_launch_failed",
-                    json!({"stage": stage, "remedy": "retry the capture"}),
-                );
+                return record
+                    .with_deletion(disposal.deleted)
+                    .refused("capture_launch_failed", error.refusal());
             }
         };
         let outcome_word = match end {
@@ -1692,7 +1728,7 @@ impl CaptureModule {
         handoff: Option<tokio::sync::oneshot::Sender<CaptureHandoff>>,
     ) -> (
         Option<Box<dyn CaptureBrowser>>,
-        Result<HandoffEnd, &'static str>,
+        Result<HandoffEnd, HandoffFailure>,
     ) {
         let deadline_ms = self.env.drive_deadline_ms;
         let login_url = request.login_url.clone();
@@ -1701,10 +1737,10 @@ impl CaptureModule {
         })
         .await;
         let Some(browser) = browser else {
-            return (None, Err("present"));
+            return (None, Err(HandoffFailure::Stage("present")));
         };
         if navigated != Some(Ok(())) {
-            return (Some(browser), Err("present"));
+            return (Some(browser), Err(HandoffFailure::Stage("present")));
         }
         // Navigation can outlast a Cancel; the window is not shown for a
         // call that was cancelled meanwhile.
@@ -1718,16 +1754,16 @@ impl CaptureModule {
             // Preserve the credential step even if sign-in finishes before the
             // first poll after the window is handed to the person.
             let credential_field = browser.has_credential_field(deadline_ms).unwrap_or(false);
-            Ok((names, credential_field))
+            Ok::<_, CapturePresentError>((names, credential_field))
         })
         .await;
         let (opening_cookie_names, mut saw_credential_field) = match opened {
             Some(Ok(baseline)) => baseline,
-            Some(Err(CaptureDriveError)) => return (browser, Err("present")),
-            None => return (browser, Err("present")),
+            Some(Err(error)) => return (browser, Err(HandoffFailure::Present(error))),
+            None => return (browser, Err(HandoffFailure::Stage("present"))),
         };
         let Some(mut browser) = browser else {
-            return (None, Err("present"));
+            return (None, Err(HandoffFailure::Stage("present")));
         };
 
         // The window is shown, but the caller has not been told it was
@@ -1832,7 +1868,7 @@ impl CaptureModule {
             })
             .await;
             let Some(returned) = returned else {
-                return (None, Err("handoff_poll"));
+                return (None, Err(HandoffFailure::Stage("handoff_poll")));
             };
             browser = returned;
             let inputs = match polled {
@@ -1851,7 +1887,7 @@ impl CaptureModule {
                     saw_credential_field = saw;
                     continue;
                 }
-                None => return (Some(browser), Err("handoff_poll")),
+                None => return (Some(browser), Err(HandoffFailure::Stage("handoff_poll"))),
             };
             if !verification.due(
                 &inputs,
@@ -1884,7 +1920,7 @@ impl CaptureModule {
             })
             .await;
             let Some(returned) = returned else {
-                return (None, Err("session_verification"));
+                return (None, Err(HandoffFailure::Stage("session_verification")));
             };
             browser = returned;
             let verdict = match probed {

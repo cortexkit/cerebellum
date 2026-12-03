@@ -313,10 +313,6 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
 )
 
-# Keep the Windows agent browser out of release and rehearsal builds. SUBC
-# mints the revision after reviewing the Windows agent browser for release.
-unset CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
-
 # A misspelled export sets a variable the compiler never reads, so the gate it
 # was meant to satisfy reports a missing input and the capability is withheld.
 # That fails closed, which is why it is dangerous: the build succeeds, ships

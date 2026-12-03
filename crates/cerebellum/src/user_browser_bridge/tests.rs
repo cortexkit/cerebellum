@@ -826,6 +826,78 @@ async fn oversized_command_is_refused_before_attachment() {
     assert!(outgoing.try_recv().is_err());
 }
 
+#[tokio::test(start_paused = true)]
+async fn relay_body_limit_refuses_one_byte_over_and_keeps_the_native_port_usable() {
+    use cerebellum_bridge_protocol::{decode_body, encode, Frame};
+    use tokio::io::AsyncReadExt;
+
+    let bridge = UserBrowserBridge::new();
+    let (mut native, server) = tokio::io::duplex(8192);
+    let session = tokio::spawn(session::serve_session(bridge.clone(), server));
+    let Frame::HostAccepted { epoch, .. } = session::read_frame(&mut native).await.unwrap() else {
+        panic!("expected a connected native port");
+    };
+    let id = bridge.state().next_id;
+    let body_bytes_without_text = |id| {
+        let frame = Frame::Relay {
+            message: json!(Message {
+                id,
+                epoch,
+                body: MessageBody::Attach {
+                    route: ROUTE,
+                    command: json!({"text": ""}),
+                },
+            }),
+        };
+        let encoded = encode(&frame).unwrap();
+        u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize
+    };
+
+    let chrome_limit = 1024 * 1024;
+    let over = json!({"text": "x".repeat(chrome_limit + 1 - body_bytes_without_text(id))});
+    let result = bridge.invoke(ROUTE, over, CancelHandle::pending()).await;
+    assert_eq!(result.reason, Some(Reason::CommandTooLarge));
+    assert_eq!(result.phases, [ActionPhase::Queued]);
+
+    let fits = json!({"text": "x".repeat(chrome_limit - body_bytes_without_text(id + 1))});
+    let action_bridge = bridge.clone();
+    let action = tokio::spawn(async move {
+        action_bridge
+            .invoke(ROUTE, fits, CancelHandle::pending())
+            .await
+    });
+    let bytes = tokio::time::timeout(ATTACH_DEADLINE, native.read_u32())
+        .await
+        .expect("a just-fitting relay must reach the native port")
+        .unwrap() as usize;
+    assert_eq!(bytes, chrome_limit);
+    let mut body = vec![0; bytes];
+    native.read_exact(&mut body).await.unwrap();
+    let Frame::Relay { message } = decode_body(&body).unwrap() else {
+        panic!("expected the attach relay");
+    };
+    let attach = serde_json::from_value::<Message>(message).unwrap();
+    assert_eq!(attach.id, id + 1);
+    assert_eq!(attach.epoch, epoch);
+    assert!(matches!(attach.body, MessageBody::Attach { .. }));
+    let reply = Frame::Relay {
+        message: json!(Message {
+            id: attach.id,
+            epoch,
+            body: MessageBody::Refused {
+                reason: "fixture_refusal".into(),
+                input_dispatched: false,
+                detached: true,
+            },
+        }),
+    };
+    session::write_frame(&mut native, &reply).await.unwrap();
+    assert_eq!(action.await.unwrap().reason, Some(Reason::ExtensionRefused));
+    assert_eq!(bridge.connected_epoch(), Some(epoch));
+    drop(native);
+    session.await.unwrap();
+}
+
 #[tokio::test]
 async fn disconnect_after_a_no_input_yet_ack_does_not_claim_no_input_occurred() {
     let bridge = UserBrowserBridge::new();

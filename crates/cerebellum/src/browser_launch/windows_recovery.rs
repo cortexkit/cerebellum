@@ -189,6 +189,19 @@ pub(crate) fn active_supervisors<S: JournalStorage>(
 
 #[cfg(windows_agent_browser_reviewed)]
 impl<S: JournalStorage> DurableLaunchJournal<S> {
+    pub(crate) fn windows_has_unsettled_durable_profile(
+        &self,
+        project: &str,
+    ) -> Result<bool, Failure> {
+        Ok(active_attempts(self)?.iter().any(|attempt| {
+            attempt.intent.route.agent_project_id == project
+                && attempt.intent.profile.disposition
+                    == LaunchProfile::Registry(
+                        cerebellum_core::identity::ProfileDisposition::Durable,
+                    )
+        }))
+    }
+
     /// An attachment can predate intent. Check all retained intents, not only
     /// the active set: a terminal record is still evidence that spawn was possible.
     pub(crate) fn windows_pre_intent(&self, holder: &str, attempt: Option<&str>) -> bool {

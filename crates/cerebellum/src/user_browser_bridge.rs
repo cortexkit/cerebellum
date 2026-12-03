@@ -752,7 +752,12 @@ impl UserBrowserBridge {
             epoch,
             body: MessageBody::Attach { route, command },
         };
-        if serde_json::to_vec(&attach).map_or(true, |bytes| bytes.len() > MAX_MESSAGE_BYTES) {
+        // Chrome limits the whole relay body, not the inner Attach message
+        // or the length prefix added by the transport.
+        if session::relay_frame(&attach)
+            .and_then(|frame| serde_json::to_vec(&frame))
+            .map_or(true, |body| body.len() > MAX_MESSAGE_BYTES)
+        {
             outcome.finish(Terminal::Refused, Some(Reason::CommandTooLarge));
             return outcome;
         }

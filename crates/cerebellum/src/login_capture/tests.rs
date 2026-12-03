@@ -1944,6 +1944,51 @@ async fn unchanged_inputs_wait_for_the_retry_interval() {
 }
 
 #[tokio::test]
+async fn windows_foreground_refusal_passes_capture_login_result_schema() {
+    let fixture = fixture();
+    fixture.launcher.script.lock().unwrap().present_error =
+        Some(CapturePresentError::WindowsForegroundDenied);
+
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
+    assert_eq!(outcome.reply["stage"], "present");
+    validate(&outcome.reply);
+}
+
+#[tokio::test]
+async fn foreground_refusal_never_sends_a_handoff_and_disposes_the_profile() {
+    let fixture = fixture();
+    fixture.launcher.script.lock().unwrap().present_error =
+        Some(CapturePresentError::WindowsForegroundDenied);
+    let (notify, notified) = tokio::sync::oneshot::channel();
+    let request = ollama();
+    let script = allow().script();
+    let call = CaptureCall {
+        accepted: &accepted(),
+        grants: &Arc::new(ComputerGrants::in_memory()),
+        consent: consent(&script, &request, true),
+        cancelled: || false,
+    };
+    let (outcome, handed_off) = tokio::join!(
+        fixture
+            .module
+            .run_notifying(&request, call, Some(notify), None),
+        async { notified.await.is_ok() }
+    );
+    assert!(!handed_off);
+    assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
+    assert_eq!(outcome.reply["stage"], "present");
+    assert_eq!(
+        outcome.reply["message"],
+        "Windows kept the browser window behind other windows; its taskbar button is flashing"
+    );
+    assert!(!fixture.events.contains_prefix("cookie_names:"));
+    assert!(fixture.events.contains_prefix("browser_closed"));
+    assert!(fixture.events.contains_prefix("profile_deleted"));
+    nothing_captured(&fixture);
+}
+
+#[tokio::test]
 async fn a_cancel_during_the_handoff_writes_nothing_and_deletes_the_profile() {
     let fixture = fixture();
     *fixture.launcher.script.lock().unwrap() = BrowserScript {
