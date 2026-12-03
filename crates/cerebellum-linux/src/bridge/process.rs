@@ -79,6 +79,31 @@ impl PidFd {
             _ => Ok(true),
         }
     }
+
+    /// Signal the process held by this descriptor. False means it already exited.
+    #[cfg(feature = "desk-probe")]
+    pub fn desk_probe_kill(&self) -> io::Result<bool> {
+        // SAFETY: the descriptor is live for the syscall; a null siginfo and
+        // zero flags request a signal to the process identified by the fd.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
 }
 
 fn fdinfo_pid(fdinfo: &str) -> Option<i32> {

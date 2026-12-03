@@ -56,6 +56,7 @@ mod linux {
     };
     use cerebellum_linux::{
         atspi::{Bus, Object},
+        bridge::PidFd,
         desk_step,
         desk_trace::Trace,
         desktop_entry::{desk_probe as discovery, LaunchRefusal},
@@ -115,6 +116,7 @@ mod linux {
         scratch: PathBuf,
         failures: u8,
         trace: Trace,
+        editor: Option<LaunchedEditor>,
     }
 
     impl Run {
@@ -166,6 +168,7 @@ mod linux {
                 scratch,
                 failures: 0,
                 trace: Trace::default(),
+                editor: None,
             };
             run.line(format_args!("log: {}", path.display()))?;
             for (row, _, review) in REVIEWS {
@@ -197,6 +200,18 @@ mod linux {
             self.log.flush()
         }
 
+        fn cleanup_editor(&mut self) -> Result<()> {
+            if let Some(editor) = self.editor.take() {
+                let result = editor.stop();
+                self.detail(format_args!(
+                    "launched editor cleanup: pid={} start_ticks={} result={result:?}",
+                    editor.process.pid, editor.process.start_ticks
+                ))?;
+                result?;
+            }
+            Ok(())
+        }
+
         fn row(&mut self, number: u8, outcome: Result<String>) -> io::Result<()> {
             match outcome {
                 Ok(evidence) => self.line(format_args!("{number} PASS {evidence}")),
@@ -205,6 +220,14 @@ mod linux {
                     self.line(format_args!("{number} FAIL {error}"))
                 }
             }
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            // Explicit cleanup records failures on normal exit; this also
+            // covers unwinding before the run reaches that point.
+            let _ = self.cleanup_editor();
         }
     }
 
@@ -353,9 +376,10 @@ mod linux {
         let looked = looked.join(", ");
         if let Some((id, ..)) = selected {
             let reply = probe.call("computer.open_app", json!({"target":id})).await;
-            run.detail(format_args!("computer.open_app: {reply}"))?;
+            let logged = run.detail(format_args!("computer.open_app: {reply}"));
             let evidence =
                 launch_scope(run, &reply).map(|scope| format!("looked_for=[{looked}] {scope}"));
+            logged?;
             run.row(
                 1,
                 evidence.map_err(|error| format!("looked_for=[{looked}] {error}").into()),
@@ -411,13 +435,17 @@ mod linux {
         let process = generation(pid)?;
         let unit = format!("app-cerebellum-{pid}-{}.scope", process.start_ticks);
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        run.detail(format_args!("/proc/{pid}/cgroup: {cgroup:?}"))?;
         if !cgroup.lines().any(|line| {
             line.strip_prefix("0::")
                 .is_some_and(|path| path.ends_with(&format!("/{unit}")))
         }) {
+            run.detail(format_args!("/proc/{pid}/cgroup: {cgroup:?}"))?;
             return Err(format!("PID {pid} is not in {unit}").into());
         }
+        // Retain the proven child before any further evidence or log writes
+        // can fail. The cleanup descriptor never follows a recycled PID.
+        run.editor = Some(LaunchedEditor::record(process)?);
+        run.detail(format_args!("/proc/{pid}/cgroup: {cgroup:?}"))?;
         let status = process::Command::new("/usr/bin/systemctl")
             .args([
                 "--user",
@@ -533,6 +561,63 @@ mod linux {
                 start_ticks,
             }),
             _ => Err(format!("could not prove the generation of PID {pid}").into()),
+        }
+    }
+
+    struct LaunchedEditor {
+        process: ProcessGeneration,
+        descriptor: PidFd,
+    }
+
+    impl LaunchedEditor {
+        fn record(process: ProcessGeneration) -> Result<Self> {
+            let descriptor = PidFd::open_process(process.pid)?;
+            if descriptor.read_pid()? != Some(i32::try_from(process.pid)?)
+                || generation(process.pid)? != process
+            {
+                return Err("could not retain the exact launched editor process".into());
+            }
+            Ok(Self {
+                process,
+                descriptor,
+            })
+        }
+
+        fn stop(&self) -> Result<&'static str> {
+            if !editor_generation_is_current(self.process, process_generation(self.process.pid))? {
+                return Ok("already exited or replaced");
+            }
+            if self.descriptor.read_pid()? != Some(i32::try_from(self.process.pid)?) {
+                if self.descriptor.read_ready()? {
+                    return Ok("already exited");
+                }
+                return Err("retained editor descriptor no longer proves the recorded PID".into());
+            }
+            if !self.descriptor.desk_probe_kill()? {
+                return Ok("already exited");
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while !self.descriptor.read_ready()? {
+                if Instant::now() >= deadline {
+                    return Err("launched editor did not exit after cleanup signal".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok("terminated")
+        }
+    }
+
+    fn editor_generation_is_current(
+        expected: ProcessGeneration,
+        live: ProcessGenerationReading,
+    ) -> Result<bool> {
+        match live {
+            ProcessGenerationReading::Started {
+                boot_id,
+                start_ticks,
+            } => Ok(boot_id == expected.boot_id && start_ticks == expected.start_ticks),
+            ProcessGenerationReading::NoSuchProcess => Ok(false),
+            _ => Err("cannot recheck the launched editor generation; no signal sent".into()),
         }
     }
 
@@ -1203,6 +1288,75 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use cerebellum::cingulate_client::route::CingulateOpener;
+
+        #[tokio::test]
+        async fn execution_reports_do_not_consume_the_scripted_grant() {
+            let probe = Probe::new();
+            let live = probe.carrier.live().unwrap();
+            let service = crate::allowing_cingulate::AllowingCingulate::new("el_test_");
+            let mut route = service.open(&live).await.unwrap();
+            let report = json!({"elicitation_id":"el_earlier", "execution":"executed"});
+            let acknowledged = route
+                .call("consent.report_execution", report.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                acknowledged,
+                json!({"elicitation_id":"el_earlier", "state":"answered", "execution":"executed"})
+            );
+
+            let request = route
+                .call(
+                    "consent.request",
+                    json!({
+                        "message":"Use the scratch app",
+                        "options":[{"id":"deny"}, {"id":"allow_30m"}]
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(request["elicitation_id"], "el_test_1");
+            assert_eq!(
+                route
+                    .call("consent.report_execution", report)
+                    .await
+                    .unwrap(),
+                acknowledged
+            );
+            let answered = route.call("consent.await", request).await.unwrap();
+            assert_eq!(answered["answered_choice_id"], "allow_30m");
+        }
+
+        #[test]
+        fn cleanup_requires_an_exact_editor_generation() {
+            let expected = ProcessGeneration {
+                pid: 7,
+                boot_id: [1; 16],
+                start_ticks: 42,
+            };
+            let started = |boot_id, start_ticks| ProcessGenerationReading::Started {
+                boot_id,
+                start_ticks,
+            };
+            assert!(editor_generation_is_current(expected, started([1; 16], 42)).unwrap());
+            assert!(!editor_generation_is_current(expected, started([1; 16], 43)).unwrap());
+            assert!(!editor_generation_is_current(expected, started([2; 16], 42)).unwrap());
+            assert!(!editor_generation_is_current(
+                expected,
+                ProcessGenerationReading::NoSuchProcess
+            )
+            .unwrap());
+            assert!(
+                editor_generation_is_current(expected, ProcessGenerationReading::NotPermitted)
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::main]
     pub async fn main() {
         let mut run = match Run::prepare() {
@@ -1217,11 +1371,12 @@ mod linux {
         let result = trace
             .scope("probe observation", check(&mut run, &stalls))
             .await;
+        let cleaned = run.cleanup_editor();
         let flushed = run
             .trace_details()
             .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
             .map_err(Into::into);
-        if let Err(error) = result.and(flushed) {
+        if let Err(error) = result.and(cleaned).and(flushed) {
             let _ = run.line(format_args!("ABORT: {error}"));
             process::exit(1);
         }

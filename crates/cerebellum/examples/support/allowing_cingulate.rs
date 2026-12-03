@@ -61,6 +61,9 @@ impl CingulateOpener for AllowingCingulate {
                 self.next.fetch_add(1, Ordering::Relaxed)
             );
             let script = ScriptedCingulate::new();
+            // Opening a route can first flush reports for earlier grants.
+            #[cfg(target_os = "linux")]
+            let script = script.accept_execution_reports();
             script.then(
                 "consent.request",
                 Reply::Result(json!({"elicitation_id": id})),
