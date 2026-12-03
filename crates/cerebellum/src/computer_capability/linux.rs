@@ -358,6 +358,7 @@ pub(super) struct LinuxSession {
     daemon_proof: Arc<Mutex<Option<u64>>>,
     admitted: Arc<BTreeSet<String>>,
     identity: Option<Arc<IdentityReader>>,
+    launch_discovery: desktop_entry::DiscoveryCache,
     connect_x11: bool,
     capture_reviewed: bool,
     fronting_reviewed: bool,
@@ -378,7 +379,15 @@ pub(super) struct LinuxSession {
     trace_atspi_daemon_for_test: bool,
     #[cfg(test)]
     scope_for_test: Option<Arc<ScopePlacer>>,
+    #[cfg(test)]
+    launch_discovery_for_test: Option<Arc<LaunchDiscoveryForTest>>,
+    #[cfg(test)]
+    launch_spawns_for_test: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
+
+#[cfg(test)]
+type LaunchDiscoveryForTest =
+    dyn Fn() -> Result<desktop_entry::Snapshot, LaunchRefusal> + Send + Sync;
 
 #[cfg(feature = "desk-probe")]
 struct DeskTarget {
@@ -666,6 +675,7 @@ impl LinuxSession {
             daemon_proof: Arc::default(),
             admitted,
             identity: None,
+            launch_discovery: desktop_entry::DiscoveryCache::default(),
             connect_x11: false,
             capture_reviewed: false,
             fronting_reviewed: false,
@@ -686,6 +696,10 @@ impl LinuxSession {
             trace_atspi_daemon_for_test: false,
             #[cfg(test)]
             scope_for_test: None,
+            #[cfg(test)]
+            launch_discovery_for_test: None,
+            #[cfg(test)]
+            launch_spawns_for_test: None,
         }
     }
 
@@ -1348,13 +1362,23 @@ where
         let resolve_environment = environment.clone();
         let cancel = context.cancel.clone();
         let deadline = Instant::now() + LAUNCH_DISCOVERY_TIMEOUT;
+        let discovery_session = session.clone();
+        #[cfg(test)]
+        let discovery_for_test = session.launch_discovery_for_test.clone();
         let job = tokio::task::spawn_blocking(move || {
             // Timing out the await cannot interrupt a filesystem call. Keep
             // the slot until the blocking closure itself has finished.
             let _permit = permit;
-            desktop_entry::resolve(&resolve_identity, &resolve_environment, &target, &|| {
-                cancel.is_cancelled() || Instant::now() >= deadline
-            })
+            #[cfg(test)]
+            if let Some(discover) = discovery_for_test {
+                return discover();
+            }
+            discovery_session.launch_discovery.resolve(
+                &resolve_identity,
+                &resolve_environment,
+                &target,
+                &|| cancel.is_cancelled() || Instant::now() >= deadline,
+            )
         });
         let resolved = tokio::select! {
             biased;
@@ -1440,6 +1464,11 @@ where
         let session = session.clone();
         let cancel = context.cancel.clone();
         let opened = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(spawns) = &session.launch_spawns_for_test {
+                spawns.fetch_add(1, AtomicOrdering::Relaxed);
+                return Err("backend_unavailable");
+            }
             let runtime = tokio::runtime::Handle::current();
             launch::release(&snapshot, &identity, &environment,
                 || runtime.block_on(session.check_launch_session(epoch)), || {
