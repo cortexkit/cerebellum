@@ -11,7 +11,9 @@ fi
 work=$(mktemp -d /tmp/ck-x11-keyboard.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-cargo test --locked -p cerebellum --lib --no-run --message-format=json >"$work/artifacts"
+features=()
+if [[ ${CK_X11_KEYBOARD_DESK_PROBE:-} == 1 ]]; then features=(--features desk-probe); fi
+cargo test --locked -p cerebellum --lib --no-run --message-format=json "${features[@]}" >"$work/artifacts"
 binary=$(python3 - "$work/artifacts" <<'PY'
 import json
 import sys
@@ -39,6 +41,17 @@ tests=(
     native_x11_exact_focus_refuses_two_focused_accessibles
     native_x11_exact_focus_refuses_sibling_before_accessibility_read
     native_x11_exact_focus_refuses_a_move_while_reading_accessibility
+    native_x11_focus_history_refuses_away_and_back_during_classification
+    native_x11_history_refuses_active_property_changes_without_core_focus_change
+    native_x11_grab_refuses_focus_move_after_last_pre_grab_check
+    native_x11_grab_refuses_same_window_password_switch_and_restores
+    native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts
+    native_x11_grab_panic_disconnects_and_releases_the_server
+    native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects
+    native_x11_cancel_after_down_still_releases_on_the_retained_wire
+    native_x11_cutoff_after_down_still_releases_on_the_retained_wire
+    native_x11_session_switch_after_down_does_not_redirect_releases
+    native_x11_grab_finishes_a_balanced_chord_before_the_next_unit
     native_x11_two_conversations_and_two_processes_serialize_the_seat
     native_x11_reused_xid_is_never_reactivated_or_typed_into
     native_x11_observer_reconnect_resets_idle_after_an_admitted_post
@@ -48,6 +61,16 @@ tests=(
     native_x11_caps_lock_does_not_change_planned_case
     native_x11_real_same_group_map_change_aborts_after_the_first_post
 )
+if ((${#features[@]})); then tests+=(native_x11_desk_trace_measures_focus_posts_and_confirmations); fi
+if (($#)); then
+    for requested in "$@"; do
+        if [[ " ${tests[*]} " != *" $requested "* ]]; then
+            printf 'Unknown fixture test: %s\n' "$requested" >&2
+            exit 2
+        fi
+    done
+    tests=("$@")
+fi
 
 failed=0
 for test in "${tests[@]}"; do

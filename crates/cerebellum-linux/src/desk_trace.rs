@@ -76,6 +76,16 @@ pub struct Event {
     detail: Option<String>,
 }
 
+impl Event {
+    pub fn request(&self) -> &'static str {
+        self.request
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+}
+
 impl fmt::Display for Event {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

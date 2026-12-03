@@ -9,6 +9,9 @@
 //! The native-messaging bridge derives Linux peer and package evidence here;
 //! the callers own transport, deadlines, and the admission sequence.
 
+#[cfg(all(target_os = "linux", feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe requires debug assertions");
+
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 #[macro_export]
 #[doc(hidden)]

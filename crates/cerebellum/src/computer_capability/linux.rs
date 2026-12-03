@@ -2109,16 +2109,16 @@ impl LinuxDriver {
         }))
     }
 
-    fn keyboard_floor(
-        focus: &semantic::KeyboardFocus,
+    fn keyboard_floor<'a>(
+        focus: &'a semantic::KeyboardFocus,
         target: &bracket::Target<'_>,
         deadline: Option<std::time::Instant>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<semantic::ClassifiedFocus<'a>, &'static str> {
         let read_before = KEYBOARD_READBACK.with_borrow(|slot| {
             slot.as_ref()
                 .is_some_and(|readback| readback.focus.is_none())
         });
-        let (handle, before) = focus.read(target, deadline, read_before)?;
+        let (classified, handle, before) = focus.read(target, deadline, read_before)?;
         if read_before {
             KEYBOARD_READBACK.with_borrow_mut(|slot| {
                 if let Some(readback) = slot {
@@ -2126,7 +2126,7 @@ impl LinuxDriver {
                 }
             });
         }
-        Ok(())
+        Ok(classified)
     }
 
     fn bind_window(

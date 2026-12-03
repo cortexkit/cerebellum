@@ -45,6 +45,32 @@ pub struct KeyboardFocus {
     grant: ProcessGrant,
 }
 
+pub struct ClassifiedFocus<'a> {
+    open: &'a Open,
+    object: Object,
+    role: (u32, String),
+}
+
+impl ClassifiedFocus<'_> {
+    pub(super) fn verify_under_grab(
+        &self,
+        window_name: &str,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        // Bound the entire chain on our side: no individual AT-SPI call can
+        // wait out a D-Bus default timeout while the X server is grabbed.
+        let deadline = deadline.min(Instant::now() + Duration::from_millis(75));
+        let result = atspi::bounded(deadline, async {
+            Ok(tree::verify_keyboard_focus(self.open, &self.object, &self.role, window_name).await)
+        })
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        if Instant::now() >= deadline {
+            return Err(FOCUS_UNREADABLE);
+        }
+        result
+    }
+}
+
 impl KeyboardFocus {
     /// Read and classify the granted application's sole AT-SPI focus.
     pub fn read(
@@ -52,11 +78,10 @@ impl KeyboardFocus {
         target: &input::bracket::Target<'_>,
         cutoff: Option<Instant>,
         read_before: bool,
-    ) -> Result<(ElementHandle, Option<String>), &'static str> {
-        // GTK and Qt mark only the focus widget of the active toplevel as
-        // FOCUSED. Check X input focus against the exact client around the
-        // read, so a sibling toplevel cannot supply that flag. GTK 4 may omit
-        // the toplevel's ACTIVE state and usable screen extents.
+    ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
+        // The bracket records X focus events before these samples. Passing
+        // both samples is not enough: posting revalidates the object path
+        // while other X clients cannot change input focus.
         if target.grant != &self.grant {
             return Err(STALE);
         }
@@ -86,7 +111,7 @@ impl KeyboardFocus {
         &self,
         cutoff: Option<Instant>,
         read_before: bool,
-    ) -> Result<(ElementHandle, Option<String>), &'static str> {
+    ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
         let open = &self.open;
@@ -96,14 +121,19 @@ impl KeyboardFocus {
             "keyboard",
             "classify focused field and capture optional readback",
         );
-        atspi::bounded(deadline, async {
-            Ok(tree::floor(open, &object, true).await)
+        let (role, _) = atspi::bounded(deadline, async {
+            Ok(tree::keyboard_floor(open, &object).await)
         })
         .map_err(|_| FOCUS_UNREADABLE)??;
         let before = read_before
             .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
             .flatten();
         Ok((
+            ClassifiedFocus {
+                open,
+                object: object.clone(),
+                role,
+            },
             Arc::new(Token {
                 object,
                 grant: self.grant.clone(),

@@ -27,8 +27,8 @@ const ALT: u8 = 8;
 const SUPER: u8 = 64;
 
 pub struct Plan {
-    pub units: Vec<Vec<Step>>,
-    pub sample: Sample,
+    units: Vec<Vec<Step>>,
+    sample: Sample,
     start: KeyboardState,
     lock_variants: u8,
     map: KeyboardMap,
@@ -37,10 +37,20 @@ pub struct Plan {
 }
 
 #[derive(Clone, Copy)]
-pub struct Step {
-    pub code: u8,
-    pub down: bool,
+pub(super) struct Step {
+    code: u8,
+    down: bool,
     own_mods: u8,
+}
+
+impl Step {
+    pub(super) fn code(self) -> u8 {
+        self.code
+    }
+
+    pub(super) fn down(self) -> bool {
+        self.down
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +66,14 @@ impl From<&'static str> for Refusal {
 }
 
 impl Plan {
+    pub(super) fn units(&self) -> impl Iterator<Item = &[Step]> {
+        self.units.iter().map(Vec::as_slice)
+    }
+
+    pub(super) fn sample(&self) -> Sample {
+        self.sample
+    }
+
     pub fn preflight(
         seat: &Seat,
         action: &SyntheticAction,
@@ -153,7 +171,7 @@ impl Plan {
         Ok(())
     }
 
-    pub fn check(&self, seat: &Seat, step: Step, posted: bool) -> Result<(), &'static str> {
+    pub(super) fn check(&self, seat: &Seat, step: Step, posted: bool) -> Result<(), &'static str> {
         let mut expect = self.start;
         expect.base |= step.own_mods;
         expect.effective |= step.own_mods;
