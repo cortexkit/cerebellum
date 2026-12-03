@@ -7,6 +7,8 @@
 //! Enable accessibility in the desktop session. In the VM's active X Keyboard Extension group,
 //! map exact EuroSign/Lstroke and the legacy `topleftradical` keysym (but not
 //! the exact U+250C keysym). The probe only reads the map; it never changes it.
+//! Pass `--repeat N` to measure background typing of 20 characters in Zenity
+//! (GTK 3), GNOME Text Editor (GTK 4) and Kate (Qt) rather than the numbered rows.
 
 #[cfg(not(all(target_os = "linux", feature = "desk-probe")))]
 fn main() {
@@ -31,6 +33,7 @@ mod linux_desk_observation;
 mod linux {
     use std::{
         cell::Cell,
+        collections::BTreeMap,
         env, fs,
         future::Future,
         io::{self, Write},
@@ -191,14 +194,23 @@ mod linux {
         }
 
         fn trace_details(&mut self) -> io::Result<()> {
+            self.trace_grab_times().map(drop)
+        }
+
+        fn trace_grab_times(&mut self) -> io::Result<Vec<Duration>> {
             let (omitted, events) = self.trace.drain();
+            let mut grabs = Vec::new();
             if omitted != 0 {
                 writeln!(self.log, "trace: {omitted} older records omitted")?;
             }
             for event in events {
+                if event.request() == "hold X11 server grab" {
+                    grabs.push(event.elapsed());
+                }
                 writeln!(self.log, "{event}")?;
             }
-            self.log.flush()
+            self.log.flush()?;
+            Ok(grabs)
         }
 
         fn cleanup_editor(&mut self) -> Result<()> {
@@ -306,7 +318,7 @@ mod linux {
         }
     }
 
-    async fn check(run: &mut Run, stalls: &Cell<usize>) -> Result<()> {
+    async fn check(run: &mut Run, stalls: &Cell<usize>, repeat: Option<usize>) -> Result<()> {
         let desktop = observed(desk_step!(
             "check",
             "resolve logind/AT-SPI session",
@@ -331,6 +343,9 @@ mod linux {
             "initialize Linux app identity reader",
             IdentityReader::new()
         ))?;
+        if let Some(repeat) = repeat {
+            return repeat_keyboard(run, &desktop, &reader, stalls, repeat).await;
+        }
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
         run.trace_details()?;
@@ -1032,6 +1047,152 @@ mod linux {
         tokio::time::sleep(Duration::from_millis(1200)).await;
     }
 
+    const REPEAT_TEXT: &str = "abcdefghijklmnopqrst";
+
+    fn repeat_count(mut arguments: impl Iterator<Item = String>) -> Result<Option<usize>> {
+        match (
+            arguments.next().as_deref(),
+            arguments.next(),
+            arguments.next(),
+        ) {
+            (None, None, None) => Ok(None),
+            (Some("--repeat"), Some(count), None) => count
+                .parse::<std::num::NonZeroUsize>()
+                .map(|count| Some(count.get()))
+                .map_err(|_| "--repeat requires a positive integer".into()),
+            _ => Err("usage: linux_desk_check [--repeat N]".into()),
+        }
+    }
+
+    #[derive(Default)]
+    struct RepeatStats {
+        succeeded: usize,
+        refusals: BTreeMap<String, usize>,
+        calls: Vec<Duration>,
+        grabs: Vec<Duration>,
+    }
+
+    fn median_and_max(samples: &mut [Duration]) -> (Option<Duration>, Option<Duration>) {
+        if samples.is_empty() {
+            return (None, None);
+        }
+        samples.sort_unstable();
+        let middle = samples.len() / 2;
+        let median = if samples.len().is_multiple_of(2) {
+            samples[middle - 1] + (samples[middle] - samples[middle - 1]) / 2
+        } else {
+            samples[middle]
+        };
+        (Some(median), samples.last().copied())
+    }
+
+    async fn repeat_keyboard(
+        run: &mut Run,
+        desktop: &session::DesktopSession,
+        reader: &IdentityReader,
+        stalls: &Cell<usize>,
+        count: usize,
+    ) -> Result<()> {
+        let display = desktop
+            .environment
+            .get("DISPLAY")
+            .ok_or("logind has no DISPLAY")?;
+        if env::var("DISPLAY").as_deref() != Ok(display.as_str()) {
+            return Err("the terminal DISPLAY does not match the live desktop session".into());
+        }
+        let x = X11Observer {
+            display,
+            authority: desktop.environment.get("XAUTHORITY").map(Path::new),
+            connection: Reconnect::new(stalls),
+        };
+        for (toolkit, executable, fresh) in [
+            ("GTK 3 (zenity)", "/usr/bin/zenity", None),
+            (
+                "GTK 4 (gnome-text-editor)",
+                "/usr/bin/gnome-text-editor",
+                Some("--standalone"),
+            ),
+            ("Qt (kate)", "/usr/bin/kate", Some("--startanon")),
+        ] {
+            let mut stats = RepeatStats::default();
+            let result = async {
+                let title = run.scratch.file_name().and_then(|name| name.to_str()).ok_or("invalid scratch name")?;
+                let program = Path::new(executable).file_name().and_then(|name| name.to_str()).ok_or("invalid scratch program")?;
+                let title = format!("scratch-{program}-{title}");
+                let mut command = process::Command::new(executable);
+                if let Some(flag) = fresh {
+                    let document = run.scratch.join(format!("{title}.txt"));
+                    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&document)?;
+                    command.arg(flag).arg(document);
+                } else {
+                    command.args(["--entry", "--title", &title, "--text", "Cerebellum scratch input only"]);
+                }
+                command.env("GTK_A11Y", "atspi").env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+                for (variable, name) in [("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
+                    let scratch = run.scratch.join(format!("{program}-{name}"));
+                    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+                    command.env(variable, scratch);
+                }
+                command.env("GSETTINGS_BACKEND", "memory");
+                let target = OwnedWindow::start(&x, &mut command, title).await?;
+                let app = observed(reader.prove(target.generation.pid))?;
+                if app.generation != target.generation {
+                    return Err("the scratch editor changed process generation".into());
+                }
+                let previous_title = format!("Cerebellum previous {}", target.generation.pid);
+                let previous = OwnedWindow::start(
+                    &x,
+                    process::Command::new("/usr/bin/xmessage").args(["-title", &previous_title, "Cerebellum desk check: previous window"]),
+                    previous_title,
+                ).await?;
+                previous.activate(&x).await?;
+                let probe = Probe::new();
+                let mismatch = probe.calls.require_linux_target(target.xid, target.generation)?;
+                refresh_target_read(run, &probe, &app.subject, toolkit).await?;
+                run.trace_details()?;
+                for attempt in 1..=count {
+                    idle().await;
+                    target.check(&x).await?;
+                    previous.check(&x).await?;
+                    if x.active_window().await? != Some(previous.xid) {
+                        return Err("refusing to repeat: the owned previous window is not active".into());
+                    }
+                    let began = Instant::now();
+                    let reply = probe.call("computer.type", json!({"target":&app.subject,"text":REPEAT_TEXT})).await;
+                    let elapsed = began.elapsed();
+                    stats.calls.push(elapsed);
+                    stats.grabs.extend(run.trace_grab_times()?);
+                    if mismatch.load(Ordering::Acquire) {
+                        return Err("the served typing target was not the owned scratch window".into());
+                    }
+                    let outcome = reply["outcome"].as_str().unwrap_or("missing_outcome");
+                    let reason = reply["reason"].as_str().unwrap_or("no_reason");
+                    let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
+                    let posts = reply["posts_returned"].as_u64().unwrap_or_default();
+                    run.detail(format_args!("{toolkit} attempt {attempt}: 20 characters in {elapsed:?}; outcome={outcome} reason={reason} posts={posts} restore={restore}"))?;
+                    if posts == 40 && matches!(outcome, "delivery_unconfirmed" | "completed") && restore == "restored" {
+                        stats.succeeded += 1;
+                    } else {
+                        *stats.refusals.entry(format!("{outcome}/{reason} (restore={restore})")).or_default() += 1;
+                    }
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }.await;
+            if let Err(error) = result {
+                run.detail(format_args!("{toolkit} repeat stopped: {error}"))?;
+                run.failures += 1;
+            }
+            let (grab_median, grab_max) = median_and_max(&mut stats.grabs);
+            let (call_median, call_max) = median_and_max(&mut stats.calls);
+            run.detail(format_args!(
+                "{toolkit}: attempted {}/{count}; succeeded={} (40 posts and restored, not proof of receipt); refused={} reasons={:?}; grab samples={} median={grab_median:?} max={grab_max:?}; 20-character end-to-end median={call_median:?} max={call_max:?}",
+                stats.calls.len(), stats.succeeded, stats.refusals.values().sum::<usize>(), stats.refusals,
+                stats.grabs.len(),
+            ))?;
+        }
+        Ok(())
+    }
+
     async fn keyboard_rows(
         run: &mut Run,
         probe: &Probe,
@@ -1411,11 +1572,67 @@ mod linux {
         Ok(())
     }
 
+    #[tokio::main]
+    pub async fn main() {
+        let repeat = repeat_count(env::args().skip(1)).unwrap_or_else(|error| {
+            eprintln!("linux_desk_check: {error}");
+            process::exit(2);
+        });
+        let mut run = match Run::prepare() {
+            Ok(run) => run,
+            Err(error) => {
+                eprintln!("linux_desk_check: {error}");
+                process::exit(2);
+            }
+        };
+        let trace = run.trace.clone();
+        let stalls = Cell::new(0);
+        let result = trace
+            .scope("probe observation", check(&mut run, &stalls, repeat))
+            .await;
+        let cleaned = run.cleanup_editor();
+        let flushed = run
+            .trace_details()
+            .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
+            .map_err(Into::into);
+        if let Err(error) = result.and(cleaned).and(flushed) {
+            let _ = run.line(format_args!("ABORT: {error}"));
+            process::exit(1);
+        }
+        if run.failures != 0 {
+            process::exit(1);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use cerebellum::cingulate_client::route::CingulateOpener;
 
+        #[test]
+        fn repeat_requires_a_positive_count() {
+            let parse =
+                |values: &[&str]| repeat_count(values.iter().map(|value| (*value).to_owned()));
+            assert_eq!(parse(&[]).unwrap(), None);
+            assert_eq!(parse(&["--repeat", "2"]).unwrap(), Some(2));
+            assert!(parse(&["--repeat"]).is_err());
+            assert!(parse(&["--repeat", "0"]).is_err());
+            assert!(parse(&["--repeat", "2", "unused"]).is_err());
+        }
+
+        #[test]
+        fn repeat_grab_trace_reports_the_middle_and_longest_samples() {
+            use std::time::Duration;
+            let mut samples = [11, 3, 5, 1].map(Duration::from_millis);
+            assert_eq!(
+                median_and_max(&mut samples),
+                (
+                    Some(Duration::from_millis(4)),
+                    Some(Duration::from_millis(11))
+                )
+            );
+            assert_eq!(median_and_max(&mut []), (None, None));
+        }
         #[tokio::test]
         async fn typing_waits_for_a_successful_fresh_read() {
             let fresh = Cell::new(false);
@@ -1513,34 +1730,6 @@ mod linux {
                 editor_generation_is_current(expected, ProcessGenerationReading::NotPermitted)
                     .is_err()
             );
-        }
-    }
-
-    #[tokio::main]
-    pub async fn main() {
-        let mut run = match Run::prepare() {
-            Ok(run) => run,
-            Err(error) => {
-                eprintln!("linux_desk_check: {error}");
-                process::exit(2);
-            }
-        };
-        let trace = run.trace.clone();
-        let stalls = Cell::new(0);
-        let result = trace
-            .scope("probe observation", check(&mut run, &stalls))
-            .await;
-        let cleaned = run.cleanup_editor();
-        let flushed = run
-            .trace_details()
-            .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
-            .map_err(Into::into);
-        if let Err(error) = result.and(cleaned).and(flushed) {
-            let _ = run.line(format_args!("ABORT: {error}"));
-            process::exit(1);
-        }
-        if run.failures != 0 {
-            process::exit(1);
         }
     }
 }

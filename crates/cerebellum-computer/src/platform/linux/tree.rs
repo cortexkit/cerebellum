@@ -79,7 +79,24 @@ pub(super) fn payment(attributes: &Attributes) -> bool {
 }
 
 pub(super) async fn floor(open: &Open, object: &Object, writing: bool) -> Result<(), &'static str> {
-    walk_floor(open, object, writing, None).await
+    walk_floor(open, object, writing, None, |_, _| {}).await
+}
+
+pub(super) async fn keyboard_floor(
+    open: &Open,
+    object: &Object,
+) -> Result<((u32, String), Option<Object>), &'static str> {
+    let mut field = None;
+    let mut frame = None;
+    walk_floor(open, object, true, None, |current, raw| {
+        if current == object {
+            field = Some(raw.clone());
+        } else if frame.is_none() && current != &open.root && role(raw) == "AXWindow" {
+            frame = Some(current.clone());
+        }
+    })
+    .await?;
+    Ok((field.ok_or("focus_unreadable")?, frame))
 }
 
 const MAX_FLOOR_NODES: usize = 64;
@@ -92,6 +109,7 @@ async fn walk_floor(
     object: &Object,
     writing: bool,
     cache: Option<&mut ReadFloors>,
+    mut seen_role: impl FnMut(&Object, &(u32, String)),
 ) -> Result<(), &'static str> {
     let bus = &open.live.bus;
     let mut current = object.clone();
@@ -110,7 +128,10 @@ async fn walk_floor(
         }
         visited.push(current.clone());
         match floor_role(bus, &current).await {
-            Ok(is_web) => web |= is_web,
+            Ok(raw) => {
+                web |= raw.1 == "document web";
+                seen_role(&current, &raw);
+            }
             Err(reason) => break Err(reason),
         }
         if current == open.root {
@@ -141,12 +162,12 @@ async fn walk_floor(
     }
 }
 
-async fn floor_role(bus: &Bus, object: &Object) -> Result<bool, &'static str> {
+async fn floor_role(bus: &Bus, object: &Object) -> Result<(u32, String), &'static str> {
     let raw = bus.role(object).await.map_err(floor_error)?;
     if password(&raw) || payment(&bus.attributes(object).await.map_err(floor_error)?) {
         return Err("secure_field_focused");
     }
-    Ok(raw.1 == "document web")
+    Ok(raw)
 }
 
 fn floor_error(error: Error) -> &'static str {
@@ -154,6 +175,34 @@ fn floor_error(error: Error) -> &'static str {
         Error::Stale => STALE,
         _ => "focus_unreadable",
     }
+}
+
+pub(super) async fn verify_keyboard_focus(
+    open: &Open,
+    object: &Object,
+    expected_role: &(u32, String),
+    window_name: &str,
+) -> Result<(), &'static str> {
+    let bus = &open.live.bus;
+    let bits = bus.state(object).await.map_err(floor_error)?;
+    if state(&bits, DEFUNCT) != Some(false) || state(&bits, FOCUSED) != Some(true) {
+        return Err("focus_unreadable");
+    }
+    let (observed_role, frame) = keyboard_floor(open, object).await?;
+    if &observed_role != expected_role || focused(open).await.map_err(floor_error)? != *object {
+        return Err("focus_unreadable");
+    }
+    let frame = frame.ok_or("focus_unreadable")?;
+    let bits = bus.state(&frame).await.map_err(floor_error)?;
+    // Titles are not unique. The name is a sanity check; exact XID focus,
+    // uninterrupted X focus history and the object-path re-read bind typing.
+    if state(&bits, ACTIVE) != Some(true)
+        || state(&bits, DEFUNCT) != Some(false)
+        || bus.name(&frame).await.map_err(floor_error)? != window_name
+    {
+        return Err("focus_unreadable");
+    }
+    Ok(())
 }
 
 pub(super) async fn focused(open: &Open) -> Result<Object, Error> {
@@ -287,7 +336,7 @@ impl Reader<'_> {
             let window = translated == Some("AXWindow");
             let active = state(&bits, ACTIVE) == Some(true);
             let value = if has(&interfaces, "Text")
-                && walk_floor(self.open, &object, false, Some(&mut self.floors))
+                && walk_floor(self.open, &object, false, Some(&mut self.floors), |_, _| {})
                     .await
                     .is_ok()
             {

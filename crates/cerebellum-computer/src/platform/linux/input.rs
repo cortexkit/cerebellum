@@ -52,6 +52,8 @@ impl Seat {
             group_change: 0,
             last_group: connection.keyboard_state()?.group,
             inputs: 0,
+            focus_watch: None,
+            focus_changes: 0,
         };
         if !observer.devices.has_physical_slave || !connection.xtest_available() {
             return Err(Error::Unreadable);
@@ -165,6 +167,27 @@ impl Seat {
 
     pub fn sample(&self) -> Result<Sample, &'static str> {
         self.take_sample().map_err(|_| UNAVAILABLE)
+    }
+
+    fn watch_keyboard_focus(&self, window: u32) -> Result<u64, &'static str> {
+        let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.consume(&mut observer, None, None)?;
+        observer.focus_watch = Some(window);
+        self.connection
+            .watch_keyboard_focus(window)
+            .map_err(|error| match error {
+                Error::Connection => UNAVAILABLE,
+                _ => FOCUS,
+            })?;
+        // Do not drain after subscribing: those events belong to the history,
+        // even if the first input-focus sample has not yet been taken.
+        Ok(observer.focus_changes)
+    }
+
+    fn require_unchanged_focus(&self, since: u64) -> Result<(), &'static str> {
+        let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.consume(&mut observer, None, None)?;
+        (observer.focus_changes == since).then_some(()).ok_or(FOCUS)
     }
 
     pub(super) fn sample_before(&self, deadline: Instant) -> Result<Option<Sample>, &'static str> {
@@ -434,6 +457,8 @@ struct Observer {
     group_change: u64,
     last_group: u8,
     inputs: u64,
+    focus_watch: Option<u32>,
+    focus_changes: u64,
 }
 
 impl Observer {
@@ -493,6 +518,13 @@ impl Observer {
                 InputReading::Destroyed(id) => {
                     self.watches.remove(&id);
                 }
+                InputReading::Focus(id) if self.focus_watch == Some(id) => {
+                    self.focus_changes = self.focus_changes.wrapping_add(1);
+                }
+                InputReading::ActiveWindowChanged => {
+                    self.focus_changes = self.focus_changes.wrapping_add(1);
+                }
+                InputReading::Focus(_) => {}
                 InputReading::ButtonReleased { .. } => {}
                 InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
                 InputReading::Group(group) if group != self.last_group => {
@@ -779,6 +811,8 @@ mod pivot_tests {
             group_change: 0,
             last_group: 0,
             inputs: 0,
+            focus_watch: None,
+            focus_changes: 0,
         }
     }
 

@@ -42,8 +42,10 @@ const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
+mod keyboard;
 mod record;
 pub use button::{ReleaseWindow, ServerGrab};
+pub use keyboard::KeyboardGrab;
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
 
 #[cfg(feature = "x11-test-support")]
@@ -197,11 +199,13 @@ fn io_limits() -> (Option<Instant>, bool) {
 
 // GrabServer belongs to the wire, so callers on another thread must not
 // lengthen its I/O limit while the grab is armed.
-struct GrabScope<'a>(&'a AtomicUsize);
+struct GrabScope<'a>(&'a AtomicUsize, usize);
+
+const KEYBOARD_GRAB: usize = 1 << (usize::BITS - 1);
 
 impl Drop for GrabScope<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
 
@@ -220,8 +224,8 @@ fn check_request_deadline() -> Result<(), Error> {
     check_deadline().map_err(|_| Error::Connection)
 }
 
-impl Stream for BoundedStream {
-    fn poll(&self, mode: PollMode) -> io::Result<()> {
+impl BoundedStream {
+    fn wait_ready(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
         let (deadline, tight) = io_limits();
         let tight_end = started + IO_LIMIT;
@@ -269,17 +273,46 @@ impl Stream for BoundedStream {
         }
     }
 
+    fn shut_down(&self) {
+        // SAFETY: this stream owns the live descriptor.
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+
+    fn shut_down_on_grab_io_failure(&self, error: &io::Error) {
+        if self.1.load(Ordering::Acquire) & KEYBOARD_GRAB != 0
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        {
+            // Some callers report an unreadable sample without its wire
+            // error. The socket must still release an armed keyboard grab.
+            self.shut_down();
+        }
+    }
+}
+
+impl Stream for BoundedStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        self.wait_ready(mode)
+            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
+    }
+
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         // x11rb only enqueues the packets already read in this batch if its
         // nonblocking reader stops with WouldBlock. A blocking caller will
         // still get TimedOut from poll when it waits for an unread reply.
         check_deadline().map_err(|_| io::ErrorKind::WouldBlock)?;
-        self.0.read(buf, fds)
+        self.0
+            .read(buf, fds)
+            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         check_deadline()?;
-        self.0.write(buf, fds)
+        self.0
+            .write(buf, fds)
+            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
     }
 
     fn write_vectored(
@@ -288,7 +321,9 @@ impl Stream for BoundedStream {
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
         check_deadline()?;
-        self.0.write_vectored(buf, fds)
+        self.0
+            .write_vectored(buf, fds)
+            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
     }
 }
 
@@ -484,7 +519,7 @@ pub struct Connection {
     #[cfg(feature = "x11-test-support")]
     before_image_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
-    after_key_post: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_key_post: std::sync::Mutex<Option<fixture::keyboard::KeyPostHook>>,
     #[cfg(feature = "x11-test-support")]
     after_button_press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
@@ -676,13 +711,12 @@ impl Connection {
     fn grab_scope(&self) -> GrabScope<'_> {
         let grabs = &self.wire.stream().1;
         grabs.fetch_add(1, Ordering::AcqRel);
-        GrabScope(grabs)
+        GrabScope(grabs, 1)
     }
 
     fn disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
-        // SAFETY: this connection owns the live stream descriptor.
-        unsafe { libc::shutdown(self.wire.stream().0.as_raw_fd(), libc::SHUT_RDWR) };
+        self.wire.stream().shut_down();
     }
 
     fn probe_grab(
@@ -1068,6 +1102,15 @@ impl Connection {
                 Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
                     InputReading::Destroyed(e.window)
                 }
+                Event::FocusIn(e) if e.response_type & 0x80 == 0 => InputReading::Focus(e.event),
+                Event::FocusOut(e) if e.response_type & 0x80 == 0 => InputReading::Focus(e.event),
+                Event::PropertyNotify(e)
+                    if e.response_type & 0x80 == 0
+                        && e.window == self.root()
+                        && e.atom == self.atoms.active =>
+                {
+                    InputReading::ActiveWindowChanged
+                }
                 Event::XkbNewKeyboardNotify(event) if event.response_type & 0x80 == 0 => {
                     InputReading::NewKeyboard {
                         sequence,
@@ -1102,7 +1145,7 @@ impl Connection {
         {
             let after = self.after_key_post.lock().unwrap().take();
             if let Some(after) = after {
-                after();
+                after(self);
             }
         }
         Ok(sequence)
@@ -1899,6 +1942,8 @@ pub enum InputReading {
     Raw(u16, RawInput, u32),
     ButtonReleased { window: u32, detail: u32, time: u32 },
     Destroyed(u32),
+    Focus(u32),
+    ActiveWindowChanged,
     KeymapChanged,
     NewKeyboard { sequence: u64, destination: u16 },
     Group(u8),

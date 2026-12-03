@@ -15,7 +15,7 @@ use super::{DriverError, ProcessGrant};
 use crate::app_state::source::{ElementHandle, ElementToken, RawAppState, RawElement, ReadBounds};
 
 mod actions;
-pub use actions::KeyboardFocus;
+pub use actions::{ClassifiedFocus, KeyboardFocus};
 pub mod input;
 pub mod launch;
 pub mod picture;

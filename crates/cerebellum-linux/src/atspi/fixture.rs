@@ -470,6 +470,9 @@ impl Accessible {
             state |= 1 << 7;
         }
         let reading = self.effects.focus();
+        if self.node.path == WINDOW && reading != KeyboardFocus::None {
+            state |= 1 << 1;
+        }
         if self.node.path == ENTRY && reading == KeyboardFocus::Unreadable {
             return Err(fdo::Error::Failed("fixture focus is unreadable".into()));
         }

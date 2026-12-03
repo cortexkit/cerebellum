@@ -1,11 +1,11 @@
 //! Reparenting EWMH keyboard fixture on an isolated display.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use x11rb::connection::{Connection as _, RequestConnection as _};
+use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self as x, ConnectionExt as _};
@@ -17,12 +17,97 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::Connection;
 
 pub fn after_next_key_post(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    after_next_key_post_on_wire(connection, move |_| action());
+}
+
+pub(in crate::x11) type KeyPostHook = Box<dyn FnOnce(&Connection) + Send>;
+
+pub fn after_next_key_post_on_wire(
+    connection: &Connection,
+    action: impl FnOnce(&Connection) + Send + 'static,
+) {
     assert!(connection
         .after_key_post
         .lock()
         .unwrap()
         .replace(Box::new(action))
         .is_none());
+}
+
+pub fn before_next_server_grab(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_keyboard_grab
+        .replace(Box::new(action))
+        .is_none());
+}
+
+pub fn after_next_server_grab(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .after_keyboard_grab
+        .replace(Box::new(action))
+        .is_none());
+}
+
+pub fn fail_next_ungrab_sync(connection: &Connection) {
+    connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .fail_keyboard_ungrab_sync = true;
+}
+
+/// Inject an ambient input or map change while the posting wire holds the
+/// server; requests on a fixture peer would wait until after the grab.
+pub fn device_key_on_wire(connection: &Connection, keyboard: u16, key: u8, down: bool) {
+    device_key(&connection.wire, keyboard, key, down);
+}
+
+pub fn replace_keysym_on_wire(connection: &Connection, code: u8, replacement: u8) {
+    connection
+        .wire
+        .change_keyboard_mapping(
+            1,
+            code,
+            2,
+            &[
+                u32::from(replacement),
+                u32::from(replacement.to_ascii_uppercase()),
+            ],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
+fn device_key(wire: &impl x11rb::connection::Connection, keyboard: u16, key: u8, down: bool) {
+    let xi = wire
+        .extension_information(xinput::X11_EXTENSION_NAME)
+        .unwrap()
+        .unwrap();
+    let event = if down {
+        xinput::DEVICE_KEY_PRESS_EVENT
+    } else {
+        xinput::DEVICE_KEY_RELEASE_EVENT
+    };
+    // The core event form ignores deviceid and always uses the XTEST slave.
+    wire.xtest_fake_input(
+        xi.first_event + event,
+        key,
+        0,
+        0,
+        0,
+        0,
+        u8::try_from(keyboard).unwrap(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
 }
 
 pub fn after_next_button_press(connection: &Connection, action: impl FnOnce() + Send + 'static) {
@@ -74,6 +159,7 @@ impl PeerWindow {
                 | x::EventMask::BUTTON_PRESS
                 | x::EventMask::BUTTON_RELEASE,
         );
+        set_fixture_title(&app, window);
         if parent.is_some() {
             app.map_window(window).unwrap().check().unwrap();
         }
@@ -210,6 +296,7 @@ struct Wm {
     x: RustConnection,
     root: u32,
     active: u32,
+    last_active: AtomicU32,
     stack: u32,
     restack: u32,
     delay_ms: AtomicU64,
@@ -253,12 +340,14 @@ impl Desk {
         let target = create();
         let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
         let active = atom(b"_NET_ACTIVE_WINDOW");
+        set_fixture_title(&app, target);
         let stack = atom(b"_NET_CLIENT_LIST_STACKING");
         let restack = atom(b"_NET_RESTACK_WINDOW");
         let wm = Arc::new(Wm {
             x,
             root,
             active,
+            last_active: AtomicU32::new(0),
             stack,
             restack,
             delay_ms: AtomicU64::new(0),
@@ -328,6 +417,10 @@ impl Desk {
     pub fn focus(&self, id: Option<u32>) {
         self.wm.focus(id);
     }
+
+    pub fn publish_active_only(&self, id: u32) {
+        self.wm.set_active_property(Some(id));
+    }
     pub fn active(&self) -> Option<u32> {
         let x = &self.wm;
         let value =
@@ -337,6 +430,12 @@ impl Desk {
                 .unwrap();
         let mut ids = value.value32().unwrap();
         ids.next().filter(|&id| id != 0)
+    }
+
+    /// Fixture app state can be read even while another client owns the server.
+    pub fn active_without_x(&self) -> Option<u32> {
+        let active = self.wm.last_active.load(Ordering::Acquire);
+        (active != 0).then_some(active)
     }
     pub fn requests(&self) -> Vec<u32> {
         self.wm.messages.lock().unwrap().clone()
@@ -497,30 +596,7 @@ impl Desk {
     }
 
     pub fn device_key(&self, keyboard: u16, key: u8, down: bool) {
-        let xi = self
-            .app
-            .extension_information(xinput::X11_EXTENSION_NAME)
-            .unwrap()
-            .unwrap();
-        let event = if down {
-            xinput::DEVICE_KEY_PRESS_EVENT
-        } else {
-            xinput::DEVICE_KEY_RELEASE_EVENT
-        };
-        // The core event form ignores deviceid and always uses the XTEST slave.
-        self.app
-            .xtest_fake_input(
-                xi.first_event + event,
-                key,
-                0,
-                0,
-                0,
-                0,
-                u8::try_from(keyboard).unwrap(),
-            )
-            .unwrap()
-            .check()
-            .unwrap();
+        device_key(&self.app, keyboard, key, down);
     }
 
     pub fn device_key_is_down(&self, keyboard: u16, key: u8) -> bool {
@@ -557,22 +633,6 @@ impl Desk {
                 x::ModMask::default(),
                 false,
                 0,
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-    }
-
-    pub fn replace_keysym(&self, code: u8, replacement: u8) {
-        self.app
-            .change_keyboard_mapping(
-                1,
-                code,
-                2,
-                &[
-                    u32::from(replacement),
-                    u32::from(replacement.to_ascii_uppercase()),
-                ],
             )
             .unwrap()
             .check()
@@ -692,7 +752,8 @@ impl Drop for Desk {
 }
 
 impl Wm {
-    fn focus(&self, id: Option<u32>) {
+    fn set_active_property(&self, id: Option<u32>) {
+        self.last_active.store(id.unwrap_or(0), Ordering::Release);
         self.x
             .change_property32(
                 x::PropMode::REPLACE,
@@ -704,6 +765,10 @@ impl Wm {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    fn focus(&self, id: Option<u32>) {
+        self.set_active_property(id);
         self.x
             .set_input_focus(
                 x::InputFocus::PARENT,
@@ -743,6 +808,20 @@ fn window(c: &RustConnection, parent: u32, mask: x::EventMask) -> u32 {
     let id = c.generate_id().unwrap();
     create_window(c, id, parent, mask);
     id
+}
+
+fn set_fixture_title(app: &RustConnection, window: u32) {
+    let atom = |name| app.intern_atom(false, name).unwrap().reply().unwrap().atom;
+    app.change_property8(
+        x::PropMode::REPLACE,
+        window,
+        atom(b"_NET_WM_NAME"),
+        atom(b"UTF8_STRING"),
+        b"Editor window",
+    )
+    .unwrap()
+    .check()
+    .unwrap();
 }
 
 fn key_events(app: &RustConnection) -> Vec<(u32, u8, bool, u16)> {
