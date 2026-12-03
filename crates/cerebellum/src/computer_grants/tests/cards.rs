@@ -8,6 +8,218 @@ fn grants() -> Arc<ComputerGrants> {
     ))
 }
 
+struct AppProcessFixture {
+    pid: u32,
+    generation: std::sync::atomic::AtomicU32,
+    writable: bool,
+}
+
+struct SignerFixture(AppIdentity);
+
+impl AppCode for SignerFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Ok(self.0.clone())
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(self.0.designated_requirement == requirement)
+    }
+}
+
+#[tokio::test]
+async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
+    let golden =
+        include_str!("../../../tests/fixtures/cingulate-consent-cards-v1/app-control.json");
+    for (case, display, team_id, requirement, ad_hoc, expect_always) in [
+        (
+            "macOS signed",
+            "Editor",
+            Some("ABCDE12345"),
+            "certificate leaf[subject.OU] = \"ABCDE12345\"",
+            false,
+            true,
+        ),
+        (
+            "Linux unpackaged",
+            "Editor",
+            None,
+            "unpackaged fixture digest",
+            true,
+            false,
+        ),
+        (
+            "Windows machine-wide signed",
+            "Editor (any program this publisher, Example, signs as editor.exe)",
+            None,
+            "machine-wide fixture signer",
+            false,
+            false,
+        ),
+    ] {
+        let service = CardService::new();
+        let grants = grants();
+        let consent = context(TestCarrier::new(&service));
+        let need = GrantNeed::App {
+            bundle_identity: "com.example.Editor".into(),
+            display_name: display.into(),
+            code: Arc::new(SignerFixture(AppIdentity {
+                team_id: team_id.map(str::to_owned),
+                designated_requirement: requirement.into(),
+                ad_hoc,
+                apple_anchored: false,
+            })),
+        };
+        let task = tokio::spawn(async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        });
+        let card = service.card(1, 1).await;
+        let mut expected: Value = serde_json::from_str(golden).unwrap();
+        expected.as_object_mut().unwrap().remove("requester_ref");
+        if !expect_always {
+            expected["scope"] = json!({"app": "com.example.Editor"});
+            assert_eq!(
+                expected["options"].as_array_mut().unwrap().remove(1)["id"],
+                "allow_always"
+            );
+        }
+        if case == "Windows machine-wide signed" {
+            expected["options"][0]["label"] = json!(format!("Use {display} for 30 minutes"));
+            expected["prompt"] = json!(format!("Allow access to {display}?"));
+            expected["target"]["label"] = json!(display);
+        }
+        let actual = &service.calls()[0].1;
+        assert_eq!(
+            serde_json::to_string(actual).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "{case}"
+        );
+        assert!(service.answer(card.header.corr, ScriptedAnswer::NoAnswer));
+        assert!(task.await.unwrap().is_err());
+    }
+}
+
+impl AppCode for AppProcessFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        SignedByFixtureTeam.identity()
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        SignedByFixtureTeam.satisfies(requirement)
+    }
+
+    fn process_approval(
+        &self,
+    ) -> Result<Option<cerebellum_computer::platform::ProcessGrant>, AppIdentityUnreadable> {
+        let generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+        if generation == 0 {
+            return Err(AppIdentityUnreadable::Failed {
+                detail: "app exited".into(),
+            });
+        }
+        Ok(self
+            .writable
+            .then(|| cerebellum_computer::platform::ProcessGrant {
+                pid: self.pid,
+                bundle_identity: "com.example.Editor".into(),
+                process_generation_evidence: generation.to_string(),
+            }))
+    }
+}
+
+#[tokio::test]
+async fn writable_app_approval_only_covers_the_exact_running_process() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let service = CardService::new();
+    let grants = grants();
+    let consent = Arc::new(context(TestCarrier::new(&service)));
+    let code = Arc::new(AppProcessFixture {
+        pid: 23,
+        generation: 1.into(),
+        writable: true,
+    });
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.Editor".into(),
+        display_name: "Editor".into(),
+        code: code.clone(),
+    };
+    let require = || {
+        let (grants, need, consent) = (grants.clone(), need.clone(), consent.clone());
+        tokio::spawn(async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        })
+    };
+    let task = require();
+    let card = service.card(1, 1).await;
+    let request = &service.calls()[0].1;
+    let choices: Vec<_> = request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["allow_running_app", "deny"]);
+    assert_eq!(request["options"][0]["label"], "Allow until the app closes");
+    assert_eq!(
+        request["options"][0]["detail"],
+        "Other programs can change this app's files"
+    );
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_always"}))
+    ));
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ConsentRefusal::Unavailable {
+            reason: "unrecognized_answer",
+            ..
+        })
+    ));
+    assert!(!grants.holds(&consent.caller, &need));
+
+    let task = require();
+    let card = service.card(1, 1).await;
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    let admission = task.await.unwrap().unwrap();
+    assert!(admission.commit());
+    assert!(grants.holds(&consent.caller, &need));
+    assert!(grants
+        .agent_grants()
+        .live_rows(None, grants.agent_grants().now_ms())
+        .unwrap()
+        .is_empty());
+    let other_conversation = GrantCaller {
+        conversation_key: "another".into(),
+        ..consent.caller.clone()
+    };
+    assert!(!grants.holds(&other_conversation, &need));
+    code.generation.store(0, Relaxed);
+    assert!(!admission.commit());
+    code.generation.store(2, Relaxed);
+    assert!(!admission.commit());
+    assert!(!grants.holds(&consent.caller, &need));
+
+    let task = require();
+    let relaunched = service.card(1, 1).await;
+    assert_ne!(relaunched.header.corr, card.header.corr);
+    assert!(service.answer(
+        relaunched.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    let new_admission = task.await.unwrap().unwrap();
+    assert!(new_admission.commit());
+    grants.forget_conversation_questions(&consent.caller.conversation_key);
+    assert!(!new_admission.commit());
+    assert!(!grants.holds(&consent.caller, &need));
+}
+
 #[tokio::test]
 async fn takeover_once_never_writes_a_row_and_the_next_call_asks_again() {
     let service = CardService::new();

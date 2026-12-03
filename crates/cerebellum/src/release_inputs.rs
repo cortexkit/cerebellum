@@ -7,6 +7,12 @@ use crate::{computer, ComputerReleaseInputs};
 /// supply each attestation before compilation. Starting a binary with a new
 /// environment value cannot manufacture a review after the binary was built.
 pub(super) fn compiled_release_inputs() -> ComputerReleaseInputs {
+    #[cfg(windows)]
+    let windows_app_identity_review_revision =
+        computer::platform::windows::identity::APP_IDENTITY_REVIEW;
+    #[cfg(not(windows))]
+    let windows_app_identity_review_revision =
+        option_env!("CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION");
     let semantic_actuation_review_revision =
         option_env!("CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION");
     let windows_actuation_review_revision =
@@ -28,9 +34,7 @@ pub(super) fn compiled_release_inputs() -> ComputerReleaseInputs {
         capture_review_revision: option_env!("CEREBELLUM_CAPTURE_REVIEW_REVISION"),
         semantic_actuation_review_revision,
         windows_actuation_review_revision,
-        windows_app_identity_review_revision: option_env!(
-            "CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION"
-        ),
+        windows_app_identity_review_revision,
         windows_app_state_review_revision: option_env!(
             "CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION"
         ),
@@ -218,5 +222,44 @@ mod tests {
         );
         assert_eq!(inputs.windows_actuation_review_revision, None);
         assert_eq!(inputs.release_signing_topology_revision, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_app_identity_binding_only_removes_the_reader_gate() {
+        use crate::computer::platform::{StartupCapabilityProbe, WindowsElevation};
+
+        // Only the app identity key comes from the build. Bind every other
+        // Windows desktop key independently so an unrelated gate cannot hide
+        // a missing production reader.
+        let revision = option_env!("CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION")
+            .filter(|value| !value.is_empty());
+        let mut context = crate::ComputerCapabilityAdvertisementContext {
+            inputs: release_inputs_from_build_bindings(BuildReleaseBindings {
+                windows_app_identity_review_revision: revision,
+                windows_actuation_review_revision: Some("fixture-actuation"),
+                app_state_review_revision: Some("fixture-shared-state"),
+                release_signing_topology_revision: Some("fixture-signing"),
+                ..windows_review_bindings()
+            }),
+            startup: StartupCapabilityProbe {
+                windows_elevation: WindowsElevation::Medium,
+                ..Default::default()
+            },
+            permissions: Default::default(),
+        };
+        let advertised = |context: &crate::ComputerCapabilityAdvertisementContext| {
+            crate::computer_release_evidence(context).advertised_capabilities
+        };
+        if revision.is_some() {
+            assert_eq!(advertised(&context), ["computer.wait"]);
+            context.inputs.windows_actuation_review_revision = None;
+            assert!(advertised(&context).is_empty());
+        } else {
+            let (rows, _) = crate::canonical_computer_declarations(&context);
+            assert!(rows.iter().all(|row| row.suppression_reason.as_deref()
+                == Some("no production app identity reader for computer grants")));
+            assert!(advertised(&context).is_empty());
+        }
     }
 }

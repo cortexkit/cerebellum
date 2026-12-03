@@ -43,6 +43,8 @@ pub struct LiveIdentity {
     pub original_filename: Option<String>,
     pub display_name: String,
     pub generation: u64,
+    /// The console logon can modify the executable or its containing namespace.
+    pub session_writable: bool,
 }
 
 impl LiveIdentity {
@@ -169,7 +171,13 @@ fn read_identity(
 
     let mut image = read_image(&file)?;
     // Package metadata alone does not bind the AUMID to a sealed executable.
-    let principal = file_principal(&file, &image_name, &image, deadline)?;
+    let (principal, session_writable) = file_principal(
+        &file,
+        &image_name,
+        &image,
+        deadline,
+        super::APP_IDENTITY_REVIEW.is_some(),
+    )?;
     remaining(deadline)?;
     if mapped_id(process, &file)? != file_id || current_generation(process)? != generation {
         return Err(IdentityError::ProcessChanged);
@@ -186,6 +194,7 @@ fn read_identity(
         original_filename: image.version.original_filename,
         display_name,
         generation,
+        session_writable,
     })
 }
 
@@ -229,12 +238,13 @@ fn file_principal(
     image_name: &str,
     image: &ReadImage,
     deadline: Instant,
-) -> Result<Principal, IdentityError> {
+    allow_writable: bool,
+) -> Result<(Principal, bool), IdentityError> {
     remaining(deadline)?;
-    let reading = signer_facts(file, deadline)?;
+    let (reading, session_writable) = signer_facts(file, deadline, allow_writable)?;
     let principal = classic_principal(reading, image_name, image)?;
     remaining(deadline)?;
-    Ok(principal)
+    Ok((principal, session_writable))
 }
 
 fn classic_principal(
@@ -297,9 +307,10 @@ fn catalog_signer(
 fn signer_facts(
     file: &LockedImageFile,
     deadline: Instant,
-) -> Result<Option<AuthenticodeFacts>, IdentityError> {
+    allow_writable: bool,
+) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
     let logon = ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?;
-    let facts = signer_facts_with_logon(file, deadline, &logon)?;
+    let facts = signer_facts_with_logon(file, deadline, &logon, allow_writable)?;
     facts_after_console_recheck(facts, || logon.recheck())
 }
 
@@ -322,13 +333,14 @@ fn signer_facts_with_logon(
     file: &LockedImageFile,
     deadline: Instant,
     logon: &ConsoleLogon,
-) -> Result<Option<AuthenticodeFacts>, IdentityError> {
+    allow_writable: bool,
+) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
     let namespace = read_fact(file.device_namespace())?;
-    logon.require_executable_namespace(&namespace)?;
+    let session_writable = logon.executable_namespace_writable(&namespace, allow_writable)?;
     remaining(deadline)?;
     let embedded = read_fact(namespace.embedded_facts())?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
-        return Ok(Some(embedded));
+        return Ok((Some(embedded), session_writable));
     }
     remaining(deadline)?;
     let matches = read_fact(namespace.catalog_matches())?;
@@ -340,7 +352,7 @@ fn signer_facts_with_logon(
         remaining(deadline)?;
         read_fact(namespace.catalog_facts(member, &catalog))
     }))?;
-    Ok(signer.map(AuthenticodeFacts::Signer))
+    Ok((signer.map(AuthenticodeFacts::Signer), session_writable))
 }
 
 pub(in crate::platform::windows) fn installed_file_principal(
@@ -354,7 +366,9 @@ pub(in crate::platform::windows) fn installed_file_principal(
         return Err(IdentityError::Shell);
     }
     let image = read_image(file)?;
-    let principal = file_principal(file, &name, &image, deadline)?;
+    // Starting an installed executable does not have a running process that
+    // can bound a writable app's approval.
+    let (principal, _) = file_principal(file, &name, &image, deadline, false)?;
     Ok((principal, image.version.original_filename))
 }
 
@@ -740,11 +754,11 @@ mod tests {
                 Ok(None) => "no matches",
                 Err(_) => "withheld",
             };
-            let full = signer_facts(&file, Instant::now() + IDENTITY_BOUND);
+            let full = signer_facts(&file, Instant::now() + IDENTITY_BOUND, false);
             let full_signer = match full {
-                Ok(Some(AuthenticodeFacts::Signer(_))) => "admitted".into(),
-                Ok(Some(other)) => format!("withheld: {other:?}"),
-                Ok(None) => "no signer".into(),
+                Ok((Some(AuthenticodeFacts::Signer(_)), _)) => "admitted".into(),
+                Ok((Some(other), _)) => format!("withheld: {other:?}"),
+                Ok((None, _)) => "no signer".into(),
                 Err(error) => format!("withheld: {error:?}"),
             };
             println!("catalog-admission {name}: distinct={}, consensus={catalog_admission}, protected-path={full_signer}", matches.len());

@@ -529,6 +529,24 @@ pub trait AppCode: Send + Sync {
     /// Whether the process satisfies a designated requirement recorded
     /// earlier: `Ok(false)` when it was read and does not.
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable>;
+
+    /// The exact running process an approval can cover when it cannot outlive
+    /// the app. No binding means ordinary signer-based grant policy applies.
+    #[cfg(any(windows, test))]
+    fn process_approval(
+        &self,
+    ) -> Result<Option<cerebellum_computer::platform::ProcessGrant>, AppIdentityUnreadable> {
+        Ok(None)
+    }
+
+    #[cfg(any(windows, test))]
+    fn approved_process_alive(
+        &self,
+        expected: &cerebellum_computer::platform::ProcessGrant,
+    ) -> bool {
+        self.process_approval()
+            .is_ok_and(|process| process.as_ref() == Some(expected))
+    }
 }
 
 /// The identity source for a platform that has no reader: every reading is
@@ -614,6 +632,11 @@ enum Subject {
         conversation_key: String,
         bundle_identity: String,
     },
+    #[cfg(any(windows, test))]
+    AppProcess {
+        conversation_key: String,
+        process: process_approval::ProcessScope,
+    },
     Takeover {
         conversation_key: String,
     },
@@ -634,6 +657,11 @@ impl Subject {
                 conversation_key,
                 bundle_identity,
             } => subject::app_control(conversation_key, bundle_identity),
+            #[cfg(any(windows, test))]
+            Self::AppProcess {
+                conversation_key,
+                process,
+            } => subject::app_control(conversation_key, &process.card_target()),
             Self::Takeover { conversation_key } => subject::takeover(conversation_key),
             Self::Login {
                 conversation_key,
@@ -663,6 +691,10 @@ impl Subject {
 
     fn conversation_key(&self) -> &str {
         match self {
+            #[cfg(any(windows, test))]
+            Self::AppProcess {
+                conversation_key, ..
+            } => conversation_key,
             Self::App {
                 conversation_key, ..
             }
@@ -772,6 +804,8 @@ impl ConsentContext {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrantAdmission {
     row: Option<crate::agent_grants::GrantUse>,
+    #[cfg(any(windows, test))]
+    process: Option<process_approval::ProcessApprovalUse>,
     /// Whether the call had to wait for an answer. A call that waited must
     /// re-resolve its target: the process may have changed while it waited.
     pub waited: bool,
@@ -782,9 +816,18 @@ pub struct GrantAdmission {
 
 impl GrantAdmission {
     pub fn commit(&self) -> bool {
+        #[cfg(any(windows, test))]
+        if let Some(process) = &self.process {
+            return process.is_live();
+        }
         self.row
             .as_ref()
             .is_none_or(crate::agent_grants::GrantUse::is_live)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_process_bound(&self) -> bool {
+        self.process.is_some()
     }
     /// Add the durable-write disclosure to a call's real reply.
     ///
@@ -998,6 +1041,8 @@ pub const LOGIN_CONSENT_PENDING_REMEDY: &str = "The person hasn't answered yet; 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settlement {
     Once,
+    #[cfg(any(windows, test))]
+    ProcessApproved,
     Allowed {
         persisted: Option<Result<(), String>>,
     },
@@ -1057,6 +1102,8 @@ struct RememberedLoginAnswer {
 #[derive(Default)]
 struct GrantState {
     conversation_app_denies: HashSet<(String, String)>,
+    #[cfg(any(windows, test))]
+    process_approvals: HashMap<(String, String), Arc<process_approval::ProcessApproval>>,
     takeover_denies: HashSet<String>,
     creating: HashSet<String>,
     questions: HashMap<String, OpenQuestion>,
@@ -1073,6 +1120,8 @@ struct GrantState {
 
 enum Standing {
     Granted(crate::agent_grants::GrantUse),
+    #[cfg(any(windows, test))]
+    ProcessApproved(process_approval::ProcessApprovalUse),
     Denied,
     Asking,
     Unasked,
@@ -1249,6 +1298,16 @@ impl ComputerGrants {
                 return Standing::Denied;
             }
         }
+        #[cfg(any(windows, test))]
+        match process_approval::read(need) {
+            Ok(Some(process)) => {
+                return self
+                    .process_approval(caller, need, &process)
+                    .map_or(Standing::Unasked, Standing::ProcessApproved);
+            }
+            Err(error) => return Standing::IdentityUnreadable(error),
+            Ok(None) => {}
+        }
         if let Some(used) = self.authorizing_row(caller, need) {
             return Standing::Granted(used);
         }
@@ -1328,7 +1387,12 @@ impl ComputerGrants {
 
     /// Whether the caller holds the grant now, without asking anyone.
     pub fn holds(&self, caller: &GrantCaller, need: &GrantNeed) -> bool {
-        matches!(self.standing(caller, need), Standing::Granted(_))
+        match self.standing(caller, need) {
+            Standing::Granted(_) => true,
+            #[cfg(any(windows, test))]
+            Standing::ProcessApproved(_) => true,
+            _ => false,
+        }
     }
 
     /// Admit one call under an existing grant or a card answered while held.
@@ -1353,6 +1417,21 @@ impl ComputerGrants {
         let caller = &context.caller;
         let mut signature_changed = false;
         match self.standing(caller, need) {
+            #[cfg(any(windows, test))]
+            Standing::ProcessApproved(process) if !context.unattended => {
+                if let (Some(carrier), Some(terminal)) =
+                    (&context.carrier, crate::TerminalArbiter::current())
+                {
+                    terminal.track_consent(carrier.desk(), process.card_ref());
+                }
+                crate::grant_enforcement::track_process(&process);
+                return Ok(GrantAdmission {
+                    process: Some(process),
+                    ..GrantAdmission::default()
+                });
+            }
+            #[cfg(any(windows, test))]
+            Standing::ProcessApproved(_) => {}
             Standing::Granted(used) => {
                 if let (Some(carrier), Some(id), Some(terminal)) = (
                     &context.carrier,
@@ -1492,6 +1571,34 @@ impl ComputerGrants {
                 })
             }
             Ending::Settled(Settlement::Once, _) => Err(ConsentRefusal::OnceNotExecuted),
+            #[cfg(any(windows, test))]
+            Ending::Settled(Settlement::ProcessApproved, executor) => {
+                if executor != Some(waiter.id) {
+                    return Err(ConsentRefusal::GrantedNotExecuted);
+                }
+                let approved = process_approval::read(need)
+                    .ok()
+                    .flatten()
+                    .and_then(|process| self.process_approval(caller, need, &process))
+                    .filter(|process| process.card_ref() == waiter.ask_id);
+                let Some(process) = approved else {
+                    let _ = desk.finish_execution(
+                        &waiter.ask_id,
+                        Execution::ApprovedNotExecuted,
+                        Some(crate::cingulate_client::wire::ExecutionReason::TargetGone),
+                    );
+                    return Err(ConsentRefusal::GrantedNotExecuted);
+                };
+                crate::grant_enforcement::track_process(&process);
+                if let Some(terminal) = crate::TerminalArbiter::current() {
+                    terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
+                }
+                Ok(GrantAdmission {
+                    process: Some(process),
+                    waited: true,
+                    ..GrantAdmission::default()
+                })
+            }
             Ending::Settled(Settlement::Allowed { persisted }, executor) => {
                 if executor != Some(waiter.id) {
                     return Err(ConsentRefusal::GrantedNotExecuted);
@@ -1513,6 +1620,8 @@ impl ComputerGrants {
                 }
                 Ok(GrantAdmission {
                     row: Some(used),
+                    #[cfg(any(windows, test))]
+                    process: None,
                     waited: true,
                     persisted,
                 })
@@ -1859,6 +1968,14 @@ impl ComputerGrants {
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
         let _creation = self.creation.lock().await;
         let subject = Subject::of(caller, need);
+        #[cfg(any(windows, test))]
+        let subject = match process_approval::read(need).map_err(|why| why.refusal())? {
+            Some(process) => Subject::AppProcess {
+                conversation_key: caller.conversation_key.clone(),
+                process,
+            },
+            None => subject,
+        };
         if let Some((ask_id, id, settled, completion)) = join_open(&mut lock(&self.state), &subject)
         {
             return Ok((
@@ -1872,6 +1989,16 @@ impl ComputerGrants {
             ));
         }
         let offered = self.offered_choices(caller, need, identity.as_ref());
+        #[cfg(any(windows, test))]
+        let offered = if matches!(subject, Subject::AppProcess { .. }) {
+            if caller.holder.is_some() && !caller.conversation_key.is_empty() {
+                vec![process_approval::ALLOW_RUNNING_APP, DENY]
+            } else {
+                vec![DENY]
+            }
+        } else {
+            offered
+        };
         let body = question_body(need, &offered, signature_changed, identity.as_ref());
         crate::permission_cards::require_grant_choice(&body, caller.holder.as_ref()).map_err(
             |error| ConsentRefusal::Unavailable {
@@ -2065,6 +2192,20 @@ impl ComputerGrants {
             .copied()
             .find(|offered| *offered == choice_id);
         match decision {
+            #[cfg(any(windows, test))]
+            _ if matches!(open.subject, Subject::AppProcess { .. }) => match decision {
+                Some(process_approval::ALLOW_RUNNING_APP) if self.remember_process_approval(open) => {
+                    Settlement::ProcessApproved
+                }
+                Some(DENY) => {
+                    self.remember_deny(&open.subject);
+                    Settlement::Denied
+                }
+                _ => Settlement::Ended {
+                    reason: "unrecognized_answer",
+                    remedy: "The answer could not be read; retry this call to ask again.",
+                },
+            },
             Some(ALLOW_ONCE) => Settlement::Once,
             Some(ALLOW_30M) | Some(ALLOW_ALWAYS) | Some(COMPUTER_30M) | Some(COMPUTER_ALWAYS) => match self
                 .write_card_answer(open, choice_id)
@@ -2094,6 +2235,17 @@ impl ComputerGrants {
     fn remember_deny(&self, subject: &Subject) {
         let mut state = lock(&self.state);
         match subject {
+            #[cfg(any(windows, test))]
+            Subject::AppProcess {
+                conversation_key,
+                process,
+            } => {
+                let key = (conversation_key.clone(), process.bundle().to_owned());
+                if let Some(approval) = state.process_approvals.remove(&key) {
+                    approval.revoke();
+                }
+                state.conversation_app_denies.insert(key);
+            }
             Subject::App {
                 conversation_key,
                 bundle_identity,
@@ -2136,6 +2288,8 @@ impl ComputerGrants {
     /// are withdrawn by their callers; detached cards stay answerable until scope revocation.
     pub fn end_conversation(&self, conversation_key: &str) {
         let mut state = lock(&self.state);
+        #[cfg(any(windows, test))]
+        process_approval::revoke_conversation(&mut state, conversation_key);
         state
             .conversation_app_denies
             .retain(|(conversation, _)| conversation != conversation_key);
@@ -2162,6 +2316,8 @@ impl ComputerGrants {
     /// Forget pending memory records when the session scope is revoked.
     pub(crate) fn forget_conversation_questions(&self, conversation_key: &str) {
         let mut state = lock(&self.state);
+        #[cfg(any(windows, test))]
+        process_approval::revoke_conversation(&mut state, conversation_key);
         state
             .questions
             .retain(|_, question| question.subject.conversation_key() != conversation_key);
@@ -2582,6 +2738,8 @@ pub(crate) mod tests;
 
 mod agent_enforcement;
 mod cards;
+#[cfg(any(windows, test))]
+pub(crate) mod process_approval;
 
 /// While a newly raised card is being added to the in-memory pending map,
 /// a concurrent answer drain must not mistake it for a record lost on restart.
