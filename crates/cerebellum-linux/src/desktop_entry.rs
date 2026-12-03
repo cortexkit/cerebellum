@@ -200,9 +200,47 @@ pub fn resolve(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Snapshot, LaunchRefusal> {
     let mut scan = Scan::new(stopped);
+    resolve_scanned(reader, env, target, &mut scan)
+}
+
+fn resolve_scanned(
+    reader: &IdentityReader,
+    env: &Environment,
+    target: &str,
+    scan: &mut Scan<'_>,
+) -> Result<Snapshot, LaunchRefusal> {
     scan.check()?;
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
-    resolve_at(reader, &root, env, target.trim(), &mut scan)
+    resolve_at(reader, &root, env, target.trim(), scan)
+}
+
+#[cfg(feature = "desk-probe")]
+#[doc(hidden)]
+pub mod desk_probe {
+    use super::*;
+
+    /// Read the real resolver's counters rather than repeating discovery.
+    pub fn resolve(
+        reader: &IdentityReader,
+        env: &Environment,
+        target: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> (Result<Snapshot, LaunchRefusal>, usize, u64) {
+        let mut scan = Scan::new(stopped);
+        let outcome = resolve_scanned(reader, env, target, &mut scan);
+        (
+            outcome,
+            DISCOVERY_ENTRIES - scan.remaining,
+            DISCOVERY_BYTES - scan.remaining_bytes,
+        )
+    }
+
+    /// Parse a literal desktop Exec line and check its executable without running it.
+    pub fn check_program(reader: &IdentityReader, exec: &str) -> Result<(), LaunchRefusal> {
+        let (program, _) = exec_line(exec)?;
+        let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
+        program_at(reader, &root, &program).map(|_| ())
+    }
 }
 
 fn resolve_at(

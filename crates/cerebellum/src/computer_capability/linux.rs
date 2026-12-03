@@ -41,7 +41,7 @@ use crate::{CancelHandle, ComputerReleaseInputs, JournalPersistence};
 
 pub(crate) const IDENTITY_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION");
-const LAUNCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const LAUNCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn compiled_reviews() -> LinuxReleaseInputs {
     LinuxReleaseInputs {
@@ -336,6 +336,8 @@ pub(super) struct LinuxSession {
     capture_reviewed: bool,
     fronting_reviewed: bool,
     takeover_reviewed: bool,
+    #[cfg(feature = "desk-probe")]
+    desk_target: std::sync::OnceLock<DeskTarget>,
     #[cfg(test)]
     pub(super) picture_front_for_test: Option<Arc<PictureFrontTest>>,
     #[cfg(test)]
@@ -350,6 +352,34 @@ pub(super) struct LinuxSession {
     trace_atspi_daemon_for_test: bool,
     #[cfg(test)]
     scope_for_test: Option<Arc<ScopePlacer>>,
+}
+
+#[cfg(feature = "desk-probe")]
+struct DeskTarget {
+    xid: u32,
+    generation: cerebellum_linux::ProcessGeneration,
+    mismatch: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "desk-probe")]
+impl RunningComputerPlane {
+    pub(crate) fn require_desk_target(
+        &self,
+        xid: u32,
+        generation: cerebellum_linux::ProcessGeneration,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, &'static str> {
+        let session = self.linux_session.as_ref().ok_or("no Linux session")?;
+        let mismatch = Arc::default();
+        session
+            .desk_target
+            .set(DeskTarget {
+                xid,
+                generation,
+                mismatch: Arc::clone(&mismatch),
+            })
+            .map_err(|_| "desk target already bound")?;
+        Ok(mismatch)
+    }
 }
 
 impl LinuxSession {
@@ -608,6 +638,8 @@ impl LinuxSession {
             capture_reviewed: false,
             fronting_reviewed: false,
             takeover_reviewed: false,
+            #[cfg(feature = "desk-probe")]
+            desk_target: std::sync::OnceLock::new(),
             #[cfg(test)]
             picture_front_for_test: None,
             #[cfg(test)]
@@ -1652,7 +1684,23 @@ impl LinuxDriver {
         #[cfg(not(test))]
         let seat_cancelled = cancelled;
         let _lane = seat.take(seat_cancelled).map_err(input_preflight)?;
-        let (window, stack) = Self::bind_window(&seat, &request.target).map_err(input_preflight)?;
+        let binding = Self::bind_window(&seat, &request.target);
+        #[cfg(feature = "desk-probe")]
+        if let Some(owned) = self.session.desk_target.get() {
+            use cerebellum_linux::{process_generation, ProcessGenerationReading};
+            use std::sync::atomic::Ordering;
+
+            if !matches!(&binding, Ok((window, _)) if window.id == owned.xid)
+                || request.target.pid != owned.generation.pid
+                || !matches!(process_generation(request.target.pid),
+                    ProcessGenerationReading::Started { boot_id, start_ticks }
+                    if boot_id == owned.generation.boot_id && start_ticks == owned.generation.start_ticks)
+            {
+                owned.mismatch.store(true, Ordering::Release);
+                return Err(input_preflight("stale_reference"));
+            }
+        }
+        let (window, stack) = binding.map_err(input_preflight)?;
         self.keyboard_floor(&request.target)
             .map_err(input_preflight)?;
         let floor = || {

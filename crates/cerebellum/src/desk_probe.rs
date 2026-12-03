@@ -1,6 +1,5 @@
-//! Isolated route arbitration for the manually approved desk probe. The probe
-//! supplies its own computer plane; this wrapper supplies the terminal that
-//! owns any release or restore, exactly as the frame loop does.
+//! Isolated route arbitration for manually approved desk probes. This wrapper
+//! supplies the terminal that owns any release or restore, as the frame loop does.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +39,61 @@ impl DeskProbeCalls {
     ) -> Self {
         self.planes.consent = desk;
         self
+    }
+
+    /// Constrain keyboard dispatch to the window and process the probe created.
+    #[cfg(target_os = "linux")]
+    pub fn require_linux_target(
+        &self,
+        xid: u32,
+        generation: cerebellum_linux::ProcessGeneration,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, String> {
+        self.planes
+            .computer
+            .as_ref()
+            .map_err(|error| format!("Linux computer plane unavailable: {error:?}"))?
+            .require_desk_target(xid, generation)
+            .map_err(str::to_owned)
+    }
+
+    /// Serve with the isolated plane built from the actual Linux build bindings.
+    #[cfg(target_os = "linux")]
+    pub async fn serve_linux(
+        &self,
+        name: &'static str,
+        arguments: Value,
+        identity: cerebellum_core::journal::JournalIdentity,
+        consent: crate::computer_grants::ConsentContext,
+    ) -> Value {
+        use crate::computer_capability::{native_capture_backend, servable, ServeContext};
+
+        let Ok(plane) = &self.planes.computer else {
+            return json!({"outcome":"withheld", "error":format!("{:?}", self.planes.computer.as_ref().err())});
+        };
+        if !self.planes.computer_admitted.contains(name) {
+            return json!({"outcome":"withheld", "error":"capability not admitted"});
+        }
+        let (plane, management) = (Arc::clone(plane), Arc::clone(&self.planes.management));
+        self.serve(name, move |cancel| async move {
+            plane
+                .serve(
+                    servable(name).expect("an admitted computer capability"),
+                    &arguments,
+                    ServeContext {
+                        cancel,
+                        grantee: "linux-desk-check",
+                        identity,
+                        management: &management,
+                        consent,
+                        clock: &cerebellum_core::clock::SystemClock::new(),
+                        now_ms: 0,
+                    },
+                    |_| native_capture_backend(),
+                )
+                .await
+                .unwrap_or_else(|error| json!({"outcome":"withheld", "error":format!("{error:?}")}))
+        })
+        .await
     }
 
     /// Run a computer call with production terminal arbitration, deadlines and
@@ -106,12 +160,18 @@ impl DeskProbeCalls {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub const LINUX_LAUNCH_DISCOVERY_TIMEOUT: Duration =
+    crate::computer_capability::linux::LAUNCH_DISCOVERY_TIMEOUT;
+
 /// Pending activations observed by the bounded cleanup task, with milliseconds
 /// from request to landing. Reading these records does not sample the desktop.
+#[cfg(target_os = "macos")]
 pub fn take_fronting_landings() -> Vec<(u32, u64)> {
     crate::terminal_arbiter::take_landings()
 }
 
+#[cfg(target_os = "macos")]
 pub use crate::terminal_arbiter::probe_timing::FrontingTiming;
 
 /// Make the restores of calls that begin from now on ask for the person's
@@ -119,16 +179,19 @@ pub use crate::terminal_arbiter::probe_timing::FrontingTiming;
 /// the reverse of production order; `false` returns to production order. Only
 /// desk-probe builds have this, so the probe can compare both orders in one
 /// run.
+#[cfg(target_os = "macos")]
 pub fn set_restore_activate_first(activate_first: bool) {
     crate::terminal_arbiter::probe_timing::set_restore_activate_first(activate_first);
 }
 
 /// Drain passive front/restore confirmations after the probe's cleanup spacing.
 /// These records do not sample the desktop or change the production bound.
+#[cfg(target_os = "macos")]
 pub fn take_fronting_timings() -> Vec<FrontingTiming> {
     crate::terminal_arbiter::probe_timing::take_timings()
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct PictureBracketProbe {
     pub before_capture: Option<cerebellum_computer::app_state::image::ImageDecision>,
@@ -141,6 +204,7 @@ pub struct PictureBracketProbe {
     pub overlap_wait: Option<Duration>,
 }
 
+#[cfg(target_os = "macos")]
 type OverlapSampler = Box<
     dyn FnOnce(
             std::time::Instant,
@@ -150,28 +214,34 @@ type OverlapSampler = Box<
         ) + Send,
 >;
 
+#[cfg(target_os = "macos")]
 type FrontWitness = Box<
     dyn FnOnce(Option<std::time::Instant>, &cerebellum_computer::capture::AcquisitionFence) + Send,
 >;
 
+#[cfg(target_os = "macos")]
 enum PictureMeasurement {
     Overlap(OverlapSampler),
     DockOverlay(FrontWitness),
 }
 
+#[cfg(target_os = "macos")]
 struct ArmedPictureProbe {
     report: PictureBracketProbe,
     measurement: Option<PictureMeasurement>,
 }
 
+#[cfg(target_os = "macos")]
 static PICTURE_BRACKET: std::sync::Mutex<Option<ArmedPictureProbe>> = std::sync::Mutex::new(None);
 
+#[cfg(target_os = "macos")]
 pub fn begin_picture_bracket_probe(overlap_sampler: OverlapSampler) {
     arm_picture_measurement(Some(PictureMeasurement::Overlap(overlap_sampler)));
 }
 
 /// Collect picture timing evidence without running the overlap sampler or waiting
 /// for any additional window observations.
+#[cfg(target_os = "macos")]
 pub fn begin_passive_picture_bracket_probe() {
     arm_picture_measurement(None);
 }
@@ -180,10 +250,12 @@ pub fn begin_passive_picture_bracket_probe() {
 /// front: the read that runs just after the app is confirmed frontmost, before
 /// the window-visibility check could delay the sample. This arm never captures
 /// TextEdit itself.
+#[cfg(target_os = "macos")]
 pub fn begin_dock_overlay_bracket_probe(witness: FrontWitness) {
     arm_picture_measurement(Some(PictureMeasurement::DockOverlay(witness)));
 }
 
+#[cfg(target_os = "macos")]
 fn arm_picture_measurement(measurement: Option<PictureMeasurement>) {
     *PICTURE_BRACKET.lock().unwrap() = Some(ArmedPictureProbe {
         report: PictureBracketProbe::default(),
@@ -191,6 +263,7 @@ fn arm_picture_measurement(measurement: Option<PictureMeasurement>) {
     });
 }
 
+#[cfg(target_os = "macos")]
 pub fn take_picture_bracket_probe() -> Option<PictureBracketProbe> {
     PICTURE_BRACKET
         .lock()
@@ -199,6 +272,7 @@ pub fn take_picture_bracket_probe() -> Option<PictureBracketProbe> {
         .map(|probe| probe.report)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn note_picture_bracket_probe(update: impl FnOnce(&mut PictureBracketProbe)) {
     if let Some(probe) = PICTURE_BRACKET.lock().unwrap().as_mut() {
         update(&mut probe.report);
@@ -207,6 +281,7 @@ pub(crate) fn note_picture_bracket_probe(update: impl FnOnce(&mut PictureBracket
 
 /// Observe the initial native query. Only a refused read may wait for more
 /// observations, and it still refuses if the window later becomes uncovered.
+#[cfg(target_os = "macos")]
 pub(crate) fn observe_picture_overlap<T>(
     check: impl FnOnce() -> Result<T, cerebellum_computer::app_state::image::ImageUnavailable>,
     cutoff: Option<std::time::Instant>,
@@ -275,7 +350,7 @@ pub(crate) fn observe_picture_overlap<T>(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, RestoreHost, RestoreObligation};

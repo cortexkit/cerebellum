@@ -103,6 +103,10 @@ impl Planes {
     /// Tests take [`JournalPersistence::Isolated`]. A test that takes `Durable`
     /// writes into the operator's real audit data, which is what happened when
     /// this was a default rather than an argument.
+    #[cfg_attr(
+        all(target_os = "linux", not(feature = "desk-probe")),
+        doc = "\nThe Linux desk target hook is unavailable without the probe feature.\n\n```compile_fail,E0433\nlet _ = cerebellum::desk_probe::DeskProbeCalls::require_linux_target;\n```"
+    )]
     pub fn with_browser_config_journaling(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,
