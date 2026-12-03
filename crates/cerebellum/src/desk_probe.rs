@@ -74,6 +74,7 @@ impl DeskProbeCalls {
             return json!({"outcome":"withheld", "error":"capability not admitted"});
         }
         let (plane, management) = (Arc::clone(plane), Arc::clone(&self.planes.management));
+        let clock = Arc::clone(&self.planes.lease_clock);
         self.serve(name, move |cancel| async move {
             plane
                 .serve(
@@ -85,7 +86,7 @@ impl DeskProbeCalls {
                         identity,
                         management: &management,
                         consent,
-                        clock: &cerebellum_core::clock::SystemClock::new(),
+                        clock: clock.as_ref(),
                         now_ms: 0,
                     },
                     |_| native_capture_backend(),
