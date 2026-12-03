@@ -188,6 +188,18 @@ fn path(path: &str) -> OwnedObjectPath {
     OwnedObjectPath::try_from(path).unwrap()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardFocus {
+    None,
+    Entry,
+    Both,
+    Password,
+    Unreadable,
+    Slow,
+}
+
+type FocusReading = Box<dyn Fn() -> KeyboardFocus + Send + Sync>;
+
 #[derive(Default)]
 pub struct Effects {
     pub posts: AtomicUsize,
@@ -201,6 +213,7 @@ pub struct Effects {
     pub unreadable_role: AtomicBool,
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
+    pub keyboard_focus: Mutex<Option<FocusReading>>,
 }
 
 struct Component(&'static str, Arc<Effects>);
@@ -373,7 +386,7 @@ impl Accessible {
         }
     }
 
-    fn get_state(&self) -> Vec<u32> {
+    async fn get_state(&self) -> fdo::Result<Vec<u32>> {
         let mut state = (1 << 8) | (1 << 24) | (1 << 25);
         if matches!(
             self.node.path,
@@ -381,10 +394,29 @@ impl Accessible {
         ) {
             state |= 1 << 7;
         }
-        if self.node.path == ENTRY {
+        let reading = self
+            .effects
+            .keyboard_focus
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(KeyboardFocus::Entry, |read| read());
+        if self.node.path == ENTRY && reading == KeyboardFocus::Unreadable {
+            return Err(fdo::Error::Failed("fixture focus is unreadable".into()));
+        }
+        if self.node.path == ENTRY && reading == KeyboardFocus::Slow {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        if matches!(
+            (self.node.path, reading),
+            (
+                ENTRY,
+                KeyboardFocus::Entry | KeyboardFocus::Slow | KeyboardFocus::Both
+            ) | (PASSWORD, KeyboardFocus::Password | KeyboardFocus::Both)
+        ) {
             state |= 1 << 12;
         }
-        vec![state, 0]
+        Ok(vec![state, 0])
     }
 
     fn get_interfaces(&self) -> Vec<&str> {

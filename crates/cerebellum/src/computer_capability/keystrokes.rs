@@ -12,6 +12,51 @@ use cerebellum_computer::platform::{
 };
 use serde_json::{json, Value};
 
+pub(super) fn parse_type_request(
+    object: &serde_json::Map<String, Value>,
+) -> Result<super::ParsedSynthetic, Value> {
+    use super::{
+        invalid_synthetic_request, required_text, synthetic_field_reason, AccessibilityElementName,
+        ActionKind, ParsedSynthetic, SyntheticAction,
+    };
+
+    let target = required_text(object, "target")?;
+    let text = match object.get("text") {
+        Some(Value::String(text)) => text.clone(),
+        other => {
+            return Err(invalid_synthetic_request(
+                "text",
+                synthetic_field_reason(other),
+            ))
+        }
+    };
+    if text.is_empty() {
+        // An empty type plans zero events, so returning success for it would
+        // be a handler reporting an action it never performed.
+        return Err(invalid_synthetic_request("text", "empty_value"));
+    }
+    // The tool schema limit stays at 4096; the paced runtime limit leaves
+    // room for readback before the caller cancels its request.
+    if text.chars().count() > crate::budgets::TYPE_MAX_CHARACTERS {
+        let mut refused = invalid_synthetic_request("text", "exceeds_maximum");
+        refused["remedy"] = json!(format!(
+            "Type at most {} characters per call; split longer text into several calls.",
+            crate::budgets::TYPE_MAX_CHARACTERS,
+        ));
+        return Err(refused);
+    }
+    // Unicode typing follows the target's own insertion-point convention,
+    // which replaces an active selection as ordinary typing does. Choosing
+    // between replacing and inserting is what write_text's write_mode is for.
+    Ok(ParsedSynthetic {
+        action: SyntheticAction::type_text(text),
+        target: target.clone(),
+        chord: None,
+        action_kind: ActionKind::Compose,
+        placeholder_element: AccessibilityElementName::Identifier(target),
+    })
+}
+
 pub(super) fn application_route<D: PlatformDriver>(
     admission: super::fronting::Admission,
     frontmost: bool,

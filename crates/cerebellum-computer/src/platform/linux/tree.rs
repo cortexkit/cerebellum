@@ -156,6 +156,42 @@ fn floor_error(error: Error) -> &'static str {
     }
 }
 
+pub(super) async fn focused(open: &Open) -> Result<Object, Error> {
+    let bus = &open.live.bus;
+    let bounds = ReadBounds::default();
+    let mut pending = vec![(Some(open.root.clone()), 0)];
+    let mut seen = HashSet::new();
+    let mut focused = None;
+    while let Some((object, depth)) = pending.pop() {
+        let object = object.ok_or(Error::Unreadable)?;
+        if object.peer != open.root.peer
+            || !seen.insert(object.clone())
+            || depth > bounds.max_depth
+            || seen.len() > bounds.max_elements
+        {
+            return Err(Error::Unreadable);
+        }
+        if object != open.root {
+            let bits = bus.state(&object).await?;
+            if state(&bits, DEFUNCT) != Some(false) {
+                return Err(Error::Unreadable);
+            }
+            if state(&bits, FOCUSED).ok_or(Error::Unreadable)?
+                && focused.replace(object.clone()).is_some()
+            {
+                return Err(Error::Unreadable);
+            }
+        }
+        pending.extend(
+            bus.children(&object)
+                .await?
+                .into_iter()
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    focused.ok_or(Error::Unreadable)
+}
+
 pub(super) async fn read(
     open: &Open,
     grant: &ProcessGrant,

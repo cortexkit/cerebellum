@@ -1,4 +1,7 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
+use cerebellum_linux::atspi::fixture::KeyboardFocus;
 use cerebellum_linux::x11::fixture::keyboard::Desk;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -246,7 +249,7 @@ struct KeyboardRig {
     wire: crate::Planes,
     listener: x11::Connection,
     devices: x11::InputDevices,
-    _app: cerebellum_linux::atspi::fixture::TestAtspiApp,
+    app: cerebellum_linux::atspi::fixture::TestAtspiApp,
     bus: TestAtspiBus,
 }
 
@@ -290,7 +293,7 @@ impl KeyboardRig {
             wire,
             listener,
             devices,
-            _app: app,
+            app,
             bus,
         };
         rig.remember().await;
@@ -335,6 +338,45 @@ impl KeyboardRig {
             json!({"target":"Keyboard Fixture", "text":text}),
         )
         .await
+    }
+
+    async fn dispatch_active(&self) -> Result<DispatchResult, DriverError> {
+        let mut driver = self.session().driver();
+        tokio::task::spawn_blocking(move || {
+            let target = driver
+                .source()
+                .inventory()
+                .unwrap()
+                .into_iter()
+                .find_map(|app| app.grant.filter(|grant| grant.pid == std::process::id()))
+                .expect("the fixture application is bound to this process");
+            driver.dispatch_per_pid(
+                SyntheticDispatchRequest {
+                    target,
+                    action: SyntheticAction::type_text("a"),
+                },
+                &|| false,
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    fn focus_reading(&self, read: impl Fn() -> KeyboardFocus + Send + Sync + 'static) {
+        *self.app.effects.keyboard_focus.lock().unwrap() = Some(Box::new(read));
+    }
+
+    async fn background_focus(&self, focus: KeyboardFocus) {
+        let desk = self.desk.clone();
+        self.focus_reading(move || {
+            if desk.active() == Some(desk.target) {
+                focus
+            } else {
+                KeyboardFocus::None
+            }
+        });
+        self.desk.focus(Some(self.desk.previous));
+        self.remember().await;
     }
 
     fn code(&self, symbol: u32) -> u8 {
@@ -396,6 +438,189 @@ impl KeyboardRig {
         );
         reply
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_background_field_receives_keys_only_after_activation() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let code = rig.code(b'a'.into());
+    assert_eq!(
+        rig.desk.key_events(),
+        [
+            (rig.desk.target, code, true, 0),
+            (rig.desk.target, code, false, 0)
+        ]
+    );
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_background_password_is_refused_and_restored() {
+    assert_background_focus_refused(KeyboardFocus::Password, "secure_field_focused").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_background_unreadable_focus_is_refused_and_restored() {
+    assert_background_focus_refused(KeyboardFocus::Unreadable, "focus_unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_background_focus_read_spends_the_fronting_bound() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Slow).await;
+    let stack = rig.desk.stack();
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_active_typing_still_confirms_a_text_change() {
+    let rig = KeyboardRig::start().await;
+    let effects = rig.app.effects.clone();
+    *effects.text.lock().unwrap() = "before:".into();
+    let (_, seat) = rig.live_seat().await;
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        effects.text.lock().unwrap().push('a');
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["effect_status"], "effect_observed", "{reply}");
+    assert_eq!(rig.desk.key_events().len(), 2);
+    assert!(rig.desk.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_exact_focus_refuses_two_focused_accessibles() {
+    let rig = KeyboardRig::start().await;
+    rig.focus_reading(|| KeyboardFocus::Both);
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_exact_focus_refuses_sibling_before_accessibility_read() {
+    let desk = Arc::new(std::sync::OnceLock::<Arc<Desk>>::new());
+    let redirected = Arc::new(AtomicBool::new(false));
+    let checkpoint = {
+        let desk = desk.clone();
+        let redirected = redirected.clone();
+        move |_, at| {
+            if at == KeyboardCheckpoint::BeforeKey {
+                let desk = desk.get().unwrap();
+                desk.focus_child(desk.previous);
+                redirected.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+    };
+    let rig = KeyboardRig::start_with(Some(Arc::new(checkpoint))).await;
+    assert!(desk.set(rig.desk.clone()).is_ok());
+    assert_eq!(
+        rig.listener.owner_pid(rig.desk.previous).unwrap(),
+        Some(std::process::id())
+    );
+    let late_reads = Arc::new(AtomicUsize::new(0));
+    let reads = late_reads.clone();
+    rig.focus_reading(move || {
+        if redirected.load(AtomicOrdering::SeqCst) {
+            reads.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        KeyboardFocus::Entry
+    });
+    assert_active_keyboard_refusal(&rig, "focus_changed").await;
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.previous));
+    assert_eq!(late_reads.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_exact_focus_refuses_a_move_while_reading_accessibility() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let checkpoint = {
+        let armed = armed.clone();
+        move |_, at| {
+            if at == KeyboardCheckpoint::BeforeKey {
+                armed.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+    };
+    let rig = KeyboardRig::start_with(Some(Arc::new(checkpoint))).await;
+    let desk = rig.desk.clone();
+    let moved = AtomicBool::new(false);
+    rig.focus_reading(move || {
+        if armed.load(AtomicOrdering::SeqCst) {
+            if !moved.swap(true, AtomicOrdering::SeqCst) {
+                desk.focus_child(desk.previous);
+            }
+            KeyboardFocus::Password
+        } else {
+            KeyboardFocus::Entry
+        }
+    });
+    assert_active_keyboard_refusal(&rig, "focus_changed").await;
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.previous));
+}
+
+async fn assert_active_keyboard_refusal(rig: &KeyboardRig, reason: &str) {
+    use cerebellum_computer::platform::process_event::ProcessEventRefusal;
+
+    let error = rig
+        .dispatch_active()
+        .await
+        .expect_err("nothing may be posted");
+    let DriverError::SyntheticDispatchFailed(failed) = error else {
+        panic!("expected a keyboard dispatch refusal, got {error:?}");
+    };
+    assert!(
+        matches!(failed.refusal, ProcessEventRefusal::WindowServerUnreadable { reason: ref observed } if observed == reason),
+        "{failed:?}"
+    );
+    assert_eq!(failed.posts_returned, 0);
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert!(rig.desk.requests().is_empty());
+}
+
+async fn assert_background_focus_refused(focus: KeyboardFocus, reason: &str) {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(focus).await;
+    let stack = rig.desk.stack();
+    let reply = wire(
+        &rig.wire,
+        "keys",
+        json!({"target":"Keyboard Fixture", "keys":["a"]}),
+    )
+    .await;
+    assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
+    assert_eq!(reply["reason"], reason, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+fn assert_keyboard_restore(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.stack(), stack);
 }
 
 fn keyboard_fixture_identity(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {

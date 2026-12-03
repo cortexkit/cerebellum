@@ -73,6 +73,10 @@ impl Target<'_> {
     pub(in crate::platform::linux) fn active(&self) -> Result<bool, &'static str> {
         active(&self.seat.connection, self.window.id, self.grant)
     }
+
+    pub(in crate::platform::linux) fn require_active(&self) -> Result<(), &'static str> {
+        self.active()?.then_some(()).ok_or(FOCUS)
+    }
 }
 
 struct Held<'a> {
@@ -109,10 +113,12 @@ impl Drop for Held<'_> {
     }
 }
 
+type KeyboardFloor<'a> = dyn Fn(&Target<'_>, Option<Instant>) -> Result<(), &'static str> + 'a;
+
 pub struct Typing<'a> {
     pub plan: &'a keyboard::Plan,
     pub interval: Duration,
-    pub floor: &'a dyn Fn() -> Result<(), &'static str>,
+    pub floor: &'a KeyboardFloor<'a>,
 }
 
 pub fn type_active(
@@ -154,6 +160,7 @@ fn run_posts(
     };
     let mut uncertain_post = false;
     let mut pivot = super::KeyboardPivot::default();
+    let deadline = cutoff.and_then(CutoffGate::reserve_start);
     let result = (|| {
         for (index, unit) in typing.plan.units.iter().enumerate() {
             let began = Instant::now();
@@ -167,7 +174,11 @@ fn run_posts(
             }
             for &step in unit {
                 check()?;
-                (typing.floor)()?;
+                let focus = (typing.floor)(target, deadline);
+                // If the focus read spent the remaining fronting time,
+                // report the timeout rather than the focus refusal.
+                check()?;
+                focus?;
                 target.check()?;
                 typing
                     .plan

@@ -1728,6 +1728,10 @@ where
         let focus_grant = grant.clone();
         let focus_work = work.clone();
         let check_focus = keystrokes::needs_secure_field_check(&parsed.action);
+        // Native X11 toolkits may not expose focus until the exact client is
+        // active. The Linux driver checks it before each post instead.
+        #[cfg(target_os = "linux")]
+        let check_focus = check_focus && self.linux_session.is_none();
         let focus = tokio::task::spawn_blocking(move || {
             if !check_focus {
                 return Ok(None);
@@ -2100,6 +2104,11 @@ where
         let record_mode = fronting_admission.mode;
         let record_foreground = foreground.map(|front| front.fronting);
         let effect_grant = grant.clone();
+        #[cfg(target_os = "linux")]
+        let native_readback = (self.linux_session.is_some() && typed_text.is_some())
+            .then(|| Arc::new(std::sync::Mutex::new(None)));
+        #[cfg(target_os = "linux")]
+        let driver_readback = native_readback.clone();
         let (dispatched, bracket, hooked, mut effects) = tokio::task::spawn_blocking(move || {
             let _ax = dispatch_work.bound_ax();
             // The dispatcher finalizes the keystrokes' row; this says how the
@@ -2129,6 +2138,18 @@ where
             dispatch_work.publish_posting(&own_input, &posting);
             let mut effects =
                 action_effects::ActionEffects::before(input_source.as_ref(), &effect_grant);
+            #[cfg(target_os = "linux")]
+            let dispatched = {
+                let (dispatched, focused) =
+                    linux::with_keyboard_readback(driver_readback.is_some(), || {
+                        dispatcher.dispatch(&mut token, identity, request)
+                    });
+                if let Some(readback) = driver_readback {
+                    *readback.lock().expect("keyboard readback lock") = focused;
+                }
+                dispatched
+            };
+            #[cfg(not(target_os = "linux"))]
             let dispatched = dispatcher.dispatch(&mut token, identity, request);
             own_input.end_posting(posting);
             // Released first; only then may the previous application come
@@ -2151,6 +2172,11 @@ where
             None,
             action_effects::ActionEffects::default(),
         ));
+        #[cfg(target_os = "linux")]
+        let focus = focus.or_else(|| {
+            native_readback
+                .and_then(|readback| readback.lock().expect("keyboard readback lock").take())
+        });
         let mut keys_sent = None;
         let mut reply = match dispatched {
             Ok(report) => {
@@ -3207,7 +3233,7 @@ fn parse_synthetic_request(
     match capability {
         ComputerCapability::Type => {
             parse_state_view(object)?;
-            parse_type_request(object)
+            keystrokes::parse_type_request(object)
         }
         ComputerCapability::Keys => {
             parse_state_view(object)?;
@@ -3215,44 +3241,6 @@ fn parse_synthetic_request(
         }
         _ => Err(json!({"outcome": "invalid_request"})),
     }
-}
-
-fn parse_type_request(object: &serde_json::Map<String, Value>) -> Result<ParsedSynthetic, Value> {
-    let target = required_text(object, "target")?;
-    let text = match object.get("text") {
-        Some(Value::String(text)) => text.clone(),
-        other => {
-            return Err(invalid_synthetic_request(
-                "text",
-                synthetic_field_reason(other),
-            ))
-        }
-    };
-    if text.is_empty() {
-        // An empty type plans zero events, so returning success for it would
-        // be a handler reporting an action it never performed.
-        return Err(invalid_synthetic_request("text", "empty_value"));
-    }
-    // The frozen schema stays at 4096; the paced runtime limit also leaves
-    // room for readback before the caller cancels its request.
-    if text.chars().count() > crate::budgets::TYPE_MAX_CHARACTERS {
-        let mut refused = invalid_synthetic_request("text", "exceeds_maximum");
-        refused["remedy"] = json!(format!(
-            "Type at most {} characters per call; split longer text into several calls.",
-            crate::budgets::TYPE_MAX_CHARACTERS,
-        ));
-        return Err(refused);
-    }
-    // Unicode typing follows the target's own insertion-point convention,
-    // which replaces an active selection as ordinary typing does. Choosing
-    // between replacing and inserting is what write_text's write_mode is for.
-    Ok(ParsedSynthetic {
-        action: SyntheticAction::type_text(text),
-        target: target.clone(),
-        chord: None,
-        action_kind: ActionKind::Compose,
-        placeholder_element: AccessibilityElementName::Identifier(target),
-    })
 }
 
 fn parse_keys_request(object: &serde_json::Map<String, Value>) -> Result<ParsedSynthetic, Value> {

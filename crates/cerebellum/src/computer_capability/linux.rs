@@ -1722,6 +1722,37 @@ pub struct LinuxDriver {
     scroll_guard: Option<GlobalScrollGuard>,
 }
 
+struct KeyboardReadback {
+    focus: Option<super::keystrokes::TargetFocus>,
+}
+
+thread_local! {
+    static KEYBOARD_READBACK: std::cell::RefCell<Option<KeyboardReadback>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+// The dispatcher and driver run synchronously on the same blocking worker.
+// Keep the snapshot within that call, including if dispatch unwinds.
+pub(super) fn with_keyboard_readback<T>(
+    enabled: bool,
+    dispatch: impl FnOnce() -> T,
+) -> (T, Option<super::keystrokes::TargetFocus>) {
+    if !enabled {
+        return (dispatch(), None);
+    }
+    struct Restore(Option<KeyboardReadback>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEYBOARD_READBACK.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(KEYBOARD_READBACK.replace(Some(KeyboardReadback { focus: None })));
+    let result = dispatch();
+    let focus = KEYBOARD_READBACK.take().and_then(|readback| readback.focus);
+    (result, focus)
+}
+
 impl LinuxDriver {
     /// Only authenticated desktop peer PIDs may be submitted by a backend.
     pub fn prove_app(&self, pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
@@ -1808,14 +1839,26 @@ impl LinuxDriver {
         Ok((seat, check, environment))
     }
 
-    fn keyboard_floor(&self, grant: &ProcessGrant) -> Result<(), &'static str> {
-        self.source().verify(grant)?;
-        let source = self.source();
-        let focus = source
-            .focused_element(grant)
-            .map_err(|_| "focus_unreadable")?
-            .ok_or("focus_unreadable")?;
-        source.action_floor(&focus, true)
+    fn keyboard_floor(
+        &self,
+        target: &bracket::Target<'_>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), &'static str> {
+        let read_before = KEYBOARD_READBACK.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(|readback| readback.focus.is_none())
+        });
+        let (handle, before) = self
+            .source()
+            .keyboard_focus(target, deadline, read_before)?;
+        if read_before {
+            KEYBOARD_READBACK.with_borrow_mut(|slot| {
+                if let Some(readback) = slot {
+                    readback.focus = Some(super::keystrokes::TargetFocus { handle, before });
+                }
+            });
+        }
+        Ok(())
     }
 
     fn bind_window(
@@ -1882,14 +1925,15 @@ impl LinuxDriver {
             }
         }
         let (window, stack) = binding.map_err(input_preflight)?;
-        self.keyboard_floor(&request.target)
+        self.source()
+            .verify(&request.target)
             .map_err(input_preflight)?;
-        let floor = || {
+        let floor = |target: &bracket::Target<'_>, deadline| {
             #[cfg(test)]
             if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
                 checkpoint(request.target.pid, KeyboardCheckpoint::BeforeKey);
             }
-            self.keyboard_floor(&request.target)
+            self.keyboard_floor(target, deadline)
         };
         let shortcuts = keyboard::read_shortcuts(&environment, self.session.identity.as_deref());
         let plan =
@@ -2262,7 +2306,17 @@ impl PlatformDriver for LinuxDriver {
         let active = input::active(&seat.connection, id, &request.target)
             .map_err(DriverError::StartupRefused)?;
         if active {
-            self.keyboard_floor(&request.target)
+            let source = self.source();
+            source
+                .verify(&request.target)
+                .map_err(DriverError::StartupRefused)?;
+            let focus = source
+                .focused_element(&request.target)
+                .ok()
+                .flatten()
+                .ok_or(DriverError::StartupRefused("focus_unreadable"))?;
+            source
+                .action_floor(&focus, true)
                 .map_err(DriverError::StartupRefused)?;
         }
         Ok(FocusQueryResult {

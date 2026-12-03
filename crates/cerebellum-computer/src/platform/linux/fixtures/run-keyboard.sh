@@ -28,6 +28,14 @@ cp -- "$binary" "$work/keyboard-fixture"
 prefix=computer_capability::linux::semantic_tests::keyboard_tests::
 tests=(
     native_x11_keyboard_matrix
+    native_x11_background_field_receives_keys_only_after_activation
+    native_x11_background_password_is_refused_and_restored
+    native_x11_background_unreadable_focus_is_refused_and_restored
+    native_x11_background_focus_read_spends_the_fronting_bound
+    native_x11_active_typing_still_confirms_a_text_change
+    native_x11_exact_focus_refuses_two_focused_accessibles
+    native_x11_exact_focus_refuses_sibling_before_accessibility_read
+    native_x11_exact_focus_refuses_a_move_while_reading_accessibility
     native_x11_two_conversations_and_two_processes_serialize_the_seat
     native_x11_reused_xid_is_never_reactivated_or_typed_into
     native_x11_observer_reconnect_resets_idle_after_an_admitted_post

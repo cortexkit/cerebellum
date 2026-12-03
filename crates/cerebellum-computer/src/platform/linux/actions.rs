@@ -5,6 +5,8 @@ use crate::app_state::source::{
 
 use super::*;
 
+const FOCUS_UNREADABLE: &str = "focus_unreadable";
+
 fn action_error(reason: &'static str) -> ElementActionError {
     ElementActionError::PlatformRefused(reason)
 }
@@ -39,6 +41,53 @@ fn press_index(actions: &[String]) -> Option<i32> {
 }
 
 impl Source {
+    /// Read and classify the granted application's sole AT-SPI focus.
+    pub fn keyboard_focus(
+        &self,
+        target: &input::bracket::Target<'_>,
+        cutoff: Option<Instant>,
+        read_before: bool,
+    ) -> Result<(ElementHandle, Option<String>), &'static str> {
+        // GTK and Qt mark only the focus widget of the active toplevel as
+        // FOCUSED. Check X input focus against the exact client around the
+        // read, so a sibling toplevel cannot supply that flag. GTK 4 may omit
+        // the toplevel's ACTIVE state and usable screen extents.
+        target.require_active()?;
+        let focus = self.read_keyboard_focus(target.grant, cutoff, read_before);
+        target.require_active()?;
+        focus
+    }
+
+    fn read_keyboard_focus(
+        &self,
+        grant: &ProcessGrant,
+        cutoff: Option<Instant>,
+        read_before: bool,
+    ) -> Result<(ElementHandle, Option<String>), &'static str> {
+        let deadline = Instant::now() + QUERY_LIMIT;
+        let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+        let open = self.open(grant, deadline)?;
+        let object =
+            atspi::bounded(deadline, tree::focused(&open)).map_err(|_| FOCUS_UNREADABLE)?;
+        atspi::bounded(deadline, async {
+            Ok(tree::floor(&open, &object, true).await)
+        })
+        .map_err(|_| FOCUS_UNREADABLE)??;
+        let before = read_before
+            .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
+            .flatten();
+        self.same_epoch(open.live.epoch)?;
+        Ok((
+            Arc::new(Token {
+                object,
+                grant: grant.clone(),
+                raw_role: None,
+                attributes: None,
+            }),
+            before,
+        ))
+    }
+
     pub fn action_floor(&self, element: &ElementHandle, writing: bool) -> Result<(), &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let (token, open) = self.resolve_token(element, deadline)?;
