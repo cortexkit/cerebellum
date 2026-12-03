@@ -266,6 +266,14 @@ impl KeyboardRig {
         checkpoint: Option<Arc<TestKeyboardCheckpoint>>,
         collection: bool,
     ) -> Self {
+        Self::start_configured(checkpoint, collection, |_| {}).await
+    }
+
+    async fn start_configured(
+        checkpoint: Option<Arc<TestKeyboardCheckpoint>>,
+        collection: bool,
+        configure: impl FnOnce(&mut LinuxSession),
+    ) -> Self {
         let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
         let authority = std::env::var("XAUTHORITY").unwrap();
         let desk = Arc::new(Desk::open(&display));
@@ -295,6 +303,7 @@ impl KeyboardRig {
                 session.proof_for_test = Some(keyboard_fixture_identity);
                 Arc::make_mut(&mut session.admitted)
                     .extend(["computer.type".into(), "computer.keys".into()]);
+                configure(session);
             },
         );
         let rig = Self {
@@ -469,10 +478,44 @@ async fn native_x11_background_field_receives_keys_only_after_activation() {
     assert_keyboard_restore(&rig, &stack, &reply);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_bracket_reuses_preflight_session_until_restore() {
+    let active_desk = Arc::new(std::sync::OnceLock::<Arc<Desk>>::new());
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let desk = active_desk.clone();
+    let count = discoveries.clone();
+    let rig = KeyboardRig::start_configured(None, false, |session| {
+        let read = std::mem::replace(&mut session.read, Box::new(|| unreachable!()));
+        session.read = Box::new(move || {
+            if desk
+                .get()
+                .is_some_and(|desk| desk.active() == Some(desk.target))
+            {
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            read()
+        });
+    })
+    .await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    assert!(active_desk.set(rig.desk.clone()).is_ok());
+    let stack = rig.desk.stack();
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_eq!(discoveries.load(AtomicOrdering::SeqCst), 0);
+}
+
 #[cfg(feature = "desk-probe")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
+    let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+    let authority = std::env::var("XAUTHORITY").unwrap();
+    // Keep Xvfb from resetting when the first fixture disconnects.
+    let _display_guard =
+        x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
     for collection in [false, true] {
         let rig = KeyboardRig::start_fixture(None, collection).await;
         let trace = cerebellum_linux::desk_trace::Trace::default();
@@ -504,7 +547,6 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             rendered.contains("AT-SPI focus tree walk fallback"),
             !collection
         );
-        println!("fixture Collection={collection}:\n{rendered}");
     }
 }
 

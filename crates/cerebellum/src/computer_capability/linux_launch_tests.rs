@@ -134,6 +134,7 @@ fn launch_session(reading: Arc<Mutex<Option<DesktopSession>>>) -> LinuxSession {
                     .await
                     .clone()
                     .ok_or(session::NoSupportedSession)?,
+                logind: None,
                 x11_connection: None,
                 permissions: PermissionLivenessReport::default(),
             })

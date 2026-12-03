@@ -86,6 +86,7 @@ fn rig_with(
             let desktop = reading.lock().await.clone();
             Ok(SessionReading {
                 desktop: desktop.ok_or(session::NoSupportedSession)?,
+                logind: None,
                 x11_connection: None,
                 permissions: PermissionLivenessReport::from_results([PermissionProbeResult {
                     service: PermissionService::Accessibility,

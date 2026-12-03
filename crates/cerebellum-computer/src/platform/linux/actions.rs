@@ -40,9 +40,14 @@ fn press_index(actions: &[String]) -> Option<i32> {
     i32::try_from(index).ok()
 }
 
-impl Source {
+pub struct KeyboardFocus {
+    open: Open,
+    grant: ProcessGrant,
+}
+
+impl KeyboardFocus {
     /// Read and classify the granted application's sole AT-SPI focus.
-    pub fn keyboard_focus(
+    pub fn read(
         &self,
         target: &input::bracket::Target<'_>,
         cutoff: Option<Instant>,
@@ -52,40 +57,72 @@ impl Source {
         // FOCUSED. Check X input focus against the exact client around the
         // read, so a sibling toplevel cannot supply that flag. GTK 4 may omit
         // the toplevel's ACTIVE state and usable screen extents.
-        target.require_active()?;
-        let focus = self.read_keyboard_focus(target.grant, cutoff, read_before);
+        if target.grant != &self.grant {
+            return Err(STALE);
+        }
+        {
+            #[cfg(feature = "desk-probe")]
+            let _guard = cerebellum_linux::desk_trace::phase(
+                "keyboard",
+                "recheck retained session, window and X input focus before AT-SPI",
+            );
+            target.check()?;
+            target.require_active()?;
+        }
+        let focus = self.read_accessibility(cutoff, read_before);
+        #[cfg(feature = "desk-probe")]
+        let _guard =
+            cerebellum_linux::desk_trace::phase("keyboard", "recheck X input focus after AT-SPI");
         target.require_active()?;
         focus
     }
 
-    fn read_keyboard_focus(
+    fn read_accessibility(
         &self,
-        grant: &ProcessGrant,
         cutoff: Option<Instant>,
         read_before: bool,
     ) -> Result<(ElementHandle, Option<String>), &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
-        let open = self.open(grant, deadline)?;
-        let object =
-            atspi::bounded(deadline, tree::focused(&open)).map_err(|_| FOCUS_UNREADABLE)?;
+        let open = &self.open;
+        let object = atspi::bounded(deadline, tree::focused(open)).map_err(|_| FOCUS_UNREADABLE)?;
+        #[cfg(feature = "desk-probe")]
+        let _classify = cerebellum_linux::desk_trace::phase(
+            "keyboard",
+            "classify focused field and capture optional readback",
+        );
         atspi::bounded(deadline, async {
-            Ok(tree::floor(&open, &object, true).await)
+            Ok(tree::floor(open, &object, true).await)
         })
         .map_err(|_| FOCUS_UNREADABLE)??;
         let before = read_before
             .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
             .flatten();
-        self.same_epoch(open.live.epoch)?;
         Ok((
             Arc::new(Token {
                 object,
-                grant: grant.clone(),
+                grant: self.grant.clone(),
                 raw_role: None,
                 attributes: None,
             }),
             before,
         ))
+    }
+}
+
+impl Source {
+    /// Bind the application's AT-SPI peer to the selected Linux session before X11 activation.
+    pub fn prepare_keyboard_focus(
+        &self,
+        grant: &ProcessGrant,
+        live: Live,
+    ) -> Result<KeyboardFocus, &'static str> {
+        let binding = Binding::decode(&grant.process_generation_evidence)?;
+        let open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
+        Ok(KeyboardFocus {
+            open,
+            grant: grant.clone(),
+        })
     }
 
     pub fn action_floor(&self, element: &ElementHandle, writing: bool) -> Result<(), &'static str> {

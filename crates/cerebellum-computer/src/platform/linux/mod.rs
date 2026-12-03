@@ -15,6 +15,7 @@ use super::{DriverError, ProcessGrant};
 use crate::app_state::source::{ElementHandle, ElementToken, RawAppState, RawElement, ReadBounds};
 
 mod actions;
+pub use actions::KeyboardFocus;
 pub mod input;
 pub mod launch;
 pub mod picture;
@@ -198,6 +199,16 @@ impl Source {
     fn open(&self, grant: &ProcessGrant, deadline: Instant) -> Result<Open, &'static str> {
         let binding = Binding::decode(&grant.process_generation_evidence)?;
         let live = self.0.current()?;
+        self.open_live(grant, binding, live, deadline)
+    }
+
+    fn open_live(
+        &self,
+        grant: &ProcessGrant,
+        binding: Binding,
+        live: Live,
+        deadline: Instant,
+    ) -> Result<Open, &'static str> {
         if live.epoch != binding.epoch {
             return Err(STALE);
         }

@@ -41,6 +41,31 @@ pub struct DesktopSession {
     pub accessibility: Option<AccessibilityBus>,
 }
 
+/// A selection made by logind, with the original system-bus connection.
+#[derive(Clone)]
+pub struct LogindSession {
+    system: Connection,
+    owner: String,
+    path: OwnedObjectPath,
+}
+
+impl LogindSession {
+    pub fn identity(&self) -> (String, String, String) {
+        (
+            self.system.server_guid().to_string(),
+            self.owner.clone(),
+            self.path.to_string(),
+        )
+    }
+
+    pub async fn active_and_locked(&self) -> Result<(bool, bool), SessionRefusal> {
+        tokio::try_join!(
+            session_property(&self.system, &self.owner, &self.path, "Active"),
+            session_property(&self.system, &self.owner, &self.path, "LockedHint"),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionRefusal {
     NoSupportedSession,
@@ -57,6 +82,14 @@ struct SocketPaths<'a> {
 /// Re-read the manager's environment even if the logind session has not changed.
 /// The process environment is only a fallback for an unreachable user manager.
 pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, SessionRefusal> {
+    resolve_with_logind(require_accessibility)
+        .await
+        .map(|(desktop, _)| desktop)
+}
+
+pub async fn resolve_with_logind(
+    require_accessibility: bool,
+) -> Result<(DesktopSession, LogindSession), SessionRefusal> {
     // Use the real system bus rather than treating a launcher's environment as
     // authority for logind's session and lock-state readings.
     let system = desk_step!(
@@ -81,7 +114,7 @@ pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, Sess
     desk_step!(
         "session::resolve",
         "discover logind/AT-SPI session",
-        resolve_on(
+        resolve_bound_on(
             &system,
             user.as_ref(),
             uid,
@@ -273,6 +306,7 @@ async fn bind_x11_display(
     Ok(())
 }
 
+#[cfg(test)]
 async fn resolve_on(
     system: &Connection,
     user: Option<&Connection>,
@@ -282,6 +316,28 @@ async fn resolve_on(
     fallback: impl FnOnce() -> Environment,
     require_accessibility: bool,
 ) -> Result<DesktopSession, SessionRefusal> {
+    resolve_bound_on(
+        system,
+        user,
+        uid,
+        pid,
+        sockets,
+        fallback,
+        require_accessibility,
+    )
+    .await
+    .map(|(desktop, _)| desktop)
+}
+
+async fn resolve_bound_on(
+    system: &Connection,
+    user: Option<&Connection>,
+    uid: u32,
+    pid: u32,
+    sockets: &SocketPaths<'_>,
+    fallback: impl FnOnce() -> Environment,
+    require_accessibility: bool,
+) -> Result<(DesktopSession, LogindSession), SessionRefusal> {
     let logind_owner = unique_owner(system, LOGIN)
         .await
         .map_err(|_| NoSupportedSession)?;
@@ -416,13 +472,21 @@ async fn resolve_on(
         "read logind LockedHint",
         session_property(system, &logind_owner, &selected, "LockedHint").await
     )?;
-    Ok(DesktopSession {
+    let desktop = DesktopSession {
         id,
         kind,
         locked,
         environment,
         accessibility,
-    })
+    };
+    Ok((
+        desktop,
+        LogindSession {
+            system: system.clone(),
+            owner: logind_owner,
+            path: selected,
+        },
+    ))
 }
 
 async fn manager_environment(
@@ -880,6 +944,29 @@ mod tests {
             .await
             .unwrap();
         let connection = connect(&address).await.unwrap();
+        let (_, selected) = resolve_bound_on(
+            &connection,
+            Some(&connection),
+            uid,
+            CALLER,
+            &sockets,
+            Environment::new,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.active_and_locked().await, Ok((true, false)));
+        state.lock().unwrap().first.locked = Some(true);
+        assert_eq!(selected.active_and_locked().await, Ok((true, true)));
+        state.lock().unwrap().first.active = false;
+        assert_eq!(selected.active_and_locked().await, Ok((false, true)));
+        state.lock().unwrap().first.locked = None;
+        assert_eq!(selected.active_and_locked().await, Err(NoSupportedSession));
+        {
+            let mut fixture = state.lock().unwrap();
+            fixture.first.active = true;
+            fixture.first.locked = Some(false);
+        }
         let resolve = |require| {
             resolve_on(
                 &connection,

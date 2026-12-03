@@ -181,6 +181,7 @@ pub(super) struct PictureFrontTest {
 
 struct SessionReading {
     desktop: DesktopSession,
+    logind: Option<session::LogindSession>,
     // A connection generation, not a DISPLAY string: a replacement X server
     // can use the same endpoint. Wayland never uses this component.
     x11_connection: Option<u64>,
@@ -190,6 +191,7 @@ struct SessionReading {
 #[derive(PartialEq, Eq)]
 struct EpochKey {
     session: String,
+    logind: Option<(String, String, String)>,
     kind: SessionKind,
     x11_connection: Option<u64>,
     accessibility: Option<AccessibilityBus>,
@@ -201,9 +203,11 @@ struct Epoch {
     permissions: PermissionLivenessReport,
     bus: Option<atspi::Bus>,
     x11: Option<Arc<X11Epoch>>,
+    logind: Option<session::LogindSession>,
 }
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const KEYBOARD_SESSION_LOCKED: u64 = u64::MAX;
 static NEXT_X11_CONNECTION: AtomicU64 = AtomicU64::new(1);
 static X11_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -349,6 +353,8 @@ fn facility_live(present: bool) -> PermissionLiveness {
 pub(super) struct LinuxSession {
     read: Box<SessionReader>,
     epoch: Mutex<Option<(Arc<Epoch>, bool)>>,
+    // Key presses and window restoration must not wait for the discovery lock.
+    keyboard_epoch: AtomicU64,
     daemon_proof: Arc<Mutex<Option<u64>>>,
     admitted: Arc<BTreeSet<String>>,
     identity: Option<Arc<IdentityReader>>,
@@ -632,10 +638,10 @@ impl LinuxSession {
         Self {
             read: Box::new(move || {
                 Box::pin(async move {
-                    let desktop = desk_step!(
+                    let (desktop, logind) = desk_step!(
                         "LinuxSession::read",
                         "resolve logind/AT-SPI session",
-                        session::resolve(require_accessibility).await
+                        session::resolve_with_logind(require_accessibility).await
                     )?;
                     // Session discovery has asked the bus daemon for its ID.
                     // DISPLAY alone proves none of the X11 facilities.
@@ -649,12 +655,14 @@ impl LinuxSession {
                     );
                     Ok(SessionReading {
                         desktop,
+                        logind: Some(logind),
                         x11_connection: None,
                         permissions,
                     })
                 })
             }),
             epoch: Mutex::new(None),
+            keyboard_epoch: AtomicU64::new(0),
             daemon_proof: Arc::default(),
             admitted,
             identity: None,
@@ -884,6 +892,7 @@ impl LinuxSession {
             Ok(Ok(reading)) => reading,
             Ok(Err(_)) | Err(_) => {
                 *latch = None;
+                self.keyboard_epoch.store(0, AtomicOrdering::Release);
                 return desk_step!(
                     "LinuxSession::discover",
                     "refuse failed session reading",
@@ -913,6 +922,7 @@ impl LinuxSession {
             );
             let Some(endpoint) = endpoint else {
                 *latch = None;
+                self.keyboard_epoch.store(0, AtomicOrdering::Release);
                 return desk_step!(
                     "LinuxSession::discover",
                     "select X11 endpoint from session environment",
@@ -957,6 +967,7 @@ impl LinuxSession {
                     #[cfg(not(feature = "desk-probe"))]
                     let _ = failure;
                     *latch = None;
+                    self.keyboard_epoch.store(0, AtomicOrdering::Release);
                     return Err(LinuxRefusal::NoSupportedSession);
                 }
             }
@@ -965,6 +976,10 @@ impl LinuxSession {
         };
         let key = EpochKey {
             session: reading.desktop.id,
+            logind: reading
+                .logind
+                .as_ref()
+                .map(session::LogindSession::identity),
             kind: reading.desktop.kind,
             x11_connection: if reading.desktop.kind == SessionKind::X11 {
                 reading.x11_connection
@@ -991,6 +1006,7 @@ impl LinuxSession {
                     #[cfg(test)]
                     self.trace_atspi_daemon(format_args!("cached GetId failed: {checked:?}"));
                     *latch = None;
+                    self.keyboard_epoch.store(0, AtomicOrdering::Release);
                     // The desktop reading can predate the loss of the cached connection.
                     // Check the selected bus identity once to classify the refusal; do not
                     // install or use the replacement for the in-flight request.
@@ -1041,9 +1057,18 @@ impl LinuxSession {
                     permissions: reading.permissions,
                     bus,
                     x11,
+                    logind: reading.logind,
                 })
             });
         *latch = Some((epoch.clone(), reading.desktop.locked));
+        self.keyboard_epoch.store(
+            if reading.desktop.locked {
+                KEYBOARD_SESSION_LOCKED
+            } else {
+                epoch.serial
+            },
+            AtomicOrdering::Release,
+        );
         Ok((epoch, reading.desktop.locked, reading.desktop.environment))
     }
 
@@ -1833,20 +1858,7 @@ impl LinuxDriver {
         &self,
     ) -> Result<(Arc<Seat>, bracket::EpochCheck, Environment), &'static str> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
-        let (epoch, locked, environment) = runtime
-            .block_on(self.session.refresh_with_environment())
-            .map_err(|_| "no_supported_session")?;
-        if locked {
-            return Err("screen_locked");
-        }
-        if epoch.key.kind != SessionKind::X11 {
-            return Err("wayland_seat_input_unverifiable");
-        }
-        let seat = epoch
-            .x11
-            .as_ref()
-            .and_then(|x| x.seat.clone())
-            .ok_or(input::UNAVAILABLE)?;
+        let (seat, epoch, environment) = self.read_x11_seat(&runtime)?;
         let session = self.session.clone();
         let check: bracket::EpochCheck = Arc::new(move || {
             let (current, locked) = runtime
@@ -1863,8 +1875,79 @@ impl LinuxDriver {
         Ok((seat, check, environment))
     }
 
-    fn keyboard_floor(
+    fn read_x11_seat(
         &self,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(Arc<Seat>, Arc<Epoch>, Environment), &'static str> {
+        let (epoch, locked, environment) = runtime
+            .block_on(self.session.refresh_with_environment())
+            .map_err(|_| "no_supported_session")?;
+        if locked {
+            return Err("screen_locked");
+        }
+        if epoch.key.kind != SessionKind::X11 {
+            return Err("wayland_seat_input_unverifiable");
+        }
+        let seat = epoch
+            .x11
+            .as_ref()
+            .and_then(|x| x.seat.clone())
+            .ok_or(input::UNAVAILABLE)?;
+        Ok((seat, epoch, environment))
+    }
+
+    fn keyboard_epoch_check(
+        &self,
+        seat: Arc<Seat>,
+        epoch: Arc<Epoch>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<bracket::EpochCheck, &'static str> {
+        if epoch.logind.is_none() && !cfg!(test) {
+            return Err("no_supported_session");
+        }
+        let session = self.session.clone();
+        Ok(Arc::new(move || {
+            let published = || match session.keyboard_epoch.load(AtomicOrdering::Acquire) {
+                KEYBOARD_SESSION_LOCKED => Err("screen_locked"),
+                serial if serial == epoch.serial => Ok(()),
+                _ => Err("stale_reference"),
+            };
+            published()?;
+            if let Some(logind) = &epoch.logind {
+                #[cfg(feature = "desk-probe")]
+                let _logind = desk_trace::phase(
+                    "keyboard session",
+                    "read retained logind Active and LockedHint",
+                );
+                let (active, locked) = runtime
+                    .block_on(async {
+                        tokio::time::timeout(SESSION_READ_LIMIT, logind.active_and_locked()).await
+                    })
+                    .map_err(|_| "no_supported_session")?
+                    .map_err(|_| "no_supported_session")?;
+                if locked {
+                    return Err("screen_locked");
+                }
+                if !active {
+                    return Err("no_supported_session");
+                }
+            }
+            if !seat.is_live() {
+                return Err(input::UNAVAILABLE);
+            }
+            if !epoch
+                .bus
+                .as_ref()
+                .is_some_and(accessibility_daemon_generation_is_current)
+            {
+                return Err("stale_reference");
+            }
+            published()
+        }))
+    }
+
+    fn keyboard_floor(
+        focus: &semantic::KeyboardFocus,
         target: &bracket::Target<'_>,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), &'static str> {
@@ -1872,9 +1955,7 @@ impl LinuxDriver {
             slot.as_ref()
                 .is_some_and(|readback| readback.focus.is_none())
         });
-        let (handle, before) = self
-            .source()
-            .keyboard_focus(target, deadline, read_before)?;
+        let (handle, before) = focus.read(target, deadline, read_before)?;
         if read_before {
             KEYBOARD_READBACK.with_borrow_mut(|slot| {
                 if let Some(readback) = slot {
@@ -1914,7 +1995,13 @@ impl LinuxDriver {
                     .ok_or_else(|| input_preflight("fronting_unavailable"))
             })
             .transpose()?;
-        let (seat, epoch, environment) = self.keyboard_session().map_err(input_preflight)?;
+        if !self.session.fronting_reviewed {
+            return Err(input_preflight("route_not_reviewed"));
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| input_preflight("no_supported_session"))?;
+        let (seat, session_epoch, environment) =
+            self.read_x11_seat(&runtime).map_err(input_preflight)?;
         #[cfg(test)]
         let polls = std::cell::Cell::new(0_u8);
         #[cfg(test)]
@@ -1952,15 +2039,28 @@ impl LinuxDriver {
             }
         }
         let (window, stack) = binding.map_err(input_preflight)?;
-        self.source()
-            .verify(&request.target)
+        let live = semantic::Live {
+            epoch: session_epoch.serial,
+            bus: session_epoch
+                .bus
+                .clone()
+                .ok_or_else(|| input_preflight("accessibility_tree_unavailable"))?,
+        };
+        let focused = desk_step!(
+            "keyboard",
+            "bind AT-SPI root and process in preflight",
+            self.source().prepare_keyboard_focus(&request.target, live)
+        )
+        .map_err(input_preflight)?;
+        let epoch = self
+            .keyboard_epoch_check(seat.clone(), session_epoch, runtime)
             .map_err(input_preflight)?;
         let floor = |target: &bracket::Target<'_>, deadline| {
             #[cfg(test)]
             if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
                 checkpoint(request.target.pid, KeyboardCheckpoint::BeforeKey);
             }
-            self.keyboard_floor(target, deadline)
+            Self::keyboard_floor(&focused, target, deadline)
         };
         let shortcuts = keyboard::read_shortcuts(&environment, self.session.identity.as_deref());
         let plan =
@@ -2629,6 +2729,7 @@ mod tests {
                 }),
             },
             x11_connection: Some(1),
+            logind: None,
             permissions,
         }
     }
