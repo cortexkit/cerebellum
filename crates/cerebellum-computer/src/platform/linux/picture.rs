@@ -171,7 +171,7 @@ fn missing(reason: Missing) -> BackendError {
 impl From<x11::Error> for BackendError {
     fn from(error: x11::Error) -> Self {
         missing(match error {
-            x11::Error::Connection => Missing::BackendUnavailable,
+            x11::Error::Connection | x11::Error::SessionUnproven => Missing::BackendUnavailable,
             x11::Error::WindowGone | x11::Error::Unreadable => Missing::PictureUnattributable,
         })
     }

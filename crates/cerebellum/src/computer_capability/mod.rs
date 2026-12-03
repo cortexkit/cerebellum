@@ -1053,10 +1053,11 @@ where
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
     ) -> Result<Value, CapabilityResultValidationError> {
         #[cfg(any(target_os = "linux", windows))]
-        if let Some(reply) = self.platform_precheck(capability, arguments).await {
+        if let Some(reply) = self.unqueued_platform_precheck(capability, arguments).await {
             return self.finish_reply(capability.capability(), reply);
         }
         let settings = self.app_use.settings_for_call();
+        #[cfg(not(target_os = "linux"))]
         let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
         // Before target lookup, consent or any platform work: offering a tool
         // does not imply the startup permission readings allow it to execute.
@@ -1084,6 +1085,8 @@ where
                 );
             }
         };
+        #[cfg(target_os = "linux")]
+        let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
         // Execution-lane acquisition: the call's work budget starts here, and
         // so does its claim on blocking-worker capacity. Both permits are
         // taken now or the call is refused before anything is dispatched; no

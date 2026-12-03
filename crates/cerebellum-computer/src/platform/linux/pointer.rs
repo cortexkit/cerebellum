@@ -408,9 +408,22 @@ impl Posting<'_> {
             .steps
             .iter()
             .any(|(_, event)| matches!(event, Event::Button(_, true)))
-            .then(|| x.button_recorder().ok())
-            .flatten();
+            .then(|| x.button_recorder());
         drop(wire_scope);
+        let recorder = match recorder {
+            Some(Ok(recorder)) => Some(recorder),
+            Some(Err(x11::Error::SessionUnproven)) => {
+                if let Some(gate) = cutoff {
+                    gate.all_released();
+                }
+                return Err(bracket::failure(
+                    "no_supported_session",
+                    report.posts_returned,
+                    HeldStateDisposition::NoneHeld,
+                ));
+            }
+            _ => None,
+        };
         let mut held = Held {
             seat,
             press: None,
@@ -740,7 +753,8 @@ mod tests {
         let state = std::env::var("CK_GTK_POINTER_STATE").unwrap();
         let events = || std::fs::read_to_string(&state).unwrap();
         assert_eq!(events(), "0 0\n");
-        let seat = Arc::new(Seat::open(&display, None).unwrap());
+        let server = x11::ProvenX11Server::for_fixture(&display, None).unwrap();
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
         let x = &seat.connection;
         let id = x.active_window().unwrap().unwrap();
         let (left, top) = x.translate(id, x.root()).unwrap();

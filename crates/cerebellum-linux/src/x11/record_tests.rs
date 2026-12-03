@@ -49,8 +49,7 @@ fn wire() -> (Wire, Peer) {
 fn control(wire: Wire) -> Connection {
     Connection {
         wire,
-        display: String::new(),
-        authority: None,
+        source: super::super::WireSource::InMemoryFixture,
         disconnected: false.into(),
         screen: 0,
         atoms: Atoms {

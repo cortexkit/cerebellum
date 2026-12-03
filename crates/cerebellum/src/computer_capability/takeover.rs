@@ -485,6 +485,12 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
     else {
         return refusal_reply(refusal);
     };
+    if reason == "no_supported_session"
+        && *posts_returned == 0
+        && *held_state == HeldStateDisposition::NoneHeld
+    {
+        return super::linux::unproven_pointer_session_reply();
+    }
     let held_state = match held_state {
         HeldStateDisposition::NoneHeld => "none_held",
         HeldStateDisposition::Released { .. } => "released",

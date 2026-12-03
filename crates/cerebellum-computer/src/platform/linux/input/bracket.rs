@@ -1054,8 +1054,9 @@ mod tests {
     fn observation_deadline_preserves_coverage_for_the_next_sample() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
-        let seat = Seat::open(&display, authority.as_deref()).unwrap();
-        let blocker = x11::Connection::open(&display, authority.as_deref()).unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, authority.as_deref()).unwrap();
+        let seat = Seat::open_proven(&server).unwrap();
+        let blocker = x11::Connection::open_proven(&server).unwrap();
         let before = seat.sample().unwrap();
 
         let stall = blocker.grab_server().unwrap();
@@ -1077,8 +1078,9 @@ mod tests {
     fn deadline_stall_still_pairs_a_posted_key() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
-        let seat = Seat::open(&display, authority.as_deref()).unwrap();
-        let blocker = x11::Connection::open(&display, authority.as_deref()).unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, authority.as_deref()).unwrap();
+        let seat = Seat::open_proven(&server).unwrap();
+        let blocker = x11::Connection::open_proven(&server).unwrap();
         let key = 38;
         let pressed = || {
             let _read = x11::operation_scope();

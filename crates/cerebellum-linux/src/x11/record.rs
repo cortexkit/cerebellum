@@ -51,7 +51,14 @@ impl Connection {
         if version.major_version != 1 || version.minor_version < 13 {
             return Err(Error::Unreadable);
         }
-        let (data, _) = Self::open_wire(&self.display, self.authority.as_deref())?;
+        #[cfg(not(test))]
+        let super::WireSource::Proven(server) = &self.source;
+        #[cfg(test)]
+        let super::WireSource::Proven(server) = &self.source
+        else {
+            return Err(Error::Connection);
+        };
+        let (data, _) = Self::open_wire(server)?;
         Ok(ButtonRecorder(data))
     }
 }

@@ -7,11 +7,9 @@ use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::{self, IoSlice, Read};
 use std::marker::PhantomData;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -32,9 +30,6 @@ use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
 use x11rb::x11_utils::Serialize as _;
 
-use crate::bridge::read_peer_credentials;
-
-pub(crate) const SOCKET_DIRECTORY: &str = "/tmp/.X11-unix";
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
@@ -43,8 +38,10 @@ const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
 mod record;
+pub(crate) mod server;
 pub use button::{ReleaseWindow, ServerGrab};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
+pub use server::ProvenX11Server;
 
 #[cfg(feature = "x11-test-support")]
 pub mod fixture;
@@ -52,6 +49,7 @@ pub mod fixture;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Connection,
+    SessionUnproven,
     WindowGone,
     Unreadable,
 }
@@ -304,63 +302,6 @@ fn note_poll_failure(started: Instant, mode: PollMode, error: io::ErrorKind) {
         .ok();
 }
 
-fn local_display(display: &str) -> Result<(u16, usize), Error> {
-    let display = display
-        .strip_prefix(':')
-        .or_else(|| display.strip_prefix("unix/:"))
-        .or_else(|| display.strip_prefix("unix:"))
-        .ok_or(Error::Connection)?;
-    let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
-    Ok((
-        number.parse().map_err(|_| Error::Connection)?,
-        screen.parse().map_err(|_| Error::Connection)?,
-    ))
-}
-
-pub(crate) fn connect_display_socket(directory: &Path, number: u16) -> io::Result<UnixStream> {
-    // Both session discovery and the X11 wire use the filesystem socket.
-    // Any local user can bind the abstract name when Xorg does not listen there.
-    let path = directory.join(format!("X{number}"));
-    let path = path.as_os_str().as_bytes();
-    let mut address = libc::sockaddr_un {
-        sun_family: libc::AF_UNIX as _,
-        sun_path: [0; 108],
-    };
-    if path.len() + 1 > address.sun_path.len() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    for (dest, &byte) in address.sun_path.iter_mut().zip(path) {
-        *dest = byte as _;
-    }
-    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
-    // SAFETY: socket takes only values. A nonnegative result transfers one
-    // fresh descriptor, owned here exactly once, even on connect failure.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: address is initialized and len lies within its storage. A full
-    // backlog returns EAGAIN on the nonblocking socket rather than stalling.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&raw const address).cast(),
-            len as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(UnixStream::from(fd))
-}
-
 fn auth_cookie(
     path: &Path,
     family: Family,
@@ -472,8 +413,7 @@ struct Atoms {
 
 pub struct Connection {
     wire: RustConnection<BoundedStream>,
-    display: String,
-    authority: Option<PathBuf>,
+    source: WireSource,
     disconnected: AtomicBool,
     screen: usize,
     atoms: Atoms,
@@ -491,37 +431,23 @@ pub struct Connection {
     button_probe: std::sync::Mutex<fixture::button::Probe>,
 }
 
+enum WireSource {
+    Proven(ProvenX11Server),
+    #[cfg(test)]
+    InMemoryFixture,
+}
+
 impl Connection {
     fn open_wire(
-        display: &str,
-        authority: Option<&Path>,
+        server: &ProvenX11Server,
     ) -> Result<(RustConnection<BoundedStream>, usize), Error> {
-        let (number, screen) = desk_step!(
-            "Connection::open_wire",
-            "parse local display",
-            local_display(display)
-        )?;
+        check_request_deadline()?;
+        let (number, screen, authority) = server.setup();
         let stream = desk_step!(
             "Connection::open_wire",
-            "connect Unix socket",
-            connect_display_socket(Path::new(SOCKET_DIRECTORY), number)
-        )
-        .map_err(|_| Error::Connection)?;
-        let peer = desk_step!(
-            "Connection::open_wire",
-            "read SO_PEERCRED",
-            read_peer_credentials(stream.as_fd())
-        )
-        .map_err(|_| Error::Connection)?;
-        // SAFETY: getuid has no arguments and returns the caller's real uid.
-        let uid = unsafe { libc::getuid() };
-        if peer.pid <= 0 || (peer.uid != 0 && peer.uid != uid) {
-            return desk_step!(
-                "Connection::open_wire",
-                "validate X server PID/UID",
-                Err(Error::Connection)
-            );
-        }
+            "connect and verify proven Unix socket peer",
+            server.connect().map_err(|_| Error::SessionUnproven)
+        )?;
         let (stream, (family, host)) = desk_step!(
             "Connection::open_wire",
             "prepare X socket stream",
@@ -556,11 +482,10 @@ impl Connection {
         Ok((wire, screen))
     }
 
-    /// Use only the local socket and explicitly supplied session authority;
-    /// never take DISPLAY or XAUTHORITY from cerebellum's own environment.
-    pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
+    /// Open a wire to the server and filesystem socket proven at session selection.
+    pub fn open_proven(server: &ProvenX11Server) -> Result<Self, Error> {
         let _operation = operation_scope();
-        let (wire, screen) = Self::open_wire(display, authority)?;
+        let (wire, screen) = Self::open_wire(server)?;
         let atom = |name: &[u8]| -> Result<u32, Error> {
             Ok(wire.intern_atom(false, name)?.reply()?.atom)
         };
@@ -648,8 +573,7 @@ impl Connection {
         )?;
         Ok(Self {
             wire,
-            display: display.to_owned(),
-            authority: authority.map(Path::to_owned),
+            source: WireSource::Proven(server.clone()),
             disconnected: AtomicBool::new(false),
             screen,
             atoms,
@@ -2291,7 +2215,9 @@ mod tests {
     fn xvfb_without_record_extension_cannot_open_recorder() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let x = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
         assert!(
             !x.wire
                 .query_extension(b"RECORD")
@@ -2310,7 +2236,9 @@ mod tests {
     fn xvfb_passive_key_probe_clears_activated_core_and_xi_grabs() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let open = || Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let open = || Connection::open_proven(&server).unwrap();
         let probe = open();
         let peer = open();
         let key = 38;
@@ -2381,7 +2309,9 @@ mod tests {
     fn xvfb_relative_marker_is_observed_without_moving_pointer() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let x = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
         assert!(x.xtest_available());
         x.select_raw_input().unwrap();
         let pointer = || {
@@ -2399,7 +2329,9 @@ mod tests {
 
         // Also prove the wire event carries the exact source and zero raw
         // delta required by the production filter on a fresh connection.
-        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let observer = Connection::open_proven(&server).unwrap();
         assert!(observer.xtest_available());
         let devices = observer.begin_input_observation().unwrap();
         assert!(devices.has_physical_slave);
@@ -2415,7 +2347,9 @@ mod tests {
     fn xvfb_keyboard_notify_reports_xkb_set_map_after_only_xtest_fake_input() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let observer = Connection::open_proven(&server).unwrap();
         assert!(observer.xtest_available());
         let devices = observer.begin_input_observation().unwrap();
         let state = observer.keyboard_state().unwrap();
@@ -2496,10 +2430,12 @@ mod tests {
 
     #[test]
     fn local_display_and_authority_do_not_accept_a_different_endpoint() {
-        assert_eq!(local_display(":6.2"), Ok((6, 2)));
-        assert_eq!(local_display("unix/:6"), Ok((6, 0)));
+        use super::server::local_display;
+
+        assert_eq!(local_display(":6.2"), Some((6, 2)));
+        assert_eq!(local_display("unix/:6"), Some((6, 0)));
         for remote in ["host:6", "localhost:6.0", "tcp/:6", "::6", ":-1"] {
-            assert_eq!(local_display(remote), Err(Error::Connection));
+            assert_eq!(local_display(remote), None);
         }
         let mut auth = entry(256, b"other-host", b"6", 1);
         auth.extend(entry(256, b"host", b"7", 2));

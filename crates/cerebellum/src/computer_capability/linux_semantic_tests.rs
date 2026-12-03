@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::tests::{bind_fixture, request};
 use super::*;
+use std::path::PathBuf;
 
 fn fixture_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
     let ProcessGenerationReading::Started {

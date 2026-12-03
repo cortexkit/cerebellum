@@ -50,7 +50,10 @@ async fn native_x11_keyboard_matrix() {
     assert!(state_text(&read().await).contains("button Apply"));
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let server =
+        x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
+            .unwrap();
+    let x = x11::Connection::open_proven(&server).unwrap();
     let devices = x.begin_input_observation().unwrap();
     let xtest_map = x.keyboard_map_for(devices.keyboard).unwrap();
     let code_for = |symbol| {
@@ -277,8 +280,10 @@ impl KeyboardRig {
         let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
         let authority = std::env::var("XAUTHORITY").unwrap();
         let desk = Arc::new(Desk::open(&display));
-        let listener =
-            x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+        let server =
+            x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
+                .unwrap();
+        let listener = x11::Connection::open_proven(&server).unwrap();
         let devices = listener.begin_input_observation().unwrap();
         let bus = TestAtspiBus::start().await;
         let app = bus
@@ -514,8 +519,10 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
     let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
     let authority = std::env::var("XAUTHORITY").unwrap();
     // Keep Xvfb from resetting when the first fixture disconnects.
-    let _display_guard =
-        x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let server =
+        x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
+            .unwrap();
+    let _display_guard = x11::Connection::open_proven(&server).unwrap();
     for collection in [false, true] {
         let rig = KeyboardRig::start_fixture(None, collection).await;
         let trace = cerebellum_linux::desk_trace::Trace::default();

@@ -125,6 +125,10 @@ Where the platforms differ:
 - **Only the Chrome tabs you hand over**, plus tabs an agent opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open.
 - **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the agent's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the agent's own browser.
 
+On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.
+
+If logind leaves `Display` empty, the user manager may supply a display only if the socket peer is the distribution's package-owned Xorg (`/usr/lib/xorg/Xorg` or `/usr/libexec/Xorg`). This rules out nested servers such as Xephyr and Xvfb, but doesn't distinguish a second real Xorg with a dummy driver if the same user runs it in the same logind session. On kernels before Linux 6.5 that lack `SO_PEERPIDFD`, the peer's process start time is checked instead; a PID could still be reused between the initial socket credential read and opening its process directory.
+
 ### What it stores, and where
 
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:

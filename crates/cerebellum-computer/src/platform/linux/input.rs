@@ -1,14 +1,13 @@
 //! One epoch's observation, post serialization and window identity records.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerebellum_linux::x11::{
     self, ButtonCapture, Connection, Error, InputDevices, InputDrainError, InputReading,
-    KeyboardMap, RawInput,
+    KeyboardMap, ProvenX11Server, RawInput,
 };
 
 use crate::dispatch::UserIdleEstimator;
@@ -39,9 +38,9 @@ pub struct Seat {
 }
 
 impl Seat {
-    pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
+    pub fn open_proven(server: &ProvenX11Server) -> Result<Self, Error> {
         let _operation = x11::operation_scope();
-        let connection = Connection::open(display, authority)?;
+        let connection = Connection::open_proven(server)?;
         let observer = Observer {
             devices: connection.begin_input_observation()?,
             opened: Instant::now(),
@@ -753,6 +752,51 @@ pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool,
 #[cfg(test)]
 mod pivot_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires two private Xvfb displays"]
+    fn observer_open_refuses_a_second_x_server() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+        };
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Scratch(PathBuf::from(format!(
+            "/tmp/ck-x11-observer-{}",
+            std::process::id()
+        )));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        let first = std::env::var("CK_X11_PROOF_FIRST").unwrap();
+        let second = std::env::var("CK_X11_PROOF_SECOND").unwrap();
+        let name = |display: &str| {
+            format!(
+                "X{}",
+                display.strip_prefix(':').unwrap().parse::<u16>().unwrap()
+            )
+        };
+        let sockets = Path::new("/tmp/.X11-unix");
+        let path = directory.0.join(name(&first));
+        fs::hard_link(sockets.join(name(&first)), &path).unwrap();
+        let server = ProvenX11Server::for_fixture_at(&directory.0, &first, None).unwrap();
+        assert!(Seat::open_proven(&server).unwrap().is_live());
+
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(sockets.join(name(&second)), &path).unwrap();
+        assert!(matches!(
+            Seat::open_proven(&server),
+            Err(Error::SessionUnproven)
+        ));
+    }
 
     const MASTER: u16 = 21;
     const XTEST: u16 = 47;

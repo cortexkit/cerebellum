@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -134,6 +133,16 @@ type ScopePlacer = dyn Fn(ProcessGeneration) -> Pin<Box<dyn Future<Output = Resu
 #[cfg(test)]
 type DaemonProofForTest = dyn Fn(u32) -> Result<VerifiedApp, IdentityRefusal> + Send + Sync;
 
+#[cfg(test)]
+type TestX11ProofFuture =
+    Pin<Box<dyn Future<Output = Result<x11::ProvenX11Server, session::SessionRefusal>> + Send>>;
+
+#[cfg(test)]
+struct X11ProofForTest {
+    cached: Box<dyn Fn() -> Option<x11::ProvenX11Server> + Send + Sync>,
+    finish: Box<dyn Fn() -> TestX11ProofFuture + Send + Sync>,
+}
+
 struct DaemonReadings {
     procfs_ids: fn(&atspi::Bus) -> Option<Vec<u32>>,
     local_namespace: fn(&atspi::Bus) -> Option<PidNamespace>,
@@ -188,6 +197,37 @@ struct SessionReading {
     permissions: PermissionLivenessReport,
 }
 
+impl SessionReading {
+    fn x11_server(
+        &self,
+        cache: &session::X11ProofCache,
+    ) -> Result<Option<x11::ProvenX11Server>, session::SessionRefusal> {
+        if let Some(logind) = &self.logind {
+            return logind.cached_x11_server(cache);
+        }
+        #[cfg(test)]
+        {
+            let environment = &self.desktop.environment;
+            if let Some(display) = environment.get("DISPLAY") {
+                return x11::ProvenX11Server::for_fixture(
+                    display,
+                    environment.get("XAUTHORITY").map(std::path::Path::new),
+                )
+                .map(Some);
+            }
+        }
+        Err(session::NoSupportedSession)
+    }
+}
+
+type DiscoveredSession = (Arc<Epoch>, bool, Environment);
+type PublishedEpoch = Option<(Arc<Epoch>, bool)>;
+
+enum Discovery {
+    Ready(DiscoveredSession),
+    PendingXorgProof { locked: bool },
+}
+
 #[derive(PartialEq, Eq)]
 struct EpochKey {
     session: String,
@@ -214,26 +254,7 @@ static X11_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 #[derive(PartialEq, Eq)]
 struct X11Endpoint {
     session: String,
-    display: String,
-    authority: Option<PathBuf>,
-}
-
-impl X11Endpoint {
-    fn read(session: &DesktopSession) -> Option<Self> {
-        let environment = &session.environment;
-        Some(Self {
-            session: session.id.clone(),
-            display: environment.get("DISPLAY")?.clone(),
-            authority: environment
-                .get("XAUTHORITY")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    environment
-                        .get("HOME")
-                        .map(|home| PathBuf::from(home).join(".Xauthority"))
-                }),
-        })
-    }
+    server: x11::ProvenX11Server,
 }
 
 struct X11Epoch {
@@ -252,14 +273,14 @@ impl X11Epoch {
         observe: bool,
     ) -> Result<Arc<Self>, x11::Error> {
         let _operation = x11::operation_scope();
-        let open_seat = || {
-            desk_step!(
-                "X11Epoch::refresh",
-                "open X11 input seat (optional)",
-                Seat::open(&endpoint.display, endpoint.authority.as_deref())
-            )
-            .ok()
-            .map(Arc::new)
+        let open_seat = || match desk_step!(
+            "X11Epoch::refresh",
+            "open X11 input seat (optional)",
+            Seat::open_proven(&endpoint.server)
+        ) {
+            Ok(seat) => Ok(Some(Arc::new(seat))),
+            Err(x11::Error::SessionUnproven) => Err(x11::Error::SessionUnproven),
+            Err(_) => Ok(None),
         };
         let current = if let Some(previous) = previous.filter(|x| x.endpoint == endpoint) {
             desk_step!(
@@ -268,7 +289,7 @@ impl X11Epoch {
                 previous.desktop.connection.check()
             )?;
             if observe && !previous.seat.as_ref().is_some_and(|seat| seat.is_live()) {
-                if let Some(seat) = open_seat() {
+                if let Some(seat) = open_seat()? {
                     Arc::new(Self {
                         endpoint,
                         connection_id: NEXT_X11_CONNECTION.fetch_add(1, AtomicOrdering::Relaxed),
@@ -287,10 +308,10 @@ impl X11Epoch {
             let connection = desk_step!(
                 "X11Epoch::refresh",
                 "open X11 desktop connection",
-                x11::Connection::open(&endpoint.display, endpoint.authority.as_deref())
+                x11::Connection::open_proven(&endpoint.server)
             )?;
             let post_event = observe && connection.xtest_available();
-            let seat = if post_event { open_seat() } else { None };
+            let seat = if post_event { open_seat()? } else { None };
             Arc::new(Self {
                 endpoint,
                 connection_id: NEXT_X11_CONNECTION.fetch_add(1, AtomicOrdering::Relaxed),
@@ -353,10 +374,13 @@ fn facility_live(present: bool) -> PermissionLiveness {
 
 pub(super) struct LinuxSession {
     read: Box<SessionReader>,
-    epoch: Mutex<Option<(Arc<Epoch>, bool)>>,
+    epoch: Mutex<PublishedEpoch>,
     // Key presses and window restoration must not wait for the discovery lock.
     keyboard_epoch: AtomicU64,
     daemon_proof: Arc<Mutex<Option<u64>>>,
+    x11_proof: session::X11ProofCache,
+    #[cfg(test)]
+    x11_proof_for_test: Option<X11ProofForTest>,
     admitted: Arc<BTreeSet<String>>,
     identity: Option<Arc<IdentityReader>>,
     connect_x11: bool,
@@ -667,6 +691,9 @@ impl LinuxSession {
             epoch: Mutex::new(None),
             keyboard_epoch: AtomicU64::new(0),
             daemon_proof: Arc::default(),
+            x11_proof: session::X11ProofCache::default(),
+            #[cfg(test)]
+            x11_proof_for_test: None,
             admitted,
             identity: None,
             connect_x11: false,
@@ -879,17 +906,17 @@ impl LinuxSession {
         Ok((checked.0, *locked, checked.2))
     }
 
-    async fn discover(&self) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
-        let wire_parent = x11::current_deadline().map(Instant::from_std);
-        let clipped = |end: Instant| wire_parent.map_or(end, |bound| end.min(bound));
-        let mut deadline = clipped(Instant::now() + SESSION_READ_LIMIT);
+    async fn read_epoch(
+        &self,
+        deadline: Instant,
+    ) -> Result<(tokio::sync::MutexGuard<'_, PublishedEpoch>, SessionReading), LinuxRefusal> {
         let mut latch = desk_step!(
             "LinuxSession::discover",
             "wait for epoch lock",
             timeout_at(deadline, self.epoch.lock()).await
         )
         .map_err(|_| LinuxRefusal::NoSupportedSession)?;
-        let mut reading = match desk_step!(
+        let reading = match desk_step!(
             "LinuxSession::discover",
             "wait for session reading",
             timeout_at(deadline, (self.read)()).await
@@ -905,38 +932,121 @@ impl LinuxSession {
                 );
             }
         };
+        Ok((latch, reading))
+    }
+
+    async fn discover(&self) -> Result<DiscoveredSession, LinuxRefusal> {
+        match self.discover_x11(true).await? {
+            Discovery::Ready(session) => Ok(session),
+            Discovery::PendingXorgProof { .. } => Err(LinuxRefusal::NoSupportedSession),
+        }
+    }
+
+    fn needs_x11_binding(&self, reading: &SessionReading) -> bool {
+        #[cfg(test)]
+        if self.x11_proof_for_test.is_some() && reading.desktop.kind == SessionKind::X11 {
+            return true;
+        }
+        reading.desktop.kind == SessionKind::X11 && (self.connect_x11 || reading.logind.is_some())
+    }
+
+    fn cached_x11(
+        &self,
+        reading: &SessionReading,
+    ) -> Result<Option<x11::ProvenX11Server>, session::SessionRefusal> {
+        #[cfg(test)]
+        if let Some(proof) = &self.x11_proof_for_test {
+            return Ok((proof.cached)());
+        }
+        reading.x11_server(&self.x11_proof)
+    }
+
+    async fn prove_x11(
+        &self,
+        reading: &SessionReading,
+    ) -> Result<x11::ProvenX11Server, session::SessionRefusal> {
+        #[cfg(test)]
+        if let Some(proof) = &self.x11_proof_for_test {
+            return (proof.finish)().await;
+        }
+        reading
+            .logind
+            .as_ref()
+            .ok_or(session::NoSupportedSession)?
+            .bind_x11_display(&self.x11_proof)
+            .await
+    }
+
+    async fn discover_x11(&self, finish_proof: bool) -> Result<Discovery, LinuxRefusal> {
+        let wire_parent = x11::current_deadline().map(Instant::from_std);
+        let clipped = |end: Instant| wire_parent.map_or(end, |bound| end.min(bound));
+        let mut deadline = clipped(Instant::now() + SESSION_READ_LIMIT);
+        let (mut latch, mut reading) = self.read_epoch(deadline).await?;
+        let mut server = None;
+        if self.needs_x11_binding(&reading) {
+            let refusal = LinuxRefusal::NoSupportedSession;
+            match self.cached_x11(&reading) {
+                Ok(Some(bound)) => server = Some(bound),
+                cached => {
+                    *latch = None;
+                    self.keyboard_epoch.store(0, AtomicOrdering::Release);
+                    cached.map_err(|_| refusal)?;
+                    if !finish_proof {
+                        return Ok(Discovery::PendingXorgProof {
+                            locked: reading.desktop.locked,
+                        });
+                    }
+                    // The frame reader must be able to register arrivals while
+                    // a request is waiting for the package proof worker.
+                    drop(latch);
+                    let proof = self.prove_x11(&reading);
+                    let proved = if let Some(end) = wire_parent {
+                        timeout_at(end, proof).await.map_err(|_| refusal)?
+                    } else {
+                        proof.await
+                    }
+                    .map_err(|_| refusal)?;
+                    let logind_identity = reading
+                        .logind
+                        .as_ref()
+                        .map(session::LogindSession::identity);
+                    let desktop_id = reading.desktop.id;
+                    // Logind may change while the worker is off the reader.
+                    // Never substitute a different selection for this call.
+                    deadline = clipped(Instant::now() + SESSION_READ_LIMIT);
+                    (latch, reading) = self.read_epoch(deadline).await?;
+                    let still_selected = reading.desktop.kind == SessionKind::X11
+                        && reading.desktop.id == desktop_id
+                        && reading
+                            .logind
+                            .as_ref()
+                            .map(session::LogindSession::identity)
+                            == logind_identity
+                        && self
+                            .cached_x11(&reading)
+                            .is_ok_and(|bound| bound.as_ref() == Some(&proved));
+                    if !still_selected {
+                        return Err(refusal);
+                    }
+                    server = Some(proved);
+                }
+            }
+        }
         let x11 = if self.connect_x11 && reading.desktop.kind == SessionKind::X11 {
-            #[cfg(feature = "desk-probe")]
-            let endpoint_read = desk_trace::Step::start(
-                "LinuxSession::discover",
-                if reading.desktop.environment.contains_key("XAUTHORITY") {
-                    "select X11 endpoint using session XAUTHORITY"
-                } else if reading.desktop.environment.contains_key("HOME") {
-                    "select X11 endpoint using session HOME/.Xauthority"
-                } else {
-                    "select X11 endpoint without session authority"
-                },
-            );
-            let endpoint = X11Endpoint::read(&reading.desktop);
-            #[cfg(feature = "desk-probe")]
-            let _ = endpoint_read.result(
-                endpoint
-                    .as_ref()
-                    .map(|_| ())
-                    .ok_or(LinuxRefusal::NoSupportedSession),
-            );
-            let Some(endpoint) = endpoint else {
-                *latch = None;
-                self.keyboard_epoch.store(0, AtomicOrdering::Release);
-                return desk_step!(
-                    "LinuxSession::discover",
-                    "select X11 endpoint from session environment",
-                    Err(LinuxRefusal::NoSupportedSession)
-                );
+            let endpoint = X11Endpoint {
+                session: reading.desktop.id.clone(),
+                server: server.ok_or(LinuxRefusal::NoSupportedSession)?,
             };
             let previous = latch
                 .as_ref()
-                .filter(|(epoch, _)| epoch.key.accessibility == reading.desktop.accessibility)
+                .filter(|(epoch, _)| {
+                    epoch.key.accessibility == reading.desktop.accessibility
+                        && epoch.key.logind
+                            == reading
+                                .logind
+                                .as_ref()
+                                .map(session::LogindSession::identity)
+                })
                 .and_then(|(epoch, _)| epoch.x11.clone());
             let observe =
                 (self.fronting_reviewed || self.takeover_reviewed) && !reading.desktop.locked;
@@ -1081,7 +1191,11 @@ impl LinuxSession {
             },
             AtomicOrdering::Release,
         );
-        Ok((epoch, reading.desktop.locked, reading.desktop.environment))
+        Ok(Discovery::Ready((
+            epoch,
+            reading.desktop.locked,
+            reading.desktop.environment,
+        )))
     }
 
     #[cfg(test)]
@@ -1117,10 +1231,15 @@ impl LinuxSession {
 
     pub(super) async fn arrival_refusal(&self, capability: ComputerCapability) -> Option<Value> {
         // Registering queue position is not authorization to use the candidate bus.
-        let candidate = self
-            .discover()
-            .await
-            .map(|(epoch, locked, _)| (epoch, locked));
+        let candidate = self.discover_x11(false).await;
+        let candidate = match candidate {
+            Ok(Discovery::PendingXorgProof { locked: true }) => {
+                return Some(super::screen_locked_reply())
+            }
+            Ok(Discovery::PendingXorgProof { locked: false }) => return None,
+            Ok(Discovery::Ready((epoch, locked, _))) => Ok((epoch, locked)),
+            Err(error) => Err(error),
+        };
         self.session_refusal(capability, candidate)
     }
 
@@ -1749,6 +1868,10 @@ impl LinuxRefusal {
         };
         json!({"outcome": outcome, "reason": reason, "remedy": remedy})
     }
+}
+
+pub(super) fn unproven_pointer_session_reply() -> Value {
+    LinuxRefusal::NoSupportedSession.reply(ComputerCapability::TakeoverClick)
 }
 
 pub struct LinuxDriver {
@@ -2849,6 +2972,15 @@ mod tests {
     }
 
     fn planes_with(session: LinuxSession) -> crate::Planes {
+        planes_with_driver(session, |_| {
+            panic!("early refusal reached the dispatch driver")
+        })
+    }
+
+    fn planes_with_driver(
+        session: LinuxSession,
+        driver: impl Fn(&Arc<LinuxSession>) -> LinuxDriver + Send + Sync + 'static,
+    ) -> crate::Planes {
         let mut planes = crate::Planes::with_browser_config_journaling(
             Arc::default(),
             None,
@@ -2856,17 +2988,192 @@ mod tests {
         );
         planes.computer_admitted = Arc::clone(&session.admitted);
         let audit = computer_audit(JournalPersistence::Isolated).unwrap();
+        let session = Arc::new(session);
         let refusing_plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
             audit,
             ResultSchemaEnforcement::Withhold,
-            || panic!("early refusal reached the dispatch driver"),
+            {
+                let session = session.clone();
+                move || driver(&session)
+            },
         );
         planes.computer = Ok(Arc::new(ComputerPlane {
-            linux_session: Some(Arc::new(session)),
+            linux_session: Some(session),
             ..refusing_plane
         }));
         bind_fixture(&planes);
         planes
+    }
+
+    async fn assert_xorg_proof_order(ready_at_arrival: bool, proof_succeeds: bool) {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::task::Poll;
+
+        tokio::task_local! { static REQUEST: u64; }
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = Scratch(std::path::PathBuf::from(format!(
+            "/tmp/ck-x11-arrival-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(directory.0.join("X1")).unwrap();
+        let server = x11::ProvenX11Server::for_fixture_at(&directory.0, ":1", None).unwrap();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(ready_at_arrival));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let mut session = LinuxSession::new(
+            false,
+            Arc::new(BTreeSet::from(["computer.open_app".into()])),
+        );
+        session.read = Box::new(|| {
+            let mut reading = read_with(
+                SessionKind::X11,
+                "fixture",
+                "",
+                PermissionLivenessReport::default(),
+            );
+            reading.desktop.accessibility = None;
+            Box::pin(std::future::ready(Ok(reading)))
+        });
+        session.x11_proof_for_test = Some(X11ProofForTest {
+            cached: Box::new({
+                let (ready, server) = (ready.clone(), server.clone());
+                move || ready.load(Ordering::Acquire).then(|| server.clone())
+            }),
+            finish: Box::new({
+                let (ready, attempts) = (ready.clone(), attempts.clone());
+                move || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    let (mut gate, ready, server) = (gate.clone(), ready.clone(), server.clone());
+                    Box::pin(async move {
+                        gate.wait_for(|open| *open).await.unwrap();
+                        if proof_succeeds {
+                            ready.store(true, Ordering::Release);
+                            Ok(server)
+                        } else {
+                            Err(session::NoSupportedSession)
+                        }
+                    })
+                }
+            }),
+        });
+
+        let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let planes = planes_with_driver(session, {
+            let dispatches = dispatches.clone();
+            move |session| {
+                dispatches.lock().unwrap().push(REQUEST.get());
+                session.driver()
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let first = request(42, "computer.open_app", json!({"target":"fixture"}));
+        let second = request(43, "computer.open_app", json!({"target":"fixture"}));
+        let _first_cancel = planes.cancellations.register((7, 1, 42));
+        let _second_cancel = planes.cancellations.register((7, 1, 43));
+        let a = super::super::computer_arrival(&first, &planes).await;
+        let b = super::super::computer_arrival(&second, &planes).await;
+        assert!(
+            a.is_some() && b.is_some(),
+            "both eligible arrivals take a ticket"
+        );
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            0,
+            "arrival never starts the proof"
+        );
+        ready.store(false, Ordering::Release);
+        let mut first = Box::pin(REQUEST.scope(
+            42,
+            super::super::serialized_call(a, crate::handle_route_request(first, &tx, &planes)),
+        ));
+        let mut second = Box::pin(REQUEST.scope(
+            43,
+            super::super::serialized_call(b, crate::handle_route_request(second, &tx, &planes)),
+        ));
+
+        let later = std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx))).await;
+        assert!(
+            later.is_pending(),
+            "later request resolved before its turn: {:?}",
+            rx.try_recv()
+                .map(|frame| String::from_utf8_lossy(&frame.body).into_owned())
+        );
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            0,
+            "the second call cannot start the proof before the first"
+        );
+        let earlier = std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx))).await;
+        assert!(earlier.is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "no call has completed while proof is parked"
+        );
+
+        release.send(true).unwrap();
+        let (first, second) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            tokio::join!(first, second)
+        })
+        .await
+        .unwrap();
+        first.unwrap();
+        second.unwrap();
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let response = rx.try_recv().unwrap();
+            replies.push(response.header.corr);
+            let reply: Value = serde_json::from_slice(&response.body).unwrap();
+            // After a successful Xorg proof the fixture reaches the launch
+            // path, where this build refuses because it cannot identify the app.
+            assert_eq!(
+                reply["reason"],
+                if proof_succeeds {
+                    "route_not_reviewed"
+                } else {
+                    "no_supported_session"
+                },
+                "{reply}"
+            );
+        }
+        if proof_succeeds {
+            assert_eq!(*dispatches.lock().unwrap(), [42, 43]);
+            replies.sort_unstable();
+        } else {
+            assert!(dispatches.lock().unwrap().is_empty());
+        }
+        assert_eq!(replies, [42, 43]);
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            if proof_succeeds { 1 } else { 2 }
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_xorg_proof_success_preserves_arrival_order() {
+        assert_xorg_proof_order(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn cold_xorg_proof_failure_refuses_in_arrival_order() {
+        assert_xorg_proof_order(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn xorg_proof_that_goes_cold_after_arrival_refuses_in_order() {
+        assert_xorg_proof_order(true, false).await;
     }
 
     #[tokio::test]

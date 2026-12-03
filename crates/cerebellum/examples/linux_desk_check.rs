@@ -307,13 +307,22 @@ mod linux {
     }
 
     async fn check(run: &mut Run, stalls: &Cell<usize>) -> Result<()> {
-        let desktop = observed(desk_step!(
+        let (desktop, logind) = observed(desk_step!(
             "check",
             "resolve logind/AT-SPI session",
-            session::resolve(true).await
+            session::resolve_with_logind(true).await
         ))?;
         if desktop.locked || desktop.kind != session::SessionKind::X11 {
             return Err("a live, unlocked logind X11 seat is required".into());
+        }
+        let proof = session::X11ProofCache::default();
+        let server = observed(logind.bind_x11_display(&proof).await)?;
+        let (latest, selected) = observed(session::resolve_with_logind(true).await)?;
+        if latest.locked
+            || selected.identity() != logind.identity()
+            || observed(selected.cached_x11_server(&proof))?.as_ref() != Some(&server)
+        {
+            return Err("the logind session or X11 peer changed during binding".into());
         }
         let environment = &desktop.environment;
         let flavor = environment
@@ -334,7 +343,7 @@ mod linux {
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
         run.trace_details()?;
-        keyboard_rows(run, &probe, &desktop, &reader, stalls).await
+        keyboard_rows(run, &probe, &desktop, &server, &reader, stalls).await
     }
 
     async fn launch_rows(
@@ -649,8 +658,7 @@ mod linux {
     }
 
     struct X11Observer<'a> {
-        display: &'a str,
-        authority: Option<&'a Path>,
+        server: &'a x11::ProvenX11Server,
         connection: Reconnect<'a, X11Subscription>,
     }
 
@@ -662,9 +670,9 @@ mod linux {
     impl X11Observer<'_> {
         fn open(&self) -> std::result::Result<X11Subscription, x11::Error> {
             let wire = desk_step!(
-                "Connection::open",
+                "Connection::open_proven",
                 "X11 setup and extension discovery",
-                x11::Connection::open(self.display, self.authority)
+                x11::Connection::open_proven(self.server)
             )?;
             let devices = desk_step!(
                 "Connection::begin_input_observation",
@@ -1036,6 +1044,7 @@ mod linux {
         run: &mut Run,
         probe: &Probe,
         desktop: &session::DesktopSession,
+        server: &x11::ProvenX11Server,
         reader: &IdentityReader,
         stalls: &Cell<usize>,
     ) -> Result<()> {
@@ -1047,8 +1056,7 @@ mod linux {
             return Err("the terminal DISPLAY does not match the live desktop session".into());
         }
         let x = X11Observer {
-            display,
-            authority: desktop.environment.get("XAUTHORITY").map(Path::new),
+            server,
             connection: Reconnect::new(stalls),
         };
         let (map, state) = x
@@ -1411,6 +1419,34 @@ mod linux {
         Ok(())
     }
 
+    #[tokio::main]
+    pub async fn main() {
+        let mut run = match Run::prepare() {
+            Ok(run) => run,
+            Err(error) => {
+                eprintln!("linux_desk_check: {error}");
+                process::exit(2);
+            }
+        };
+        let trace = run.trace.clone();
+        let stalls = Cell::new(0);
+        let result = trace
+            .scope("probe observation", check(&mut run, &stalls))
+            .await;
+        let cleaned = run.cleanup_editor();
+        let flushed = run
+            .trace_details()
+            .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
+            .map_err(Into::into);
+        if let Err(error) = result.and(cleaned).and(flushed) {
+            let _ = run.line(format_args!("ABORT: {error}"));
+            process::exit(1);
+        }
+        if run.failures != 0 {
+            process::exit(1);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1513,34 +1549,6 @@ mod linux {
                 editor_generation_is_current(expected, ProcessGenerationReading::NotPermitted)
                     .is_err()
             );
-        }
-    }
-
-    #[tokio::main]
-    pub async fn main() {
-        let mut run = match Run::prepare() {
-            Ok(run) => run,
-            Err(error) => {
-                eprintln!("linux_desk_check: {error}");
-                process::exit(2);
-            }
-        };
-        let trace = run.trace.clone();
-        let stalls = Cell::new(0);
-        let result = trace
-            .scope("probe observation", check(&mut run, &stalls))
-            .await;
-        let cleaned = run.cleanup_editor();
-        let flushed = run
-            .trace_details()
-            .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
-            .map_err(Into::into);
-        if let Err(error) = result.and(cleaned).and(flushed) {
-            let _ = run.line(format_args!("ABORT: {error}"));
-            process::exit(1);
-        }
-        if run.failures != 0 {
-            process::exit(1);
         }
     }
 }

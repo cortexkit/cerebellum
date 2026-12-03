@@ -1,16 +1,18 @@
 //! Read-only logind and session-bus queries. No query starts a D-Bus service.
 
 use std::collections::BTreeMap;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
+use tokio::time::{timeout_at, Instant};
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
 use crate::atspi::{guarded_call, unique_owner, CallError};
-use crate::bridge::read_peer_credentials;
-use crate::identity::{ProcessDirectory, SocketPeerProcess};
-use crate::x11::{connect_display_socket, SOCKET_DIRECTORY};
+use crate::identity::IdentityReader;
+use crate::x11::server::{ServerPeer, SOCKET_DIRECTORY};
+use crate::x11::ProvenX11Server;
 
 const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
@@ -47,6 +49,7 @@ pub struct LogindSession {
     system: Connection,
     owner: String,
     path: OwnedObjectPath,
+    x11: Option<X11DisplayBinding>,
 }
 
 impl LogindSession {
@@ -63,6 +66,23 @@ impl LogindSession {
             session_property(&self.system, &self.owner, &self.path, "Active"),
             session_property(&self.system, &self.owner, &self.path, "LockedHint"),
         )
+    }
+
+    /// Mint a token if this selection has no outstanding Xorg package check.
+    pub fn cached_x11_server(
+        &self,
+        cache: &X11ProofCache,
+    ) -> Result<Option<ProvenX11Server>, SessionRefusal> {
+        self.x11.as_ref().ok_or(NoSupportedSession)?.cached(cache)
+    }
+
+    /// Finish an outstanding proof off the session reader. The caller must
+    /// re-read logind and match the selection before opening X after a wait.
+    pub async fn bind_x11_display(
+        &self,
+        cache: &X11ProofCache,
+    ) -> Result<ProvenX11Server, SessionRefusal> {
+        bind_x11_display(self.x11.as_ref().ok_or(NoSupportedSession)?, cache).await
     }
 }
 
@@ -81,12 +101,6 @@ struct SocketPaths<'a> {
 
 /// Re-read the manager's environment even if the logind session has not changed.
 /// The process environment is only a fallback for an unreachable user manager.
-pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, SessionRefusal> {
-    resolve_with_logind(require_accessibility)
-        .await
-        .map(|(desktop, _)| desktop)
-}
-
 pub async fn resolve_with_logind(
     require_accessibility: bool,
 ) -> Result<(DesktopSession, LogindSession), SessionRefusal> {
@@ -233,19 +247,6 @@ async fn session_property<T: TryFrom<OwnedVariant>>(
     .await
 }
 
-fn x11_display_number(display: &str) -> Option<u16> {
-    let display = display.strip_prefix(':')?;
-    let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
-    if [number, screen]
-        .iter()
-        .any(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return None;
-    }
-    screen.parse::<u16>().ok()?;
-    number.parse().ok()
-}
-
 fn require_x11_peer_uid(peer_uid: u32, session_uid: u32) -> Result<(), SessionRefusal> {
     match peer_uid {
         0 => Err(SessionRefusal::RootX11Server),
@@ -254,56 +255,118 @@ fn require_x11_peer_uid(peer_uid: u32, session_uid: u32) -> Result<(), SessionRe
     }
 }
 
+#[derive(Clone)]
+struct X11DisplayBinding {
+    peer: Arc<ServerPeer>,
+    needs_xorg: bool,
+}
+
+/// A session's successful Xorg package check and the worker that reads its
+/// package database. Logind and kernel peer evidence are always read afresh.
+#[derive(Default)]
+pub struct X11ProofCache {
+    checked: Mutex<Option<Arc<ServerPeer>>>,
+    worker: Arc<tokio::sync::Mutex<Option<IdentityReader>>>,
+}
+
+impl X11DisplayBinding {
+    fn cached(&self, cache: &X11ProofCache) -> Result<Option<ProvenX11Server>, SessionRefusal> {
+        self.peer.check_current()?;
+        if self.needs_xorg {
+            let checked = cache
+                .checked
+                .lock()
+                .map_err(|_| NoSupportedSession)?
+                .clone();
+            if !checked.is_some_and(|checked| checked.matches(&self.peer)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.peer.clone().seal()))
+    }
+}
+
 async fn bind_x11_display(
+    binding: &X11DisplayBinding,
+    cache: &X11ProofCache,
+) -> Result<ProvenX11Server, SessionRefusal> {
+    if let Some(server) = binding.cached(cache)? {
+        return Ok(server);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut worker = timeout_at(deadline, cache.worker.clone().lock_owned())
+        .await
+        .map_err(|_| NoSupportedSession)?;
+    if let Some(server) = binding.cached(cache)? {
+        return Ok(server);
+    }
+    let peer = binding.peer.clone();
+    let prove = move || {
+        // Keep the worker slot through a timeout so another request cannot
+        // launch an overlapping package database scan.
+        if worker.is_none() {
+            *worker = Some(IdentityReader::new().map_err(|_| NoSupportedSession)?);
+        }
+        peer.check_xorg(worker.as_ref().ok_or(NoSupportedSession)?)?;
+        Ok::<_, SessionRefusal>(worker)
+    };
+    #[cfg(feature = "desk-probe")]
+    let prove = crate::desk_trace::carry(prove);
+    let mut task = tokio::task::spawn_blocking(prove);
+    let result = timeout_at(deadline, &mut task).await;
+    let Ok(Ok(Ok(_worker))) = result else {
+        task.abort();
+        return Err(NoSupportedSession);
+    };
+    binding.peer.check_current()?;
+    if Instant::now() >= deadline {
+        return Err(NoSupportedSession);
+    }
+    *cache.checked.lock().map_err(|_| NoSupportedSession)? = Some(binding.peer.clone());
+    Ok(binding.peer.clone().seal())
+}
+
+async fn read_x11_display(
     system: &Connection,
     logind_owner: &str,
     selected: &OwnedObjectPath,
     uid: u32,
-    socket_directory: &Path,
-    manager_display: &str,
-) -> Result<(), SessionRefusal> {
-    let number = x11_display_number(manager_display).ok_or(NoSupportedSession)?;
-    let socket = desk_step!(
-        "bind_x11_display",
-        "connect Unix socket",
-        connect_display_socket(socket_directory, number)
-    )
-    .map_err(|_| NoSupportedSession)?;
-    let peer = desk_step!(
-        "bind_x11_display",
-        "read SO_PEERCRED",
-        read_peer_credentials(socket.as_fd())
-    )
-    .map_err(|_| NoSupportedSession)?;
-    let pid = u32::try_from(peer.pid)
-        .ok()
-        .filter(|&pid| pid != 0)
-        .ok_or(NoSupportedSession)?;
-    desk_step!(
-        "bind_x11_display",
-        "validate X server UID",
+    socket_paths: &SocketPaths<'_>,
+    environment: &Environment,
+    needs_xorg: bool,
+) -> Result<X11DisplayBinding, SessionRefusal> {
+    let display = environment.get("DISPLAY").ok_or(NoSupportedSession)?;
+    if needs_xorg && !display.starts_with(':') {
+        return Err(NoSupportedSession);
+    }
+    let authority = environment
+        .get("XAUTHORITY")
+        .map(PathBuf::from)
+        .or_else(|| {
+            environment
+                .get("HOME")
+                .map(|home| Path::new(home).join(".Xauthority"))
+        });
+    let peer = ServerPeer::probe(socket_paths.x11, display, authority, |peer| {
         require_x11_peer_uid(peer.uid, uid)
-    )?;
-    let process = SocketPeerProcess::open(socket.as_fd(), pid).map_err(|_| NoSupportedSession)?;
-    let generation = || {
-        process
-            .read(ProcessDirectory::generation)
-            .map_err(|_| NoSupportedSession)
-    };
+    })?;
     // logind takes a numeric PID. Read the held process on both sides of the
     // call so a session reply about a reused PID cannot pass.
-    let before = generation()?;
     let peer_session = desk_step!(
-        "bind_x11_display",
+        "read_x11_display",
         "logind GetSessionByPID for X server",
-        session_of(system, logind_owner, pid)
+        session_of(system, logind_owner, peer.pid())
             .await
             .map_err(|_| NoSupportedSession)
     )?;
-    if generation()? != before || &peer_session != selected {
+    peer.check_current()?;
+    if &peer_session != selected {
         return Err(NoSupportedSession);
     }
-    Ok(())
+    Ok(X11DisplayBinding {
+        peer: Arc::new(peer),
+        needs_xorg,
+    })
 }
 
 #[cfg(test)]
@@ -316,7 +379,7 @@ async fn resolve_on(
     fallback: impl FnOnce() -> Environment,
     require_accessibility: bool,
 ) -> Result<DesktopSession, SessionRefusal> {
-    resolve_bound_on(
+    let (desktop, selected) = resolve_bound_on(
         system,
         user,
         uid,
@@ -325,8 +388,11 @@ async fn resolve_on(
         fallback,
         require_accessibility,
     )
-    .await
-    .map(|(desktop, _)| desktop)
+    .await?;
+    if desktop.kind == SessionKind::X11 {
+        selected.bind_x11_display(&X11ProofCache::default()).await?;
+    }
+    Ok(desktop)
 }
 
 async fn resolve_bound_on(
@@ -390,7 +456,7 @@ async fn resolve_bound_on(
     {
         return Err(NoSupportedSession);
     }
-    match kind {
+    let x11 = match kind {
         SessionKind::X11 => {
             let display: String =
                 session_property(system, &logind_owner, &selected, "Display").await?;
@@ -404,23 +470,23 @@ async fn resolve_bound_on(
                 if !manager_read {
                     return Err(NoSupportedSession);
                 }
-                let manager_display = environment.get("DISPLAY").ok_or(NoSupportedSession)?;
-                desk_step!(
-                    "session::resolve_on",
-                    "bind X11 socket peer to logind session",
-                    bind_x11_display(
-                        system,
-                        &logind_owner,
-                        &selected,
-                        uid,
-                        sockets.x11,
-                        manager_display,
-                    )
-                    .await
-                )?;
             } else if environment.get("DISPLAY") != Some(&display) {
                 return Err(NoSupportedSession);
             }
+            Some(desk_step!(
+                "session::resolve_on",
+                "read X11 socket peer in logind session",
+                read_x11_display(
+                    system,
+                    &logind_owner,
+                    &selected,
+                    uid,
+                    sockets,
+                    &environment,
+                    display.is_empty(),
+                )
+                .await
+            )?)
         }
         SessionKind::Wayland => {
             let display = environment
@@ -457,8 +523,9 @@ async fn resolve_bound_on(
             {
                 return Err(NoSupportedSession);
             }
+            None
         }
-    }
+    };
     let accessibility = if require_accessibility {
         Some(desk_step!(
             "session::resolve_on",
@@ -486,6 +553,7 @@ async fn resolve_bound_on(
             system: system.clone(),
             owner: logind_owner,
             path: selected,
+            x11,
         },
     ))
 }
@@ -894,8 +962,9 @@ mod tests {
         };
         let wayland = tokio::net::UnixListener::bind(directory.0.join("wayland-0")).unwrap();
         let accept = tokio::spawn(async move { while wayland.accept().await.is_ok() {} });
-        let x11 = tokio::net::UnixListener::bind(directory.0.join("X1")).unwrap();
-        let accept_x11 = tokio::spawn(async move { while x11.accept().await.is_ok() {} });
+        let x11_path = directory.0.join("X1");
+        let x11_address = format!("unix:path={}", x11_path.display());
+        let x11 = Bus::start(&x11_address);
         let abstract_name = directory.0.join("X2");
         let _abstract_only = UnixListener::bind_addr(
             &SocketAddr::from_abstract_name(abstract_name.as_os_str().as_bytes()).unwrap(),
@@ -926,7 +995,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(Fixture {
             selected: Some(FIRST),
-            peer: Some(SECOND),
+            peer: Some(FIRST),
             first,
             second,
             environment: x11_env.clone(),
@@ -956,6 +1025,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let server = selected
+            .bind_x11_display(&X11ProofCache::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            selected
+                .cached_x11_server(&X11ProofCache::default())
+                .unwrap()
+                .as_ref(),
+            Some(&server)
+        );
         assert_eq!(selected.active_and_locked().await, Ok((true, false)));
         state.lock().unwrap().first.locked = Some(true);
         assert_eq!(selected.active_and_locked().await, Ok((true, true)));
@@ -1023,13 +1103,29 @@ mod tests {
             "a non-empty logind Display must match exactly even with a peer in the session"
         );
         state.lock().unwrap().first.display = "";
+        let (_, empty_display) = resolve_bound_on(
+            &connection,
+            Some(&connection),
+            uid,
+            CALLER,
+            &sockets,
+            Environment::new,
+            false,
+        )
+        .await
+        .unwrap();
+        let unproven = X11ProofCache::default();
+        assert!(empty_display
+            .cached_x11_server(&unproven)
+            .unwrap()
+            .is_none());
         assert_eq!(
-            resolve(false).await.map(|session| session.id),
-            Ok("first".into()),
-            "an X11 socket peer in the selected session can prove an empty logind Display"
+            empty_display.bind_x11_display(&unproven).await,
+            Err(NoSupportedSession),
+            "the same-session test executable cannot prove an empty logind Display"
         );
         state.lock().unwrap().environment[0] = "DISPLAY=:1".into();
-        assert_eq!(resolve(false).await.unwrap().id, "first");
+        assert_eq!(resolve(false).await, Err(NoSupportedSession));
         assert_eq!(
             resolve_on(
                 &connection,
@@ -1069,6 +1165,48 @@ mod tests {
         );
         state.lock().unwrap().first.display = ":1";
         state.lock().unwrap().environment = x11_env.clone();
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "set Display also requires a session peer"
+        );
+        state.lock().unwrap().peer = Some(FIRST);
+
+        drop(x11);
+        if x11_path.exists() {
+            std::fs::remove_file(&x11_path).unwrap();
+        }
+        let _restarted = Bus::start(&x11_address);
+        assert!(matches!(
+            crate::x11::Connection::open_proven(&server),
+            Err(crate::x11::Error::SessionUnproven),
+        ));
+        state.lock().unwrap().peer = Some(SECOND);
+        assert_eq!(
+            resolve(false).await,
+            Err(NoSupportedSession),
+            "a restart does not reuse the original logind check"
+        );
+        state.lock().unwrap().peer = Some(FIRST);
+        let (_, new_selection) = resolve_bound_on(
+            &connection,
+            Some(&connection),
+            uid,
+            CALLER,
+            &sockets,
+            Environment::new,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            new_selection
+                .bind_x11_display(&X11ProofCache::default())
+                .await
+                .unwrap(),
+            server
+        );
+
         state.lock().unwrap().environment[1] = "XDG_SESSION_TYPE=wayland".into();
         assert_eq!(resolve(false).await, Err(NoSupportedSession));
         state.lock().unwrap().environment = x11_env.clone();
@@ -1126,6 +1264,5 @@ mod tests {
             "Xwayland does not select the X11 route"
         );
         accept.abort();
-        accept_x11.abort();
     }
 }

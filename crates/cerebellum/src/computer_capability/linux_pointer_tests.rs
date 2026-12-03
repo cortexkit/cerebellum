@@ -11,7 +11,9 @@ fn private_display() -> (String, String) {
 }
 
 fn measurement_seat(display: &str, authority: &str) -> Arc<Seat> {
-    Arc::new(Seat::open(display, Some(std::path::Path::new(authority))).unwrap())
+    let server =
+        x11::ProvenX11Server::for_fixture(display, Some(std::path::Path::new(authority))).unwrap();
+    Arc::new(Seat::open_proven(&server).unwrap())
 }
 
 fn press_record(seat: &Arc<Seat>, target: u32, leaf: u32) -> PointerPress {
@@ -104,7 +106,10 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
     desk.expand_frame();
     desk.place_window(desk.third, 300, 10);
     desk.place_window(desk.previous, 300, 180);
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let server =
+        x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
+            .unwrap();
+    let x = x11::Connection::open_proven(&server).unwrap();
     let (left, top) = x.translate(desk.target, x.root()).unwrap();
     let rect = x.facts(desk.target).unwrap().rect;
     let point = |dx: i16, dy: i16| (left as i16 + dx, top as i16 + dy);
@@ -903,7 +908,8 @@ async fn native_x11_openbox_gtk_takeover() {
     let image = reply["image"]["image_id"]
         .as_str()
         .unwrap_or_else(|| panic!("no GTK client image: {reply}"));
-    let x = x11::Connection::open(&display, None).unwrap();
+    let server = x11::ProvenX11Server::for_fixture(&display, None).unwrap();
+    let x = x11::Connection::open_proven(&server).unwrap();
     let window = x.active_window().unwrap().unwrap();
     assert_eq!(
         x.owner_pid(window).unwrap(),

@@ -493,15 +493,19 @@ impl ProcessDirectory {
     }
 
     pub(crate) fn image_generation(&self) -> Result<String, Refusal> {
+        self.executable_snapshot().map(|(_, generation)| generation)
+    }
+
+    pub(crate) fn executable_snapshot(&self) -> Result<(File, String), Refusal> {
         let started = self.generation()?;
-        let image = self
+        let exe = self
             .open_entry(c"exe", libc::O_PATH)
-            .and_then(|file| file.metadata())
             .map_err(|_| StaleReference)?;
+        let image = exe.metadata().map_err(|_| StaleReference)?;
         if image.nlink() == 0 || self.generation()? != started {
             return Err(StaleReference);
         }
-        Ok(generation_evidence(started, image.dev(), image.ino()))
+        Ok((exe, generation_evidence(started, image.dev(), image.ino())))
     }
 
     fn open_entry(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
