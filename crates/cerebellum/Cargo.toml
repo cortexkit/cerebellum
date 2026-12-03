@@ -54,7 +54,7 @@ cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
-cortexkit-bus-client = "=0.4.0"
+cortexkit-bus-client = "=0.5.0"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
@@ -62,7 +62,7 @@ cortexkit-paths = "=0.1.2"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
 subc-protocol = { workspace = true }
-subc-client-rs = "=0.46.0"
+subc-client-rs = "=0.47.1"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
