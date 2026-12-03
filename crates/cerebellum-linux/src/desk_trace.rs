@@ -73,6 +73,7 @@ pub struct Event {
     request: &'static str,
     elapsed: Duration,
     failure: Option<String>,
+    detail: Option<String>,
 }
 
 impl fmt::Display for Event {
@@ -84,7 +85,10 @@ impl fmt::Display for Event {
             self.function,
             self.request,
             self.elapsed,
-            self.failure.as_deref().unwrap_or("ok")
+            self.failure
+                .as_deref()
+                .or(self.detail.as_deref())
+                .unwrap_or("ok")
         )
     }
 }
@@ -128,14 +132,19 @@ impl Step {
             request,
             elapsed: start.elapsed(),
             failure: failure(),
+            detail: None,
         };
-        let mut buffer = context.trace.0.lock().unwrap();
-        if buffer.events.len() == MAX_EVENTS {
-            buffer.events.pop_front();
-            buffer.omitted += 1;
-        }
-        buffer.events.push_back(event);
+        append(&context, event);
     }
+}
+
+fn append(context: &Context, event: Event) {
+    let mut buffer = context.trace.0.lock().unwrap();
+    if buffer.events.len() == MAX_EVENTS {
+        buffer.events.pop_front();
+        buffer.omitted += 1;
+    }
+    buffer.events.push_back(event);
 }
 
 impl Drop for Step {
@@ -144,9 +153,148 @@ impl Drop for Step {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Deadlines {
+    origin: Instant,
+    input: Instant,
+    restore_request: Instant,
+}
+
+tokio::task_local! {
+    static DEADLINES: Deadlines;
+}
+
+/// A timing window captured before activation, also usable on the restore worker.
+#[derive(Clone)]
+pub struct Timeline {
+    context: Context,
+    deadlines: Deadlines,
+}
+
+impl Timeline {
+    pub fn capture(origin: Instant, input: Instant, restore_request: Instant) -> Option<Self> {
+        let context = CONTEXT.try_with(Clone::clone).ok()?;
+        Some(Self {
+            context,
+            deadlines: Deadlines {
+                origin,
+                input,
+                restore_request,
+            },
+        })
+    }
+
+    pub fn with_phases<T>(&self, work: impl FnOnce() -> T) -> T {
+        DEADLINES.sync_scope(self.deadlines, work)
+    }
+
+    pub fn phase(&self, function: &'static str, request: &'static str) -> Phase {
+        Phase(Some((
+            self.context.clone(),
+            Some(self.deadlines),
+            function,
+            request,
+            Instant::now(),
+        )))
+    }
+}
+
+pub fn phase(function: &'static str, request: &'static str) -> Phase {
+    let deadlines = DEADLINES.try_with(|window| *window).ok();
+    Phase(
+        CONTEXT
+            .try_with(|context| {
+                (
+                    context.clone(),
+                    deadlines,
+                    function,
+                    request,
+                    Instant::now(),
+                )
+            })
+            .ok(),
+    )
+}
+
+pub fn note(function: &'static str, request: &'static str, detail: fmt::Arguments<'_>) {
+    let _ = CONTEXT.try_with(|context| {
+        append(
+            context,
+            Event {
+                label: context.label,
+                function,
+                request,
+                elapsed: Duration::ZERO,
+                failure: None,
+                detail: Some(detail.to_string()),
+            },
+        )
+    });
+}
+
+type PhaseStart = (
+    Context,
+    Option<Deadlines>,
+    &'static str,
+    &'static str,
+    Instant,
+);
+
+/// Logs timing, not a result or any request contents, even on an early return.
+pub struct Phase(Option<PhaseStart>);
+
+impl Drop for Phase {
+    fn drop(&mut self) {
+        let Some((context, deadlines, function, request, start)) = self.0.take() else {
+            return;
+        };
+        let end = Instant::now();
+        let detail = deadlines.map(|d| {
+            format!(
+                "at +{:?}..+{:?}; input_cutoff={}; restore_request_deadline={}",
+                start.saturating_duration_since(d.origin),
+                end.saturating_duration_since(d.origin),
+                relative_to_cutoff(start, end, d.input),
+                relative_to_cutoff(start, end, d.restore_request),
+            )
+        });
+        append(
+            &context,
+            Event {
+                label: context.label,
+                function,
+                request,
+                elapsed: end.duration_since(start),
+                failure: None,
+                detail: detail.or_else(|| Some("timed".into())),
+            },
+        );
+    }
+}
+
+fn relative_to_cutoff(start: Instant, end: Instant, cutoff: Instant) -> &'static str {
+    if start >= cutoff {
+        "already_elapsed"
+    } else if end >= cutoff {
+        "crossed_here"
+    } else {
+        "within"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutoff_crossing_is_attributed_to_the_phase_that_spans_it() {
+        let start = Instant::now();
+        let cutoff = start + Duration::from_millis(5);
+        let after = cutoff + Duration::from_millis(1);
+        assert_eq!(relative_to_cutoff(start, start, cutoff), "within");
+        assert_eq!(relative_to_cutoff(start, cutoff, cutoff), "crossed_here");
+        assert_eq!(relative_to_cutoff(cutoff, after, cutoff), "already_elapsed");
+    }
 
     #[tokio::test]
     async fn trace_separates_plane_workers_from_observation_and_omits_reply_data() {

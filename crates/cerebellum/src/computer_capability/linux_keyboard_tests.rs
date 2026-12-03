@@ -342,7 +342,7 @@ impl KeyboardRig {
 
     async fn dispatch_active(&self) -> Result<DispatchResult, DriverError> {
         let mut driver = self.session().driver();
-        tokio::task::spawn_blocking(move || {
+        let dispatch = move || {
             let target = driver
                 .source()
                 .inventory()
@@ -357,9 +357,10 @@ impl KeyboardRig {
                 },
                 &|| false,
             )
-        })
-        .await
-        .unwrap()
+        };
+        #[cfg(feature = "desk-probe")]
+        let dispatch = cerebellum_linux::desk_trace::carry(dispatch);
+        tokio::task::spawn_blocking(dispatch).await.unwrap()
     }
 
     fn focus_reading(&self, read: impl Fn() -> KeyboardFocus + Send + Sync + 'static) {
@@ -457,6 +458,37 @@ async fn native_x11_background_field_receives_keys_only_after_activation() {
         ]
     );
     assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[cfg(feature = "desk-probe")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
+    let rig = KeyboardRig::start().await;
+    let trace = cerebellum_linux::desk_trace::Trace::default();
+    let reply = trace
+        .scope("computer.type", rig.dispatch_active())
+        .await
+        .unwrap();
+    assert_eq!(reply.delivery_posts_returned, 2);
+    let (omitted, events) = trace.drain();
+    assert_eq!(omitted, 0);
+    let rendered = events
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for wanted in [
+        "trace computer.type",
+        "preflight through keymap",
+        "AT-SPI focus with both X input-focus checks",
+        "XTEST key press request",
+        "XTEST key release request",
+        "confirm XTEST echo",
+        "query all-device key release confirmation",
+    ] {
+        assert!(rendered.contains(wanted), "missing {wanted:?}:\n{rendered}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

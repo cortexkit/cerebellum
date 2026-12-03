@@ -165,6 +165,8 @@ fn run_posts(
         for (index, unit) in typing.plan.units.iter().enumerate() {
             let began = Instant::now();
             if index != 0 {
+                #[cfg(feature = "desk-probe")]
+                let _pacing = cerebellum_linux::desk_trace::phase("keyboard", "inter-key pacing");
                 let since = Instant::now();
                 while since.elapsed() < typing.interval {
                     check()?;
@@ -174,11 +176,23 @@ fn run_posts(
             }
             for &step in unit {
                 check()?;
+                #[cfg(feature = "desk-probe")]
+                let reading = cerebellum_linux::desk_trace::phase(
+                    "keyboard",
+                    "AT-SPI focus with both X input-focus checks",
+                );
                 let focus = (typing.floor)(target, deadline);
+                #[cfg(feature = "desk-probe")]
+                drop(reading);
                 // If the focus read spent the remaining fronting time,
                 // report the timeout rather than the focus refusal.
                 check()?;
                 focus?;
+                #[cfg(feature = "desk-probe")]
+                let checks = cerebellum_linux::desk_trace::phase(
+                    "keyboard",
+                    "per-post window, keymap and seat checks",
+                );
                 target.check()?;
                 typing
                     .plan
@@ -190,6 +204,8 @@ fn run_posts(
                 if cutoff.is_some_and(|gate| !gate.begin_post(step.down)) {
                     return Err("fronting_bound_exceeded");
                 }
+                #[cfg(feature = "desk-probe")]
+                drop(checks);
                 report.generation_verifications += 1;
                 if step.down {
                     held.keys.push(step.code);
@@ -203,6 +219,11 @@ fn run_posts(
                     })?;
                 report.posts_returned += 1;
                 if !step.down {
+                    #[cfg(feature = "desk-probe")]
+                    let _all_up = cerebellum_linux::desk_trace::phase(
+                        "keyboard",
+                        "query all-device key release confirmation",
+                    );
                     if !target.seat.keys_confirmed_up(&[step.code]) {
                         return Err("held_input_unconfirmed");
                     }
@@ -214,6 +235,11 @@ fn run_posts(
                     }
                 }
                 observed?;
+                #[cfg(feature = "desk-probe")]
+                let _sample = cerebellum_linux::desk_trace::phase(
+                    "keyboard",
+                    "check seat sample after confirmed post",
+                );
                 typing.plan.sample.unchanged(target.seat.sample()?)?;
             }
             report.units_posted += 1;
@@ -224,6 +250,9 @@ fn run_posts(
         Ok(())
     })();
     result.map_err(|reason| {
+        #[cfg(feature = "desk-probe")]
+        let _release =
+            cerebellum_linux::desk_trace::phase("keyboard", "cleanup release and confirmation");
         let released = held.release();
         if released != HeldStateDisposition::Unknown {
             if let Some(gate) = cutoff {
@@ -255,11 +284,32 @@ pub fn run(
     let x = &target.seat.connection;
     let mut output = report(None);
     let mut person = false;
+    #[cfg(feature = "desk-probe")]
+    let keyboard = matches!(&work, Work::Type(_));
     let outcome = (|| -> Result<(), &'static str> {
+        #[cfg(feature = "desk-probe")]
+        let preflight = keyboard.then(|| {
+            cerebellum_linux::desk_trace::phase(
+                "bracket",
+                "preflight through previous window and idle checks",
+            )
+        });
         let sample = observe_idle(target.seat)?;
         target.check()?;
         if target.active()? {
             // Focus may have moved back while the caller waited on the seat.
+            #[cfg(feature = "desk-probe")]
+            drop(preflight);
+            #[cfg(feature = "desk-probe")]
+            if keyboard {
+                cerebellum_linux::desk_trace::note(
+                    "bracket",
+                    "effective cutoffs",
+                    format_args!(
+                        "target already active when the bracket began; no fronting cutoff applied",
+                    ),
+                );
+            }
             perform(&target, work, stopped, None, &mut output);
             return Ok(());
         }
@@ -286,11 +336,26 @@ pub fn run(
         if target.seat.sample()?.inputs != sample.inputs {
             return Err(PERSON);
         }
+        #[cfg(feature = "desk-probe")]
+        drop(preflight);
         let cutoff = Arc::new(CutoffGate::new());
         let origin = Instant::now();
         let input_end = origin + Duration::from_millis(maximum_interval_ms);
         let settle_end = origin + FRONT_WAIT + SETTLE;
         cutoff.set_bound(input_end, input_end.max(settle_end) + RESTORE_WAIT);
+        #[cfg(feature = "desk-probe")]
+        let trace = keyboard.then(|| {
+            let restore_end = input_end.max(settle_end) + RESTORE_WAIT;
+            cerebellum_linux::desk_trace::note("bracket", "effective cutoffs", format_args!(
+                "new key posts stop at +{maximum_interval_ms} ms; FRONT_WAIT={FRONT_WAIT:?}; restore request deadline +{:?} (max(input cutoff, FRONT_WAIT + SETTLE) + RESTORE_WAIT)",
+                restore_end.duration_since(origin),
+            ));
+            cerebellum_linux::desk_trace::Timeline::capture(origin, input_end, restore_end)
+        }).flatten();
+        #[cfg(feature = "desk-probe")]
+        let registration = trace
+            .as_ref()
+            .map(|trace| trace.phase("bracket", "register restore and recheck front permission"));
         let restore = Restore {
             seat: target.seat.clone(),
             target: target.window.clone(),
@@ -301,6 +366,8 @@ pub fn run(
             origin,
             sample,
             settle_end,
+            #[cfg(feature = "desk-probe")]
+            trace: trace.clone(),
         };
         // The terminal keeps the lock and only the restore host knows window
         // identities. Zero denotes a read of no active window, never a PID.
@@ -335,12 +402,23 @@ pub fn run(
                 return Err("cancelled");
             }
             // A failed round trip does not establish the WM saw no request.
+            #[cfg(feature = "desk-probe")]
+            drop(registration);
+            #[cfg(feature = "desk-probe")]
+            let _request = trace
+                .as_ref()
+                .map(|trace| trace.phase("bracket", "send _NET_ACTIVE_WINDOW for target"));
             x.request_active(target.window.id, old).map_err(|_| FOCUS)
         })();
         if !attempt.pending {
             return boundary;
         }
         output.chunks = 1;
+        #[cfg(feature = "desk-probe")]
+        let waiting = trace
+            .as_ref()
+            .filter(|_| boundary.is_ok())
+            .map(|trace| trace.phase("bracket", "wait until the exact target holds X input focus"));
         let fronting = boundary.and_then(|_| loop {
             if stopped() {
                 break Err("cancelled");
@@ -360,14 +438,39 @@ pub fn run(
             }
             std::thread::sleep(POLL);
         });
+        #[cfg(feature = "desk-probe")]
+        drop(waiting);
+        #[cfg(feature = "desk-probe")]
+        let hooks_phase = trace
+            .as_ref()
+            .map(|trace| trace.phase("bracket", "record the front attempt and confirmation"));
         attempt.hooks.front_attempt_returned();
         match fronting {
             Ok(true) => {
                 attempt.hooks.front_confirmed();
+                #[cfg(feature = "desk-probe")]
+                drop(hooks_phase);
+                #[cfg(feature = "desk-probe")]
+                if let Some(trace) = &trace {
+                    trace.with_phases(|| {
+                        perform(&target, work, stopped, Some(&cutoff), &mut output)
+                    });
+                } else {
+                    perform(&target, work, stopped, Some(&cutoff), &mut output);
+                }
+                #[cfg(not(feature = "desk-probe"))]
                 perform(&target, work, stopped, Some(&cutoff), &mut output);
             }
-            Ok(false) => output.stop = Some(BracketStop::FrontFailed),
-            Err(reason) => output.stop = Some(stop(reason)),
+            Ok(false) => {
+                #[cfg(feature = "desk-probe")]
+                drop(hooks_phase);
+                output.stop = Some(BracketStop::FrontFailed);
+            }
+            Err(reason) => {
+                #[cfg(feature = "desk-probe")]
+                drop(hooks_phase);
+                output.stop = Some(stop(reason));
+            }
         }
         cutoff.end_front();
         if cutoff.input_held() {
@@ -490,6 +593,8 @@ struct Restore {
     origin: Instant,
     sample: Sample,
     settle_end: Instant,
+    #[cfg(feature = "desk-probe")]
+    trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
 
 impl Restore {
@@ -498,6 +603,11 @@ impl Restore {
         mut confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> (RestoreStatus, bool, bool) {
+        #[cfg(feature = "desk-probe")]
+        let preparation = self
+            .trace
+            .as_ref()
+            .map(|trace| trace.phase("restore", "recheck person input and original window"));
         let x = &self.seat.connection;
         let target = self.target.id;
         let old = self.previous.as_ref().map(|w| w.id);
@@ -570,10 +680,26 @@ impl Restore {
             }
             _ => {}
         }
-        if !permit() || x.request_active(previous.id, Some(target)).is_err() {
+        #[cfg(feature = "desk-probe")]
+        drop(preparation);
+        if !permit() || {
+            #[cfg(feature = "desk-probe")]
+            let _request = self
+                .trace
+                .as_ref()
+                .map(|trace| trace.phase("restore", "send _NET_ACTIVE_WINDOW for previous window"));
+            x.request_active(previous.id, Some(target)).is_err()
+        } {
             return failed();
         }
         let end = Instant::now() + RESTORE_WAIT;
+        #[cfg(feature = "desk-probe")]
+        let _confirmation = self.trace.as_ref().map(|trace| {
+            trace.phase(
+                "restore",
+                "wait for previous window activation and target stacking",
+            )
+        });
         let mut restacked = false;
         while Instant::now() < end {
             let Ok((now, person)) = state() else {

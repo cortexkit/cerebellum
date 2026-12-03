@@ -1753,6 +1753,30 @@ pub(super) fn with_keyboard_readback<T>(
     (result, focus)
 }
 
+#[cfg(feature = "desk-probe")]
+pub(super) fn trace_keyboard_bound(bound_ms: Option<u64>, app_grant: bool) {
+    let (path, line) = crate::budgets::FRONTING_BRACKET_SOURCE;
+    match (bound_ms, app_grant) {
+        (Some(ms), true) => desk_trace::note(
+            "keyboard",
+            "input bound source",
+            format_args!("{ms} ms — FRONTING_BRACKET_MS ({path}:{line})",),
+        ),
+        (Some(ms), false) => desk_trace::note(
+            "keyboard",
+            "input bound source",
+            format_args!(
+            "{ms} ms — takeover vocabulary maximum_fronting_bracket_interval_ms (100 ms fallback)",
+        ),
+        ),
+        (None, _) => desk_trace::note(
+            "keyboard",
+            "input bound source",
+            format_args!("no temporary-front bound for the active keyboard route",),
+        ),
+    }
+}
+
 impl LinuxDriver {
     /// Only authenticated desktop peer PIDs may be submitted by a backend.
     pub fn prove_app(&self, pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
@@ -1880,6 +1904,9 @@ impl LinuxDriver {
         max_front_ms: Option<u64>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<KeyboardDispatch, DriverError> {
+        #[cfg(feature = "desk-probe")]
+        let preflight =
+            desk_trace::phase("keyboard", "preflight through keymap, idle and grab checks");
         let mut hooks = max_front_ms
             .map(|_| {
                 self.hooks
@@ -1955,6 +1982,8 @@ impl LinuxDriver {
         }
         plan.probe(&seat, window.id, cancelled)
             .map_err(input_preflight)?;
+        #[cfg(feature = "desk-probe")]
+        drop(preflight);
         let target = bracket::Target {
             seat: &seat,
             grant: &request.target,

@@ -45,6 +45,8 @@ pub const FRONTING_READ_MS: u64 = 300;
 /// describes the takeover bracket; app-grant needs-front shortcuts use this
 /// budget instead.
 pub const FRONTING_BRACKET_MS: u64 = 200;
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
 /// How far before `FRONTING_BRACKET_MS` an app-use front's restore reserve
 /// starts, so that the restore request itself, not merely the start of the
 /// work leading to it, is made by the deadline. The work between the start

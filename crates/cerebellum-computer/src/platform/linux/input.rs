@@ -187,9 +187,27 @@ impl Seat {
         map: &KeyboardMap,
         pivot: &mut KeyboardPivot,
     ) -> Result<Result<(), &'static str>, Error> {
+        #[cfg(feature = "desk-probe")]
+        let queue = cerebellum_linux::desk_trace::phase("keyboard", "lock observer for next post");
         let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
         let before = observer.sample();
+        #[cfg(feature = "desk-probe")]
+        drop(queue);
+        #[cfg(feature = "desk-probe")]
+        let sending = cerebellum_linux::desk_trace::phase(
+            "keyboard",
+            if down {
+                "XTEST key press request"
+            } else {
+                "XTEST key release request"
+            },
+        );
         let sequence = self.connection.post_key(code, down)?;
+        #[cfg(feature = "desk-probe")]
+        drop(sending);
+        #[cfg(feature = "desk-probe")]
+        let _confirmation =
+            cerebellum_linux::desk_trace::phase("keyboard", "confirm XTEST echo and keyboard map");
         let echo = pivot.echo(sequence, RawInput::Key(u32::from(code), down));
         Ok(self
             .consume(&mut observer, Some(echo), Some(map))

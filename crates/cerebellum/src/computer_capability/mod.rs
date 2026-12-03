@@ -2039,6 +2039,10 @@ where
         if let Some(bound) = bracket_bound {
             request = request.with_fronting_bracket(bound);
         }
+        #[cfg(all(target_os = "linux", feature = "desk-probe"))]
+        if self.linux_session.is_some() {
+            linux::trace_keyboard_bound(bracket_bound, front_with_app_grant);
+        }
 
         // The journal entry is reserved here, under a short lock, before the
         // blocking worker starts; the worker commits and finalizes it through
@@ -2109,7 +2113,7 @@ where
             .then(|| Arc::new(std::sync::Mutex::new(None)));
         #[cfg(target_os = "linux")]
         let driver_readback = native_readback.clone();
-        let (dispatched, bracket, hooked, mut effects) = tokio::task::spawn_blocking(move || {
+        let dispatch = move || {
             let _ax = dispatch_work.bound_ax();
             // The dispatcher finalizes the keystrokes' row; this says how the
             // action used the front at that moment, once the bracket's own
@@ -2164,14 +2168,16 @@ where
             });
             effects.sample(input_source.as_ref(), &effect_grant);
             (dispatched, bracket, hooked, effects)
-        })
-        .await
-        .unwrap_or((
-            Err(DispatchError::Platform),
-            None,
-            None,
-            action_effects::ActionEffects::default(),
-        ));
+        };
+        #[cfg(all(target_os = "linux", feature = "desk-probe"))]
+        let dispatch = cerebellum_linux::desk_trace::carry(dispatch);
+        let (dispatched, bracket, hooked, mut effects) =
+            tokio::task::spawn_blocking(dispatch).await.unwrap_or((
+                Err(DispatchError::Platform),
+                None,
+                None,
+                action_effects::ActionEffects::default(),
+            ));
         #[cfg(target_os = "linux")]
         let focus = focus.or_else(|| {
             native_readback

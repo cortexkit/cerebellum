@@ -14,7 +14,7 @@ default = []
 # lives in cerebellum-core.
 test-observer = ["cerebellum-core/test-observer"]
 # Keep display capture out of default builds; only the manual desk probe opts in.
-desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe"]
+desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe"]
 # Stock Chrome for Testing has an ad-hoc loader signature, not Google's
 # Developer ID. This weaker pin is for operator-approved browser tests only;
 # cerebellum-macos rejects the feature in signing-attested release builds.
