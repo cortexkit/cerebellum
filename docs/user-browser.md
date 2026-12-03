@@ -15,7 +15,8 @@ tabs or quit Chrome.
 ## Permission and freshness
 
 The first visit to each site asks for permission to use **your own Chrome, signed
-in as you**. Choose allow once, always on this site, or decline. There is no
+in as you**. Choose allow on this site for 30 minutes, always on this site, or
+don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
 browser, and vice versa. Redirects require the landing site's permission.
 Embedded-frame reads are covered by the top page's permission, including

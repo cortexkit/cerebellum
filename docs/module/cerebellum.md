@@ -102,7 +102,7 @@ Platform availability:
 | | Agent's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Not yet |
+| Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
 | Linux (X11) | Yes | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
 | Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Built, reading and pressing only; enabled when its security review key is bound |
 
@@ -159,7 +159,7 @@ No approval allows these:
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app. An agent asks you to enter those yourself, or hands you the sign-in page.
-- **The Alfonso app**, the CortexKit desktop app, and iPhone Mirroring on macOS, because you confirm actions yourself there. No agent may read or act in them.
+- **The CortexKit desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. No agent may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits
