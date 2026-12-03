@@ -176,6 +176,7 @@ mod tests {
             "install ok unpacked",
             "hold ok half-configured",
             "install reinstreq installed",
+            "hold reinstreq installed",
             "deinstall ok installed",
             "purge ok installed",
         ] {

@@ -8,6 +8,9 @@ const ENTRY_LIMIT: u64 = 1024 * 1024;
 // Count all directory entries, not just launchable files: nested directories
 // and unrelated files also cost filesystem work.
 const DISCOVERY_ENTRIES: usize = 4096;
+// A populated desktop has hundreds of entries of a few KiB each. Leave room
+// for larger entries and multiple data roots without allowing GiB of reads.
+const DISCOVERY_BYTES: u64 = 16 * 1024 * 1024;
 const INCOMPLETE_SCAN: LaunchRefusal = LaunchRefusal::Identity(AppIdentityUnproven);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,18 +45,38 @@ struct Entry {
     bytes: Vec<u8>,
 }
 
+enum EntryReadError {
+    Skip,
+    OverLimit,
+}
+
+impl From<io::Error> for EntryReadError {
+    fn from(_: io::Error) -> Self {
+        Self::Skip
+    }
+}
+
 impl Entry {
-    fn read(path: PathBuf, leaf: &File) -> io::Result<Self> {
+    fn read(path: PathBuf, leaf: &File, remaining: &mut u64) -> Result<Self, EntryReadError> {
         let mut file = regular_read(leaf)?;
         let meta = file.metadata()?;
         let key = image_key(&meta);
-        if meta.len() > ENTRY_LIMIT {
-            return Err(invalid());
+        let limit = ENTRY_LIMIT.min(*remaining);
+        if meta.len() > limit {
+            return Err(EntryReadError::OverLimit);
         }
         let mut bytes = Vec::new();
-        (&mut file).take(ENTRY_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > ENTRY_LIMIT || image_key(&file.metadata()?) != key {
-            return Err(invalid());
+        // Probe one byte past the limit in case the file grew after metadata().
+        let read = (&mut file).take(limit + 1).read_to_end(&mut bytes);
+        let len = bytes.len() as u64;
+        if len > limit {
+            return Err(EntryReadError::OverLimit);
+        }
+        // Charge bytes already read even if the read failed or the entry changed.
+        *remaining -= len;
+        read?;
+        if image_key(&file.metadata()?) != key {
+            return Err(EntryReadError::Skip);
         }
         Ok(Self {
             path,
@@ -108,7 +131,9 @@ impl Snapshot {
 
     fn recheck_at(&self, reader: &IdentityReader, root: &File) -> Result<(), Refusal> {
         let leaf = walk(root, &self.entry_path, true).map_err(|_| StaleReference)?;
-        let mut entry = Entry::read(self.entry_path.clone(), &leaf).map_err(|_| StaleReference)?;
+        let mut remaining = ENTRY_LIMIT;
+        let mut entry = Entry::read(self.entry_path.clone(), &leaf, &mut remaining)
+            .map_err(|_| StaleReference)?;
         if entry.key != self.entry_key || entry.sha256() != self.entry_sha256 {
             return Err(StaleReference);
         }
@@ -169,10 +194,7 @@ pub fn resolve(
     target: &str,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Snapshot, LaunchRefusal> {
-    let mut scan = Scan {
-        remaining: DISCOVERY_ENTRIES,
-        stopped,
-    };
+    let mut scan = Scan::new(stopped);
     scan.check()?;
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
     resolve_at(reader, &root, env, target.trim(), &mut scan)
@@ -244,8 +266,10 @@ fn resolve_at(
                 Err(_) => continue,
             };
             scan.check()?;
-            let Ok(entry) = Entry::read(path, &leaf) else {
-                continue;
+            let entry = match Entry::read(path, &leaf, &mut scan.remaining_bytes) {
+                Ok(entry) => entry,
+                Err(EntryReadError::Skip) => continue,
+                Err(EntryReadError::OverLimit) => return Err(INCOMPLETE_SCAN),
             };
             let fields = fields(&entry.bytes);
             let name = fields.get("Name").and_then(|name| unescape(name));
@@ -308,10 +332,19 @@ fn resolve_at(
 
 struct Scan<'a> {
     remaining: usize,
+    remaining_bytes: u64,
     stopped: &'a dyn Fn() -> bool,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    fn new(stopped: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            remaining: DISCOVERY_ENTRIES,
+            remaining_bytes: DISCOVERY_BYTES,
+            stopped,
+        }
+    }
+
     fn check(&self) -> Result<(), LaunchRefusal> {
         if (self.stopped)() {
             return Err(INCOMPLETE_SCAN);
@@ -692,10 +725,70 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
+    fn discover_sized_entries(name: &str, sizes: &[u64]) -> Option<LaunchRefusal> {
+        let temp = std::env::temp_dir().join(format!("ck-discovery-{name}-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(temp.clone());
+        let roots = [temp.join("first"), temp.join("second")];
+        for root in &roots {
+            fs::create_dir_all(root.join("applications")).unwrap();
+        }
+        for (index, &size) in sizes.iter().enumerate() {
+            File::create(roots[index % 2].join(format!("applications/{index}.desktop")))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        let env = Environment::from([(
+            "XDG_DATA_DIRS".into(),
+            format!("{}:{}", roots[0].display(), roots[1].display()),
+        )]);
+        resolve(&IdentityReader::new().unwrap(), &env, "Fixture", &|| false).err()
+    }
+
+    fn full_byte_budget() -> Vec<u64> {
+        let mut sizes = vec![ENTRY_LIMIT; (DISCOVERY_BYTES / ENTRY_LIMIT) as usize];
+        sizes.push(DISCOVERY_BYTES % ENTRY_LIMIT);
+        sizes
+    }
+
+    #[test]
+    fn discovery_byte_limits_allow_exactly_full_scan() {
+        assert_eq!(
+            discover_sized_entries("exact", &full_byte_budget()),
+            Some(LaunchRefusal::NotInstalled)
+        );
+    }
+
+    #[test]
+    fn discovery_byte_budget_refuses_one_byte_over_across_roots() {
+        let mut sizes = full_byte_budget();
+        sizes.push(1);
+        assert_eq!(
+            discover_sized_entries("over", &sizes),
+            Some(INCOMPLETE_SCAN)
+        );
+    }
+
+    #[test]
+    fn discovery_byte_budget_refuses_a_single_oversized_entry() {
+        assert_eq!(
+            discover_sized_entries("oversized", &[ENTRY_LIMIT + 1]),
+            Some(INCOMPLETE_SCAN)
+        );
+    }
+
     #[test]
     fn discovery_budget_counts_unrelated_entries_across_roots() {
         let mut scan = Scan {
             remaining: 3,
+            remaining_bytes: DISCOVERY_BYTES,
             stopped: &|| false,
         };
         let read_dir = |_: &Path| {
@@ -721,6 +814,7 @@ mod tests {
         let deadline = now.get() + Duration::from_secs(2);
         let mut scan = Scan {
             remaining: 8,
+            remaining_bytes: DISCOVERY_BYTES,
             stopped: &|| now.get() >= deadline,
         };
         let reads = Cell::new(0);
@@ -836,10 +930,7 @@ mod tests {
         for data in flatpak.into_iter().chain(["/writable"]) {
             let env = Environment::from([("XDG_DATA_DIRS".into(), format!("/ordinary:{data}"))]);
             for target in ["org.example.Fixture", "Fixture"] {
-                let mut scan = Scan {
-                    remaining: DISCOVERY_ENTRIES,
-                    stopped: &|| false,
-                };
+                let mut scan = Scan::new(&|| false);
                 assert_eq!(
                     resolve_at(&reader, &root, &env, target, &mut scan).err(),
                     Some(AppIdentityUnproven.into()),

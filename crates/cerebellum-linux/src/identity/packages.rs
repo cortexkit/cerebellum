@@ -1115,6 +1115,7 @@ mod tests {
             ("install ok half-installed", Err(AppIdentityUnproven)),
             ("hold ok half-configured", Err(AppIdentityUnproven)),
             ("install reinstreq installed", Err(AppIdentityUnproven)),
+            ("hold reinstreq installed", Err(AppIdentityUnproven)),
             ("deinstall ok installed", Err(AppIdentityUnproven)),
             ("purge ok installed", Err(AppIdentityUnproven)),
             ("install ok installed ", Err(AppIdentityUnproven)),

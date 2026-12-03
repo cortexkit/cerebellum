@@ -207,7 +207,7 @@ impl<M: PlanMap> Planner<'_, M> {
         let matches_text = |sym| match ch {
             '\n' | '\r' => sym == 0xff0d,
             '\t' => sym == 0xff09,
-            ch => !ch.is_control() && Keysym::new(sym).key_char() == Some(ch),
+            ch => !ch.is_control() && exact_keysym_char(sym) == Some(ch),
         };
         let level3 = self
             .map
@@ -377,6 +377,38 @@ fn check_floor(
         return Err(BINDINGS.into());
     }
     Ok(())
+}
+
+fn exact_keysym_char(sym: u32) -> Option<char> {
+    match sym {
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(sym),
+        0x0100_0000..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
+        // These xkeysym 0.2.1 legacy mappings lack an exact U+ annotation in
+        // xorgproto-2025.1's keysymdef.h (parentheses mark approximations).
+        // Recheck the table against keysymdef.h before updating xkeysym.
+        0x08a2..=0x08a3
+        | 0x08a6
+        | 0x0aac
+        | 0x0abc..=0x0abe
+        | 0x0aca
+        | 0x0acc..=0x0acf
+        | 0x0adb..=0x0aeb
+        | 0x0ba3
+        | 0x0ba6
+        | 0x0ba8..=0x0ba9
+        | 0x0bc0
+        | 0x0bc3
+        | 0x0bc6
+        | 0x0bd6
+        | 0x0bd8
+        | 0x0bda
+        | 0x0dde
+        | 0x0eff => None,
+        // Only consult the legacy table. The special-key translations outside
+        // this range include keypad aliases, which must not type ordinary text.
+        0x0100..=0x20ff => Keysym::new(sym).key_char(),
+        _ => None,
+    }
 }
 
 fn printable(sym: u32) -> bool {
@@ -608,6 +640,22 @@ mod tests {
     #[test]
     fn typing_plan_refuses_a_character_not_in_the_map() {
         assert_eq!(plan_char(0x20ac, '雪'), Err(Refusal::Reason(UNTYPABLE)));
+    }
+
+    #[test]
+    fn typing_plan_refuses_an_approximate_technical_keysym() {
+        // topleftradical is only an approximation for U+250C.
+        assert_eq!(plan_char(0x08a2, '┌'), Err(Refusal::Reason(UNTYPABLE)));
+    }
+
+    #[test]
+    fn typing_plan_refuses_a_printable_keypad_alias() {
+        assert_eq!(plan_char(0xffb1, '1'), Err(Refusal::Reason(UNTYPABLE)));
+    }
+
+    #[test]
+    fn typing_plan_refuses_an_unmapped_keysym() {
+        assert_eq!(plan_char(0x0100, 'a'), Err(Refusal::Reason(UNTYPABLE)));
     }
 
     #[test]
