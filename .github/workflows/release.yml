@@ -558,6 +558,7 @@ jobs:
               mv -- "$item" "candidate/assets/$name"
             done
           done
+          bash scripts/release/verify-assets.sh --module-page candidate/assets docs/module/cerebellum.md
           bash scripts/release/verify-assets.sh --release-manifest "$RELEASE_COMMIT" "$HOST_VERSION" "$REQUIRES_CORE" > candidate/release-manifest.json
           cp candidate/release-manifest.json candidate/assets/
           bash scripts/release/verify-assets.sh candidate/assets candidate/release-manifest.json "$OPEN_PLATFORMS"
@@ -622,6 +623,7 @@ jobs:
         shell: bash
         run: |
           cp manifest/release-manifest.json assets/
+          bash cerebellum/scripts/release/verify-assets.sh --module-page assets cerebellum/docs/module/cerebellum.md
           bash cerebellum/scripts/release/verify-assets.sh assets manifest/release-manifest.json
           gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "$GITHUB_REF_NAME" \

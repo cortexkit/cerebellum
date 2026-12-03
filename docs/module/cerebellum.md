@@ -1,0 +1,281 @@
+# Browser and Computer Use
+
+Browser and Computer Use lets agents use a web browser and the desktop apps on your computer on your behalf, with you approving what they may do. An agent can work in a browser of its own, in Chrome tabs you hand it, or in the apps on your screen. Apart from reading public web pages in its own browser, an agent needs your approval for each site and each app, and some things are refused outright, whatever you approve.
+
+## What it does
+
+- **Gives each agent a browser of its own.** It starts your installed Chrome with a separate profile for each agent, so a sign-in you set up there stays there and never mixes with your own browsing. The agent can open pages, read them, take screenshots, scroll, click and type.
+- **Works in your own Chrome when you ask it to.** With the CortexKit Chrome extension installed, you hand a tab to an agent and take it back. The agent sees only the tabs you hand over and the tabs it opens itself.
+- **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
+- **Takes over the mouse when you allow it.** For the few things that need the real pointer, an agent can move, click, drag and scroll, and it stops as soon as you touch the mouse or keyboard.
+- **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and an agent can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
+- **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
+
+Other modules it works with:
+
+- **Agent Coordination** is how agents reach it: agents get its two tools, one for the browser and one for desktop apps, through Agent Coordination.
+- **Approvals** shows its approval cards, and you answer them there.
+- **The vault** receives the signed-in sessions it captures and supplies the saved logins it fills in.
+- **Chat Views** shows each browser and desktop action as a row in the conversation.
+- **Agents and Projects** supplies each agent's name and picture, which it shows on the agent's cursor.
+- **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
+- **Backup and Restore** includes its journals and approvals in backups, and leaves out the agent browser profiles because they hold signed-in sessions.
+
+## How to use it
+
+### Let an agent browse in its own browser
+
+1. Set the browser program in Settings (see `/browser/executable_path` below). On Windows it finds Chrome in the standard install locations by itself.
+2. Ask the agent to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
+3. Choose how long the approval lasts, or decline.
+
+Reading public pages and following ordinary links in the agent's own browser doesn't ask. Anything that makes a lasting change, signs in, pays, or uses a site that isn't on the public internet always asks.
+
+The agent's browser closes by itself after a period without agent activity (see `/browser/browser_idle_timeout_ms`).
+
+### Hand a tab in your own Chrome to an agent
+
+1. Install the CortexKit Chrome extension (below).
+2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
+3. The agent asks for permission for each site the first time it uses it in your Chrome. This approval is separate from the agent's own browser: approving a site for one doesn't approve it for the other.
+
+Chrome shows a debugging bar while the agent acts. To take a tab back, click the toolbar button again, drag the tab out of the **Agent** group, or close it. Tabs outside the group are invisible to the agent. When the agent is done it releases its tabs, but it never closes your tabs or quits Chrome.
+
+If you click or type in a tab the agent is working in, the agent has to read the page again before it can act.
+
+### Install the Chrome extension
+
+The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release includes it as `ck-cerebellum-extension-<platform>.zip`.
+
+1. Unzip the extension into a folder you will keep.
+2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
+3. Open `chrome://extensions` in Chrome.
+4. Turn on **Developer mode**, click **Load unpacked**, and choose the folder from step 1.
+5. After installing a newer copy, click the extension's reload button on the same page.
+
+Chrome 137 and later ignores the `--load-extension` command-line switch, so don't use it to install the extension.
+
+### Approve a site or an app
+
+Approval cards appear in the CortexKit apps. A site card says how far the agent may go on that site: reading pages, clicking ordinary links and buttons, filling in forms and other changes that can be undone, or making lasting changes. The choices are:
+
+- **Allow on** the site **for 30 minutes**
+- **Always allow on** the site
+- **Allow on all sites for 30 minutes** or **Always allow on all sites**, marked as risky. These are offered only for public sites and only when the action makes no lasting change and involves no sign-in or payment form. Sign-in and payment pages still ask.
+- **Don't allow**, which is also what happens if the card expires unanswered
+
+Cards for your own Chrome offer only the per-site choices.
+
+An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on the agent, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so.
+
+### Approve a mouse takeover
+
+Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
+
+A takeover stops the moment you touch the mouse or keyboard, and nothing is sent if you used them in the last second. Any button it was holding is released.
+
+### Hand a sign-in to the agent
+
+When an agent reaches a sign-in page in its own browser, it can hand the window to you. The browser comes to the front, you sign in, and the agent takes the page back when it sees the sign-in finish, when the agent resumes, or after 10 minutes. While you have the window, the agent can't act in that browser.
+
+To save a sign-in in the Credential Vault, an agent can ask you to sign in once in a new, empty browser window. Your own browser isn't touched. After you sign in, the session is checked against a page of that site, the temporary window and its folder are deleted, and only then is the signed-in session saved in the vault. Agents later use it without seeing it.
+
+An agent can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval.
+
+### Choose background or foreground app use
+
+By default, agents work in apps in the background, without bringing them to the front. Where an action needs the app in front (some shortcuts, or a picture of a covered window), the app comes forward briefly and your app comes back.
+
+If you set `/computer_use/app_use` to `foreground`, agents bring apps to the front and type into them. CortexKit asks you to confirm this on your computer before it takes effect, unless you already approved that settings change. If you decline or don't answer, agents keep working in the background.
+
+### Stop an agent
+
+- **Stop the agent's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the agent reads again before retrying.
+- **Touch the mouse or keyboard** to stop a takeover at once.
+- **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Agent** group.
+- **Revoke an approval** in the CortexKit apps. Agents can also give up their own site approvals.
+
+## Features
+
+Platform availability:
+
+| | Agent's own browser | Your Chrome | Desktop apps |
+| --- | --- | --- | --- |
+| macOS | Yes | Yes | Yes |
+| Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Not yet |
+| Linux (X11) | Yes | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
+| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Built, reading and pressing only; enabled when its security review key is bound |
+
+Where the platforms differ:
+
+- **Agent's own browser.** On macOS and Linux you name the browser program and its expected identity in Settings. On macOS the identity is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, so a Chrome update changes it. On Windows, Chrome is found in the standard install locations and must be signed by Google LLC.
+- **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
+- **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
+- **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
+- **Desktop apps on Linux (X11)** can read, press, write into fields, type and send shortcuts, and take over the mouse. Typing and shortcuts bring the app forward briefly. Pressing at a screen position isn't supported.
+- **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
+- **The agent's cursor and preview**, which show where an agent is working, are shown on macOS only.
+- **Locked screen.** On macOS and Linux, desktop actions are refused while the screen is locked. The agent's own browser keeps working.
+
+## Security
+
+### What it can reach
+
+- **The agent's own browser profiles**, one per agent, kept apart from your own browsing.
+- **Only the Chrome tabs you hand over**, plus tabs an agent opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open.
+- **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the agent's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the agent's own browser.
+
+### What it stores, and where
+
+Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
+
+- **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
+- **Your approvals** for sites, apps and the whole computer, and a list of sites the agent browsers have signed in to (the site names only, not the sessions).
+- **The agent browser profiles**, which hold the agents' signed-in sessions. Backups leave these out; everything else above is included in backups.
+
+Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
+
+**Sign-in captures** use a new, empty browser profile in a temporary folder, which is deleted before the signed-in session is saved in the vault. If the folder can't be deleted, nothing is saved. On macOS the folder is in the system's temporary folder, and before the browser starts it is confirmed to be excluded from Time Machine. On Windows it is under `%LOCALAPPDATA%\Temp\ck-cerebellum-capture`; it is left out of Windows' own backups but not out of other backup programs, for the few minutes it exists, and the approval card says so.
+
+### What it asks you to approve
+
+- **Each site**, by how far the agent may go there: reading pages, clicking ordinary links and buttons, filling in forms and other changes that can be undone, or making lasting changes. The agent's own browser and your Chrome are approved separately.
+- **Sign-in and payment forms**, which always need an approval that names them. An approval for all sites never covers them.
+- **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
+- **Each app**, for reading and acting inside it.
+- **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
+- **Bringing apps to the front** for foreground app use.
+- **Filling in a saved login** from the vault, which the vault asks you to approve.
+
+Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused.
+
+### What it always refuses
+
+No approval allows these:
+
+- **Key combinations that end or lock your session.**
+  - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added.
+  - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
+  - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
+- **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep.
+- **Typing into password and payment card fields** in a browser, and into password fields in an app. An agent asks you to enter those yourself, or hands you the sign-in page.
+- **The Alfonso app**, the CortexKit desktop app, and iPhone Mirroring on macOS, because you confirm actions yourself there. No agent may read or act in them.
+- **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
+
+### Known limits
+
+Other user accounts on the same computer can't reach the agent's browser, your handed-over Chrome tabs, or desktop control, on any platform.
+
+Programs running under your own account are a different matter:
+
+- **On macOS**, they are kept out of the agent's browser and out of Browser and Computer Use itself.
+- **On Windows and Linux**, they can't be kept out. Any program running as you can read the sign-ins saved in the agent's browser, pretend to be the CortexKit Chrome extension, and interfere with what an agent is doing on screen. Browser and Computer Use makes this harder, but no program can fully protect itself from another program running in the same account. On Windows, such a program can also take over some background threads that Windows and its libraries start inside Chrome and inside Browser and Computer Use.
+
+This includes an agent's own shell commands, which run as you. On Windows and Linux, treat anything an agent can run as able to reach the agent browser's sign-ins. The real protection is running agents in a sandbox, which CortexKit is building.
+
+**Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
+
+- If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.
+- A small window is placed under the pointer so a button release can't land in the wrong window. If that window can't be placed, the release is still sent so no button stays held, and the result is reported as unknown.
+
+After an unknown result, the agent reads the screen again before it retries.
+
+## Settings
+
+You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. Changes to `/computer_use/app_use` apply right away; every other change applies when the module restarts.
+
+### `/health/dispatch_heartbeat_stale_ms`
+
+**Report a stuck action after.** How many milliseconds an action may go without progress before `ck health cerebellum` reports it as stuck. Default `2000` (2 seconds); from 1 to 86,400,000 (one day). Applies after a module restart. Changes only what health reports; it doesn't widen what agents can do.
+
+### `/health/queue_age_stale_ms`
+
+**Report a waiting action after.** How many milliseconds an action may wait in line before `ck health cerebellum` reports it as stuck. Default `30000` (30 seconds); from 1 to 86,400,000. Applies after a module restart. Changes only what health reports; it doesn't widen what agents can do.
+
+### `/computer_use/agent_cursor`
+
+**Show the agent's cursor.** Shows the agent's own cursor, with its name and picture, and a preview of where it is working while it acts in an app. Default `true`. The cursor is shown on macOS only. Applies after a module restart. It doesn't widen what agents can do.
+
+### `/computer_use/app_use`
+
+**How the agent uses apps.** `background` (the default) lets agents work in apps without bringing them to the front. `foreground` lets agents bring apps to the front and type into them, and asks you to confirm on your computer before it takes effect unless you already approved the settings change. Applies right away, at the agent's next app action. Setting it to `foreground` widens what agents can do.
+
+### `/browser/executable_path`
+
+**Browser program.** The full path to the browser program the agent's own browser uses. Default empty. On macOS and Linux, leaving it empty turns the agent's own browser off, and a path also needs `/browser/expected_identity`. On Windows, leave it empty to search the standard Chrome install locations. Applies after a module restart. Setting a path turns the agent's own browser on, so it widens what agents can do.
+
+### `/browser/expected_identity`
+
+**Expected browser identity.** The identity the browser program must have before the agent starts it. On macOS it is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, which changes when Chrome updates. Default empty; leave it empty when no browser program is set. Applies after a module restart. Changing it changes which program is trusted to run as the agent's browser, so treat a change as widening what agents can do.
+
+### `/browser/expected_identity/windows_publisher`
+
+**Browser publisher.** On Windows, the publisher that must sign the browser program before the agent starts it. Default and only accepted value: `Google LLC`. Applies after a module restart. It can't widen what agents can do.
+
+### `/browser/launch_handshake_deadline_ms`
+
+**Browser start time limit.** How many milliseconds the browser may take to start, including the system's first check of its signature. Default `10000` (10 seconds); from 1 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
+
+### `/browser/termination_grace_period_ms`
+
+**Browser close time limit.** How many milliseconds the browser gets to close by itself before it is stopped. A shorter time can force it closed before it saves its profile. Default `5000` (5 seconds); from 1 to 5,000. Applies after a module restart. It doesn't widen what agents can do.
+
+### `/browser/browser_idle_timeout_ms`
+
+**Close an unused browser after.** How many milliseconds without agent activity before the agent's browser closes. Default `600000` (10 minutes); from 1 to 86,400,000. Applies after a module restart. A longer time keeps the browser and its sessions open longer, but it doesn't let agents do anything new.
+
+### `/browser/browser_exit_observation_deadline_ms`
+
+**Browser exit check time limit.** How many milliseconds to spend confirming the browser has exited after it is told to close, on top of the close time limit. Default `5000` (5 seconds); from 1 to 5,000. Applies after a module restart. It doesn't widen what agents can do.
+
+### `/browser/navigation_settle_deadline_ms`
+
+**Page load time limit.** How many milliseconds a page may take to finish loading. It must be longer than the 500-millisecond quiet period a page needs to count as loaded. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
+
+## Commands
+
+Browser and Computer Use adds no `ck` subcommand. Its programs have a few options of their own:
+
+- `ck-cerebellum --version` prints the program's name and the source revision it was built from.
+- `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --version` prints the native host's version.
+
+## Troubleshooting
+
+### `ck doctor`
+
+`ck doctor` checks the browser settings and reports:
+
+- On every platform: "The configured browser program is missing; reinstall Chrome or clear the browser program setting."
+- On Linux:
+  - "browser.expected_identity: required when browser.executable_path is set"
+  - "The agent browser is off: the Chrome it runs changed since it was pinned, usually by an update." `ck doctor` can fix this by trusting the Chrome program now installed, after you confirm, because that widens what is trusted.
+  - "The agent browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account."
+  - "The agent browser is pinned, not yet in use; the new pin applies after phone approval or a module restart, whichever this install needs."
+  - "The agent browser's applied identity is unknown; restart Cerebellum so it can identify the browser program."
+- On Windows:
+  - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
+  - "Couldn't check whether programs running as you can change your Chrome install."
+  - "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
+  - "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use."
+  - "Couldn't tell whether a Chrome window started for your agents is still in use."
+
+`ck doctor` also checks that its program is installed and that it runs healthy.
+
+### `ck health cerebellum`
+
+`ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has gone without progress longer than `/health/dispatch_heartbeat_stale_ms`, when an action has waited in line or run longer than `/health/queue_age_stale_ms`, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
+
+### Common refusals
+
+- **A macOS permission is missing.** Desktop actions on macOS need Accessibility, Screen Recording and Input Monitoring for `ck-cerebellum`. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
+- **The screen is locked.** On macOS and Linux, desktop actions are refused while the screen is locked. Unlock it and try again, or have the agent use the site's web version in its browser, which works while the screen is locked.
+- **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
+- **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the agent can still read, press and write into fields.
+- **Windows isn't signed in.** On Windows, the agent's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
+- **Chrome not found, or the agent's browser is off.** On macOS and Linux, set `/browser/executable_path` and `/browser/expected_identity`, then restart the module. If the program at that path is gone, reinstall Chrome or correct the path. On Linux, if Chrome updated, run `ck doctor` to trust the new version.
+- **The extension isn't connected.** Load the CortexKit Chrome extension, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
+- **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
+- **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The agent can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.
+- **An automation was refused.** A flow can't ask anyone for approval. Give the approval it needs beforehand, as a lasting approval for the agent that owns the flow.

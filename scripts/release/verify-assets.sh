@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
-# Check the exact release inventory and verify each ZIP against its .sha256 file.
+# Check the exact release inventory and verify each ZIP, and the public module
+# page, against its .sha256 file.
 set -euo pipefail
 
+# The documentation site fetches this page from each release.
+module_page=module-cerebellum.md
+
 case ${1:-} in
+  --module-page)
+    # Copy the page into the assets and write its sidecar the way each ZIP's
+    # is written: a bare file name, so the check below can compare it exactly.
+    assets_dir=${2:?missing asset directory}
+    page=${3:?missing module page}
+    [[ -f "$page" && ! -L "$page" && -s "$page" ]] || { echo "Not a regular, non-empty page: $page" >&2; exit 1; }
+    cp -- "$page" "$assets_dir/$module_page"
+    (cd "$assets_dir" && shasum -a 256 "$module_page" > "$module_page.sha256")
+    exit ;;
   --tag-revision)
     tag=${2:?missing release tag}
     repo=${GITHUB_REPOSITORY:?missing GitHub repository}
@@ -121,10 +134,12 @@ expected=$(jq -r --argjson open "$open" '.include[] | .platform as $platform |
     then "ck-cerebellum-native-host", "ck-cerebellum-extension" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
 archives=()
 while IFS= read -r archive; do archives+=("$archive"); done <<< "$expected"
+# The module page is checked like an archive: it must be present with its sidecar.
+archives+=("$module_page")
 shopt -s nullglob dotglob
 files=(*)
 if [[ ${#files[@]} != $((2 * ${#archives[@]} + 1)) ]]; then
-  printf 'Unexpected asset count: expected exactly %s ZIPs, their sidecars, and release-manifest.json.\n' "${#archives[@]}" >&2
+  printf 'Unexpected asset count: expected exactly %s ZIPs, %s and their sidecars, and release-manifest.json.\n' "$((${#archives[@]} - 1))" "$module_page" >&2
   exit 1
 fi
 
