@@ -32,6 +32,7 @@ mod linux {
     use std::{
         cell::Cell,
         env, fs,
+        future::Future,
         io::{self, Write},
         os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         path::{Path, PathBuf},
@@ -876,6 +877,111 @@ mod linux {
         }
     }
 
+    async fn entry_window(bus: &Bus, entry: &Object) -> Result<Object> {
+        let mut visited = vec![entry.clone()];
+        for _ in 0..64 {
+            let current = visited.last().expect("starts with the entry");
+            let parent = observed(bus.parent(current).await)?
+                .filter(|parent| parent.peer == entry.peer && !visited.contains(parent))
+                .ok_or("entry has no same-application window ancestor")?;
+            let (role, _) = observed(bus.role(&parent).await)?;
+            // AT-SPI alert, dialog, file chooser, frame or window.
+            if matches!(role, 2 | 16 | 19 | 23 | 69) {
+                return Ok(parent);
+            }
+            visited.push(parent);
+        }
+        Err("entry window search exceeded its ancestry budget".into())
+    }
+
+    fn focus_states(bits: Result<Vec<u32>>) -> String {
+        match bits {
+            Ok(bits) => {
+                let bit = |index: usize| {
+                    bits.get(index / 32)
+                        .map(|word| word & (1 << (index % 32)) != 0)
+                };
+                // AT-SPI state enum indexes: ACTIVE, FOCUSABLE, FOCUSED, SENSITIVE.
+                format!(
+                    "active={:?} focusable={:?} focused={:?} sensitive={:?} raw={bits:#x?}",
+                    bit(1),
+                    bit(11),
+                    bit(12),
+                    bit(24)
+                )
+            }
+            Err(error) => format!("unreadable ({error})"),
+        }
+    }
+
+    async fn log_atspi_focus(
+        run: &mut Run,
+        x: &X11Observer<'_>,
+        bus: &Bus,
+        target: &OwnedWindow,
+        entry: &Object,
+        phase: &str,
+    ) -> Result<()> {
+        if !bus
+            .pid(entry)
+            .await
+            .is_ok_and(|pid| pid == target.generation.pid)
+        {
+            run.detail(format_args!("AT-SPI focus {phase}: entry PID unverified"))?;
+            return Ok(());
+        }
+        let entry_states = observed(desk_step!(
+            "Bus::state",
+            "AT-SPI entry GetState",
+            bus.state(entry).await
+        ));
+        let window_states = match entry_window(bus, entry).await {
+            Ok(window) => observed(desk_step!(
+                "Bus::state",
+                "AT-SPI window GetState",
+                bus.state(&window).await
+            )),
+            Err(error) => Err(error),
+        };
+        let x11_active = x.active_window().await.map(|id| id == Some(target.xid));
+        run.detail(format_args!(
+            "AT-SPI focus {phase}: x11_active_after={x11_active:?} entry=[{}] window=[{}]",
+            focus_states(entry_states),
+            focus_states(window_states),
+        ))?;
+        Ok(())
+    }
+
+    async fn refresh_target_read(
+        run: &mut Run,
+        probe: &Probe,
+        subject: &str,
+        phase: &str,
+    ) -> Result<()> {
+        let read = probe
+            .call("computer.read_state", json!({"target":subject}))
+            .await;
+        run.detail(format_args!(
+            "{phase} computer.read_state: outcome={} reason={}",
+            read["outcome"], read["reason"],
+        ))?;
+        if read["outcome"] != "completed" {
+            return Err(format!(
+                "{phase}: the Linux plane could not read the owned input window; see the log"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn after_fresh_target_read<T>(
+        read: impl Future<Output = Result<()>>,
+        action: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        read.await?;
+        action.await
+    }
+
     async fn key_events(x: &X11Observer<'_>) -> Result<KeyEvents> {
         let events = x
             .read(Instant::now() + TIMEOUT, |wire| {
@@ -1037,18 +1143,7 @@ mod linux {
             "target={subject} pid={} xid={:#x}",
             target.generation.pid, target.xid
         ))?;
-        let read = probe
-            .call("computer.read_state", json!({"target":&subject}))
-            .await;
-        run.detail(format_args!(
-            "computer.read_state: outcome={} reason={}",
-            read["outcome"], read["reason"]
-        ))?;
-        if read["outcome"] != "completed" {
-            return Err(
-                "the Linux plane could not read the owned input window; see the log".into(),
-            );
-        }
+        refresh_target_read(run, probe, &subject, "keyboard baseline").await?;
         idle().await;
 
         let arrow = || json!({"target":&subject,"keys":["left_arrow"]});
@@ -1075,6 +1170,8 @@ mod linux {
                     .into(),
             );
         }
+        log_atspi_focus(run, &x, &bus, &target, &entry, "before row 5 keys").await?;
+        check_guard().await?;
         let call = probe.call("computer.keys", arrow());
         let witness = wait_active(&x, target.xid);
         tokio::pin!(call, witness);
@@ -1182,11 +1279,29 @@ mod linux {
         }
 
         target.activate(&x).await?;
+        log_atspi_focus(
+            run,
+            &x,
+            &bus,
+            &target,
+            &entry,
+            "after activating zenity before row 7",
+        )
+        .await?;
         idle().await;
         check_guard().await?;
-        let typed = probe
-            .call("computer.type", json!({"target":&subject,"text":"€Ł"}))
-            .await;
+        // The movement in row 6 can invalidate the earlier computer.read_state even
+        // when this harness produced the movement itself.
+        let typed = after_fresh_target_read(
+            refresh_target_read(run, probe, &subject, "before row 7"),
+            async {
+                check_guard().await?;
+                Ok(probe
+                    .call("computer.type", json!({"target":&subject,"text":"€Ł"}))
+                    .await)
+            },
+        )
+        .await?;
         run.detail(format_args!("row 7 computer.type: {typed}"))?;
         check_guard().await?;
         let text = read_text(&bus, &entry).await?;
@@ -1205,10 +1320,18 @@ mod linux {
 
         idle().await;
         check_guard().await?;
-        let baseline = key_events(&x).await?;
-        let approximate = probe
-            .call("computer.type", json!({"target":&subject,"text":"┌"}))
-            .await;
+        let (baseline, approximate) = after_fresh_target_read(
+            refresh_target_read(run, probe, &subject, "before row 8"),
+            async {
+                check_guard().await?;
+                let baseline = key_events(&x).await?;
+                let reply = probe
+                    .call("computer.type", json!({"target":&subject,"text":"┌"}))
+                    .await;
+                Ok((baseline, reply))
+            },
+        )
+        .await?;
         run.detail(format_args!("row 8 computer.type: {approximate}"))?;
         check_guard().await?;
         let posts = match key_events(&x).await {
@@ -1292,6 +1415,42 @@ mod linux {
     mod tests {
         use super::*;
         use cerebellum::cingulate_client::route::CingulateOpener;
+
+        #[tokio::test]
+        async fn typing_waits_for_a_successful_fresh_read() {
+            let fresh = Cell::new(false);
+            let typed = after_fresh_target_read(
+                async {
+                    fresh.set(true);
+                    Ok(())
+                },
+                async {
+                    assert!(fresh.get(), "typing started before the fresh read finished");
+                    Ok("typed")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(typed, "typed");
+
+            let typed_when_blocked = Cell::new(false);
+            let blocked = after_fresh_target_read(async { Err("read refused".into()) }, async {
+                typed_when_blocked.set(true);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(blocked.to_string(), "read refused");
+            assert!(!typed_when_blocked.get());
+        }
+
+        #[test]
+        fn focus_log_distinguishes_a_missing_state_word_from_a_clear_bit() {
+            let sampled = focus_states(Ok(vec![(1 << 11) | (1 << 12)]));
+            assert!(sampled.contains("active=Some(false)"));
+            assert!(sampled.contains("focusable=Some(true) focused=Some(true)"));
+            assert!(focus_states(Ok(Vec::new())).contains("focused=None"));
+        }
 
         #[tokio::test]
         async fn execution_reports_do_not_consume_the_scripted_grant() {
