@@ -3,14 +3,17 @@
 //! The caller owns window selection, pixel attribution, freshness, and the
 //! acquisition fence. This module never falls back to reading the root image.
 
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::{self, IoSlice, Read};
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection as _;
@@ -35,6 +38,7 @@ pub(crate) const SOCKET_DIRECTORY: &str = "/tmp/.X11-unix";
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
+const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
@@ -107,12 +111,118 @@ fn checked_grab_probe(
     result
 }
 
-struct BoundedStream(DefaultStream);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoLimit {
+    Deadline(Instant),
+    Tight,
+}
+
+thread_local! {
+    // One synchronous operation can touch more than one X connection (for
+    // example, a fronted image read uses separate seat and picture sockets).
+    static IO_LIMITS: RefCell<Vec<IoLimit>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Share one deadline across the X requests of a synchronous operation.
+pub fn operation_scope() -> IoScope {
+    bracket_scope(operation_deadline())
+}
+
+/// Copy the current bound when handing an X11 operation to another thread.
+pub fn operation_deadline() -> Instant {
+    current_deadline().unwrap_or_else(|| Instant::now() + OPERATION_LIMIT)
+}
+
+/// The current absolute X11 deadline, if one is active on this thread.
+pub fn current_deadline() -> Option<Instant> {
+    io_limits().0
+}
+
+/// Bound X requests by the time remaining before the existing deadline.
+pub fn bracket_scope(deadline: Instant) -> IoScope {
+    IoScope::enter(IoLimit::Deadline(deadline))
+}
+
+/// Keep X I/O at the short limit even when nested in a longer operation.
+pub fn tight_scope() -> IoScope {
+    IoScope::enter(IoLimit::Tight)
+}
+
+/// Keeps the X11 I/O limit in effect on the current thread until dropped.
+#[must_use]
+pub struct IoScope {
+    limit: IoLimit,
+    thread_bound: PhantomData<Rc<()>>,
+}
+
+impl IoScope {
+    fn enter(limit: IoLimit) -> Self {
+        IO_LIMITS.with_borrow_mut(|active| active.push(limit));
+        Self {
+            limit,
+            thread_bound: PhantomData,
+        }
+    }
+}
+
+impl Drop for IoScope {
+    fn drop(&mut self) {
+        IO_LIMITS.with_borrow_mut(|active| {
+            if let Some(index) = active.iter().rposition(|limit| *limit == self.limit) {
+                active.remove(index);
+            }
+        });
+    }
+}
+
+fn io_limits() -> (Option<Instant>, bool) {
+    IO_LIMITS.with_borrow(|active| {
+        let deadline = active
+            .iter()
+            .filter_map(|scope| match scope {
+                IoLimit::Deadline(deadline) => Some(*deadline),
+                IoLimit::Tight => None,
+            })
+            .min();
+        (deadline, active.contains(&IoLimit::Tight))
+    })
+}
+
+// GrabServer belongs to the wire, so callers on another thread must not
+// lengthen its I/O limit while the grab is armed.
+struct GrabScope<'a>(&'a AtomicUsize);
+
+impl Drop for GrabScope<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct BoundedStream(DefaultStream, AtomicUsize);
+
+fn check_deadline() -> io::Result<()> {
+    if io_limits().0.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn check_request_deadline() -> Result<(), Error> {
+    // x11rb allocates a sequence number before polling for writes. Refuse an
+    // already-expired input request before it can consume that number.
+    check_deadline().map_err(|_| Error::Connection)
+}
 
 impl Stream for BoundedStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
-        let deadline = started + IO_LIMIT;
+        let (deadline, tight) = io_limits();
+        let tight_end = started + IO_LIMIT;
+        let deadline = match deadline {
+            Some(end) if tight || self.1.load(Ordering::Acquire) != 0 => end.min(tight_end),
+            Some(end) => end,
+            None => tight_end,
+        };
         let mut fd = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: (if mode.readable() { libc::POLLIN } else { 0 })
@@ -121,13 +231,24 @@ impl Stream for BoundedStream {
         };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            // SAFETY: `fd` is a live, initialized one-member poll array. The
-            // stream owns its descriptor for at least the duration of poll.
-            let n = unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int) };
+            if left.is_zero() {
+                #[cfg(feature = "desk-probe")]
+                note_poll_failure(started, mode, io::ErrorKind::TimedOut);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Millisecond rounding can turn a positive remaining budget into
+            // a nonblocking poll and report a timeout before the deadline.
+            let timeout = libc::timespec {
+                tv_sec: left.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            // SAFETY: `fd` and `timeout` are live and initialized. The stream
+            // owns the descriptor, and a null pointer leaves the signal mask alone.
+            let n = unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) };
             if n > 0 {
                 return Ok(());
             }
-            if n == 0 || left.is_zero() {
+            if n == 0 {
                 #[cfg(feature = "desk-probe")]
                 note_poll_failure(started, mode, io::ErrorKind::TimedOut);
                 return Err(io::ErrorKind::TimedOut.into());
@@ -142,10 +263,12 @@ impl Stream for BoundedStream {
     }
 
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        check_deadline()?;
         self.0.read(buf, fds)
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        check_deadline()?;
         self.0.write(buf, fds)
     }
 
@@ -154,6 +277,7 @@ impl Stream for BoundedStream {
         buf: &[IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
+        check_deadline()?;
         self.0.write_vectored(buf, fds)
     }
 }
@@ -412,7 +536,7 @@ impl Connection {
             "Connection::open_wire",
             "X11 setup/authentication",
             RustConnection::connect_to_stream_with_auth_info(
-                BoundedStream(stream),
+                BoundedStream(stream, AtomicUsize::new(0)),
                 screen,
                 name,
                 cookie.unwrap_or_default(),
@@ -425,6 +549,7 @@ impl Connection {
     /// Use only the local socket and explicitly supplied session authority;
     /// never take DISPLAY or XAUTHORITY from cerebellum's own environment.
     pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
+        let _operation = operation_scope();
         let (wire, screen) = Self::open_wire(display, authority)?;
         let atom = |name: &[u8]| -> Result<u32, Error> {
             Ok(wire.intern_atom(false, name)?.reply()?.atom)
@@ -538,6 +663,12 @@ impl Connection {
         self.disconnected.load(Ordering::Acquire)
     }
 
+    fn grab_scope(&self) -> GrabScope<'_> {
+        let grabs = &self.wire.stream().1;
+        grabs.fetch_add(1, Ordering::AcqRel);
+        GrabScope(grabs)
+    }
+
     fn disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
         // SAFETY: this connection owns the live stream descriptor.
@@ -549,6 +680,8 @@ impl Connection {
         grab: impl FnOnce() -> Result<(), Error>,
         ungrab: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
+        check_request_deadline()?;
+        let _grab = self.grab_scope();
         checked_grab_probe(grab, ungrab, || self.disconnect())
     }
 
@@ -744,6 +877,7 @@ impl Connection {
     }
 
     pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
+        check_request_deadline()?;
         #[cfg(feature = "x11-test-support")]
         if !down {
             let hook = self.button_probe.lock().unwrap().before_release.take();
@@ -919,6 +1053,7 @@ impl Connection {
     }
 
     pub fn post_key(&self, code: u8, down: bool) -> Result<u64, Error> {
+        check_request_deadline()?;
         let kind = if down {
             xproto::KEY_PRESS_EVENT
         } else {

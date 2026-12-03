@@ -5,7 +5,7 @@ use x11rb::protocol::xproto::{self, ButtonPressEvent};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse as _;
 
-use super::{BoundedStream, Connection, Error};
+use super::{operation_scope, BoundedStream, Connection, Error};
 
 #[cfg(test)]
 #[path = "record_tests.rs"]
@@ -40,6 +40,7 @@ pub struct ButtonDelivery {
 
 impl Connection {
     pub fn button_recorder(&self) -> Result<ButtonRecorder, Error> {
+        let _operation = operation_scope();
         #[cfg(all(feature = "x11-test-support", debug_assertions))]
         if self.button_probe.lock().unwrap().omit_record {
             return Err(Error::Connection);
