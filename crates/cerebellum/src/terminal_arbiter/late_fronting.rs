@@ -363,6 +363,7 @@ mod windows_restore_tests {
             }),
         );
         assert_eq!(record["person_input_during_fronting"], true);
+        assert_eq!(record["restore"], "skipped_person");
     }
 
     #[test]
@@ -705,6 +706,9 @@ pub(super) fn start(
             match restore_input_refusal(adapter.hardware_input_snapshot(), since) {
                 Some(RestoreInputRefusal::Person) => {
                     input = true;
+                    restore = RestoreStatus::SkippedPerson {
+                        now_front: Some(target),
+                    };
                     true
                 }
                 Some(RestoreInputRefusal::Coverage) => {
