@@ -152,6 +152,27 @@ impl Peer {
 }
 
 #[test]
+fn expired_front_query_preserves_restore_request_sequence() {
+    for query in [Connection::active_window, Connection::input_focus] {
+        let (control_wire, mut peer) = wire();
+        let control = control(control_wire);
+        {
+            let _front = bracket_scope(std::time::Instant::now());
+            assert_eq!(query(&control), Err(Error::Connection));
+        }
+
+        let server = thread::spawn(move || {
+            peer.sync();
+            peer
+        });
+        let _restore = bracket_scope(std::time::Instant::now() + Duration::from_secs(1));
+        let reply = control.input_focus();
+        let _peer = server.join().unwrap();
+        assert_eq!(reply, Ok(None), "restore must receive the first wire reply");
+    }
+}
+
+#[test]
 fn deadline_operation_tolerates_a_stall_that_a_grab_does_not() {
     for grabbing in [false, true] {
         let (control_wire, mut peer) = wire();

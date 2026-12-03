@@ -1299,6 +1299,7 @@ impl Connection {
     }
 
     pub fn input_focus(&self) -> Result<Option<u32>, Error> {
+        check_request_deadline()?;
         let focus = self.wire.get_input_focus()?.reply()?.focus;
         Ok((focus > 1).then_some(focus))
     }
@@ -1466,6 +1467,7 @@ impl Connection {
     }
 
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
+        check_request_deadline()?;
         let p = self
             .wire
             .get_property(
@@ -1523,6 +1525,7 @@ impl Connection {
                 Err(Error::Unreadable)
             );
         }
+        check_request_deadline()?;
         let ids = wire_step!(
             "Connection::owner_pid",
             "XRes QueryClientIds",
@@ -1619,6 +1622,7 @@ impl Connection {
     }
 
     pub fn tree(&self, window: u32) -> Result<Tree, Error> {
+        check_request_deadline()?;
         let t = self.wire.query_tree(window)?.reply()?;
         if t.children.len() > MAX_PROPERTY_WINDOWS as usize {
             return Err(Error::Unreadable);

@@ -665,7 +665,6 @@ impl Restore {
         mut confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> (RestoreStatus, bool, bool) {
-        let _restore = x11::bracket_scope(self.restore_end);
         #[cfg(feature = "desk-probe")]
         let preparation = self
             .trace
@@ -756,7 +755,6 @@ impl Restore {
         #[cfg(feature = "desk-probe")]
         drop(preparation);
         let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
-        let _restack = x11::bracket_scope(end);
         if !permit() || {
             #[cfg(feature = "desk-probe")]
             let _request = self
@@ -767,6 +765,7 @@ impl Restore {
         } {
             return failed();
         }
+        let _restack = x11::bracket_scope(end);
         #[cfg(feature = "desk-probe")]
         let _confirmation = self.trace.as_ref().map(|trace| {
             trace.phase(
@@ -831,6 +830,8 @@ impl FrontingRestoreHost for Restore {
         confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> Option<RestoreOutcome> {
+        // The restore host runs on a separate thread from the input bracket.
+        let _restore = x11::bracket_scope(self.restore_end);
         let began = self.now_ms();
         let (restore, input, unavailable) = self.decision(confirmed, permit);
         let ended = self.now_ms();
