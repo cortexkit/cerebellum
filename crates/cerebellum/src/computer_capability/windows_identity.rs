@@ -183,6 +183,9 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
 
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     let identity = read(grant).ok()?;
+    if identity.session_writable {
+        return Some(identity.display_name);
+    }
     Some(match identity.principal {
         Principal::Signed {
             cn,
@@ -212,14 +215,33 @@ impl AppCode for RunningCode {
     }
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
-        Ok(self.identity()?.designated_requirement == requirement)
+        let live = read(&self.0)?;
+        Ok(!live.session_writable && app_identity(&live)?.designated_requirement == requirement)
+    }
+
+    fn process_approval(&self) -> Result<Option<ProcessGrant>, AppIdentityUnreadable> {
+        let live = read(&self.0)?;
+        Ok(live.session_writable.then(|| live.grant(self.0.pid)))
+    }
+
+    fn approved_process_alive(&self, expected: &ProcessGrant) -> bool {
+        use cerebellum_windows::{retain_image_process, ProcessStartTime};
+
+        // The admission already re-read the identity. At dispatch, check
+        // the live process generation without running WinTrust in the poller.
+        self.0 == *expected
+            && retain_image_process(expected.pid).is_ok_and(|process| {
+                process.process_wait_pending()
+                    && matches!(process.creation_time(), ProcessStartTime::Started(start)
+                    if expected.process_generation_evidence.parse::<u64>() == Ok(start))
+            })
     }
 }
 
 fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
     let mut requirement = identity.principal.to_string();
-    let ad_hoc = matches!(identity.principal, Principal::Unsigned { .. });
-    if ad_hoc {
+    let unsigned = matches!(identity.principal, Principal::Unsigned { .. });
+    if unsigned {
         // The canonical name contains the digest, but only this exact path
         // has the person's approval. Paths are not part of durable grants.
         let path = identity
@@ -234,7 +256,7 @@ fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnrea
     Ok(AppIdentity {
         team_id: None,
         designated_requirement: requirement,
-        ad_hoc,
+        ad_hoc: unsigned || identity.session_writable,
         apple_anchored: false,
     })
 }
@@ -259,6 +281,7 @@ mod tests {
                 original_filename: Some(original.into()),
                 display_name: display.into(),
                 generation: 100 + u64::from(pid),
+                session_writable: false,
             },
         }
     }
@@ -392,7 +415,10 @@ mod tests {
         let update = fixture(2, 1, "first.exe", "New First").identity;
         let different_root = fixture(3, 2, "first.exe", "First").identity;
         let different_program = fixture(4, 1, "other.exe", "First").identity;
-        assert_eq!(app_identity(&initial), app_identity(&update));
+        let signed = app_identity(&initial).unwrap();
+        assert_eq!(signed.designated_requirement, initial.principal.to_string());
+        assert!(!signed.ad_hoc);
+        assert_eq!(app_identity(&update).unwrap(), signed);
         assert_ne!(app_identity(&initial), app_identity(&different_root));
         assert_ne!(app_identity(&initial), app_identity(&different_program));
         let mut unsigned = initial;

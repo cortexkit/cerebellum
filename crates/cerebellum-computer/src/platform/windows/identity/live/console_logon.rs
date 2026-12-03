@@ -76,13 +76,15 @@ impl ConsoleLogon {
         Ok(logon)
     }
 
-    pub(super) fn require_executable_namespace(
+    pub(super) fn executable_namespace_writable(
         &self,
         namespace: &ImageNamespace<'_>,
-    ) -> Result<(), IdentityError> {
-        require_signer_namespace(
+        allow_writable: bool,
+    ) -> Result<bool, IdentityError> {
+        signer_namespace_writable(
             &read_fact(namespace.volume())?,
             self.namespace_reading(namespace.executable_namespace_access(&self.token)),
+            allow_writable,
         )
     }
 
@@ -90,10 +92,12 @@ impl ConsoleLogon {
         &self,
         namespace: &ImageNamespace<'_>,
     ) -> Result<(), IdentityError> {
-        require_signer_namespace(
+        signer_namespace_writable(
             &read_fact(namespace.volume())?,
             self.namespace_reading(namespace.catalog_namespace_access(&self.token)),
+            false,
         )
+        .map(|_| ())
     }
 
     fn namespace_reading(&self, access: NamespaceAccessFacts) -> NamespaceWritability {
@@ -143,15 +147,17 @@ impl ConsoleLogon {
     }
 }
 
-fn require_signer_namespace(
+fn signer_namespace_writable(
     volume: &ImageVolume,
     writability: NamespaceWritability,
-) -> Result<(), IdentityError> {
+    allow_writable: bool,
+) -> Result<bool, IdentityError> {
     if !volume.fixed_local || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS") {
         return Err(IdentityError::ReadingUnavailable);
     }
     match writability {
-        NamespaceWritability::NotWritable => Ok(()),
+        NamespaceWritability::NotWritable => Ok(false),
+        NamespaceWritability::Writable if allow_writable => Ok(true),
         NamespaceWritability::Writable => Err(IdentityError::SessionWritable),
         NamespaceWritability::Unknown => Err(IdentityError::ReadingUnavailable),
     }

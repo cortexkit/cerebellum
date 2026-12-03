@@ -335,22 +335,51 @@ fn windows_signer_namespace_requires_local_fixed_filesystem_and_denied_ancestor_
         fixed_local: true,
         filesystem: "NTFS".into(),
     };
-    assert!(require_signer_namespace(&volume, NotWritable).is_ok());
     assert!(matches!(
-        require_signer_namespace(&volume, Writable),
+        signer_namespace_writable(&volume, NotWritable, false),
+        Ok(false)
+    ));
+    assert!(matches!(
+        signer_namespace_writable(&volume, Writable, false),
         Err(IdentityError::SessionWritable)
     ));
     assert!(matches!(
-        require_signer_namespace(&volume, Unknown),
+        signer_namespace_writable(&volume, Unknown, false),
         Err(IdentityError::ReadingUnavailable)
     ));
     volume.fixed_local = false;
-    assert!(require_signer_namespace(&volume, NotWritable).is_err());
+    assert!(signer_namespace_writable(&volume, NotWritable, false).is_err());
     volume.fixed_local = true;
     volume.filesystem = "FAT32".into();
-    assert!(require_signer_namespace(&volume, NotWritable).is_err());
+    assert!(signer_namespace_writable(&volume, NotWritable, false).is_err());
     volume.filesystem = "ReFS".into();
-    assert!(require_signer_namespace(&volume, NotWritable).is_ok());
+    assert!(matches!(
+        signer_namespace_writable(&volume, NotWritable, false),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn windows_writable_executable_classification_does_not_accept_unknown_or_remote_paths() {
+    use NamespaceWritability::{NotWritable, Unknown, Writable};
+    let mut volume = ImageVolume {
+        fixed_local: true,
+        filesystem: "NTFS".into(),
+    };
+    assert!(matches!(
+        signer_namespace_writable(&volume, Writable, true),
+        Ok(true)
+    ));
+    assert!(matches!(
+        signer_namespace_writable(&volume, NotWritable, true),
+        Ok(false)
+    ));
+    assert!(matches!(
+        signer_namespace_writable(&volume, Unknown, true),
+        Err(IdentityError::ReadingUnavailable)
+    ));
+    volume.fixed_local = false;
+    assert!(signer_namespace_writable(&volume, Writable, true).is_err());
 }
 
 #[test]
@@ -442,7 +471,9 @@ fn windows_console_logon_measures_the_native_runner_subject() {
     let system = cerebellum_windows::windows_system_directory().unwrap();
     let image = lock_image_file(&system.join("cmd.exe")).unwrap();
     let namespace = image.device_namespace().unwrap();
-    proof.require_executable_namespace(&namespace).unwrap();
+    assert!(!proof
+        .executable_namespace_writable(&namespace, false)
+        .unwrap());
     proof.recheck().unwrap();
     println!("console-logon: runner's unelevated logon and system Explorer proved");
 }

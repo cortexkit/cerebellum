@@ -178,6 +178,7 @@ mod tests {
             original_filename: None,
             display_name: "Fixture".into(),
             generation: 10,
+            session_writable: false,
         };
         let principal = live.principal.to_string();
         let blocked = |app: &LiveIdentity| app.image_name == "Alfonso.exe";

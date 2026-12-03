@@ -6,12 +6,16 @@
 use std::sync::{Arc, Mutex};
 
 use crate::agent_grants::GrantUse;
+#[cfg(any(windows, test))]
+use crate::computer_grants::process_approval::ProcessApprovalUse;
 use crate::CancelHandle;
 
 #[derive(Default)]
 pub(crate) struct CallGrants {
     active: std::sync::atomic::AtomicBool,
     rows: Mutex<Vec<GrantUse>>,
+    #[cfg(any(windows, test))]
+    processes: Mutex<Vec<ProcessApprovalUse>>,
     changed: tokio::sync::Notify,
 }
 
@@ -30,6 +34,13 @@ impl CallGrants {
                 .any(|row| row.row().id == id)
     }
     pub(crate) fn is_live(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            let processes = self.processes.lock().unwrap().clone();
+            if !processes.iter().all(ProcessApprovalUse::is_live) {
+                return false;
+            }
+        }
         let rows = self.rows.lock().unwrap().clone();
         rows.iter().all(GrantUse::is_live)
     }
@@ -40,10 +51,22 @@ impl CallGrants {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let rows = self.rows.lock().unwrap().clone();
+            #[cfg(any(windows, test))]
+            let processes = self.processes.lock().unwrap().clone();
             let checks = async {
                 let mut waiting = tokio::task::JoinSet::new();
                 for row in rows {
                     waiting.spawn(async move { row.invalidated().await });
+                }
+                #[cfg(any(windows, test))]
+                for process in processes {
+                    waiting.spawn(async move {
+                        // Process exit is also checked synchronously at each
+                        // commit; poll here so a waiting call is cancelled.
+                        while process.is_live() {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    });
                 }
                 if waiting.is_empty() {
                     std::future::pending::<()>().await;
@@ -57,6 +80,17 @@ impl CallGrants {
             }
         }
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn track_process(process: &ProcessApprovalUse) {
+    let _ = CALL_GRANTS.try_with(|grants| {
+        grants.processes.lock().unwrap().push(process.clone());
+        grants.changed.notify_waiters();
+        if let Some(terminal) = crate::TerminalArbiter::current() {
+            terminal.gate.bind_grants(Arc::clone(grants));
+        }
+    });
 }
 
 pub(crate) fn track(row: &GrantUse) {

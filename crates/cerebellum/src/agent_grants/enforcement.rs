@@ -81,6 +81,9 @@ impl GrantDemand {
             Self::App { bundle, code } => {
                 row.browser_target.is_none()
                     && match &row.subject {
+                        #[cfg(any(windows, test))]
+                        GrantSubject::WholeComputer => matches!(code.process_approval(), Ok(None)),
+                        #[cfg(not(any(windows, test)))]
                         GrantSubject::WholeComputer => true,
                         GrantSubject::App(granted) => {
                             granted == bundle
