@@ -10,7 +10,7 @@ const DEFUNCT: usize = 6;
 const EDITABLE: usize = 7;
 const EXPANDABLE: usize = 9;
 const EXPANDED: usize = 10;
-pub(super) const FOCUSED: usize = 12;
+pub(super) const FOCUSED: usize = atspi::STATE_FOCUSED;
 const SENSITIVE: usize = 24;
 const SELECTED: usize = 23;
 const SHOWING: usize = 25;
@@ -157,6 +157,25 @@ fn floor_error(error: Error) -> &'static str {
 }
 
 pub(super) async fn focused(open: &Open) -> Result<Object, Error> {
+    #[cfg(feature = "desk-probe")]
+    let collection =
+        cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI Collection.GetMatches");
+    let matches = open.live.bus.focused_matches(&open.root).await;
+    #[cfg(feature = "desk-probe")]
+    drop(collection);
+    if let Ok(matches) = matches {
+        let [Some(focused)] = matches.as_slice() else {
+            return Err(Error::Unreadable);
+        };
+        return (focused.peer == open.root.peer && *focused != open.root)
+            .then(|| focused.clone())
+            .ok_or(Error::Unreadable);
+    }
+    // GTK 4 and Qt can lack Collection on the application root. The full
+    // tree walk still must prove exactly one match within the same deadline.
+    #[cfg(feature = "desk-probe")]
+    let _fallback =
+        cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI focus tree walk fallback");
     let bus = &open.live.bus;
     let bounds = ReadBounds::default();
     let mut pending = vec![(Some(open.root.clone()), 0)];

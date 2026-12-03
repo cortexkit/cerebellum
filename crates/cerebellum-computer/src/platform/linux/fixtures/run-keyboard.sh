@@ -33,6 +33,8 @@ tests=(
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_active_typing_still_confirms_a_text_change
+    native_x11_releases_the_key_without_rereading_accessibility
+    native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_on_error
     native_x11_exact_focus_refuses_two_focused_accessibles
     native_x11_exact_focus_refuses_sibling_before_accessibility_read
     native_x11_exact_focus_refuses_a_move_while_reading_accessibility

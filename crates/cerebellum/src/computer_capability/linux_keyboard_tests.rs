@@ -259,6 +259,13 @@ impl KeyboardRig {
     }
 
     async fn start_with(checkpoint: Option<Arc<TestKeyboardCheckpoint>>) -> Self {
+        Self::start_fixture(checkpoint, false).await
+    }
+
+    async fn start_fixture(
+        checkpoint: Option<Arc<TestKeyboardCheckpoint>>,
+        collection: bool,
+    ) -> Self {
         let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
         let authority = std::env::var("XAUTHORITY").unwrap();
         let desk = Arc::new(Desk::open(&display));
@@ -266,7 +273,9 @@ impl KeyboardRig {
             x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
         let devices = listener.begin_input_observation().unwrap();
         let bus = TestAtspiBus::start().await;
-        let app = bus.app("Keyboard Fixture").await;
+        let app = bus
+            .app_with_focus_collection("Keyboard Fixture", collection)
+            .await;
         let environment = Environment::from([
             ("DISPLAY".into(), display),
             ("XAUTHORITY".into(), authority),
@@ -464,31 +473,105 @@ async fn native_x11_background_field_receives_keys_only_after_activation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
-    let rig = KeyboardRig::start().await;
-    let trace = cerebellum_linux::desk_trace::Trace::default();
-    let reply = trace
-        .scope("computer.type", rig.dispatch_active())
-        .await
-        .unwrap();
-    assert_eq!(reply.delivery_posts_returned, 2);
-    let (omitted, events) = trace.drain();
-    assert_eq!(omitted, 0);
-    let rendered = events
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    for wanted in [
-        "trace computer.type",
-        "preflight through keymap",
-        "AT-SPI focus with both X input-focus checks",
-        "XTEST key press request",
-        "XTEST key release request",
-        "confirm XTEST echo",
-        "query all-device key release confirmation",
-    ] {
-        assert!(rendered.contains(wanted), "missing {wanted:?}:\n{rendered}");
+    for collection in [false, true] {
+        let rig = KeyboardRig::start_fixture(None, collection).await;
+        let trace = cerebellum_linux::desk_trace::Trace::default();
+        let reply = trace
+            .scope("computer.type", rig.dispatch_active())
+            .await
+            .unwrap();
+        assert_eq!(reply.delivery_posts_returned, 2);
+        let (omitted, events) = trace.drain();
+        assert_eq!(omitted, 0);
+        let rendered = events
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for wanted in [
+            "trace computer.type",
+            "preflight through keymap",
+            "AT-SPI focus with both X input-focus checks",
+            "AT-SPI Collection.GetMatches",
+            "XTEST key press request",
+            "XTEST key release request",
+            "confirm XTEST echo",
+            "query all-device key release confirmation",
+        ] {
+            assert!(rendered.contains(wanted), "missing {wanted:?}:\n{rendered}");
+        }
+        assert_eq!(
+            rendered.contains("AT-SPI focus tree walk fallback"),
+            !collection
+        );
+        println!("fixture Collection={collection}:\n{rendered}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_releases_the_key_without_rereading_accessibility() {
+    let rig = KeyboardRig::start().await;
+    let pressed = Arc::new(AtomicBool::new(false));
+    let (_, seat) = rig.live_seat().await;
+    let mark_pressed = pressed.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        mark_pressed.store(true, AtomicOrdering::SeqCst);
+    });
+    let late_reads = Arc::new(AtomicUsize::new(0));
+    let reads = late_reads.clone();
+    let was_pressed = pressed.clone();
+    rig.focus_reading(move || {
+        if was_pressed.load(AtomicOrdering::SeqCst) {
+            reads.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        KeyboardFocus::Entry
+    });
+    let dispatch = rig.dispatch_active().await.unwrap();
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(dispatch.delivery_posts_returned, 2);
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+    assert!(pressed.load(AtomicOrdering::SeqCst));
+    assert_eq!(late_reads.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_on_error() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    for (mode, reason) in [
+        (KeyboardFocus::None, "focus_unreadable"),
+        (KeyboardFocus::Both, "focus_unreadable"),
+        (KeyboardFocus::Password, "secure_field_focused"),
+    ] {
+        reads.store(0, AtomicOrdering::SeqCst);
+        let focus_reads = reads.clone();
+        rig.focus_reading(move || {
+            focus_reads.fetch_add(1, AtomicOrdering::SeqCst);
+            mode
+        });
+        assert_active_keyboard_refusal(&rig, reason).await;
+        assert_eq!(
+            reads.load(AtomicOrdering::SeqCst),
+            1,
+            "no tree walk after a valid Collection reply"
+        );
+    }
+    rig.app
+        .effects
+        .collection_fails
+        .store(true, AtomicOrdering::SeqCst);
+    rig.focus_reading(|| KeyboardFocus::Entry);
+    let dispatch = rig.dispatch_active().await.unwrap();
+    assert_eq!(dispatch.delivery_posts_returned, 2);
+    assert_eq!(
+        rig.app
+            .effects
+            .collection_calls
+            .load(AtomicOrdering::SeqCst),
+        4
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -963,7 +1046,6 @@ async fn second_conversation_call(planes: &crate::Planes, action: &str, args: Va
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a private Xvfb display and the separate fixture process"]
 async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
-    use std::sync::atomic::AtomicUsize;
     let first_down = Arc::new(tokio::sync::Notify::new());
     let second_at_seat = Arc::new(tokio::sync::Notify::new());
     let second_pid = Arc::new(AtomicU32::new(0));
@@ -975,6 +1057,8 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
         let second_at_seat = second_at_seat.clone();
         let second_pid = second_pid.clone();
         move |pid, at| {
+            // Pause before the letter press while Shift is already held.
+            // Releases no longer stop at the focus-read checkpoint.
             if pid == std::process::id()
                 && at == KeyboardCheckpoint::BeforeKey
                 && first_key.fetch_add(1, AtomicOrdering::Relaxed) == 1
@@ -1010,12 +1094,13 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     let seen = second_conversation_call(&rig.wire, "read_state", json!({"target":PEER_NAME})).await;
     assert!(state_text(&seen).contains("button Apply"));
     assert_eq!(rig.desk.active(), Some(rig.desk.target));
-    let (a, b, c) = (
+    let (shift, a, b, c) = (
+        rig.code(0xffe1),
         rig.code(b'a'.into()),
         rig.code(b'b'.into()),
         rig.code(b'c'.into()),
     );
-    let first = rig.type_text("ab");
+    let first = rig.type_text("Ab");
     let second = async {
         tokio::time::timeout(Duration::from_secs(4), first_down.notified())
             .await
@@ -1030,7 +1115,7 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
             rig.desk.requests().is_empty(),
             "the background request must wait before fronting"
         );
-        assert_eq!(rig.xtest_keys(), [(u32::from(a), true)]);
+        assert_eq!(rig.xtest_keys(), [(u32::from(shift), true)]);
         resume.send(()).unwrap();
     };
     let (first, second, ()) = tokio::join!(first, second, coordinate);
@@ -1041,7 +1126,9 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     assert_eq!(
         rig.xtest_keys(),
         [
+            (a.into(), true),
             (a.into(), false),
+            (shift.into(), false),
             (b.into(), true),
             (b.into(), false),
             (c.into(), true),
@@ -1051,8 +1138,10 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     assert_eq!(
         rig.desk.key_events(),
         [
-            (rig.desk.target, a, true, 0),
-            (rig.desk.target, a, false, 0),
+            (rig.desk.target, shift, true, 0),
+            (rig.desk.target, a, true, 1),
+            (rig.desk.target, a, false, 1),
+            (rig.desk.target, shift, false, 1),
             (rig.desk.target, b, true, 0),
             (rig.desk.target, b, false, 0)
         ]

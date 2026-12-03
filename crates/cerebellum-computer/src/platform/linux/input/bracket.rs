@@ -175,41 +175,41 @@ fn run_posts(
                 }
             }
             for &step in unit {
-                check()?;
-                #[cfg(feature = "desk-probe")]
-                let reading = cerebellum_linux::desk_trace::phase(
-                    "keyboard",
-                    "AT-SPI focus with both X input-focus checks",
-                );
-                let focus = (typing.floor)(target, deadline);
-                #[cfg(feature = "desk-probe")]
-                drop(reading);
-                // If the focus read spent the remaining fronting time,
-                // report the timeout rather than the focus refusal.
-                check()?;
-                focus?;
-                #[cfg(feature = "desk-probe")]
-                let checks = cerebellum_linux::desk_trace::phase(
-                    "keyboard",
-                    "per-post window, keymap and seat checks",
-                );
-                target.check()?;
-                typing
-                    .plan
-                    .check(target.seat, step, report.posts_returned != 0)?;
-                if !target.active()? {
-                    return Err(FOCUS);
-                }
-                check()?;
-                if cutoff.is_some_and(|gate| !gate.begin_post(step.down)) {
-                    return Err("fronting_bound_exceeded");
-                }
-                #[cfg(feature = "desk-probe")]
-                drop(checks);
-                report.generation_verifications += 1;
                 if step.down {
+                    check()?;
+                    #[cfg(feature = "desk-probe")]
+                    let reading = cerebellum_linux::desk_trace::phase(
+                        "keyboard",
+                        "AT-SPI focus with both X input-focus checks",
+                    );
+                    let focus = (typing.floor)(target, deadline);
+                    #[cfg(feature = "desk-probe")]
+                    drop(reading);
+                    // Report a timeout if the focus read used up the time
+                    // allowed for posting, even when the read also refused.
+                    check()?;
+                    focus?;
+                    #[cfg(feature = "desk-probe")]
+                    let _checks = cerebellum_linux::desk_trace::phase(
+                        "keyboard",
+                        "per-press window, keymap and seat checks",
+                    );
+                    target.check()?;
+                    typing
+                        .plan
+                        .check(target.seat, step, report.posts_returned != 0)?;
+                    if !target.active()? {
+                        return Err(FOCUS);
+                    }
+                    check()?;
+                    if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
+                        return Err("fronting_bound_exceeded");
+                    }
+                    report.generation_verifications += 1;
                     held.keys.push(step.code);
                 }
+                // A planned release only undoes a press already posted by
+                // this unit. It must not wait for focus, permission or time.
                 let observed = typing
                     .plan
                     .post(target.seat, step, &mut pivot)
@@ -241,6 +241,9 @@ fn run_posts(
                     "check seat sample after confirmed post",
                 );
                 typing.plan.sample.unchanged(target.seat.sample()?)?;
+                if !step.down {
+                    check()?;
+                }
             }
             report.units_posted += 1;
             report.slowest_unit_ms = report

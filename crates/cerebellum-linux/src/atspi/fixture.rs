@@ -96,7 +96,12 @@ impl TestAtspiBus {
     }
 
     pub async fn app(&self, name: &str) -> TestAtspiApp {
-        let (connection, effects) = connect_application(&self.selected.address, name).await;
+        self.app_with_focus_collection(name, false).await
+    }
+
+    pub async fn app_with_focus_collection(&self, name: &str, collection: bool) -> TestAtspiApp {
+        let (connection, effects) =
+            connect_with_collection(&self.selected.address, name, collection).await;
         let own = connection.unique_name().unwrap().as_str().to_owned();
         self.register_peer(&own);
         TestAtspiApp {
@@ -118,6 +123,14 @@ impl TestAtspiBus {
 /// Builds the same application tree in a second fixture process; its real
 /// D-Bus UID/PID still comes from the private bus daemon.
 pub async fn connect_application(address: &str, name: &str) -> (Connection, Arc<Effects>) {
+    connect_with_collection(address, name, false).await
+}
+
+async fn connect_with_collection(
+    address: &str,
+    name: &str,
+    collection: bool,
+) -> (Connection, Arc<Effects>) {
     let effects = Arc::new(Effects::default());
     let mut builder = Builder::address(address);
     for node in [
@@ -170,6 +183,9 @@ pub async fn connect_application(address: &str, name: &str) -> (Connection, Arc<
             builder = builder.serve_at(path, Action(effects.clone()));
         }
     }
+    if collection {
+        builder = builder.serve_at(ROOT, Collection(effects.clone()));
+    }
     let connection = builder.build().await.unwrap();
     (connection, effects)
 }
@@ -214,6 +230,65 @@ pub struct Effects {
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
+    pub collection_calls: AtomicUsize,
+    pub collection_fails: AtomicBool,
+}
+
+impl Effects {
+    fn focus(&self) -> KeyboardFocus {
+        self.keyboard_focus
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(KeyboardFocus::Entry, |read| read())
+    }
+}
+
+struct Collection(Arc<Effects>);
+
+#[zbus::interface(name = "org.a11y.atspi.Collection")]
+impl Collection {
+    fn get_matches(
+        &self,
+        rule: CollectionRule,
+        sortby: u32,
+        count: i32,
+        traverse: bool,
+    ) -> fdo::Result<Vec<WireObject>> {
+        self.0.collection_calls.fetch_add(1, Ordering::SeqCst);
+        let expected = (
+            vec![4096, 0],
+            1,
+            Attributes::new(),
+            1,
+            vec![0; 4],
+            1,
+            Vec::new(),
+            1,
+            false,
+        );
+        if (rule, sortby, count, traverse) != (expected, 1, 2, true) {
+            return Err(fdo::Error::InvalidArgs(
+                "expected a bounded recursive FOCUSED match".into(),
+            ));
+        }
+        if self.0.collection_fails.load(Ordering::SeqCst) {
+            return Err(fdo::Error::Failed("fixture Collection failure".into()));
+        }
+        let matching = match self.0.focus() {
+            KeyboardFocus::None => &[][..],
+            KeyboardFocus::Entry | KeyboardFocus::Slow => &[ENTRY],
+            KeyboardFocus::Password => &[PASSWORD],
+            KeyboardFocus::Both => &[ENTRY, PASSWORD],
+            KeyboardFocus::Unreadable => {
+                return Err(fdo::Error::Failed("fixture focus is unreadable".into()))
+            }
+        };
+        Ok(matching
+            .iter()
+            .map(|matched| (String::new(), path(matched)))
+            .collect())
+    }
 }
 
 struct Component(&'static str, Arc<Effects>);
@@ -394,13 +469,7 @@ impl Accessible {
         ) {
             state |= 1 << 7;
         }
-        let reading = self
-            .effects
-            .keyboard_focus
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(KeyboardFocus::Entry, |read| read());
+        let reading = self.effects.focus();
         if self.node.path == ENTRY && reading == KeyboardFocus::Unreadable {
             return Err(fdo::Error::Failed("fixture focus is unreadable".into()));
         }

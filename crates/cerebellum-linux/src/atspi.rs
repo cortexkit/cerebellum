@@ -29,6 +29,7 @@ use crate::session::AccessibilityBus;
 const DBUS: &str = "org.freedesktop.DBus";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const COLLECTION: &str = "org.a11y.atspi.Collection";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -36,6 +37,18 @@ pub const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
 pub type Attributes = HashMap<String, String>;
 type WireObject = (String, OwnedObjectPath);
+type CollectionRule = (
+    Vec<i32>,
+    i32,
+    Attributes,
+    i32,
+    Vec<i32>,
+    i32,
+    Vec<String>,
+    i32,
+    bool,
+);
+pub const STATE_FOCUSED: usize = 12;
 
 #[cfg(feature = "atspi-test-support")]
 pub mod fixture;
@@ -493,6 +506,37 @@ impl Bus {
 
     pub async fn state(&self, object: &Object) -> Result<Vec<u32>, Error> {
         self.object(object, ACCESSIBLE, "GetState", &()).await
+    }
+
+    /// Ask for up to two matches so callers can distinguish sole focus from ambiguity.
+    pub async fn focused_matches(&self, root: &Object) -> Result<Vec<Option<Object>>, Error> {
+        const MATCH_ALL: i32 = 1;
+        const SORT_CANONICAL: u32 = 1;
+        // The masks are AT-SPI state and role bitsets; empty MATCH_ALL masks
+        // and lists leave roles, attributes and interfaces unrestricted.
+        let rule: CollectionRule = (
+            vec![1 << STATE_FOCUSED, 0],
+            MATCH_ALL,
+            Attributes::new(),
+            MATCH_ALL,
+            vec![0; 4],
+            MATCH_ALL,
+            Vec::new(),
+            MATCH_ALL,
+            false,
+        );
+        let references: Vec<WireObject> = self
+            .object(
+                root,
+                COLLECTION,
+                "GetMatches",
+                &(rule, SORT_CANONICAL, 2_i32, true),
+            )
+            .await?;
+        Ok(references
+            .into_iter()
+            .map(|object| Object::from_wire(object, &root.peer))
+            .collect())
     }
 
     pub async fn interfaces(&self, object: &Object) -> Result<Vec<String>, Error> {
