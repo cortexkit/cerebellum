@@ -242,6 +242,147 @@ fn windows_capture_restarts_and_retries_a_failed_disposable_delete_at_the_same_r
         .unwrap();
 }
 
+struct CaptureRecoveryCut {
+    home: cortexkit_test_support::ScratchDir,
+    root: PathBuf,
+    profile: PathBuf,
+    registry: PathBuf,
+    sequence: u64,
+}
+
+impl CaptureRecoveryCut {
+    fn stage() -> Self {
+        let home = cortexkit_test_support::ScratchDir::new("capture-recovery-cut");
+        let root = home.join("capture");
+        capture::prepare_root_for_test(&root).unwrap();
+        let config = Planes::short_test_browser_config();
+        let state = Arc::new(LaunchState::durable(&home, &config, Some(&root)).unwrap());
+        let (cleanup, sequence) = stage_finished_process(
+            &state,
+            capture::open_lifecycle(&root).unwrap(),
+            &accepted("capture-project"),
+            "capture-a1",
+        );
+        let profile = cleanup.profile.directory.clone();
+        drop(cleanup);
+        Self {
+            home,
+            registry: root.join(".ck-browser-profile-registry-v1.json"),
+            root,
+            profile,
+            sequence,
+        }
+    }
+
+    fn restart(&self) -> LaunchState {
+        LaunchState::durable(
+            &self.home,
+            &Planes::short_test_browser_config(),
+            Some(&self.root),
+        )
+        .unwrap()
+    }
+
+    fn assert_pending(&self, state: &LaunchState, registry_before: &[u8]) {
+        assert_eq!(state.pending.len(), 1, "capture must stay pending");
+        assert_eq!(state.pending[0].launch_attempt_id, "capture-a1");
+        assert_eq!(fs::read(&self.registry).unwrap(), registry_before);
+        state
+            .with_journal(|journal| {
+                assert_eq!(
+                    journal.read_attempt(self.sequence).unwrap().lifecycle,
+                    LifecycleState::Dispatched
+                );
+            })
+            .unwrap();
+    }
+
+    fn assert_directory_absent(&self) {
+        assert_eq!(
+            fs::symlink_metadata(&self.profile).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    fn assert_recovered(&self) {
+        let state = self.restart();
+        assert!(
+            state.pending.is_empty(),
+            "capture remained pending after the directory was removed"
+        );
+        self.assert_directory_absent();
+        let registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.registry).unwrap()).unwrap();
+        assert!(registry["records"].as_object().unwrap().is_empty());
+        state
+            .with_journal(|journal| {
+                let record = journal.read_attempt(self.sequence).unwrap();
+                assert_eq!(record.lifecycle, LifecycleState::Finalized);
+                assert!(record.recovery_supplied_terminal);
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn windows_capture_recovery_cut_retries_a_failed_registry_write_after_directory_removal() {
+    let cut = CaptureRecoveryCut::stage();
+    let registry_before = fs::read(&cut.registry).unwrap();
+    let blocked = block_deletion(&cut.registry);
+    let state = cut.restart();
+    cut.assert_directory_absent();
+    cut.assert_pending(&state, &registry_before);
+    drop(state);
+    drop(blocked);
+
+    cut.assert_recovered();
+}
+
+#[test]
+fn windows_capture_recovery_cut_restarts_after_directory_removal_before_registry_write() {
+    let cut = CaptureRecoveryCut::stage();
+    let registry_before = fs::read(&cut.registry).unwrap();
+    // Simulate stopping after deleting the directory, before the registry write.
+    fs::remove_dir_all(&cut.profile).unwrap();
+    assert_eq!(fs::read(&cut.registry).unwrap(), registry_before);
+
+    cut.assert_recovered();
+}
+
+#[test]
+fn windows_capture_recovery_cut_leaves_an_inaccessible_directory_pending() {
+    let cut = CaptureRecoveryCut::stage();
+    let registry_before = fs::read(&cut.registry).unwrap();
+    let witness = cut.profile.join("witness");
+    fs::write(&witness, b"original").unwrap();
+    let blocked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS opens the directory itself.
+        .open(&cut.profile)
+        .unwrap();
+    let state = cut.restart();
+    cut.assert_pending(&state, &registry_before);
+    drop(blocked);
+    assert_eq!(fs::read(witness).unwrap(), b"original");
+}
+
+#[test]
+fn windows_capture_recovery_cut_leaves_a_substituted_directory_pending() {
+    let cut = CaptureRecoveryCut::stage();
+    let registry_before = fs::read(&cut.registry).unwrap();
+    let parked = cut.root.join("parked");
+    fs::rename(&cut.profile, &parked).unwrap();
+    fs::create_dir(&cut.profile).unwrap();
+    let witness = cut.profile.join("witness");
+    fs::write(&witness, b"replacement").unwrap();
+
+    let state = cut.restart();
+    cut.assert_pending(&state, &registry_before);
+    assert_eq!(fs::read(witness).unwrap(), b"replacement");
+    assert!(parked.is_dir());
+}
+
 #[test]
 fn windows_durable_profile_refuses_second_holder_after_failed_terminal_write() {
     let home = cortexkit_test_support::ScratchDir::new("terminal-write-retry");

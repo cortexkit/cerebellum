@@ -39,6 +39,28 @@ fn require_matching_path(requested: &str, observed: &str) -> Result<(), OpenErro
 }
 
 #[test]
+fn windows_profile_inspection_reports_only_a_missing_leaf_as_absent() {
+    let scratch = Scratch::new();
+    let root = open_root(&scratch.0, false).unwrap();
+    let target = Path::new("profiles/profile");
+    assert!(root.inspect_profile_if_present(target).is_err());
+
+    let parent = scratch.0.join("profiles");
+    fs::create_dir(&parent).unwrap();
+    assert!(root.inspect_profile_if_present(target).unwrap().is_none());
+
+    let leaf = scratch.0.join(target);
+    symlink_dir(parent.join("absent"), &leaf).unwrap();
+    assert!(matches!(
+        root.inspect_profile_if_present(target),
+        Err(OpenError::ReparsePoint)
+    ));
+    fs::remove_dir(&leaf).unwrap();
+    fs::create_dir(&leaf).unwrap();
+    assert!(root.inspect_profile_if_present(target).unwrap().is_some());
+}
+
+#[test]
 fn windows_bounded_reader_never_follows_file_or_directory_links() {
     let scratch = Scratch::new();
     let root = scratch.0.canonicalize().unwrap();

@@ -22,8 +22,8 @@ use windows_sys::Wdk::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, RtlNtStatusToDosError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
-        OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+        LocalFree, RtlNtStatusToDosError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
+        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
     },
     Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
     Security::{
@@ -288,6 +288,14 @@ impl HeldRoot {
         self.profile(relative, false, WALK_ACCESS, || {})
     }
 
+    /// Read the directory or report a missing entry under a successfully opened parent.
+    pub fn inspect_profile_if_present(
+        &self,
+        relative: &Path,
+    ) -> Result<Option<HeldProfile>, OpenError> {
+        self.profile_entry(relative, false, WALK_ACCESS, || {})
+    }
+
     pub fn create_profile(&self, relative: &Path) -> Result<HeldProfile, OpenError> {
         self.profile(relative, true, HELD_ACCESS, || {})
     }
@@ -299,6 +307,17 @@ impl HeldRoot {
         access: u32,
         after_open: impl FnOnce(),
     ) -> Result<HeldProfile, OpenError> {
+        self.profile_entry(relative, create, access, after_open)?
+            .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32).into())
+    }
+
+    fn profile_entry(
+        &self,
+        relative: &Path,
+        create: bool,
+        access: u32,
+        after_open: impl FnOnce(),
+    ) -> Result<Option<HeldProfile>, OpenError> {
         let mut requested = self.path.clone();
         for component in relative.components() {
             let Component::Normal(name) = component else {
@@ -313,7 +332,7 @@ impl HeldRoot {
         let file = if create {
             create_dir(parent, name, access)?
         } else {
-            open_relative(
+            match open_relative(
                 parent,
                 name,
                 access,
@@ -321,7 +340,12 @@ impl HeldRoot {
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
                 None,
-            )?
+            ) {
+                Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                    return Ok(None);
+                }
+                result => result?,
+            }
         };
         after_open();
         let identity = directory_identity(&file)?;
@@ -329,13 +353,13 @@ impl HeldRoot {
         if !same_path(requested.stored(), &actual) {
             return Err(OpenError::Unstable);
         }
-        Ok(HeldProfile {
+        Ok(Some(HeldProfile {
             file,
             path: PathBuf::from(actual),
             parents,
             name: name.to_owned(),
             identity,
-        })
+        }))
     }
 }
 
