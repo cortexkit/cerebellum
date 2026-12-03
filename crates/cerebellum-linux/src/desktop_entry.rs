@@ -45,6 +45,11 @@ struct Entry {
     bytes: Vec<u8>,
 }
 
+// An entry that can't be read, or that changes between open and read, is
+// skipped and the scan goes on: one unreadable file in any data root must not
+// block every launch. If it was the target's entry, the result is a
+// NotInstalled refusal, never a launch of something unverified. Exceeding a
+// size budget is different: it makes the scan incomplete.
 enum EntryReadError {
     Skip,
     OverLimit,
