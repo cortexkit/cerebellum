@@ -599,6 +599,9 @@ pub(crate) fn front_one_way(
         return Err(stop);
     }
     let requested_at = host.now_ms();
+    #[cfg(target_os = "linux")]
+    let _front =
+        cerebellum_linux::x11::bracket_scope(Instant::now() + Duration::from_millis(FRONT_WAIT_MS));
     if !host.request_granted_front(grant) {
         return Err(FrontingStop::FrontFailed);
     }

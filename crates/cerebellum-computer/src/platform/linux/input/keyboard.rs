@@ -61,6 +61,7 @@ impl Plan {
         action: &SyntheticAction,
         shortcuts: &Shortcuts,
     ) -> Result<Self, Refusal> {
+        let _operation = cerebellum_linux::x11::operation_scope();
         let sample = seat.sample()?;
         let x = &seat.connection;
         let (slave, master) = seat.keyboards()?;
@@ -113,6 +114,7 @@ impl Plan {
         target: u32,
         stopped: &dyn Fn() -> bool,
     ) -> Result<(), &'static str> {
+        let _operation = cerebellum_linux::x11::operation_scope();
         let x = &seat.connection;
         if stopped() {
             return Err("cancelled");

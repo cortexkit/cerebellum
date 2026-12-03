@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerebellum_linux::x11;
+
 use crate::dispatch::{
     idle_gate, BracketOutcome, BracketReport, BracketStop, CutoffGate, HardwareInputSnapshot,
     HeartbeatMarker, HeartbeatObservation, HeartbeatProbe, RestoreOutcome, RestoreStatus,
@@ -42,6 +44,7 @@ pub fn failure(
 }
 
 pub fn observe_idle(seat: &Seat) -> Result<Sample, &'static str> {
+    let _operation = x11::operation_scope();
     let started = Instant::now();
     seat.marker()?;
     if started.elapsed() > Duration::from_millis(crate::dispatch::OBSERVER_HEARTBEAT_BOUND_MS) {
@@ -78,6 +81,7 @@ impl Target<'_> {
 struct Held<'a> {
     seat: &'a Seat,
     keys: Vec<u8>,
+    deadline: Option<Instant>,
 }
 
 impl Held<'_> {
@@ -87,19 +91,41 @@ impl Held<'_> {
         }
         let mut posts_returned = 0;
         for code in self.keys.iter().rev() {
-            if self.seat.release_key(*code).is_ok() {
+            let result = if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                // A key-down may already have reached the server. Send its
+                // matching release even after the deadline expires.
+                let _emergency = x11::tight_scope();
+                self.seat.connection.post_key(*code, false).map(|_| ())
+            } else {
+                let _release = cleanup_scope(self.deadline);
+                self.seat.release_key(*code)
+            };
+            if result.is_ok() {
                 posts_returned += 1;
             }
         }
         // The compositor or post receipt cannot attest that all devices are
         // up. This is server state, not evidence a window consumed a release.
-        let released = self.seat.keys_confirmed_up(&self.keys);
+        let released = self.deadline.is_none_or(|end| Instant::now() < end) && {
+            let _verify = self
+                .deadline
+                .map_or_else(x11::operation_scope, x11::bracket_scope);
+            self.seat.keys_confirmed_up(&self.keys)
+        };
         self.keys.clear();
         if released {
             HeldStateDisposition::Released { posts_returned }
         } else {
             HeldStateDisposition::Unknown
         }
+    }
+}
+
+pub(super) fn cleanup_scope(deadline: Option<Instant>) -> x11::IoScope {
+    match deadline {
+        Some(end) if Instant::now() >= end => x11::tight_scope(),
+        Some(end) => x11::bracket_scope(end),
+        None => x11::operation_scope(),
     }
 }
 
@@ -141,6 +167,7 @@ fn run_posts(
     let mut held = Held {
         seat: target.seat,
         keys: Vec::new(),
+        deadline: cutoff.and_then(CutoffGate::deadline),
     };
     let stop = || stopped() || cutoff.is_some_and(CutoffGate::closed);
     let check = || {
@@ -155,6 +182,9 @@ fn run_posts(
     let mut uncertain_post = false;
     let mut pivot = super::KeyboardPivot::default();
     let result = (|| {
+        let _front = cutoff
+            .and_then(CutoffGate::reserve_start)
+            .map(x11::bracket_scope);
         for (index, unit) in typing.plan.units.iter().enumerate() {
             let began = Instant::now();
             if index != 0 {
@@ -165,9 +195,11 @@ fn run_posts(
                     std::thread::sleep(POLL.min(typing.interval.saturating_sub(since.elapsed())));
                 }
             }
+            let _operation = cutoff.is_none().then(x11::operation_scope);
             for &step in unit {
                 check()?;
                 (typing.floor)()?;
+                check()?;
                 target.check()?;
                 typing
                     .plan
@@ -245,9 +277,11 @@ pub fn run(
     let mut output = report(None);
     let mut person = false;
     let outcome = (|| -> Result<(), &'static str> {
+        let precheck = x11::operation_scope();
         let sample = observe_idle(target.seat)?;
         target.check()?;
         if target.active()? {
+            drop(precheck);
             // Focus may have moved back while the caller waited on the seat.
             perform(&target, work, stopped, None, &mut output);
             return Ok(());
@@ -275,11 +309,13 @@ pub fn run(
         if target.seat.sample()?.inputs != sample.inputs {
             return Err(PERSON);
         }
+        drop(precheck);
         let cutoff = Arc::new(CutoffGate::new());
         let origin = Instant::now();
         let input_end = origin + Duration::from_millis(maximum_interval_ms);
         let settle_end = origin + FRONT_WAIT + SETTLE;
-        cutoff.set_bound(input_end, input_end.max(settle_end) + RESTORE_WAIT);
+        let restore_end = input_end.max(settle_end) + RESTORE_WAIT;
+        cutoff.set_bound(input_end, restore_end);
         let restore = Restore {
             seat: target.seat.clone(),
             target: target.window.clone(),
@@ -290,6 +326,7 @@ pub fn run(
             origin,
             sample,
             settle_end,
+            restore_end,
         };
         // The terminal keeps the lock and only the restore host knows window
         // identities. Zero denotes a read of no active window, never a PID.
@@ -306,6 +343,7 @@ pub fn run(
             cutoff: &cutoff,
             pending: false,
         };
+        let front_io = x11::bracket_scope(input_end.min(origin + FRONT_WAIT));
         let boundary = (|| {
             target.check()?;
             if x.active_window().map_err(|_| FOCUS)? != old {
@@ -349,6 +387,7 @@ pub fn run(
             }
             std::thread::sleep(POLL);
         });
+        drop(front_io);
         attempt.hooks.front_attempt_returned();
         match fronting {
             Ok(true) => {
@@ -422,6 +461,9 @@ fn perform(
             }
         }
         Work::Read(read) => {
+            let _read = cutoff
+                .and_then(CutoffGate::reserve_start)
+                .map_or_else(x11::operation_scope, x11::bracket_scope);
             if stopped() || cutoff.is_some_and(CutoffGate::closed) {
                 report.stop = Some(BracketStop::Cancelled);
             } else if let Err(reason) = target
@@ -479,6 +521,7 @@ struct Restore {
     origin: Instant,
     sample: Sample,
     settle_end: Instant,
+    restore_end: Instant,
 }
 
 impl Restore {
@@ -487,6 +530,7 @@ impl Restore {
         mut confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> (RestoreStatus, bool, bool) {
+        let _restore = x11::bracket_scope(self.restore_end);
         let x = &self.seat.connection;
         let target = self.target.id;
         let old = self.previous.as_ref().map(|w| w.id);
@@ -519,6 +563,7 @@ impl Restore {
             )
         };
         loop {
+            let _settle = (!confirmed).then(|| x11::bracket_scope(self.settle_end));
             let Ok((now, person)) = state() else {
                 return (
                     RestoreStatus::SkippedPerson { now_front: None },
@@ -559,10 +604,11 @@ impl Restore {
             }
             _ => {}
         }
+        let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
+        let _restack = x11::bracket_scope(end);
         if !permit() || x.request_active(previous.id, Some(target)).is_err() {
             return failed();
         }
-        let end = Instant::now() + RESTORE_WAIT;
         let mut restacked = false;
         while Instant::now() < end {
             let Ok((now, person)) = state() else {
@@ -642,6 +688,7 @@ impl FrontingRestoreHost for Restore {
         false
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
+        let _restore = x11::bracket_scope(self.restore_end);
         self.seat
             .connection
             .active_window()
@@ -650,6 +697,7 @@ impl FrontingRestoreHost for Restore {
             .and_then(|id| self.seat.connection.owner_pid(id).ok().flatten())
     }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
+        let _restore = x11::bracket_scope(self.restore_end);
         let sample = self.seat.sample().ok()?;
         Some(HardwareInputSnapshot::from_instants(
             self.origin,
@@ -699,6 +747,7 @@ impl FrontingSession for OneWay {
         std::thread::sleep(Duration::from_millis(ms));
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
+        let _operation = x11::operation_scope();
         (self.epoch)().ok()?;
         let x = &self.seat.connection;
         if let Some((record, grant)) = &self.destination {
@@ -713,6 +762,7 @@ impl FrontingSession for OneWay {
         false
     }
     fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+        let _operation = x11::operation_scope();
         let requested = (|| -> Result<(), &'static str> {
             if self.lane.is_none() {
                 return Err(UNAVAILABLE);
@@ -742,6 +792,7 @@ impl FrontingSession for OneWay {
     fn open_observer(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_millis(50);
         self.lane = self.seat.take(&|| Instant::now() >= deadline).ok();
+        let _observe = x11::bracket_scope(deadline);
         self.observed = self.seat.sample().ok();
         self.lane.is_some() && self.observed.is_some()
     }
@@ -825,5 +876,43 @@ impl FrontingRestoreHost for NoRestore {
     }
     fn remember_previous(&mut self, _pid: u32) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn deadline_stall_still_pairs_a_posted_key() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
+        let seat = Seat::open(&display, authority.as_deref()).unwrap();
+        let blocker = x11::Connection::open(&display, authority.as_deref()).unwrap();
+        let key = 38;
+        let pressed = || {
+            let _read = x11::operation_scope();
+            blocker.keymap_pressed().unwrap()[usize::from(key / 8)] & (1 << (key % 8)) != 0
+        };
+        assert!(!pressed());
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let front = x11::bracket_scope(deadline);
+        let mut held = Held {
+            seat: &seat,
+            keys: vec![key],
+            deadline: Some(deadline),
+        };
+        seat.connection.post_key(key, true).unwrap();
+        assert!(pressed());
+        let server_stall = blocker.grab_server().unwrap();
+        assert_eq!(seat.connection.input_focus(), Err(x11::Error::Connection));
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        drop(front);
+        drop(server_stall);
+
+        held.release();
+        assert!(!pressed(), "the failed bracket must still pair the down");
     }
 }
