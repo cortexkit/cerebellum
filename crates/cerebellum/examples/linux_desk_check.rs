@@ -353,7 +353,7 @@ mod linux {
             IdentityReader::new()
         ))?;
         if let Some(repeat) = repeat {
-            return repeat_keyboard(run, &desktop, &reader, stalls, repeat).await;
+            return repeat_keyboard(run, &desktop, &server, &reader, stalls, repeat).await;
         }
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
@@ -1097,6 +1097,7 @@ mod linux {
     async fn repeat_keyboard(
         run: &mut Run,
         desktop: &session::DesktopSession,
+        server: &x11::ProvenX11Server,
         reader: &IdentityReader,
         stalls: &Cell<usize>,
         count: usize,
@@ -1109,8 +1110,7 @@ mod linux {
             return Err("the terminal DISPLAY does not match the live desktop session".into());
         }
         let x = X11Observer {
-            display,
-            authority: desktop.environment.get("XAUTHORITY").map(Path::new),
+            server,
             connection: Reconnect::new(stalls),
         };
         for (toolkit, executable, fresh) in [
