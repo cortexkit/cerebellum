@@ -277,6 +277,59 @@ fn mapping_parser_distinguishes_unlinked_injected_and_anonymous_mappings() {
 }
 
 #[test]
+fn daemon_maps_distinguish_replaced_library_from_other_integrity_errors() {
+    let replaced = b"100-200 r-xp 0000 08:03 9 /usr/lib/libfixture.so.1 (deleted)";
+    let saw = std::cell::Cell::new(false);
+    let protected_replacement = |mapping: &Mapping<'_>| {
+        saw.set(true);
+        assert_eq!(
+            mapping.deleted_library_path(),
+            Some(Path::new("/usr/lib/libfixture.so.1"))
+        );
+        Ok(())
+    };
+    assert_eq!(
+        check_mappings(replaced, false, protected_replacement),
+        Err(ImageReplacedSinceLaunch)
+    );
+    assert!(!saw.get());
+    assert_eq!(
+        check_mappings(replaced, true, protected_replacement),
+        Ok(true)
+    );
+    assert!(saw.get());
+
+    let mut broken = replaced.to_vec();
+    broken.extend_from_slice(b"\n200-300 r-xp 0000 00:01 9 /memfd:other");
+    assert_eq!(
+        check_mappings(&broken, true, protected_replacement),
+        Err(ExecutableMappingUnverifiable)
+    );
+    assert_eq!(
+        check_mappings(replaced, true, |_| Err(ImageReplacedSinceLaunch)),
+        Err(ImageReplacedSinceLaunch)
+    );
+
+    for path in [
+        "/usr/bin/app",
+        "/tmp/libfixture.so",
+        "/usr/lib/../src/libfixture.so",
+    ] {
+        let line = format!("100-200 r-xp 0000 08:03 9 {path} (deleted)");
+        let mapping = Mapping::read_with_deleted(line.as_bytes(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapping.deleted_library_path(), None);
+    }
+    let mut header = [0; 18];
+    header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    header[16] = 3;
+    assert!(shared_elf(&header));
+    header[16] = 2;
+    assert!(!shared_elf(&header));
+}
+
+#[test]
 fn path_walk_resolves_absolute_and_relative_symlinks_inside_the_process_root() {
     let scratch = Scratch::new();
     let root = open_path(&scratch.0).unwrap();

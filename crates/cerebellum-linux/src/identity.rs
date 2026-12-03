@@ -180,6 +180,22 @@ impl IdentityReader {
         proc: &ProcessDirectory,
         started: ProcessGeneration,
     ) -> Result<VerifiedApp, Refusal> {
+        self.read_at(proc, started, false).map(|(proof, _)| proof)
+    }
+
+    pub(crate) fn read_daemon_image(
+        &self,
+        proc: &ProcessDirectory,
+    ) -> Result<(VerifiedApp, bool), Refusal> {
+        self.read_at(proc, proc.generation()?, true)
+    }
+
+    fn read_at(
+        &self,
+        proc: &ProcessDirectory,
+        started: ProcessGeneration,
+        classify_deleted_libraries: bool,
+    ) -> Result<(VerifiedApp, bool), Refusal> {
         let root = proc
             .open_entry(c"root", libc::O_PATH | libc::O_DIRECTORY)
             .map_err(|_| ExecutableMappingUnverifiable)?;
@@ -207,14 +223,13 @@ impl IdentityReader {
         let mappings = proc
             .read_entry(c"maps")
             .map_err(|_| ExecutableMappingUnverifiable)?;
-        for line in mappings
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            if let Some(mapping) = Mapping::parse(line)? {
-                mapping.verify(&root, &metadata, &mounts)?;
+        let deleted_library = check_mappings(&mappings, classify_deleted_libraries, |mapping| {
+            if mapping.deleted {
+                mapping.replacement_library(&root, &metadata, &mounts)
+            } else {
+                mapping.verify(&root, &metadata, &mounts)
             }
-        }
+        })?;
         check_basename(&path)?;
 
         let host_root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
@@ -258,6 +273,10 @@ impl IdentityReader {
         }
         if proc.generation()? != started
             || image_key(&current) != key
+            || (deleted_library
+                && !proc
+                    .read_entry(c"maps")
+                    .is_ok_and(|current| current == mappings))
             || !same_file(
                 &root.metadata().map_err(|_| StaleReference)?,
                 &current_root.metadata().map_err(|_| StaleReference)?,
@@ -268,13 +287,16 @@ impl IdentityReader {
         {
             return Err(StaleReference);
         }
-        Ok(VerifiedApp {
-            generation: started,
-            exe_device: key.dev,
-            exe_inode: key.ino,
-            path,
-            subject,
-        })
+        Ok((
+            VerifiedApp {
+                generation: started,
+                exe_device: key.dev,
+                exe_inode: key.ino,
+                path,
+                subject,
+            },
+            deleted_library,
+        ))
     }
 
     fn digest(
@@ -941,10 +963,15 @@ struct Mapping<'a> {
     path: &'a [u8],
     dev: Device,
     ino: u64,
+    deleted: bool,
 }
 
 impl<'a> Mapping<'a> {
-    fn parse(mut text: &'a [u8]) -> Result<Option<Self>, Refusal> {
+    fn parse(text: &'a [u8]) -> Result<Option<Self>, Refusal> {
+        Self::read_with_deleted(text, false)
+    }
+
+    fn read_with_deleted(mut text: &'a [u8], allow_deleted: bool) -> Result<Option<Self>, Refusal> {
         let mut token = || {
             text = text.trim_ascii_start();
             let end = text
@@ -978,7 +1005,8 @@ impl<'a> Mapping<'a> {
         if ino == 0 || path.starts_with(b"/memfd:") || !path.starts_with(b"/") {
             return Err(ExecutableMappingUnverifiable);
         }
-        if path.ends_with(b" (deleted)") {
+        let deleted = path.ends_with(b" (deleted)");
+        if deleted && !allow_deleted {
             return Err(ImageReplacedSinceLaunch);
         }
         // procfs escapes newlines but not literal backslashes. Neither spelling
@@ -986,7 +1014,12 @@ impl<'a> Mapping<'a> {
         if path.windows(4).any(|part| part == b"\\012") {
             return Err(ExecutableMappingUnverifiable);
         }
-        Ok(Some(Self { path, dev, ino }))
+        Ok(Some(Self {
+            path,
+            dev,
+            ino,
+            deleted,
+        }))
     }
 
     fn verify(&self, root: &File, exe: &Metadata, mounts: &Mounts) -> Result<(), Refusal> {
@@ -1010,6 +1043,90 @@ impl<'a> Mapping<'a> {
         }
         Ok(())
     }
+
+    fn replacement_library(
+        &self,
+        root: &File,
+        exe: &Metadata,
+        mounts: &Mounts,
+    ) -> Result<(), Refusal> {
+        let replaced = ImageReplacedSinceLaunch;
+        let original = self.deleted_library_path().ok_or(replaced)?;
+        if self.ino == exe.ino() {
+            return Err(replaced);
+        }
+        // procfs can also print the suffix for a literal pathname. Do not
+        // infer deletion if a file with that spelling exists or is unreadable.
+        if !matches!(walk(root, Path::new(OsStr::from_bytes(self.path)), true), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(replaced);
+        }
+        let leaf = walk(root, original, true).map_err(|_| replaced)?;
+        mounts.trusted_mount(&leaf).map_err(|_| replaced)?;
+        let meta = leaf.metadata().map_err(|_| replaced)?;
+        let mut file = regular_read(&leaf).map_err(|_| replaced)?;
+        let mut header = [0; 18];
+        file.read_exact(&mut header).map_err(|_| replaced)?;
+        // This chooses the explanation for a refusal; it never admits these
+        // mappings. We need evidence of a protected replacement, not another
+        // package digest for a library the running service does not map.
+        if meta.ino() == self.ino || !shared_elf(&header) {
+            return Err(replaced);
+        }
+        Ok(())
+    }
+
+    fn deleted_library_path(&self) -> Option<&Path> {
+        let path = Path::new(OsStr::from_bytes(self.path.strip_suffix(b" (deleted)")?));
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            || ![
+                "/usr/lib",
+                "/usr/lib64",
+                "/usr/lib32",
+                "/lib",
+                "/lib64",
+                "/lib32",
+            ]
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
+            return None;
+        }
+        let (stem, version) = path.file_name()?.to_str()?.split_once(".so")?;
+        (!stem.is_empty() && (version.is_empty() || version.starts_with('.'))).then_some(path)
+    }
+}
+
+fn shared_elf(header: &[u8; 18]) -> bool {
+    header.starts_with(b"\x7fELF")
+        && matches!(header[4], 1 | 2)
+        && header[6] == 1
+        && matches!((header[5], &header[16..18]), (1, [3, 0]) | (2, [0, 3]))
+}
+
+fn check_mappings(
+    mappings: &[u8],
+    classify_deleted_libraries: bool,
+    mut check: impl FnMut(&Mapping<'_>) -> Result<(), Refusal>,
+) -> Result<bool, Refusal> {
+    let mut deleted_library = false;
+    for line in mappings
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mapping = if classify_deleted_libraries {
+            Mapping::read_with_deleted(line, true)?
+        } else {
+            Mapping::parse(line)?
+        };
+        if let Some(mapping) = mapping {
+            check(&mapping)?;
+            deleted_library |= mapping.deleted;
+        }
+    }
+    Ok(deleted_library)
 }
 
 #[derive(Debug)]

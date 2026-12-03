@@ -206,6 +206,12 @@ pub fn bounded<T>(
 #[derive(Clone, Debug)]
 pub struct Bus(Connection, DaemonPeer, Arc<SocketPeerProcess>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct DaemonImage {
+    pub executable: VerifiedApp,
+    pub deleted_library: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonPeer {
     pub pid: u32,
@@ -334,8 +340,13 @@ impl Bus {
         self.2.procfs.read_thread_group_ids()
     }
 
-    pub fn read_daemon_identity(&self, identity: &IdentityReader) -> Result<VerifiedApp, Refusal> {
-        self.2.read(|proc| identity.prove_in(proc))
+    pub fn read_daemon_image(&self, identity: &IdentityReader) -> Result<DaemonImage, Refusal> {
+        self.2
+            .read(|proc| identity.read_daemon_image(proc))
+            .map(|(executable, deleted_library)| DaemonImage {
+                executable,
+                deleted_library,
+            })
     }
 
     pub fn read_app_identity(

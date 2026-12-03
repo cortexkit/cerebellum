@@ -53,8 +53,19 @@ impl TestAtspiBus {
     }
 
     pub async fn start_at(socket: Option<&str>) -> Self {
+        Self::start_private(socket, None).await
+    }
+
+    pub async fn start_with_library(library: &std::path::Path) -> Self {
+        Self::start_private(None, Some(library)).await
+    }
+
+    async fn start_private(socket: Option<&str>, library: Option<&std::path::Path>) -> Self {
         let mut command = Command::new("dbus-daemon");
         command.args(["--session", "--nofork", "--print-address=1"]);
+        if let Some(library) = library {
+            command.env("LD_PRELOAD", library);
+        }
         if let Some(socket) = socket {
             command.arg(format!("--address={socket}"));
         }

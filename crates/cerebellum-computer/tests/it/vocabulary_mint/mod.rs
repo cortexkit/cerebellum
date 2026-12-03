@@ -3085,3 +3085,19 @@ pub fn v40_from_v39(previous: &Value, revision: &str) -> Value {
     }
     next
 }
+
+/// Document the existing refusal envelope's new session restart reason.
+pub fn v41_from_v40(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    for row in next["rows"].as_array_mut().unwrap() {
+        describe_reasons(
+            &mut row["result_schema"]["properties"]["reason"],
+            &[(
+                "session_restart_required",
+                "the desktop accessibility service still maps a system library that was replaced",
+            )],
+        );
+    }
+    next
+}

@@ -35,6 +35,13 @@ fn fixture_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
     })
 }
 
+fn fixture_daemon_image(pid: u32) -> Result<atspi::DaemonImage, IdentityRefusal> {
+    Ok(atspi::DaemonImage {
+        executable: fixture_proof(pid)?,
+        deleted_library: false,
+    })
+}
+
 type SessionControl = Arc<Mutex<Option<DesktopSession>>>;
 
 fn rig(
@@ -103,7 +110,7 @@ fn rig_with(
         session.proof_for_test = Some(fixture_proof);
         // The portable build runner mounts its root nosuid and does not ship
         // the dbus-daemon package record. Native fixtures use the real proof.
-        session.daemon_proof_for_test = Some(Arc::new(fixture_proof));
+        session.daemon_proof_for_test = Some(Arc::new(fixture_daemon_image));
     }
     configure(&mut session);
     let admitted = session.admitted.clone();
@@ -177,7 +184,7 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
                 if pid == unproved_pid {
                     Err(IdentityRefusal::PackageChecksumUnavailable)
                 } else {
-                    fixture_proof(pid)
+                    fixture_daemon_image(pid)
                 }
             }));
         },
@@ -235,7 +242,7 @@ async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon(
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(SESSION_READ_LIMIT + Duration::from_millis(100));
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -296,7 +303,7 @@ async fn a_new_atspi_connection_to_the_same_daemon_gets_its_own_proof() {
         |session| {
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -354,7 +361,7 @@ async fn pending_candidate_atspi_proof_makes_no_app_calls_and_cannot_publish_aft
                     started.send(()).unwrap();
                     finish.recv_timeout(HANG_GUARD).unwrap();
                 }
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -439,7 +446,7 @@ async fn assert_candidate_has_no_registry_or_app_traffic(
             session.daemon_readings = Some(Arc::new(readings));
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -448,6 +455,90 @@ async fn assert_candidate_has_no_registry_or_app_traffic(
     assert_eq!(proofs.load(Ordering::SeqCst), expected_proofs);
     assert_eq!(fixture.registry_reads(), 0);
     assert_eq!(editor.effects.root_name_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn atspi_deleted_library_refuses_with_restart_remedy() {
+    use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(PathBuf::from(format!(
+        "/tmp/ck-atspi-lib-{}",
+        std::process::id()
+    )));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    // Reuse a library already loaded by this test process. Only the private
+    // copy is loaded into the fixture bus and replaced below.
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let source = maps
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().last())
+        .map(Path::new)
+        .find(|path| {
+            path.is_absolute()
+                && matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("libgcc_s.so.1" | "libm.so.6")
+                )
+        })
+        .expect("the test process maps a Linux support library");
+    let library = scratch.0.join("fixture.so");
+    fs::copy(source, &library).unwrap();
+
+    let fixture = TestAtspiBus::start_with_library(&library).await;
+    let replacement = scratch.0.join("replacement.so");
+    fs::copy(&library, &replacement).unwrap();
+    fs::rename(replacement, &library).unwrap();
+
+    for (broken, expected) in [
+        (false, "session_restart_required"),
+        (true, "no_supported_session"),
+    ] {
+        let library = library.clone();
+        let (planes, _) = rig_with(
+            SessionKind::Wayland,
+            fixture.selected.clone(),
+            false,
+            Environment::new(),
+            false,
+            |session| {
+                session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                    // This runner cannot prove package ownership or put the
+                    // fixture library under a protected system mount. Use the
+                    // daemon's real kernel mapping as the injected reading.
+                    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+                    let deleted = format!("{} (deleted)", library.display());
+                    assert!(maps.lines().any(|line| line.ends_with(&deleted)
+                        && line
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .is_some_and(|mode| mode.contains('x'))));
+                    if broken {
+                        return Err(IdentityRefusal::ExecutableMappingUnverifiable);
+                    }
+                    Ok(atspi::DaemonImage {
+                        executable: fixture_proof(pid)?,
+                        deleted_library: true,
+                    })
+                }));
+            },
+        );
+        let result = wire(&planes, "list_apps", json!({})).await;
+        assert_eq!(result["reason"], expected, "{result}");
+        if !broken {
+            assert_eq!(result["remedy"], "A system update changed the desktop's accessibility service. Sign out and back in, then try again.");
+        }
+        validate_capability_result("computer.list_apps", &result).unwrap();
+        assert_eq!(fixture.registry_reads(), 0);
+    }
 }
 
 #[tokio::test]
@@ -527,7 +618,7 @@ async fn atspi_epoch_replacement_during_cold_proof_is_not_admitted() {
                         .recv_timeout(crate::test_support::HANG_GUARD)
                         .unwrap();
                 }
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -1003,7 +1094,7 @@ async fn native_gtk_semantic_actions() {
     let daemon = prove_accessibility_daemon(
         &bus,
         &DaemonReadings::default(),
-        |bus| bus.read_daemon_identity(&identity),
+        |bus| bus.read_daemon_image(&identity),
         |step| {
             println!("GTK {kind:?} independent daemon probe: {step}");
         },
@@ -1014,8 +1105,8 @@ async fn native_gtk_semantic_actions() {
         "GTK {kind:?} AT-SPI SO_PEERCRED: pid={} uid={} executable={} package={}",
         peer.pid,
         peer.uid,
-        daemon.path.display(),
-        daemon.subject,
+        daemon.executable.path.display(),
+        daemon.executable.subject,
     );
     assert_eq!(
         peer.pid,
@@ -1029,7 +1120,8 @@ async fn native_gtk_semantic_actions() {
         bus.read_procfs_thread_group_ids().unwrap(),
         [std::process::id()]
     );
-    assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
+    assert_eq!(daemon.executable.path.file_name().unwrap(), "dbus-daemon");
+    assert!(!daemon.deleted_library);
     println!(
         "GTK {kind:?} independent cold daemon proof: {:?}",
         started.elapsed()
@@ -1038,7 +1130,7 @@ async fn native_gtk_semantic_actions() {
     let warm = prove_accessibility_daemon(
         &bus,
         &DaemonReadings::default(),
-        |bus| bus.read_daemon_identity(&identity),
+        |bus| bus.read_daemon_image(&identity),
         |step| {
             println!("GTK {kind:?} independent warm daemon probe: {step}");
         },

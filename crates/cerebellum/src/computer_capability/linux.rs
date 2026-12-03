@@ -123,6 +123,9 @@ pub(crate) fn plane(
 // all endpoint discovery, so a stalled local service cannot strand that loop.
 const SESSION_READ_LIMIT: Duration = Duration::from_millis(250);
 const DAEMON_PROOF_LIMIT: Duration = Duration::from_secs(5);
+const RESTART_SESSION_REASON: &str = "session_restart_required";
+const RESTART_SESSION_REMEDY: &str =
+    "A system update changed the desktop's accessibility service. Sign out and back in, then try again.";
 
 type ReadResult = Result<SessionReading, session::SessionRefusal>;
 type SessionReader = dyn Fn() -> Pin<Box<dyn Future<Output = ReadResult> + Send>> + Send + Sync;
@@ -131,7 +134,7 @@ type ScopePlacer = dyn Fn(ProcessGeneration) -> Pin<Box<dyn Future<Output = Resu
     + Send
     + Sync;
 #[cfg(test)]
-type DaemonProofForTest = dyn Fn(u32) -> Result<VerifiedApp, IdentityRefusal> + Send + Sync;
+type DaemonProofForTest = dyn Fn(u32) -> Result<atspi::DaemonImage, IdentityRefusal> + Send + Sync;
 
 #[cfg(test)]
 type TestX11ProofFuture =
@@ -758,6 +761,7 @@ impl LinuxSession {
         // epoch serial, even if the daemon task did not change.
         let serial = epoch.serial;
         let cold = *cache != Some(serial);
+        let mut deleted_library = false;
         if cold {
             *cache = None;
             let identity = self.identity.clone();
@@ -788,7 +792,7 @@ impl LinuxSession {
                             if let Some(prove) = daemon_proof {
                                 return prove(bus.daemon_peer().pid);
                             }
-                            bus.read_daemon_identity(
+                            bus.read_daemon_image(
                                 identity
                                     .as_deref()
                                     .ok_or(IdentityRefusal::AppIdentityUnproven)?,
@@ -817,8 +821,8 @@ impl LinuxSession {
                 "wait for AT-SPI daemon proof worker",
                 timeout_at(deadline, &mut probe).await
             );
-            cache = match proved {
-                Ok(Ok((cache, Ok(_)))) => cache,
+            (cache, deleted_library) = match proved {
+                Ok(Ok((cache, Ok(proof)))) => (cache, proof.deleted_library),
                 failure => {
                     probe.abort();
                     #[cfg(test)]
@@ -899,6 +903,9 @@ impl LinuxSession {
                 "check remaining AT-SPI admission deadline",
                 Err(refusal)
             );
+        }
+        if deleted_library {
+            return Err(LinuxRefusal::SessionRestartRequired);
         }
         if cold {
             *cache = Some(serial);
@@ -1209,7 +1216,7 @@ impl LinuxSession {
             "revalidate desktop before launch",
             self.refresh().await
         )
-        .map_err(|_| "no_supported_session")?;
+        .map_err(LinuxRefusal::session_reason)?;
         if locked {
             return Err("screen_locked");
         }
@@ -1323,9 +1330,9 @@ fn require_daemon_pid_namespace(
 fn prove_accessibility_daemon(
     bus: &atspi::Bus,
     readings: &DaemonReadings,
-    prove: impl FnOnce(&atspi::Bus) -> Result<VerifiedApp, IdentityRefusal>,
+    prove: impl FnOnce(&atspi::Bus) -> Result<atspi::DaemonImage, IdentityRefusal>,
     #[cfg(test)] trace: impl Fn(&str),
-) -> Result<VerifiedApp, IdentityRefusal> {
+) -> Result<atspi::DaemonImage, IdentityRefusal> {
     let refusal = IdentityRefusal::AppIdentityUnproven;
     let peer = bus.daemon_peer();
     if peer.uid != cerebellum_linux::bridge::read_effective_uid() {
@@ -1372,7 +1379,7 @@ fn prove_accessibility_daemon(
         trace("K1 refused the SO_PEERCRED PID");
     }
     let proof = proof?;
-    if !is_accessibility_daemon(&proof) {
+    if !is_accessibility_daemon(&proof.executable) {
         #[cfg(test)]
         trace("K1 proof has an unapproved executable basename or subject");
         return desk_step!(
@@ -1381,7 +1388,7 @@ fn prove_accessibility_daemon(
             Err(refusal)
         );
     }
-    if proof.generation_evidence() != peer.generation {
+    if proof.executable.generation_evidence() != peer.generation {
         #[cfg(test)]
         trace("K1 generation differs from the pre-handshake generation");
         return desk_step!(
@@ -1463,7 +1470,7 @@ where
         ) {
             Ok((_, true, _)) => return super::screen_locked_reply(),
             Ok((epoch, false, environment)) => (epoch.serial, environment),
-            Err(_) => return launch_failure("no_supported_session"),
+            Err(error) => return launch_failure(error.session_reason()),
         };
         let Some(identity) = session.identity.clone() else {
             return launch_failure("route_not_reviewed");
@@ -1613,6 +1620,9 @@ fn launch_failure(reason: &'static str) -> Value {
         "no_supported_session" => {
             LinuxRefusal::NoSupportedSession.reply(ComputerCapability::OpenApp)
         }
+        RESTART_SESSION_REASON => {
+            LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::OpenApp)
+        }
         _ => json!({"outcome":"launch_failed", "reason":reason}),
     }
 }
@@ -1639,6 +1649,9 @@ fn launch_settle_reply(settle: semantic::launch::Settle) -> Value {
 pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
     match reason {
         "screen_locked" => super::screen_locked_reply(),
+        RESTART_SESSION_REASON => {
+            LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::ReadState)
+        }
         "operator_app_blocked" => json!({"outcome": "authorization_denied", "reason": reason,
             "remedy": "choose a different application"}),
         _ => json!({"outcome": "targets_unreadable", "reason": reason,
@@ -1649,6 +1662,9 @@ pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
 pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
     match reason {
         "screen_locked" | "operator_app_blocked" => semantic_read_refusal(reason),
+        RESTART_SESSION_REASON => {
+            LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::PressElement)
+        }
         "secure_field_focused" | "focus_unreadable" => json!({
             "outcome": "secure_field_refused", "reason": reason,
             "remedy": "use a readable non-sensitive element or ask the person to act directly"}),
@@ -1716,6 +1732,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxRefusal {
     NoSupportedSession,
+    SessionRestartRequired,
     AccessibilityBusReplaced,
     RouteNotReviewed,
     PointHitTestUnsupported,
@@ -1769,7 +1786,7 @@ impl semantic::Session for LinuxSession {
                 .block_on(self.refresh())
                 .map_err(|refusal| match refusal {
                     LinuxRefusal::AccessibilityBusReplaced => "stale_reference",
-                    _ => "no_supported_session",
+                    _ => refusal.session_reason(),
                 })?;
         if locked {
             return Err("screen_locked");
@@ -1836,9 +1853,17 @@ impl LinuxSession {
 }
 
 impl LinuxRefusal {
+    fn session_reason(self) -> &'static str {
+        match self {
+            Self::SessionRestartRequired => RESTART_SESSION_REASON,
+            _ => "no_supported_session",
+        }
+    }
+
     fn reply(self, capability: ComputerCapability) -> Value {
         use ComputerCapability::*;
         let (reason, remedy) = match self {
+            Self::SessionRestartRequired => (RESTART_SESSION_REASON, RESTART_SESSION_REMEDY),
             Self::NoSupportedSession | Self::AccessibilityBusReplaced => (
                 "no_supported_session",
                 "use an active, verifiable Linux desktop session",
