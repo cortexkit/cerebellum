@@ -202,8 +202,16 @@ pub struct DaemonPeer {
 
 impl Bus {
     pub async fn identify(address: &str) -> Result<AccessibilityBus, Error> {
-        let bus = Self::open(address).await?;
-        let id: String = bus.daemon("GetId", &()).await?;
+        let bus = desk_step!(
+            "Bus::identify",
+            "open AT-SPI bus and bind socket peer",
+            Self::open(address).await
+        )?;
+        let id: String = desk_step!(
+            "Bus::identify",
+            "D-Bus GetId",
+            bus.daemon("GetId", &()).await
+        )?;
         if id.is_empty() {
             return Err(Error::Unreadable);
         }
@@ -215,9 +223,17 @@ impl Bus {
     }
 
     pub async fn connect(selected: &AccessibilityBus) -> Result<Self, Error> {
-        let bus = Self::open(&selected.address).await?;
+        let bus = desk_step!(
+            "Bus::connect",
+            "open AT-SPI bus and bind socket peer",
+            Self::open(&selected.address).await
+        )?;
         if bus.1 != selected.daemon {
-            return Err(Error::Stale);
+            return desk_step!(
+                "Bus::connect",
+                "compare selected and connected daemon peer",
+                Err(Error::Stale)
+            );
         }
         bus.check_id(&selected.id).await?;
         Ok(bus)
@@ -234,9 +250,13 @@ impl Bus {
             _ => return Err(Error::Unreadable),
         }
         .map_err(|_| Error::Unreadable)?;
-        let stream = UnixStream::connect_addr(&socket.into())
-            .await
-            .map_err(|_| Error::Unreadable)?;
+        let stream = desk_step!(
+            "Bus::open",
+            "connect AT-SPI Unix socket",
+            UnixStream::connect_addr(&socket.into())
+                .await
+                .map_err(|_| Error::Unreadable)
+        )?;
         // SO_PEERCRED must describe the stream that will carry GetConnectionCredentials.
         let credentials = stream.peer_cred().map_err(|_| Error::Unreadable)?;
         let pid = credentials
@@ -244,20 +264,32 @@ impl Bus {
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid != 0)
             .ok_or(Error::Unreadable)?;
-        let daemon = SocketPeerProcess::open(stream.as_fd(), pid).map_err(|_| Error::Unreadable)?;
+        let daemon = desk_step!(
+            "Bus::open",
+            "hold AT-SPI daemon process",
+            SocketPeerProcess::open(stream.as_fd(), pid).map_err(|_| Error::Unreadable)
+        )?;
         let peer = DaemonPeer {
             pid,
             uid: credentials.uid(),
-            generation: daemon
-                .read(ProcessDirectory::image_generation)
-                .map_err(|_| Error::Unreadable)?,
+            generation: desk_step!(
+                "Bus::open",
+                "read AT-SPI daemon generation",
+                daemon
+                    .read(ProcessDirectory::image_generation)
+                    .map_err(|_| Error::Unreadable)
+            )?,
         };
         // zbus bootstraps with its own Hello to the reserved daemon, without
         // checking the reply's sender or serial. GetId is checked separately.
-        let connection = Builder::unix_stream(stream.into_std().map_err(|_| Error::Unreadable)?)
-            .build()
-            .await
-            .map_err(|_| Error::Unreadable)?;
+        let connection = desk_step!(
+            "Bus::open",
+            "D-Bus authentication and Hello",
+            Builder::unix_stream(stream.into_std().map_err(|_| Error::Unreadable)?)
+                .build()
+                .await
+                .map_err(|_| Error::Unreadable)
+        )?;
         if address
             .guid()
             .is_some_and(|expected| expected != connection.server_guid().inner())
@@ -312,11 +344,19 @@ impl Bus {
     }
 
     pub async fn check_id(&self, expected: &str) -> Result<(), Error> {
-        let id: String = self.daemon("GetId", &()).await?;
+        let id: String = desk_step!(
+            "Bus::check_id",
+            "D-Bus GetId",
+            self.daemon("GetId", &()).await
+        )?;
         if id == expected {
             Ok(())
         } else {
-            Err(Error::Stale)
+            desk_step!(
+                "Bus::check_id",
+                "compare selected and connected bus ID",
+                Err(Error::Stale)
+            )
         }
     }
 

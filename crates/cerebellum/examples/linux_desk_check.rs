@@ -51,6 +51,8 @@ mod linux {
     };
     use cerebellum_linux::{
         atspi::{Bus, Object},
+        desk_step,
+        desk_trace::Trace,
         desktop_entry::{desk_probe as discovery, LaunchRefusal},
         identity::IdentityReader,
         process_generation,
@@ -105,6 +107,7 @@ mod linux {
         log: fs::File,
         scratch: PathBuf,
         failures: u8,
+        trace: Trace,
     }
 
     impl Run {
@@ -155,6 +158,7 @@ mod linux {
                 log,
                 scratch,
                 failures: 0,
+                trace: Trace::default(),
             };
             run.line(format_args!("log: {}", path.display()))?;
             for (row, _, review) in REVIEWS {
@@ -172,6 +176,17 @@ mod linux {
 
         fn detail(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
             writeln!(self.log, "{message}")?;
+            self.log.flush()
+        }
+
+        fn trace_details(&mut self) -> io::Result<()> {
+            let (omitted, events) = self.trace.drain();
+            if omitted != 0 {
+                writeln!(self.log, "trace: {omitted} older records omitted")?;
+            }
+            for event in events {
+                writeln!(self.log, "{event}")?;
+            }
             self.log.flush()
         }
 
@@ -261,9 +276,11 @@ mod linux {
     }
 
     async fn check(run: &mut Run) -> Result<()> {
-        let desktop = session::resolve(true)
-            .await
-            .map_err(|error| format!("logind/AT-SPI session: {error:?}"))?;
+        let desktop = observed(desk_step!(
+            "check",
+            "resolve logind/AT-SPI session",
+            session::resolve(true).await
+        ))?;
         if desktop.locked || desktop.kind != session::SessionKind::X11 {
             return Err("a live, unlocked logind X11 seat is required".into());
         }
@@ -278,9 +295,14 @@ mod linux {
             "logind session {} desktop={flavor:?}",
             desktop.id
         ))?;
-        let reader = observed(IdentityReader::new())?;
+        let reader = observed(desk_step!(
+            "check",
+            "initialize Linux app identity reader",
+            IdentityReader::new()
+        ))?;
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
+        run.trace_details()?;
         keyboard_rows(run, &probe, &desktop, &reader).await
     }
 
@@ -607,6 +629,14 @@ mod linux {
     }
 
     fn title_of(xid: u32) -> Result<String> {
+        let step = cerebellum_linux::desk_trace::Step::start(
+            "title_of",
+            "xprop GetProperty _NET_WM_NAME / WM_NAME",
+        );
+        step.result(read_title(xid))
+    }
+
+    fn read_title(xid: u32) -> Result<String> {
         let output = process::Command::new("/usr/bin/xprop")
             .args([
                 "-notype",
@@ -638,11 +668,17 @@ mod linux {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let mut queue = Vec::new();
-            for root in observed(bus.applications().await)? {
-                if bus
-                    .pid(&root)
-                    .await
-                    .is_ok_and(|pid| pid == window.generation.pid)
+            for root in observed(desk_step!(
+                "Bus::applications",
+                "AT-SPI GetChildren",
+                bus.applications().await
+            ))? {
+                if desk_step!(
+                    "Bus::pid",
+                    "D-Bus GetConnectionCredentials",
+                    bus.pid(&root).await
+                )
+                .is_ok_and(|pid| pid == window.generation.pid)
                 {
                     queue.push(root);
                 }
@@ -650,7 +686,11 @@ mod linux {
             let mut entry = None;
             for _ in 0..64 {
                 let Some(node) = queue.pop() else { break };
-                let interfaces = observed(bus.interfaces(&node).await)?;
+                let interfaces = observed(desk_step!(
+                    "Bus::interfaces",
+                    "AT-SPI GetInterfaces",
+                    bus.interfaces(&node).await
+                ))?;
                 if interfaces
                     .iter()
                     .any(|name| name == "org.a11y.atspi.EditableText")
@@ -660,7 +700,15 @@ mod linux {
                     }
                     continue;
                 }
-                queue.extend(observed(bus.children(&node).await)?.into_iter().flatten());
+                queue.extend(
+                    observed(desk_step!(
+                        "Bus::children",
+                        "AT-SPI GetChildren",
+                        bus.children(&node).await
+                    ))?
+                    .into_iter()
+                    .flatten(),
+                );
             }
             if !queue.is_empty() {
                 return Err(
@@ -678,10 +726,14 @@ mod linux {
     }
 
     fn key_events(x: &x11::Connection) -> Result<usize> {
-        Ok(observed(x.drain_input())?
-            .into_iter()
-            .filter(|event| matches!(event, x11::InputReading::Raw(_, x11::RawInput::Key(..), _)))
-            .count())
+        Ok(observed(desk_step!(
+            "Connection::drain_input",
+            "GetInputFocus barrier and poll queued X11 events",
+            x.drain_input()
+        ))?
+        .into_iter()
+        .filter(|event| matches!(event, x11::InputReading::Raw(_, x11::RawInput::Key(..), _)))
+        .count())
     }
 
     fn pointer_driver() -> Result<Option<Child>> {
@@ -728,9 +780,21 @@ mod linux {
             return Err("the terminal DISPLAY does not match the live desktop session".into());
         }
         let authority = desktop.environment.get("XAUTHORITY").map(Path::new);
-        let x = observed(x11::Connection::open(display, authority))?;
-        let devices = observed(x.begin_input_observation())?;
-        let map = observed(x.keyboard_map_for(devices.keyboard))?;
+        let x = observed(desk_step!(
+            "Connection::open",
+            "X11 setup and extension discovery",
+            x11::Connection::open(display, authority)
+        ))?;
+        let devices = observed(desk_step!(
+            "Connection::begin_input_observation",
+            "XI2 and XKB setup",
+            x.begin_input_observation()
+        ))?;
+        let map = observed(desk_step!(
+            "Connection::keyboard_map_for",
+            "XkbGetMap and validate keymap",
+            x.keyboard_map_for(devices.keyboard)
+        ))?;
         let state = observed(x.keyboard_state())?;
         let symbols = [
             0x20ac,
@@ -751,6 +815,7 @@ mod linux {
         run.detail(format_args!(
             "X11 keysym visibility: {symbols:x?} present={present:?}"
         ))?;
+        run.trace_details()?;
         let run_name = run
             .scratch
             .file_name()
@@ -771,7 +836,11 @@ mod linux {
             target_title.clone(),
         )
         .await?;
-        let app = observed(reader.prove(target.generation.pid))?;
+        let app = observed(desk_step!(
+            "IdentityReader::prove",
+            "prove owned dialog process",
+            reader.prove(target.generation.pid)
+        ))?;
         if app.generation != target.generation {
             return Err("the entry dialog changed process generation".into());
         }
@@ -796,9 +865,13 @@ mod linux {
             .accessibility
             .as_ref()
             .ok_or("AT-SPI is unavailable")?;
-        let bus = observed(Bus::connect(a11y).await)?;
+        let bus = observed(desk_step!(
+            "Bus::connect",
+            "connect to the selected AT-SPI bus",
+            Bus::connect(a11y).await
+        ))?;
         let entry = read_entry(&bus, &target).await?;
-        if !observed(bus.text(&entry).await)?.is_empty() {
+        if !read_text(&bus, &entry).await?.is_empty() {
             return Err("scratch input was not initially empty".into());
         }
         run.detail(format_args!(
@@ -902,10 +975,14 @@ mod linux {
             run.detail(format_args!(
                 "row 6 during-front retry, computer.type: {seized}"
             ))?;
-            let spaces = observed(bus.text(&entry).await)?;
+            let spaces = read_text(&bus, &entry).await?;
             if !spaces.is_empty()
                 && (!spaces.bytes().all(|byte| byte == b' ')
-                    || !observed(bus.set_text(&entry, "").await)?)
+                    || !observed(desk_step!(
+                        "Bus::set_text",
+                        "AT-SPI SetTextContents",
+                        bus.set_text(&entry, "").await
+                    ))?)
             {
                 return Err("could not restore the known-empty scratch field after row 6".into());
             }
@@ -944,7 +1021,7 @@ mod linux {
             .await;
         check_guard()?;
         run.detail(format_args!("row 7 computer.type: {typed}"))?;
-        let text = observed(bus.text(&entry).await)?;
+        let text = read_text(&bus, &entry).await?;
         let evidence = format!(
             "AT-SPI text={text:?} outcome={} reason={}",
             typed["outcome"], typed["reason"]
@@ -966,7 +1043,7 @@ mod linux {
             .await;
         check_guard()?;
         let posts = key_events(&x)?;
-        let unchanged = observed(bus.text(&entry).await)? == text;
+        let unchanged = read_text(&bus, &entry).await? == text;
         run.detail(format_args!("row 8 computer.type: {approximate}"))?;
         let evidence = format!(
             "reason={} posts_returned={} raw_key_events={posts} text_unchanged={unchanged} approximate_mapped={} exact_mapped={}",
@@ -987,6 +1064,14 @@ mod linux {
             },
         )?;
         Ok(())
+    }
+
+    async fn read_text(bus: &Bus, entry: &Object) -> Result<String> {
+        observed(desk_step!(
+            "Bus::text",
+            "AT-SPI CharacterCount / GetText / CharacterCount",
+            bus.text(entry).await
+        ))
     }
 
     fn describe_window(
@@ -1028,7 +1113,10 @@ mod linux {
                 process::exit(2);
             }
         };
-        if let Err(error) = check(&mut run).await {
+        let trace = run.trace.clone();
+        let result = trace.scope("probe observation", check(&mut run)).await;
+        let flushed = run.trace_details().map_err(Into::into);
+        if let Err(error) = result.and(flushed) {
             let _ = run.line(format_args!("ABORT: {error}"));
             process::exit(1);
         }

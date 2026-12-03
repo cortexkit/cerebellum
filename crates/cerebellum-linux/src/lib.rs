@@ -9,10 +9,29 @@
 //! The native-messaging bridge derives Linux peer and package evidence here;
 //! the callers own transport, deadlines, and the admission sequence.
 
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! desk_step {
+    ($function:expr, $request:expr, $result:expr) => {
+        $crate::desk_trace::Step::start($function, $request).result($result)
+    };
+}
+
+#[cfg(all(target_os = "linux", not(feature = "desk-probe")))]
+macro_rules! desk_step {
+    ($function:expr, $request:expr, $result:expr) => {
+        $result
+    };
+}
+
 #[cfg(target_os = "linux")]
 pub mod atspi;
 #[cfg(target_os = "linux")]
 pub mod bridge;
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+#[doc(hidden)]
+pub mod desk_trace;
 #[cfg(target_os = "linux")]
 pub mod eds;
 // The exec-stop state machine has no syscalls, so its loop and bounds remain

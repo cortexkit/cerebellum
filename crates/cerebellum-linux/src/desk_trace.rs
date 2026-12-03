@@ -1,0 +1,186 @@
+//! Timed desk-probe observations, buffered instead of written on the I/O path.
+
+use std::collections::VecDeque;
+use std::fmt::{self, Debug};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_EVENTS: usize = 16_384;
+
+#[derive(Clone, Default)]
+pub struct Trace(Arc<Mutex<Buffer>>);
+
+#[derive(Default)]
+struct Buffer {
+    events: VecDeque<Event>,
+    omitted: usize,
+}
+
+#[derive(Clone)]
+struct Context {
+    trace: Trace,
+    label: &'static str,
+}
+
+tokio::task_local! {
+    static CONTEXT: Context;
+}
+
+impl Trace {
+    pub async fn scope<T>(&self, label: &'static str, work: impl Future<Output = T>) -> T {
+        CONTEXT
+            .scope(
+                Context {
+                    trace: self.clone(),
+                    label,
+                },
+                work,
+            )
+            .await
+    }
+
+    pub fn drain(&self) -> (usize, VecDeque<Event>) {
+        let mut buffer = self.0.lock().unwrap();
+        (
+            std::mem::take(&mut buffer.omitted),
+            std::mem::take(&mut buffer.events),
+        )
+    }
+}
+
+/// Label events from a served `computer.*` call separately from the probe's own observations.
+pub async fn section<T>(label: &'static str, work: impl Future<Output = T>) -> T {
+    if let Ok(trace) = CONTEXT.try_with(|context| context.trace.clone()) {
+        trace.scope(label, work).await
+    } else {
+        work.await
+    }
+}
+
+/// `spawn_blocking` does not inherit task-local values.
+pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let context = CONTEXT.try_with(Clone::clone).ok();
+    move || match context {
+        Some(context) => CONTEXT.sync_scope(context, work),
+        None => work(),
+    }
+}
+
+pub struct Event {
+    label: &'static str,
+    function: &'static str,
+    request: &'static str,
+    elapsed: Duration,
+    failure: Option<String>,
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "trace {}: {} [{}] {:?}: {}",
+            self.label,
+            self.function,
+            self.request,
+            self.elapsed,
+            self.failure.as_deref().unwrap_or("ok")
+        )
+    }
+}
+
+pub struct Step(Option<(Context, &'static str, &'static str, Instant)>);
+
+impl Step {
+    pub fn start(function: &'static str, request: &'static str) -> Self {
+        Self(
+            CONTEXT
+                .try_with(|context| (context.clone(), function, request, Instant::now()))
+                .ok(),
+        )
+    }
+
+    pub fn at(function: &'static str, request: &'static str, started: Instant) -> Self {
+        Self(
+            CONTEXT
+                .try_with(|context| (context.clone(), function, request, started))
+                .ok(),
+        )
+    }
+
+    // Never log a successful reply: it may contain a window title, keymap or text.
+    pub fn result<T, E: Debug>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.finish(|| result.as_ref().err().map(|error| format!("{error:?}")));
+        result
+    }
+
+    pub fn run<T, E: Debug>(self, read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        self.result(read())
+    }
+
+    fn finish(&mut self, failure: impl FnOnce() -> Option<String>) {
+        let Some((context, function, request, start)) = self.0.take() else {
+            return;
+        };
+        let event = Event {
+            label: context.label,
+            function,
+            request,
+            elapsed: start.elapsed(),
+            failure: failure(),
+        };
+        let mut buffer = context.trace.0.lock().unwrap();
+        if buffer.events.len() == MAX_EVENTS {
+            buffer.events.pop_front();
+            buffer.omitted += 1;
+        }
+        buffer.events.push_back(event);
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        self.finish(|| Some("interrupted before returning a result".into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn trace_separates_plane_workers_from_observation_and_omits_reply_data() {
+        let trace = Trace::default();
+        trace
+            .scope("example", async {
+                let _ = Step::start("keyboard_map_for", "XkbGetMap")
+                    .result(Ok::<_, ()>("successful reply body"));
+                section("computer.open_app", async {
+                    tokio::task::spawn_blocking(carry(|| {
+                        let _ =
+                            Step::start("client_stack", "GetProperty _NET_CLIENT_LIST_STACKING")
+                                .result(Err::<(), _>("Connection"));
+                    }))
+                    .await
+                    .unwrap();
+                    drop(Step::start("LinuxSession::discover", "wait for X11 worker"));
+                })
+                .await;
+            })
+            .await;
+        let (omitted, events) = trace.drain();
+        assert_eq!(omitted, 0);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].label, "example");
+        assert!(!events[0].to_string().contains("successful reply body"));
+        assert_eq!(events[1].label, "computer.open_app");
+        assert_eq!(events[1].function, "client_stack");
+        assert_eq!(events[1].request, "GetProperty _NET_CLIENT_LIST_STACKING");
+        assert_eq!(events[1].failure.as_deref(), Some("\"Connection\""));
+        assert_eq!(
+            events[2].failure.as_deref(),
+            Some("interrupted before returning a result")
+        );
+        assert!(trace.drain().1.is_empty());
+    }
+}

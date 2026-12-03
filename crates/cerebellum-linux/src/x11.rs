@@ -52,6 +52,21 @@ pub enum Error {
     Unreadable,
 }
 
+// Measure issuance and the reply together unless the caller pipelines requests.
+#[cfg(feature = "desk-probe")]
+macro_rules! wire_step {
+    ($function:expr, $request:expr, $read:expr) => {
+        crate::desk_trace::Step::start($function, $request).run(|| Ok::<_, Error>($read))?
+    };
+}
+
+#[cfg(not(feature = "desk-probe"))]
+macro_rules! wire_step {
+    ($function:expr, $request:expr, $read:expr) => {
+        $read
+    };
+}
+
 impl From<x11rb::errors::ConnectionError> for Error {
     fn from(_: x11rb::errors::ConnectionError) -> Self {
         Self::Connection
@@ -93,7 +108,8 @@ struct BoundedStream(DefaultStream);
 
 impl Stream for BoundedStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
-        let deadline = Instant::now() + IO_LIMIT;
+        let started = Instant::now();
+        let deadline = started + IO_LIMIT;
         let mut fd = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: (if mode.readable() { libc::POLLIN } else { 0 })
@@ -109,10 +125,14 @@ impl Stream for BoundedStream {
                 return Ok(());
             }
             if n == 0 || left.is_zero() {
+                #[cfg(feature = "desk-probe")]
+                note_poll_failure(started, mode, io::ErrorKind::TimedOut);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
+                #[cfg(feature = "desk-probe")]
+                note_poll_failure(started, mode, error.kind());
                 return Err(error);
             }
         }
@@ -133,6 +153,18 @@ impl Stream for BoundedStream {
     ) -> io::Result<usize> {
         self.0.write_vectored(buf, fds)
     }
+}
+
+#[cfg(feature = "desk-probe")]
+fn note_poll_failure(started: Instant, mode: PollMode, error: io::ErrorKind) {
+    let direction = match (mode.readable(), mode.writable()) {
+        (true, false) => "read readiness",
+        (false, true) => "write readiness",
+        _ => "read/write readiness",
+    };
+    crate::desk_trace::Step::at("BoundedStream::poll", direction, started)
+        .result(Err::<(), _>(error))
+        .ok();
 }
 
 fn local_display(display: &str) -> Result<(u16, usize), Error> {
@@ -327,31 +359,63 @@ impl Connection {
         display: &str,
         authority: Option<&Path>,
     ) -> Result<(RustConnection<BoundedStream>, usize), Error> {
-        let (number, screen) = local_display(display)?;
-        let stream = connect_display_socket(Path::new(SOCKET_DIRECTORY), number)
-            .map_err(|_| Error::Connection)?;
-        let peer = read_peer_credentials(stream.as_fd()).map_err(|_| Error::Connection)?;
+        let (number, screen) = desk_step!(
+            "Connection::open_wire",
+            "parse local display",
+            local_display(display)
+        )?;
+        let stream = desk_step!(
+            "Connection::open_wire",
+            "connect Unix socket",
+            connect_display_socket(Path::new(SOCKET_DIRECTORY), number)
+        )
+        .map_err(|_| Error::Connection)?;
+        let peer = desk_step!(
+            "Connection::open_wire",
+            "read SO_PEERCRED",
+            read_peer_credentials(stream.as_fd())
+        )
+        .map_err(|_| Error::Connection)?;
         // SAFETY: getuid has no arguments and returns the caller's real uid.
         let uid = unsafe { libc::getuid() };
         if peer.pid <= 0 || (peer.uid != 0 && peer.uid != uid) {
-            return Err(Error::Connection);
+            return desk_step!(
+                "Connection::open_wire",
+                "validate X server PID/UID",
+                Err(Error::Connection)
+            );
         }
-        let (stream, (family, host)) =
-            DefaultStream::from_unix_stream(stream).map_err(|_| Error::Connection)?;
-        let cookie =
-            authority.and_then(|path| auth_cookie(path, family, &host, number).ok().flatten());
+        let (stream, (family, host)) = desk_step!(
+            "Connection::open_wire",
+            "prepare X socket stream",
+            DefaultStream::from_unix_stream(stream)
+        )
+        .map_err(|_| Error::Connection)?;
+        let cookie = authority.and_then(|path| {
+            desk_step!(
+                "Connection::open_wire",
+                "read Xauthority",
+                auth_cookie(path, family, &host, number)
+            )
+            .ok()
+            .flatten()
+        });
         let name = if cookie.is_some() {
             MIT_COOKIE.to_vec()
         } else {
             Vec::new()
         };
-        let wire = RustConnection::connect_to_stream_with_auth_info(
-            BoundedStream(stream),
-            screen,
-            name,
-            cookie.unwrap_or_default(),
-        )
-        .map_err(|_| Error::Connection)?;
+        let wire = desk_step!(
+            "Connection::open_wire",
+            "X11 setup/authentication",
+            RustConnection::connect_to_stream_with_auth_info(
+                BoundedStream(stream),
+                screen,
+                name,
+                cookie.unwrap_or_default(),
+            )
+            .map_err(|_| Error::Connection)
+        )?;
         Ok((wire, screen))
     }
 
@@ -363,31 +427,87 @@ impl Connection {
             Ok(wire.intern_atom(false, name)?.reply()?.atom)
         };
         let atoms = Atoms {
-            clients: atom(b"_NET_CLIENT_LIST_STACKING")?,
-            active: atom(b"_NET_ACTIVE_WINDOW")?,
-            restack: atom(b"_NET_RESTACK_WINDOW")?,
-            compositor: atom(format!("_NET_WM_CM_S{screen}").as_bytes())?,
+            clients: desk_step!(
+                "Connection::open",
+                "InternAtom _NET_CLIENT_LIST_STACKING",
+                atom(b"_NET_CLIENT_LIST_STACKING")
+            )?,
+            active: desk_step!(
+                "Connection::open",
+                "InternAtom _NET_ACTIVE_WINDOW",
+                atom(b"_NET_ACTIVE_WINDOW")
+            )?,
+            restack: desk_step!(
+                "Connection::open",
+                "InternAtom _NET_RESTACK_WINDOW",
+                atom(b"_NET_RESTACK_WINDOW")
+            )?,
+            compositor: desk_step!(
+                "Connection::open",
+                "InternAtom _NET_WM_CM_Sn",
+                atom(format!("_NET_WM_CM_S{screen}").as_bytes())
+            )?,
         };
         let has =
             |name| -> Result<bool, Error> { Ok(wire.query_extension(name)?.reply()?.present) };
         let facilities = Facilities {
-            composite: has(composite::X11_EXTENSION_NAME.as_bytes())?
-                && wire
-                    .composite_query_version(0, 4)?
-                    .reply()
-                    .is_ok_and(|v| (v.major_version, v.minor_version) >= (0, 2)),
-            damage: has(damage::X11_EXTENSION_NAME.as_bytes())?
-                && wire
-                    .damage_query_version(1, 1)?
-                    .reply()
-                    .is_ok_and(|v| v.major_version == 1),
-            resource: has(res::X11_EXTENSION_NAME.as_bytes())?
-                && wire
-                    .res_query_version(1, 2)?
-                    .reply()
-                    .is_ok_and(|v| (v.server_major, v.server_minor) >= (1, 2)),
+            composite: desk_step!(
+                "Connection::open",
+                "QueryExtension COMPOSITE",
+                has(composite::X11_EXTENSION_NAME.as_bytes())
+            )? && {
+                let request = desk_step!(
+                    "Connection::open",
+                    "send Composite QueryVersion",
+                    wire.composite_query_version(0, 4)
+                )?;
+                desk_step!(
+                    "Connection::open",
+                    "reply Composite QueryVersion",
+                    request.reply()
+                )
+                .is_ok_and(|v| (v.major_version, v.minor_version) >= (0, 2))
+            },
+            damage: desk_step!(
+                "Connection::open",
+                "QueryExtension DAMAGE",
+                has(damage::X11_EXTENSION_NAME.as_bytes())
+            )? && {
+                let request = desk_step!(
+                    "Connection::open",
+                    "send Damage QueryVersion",
+                    wire.damage_query_version(1, 1)
+                )?;
+                desk_step!(
+                    "Connection::open",
+                    "reply Damage QueryVersion",
+                    request.reply()
+                )
+                .is_ok_and(|v| v.major_version == 1)
+            },
+            resource: desk_step!(
+                "Connection::open",
+                "QueryExtension X-Resource",
+                has(res::X11_EXTENSION_NAME.as_bytes())
+            )? && {
+                let request = desk_step!(
+                    "Connection::open",
+                    "send XRes QueryVersion",
+                    wire.res_query_version(1, 2)
+                )?;
+                desk_step!(
+                    "Connection::open",
+                    "reply XRes QueryVersion",
+                    request.reply()
+                )
+                .is_ok_and(|v| (v.server_major, v.server_minor) >= (1, 2))
+            },
         };
-        let shape = has(shape::X11_EXTENSION_NAME.as_bytes())?;
+        let shape = desk_step!(
+            "Connection::open",
+            "QueryExtension SHAPE",
+            has(shape::X11_EXTENSION_NAME.as_bytes())
+        )?;
         Ok(Self {
             wire,
             display: display.to_owned(),
@@ -434,9 +554,17 @@ impl Connection {
     }
 
     pub fn sync_sequence(&self) -> Result<u64, Error> {
-        let request = self.wire.get_input_focus()?;
+        let request = desk_step!(
+            "Connection::sync_sequence",
+            "send GetInputFocus",
+            self.wire.get_input_focus()
+        )?;
         let sequence = request.sequence_number();
-        request.reply()?;
+        desk_step!(
+            "Connection::sync_sequence",
+            "reply GetInputFocus",
+            request.reply()
+        )?;
         Ok(sequence)
     }
 
@@ -464,39 +592,61 @@ impl Connection {
     }
 
     pub fn xtest_available(&self) -> bool {
-        self.wire
-            .xtest_get_version(2, 2)
+        desk_step!(
+            "Connection::xtest_available",
+            "send XTEST GetVersion",
+            self.wire.xtest_get_version(2, 2)
+        )
+        .ok()
+        .and_then(|request| {
+            desk_step!(
+                "Connection::xtest_available",
+                "reply XTEST GetVersion",
+                request.reply()
+            )
             .ok()
-            .and_then(|request| request.reply().ok())
-            .is_some_and(|v| (v.major_version, v.minor_version) >= (2, 2))
+        })
+        .is_some_and(|v| (v.major_version, v.minor_version) >= (2, 2))
     }
 
     fn select_raw_input(&self) -> Result<(), Error> {
-        let version = self.wire.xinput_xi_query_version(2, 1)?.reply()?;
+        let version = wire_step!(
+            "Connection::select_raw_input",
+            "XIQueryVersion",
+            self.wire.xinput_xi_query_version(2, 1)?.reply()?
+        );
         if (version.major_version, version.minor_version) < (2, 1) {
-            return Err(Error::Unreadable);
+            return desk_step!(
+                "Connection::select_raw_input",
+                "validate XIQueryVersion",
+                Err(Error::Unreadable)
+            );
         }
-        self.wire
-            .xinput_xi_select_events(
-                self.root(),
-                &[
-                    xinput::EventMask {
-                        deviceid: u16::from(xinput::Device::ALL_MASTER),
-                        mask: vec![
-                            xinput::XIEventMask::RAW_KEY_PRESS
-                                | xinput::XIEventMask::RAW_KEY_RELEASE
-                                | xinput::XIEventMask::RAW_BUTTON_PRESS
-                                | xinput::XIEventMask::RAW_BUTTON_RELEASE
-                                | xinput::XIEventMask::RAW_MOTION,
-                        ],
-                    },
-                    xinput::EventMask {
-                        deviceid: u16::from(xinput::Device::ALL),
-                        mask: vec![xinput::XIEventMask::HIERARCHY],
-                    },
-                ],
-            )?
-            .check()?;
+        wire_step!(
+            "Connection::select_raw_input",
+            "XISelectEvents",
+            self.wire
+                .xinput_xi_select_events(
+                    self.root(),
+                    &[
+                        xinput::EventMask {
+                            deviceid: u16::from(xinput::Device::ALL_MASTER),
+                            mask: vec![
+                                xinput::XIEventMask::RAW_KEY_PRESS
+                                    | xinput::XIEventMask::RAW_KEY_RELEASE
+                                    | xinput::XIEventMask::RAW_BUTTON_PRESS
+                                    | xinput::XIEventMask::RAW_BUTTON_RELEASE
+                                    | xinput::XIEventMask::RAW_MOTION,
+                            ],
+                        },
+                        xinput::EventMask {
+                            deviceid: u16::from(xinput::Device::ALL),
+                            mask: vec![xinput::XIEventMask::HIERARCHY],
+                        },
+                    ],
+                )?
+                .check()?
+        );
         Ok(())
     }
 
@@ -618,14 +768,27 @@ impl Connection {
 
     pub fn begin_input_observation(&self) -> Result<InputDevices, Error> {
         self.select_raw_input()?;
-        if !self.wire.xkb_use_extension(1, 0)?.reply()?.supported {
-            return Err(Error::Unreadable);
+        if !wire_step!(
+            "Connection::begin_input_observation",
+            "XkbUseExtension",
+            self.wire.xkb_use_extension(1, 0)?.reply()?
+        )
+        .supported
+        {
+            return desk_step!(
+                "Connection::begin_input_observation",
+                "validate XkbUseExtension",
+                Err(Error::Unreadable)
+            );
         }
-        let devices = self
-            .wire
-            .xinput_xi_query_device(xinput::Device::ALL)?
-            .reply()?
-            .infos;
+        let devices = wire_step!(
+            "Connection::begin_input_observation",
+            "XIQueryDevice",
+            self.wire
+                .xinput_xi_query_device(xinput::Device::ALL)?
+                .reply()?
+        )
+        .infos;
         let mut keyboard = None;
         let mut pointer = None;
         let mut has_physical_slave = false;
@@ -654,16 +817,20 @@ impl Connection {
             } else {
                 xkb::EventType::default()
             };
-            self.wire
-                .xkb_select_events(
-                    device,
-                    xkb::EventType::default(),
-                    xkb::EventType::NEW_KEYBOARD_NOTIFY | state,
-                    keyboard_map_parts(),
-                    keyboard_map_parts(),
-                    &xkb::SelectEventsAux::default(),
-                )?
-                .check()?;
+            wire_step!(
+                "Connection::begin_input_observation",
+                "XkbSelectEvents",
+                self.wire
+                    .xkb_select_events(
+                        device,
+                        xkb::EventType::default(),
+                        xkb::EventType::NEW_KEYBOARD_NOTIFY | state,
+                        keyboard_map_parts(),
+                        keyboard_map_parts(),
+                        &xkb::SelectEventsAux::default(),
+                    )?
+                    .check()?
+            );
         }
         Ok(InputDevices {
             keyboard,
@@ -813,10 +980,13 @@ impl Connection {
     }
 
     pub fn keyboard_state(&self) -> Result<KeyboardState, Error> {
-        let s = self
-            .wire
-            .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))?
-            .reply()?;
+        let s = wire_step!(
+            "Connection::keyboard_state",
+            "XkbGetState",
+            self.wire
+                .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))?
+                .reply()?
+        );
         Ok(KeyboardState {
             group: s.group.into(),
             locked_group: s.locked_group.into(),
@@ -830,29 +1000,32 @@ impl Connection {
     }
 
     fn read_keyboard_map(&self, device: u16) -> Result<xkb::GetMapReply, Error> {
-        Ok(self
-            .wire
-            .xkb_get_map(
-                device,
-                keyboard_map_parts(),
-                xkb::MapPart::default(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                xkb::VMod::default(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            )?
-            .reply()?)
+        Ok(wire_step!(
+            "Connection::read_keyboard_map",
+            "XkbGetMap",
+            self.wire
+                .xkb_get_map(
+                    device,
+                    keyboard_map_parts(),
+                    xkb::MapPart::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    xkb::VMod::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )?
+                .reply()?
+        ))
     }
 
     pub fn keyboard_map(&self) -> Result<KeyboardMap, Error> {
@@ -972,10 +1145,14 @@ impl Connection {
     }
 
     pub fn request_active(&self, window: u32, current: Option<u32>) -> Result<(), Error> {
-        self.root_message(
-            window,
-            self.atoms.active,
-            [2, 0, current.unwrap_or(0), 0, 0],
+        desk_step!(
+            "Connection::request_active",
+            "SendEvent _NET_ACTIVE_WINDOW",
+            self.root_message(
+                window,
+                self.atoms.active,
+                [2, 0, current.unwrap_or(0), 0, 0],
+            )
         )
     }
 
@@ -1139,15 +1316,22 @@ impl Connection {
     }
 
     pub fn client_stack(&self) -> Result<Vec<u32>, Error> {
-        self.window_property(self.atoms.clients, MAX_PROPERTY_WINDOWS)
+        desk_step!(
+            "Connection::client_stack",
+            "GetProperty _NET_CLIENT_LIST_STACKING",
+            self.window_property(self.atoms.clients, MAX_PROPERTY_WINDOWS)
+        )
     }
 
     pub fn active_window(&self) -> Result<Option<u32>, Error> {
-        Ok(self
-            .window_property(self.atoms.active, 1)?
-            .first()
-            .copied()
-            .filter(|window| *window != 0))
+        Ok(desk_step!(
+            "Connection::active_window",
+            "GetProperty _NET_ACTIVE_WINDOW",
+            self.window_property(self.atoms.active, 1)
+        )?
+        .first()
+        .copied()
+        .filter(|window| *window != 0))
     }
 
     pub fn compositor(&self) -> Result<Option<u32>, Error> {
@@ -1161,16 +1345,23 @@ impl Connection {
 
     pub fn owner_pid(&self, window: u32) -> Result<Option<u32>, Error> {
         if !self.facilities.resource || window == 0 || window == self.root() {
-            return Err(Error::Unreadable);
+            return desk_step!(
+                "Connection::owner_pid",
+                "validate XRes support and window",
+                Err(Error::Unreadable)
+            );
         }
-        let ids = self
-            .wire
-            .res_query_client_ids(&[res::ClientIdSpec {
-                client: window,
-                mask: res::ClientIdMask::LOCAL_CLIENT_PID,
-            }])?
-            .reply()?
-            .ids;
+        let ids = wire_step!(
+            "Connection::owner_pid",
+            "XRes QueryClientIds",
+            self.wire
+                .res_query_client_ids(&[res::ClientIdSpec {
+                    client: window,
+                    mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+                }])?
+                .reply()?
+        )
+        .ids;
         Ok(match ids.as_slice() {
             [id] if id.spec.mask == res::ClientIdMask::LOCAL_CLIENT_PID => {
                 match id.value.as_slice() {
@@ -1223,10 +1414,22 @@ impl Connection {
     }
 
     pub fn facts(&self, window: u32) -> Result<WindowFacts, Error> {
-        let attributes = self.wire.get_window_attributes(window)?;
-        let geometry = self.wire.get_geometry(window)?;
-        let a = attributes.reply()?;
-        let g = geometry.reply()?;
+        let attributes = desk_step!(
+            "Connection::facts",
+            "send GetWindowAttributes",
+            self.wire.get_window_attributes(window)
+        )?;
+        let geometry = desk_step!(
+            "Connection::facts",
+            "send GetGeometry",
+            self.wire.get_geometry(window)
+        )?;
+        let a = desk_step!(
+            "Connection::facts",
+            "reply GetWindowAttributes",
+            attributes.reply()
+        )?;
+        let g = desk_step!("Connection::facts", "reply GetGeometry", geometry.reply())?;
         Ok(WindowFacts {
             input_output: a.class == xproto::WindowClass::INPUT_OUTPUT,
             override_redirect: a.override_redirect,

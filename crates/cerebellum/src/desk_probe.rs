@@ -75,7 +75,7 @@ impl DeskProbeCalls {
         }
         let (plane, management) = (Arc::clone(plane), Arc::clone(&self.planes.management));
         let clock = Arc::clone(&self.planes.lease_clock);
-        self.serve(name, move |cancel| async move {
+        let call = self.serve(name, move |cancel| async move {
             plane
                 .serve(
                     servable(name).expect("an admitted computer capability"),
@@ -93,8 +93,8 @@ impl DeskProbeCalls {
                 )
                 .await
                 .unwrap_or_else(|error| json!({"outcome":"withheld", "error":format!("{error:?}")}))
-        })
-        .await
+        });
+        cerebellum_linux::desk_trace::section(name, call).await
     }
 
     /// Run a computer call with production terminal arbitration, deadlines and

@@ -107,6 +107,10 @@ impl Planes {
         all(target_os = "linux", not(feature = "desk-probe")),
         doc = "\nThe Linux desk target hook is unavailable without the probe feature.\n\n```compile_fail,E0433\nlet _ = cerebellum::desk_probe::DeskProbeCalls::require_linux_target;\n```"
     )]
+    #[cfg_attr(
+        all(target_os = "linux", not(feature = "desk-probe")),
+        doc = "\nThe Linux desk trace is also unavailable without the probe feature.\n\n```compile_fail,E0433\nlet _ = cerebellum_linux::desk_trace::Trace::default();\n```"
+    )]
     pub fn with_browser_config_journaling(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,

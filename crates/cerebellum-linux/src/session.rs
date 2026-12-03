@@ -59,33 +59,48 @@ struct SocketPaths<'a> {
 pub async fn resolve(require_accessibility: bool) -> Result<DesktopSession, SessionRefusal> {
     // Use the real system bus rather than treating a launcher's environment as
     // authority for logind's session and lock-state readings.
-    let system = connect("unix:path=/run/dbus/system_bus_socket")
-        .await
-        .map_err(|_| NoSupportedSession)?;
+    let system = desk_step!(
+        "session::resolve",
+        "connect system D-Bus",
+        connect("unix:path=/run/dbus/system_bus_socket")
+            .await
+            .map_err(|_| NoSupportedSession)
+    )?;
     // SAFETY: geteuid has no arguments and returns the caller's effective uid.
     let uid = unsafe { libc::geteuid() };
     let runtime = PathBuf::from(format!("/run/user/{uid}"));
     let manager_address = format!("unix:path={}/bus", runtime.display());
-    let user = connect(&manager_address).await.ok();
-    resolve_on(
-        &system,
-        user.as_ref(),
-        uid,
-        std::process::id(),
-        &SocketPaths {
-            runtime: &runtime,
-            x11: Path::new(SOCKET_DIRECTORY),
-        },
-        || {
-            std::env::vars_os()
-                .filter_map(|(key, value)| {
-                    Some((key.into_string().ok()?, value.into_string().ok()?))
-                })
-                .collect()
-        },
-        require_accessibility,
+    let user = desk_step!(
+        "session::resolve",
+        "connect user-manager D-Bus (optional)",
+        connect(&manager_address)
+            .await
+            .map_err(|_| NoSupportedSession)
     )
-    .await
+    .ok();
+    desk_step!(
+        "session::resolve",
+        "discover logind/AT-SPI session",
+        resolve_on(
+            &system,
+            user.as_ref(),
+            uid,
+            std::process::id(),
+            &SocketPaths {
+                runtime: &runtime,
+                x11: Path::new(SOCKET_DIRECTORY),
+            },
+            || {
+                std::env::vars_os()
+                    .filter_map(|(key, value)| {
+                        Some((key.into_string().ok()?, value.into_string().ok()?))
+                    })
+                    .collect()
+            },
+            require_accessibility,
+        )
+        .await
+    )
 }
 
 async fn connect(address: &str) -> zbus::Result<Connection> {
@@ -215,14 +230,27 @@ async fn bind_x11_display(
     manager_display: &str,
 ) -> Result<(), SessionRefusal> {
     let number = x11_display_number(manager_display).ok_or(NoSupportedSession)?;
-    let socket =
-        connect_display_socket(socket_directory, number).map_err(|_| NoSupportedSession)?;
-    let peer = read_peer_credentials(socket.as_fd()).map_err(|_| NoSupportedSession)?;
+    let socket = desk_step!(
+        "bind_x11_display",
+        "connect Unix socket",
+        connect_display_socket(socket_directory, number)
+    )
+    .map_err(|_| NoSupportedSession)?;
+    let peer = desk_step!(
+        "bind_x11_display",
+        "read SO_PEERCRED",
+        read_peer_credentials(socket.as_fd())
+    )
+    .map_err(|_| NoSupportedSession)?;
     let pid = u32::try_from(peer.pid)
         .ok()
         .filter(|&pid| pid != 0)
         .ok_or(NoSupportedSession)?;
-    require_x11_peer_uid(peer.uid, uid)?;
+    desk_step!(
+        "bind_x11_display",
+        "validate X server UID",
+        require_x11_peer_uid(peer.uid, uid)
+    )?;
     let process = SocketPeerProcess::open(socket.as_fd(), pid).map_err(|_| NoSupportedSession)?;
     let generation = || {
         process
@@ -232,9 +260,13 @@ async fn bind_x11_display(
     // logind takes a numeric PID. Read the held process on both sides of the
     // call so a session reply about a reused PID cannot pass.
     let before = generation()?;
-    let peer_session = session_of(system, logind_owner, pid)
-        .await
-        .map_err(|_| NoSupportedSession)?;
+    let peer_session = desk_step!(
+        "bind_x11_display",
+        "logind GetSessionByPID for X server",
+        session_of(system, logind_owner, pid)
+            .await
+            .map_err(|_| NoSupportedSession)
+    )?;
     if generation()? != before || &peer_session != selected {
         return Err(NoSupportedSession);
     }
@@ -253,7 +285,11 @@ async fn resolve_on(
     let logind_owner = unique_owner(system, LOGIN)
         .await
         .map_err(|_| NoSupportedSession)?;
-    let selected = selected_session(system, &logind_owner, uid, pid).await?;
+    let selected = desk_step!(
+        "session::resolve_on",
+        "select caller's logind session",
+        selected_session(system, &logind_owner, uid, pid).await
+    )?;
     type ListedSession = (String, u32, String, String, OwnedObjectPath);
     let sessions: Vec<ListedSession> = logind(system, &logind_owner, "ListSessions", &())
         .await
@@ -281,7 +317,11 @@ async fn resolve_on(
         graphical = Some((id, kind));
     }
     let (id, kind) = graphical.ok_or(NoSupportedSession)?;
-    let manager = manager_environment(user).await?;
+    let manager = desk_step!(
+        "session::resolve_on",
+        "read user-manager Environment",
+        manager_environment(user).await
+    )?;
     let manager_read = manager.is_some();
     let environment = manager.unwrap_or_else(fallback);
     let session_type = match kind {
@@ -308,15 +348,19 @@ async fn resolve_on(
                     return Err(NoSupportedSession);
                 }
                 let manager_display = environment.get("DISPLAY").ok_or(NoSupportedSession)?;
-                bind_x11_display(
-                    system,
-                    &logind_owner,
-                    &selected,
-                    uid,
-                    sockets.x11,
-                    manager_display,
-                )
-                .await?;
+                desk_step!(
+                    "session::resolve_on",
+                    "bind X11 socket peer to logind session",
+                    bind_x11_display(
+                        system,
+                        &logind_owner,
+                        &selected,
+                        uid,
+                        sockets.x11,
+                        manager_display,
+                    )
+                    .await
+                )?;
             } else if environment.get("DISPLAY") != Some(&display) {
                 return Err(NoSupportedSession);
             }
@@ -359,11 +403,19 @@ async fn resolve_on(
         }
     }
     let accessibility = if require_accessibility {
-        Some(accessibility_bus(&environment).await?)
+        Some(desk_step!(
+            "session::resolve_on",
+            "identify AT-SPI bus",
+            accessibility_bus(&environment).await
+        )?)
     } else {
         None
     };
-    let locked = session_property(system, &logind_owner, &selected, "LockedHint").await?;
+    let locked = desk_step!(
+        "session::resolve_on",
+        "read logind LockedHint",
+        session_property(system, &logind_owner, &selected, "LockedHint").await
+    )?;
     Ok(DesktopSession {
         id,
         kind,
@@ -407,13 +459,25 @@ async fn accessibility_bus(environment: &Environment) -> Result<AccessibilityBus
     let address = if let Some(address) = environment.get("AT_SPI_BUS_ADDRESS") {
         address.clone()
     } else {
-        let session_address = environment
-            .get("DBUS_SESSION_BUS_ADDRESS")
-            .ok_or(NoSupportedSession)?;
-        let session = connect(session_address)
-            .await
-            .map_err(|_| NoSupportedSession)?;
-        accessibility_address_on(&session).await?
+        let session_address = desk_step!(
+            "accessibility_bus",
+            "look up DBUS_SESSION_BUS_ADDRESS",
+            environment
+                .get("DBUS_SESSION_BUS_ADDRESS")
+                .ok_or(NoSupportedSession)
+        )?;
+        let session = desk_step!(
+            "accessibility_bus",
+            "connect session D-Bus",
+            connect(session_address)
+                .await
+                .map_err(|_| NoSupportedSession)
+        )?;
+        desk_step!(
+            "accessibility_bus",
+            "org.a11y.Bus.GetAddress",
+            accessibility_address_on(&session).await
+        )?
     };
     crate::atspi::Bus::identify(&address)
         .await

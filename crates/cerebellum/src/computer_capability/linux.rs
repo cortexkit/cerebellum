@@ -22,6 +22,8 @@ use cerebellum_linux::identity::{
 };
 use cerebellum_linux::session::{self, AccessibilityBus, DesktopSession, Environment, SessionKind};
 use cerebellum_linux::x11;
+#[cfg(feature = "desk-probe")]
+use cerebellum_linux::{desk_step, desk_trace};
 use cerebellum_linux::{place_desktop_scope, DesktopExit, ProcessGeneration};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -38,6 +40,13 @@ use crate::computer_grants::{
 };
 use crate::management::{AppRefusal, ManagementPlane};
 use crate::{CancelHandle, ComputerReleaseInputs, JournalPersistence};
+
+#[cfg(not(feature = "desk-probe"))]
+macro_rules! desk_step {
+    ($function:expr, $request:expr, $result:expr) => {
+        $result
+    };
+}
 
 pub(crate) const IDENTITY_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION");
@@ -239,12 +248,20 @@ impl X11Epoch {
         observe: bool,
     ) -> Result<Arc<Self>, x11::Error> {
         let open_seat = || {
-            Seat::open(&endpoint.display, endpoint.authority.as_deref())
-                .ok()
-                .map(Arc::new)
+            desk_step!(
+                "X11Epoch::refresh",
+                "open X11 input seat (optional)",
+                Seat::open(&endpoint.display, endpoint.authority.as_deref())
+            )
+            .ok()
+            .map(Arc::new)
         };
         let current = if let Some(previous) = previous.filter(|x| x.endpoint == endpoint) {
-            previous.desktop.connection.check()?;
+            desk_step!(
+                "X11Epoch::refresh",
+                "check cached X11 connection",
+                previous.desktop.connection.check()
+            )?;
             if observe && !previous.seat.as_ref().is_some_and(|seat| seat.is_live()) {
                 if let Some(seat) = open_seat() {
                     Arc::new(Self {
@@ -262,8 +279,11 @@ impl X11Epoch {
                 previous
             }
         } else {
-            let connection =
-                x11::Connection::open(&endpoint.display, endpoint.authority.as_deref())?;
+            let connection = desk_step!(
+                "X11Epoch::refresh",
+                "open X11 desktop connection",
+                x11::Connection::open(&endpoint.display, endpoint.authority.as_deref())
+            )?;
             let post_event = observe && connection.xtest_available();
             let seat = if post_event { open_seat() } else { None };
             Arc::new(Self {
@@ -612,7 +632,11 @@ impl LinuxSession {
         Self {
             read: Box::new(move || {
                 Box::pin(async move {
-                    let desktop = session::resolve(require_accessibility).await?;
+                    let desktop = desk_step!(
+                        "LinuxSession::read",
+                        "resolve logind/AT-SPI session",
+                        session::resolve(require_accessibility).await
+                    )?;
                     // Session discovery has asked the bus daemon for its ID.
                     // DISPLAY alone proves none of the X11 facilities.
                     let permissions = PermissionLivenessReport::from_results(
@@ -666,7 +690,11 @@ impl LinuxSession {
     async fn refresh_with_environment(
         &self,
     ) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
-        let discovered = self.discover().await?;
+        let discovered = desk_step!(
+            "LinuxSession::refresh_with_environment",
+            "discover desktop epoch",
+            self.discover().await
+        )?;
         let (epoch, _, _) = &discovered;
         let Some(bus) = &epoch.bus else {
             return Ok(discovered);
@@ -679,9 +707,12 @@ impl LinuxSession {
         let (mut cache, waited) = match self.daemon_proof.clone().try_lock_owned() {
             Ok(cache) => (cache, false),
             Err(_) => (
-                timeout_at(deadline, self.daemon_proof.clone().lock_owned())
-                    .await
-                    .map_err(|_| refusal)?,
+                desk_step!(
+                    "LinuxSession::refresh_with_environment",
+                    "wait for AT-SPI proof lock",
+                    timeout_at(deadline, self.daemon_proof.clone().lock_owned()).await
+                )
+                .map_err(|_| refusal)?,
                 true,
             ),
         };
@@ -703,27 +734,31 @@ impl LinuxSession {
             let before = Instant::now();
             // Keep the proof lock in the worker so a timed-out proof cannot
             // be followed by more workers while the original is still running.
-            let mut probe = tokio::task::spawn_blocking(move || {
+            let prove = move || {
                 let default_readings = DaemonReadings::default();
                 let readings = &default_readings;
                 #[cfg(test)]
                 let readings = daemon_readings.as_deref().unwrap_or(readings);
-                let proof = prove_accessibility_daemon(
-                    &bus,
-                    readings,
-                    |bus| {
+                let proof = desk_step!(
+                    "LinuxSession::refresh_with_environment",
+                    "prove AT-SPI daemon executable",
+                    prove_accessibility_daemon(
+                        &bus,
+                        readings,
+                        |bus| {
+                            #[cfg(test)]
+                            if let Some(prove) = daemon_proof {
+                                return prove(bus.daemon_peer().pid);
+                            }
+                            bus.read_daemon_identity(
+                                identity
+                                    .as_deref()
+                                    .ok_or(IdentityRefusal::AppIdentityUnproven)?,
+                            )
+                        },
                         #[cfg(test)]
-                        if let Some(prove) = daemon_proof {
-                            return prove(bus.daemon_peer().pid);
-                        }
-                        bus.read_daemon_identity(
-                            identity
-                                .as_deref()
-                                .ok_or(IdentityRefusal::AppIdentityUnproven)?,
-                        )
-                    },
-                    #[cfg(test)]
-                    |step| trace_atspi_daemon(trace, format_args!("{step}")),
+                        |step| trace_atspi_daemon(trace, format_args!("{step}")),
+                    )
                 );
                 #[cfg(test)]
                 trace_atspi_daemon(
@@ -735,8 +770,15 @@ impl LinuxSession {
                     ),
                 );
                 (cache, proof)
-            });
-            let proved = timeout_at(deadline, &mut probe).await;
+            };
+            #[cfg(feature = "desk-probe")]
+            let prove = desk_trace::carry(prove);
+            let mut probe = tokio::task::spawn_blocking(prove);
+            let proved = desk_step!(
+                "LinuxSession::refresh_with_environment",
+                "wait for AT-SPI daemon proof worker",
+                timeout_at(deadline, &mut probe).await
+            );
             cache = match proved {
                 Ok(Ok((cache, Ok(_)))) => cache,
                 failure => {
@@ -747,7 +789,15 @@ impl LinuxSession {
                         before.elapsed(),
                         failure.as_ref().map(|r| r.as_ref().map(|(_, proof)| proof)),
                     ));
-                    #[cfg(not(test))]
+                    #[cfg(feature = "desk-probe")]
+                    let _ = desk_step!(
+                        "LinuxSession::refresh_with_environment",
+                        "AT-SPI daemon proof worker refused",
+                        Err::<(), _>(failure.as_ref().map(|worker| {
+                            worker.as_ref().map(|(_, proof)| proof.as_ref().map(|_| ()))
+                        }))
+                    );
+                    #[cfg(not(any(test, feature = "desk-probe")))]
                     let _ = failure;
                     return Err(refusal);
                 }
@@ -757,15 +807,21 @@ impl LinuxSession {
         // A session or its bus can change while K1 runs. Re-read the selection
         // before installing a verdict; never use the replacement for this call.
         let checked = if cold || waited {
-            timeout_at(deadline, self.discover())
-                .await
-                .map_err(|_| refusal)??
+            desk_step!(
+                "LinuxSession::refresh_with_environment",
+                "wait for post-proof desktop rediscovery",
+                timeout_at(deadline, self.discover()).await
+            )
+            .map_err(|_| refusal)??
         } else {
             discovered
         };
-        let latch = timeout_at(deadline, self.epoch.lock())
-            .await
-            .map_err(|_| refusal)?;
+        let latch = desk_step!(
+            "LinuxSession::refresh_with_environment",
+            "wait for post-proof epoch lock",
+            timeout_at(deadline, self.epoch.lock()).await
+        )
+        .map_err(|_| refusal)?;
         let Some((current, locked)) = latch
             .as_ref()
             .filter(|(current, _)| current.serial == serial && checked.0.serial == serial)
@@ -774,21 +830,37 @@ impl LinuxSession {
             self.trace_atspi_daemon(format_args!(
                 "session or AT-SPI epoch changed during daemon admission"
             ));
-            return Err(LinuxRefusal::AccessibilityBusReplaced);
+            return desk_step!(
+                "LinuxSession::refresh_with_environment",
+                "compare AT-SPI and session epochs after daemon proof",
+                Err(LinuxRefusal::AccessibilityBusReplaced)
+            );
         };
-        let bus = current.bus.as_ref().ok_or(refusal)?;
+        let bus = desk_step!(
+            "LinuxSession::refresh_with_environment",
+            "require a current AT-SPI connection",
+            current.bus.as_ref().ok_or(refusal)
+        )?;
         if !accessibility_daemon_generation_is_current(bus) {
             *cache = None;
             #[cfg(test)]
             self.trace_atspi_daemon(format_args!(
                 "SO_PEERCRED UID or daemon generation changed before admission"
             ));
-            return Err(refusal);
+            return desk_step!(
+                "LinuxSession::refresh_with_environment",
+                "check AT-SPI peer UID and daemon generation",
+                Err(refusal)
+            );
         }
         if Instant::now() >= deadline {
             #[cfg(test)]
             self.trace_atspi_daemon(format_args!("daemon admission deadline elapsed before the final epoch and generation check completed"));
-            return Err(refusal);
+            return desk_step!(
+                "LinuxSession::refresh_with_environment",
+                "check remaining AT-SPI admission deadline",
+                Err(refusal)
+            );
         }
         if cold {
             *cache = Some(serial);
@@ -798,20 +870,54 @@ impl LinuxSession {
 
     async fn discover(&self) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
         let deadline = Instant::now() + SESSION_READ_LIMIT;
-        let mut latch = timeout_at(deadline, self.epoch.lock())
-            .await
-            .map_err(|_| LinuxRefusal::NoSupportedSession)?;
-        let mut reading = match timeout_at(deadline, (self.read)()).await {
+        let mut latch = desk_step!(
+            "LinuxSession::discover",
+            "wait for epoch lock",
+            timeout_at(deadline, self.epoch.lock()).await
+        )
+        .map_err(|_| LinuxRefusal::NoSupportedSession)?;
+        let mut reading = match desk_step!(
+            "LinuxSession::discover",
+            "wait for session reading",
+            timeout_at(deadline, (self.read)()).await
+        ) {
             Ok(Ok(reading)) => reading,
             Ok(Err(_)) | Err(_) => {
                 *latch = None;
-                return Err(LinuxRefusal::NoSupportedSession);
+                return desk_step!(
+                    "LinuxSession::discover",
+                    "refuse failed session reading",
+                    Err(LinuxRefusal::NoSupportedSession)
+                );
             }
         };
         let x11 = if self.connect_x11 && reading.desktop.kind == SessionKind::X11 {
-            let Some(endpoint) = X11Endpoint::read(&reading.desktop) else {
+            #[cfg(feature = "desk-probe")]
+            let endpoint_read = desk_trace::Step::start(
+                "LinuxSession::discover",
+                if reading.desktop.environment.contains_key("XAUTHORITY") {
+                    "select X11 endpoint using session XAUTHORITY"
+                } else if reading.desktop.environment.contains_key("HOME") {
+                    "select X11 endpoint using session HOME/.Xauthority"
+                } else {
+                    "select X11 endpoint without session authority"
+                },
+            );
+            let endpoint = X11Endpoint::read(&reading.desktop);
+            #[cfg(feature = "desk-probe")]
+            let _ = endpoint_read.result(
+                endpoint
+                    .as_ref()
+                    .map(|_| ())
+                    .ok_or(LinuxRefusal::NoSupportedSession),
+            );
+            let Some(endpoint) = endpoint else {
                 *latch = None;
-                return Err(LinuxRefusal::NoSupportedSession);
+                return desk_step!(
+                    "LinuxSession::discover",
+                    "select X11 endpoint from session environment",
+                    Err(LinuxRefusal::NoSupportedSession)
+                );
             };
             let previous = latch
                 .as_ref()
@@ -819,15 +925,37 @@ impl LinuxSession {
                 .and_then(|(epoch, _)| epoch.x11.clone());
             let observe =
                 (self.fronting_reviewed || self.takeover_reviewed) && !reading.desktop.locked;
-            let probe =
-                tokio::task::spawn_blocking(move || X11Epoch::refresh(endpoint, previous, observe));
-            match timeout_at(deadline, probe).await {
+            let refresh = move || {
+                desk_step!(
+                    "LinuxSession::discover",
+                    "refresh X11 epoch on worker",
+                    X11Epoch::refresh(endpoint, previous, observe)
+                )
+            };
+            #[cfg(feature = "desk-probe")]
+            let refresh = desk_trace::carry(refresh);
+            let probe = tokio::task::spawn_blocking(refresh);
+            match desk_step!(
+                "LinuxSession::discover",
+                "wait for X11 epoch refresh worker",
+                timeout_at(deadline, probe).await
+            ) {
                 Ok(Ok(Ok(x11))) => {
                     reading.x11_connection = Some(x11.connection_id);
                     reading.permissions = x11_permissions(&reading.permissions, &x11, observe);
                     Some(x11)
                 }
-                _ => {
+                failure => {
+                    #[cfg(feature = "desk-probe")]
+                    let _ = desk_step!(
+                        "LinuxSession::discover",
+                        "X11 epoch refresh worker refused",
+                        Err::<(), _>(failure.as_ref().map(|worker| {
+                            worker.as_ref().map(|result| result.as_ref().map(|_| ()))
+                        }))
+                    );
+                    #[cfg(not(feature = "desk-probe"))]
+                    let _ = failure;
                     *latch = None;
                     return Err(LinuxRefusal::NoSupportedSession);
                 }
@@ -854,7 +982,11 @@ impl LinuxSession {
             previous.as_ref().and_then(|epoch| epoch.bus.as_ref()),
         ) {
             (Some(accessibility), Some(bus)) => {
-                let checked = timeout_at(deadline, bus.check_id(&accessibility.id)).await;
+                let checked = desk_step!(
+                    "LinuxSession::discover",
+                    "wait for cached AT-SPI GetId",
+                    timeout_at(deadline, bus.check_id(&accessibility.id)).await
+                );
                 if !matches!(checked, Ok(Ok(()))) {
                     #[cfg(test)]
                     self.trace_atspi_daemon(format_args!("cached GetId failed: {checked:?}"));
@@ -869,14 +1001,26 @@ impl LinuxSession {
                                  .is_some_and(|bus| bus.id != accessibility.id || bus.daemon != accessibility.daemon)
                         )
                     {
-                        return Err(LinuxRefusal::AccessibilityBusReplaced);
+                        return desk_step!(
+                            "LinuxSession::discover",
+                            "classify cached AT-SPI GetId failure",
+                            Err(LinuxRefusal::AccessibilityBusReplaced)
+                        );
                     }
-                    return Err(LinuxRefusal::NoSupportedSession);
+                    return desk_step!(
+                        "LinuxSession::discover",
+                        "refuse failed cached AT-SPI GetId",
+                        Err(LinuxRefusal::NoSupportedSession)
+                    );
                 }
                 Some(bus.clone())
             }
             (Some(accessibility), None) => {
-                let connected = timeout_at(deadline, atspi::Bus::connect(accessibility)).await;
+                let connected = desk_step!(
+                    "LinuxSession::discover",
+                    "wait for AT-SPI Bus::connect (optional)",
+                    timeout_at(deadline, atspi::Bus::connect(accessibility)).await
+                );
                 #[cfg(test)]
                 if !matches!(connected, Ok(Ok(_))) {
                     self.trace_atspi_daemon(format_args!(
@@ -909,7 +1053,12 @@ impl LinuxSession {
     }
 
     async fn check_launch_session(&self, serial: u64) -> Result<(), &'static str> {
-        let (epoch, locked) = self.refresh().await.map_err(|_| "no_supported_session")?;
+        let (epoch, locked) = desk_step!(
+            "LinuxSession::check_launch_session",
+            "revalidate desktop before launch",
+            self.refresh().await
+        )
+        .map_err(|_| "no_supported_session")?;
         if locked {
             return Err("screen_locked");
         }
@@ -1026,7 +1175,11 @@ fn prove_accessibility_daemon(
     if peer.uid != cerebellum_linux::bridge::read_effective_uid() {
         #[cfg(test)]
         trace("SO_PEERCRED UID differs from effective UID");
-        return Err(refusal);
+        return desk_step!(
+            "prove_accessibility_daemon",
+            "match SO_PEERCRED UID to effective UID",
+            Err(refusal)
+        );
     }
     // An ancestor-mounted procfs can number tasks differently even when the
     // daemon and caller share a PID namespace. Compare the caller's only
@@ -1034,18 +1187,30 @@ fn prove_accessibility_daemon(
     if (readings.procfs_ids)(bus).as_deref() != Some(&[std::process::id()]) {
         #[cfg(test)]
         trace("procfs does not use the caller's active PID namespace");
-        return Err(refusal);
+        return desk_step!(
+            "prove_accessibility_daemon",
+            "verify procfs PID namespace against getpid",
+            Err(refusal)
+        );
     }
-    let namespace = require_daemon_pid_namespace(
-        (readings.daemon_namespace)(bus),
-        (readings.local_namespace)(bus),
+    let namespace = desk_step!(
+        "prove_accessibility_daemon",
+        "match daemon and caller PID namespaces",
+        require_daemon_pid_namespace(
+            (readings.daemon_namespace)(bus),
+            (readings.local_namespace)(bus),
+        )
     );
     #[cfg(test)]
     if namespace.is_err() {
         trace("daemon and local PID namespaces differ or could not be read");
     }
     namespace?;
-    let proof = prove(bus);
+    let proof = desk_step!(
+        "prove_accessibility_daemon",
+        "read identity of SO_PEERCRED PID",
+        prove(bus)
+    );
     #[cfg(test)]
     if proof.is_err() {
         trace("K1 refused the SO_PEERCRED PID");
@@ -1054,17 +1219,29 @@ fn prove_accessibility_daemon(
     if !is_accessibility_daemon(&proof) {
         #[cfg(test)]
         trace("K1 proof has an unapproved executable basename or subject");
-        return Err(refusal);
+        return desk_step!(
+            "prove_accessibility_daemon",
+            "admit daemon executable basename and subject",
+            Err(refusal)
+        );
     }
     if proof.generation_evidence() != peer.generation {
         #[cfg(test)]
         trace("K1 generation differs from the pre-handshake generation");
-        return Err(refusal);
+        return desk_step!(
+            "prove_accessibility_daemon",
+            "match proof to pre-handshake daemon generation",
+            Err(refusal)
+        );
     }
     if (readings.generation_after_proof)(bus).as_deref() != Some(&peer.generation) {
         #[cfg(test)]
         trace("daemon generation changed or could not be read after K1");
-        return Err(refusal);
+        return desk_step!(
+            "prove_accessibility_daemon",
+            "re-read daemon generation after identity proof",
+            Err(refusal)
+        );
     }
     Ok(proof)
 }
@@ -1123,7 +1300,11 @@ where
         use cerebellum_computer::grounding::ContainmentRung;
         use cerebellum_computer::platform::linux::launch;
 
-        let (epoch, environment) = match session.refresh_with_environment().await {
+        let (epoch, environment) = match desk_step!(
+            "serve_linux_open_app",
+            "initial Linux session refresh",
+            session.refresh_with_environment().await
+        ) {
             Ok((_, true, _)) => return super::screen_locked_reply(),
             Ok((epoch, false, environment)) => (epoch.serial, environment),
             Err(_) => return launch_failure("no_supported_session"),
