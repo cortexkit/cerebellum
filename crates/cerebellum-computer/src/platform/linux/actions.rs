@@ -70,6 +70,11 @@ impl KeyboardFocus {
             target.require_active()?;
         }
         let focus = self.read_accessibility(cutoff, read_before);
+        if cutoff.is_some_and(|end| Instant::now() >= end) {
+            // An expired X request can break the connection needed to restore
+            // the prior window. The caller refuses the press at its cutoff.
+            return Err(FOCUS_UNREADABLE);
+        }
         #[cfg(feature = "desk-probe")]
         let _guard =
             cerebellum_linux::desk_trace::phase("keyboard", "recheck X input focus after AT-SPI");

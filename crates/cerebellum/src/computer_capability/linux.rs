@@ -251,6 +251,7 @@ impl X11Epoch {
         previous: Option<Arc<Self>>,
         observe: bool,
     ) -> Result<Arc<Self>, x11::Error> {
+        let _operation = x11::operation_scope();
         let open_seat = || {
             desk_step!(
                 "X11Epoch::refresh",
@@ -422,6 +423,7 @@ impl LinuxSession {
         target: &ProcessGrant,
         image: Option<(u32, [f64; 4])>,
     ) -> Result<(), &'static str> {
+        let _operation = x11::operation_scope();
         let epoch = self.epoch.try_lock().map_err(|_| pointer::UNVERIFIABLE)?;
         let (epoch, _) = epoch
             .as_ref()
@@ -462,6 +464,7 @@ impl LinuxSession {
         let grant = grant.clone();
         tokio::task::spawn_blocking(move || {
             let (seat, _, _) = driver.keyboard_session()?;
+            let _operation = x11::operation_scope();
             let (window, _) = input::target_window(&seat.connection, &grant)?;
             input::active(&seat.connection, window, &grant)
         })
@@ -877,7 +880,9 @@ impl LinuxSession {
     }
 
     async fn discover(&self) -> Result<(Arc<Epoch>, bool, Environment), LinuxRefusal> {
-        let deadline = Instant::now() + SESSION_READ_LIMIT;
+        let wire_parent = x11::current_deadline().map(Instant::from_std);
+        let clipped = |end: Instant| wire_parent.map_or(end, |bound| end.min(bound));
+        let mut deadline = clipped(Instant::now() + SESSION_READ_LIMIT);
         let mut latch = desk_step!(
             "LinuxSession::discover",
             "wait for epoch lock",
@@ -935,7 +940,10 @@ impl LinuxSession {
                 .and_then(|(epoch, _)| epoch.x11.clone());
             let observe =
                 (self.fronting_reviewed || self.takeover_reviewed) && !reading.desktop.locked;
+            let x11_started = Instant::now();
+            let x11_deadline = x11::operation_deadline();
             let refresh = move || {
+                let _discovery = x11::bracket_scope(x11_deadline);
                 desk_step!(
                     "LinuxSession::discover",
                     "refresh X11 epoch on worker",
@@ -945,11 +953,15 @@ impl LinuxSession {
             #[cfg(feature = "desk-probe")]
             let refresh = desk_trace::carry(refresh);
             let probe = tokio::task::spawn_blocking(refresh);
-            match desk_step!(
+            let result = desk_step!(
                 "LinuxSession::discover",
                 "wait for X11 epoch refresh worker",
-                timeout_at(deadline, probe).await
-            ) {
+                timeout_at(Instant::from_std(x11_deadline), probe).await
+            );
+            // A slow X server spends the X11 budget, not the remaining
+            // session and AT-SPI budget. Both still honor the active deadline.
+            deadline = clipped(deadline + x11_started.elapsed());
+            match result {
                 Ok(Ok(Ok(x11))) => {
                     reading.x11_connection = Some(x11.connection_id);
                     reading.permissions = x11_permissions(&reading.permissions, &x11, observe);
@@ -1608,6 +1620,7 @@ impl semantic::Session for LinuxSession {
             }
             epoch.x11.as_ref()?.seat.clone()
         });
+        let _operation = x11::operation_scope();
         seat.is_some_and(|seat| seat.is_live() && seat.connection.active_window() == Ok(None))
     }
 
@@ -1919,10 +1932,12 @@ impl LinuxDriver {
                     "keyboard session",
                     "read retained logind Active and LockedHint",
                 );
+                let limit = Instant::now() + SESSION_READ_LIMIT;
+                let limit = x11::current_deadline()
+                    .map(Instant::from_std)
+                    .map_or(limit, |deadline| limit.min(deadline));
                 let (active, locked) = runtime
-                    .block_on(async {
-                        tokio::time::timeout(SESSION_READ_LIMIT, logind.active_and_locked()).await
-                    })
+                    .block_on(async { timeout_at(limit, logind.active_and_locked()).await })
                     .map_err(|_| "no_supported_session")?
                     .map_err(|_| "no_supported_session")?;
                 if locked {
@@ -1970,6 +1985,7 @@ impl LinuxDriver {
         seat: &Arc<Seat>,
         grant: &ProcessGrant,
     ) -> Result<(Arc<WindowRecord>, Vec<u32>), &'static str> {
+        let _operation = x11::operation_scope();
         let (id, stack) = input::target_window(&seat.connection, grant)?;
         let window = seat.record(id)?;
         if !window.matches(grant) {
@@ -2022,6 +2038,7 @@ impl LinuxDriver {
         #[cfg(not(test))]
         let seat_cancelled = cancelled;
         let _lane = seat.take(seat_cancelled).map_err(input_preflight)?;
+        let precheck = x11::operation_scope();
         let binding = Self::bind_window(&seat, &request.target);
         #[cfg(feature = "desk-probe")]
         if let Some(owned) = self.session.desk_target.get() {
@@ -2082,6 +2099,7 @@ impl LinuxDriver {
         }
         plan.probe(&seat, window.id, cancelled)
             .map_err(input_preflight)?;
+        drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);
         let target = bracket::Target {
@@ -2430,6 +2448,7 @@ impl PlatformDriver for LinuxDriver {
         let (seat, _, _) = self
             .keyboard_session()
             .map_err(DriverError::StartupRefused)?;
+        let _operation = x11::operation_scope();
         let (id, _) = input::target_window(&seat.connection, &request.target)
             .map_err(DriverError::StartupRefused)?;
         let active = input::active(&seat.connection, id, &request.target)
@@ -2514,6 +2533,7 @@ impl PlatformDriver for LinuxDriver {
         }
         let (seat, epoch, _) = self.x11_seat_session().map_err(fail)?;
         let _lane = seat.take(cancelled).map_err(fail)?;
+        let precheck = x11::operation_scope();
         let source = self.source();
         source
             .verify(&grant)
@@ -2552,6 +2572,7 @@ impl PlatformDriver for LinuxDriver {
         }
         x.probe_active_pointer()
             .map_err(|_| fail(pointer::UNVERIFIABLE))?;
+        drop(precheck);
         let posting = pointer::Posting {
             gesture,
             source: &source,
@@ -2597,6 +2618,7 @@ impl PlatformDriver for LinuxDriver {
         let (seat, _, _) = self
             .keyboard_session()
             .map_err(DriverError::StartupRefused)?;
+        let _operation = x11::operation_scope();
         let x = &seat.connection;
         let (id, stack) = input::target_window(x, target).map_err(DriverError::StartupRefused)?;
         let active = x

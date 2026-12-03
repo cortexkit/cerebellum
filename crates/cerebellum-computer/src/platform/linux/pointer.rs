@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::x11::{Connection, Rect, WindowFacts};
+use cerebellum_linux::x11::{self, Connection, Rect, WindowFacts};
 
 use super::input::{self, bracket, PointerPress, Seat, PERSON};
 use super::{atspi, tree, Error, Source};
@@ -400,6 +400,9 @@ impl Posting<'_> {
     ) -> Result<(), SequencePostFailure> {
         let seat = target.seat;
         let x = &seat.connection;
+        let deadline = cutoff.and_then(CutoffGate::reserve_start);
+        let operation_end = deadline.unwrap_or_else(x11::operation_deadline);
+        let wire_scope = x11::bracket_scope(operation_end);
         let recorder = self
             .gesture
             .steps
@@ -407,11 +410,13 @@ impl Posting<'_> {
             .any(|(_, event)| matches!(event, Event::Button(_, true)))
             .then(|| x.button_recorder().ok())
             .flatten();
+        drop(wire_scope);
         let mut held = Held {
             seat,
             press: None,
             release_attempted: false,
             capture: None,
+            deadline: cutoff.and_then(CutoffGate::deadline),
         };
         let mut press_time = None;
         let mut last_post: Option<Instant> = None;
@@ -425,6 +430,7 @@ impl Posting<'_> {
             }
         };
         let result = (|| {
+            let _wire = x11::bracket_scope(operation_end);
             stop()?;
             // A single catcher cannot contain motion to a different X root.
             if x.root_screen_count() != 1
@@ -465,8 +471,10 @@ impl Posting<'_> {
                 if let Some(guard) = &self.scroll_guard {
                     (guard.0)().map_err(|_| UNVERIFIABLE)?;
                 }
+                stop()?;
                 let (rect, _) = contained(x, id, target.grant, point)?;
                 let matched_frame = self.source.pointer_floor(target, rect, point, deadline)?;
+                stop()?;
                 if !target.window.current()
                     || !target.active().unwrap_or(false)
                     || matched_frame
@@ -663,6 +671,7 @@ struct Held<'a> {
     press: Option<(u8, PointerPress)>,
     release_attempted: bool,
     capture: Option<cerebellum_linux::x11::ButtonCapture<'a>>,
+    deadline: Option<Instant>,
 }
 
 impl Held<'_> {
@@ -675,6 +684,12 @@ impl Held<'_> {
             return HeldStateDisposition::NoneHeld;
         };
         let all_up = || {
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                return false;
+            }
+            let _verify = self
+                .deadline
+                .map_or_else(x11::operation_scope, x11::bracket_scope);
             self.seat
                 .connection
                 .all_master_pointer_buttons()
@@ -694,7 +709,7 @@ impl Held<'_> {
             };
         }
         if press
-            .release_with_capture(button, &mut self.capture)
+            .release_with_capture(button, &mut self.capture, self.deadline)
             .is_ok()
             && all_up()
         {

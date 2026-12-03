@@ -6,7 +6,7 @@ use std::time::Duration;
 use x11rb::rust_connection::DefaultStream;
 use x11rb::x11_utils::Serialize as _;
 
-use super::super::{Atoms, Facilities};
+use super::super::{bracket_scope, operation_scope, Atoms, Facilities};
 use super::*;
 
 const RECORD: u8 = 150;
@@ -35,7 +35,7 @@ fn wire() -> (Wire, Peer) {
     setup[6..8].copy_from_slice(&length.to_ne_bytes());
     server.write_all(&setup).unwrap();
     let (client, _) = DefaultStream::from_unix_stream(client).unwrap();
-    let wire = Wire::connect_to_stream(BoundedStream(client), 0).unwrap();
+    let wire = Wire::connect_to_stream(BoundedStream(client, Default::default()), 0).unwrap();
     server.read_exact(&mut [0; 12]).unwrap();
     (
         wire,
@@ -148,6 +148,139 @@ impl Peer {
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
             other => panic!("expected the client to close the connection, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn expired_front_query_preserves_restore_request_sequence() {
+    for query in [Connection::active_window, Connection::input_focus] {
+        let (control_wire, mut peer) = wire();
+        let control = control(control_wire);
+        {
+            let _front = bracket_scope(std::time::Instant::now());
+            assert_eq!(query(&control), Err(Error::Connection));
+        }
+
+        let server = thread::spawn(move || {
+            peer.sync();
+            peer
+        });
+        let _restore = bracket_scope(std::time::Instant::now() + Duration::from_secs(1));
+        let reply = control.input_focus();
+        let _peer = server.join().unwrap();
+        assert_eq!(reply, Ok(None), "restore must receive the first wire reply");
+    }
+}
+
+#[test]
+fn deadline_operation_tolerates_a_stall_that_a_grab_does_not() {
+    for grabbing in [false, true] {
+        let (control_wire, mut peer) = wire();
+        let control = control(control_wire);
+        let server = thread::spawn(move || {
+            let sequence = peer.sync_request();
+            thread::sleep(Duration::from_millis(300));
+            peer.sync_reply(sequence).unwrap();
+            peer
+        });
+        let _operation = operation_scope();
+        let _grab = grabbing.then(|| control.grab_scope());
+        let reply = control.input_focus();
+        let _peer = server.join().unwrap();
+        assert_eq!(
+            reply,
+            if grabbing {
+                Err(Error::Connection)
+            } else {
+                Ok(None)
+            }
+        );
+    }
+}
+
+#[test]
+fn deadline_operation_is_shared_across_requests() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            let sequence = peer.sync_request();
+            thread::sleep(Duration::from_millis(300));
+            peer.sync_reply(sequence).unwrap();
+        }
+        peer
+    });
+    let started = std::time::Instant::now();
+    let _operation = operation_scope();
+    for _ in 0..3 {
+        assert_eq!(control.input_focus(), Ok(None));
+    }
+    assert_eq!(control.input_focus(), Err(Error::Connection));
+    assert!(started.elapsed() >= Duration::from_millis(950));
+    let _peer = server.join().unwrap();
+}
+
+#[test]
+fn deadline_bracket_only_allows_the_remaining_time() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        let sequence = peer.sync_request();
+        thread::sleep(Duration::from_millis(45));
+        peer.sync_reply(sequence).unwrap();
+        peer
+    });
+    let _operation = operation_scope();
+    let _bracket = bracket_scope(std::time::Instant::now() + Duration::from_millis(20));
+    let reply = control.input_focus();
+    let _peer = server.join().unwrap();
+    assert_eq!(reply, Err(Error::Connection));
+}
+
+#[test]
+fn deadline_drops_grab_without_losing_operation_scope() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        let sequence = peer.sync_request();
+        thread::sleep(Duration::from_millis(300));
+        peer.sync_reply(sequence).unwrap();
+        peer
+    });
+    let _operation = operation_scope();
+    drop(control.grab_scope());
+    let reply = control.input_focus();
+    let _peer = server.join().unwrap();
+    assert_eq!(reply, Ok(None));
+}
+
+#[test]
+fn deadline_stalled_release_catcher_ungrabs_or_disconnects() {
+    for confirm in [true, false] {
+        let (control_wire, mut peer) = wire();
+        let control = control(control_wire);
+        let server = thread::spawn(move || {
+            peer.request(xproto::GRAB_SERVER_REQUEST);
+            peer.sync();
+            peer.request(xproto::GET_GEOMETRY_REQUEST);
+            // Withhold the geometry reply until UngrabServer arrives.
+            peer.request(xproto::UNGRAB_SERVER_REQUEST);
+            let sync = peer.sync_request();
+            if confirm {
+                peer.sync_reply(sync).unwrap();
+            } else {
+                peer.expect_closed();
+            }
+            peer
+        });
+        let _operation = operation_scope();
+        let grab = control.grab_server().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(grab.release_window().err(), Some(Error::Connection));
+        assert!(started.elapsed() < Duration::from_millis(300));
+        drop(grab);
+        let _peer = server.join().unwrap();
+        assert_eq!(control.is_disconnected(), !confirm);
     }
 }
 

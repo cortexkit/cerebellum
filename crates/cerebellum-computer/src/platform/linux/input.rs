@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerebellum_linux::x11::{
-    ButtonCapture, Connection, Error, InputDevices, InputReading, KeyboardMap, RawInput,
+    self, ButtonCapture, Connection, Error, InputDevices, InputDrainError, InputReading,
+    KeyboardMap, RawInput,
 };
 
 use crate::dispatch::UserIdleEstimator;
@@ -24,6 +25,11 @@ pub const UNAVAILABLE: &str = "observer_unavailable";
 pub const PERSON: &str = "human_or_ambiguous_input";
 pub const FOCUS: &str = "focus_changed";
 
+enum ObservationFailure {
+    Deadline,
+    Unavailable,
+}
+
 pub struct Seat {
     lane: Arc<AtomicBool>,
     pub idle: Arc<Mutex<UserIdleEstimator>>,
@@ -34,6 +40,7 @@ pub struct Seat {
 
 impl Seat {
     pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
+        let _operation = x11::operation_scope();
         let connection = Connection::open(display, authority)?;
         let observer = Observer {
             devices: connection.begin_input_observation()?,
@@ -100,6 +107,7 @@ impl Seat {
     ) -> Result<bool, &'static str> {
         self.consume_observation(observer, echo, pivot_map)
             .map(|observation| observation.pivoted)
+            .map_err(|_| UNAVAILABLE)
     }
 
     fn consume_observation(
@@ -107,11 +115,12 @@ impl Seat {
         observer: &mut Observer,
         echo: Option<Echo>,
         pivot_map: Option<&KeyboardMap>,
-    ) -> Result<Observation, &'static str> {
+    ) -> Result<Observation, ObservationFailure> {
         if !self.is_live() {
-            return Err(UNAVAILABLE);
+            return Err(ObservationFailure::Unavailable);
         }
-        let result = self.connection.drain_input().and_then(|readings| {
+        let drained = self.connection.drain_input_with_deadline();
+        let result = drained.and_then(|readings| {
             let button_time = echo.and_then(|echo| match echo.raw {
                 RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {
                     InputReading::Raw(source, input, time)
@@ -137,20 +146,42 @@ impl Seat {
                     caught_release,
                     catcher: echo.and_then(|echo| echo.release_catcher),
                 })
+                .map_err(InputDrainError::Wire)
         });
         match result {
             Ok(observation) => Ok(observation),
+            // A read-only sync timeout did not drain events. Keep the stream
+            // so the next phase can take a fresh sample of hardware input.
+            Err(InputDrainError::SyncDeadline) if echo.is_none() => {
+                Err(ObservationFailure::Deadline)
+            }
             Err(_) => {
                 observer.watches.clear();
                 self.live.store(false, Ordering::Release);
-                Err(UNAVAILABLE)
+                Err(ObservationFailure::Unavailable)
             }
         }
     }
 
     pub fn sample(&self) -> Result<Sample, &'static str> {
-        let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
-        self.consume(&mut observer, None, None)?;
+        self.take_sample().map_err(|_| UNAVAILABLE)
+    }
+
+    pub(super) fn sample_before(&self, deadline: Instant) -> Result<Option<Sample>, &'static str> {
+        match self.take_sample() {
+            Ok(sample) => Ok(Some(sample)),
+            Err(ObservationFailure::Deadline) if Instant::now() >= deadline => Ok(None),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    fn take_sample(&self) -> Result<Sample, ObservationFailure> {
+        let _observe = x11::operation_scope();
+        let mut observer = self
+            .observer
+            .lock()
+            .map_err(|_| ObservationFailure::Unavailable)?;
+        self.consume_observation(&mut observer, None, None)?;
         Ok(observer.sample())
     }
 
@@ -165,6 +196,7 @@ impl Seat {
     }
 
     pub fn marker(&self) -> Result<(), &'static str> {
+        let _observe = x11::operation_scope();
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
         self.connection
@@ -281,7 +313,7 @@ impl Seat {
             Event::Button(button, false) => {
                 let catcher = release
                     .ok_or(UNVERIFIABLE)?
-                    .post_release(button, capture)
+                    .post_release(button, capture, None)
                     .map_err(|_| RELEASE_OUTCOME_UNKNOWN)?;
                 Echo {
                     release_catcher: catcher,
@@ -289,10 +321,13 @@ impl Seat {
                 }
             }
         };
-        Ok(self.consume_observation(&mut observer, Some(echo), None))
+        Ok(self
+            .consume_observation(&mut observer, Some(echo), None)
+            .map_err(|_| UNAVAILABLE))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
+        let _operation = x11::operation_scope();
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
         if observer.watches.contains_key(&id) {
@@ -528,6 +563,7 @@ pub struct PointerPress {
 
 impl PointerPress {
     pub fn new(target: Arc<WindowRecord>, leaf: Arc<WindowRecord>) -> Result<Self, Error> {
+        let _operation = x11::operation_scope();
         if !Arc::ptr_eq(&target.seat, &leaf.seat) {
             return Err(Error::Unreadable);
         }
@@ -549,7 +585,9 @@ impl PointerPress {
         &self,
         button: u8,
         capture: &mut Option<ButtonCapture<'_>>,
+        cleanup_deadline: Option<Instant>,
     ) -> Result<Option<u32>, Error> {
+        let mut cleanup = cleanup_deadline.map(|end| bracket::cleanup_scope(Some(end)));
         let x = &self.target.seat.connection;
         let grab = x.grab_server().ok();
         let catcher = grab
@@ -561,6 +599,9 @@ impl PointerPress {
             });
         // Even without a verified catcher, clear the hold: leaving the button
         // down would turn the person's next pointer movements into drags.
+        if cleanup_deadline.is_some_and(|end| Instant::now() >= end) {
+            drop(cleanup.replace(x11::tight_scope()));
+        }
         x.post_pointer_button(button, false)?;
         if capture
             .as_mut()
@@ -572,23 +613,30 @@ impl PointerPress {
     }
 
     pub fn release(&self, button: u8) -> Result<(), Error> {
-        self.release_with_capture(button, &mut None)
+        self.release_with_capture(button, &mut None, None)
     }
 
     pub(super) fn release_with_capture(
         &self,
         button: u8,
         capture: &mut Option<ButtonCapture<'_>>,
+        deadline: Option<Instant>,
     ) -> Result<(), Error> {
+        let _operation = deadline.is_none().then(x11::operation_scope);
         let seat = &self.target.seat;
         let mut observer = seat.observer.lock().map_err(|_| Error::Unreadable)?;
         // Pair the press even when its release destination cannot be verified.
-        let _ = seat.consume(&mut observer, None, None);
-        self.post_release(button, capture)?;
-        let _ = seat.consume(
+        let observe = |observer: &mut Observer, echo| {
+            if deadline.is_none_or(|end| Instant::now() < end) {
+                let _observe = deadline.map(x11::bracket_scope);
+                let _ = seat.consume(observer, echo, None);
+            }
+        };
+        observe(&mut observer, None);
+        self.post_release(button, capture, deadline)?;
+        observe(
             &mut observer,
             Some(Echo::exact(RawInput::Button(button.into(), false))),
-            None,
         );
         Ok(())
     }
@@ -596,6 +644,7 @@ impl PointerPress {
 
 impl WindowRecord {
     pub fn current(&self) -> bool {
+        let _operation = x11::operation_scope();
         let x = &self.seat.connection;
         let binding = generation_of(x, self.id);
         let Ok(mut observer) = self.seat.observer.lock() else {
@@ -637,6 +686,7 @@ pub fn target_window(
     x: &Connection,
     grant: &ProcessGrant,
 ) -> Result<(u32, Vec<u32>), &'static str> {
+    let _operation = x11::operation_scope();
     let stack = x.client_stack().map_err(|_| FOCUS)?;
     for &id in stack.iter().rev() {
         match x.owner_pid(id) {
@@ -683,6 +733,7 @@ pub fn ancestors(x: &Connection, window: u32) -> Result<Vec<u32>, &'static str> 
 }
 
 pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool, &'static str> {
+    let _operation = x11::operation_scope();
     if x.active_window().map_err(|_| FOCUS)? != Some(window) {
         return Ok(false);
     }

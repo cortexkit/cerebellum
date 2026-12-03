@@ -2,12 +2,14 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
-use super::{Connection, Error};
+use super::{check_request_deadline, Connection, Error, GrabScope};
 
 impl Connection {
     pub fn grab_server(&self) -> Result<ServerGrab<'_>, Error> {
+        check_request_deadline()?;
         let grab = ServerGrab {
             x: self,
+            _scope: self.grab_scope(),
             #[cfg(feature = "x11-test-support")]
             started: std::time::Instant::now(),
         };
@@ -27,12 +29,14 @@ impl Connection {
 
 pub struct ServerGrab<'a> {
     x: &'a Connection,
+    _scope: GrabScope<'a>,
     #[cfg(feature = "x11-test-support")]
     started: std::time::Instant,
 }
 
 impl ServerGrab<'_> {
     pub fn release_window(&self) -> Result<ReleaseWindow<'_>, Error> {
+        check_request_deadline()?;
         let x = self.x;
         #[cfg(feature = "x11-test-support")]
         if std::mem::take(&mut x.button_probe.lock().unwrap().fail_catcher) {
