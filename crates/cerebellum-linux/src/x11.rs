@@ -56,6 +56,13 @@ pub enum Error {
     Unreadable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDrainError {
+    /// The input observer's read-only sync expired before draining any events.
+    SyncDeadline,
+    Wire(Error),
+}
+
 // Measure issuance and the reply together unless the caller pipelines requests.
 #[cfg(feature = "desk-probe")]
 macro_rules! wire_step {
@@ -263,7 +270,10 @@ impl Stream for BoundedStream {
     }
 
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        check_deadline()?;
+        // x11rb only enqueues the packets already read in this batch if its
+        // nonblocking reader stops with WouldBlock. A blocking caller will
+        // still get TimedOut from poll when it waits for an unread reply.
+        check_deadline().map_err(|_| io::ErrorKind::WouldBlock)?;
         self.0.read(buf, fds)
     }
 
@@ -690,6 +700,10 @@ impl Connection {
     }
 
     pub fn sync_sequence(&self) -> Result<u64, Error> {
+        self.sync_sequence_raw().map_err(Error::from)
+    }
+
+    fn sync_sequence_raw(&self) -> Result<u64, ReplyError> {
         let request = desk_step!(
             "Connection::sync_sequence",
             "send GetInputFocus",
@@ -979,7 +993,27 @@ impl Connection {
     }
 
     pub fn drain_input(&self) -> Result<Vec<InputReading>, Error> {
-        self.check()?;
+        self.drain_input_with_deadline()
+            .map_err(|error| match error {
+                InputDrainError::SyncDeadline => Error::Connection,
+                InputDrainError::Wire(error) => error,
+            })
+    }
+
+    pub fn drain_input_with_deadline(&self) -> Result<Vec<InputReading>, InputDrainError> {
+        check_deadline().map_err(|_| InputDrainError::SyncDeadline)?;
+        self.sync_sequence_raw().map_err(|error| match &error {
+            ReplyError::ConnectionError(x11rb::errors::ConnectionError::IoError(io_error))
+                if io_error.kind() == io::ErrorKind::TimedOut && check_deadline().is_err() =>
+            {
+                InputDrainError::SyncDeadline
+            }
+            _ => InputDrainError::Wire(error.into()),
+        })?;
+        self.drain_pending_input().map_err(InputDrainError::Wire)
+    }
+
+    fn drain_pending_input(&self) -> Result<Vec<InputReading>, Error> {
         let mut readings = Vec::new();
         for _ in 0..4096 {
             let Some((event, sequence)) = self.wire.poll_for_event_with_sequence()? else {

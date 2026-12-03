@@ -433,7 +433,8 @@ pub fn run(
             cutoff: &cutoff,
             pending: false,
         };
-        let front_io = x11::bracket_scope(input_end.min(origin + FRONT_WAIT));
+        let front_end = input_end.min(origin + FRONT_WAIT);
+        let front_io = x11::bracket_scope(front_end);
         let boundary = (|| {
             target.check()?;
             if x.active_window().map_err(|_| FOCUS)? != old {
@@ -476,8 +477,14 @@ pub fn run(
             if cutoff.closed() || origin.elapsed() >= FRONT_WAIT {
                 break Ok(false);
             }
-            if target.seat.sample()?.inputs != sample.inputs {
+            let Some(observed) = target.seat.sample_before(front_end)? else {
+                break Ok(false);
+            };
+            if observed.inputs != sample.inputs {
                 break Err(PERSON);
+            }
+            if Instant::now() >= front_end {
+                break Ok(false);
             }
             if target.active()? {
                 break Ok(true);
@@ -1040,6 +1047,29 @@ impl FrontingRestoreHost for NoRestore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn observation_deadline_preserves_coverage_for_the_next_sample() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
+        let seat = Seat::open(&display, authority.as_deref()).unwrap();
+        let blocker = x11::Connection::open(&display, authority.as_deref()).unwrap();
+        let before = seat.sample().unwrap();
+
+        let stall = blocker.grab_server().unwrap();
+        {
+            let _phase = x11::bracket_scope(Instant::now() + Duration::from_millis(40));
+            assert_eq!(seat.sample().err(), Some(UNAVAILABLE));
+        }
+        drop(stall);
+
+        blocker.post_key(38, true).unwrap();
+        blocker.post_key(38, false).unwrap();
+        let after = seat.sample().expect("fresh sample on the same connection");
+        assert_eq!(after.opened, before.opened);
+        assert_eq!(after.inputs, before.inputs + 2);
+    }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
