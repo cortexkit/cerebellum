@@ -100,6 +100,81 @@ fn open_app_launch_replies_match_the_published_schema() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let step = std::sync::Mutex::new(Some((started, blocked)));
+    let mut rig = Rig::with_session(|session| {
+        session.launch_spawns_for_test = Some(spawns.clone());
+        let attempts = attempts.clone();
+        session.launch_discovery_for_test = Some(Arc::new(move || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            let step = step.lock().unwrap().take();
+            if let Some((started, blocked)) = step {
+                started.send(()).unwrap();
+                // A filesystem read can outlive the caller's deadline.
+                let _ = blocked.blocking_recv();
+            }
+            Err(LaunchRefusal::NotInstalled)
+        }));
+    });
+    let plane = rig.planes.computer.as_ref().unwrap().clone();
+    let permits = &plane.serializer.permits;
+    let available_before = permits.available();
+    let audit_before = cerebellum_computer::audit::lock_audit(&plane.audit)
+        .journal()
+        .export_bytes();
+    let mut launch = Box::pin(rig.no_question(TARGET));
+    tokio::select! {
+        result = entered => result.unwrap(),
+        reply = &mut launch => panic!("launch returned before discovery started: {reply}"),
+    }
+    // The blocking worker prevents automatic time advancement. A wall-clock
+    // hang guard only rescues the test if the simulated deadline doesn't reply.
+    let (dismiss, guard) = std::sync::mpsc::channel::<()>();
+    let (expired, guard_expired) = tokio::sync::oneshot::channel();
+    let watchdog = std::thread::spawn(move || {
+        if guard.recv_timeout(crate::test_support::HANG_GUARD)
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = expired.send(());
+        }
+    });
+    tokio::time::advance(Duration::from_millis(2_001)).await;
+    let reply = tokio::select! {
+        reply = &mut launch => Some(reply),
+        _ = guard_expired => None,
+    };
+    drop(dismiss);
+    watchdog.join().unwrap();
+
+    assert_eq!(
+        reply.expect("launch deadline did not reply while discovery was blocked"),
+        json!({"outcome":"launch_failed", "reason":"app_identity_unproven"})
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(spawns.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        cerebellum_computer::audit::lock_audit(&plane.audit)
+            .journal()
+            .export_bytes(),
+        audit_before,
+        "no launch dispatch was journaled"
+    );
+    assert_eq!(permits.available(), available_before - 1);
+
+    release.send(()).unwrap();
+    tokio::time::timeout(
+        crate::test_support::HANG_GUARD,
+        wait_for(|| permits.available() == available_before),
+    )
+    .await
+    .expect("the worker didn't return its discovery permit");
+}
+
 fn desktop() -> DesktopSession {
     DesktopSession {
         id: "fixture-session".into(),
@@ -306,6 +381,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_session(|_| ())
+    }
+
+    fn with_session(configure: impl FnOnce(&mut LinuxSession)) -> Self {
         let desktop = Arc::new(Mutex::new(Some(desktop())));
         let scope = Arc::new(AtomicUsize::new(NORMAL));
         let stopped_pid = Arc::new(AtomicU32::new(0));
@@ -343,6 +422,7 @@ impl Rig {
                 Ok(())
             })
         }));
+        configure(&mut session);
         let session = Arc::new(session);
         let driver = session.clone();
         let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
