@@ -103,6 +103,12 @@ pub struct Program {
     subject: String,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct ExecArguments {
+    argv: Vec<OsString>,
+    has_field_codes: bool,
+}
+
 /// A consent answer is for one resolved entry and one program. Hold both
 /// original descriptors so unlinking their paths cannot recycle their inodes.
 pub struct Snapshot {
@@ -112,7 +118,7 @@ pub struct Snapshot {
     entry_sha256: sha2::digest::Output<Sha256>,
     _entry: File,
     program: Program,
-    arguments: Vec<OsString>,
+    arguments: ExecArguments,
 }
 
 impl Snapshot {
@@ -126,7 +132,7 @@ impl Snapshot {
         &self.program.path
     }
     pub fn arguments(&self) -> &[OsString] {
-        &self.arguments
+        &self.arguments.argv
     }
 
     pub fn recheck(&self, reader: &IdentityReader) -> Result<(), Refusal> {
@@ -145,8 +151,8 @@ impl Snapshot {
         if entry_subject(reader, root, &mut entry).as_deref() != Ok(self.subject()) {
             return Err(StaleReference);
         }
-        let program =
-            program_at(reader, root, self.executable()).map_err(|_| ImageReplacedSinceLaunch)?;
+        let program = program_at(reader, root, self.executable(), &self.arguments)
+            .map_err(|_| ImageReplacedSinceLaunch)?;
         if program.key != self.program.key || program.subject != self.subject() {
             return Err(ImageReplacedSinceLaunch);
         }
@@ -237,9 +243,9 @@ pub mod desk_probe {
 
     /// Parse a literal desktop Exec line and check its executable without running it.
     pub fn check_program(reader: &IdentityReader, exec: &str) -> Result<(), LaunchRefusal> {
-        let (program, _) = exec_line(exec)?;
+        let (program, arguments) = exec_line(exec)?;
         let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
-        program_at(reader, &root, &program).map(|_| ())
+        program_at(reader, &root, &program, &arguments).map(|_| ())
     }
 }
 
@@ -486,14 +492,14 @@ fn snapshot(
     let entry_subject = entry_subject(reader, root, &mut entry)?;
     let (path, arguments) = exec.ok_or(LaunchRefusal::Unsupported)??;
     let program = if path.is_absolute() {
-        program_at(reader, root, &path)?
+        program_at(reader, root, &path, &arguments)?
     } else {
         let usr = Path::new("/usr/bin").join(&path);
         match walk(root, &usr, true) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                program_at(reader, root, &Path::new("/bin").join(path))?
+                program_at(reader, root, &Path::new("/bin").join(path), &arguments)?
             }
-            _ => program_at(reader, root, &usr)?,
+            _ => program_at(reader, root, &usr, &arguments)?,
         }
     };
     // A grant for the executable's package must not let other packages
@@ -620,12 +626,39 @@ fn launch_wrapper(name: &str) -> bool {
         )
 }
 
-fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Program, LaunchRefusal> {
-    if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
-        return Err(LaunchRefusal::Unsupported);
-    }
-    let leaf = walk(root, path, true).map_err(|_| LaunchRefusal::Unsupported)?;
-    let actual = fs::read_link(fd_path(&leaf)).map_err(|_| LaunchRefusal::Unsupported)?;
+fn terminal_window_flags(name: &str) -> Option<&'static [&'static str]> {
+    // A terminal that runs a supplied command no longer identifies the approved app.
+    Some(match name {
+        "gnome-terminal" | "gnome-terminal.real" | "xfce4-terminal" | "mate-terminal" => {
+            &["--window", "--tab"]
+        }
+        "ptyxis" => &["--new-window", "--tab"],
+        "konsole" => &["--new-tab"],
+        "kgx"
+        | "lxterminal"
+        | "qterminal"
+        | "tilix"
+        | "terminator"
+        | "xterm"
+        | "uxterm"
+        | "urxvt"
+        | "rxvt"
+        | "kitty"
+        | "alacritty"
+        | "wezterm"
+        | "foot"
+        | "st"
+        | "x-terminal-emulator" => &[],
+        _ => return None,
+    })
+}
+
+fn check_program_path(
+    path: &Path,
+    leaf: &File,
+    arguments: &ExecArguments,
+) -> Result<(), LaunchRefusal> {
+    let actual = fs::read_link(fd_path(leaf)).map_err(|_| LaunchRefusal::Unsupported)?;
     for path in [path, actual.as_path()] {
         if path.starts_with("/snap")
             || path
@@ -640,6 +673,36 @@ fn program_at(reader: &IdentityReader, root: &File, path: &Path) -> Result<Progr
             other => other.into(),
         })?;
     }
+    let terminal_flags = |path: &Path| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .and_then(terminal_window_flags)
+    };
+    // The safe window flags depend on the resolved executable, not the alias used to reach it.
+    let flags = terminal_flags(&actual).or_else(|| terminal_flags(path).map(|_| &[][..]));
+    if flags.is_some_and(|flags| {
+        arguments.has_field_codes
+            || arguments
+                .argv
+                .iter()
+                .any(|arg| !flags.iter().any(|flag| arg == OsStr::new(flag)))
+    }) {
+        return Err(LaunchRefusal::Unsupported);
+    }
+    Ok(())
+}
+
+fn program_at(
+    reader: &IdentityReader,
+    root: &File,
+    path: &Path,
+    arguments: &ExecArguments,
+) -> Result<Program, LaunchRefusal> {
+    if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
+        return Err(LaunchRefusal::Unsupported);
+    }
+    let leaf = walk(root, path, true).map_err(|_| LaunchRefusal::Unsupported)?;
+    check_program_path(path, &leaf, arguments)?;
     let mut file = regular_read(&leaf).map_err(|_| LaunchRefusal::Unsupported)?;
     let meta = file.metadata().map_err(|_| LaunchRefusal::Unsupported)?;
     let key = image_key(&meta);
@@ -694,7 +757,7 @@ fn unescape(text: &str) -> Option<String> {
     Some(result)
 }
 
-fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
+fn exec_line(value: &str) -> Result<(PathBuf, ExecArguments), LaunchRefusal> {
     use LaunchRefusal::Unsupported;
     let text = unescape(value).ok_or(Unsupported)?;
     let mut chars = text.chars().peekable();
@@ -741,12 +804,16 @@ fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
     {
         return Err(Unsupported);
     }
-    let mut arguments = Vec::new();
+    let mut arguments = ExecArguments {
+        argv: Vec::new(),
+        has_field_codes: false,
+    };
     for word in words {
         if matches!(
             word.as_str(),
             "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k"
         ) {
+            arguments.has_field_codes = true;
             continue;
         }
         let mut chars = word.chars();
@@ -757,7 +824,7 @@ fn exec_line(value: &str) -> Result<(PathBuf, Vec<OsString>), LaunchRefusal> {
             }
             decoded.push(ch);
         }
-        arguments.push(decoded.into());
+        arguments.argv.push(decoded.into());
     }
     Ok((program.into(), arguments))
 }
@@ -909,14 +976,93 @@ mod tests {
     }
 
     #[test]
+    fn terminal_exec_accepts_only_documented_window_or_tab_flags() {
+        use std::os::unix::fs::symlink;
+
+        let temp = Path::new("/tmp").join(format!("ck-terminal-entry-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(temp.clone());
+        fs::create_dir_all(temp.join("usr/bin")).unwrap();
+        fs::create_dir_all(temp.join("etc/alternatives")).unwrap();
+        for name in ["gnome-terminal", "konsole", "ptyxis", "xterm", "viewer"] {
+            File::create(temp.join("usr/bin").join(name)).unwrap();
+        }
+        for (link, target) in [
+            (
+                "usr/bin/x-terminal-emulator",
+                "/etc/alternatives/x-terminal-emulator",
+            ),
+            (
+                "etc/alternatives/x-terminal-emulator",
+                "/usr/bin/gnome-terminal",
+            ),
+            ("usr/bin/terminal-alias", "/usr/bin/x-terminal-emulator"),
+        ] {
+            symlink(target, temp.join(link)).unwrap();
+        }
+
+        let root = open_path(&temp).unwrap();
+        let mut unexpected = Vec::new();
+        for (exec, allowed) in [
+            ("gnome-terminal -- sh -c x", false),
+            ("konsole -e x", false),
+            ("xterm -e x", false),
+            ("gnome-terminal -x x", false),
+            ("gnome-terminal --command=x", false),
+            ("gnome-terminal -c x", false),
+            ("gnome-terminal --exec x", false),
+            ("gnome-terminal x", false),
+            ("gnome-terminal --window --unknown", false),
+            ("gnome-terminal --window=x", false),
+            ("gnome-terminal %U", false),
+            ("xterm --window", false),
+            ("x-terminal-emulator -e x", false),
+            ("terminal-alias -- x", false),
+            ("gnome-terminal", true),
+            ("gnome-terminal --window --tab", true),
+            ("konsole --new-tab", true),
+            ("ptyxis --new-window", true),
+            ("x-terminal-emulator --window", true),
+            ("viewer --unknown x", true),
+        ] {
+            let (path, arguments) = exec_line(exec).unwrap();
+            let path = Path::new("/usr/bin").join(path);
+            // Test the Exec check without requiring root-owned files and package records.
+            let leaf = walk(&root, &path, false).unwrap();
+            let result = check_program_path(&path, &leaf, &arguments);
+            let expected = if allowed {
+                Ok(())
+            } else {
+                Err(LaunchRefusal::Unsupported)
+            };
+            if result != expected {
+                unexpected.push((exec, result, expected));
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "unexpected Exec checks: {unexpected:?}"
+        );
+    }
+
+    #[test]
     fn exec_is_literal_and_removes_file_codes_without_adding_empty_arguments() {
         assert_eq!(
             exec_line(r#"fixture --view "a file" %U %% --scale=100%% """#).unwrap(),
             (
                 PathBuf::from("fixture"),
-                ["--view", "a file", "%", "--scale=100%", ""]
-                    .map(OsString::from)
-                    .to_vec()
+                ExecArguments {
+                    argv: ["--view", "a file", "%", "--scale=100%", ""]
+                        .map(OsString::from)
+                        .to_vec(),
+                    has_field_codes: true,
+                }
             )
         );
         for invalid in [
