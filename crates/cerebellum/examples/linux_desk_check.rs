@@ -3,7 +3,7 @@
 //! Run from the desktop session, with `CK_DESK_PROBE_APPROVED=1` and
 //! `XDG_DATA_HOME` set to a private, pre-created directory under `/tmp/cereb-desk`.
 //! Install a packaged editor (GNOME Text Editor, Kate or KWrite), `pkexec`,
-//! `sudo`, the desktop's terminal, `zenity`, `x11-utils`, and optionally `xdotool`.
+//! `sudo`, the desktop's terminal, `zenity`, `xmessage`, and optionally `xdotool`.
 //! Enable accessibility in the desktop session. In the VM's active X Keyboard Extension group,
 //! map exact EuroSign/Lstroke and the legacy `topleftradical` keysym (but not
 //! the exact U+250C keysym). The probe only reads the map; it never changes it.
@@ -24,8 +24,13 @@ fn main() {
 mod allowing_cingulate;
 
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
+#[path = "support/linux_desk_observation.rs"]
+mod linux_desk_observation;
+
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
 mod linux {
     use std::{
+        cell::Cell,
         env, fs,
         io::{self, Write},
         os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -64,6 +69,8 @@ mod linux {
         scope::{ScopeAttributes, ScopeKind, ScopeStamp},
         Principal,
     };
+
+    use crate::linux_desk_observation::{KeyEvents, Reconnect};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const DESK_ROOT: &str = "/tmp/cereb-desk";
@@ -275,7 +282,7 @@ mod linux {
         }
     }
 
-    async fn check(run: &mut Run) -> Result<()> {
+    async fn check(run: &mut Run, stalls: &Cell<usize>) -> Result<()> {
         let desktop = observed(desk_step!(
             "check",
             "resolve logind/AT-SPI session",
@@ -303,7 +310,7 @@ mod linux {
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
         run.trace_details()?;
-        keyboard_rows(run, &probe, &desktop, &reader).await
+        keyboard_rows(run, &probe, &desktop, &reader, stalls).await
     }
 
     async fn launch_rows(
@@ -555,6 +562,59 @@ mod linux {
         }
     }
 
+    struct X11Observer<'a> {
+        display: &'a str,
+        authority: Option<&'a Path>,
+        connection: Reconnect<'a, X11Subscription>,
+    }
+
+    struct X11Subscription {
+        wire: x11::Connection,
+        devices: x11::InputDevices,
+    }
+
+    impl X11Observer<'_> {
+        fn open(&self) -> std::result::Result<X11Subscription, x11::Error> {
+            let wire = desk_step!(
+                "Connection::open",
+                "X11 setup and extension discovery",
+                x11::Connection::open(self.display, self.authority)
+            )?;
+            let devices = desk_step!(
+                "Connection::begin_input_observation",
+                "XI2 and XKB setup",
+                wire.begin_input_observation()
+            )?;
+            Ok(X11Subscription { wire, devices })
+        }
+
+        async fn sample<T>(
+            &self,
+            deadline: Instant,
+            read: impl FnMut(&X11Subscription) -> std::result::Result<T, x11::Error>,
+        ) -> Result<T> {
+            observed(
+                self.connection
+                    .observe(deadline, || self.open(), read)
+                    .await,
+            )
+        }
+
+        async fn read<T>(
+            &self,
+            deadline: Instant,
+            mut read: impl FnMut(&x11::Connection) -> std::result::Result<T, x11::Error>,
+        ) -> Result<T> {
+            self.sample(deadline, |subscription| read(&subscription.wire))
+                .await
+        }
+
+        async fn active_window(&self) -> Result<Option<u32>> {
+            self.read(Instant::now() + TIMEOUT, x11::Connection::active_window)
+                .await
+        }
+    }
+
     struct OwnedWindow {
         _child: Child,
         generation: ProcessGeneration,
@@ -564,7 +624,7 @@ mod linux {
 
     impl OwnedWindow {
         async fn start(
-            x: &x11::Connection,
+            x: &X11Observer<'_>,
             command: &mut process::Command,
             title: String,
         ) -> Result<Self> {
@@ -573,7 +633,7 @@ mod linux {
             let process = generation(pid)?;
             let until = Instant::now() + TIMEOUT;
             loop {
-                let windows = owned_xids(x, pid)?;
+                let windows = x.read(until, |wire| owned_xids(wire, pid)).await?;
                 if let [xid] = windows.as_slice() {
                     let window = Self {
                         _child: child,
@@ -581,7 +641,7 @@ mod linux {
                         xid: *xid,
                         title,
                     };
-                    window.check(x)?;
+                    window.check_and_read(x, until, |_| Ok(())).await?;
                     return Ok(window);
                 }
                 if Instant::now() >= until || generation(pid)? != process {
@@ -594,74 +654,80 @@ mod linux {
             }
         }
 
-        fn check(&self, x: &x11::Connection) -> Result<()> {
+        async fn check(&self, x: &X11Observer<'_>) -> Result<()> {
+            self.check_and_read(x, Instant::now() + TIMEOUT, |_| Ok(()))
+                .await
+        }
+
+        async fn check_and_read<T>(
+            &self,
+            x: &X11Observer<'_>,
+            deadline: Instant,
+            mut read: impl FnMut(&x11::Connection) -> std::result::Result<T, x11::Error>,
+        ) -> Result<T> {
             let pid = self.generation.pid;
-            if generation(pid)? != self.generation
-                || owned_xids(x, pid)? != [self.xid]
-                || !title_of(self.xid)?.contains(&self.title)
-            {
-                return Err(format!(
+            let refusal = || {
+                format!(
                     "refusing input: PID {pid} XID {:#x} is no longer the probe's own window",
                     self.xid
                 )
-                .into());
+            };
+            if generation(pid)? != self.generation {
+                return Err(refusal().into());
             }
-            Ok(())
+            // Restart the whole window reading after a transport failure. A
+            // concrete ownership or title mismatch is a result, not a stall.
+            let sample = x
+                .read(deadline, |wire| {
+                    if owned_xids(wire, pid)? != [self.xid]
+                        || !wire
+                            .desk_probe_window_title(self.xid)?
+                            .contains(&self.title)
+                    {
+                        return Ok(None);
+                    }
+                    read(wire).map(Some)
+                })
+                .await?;
+            if generation(pid)? != self.generation {
+                return Err(refusal().into());
+            }
+            sample.ok_or_else(|| refusal().into())
         }
 
-        async fn activate(&self, x: &x11::Connection) -> Result<()> {
-            self.check(x)?;
-            let prior = observed(x.active_window())?;
-            observed(x.request_active(self.xid, prior))?;
-            tokio::time::timeout(TIMEOUT, wait_active(x, self.xid)).await??;
-            self.check(x)
+        async fn activate(&self, x: &X11Observer<'_>) -> Result<()> {
+            let prior = self
+                .check_and_read(x, Instant::now() + TIMEOUT, x11::Connection::active_window)
+                .await?;
+            // A failed send may already have reached the window manager.
+            observed(
+                x.connection
+                    .send_once(|sub| sub.wire.request_active(self.xid, prior)),
+            )?;
+            wait_active(x, self.xid).await?;
+            self.check(x).await
         }
     }
 
-    fn owned_xids(x: &x11::Connection, pid: u32) -> Result<Vec<u32>> {
+    fn owned_xids(x: &x11::Connection, pid: u32) -> std::result::Result<Vec<u32>, x11::Error> {
         let mut owned = Vec::new();
-        for id in observed(x.client_stack())? {
-            if observed(x.owner_pid(id))? == Some(pid) && observed(x.facts(id))?.viewable {
+        for id in x.client_stack()? {
+            if x.owner_pid(id)? == Some(pid) && x.facts(id)?.viewable {
                 owned.push(id);
             }
         }
         Ok(owned)
     }
 
-    fn title_of(xid: u32) -> Result<String> {
-        let step = cerebellum_linux::desk_trace::Step::start(
-            "title_of",
-            "xprop GetProperty _NET_WM_NAME / WM_NAME",
-        );
-        step.result(read_title(xid))
-    }
-
-    fn read_title(xid: u32) -> Result<String> {
-        let output = process::Command::new("/usr/bin/xprop")
-            .args([
-                "-notype",
-                "-id",
-                &format!("{xid:#x}"),
-                "_NET_WM_NAME",
-                "WM_NAME",
-            ])
-            .output()?;
-        if !output.status.success() {
-            return Err(format!("xprop could not read XID {xid:#x}").into());
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find_map(|line| line.split_once(" = ").map(|(_, title)| title.to_owned()))
-            .ok_or_else(|| format!("XID {xid:#x} has no readable title").into())
-    }
-
-    async fn wait_active(x: &x11::Connection, target: u32) -> Result<()> {
-        loop {
-            if observed(x.active_window())? == Some(target) {
+    async fn wait_active(x: &X11Observer<'_>, target: u32) -> Result<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if x.read(deadline, x11::Connection::active_window).await? == Some(target) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
+        Err("timed out waiting for the owned window to become active".into())
     }
 
     async fn read_entry(bus: &Bus, window: &OwnedWindow) -> Result<Object> {
@@ -725,15 +791,24 @@ mod linux {
         }
     }
 
-    fn key_events(x: &x11::Connection) -> Result<usize> {
-        Ok(observed(desk_step!(
-            "Connection::drain_input",
-            "GetInputFocus barrier and poll queued X11 events",
-            x.drain_input()
-        ))?
-        .into_iter()
-        .filter(|event| matches!(event, x11::InputReading::Raw(_, x11::RawInput::Key(..), _)))
-        .count())
+    async fn key_events(x: &X11Observer<'_>) -> Result<KeyEvents> {
+        let events = x
+            .read(Instant::now() + TIMEOUT, |wire| {
+                desk_step!(
+                    "Connection::drain_input",
+                    "GetInputFocus barrier and poll queued X11 events",
+                    wire.drain_input()
+                )
+            })
+            .await?;
+        Ok(x.connection.key_events(
+            events
+                .into_iter()
+                .filter(|event| {
+                    matches!(event, x11::InputReading::Raw(_, x11::RawInput::Key(..), _))
+                })
+                .count(),
+        ))
     }
 
     fn pointer_driver() -> Result<Option<Child>> {
@@ -771,6 +846,7 @@ mod linux {
         probe: &Probe,
         desktop: &session::DesktopSession,
         reader: &IdentityReader,
+        stalls: &Cell<usize>,
     ) -> Result<()> {
         let display = desktop
             .environment
@@ -779,23 +855,21 @@ mod linux {
         if env::var("DISPLAY").as_deref() != Ok(display.as_str()) {
             return Err("the terminal DISPLAY does not match the live desktop session".into());
         }
-        let authority = desktop.environment.get("XAUTHORITY").map(Path::new);
-        let x = observed(desk_step!(
-            "Connection::open",
-            "X11 setup and extension discovery",
-            x11::Connection::open(display, authority)
-        ))?;
-        let devices = observed(desk_step!(
-            "Connection::begin_input_observation",
-            "XI2 and XKB setup",
-            x.begin_input_observation()
-        ))?;
-        let map = observed(desk_step!(
-            "Connection::keyboard_map_for",
-            "XkbGetMap and validate keymap",
-            x.keyboard_map_for(devices.keyboard)
-        ))?;
-        let state = observed(x.keyboard_state())?;
+        let x = X11Observer {
+            display,
+            authority: desktop.environment.get("XAUTHORITY").map(Path::new),
+            connection: Reconnect::new(stalls),
+        };
+        let (map, state) = x
+            .sample(Instant::now() + TIMEOUT, |sub| {
+                let map = desk_step!(
+                    "Connection::keyboard_map_for",
+                    "XkbGetMap and validate keymap",
+                    sub.wire.keyboard_map_for(sub.devices.keyboard)
+                )?;
+                Ok((map, sub.wire.keyboard_state()?))
+            })
+            .await?;
         let symbols = [
             0x20ac,
             0x0100_20ac,
@@ -893,15 +967,23 @@ mod linux {
         idle().await;
 
         let arrow = || json!({"target":&subject,"keys":["left_arrow"]});
-        let check_guard = || -> Result<()> {
+        let check_served_target = || -> Result<()> {
             if mismatch.load(Ordering::Acquire) {
                 return Err("aborting: the served Linux keyboard target was not the probe's own XID/PID/generation".into());
             }
-            target.check(&x)
+            Ok(())
+        };
+        let check_guard = async || -> Result<()> {
+            check_served_target()?;
+            target.check(&x).await?;
+            check_served_target()
         };
 
-        check_guard()?;
-        let before = observed(x.active_window())?;
+        check_served_target()?;
+        let before = target
+            .check_and_read(&x, Instant::now() + TIMEOUT, x11::Connection::active_window)
+            .await?;
+        check_served_target()?;
         if before != Some(previous.xid) {
             return Err(
                 "the probe's previous window is not active; leave the desk idle before row 5"
@@ -912,17 +994,18 @@ mod linux {
         let witness = wait_active(&x, target.xid);
         tokio::pin!(call, witness);
         let (reply, during) = tokio::select! {
-            sampled = &mut witness => (call.await, sampled.map(|()| Some(target.xid))?),
-            reply = &mut call => (reply, None),
+            sampled = &mut witness => (call.await, sampled.map(|()| Some(target.xid))),
+            reply = &mut call => (reply, Ok(None)),
         };
-        check_guard()?;
-        let after = observed(x.active_window())?;
         run.detail(format_args!("row 5 computer.keys: {reply}"))?;
+        let during = during?;
+        check_guard().await?;
+        let after = x.active_window().await?;
         let fronting = format!(
             "before={} during={} after={} restore={}",
-            describe_window(before, &previous, &target)?,
-            describe_window(during, &previous, &target)?,
-            describe_window(after, &previous, &target)?,
+            describe_window(&x, before, &previous, &target).await?,
+            describe_window(&x, during, &previous, &target).await?,
+            describe_window(&x, after, &previous, &target).await?,
             reply["fronting"]["restore"]
         );
         run.row(
@@ -939,7 +1022,7 @@ mod linux {
 
         previous.activate(&x).await?;
         idle().await;
-        check_guard()?;
+        check_guard().await?;
         let driver = pointer_driver()?;
         if driver.is_some() {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -950,14 +1033,14 @@ mod linux {
         let mut seized = probe.call("computer.keys", arrow()).await;
         let simulated = driver.is_some();
         drop(driver);
-        check_guard()?;
         run.detail(format_args!("row 6 computer.keys: {seized}"))?;
+        check_guard().await?;
         if simulated && seized["fronting"]["restore"] != "skipped_person" {
             // Moving before the call can trip the idle gate. Try again, starting
             // the same independent movement as soon as X11 shows the real front.
             previous.activate(&x).await?;
             idle().await;
-            check_guard()?;
+            check_guard().await?;
             let call = probe.call("computer.type", json!({"target":&subject,"text":"    "}));
             let during = wait_active(&x, target.xid);
             tokio::pin!(call, during);
@@ -971,10 +1054,10 @@ mod linux {
                     reply
                 }
             };
-            check_guard()?;
             run.detail(format_args!(
                 "row 6 during-front retry, computer.type: {seized}"
             ))?;
+            check_guard().await?;
             let spaces = read_text(&bus, &entry).await?;
             if !spaces.is_empty()
                 && (!spaces.bytes().all(|byte| byte == b' ')
@@ -1015,12 +1098,12 @@ mod linux {
 
         target.activate(&x).await?;
         idle().await;
-        check_guard()?;
+        check_guard().await?;
         let typed = probe
             .call("computer.type", json!({"target":&subject,"text":"€Ł"}))
             .await;
-        check_guard()?;
         run.detail(format_args!("row 7 computer.type: {typed}"))?;
+        check_guard().await?;
         let text = read_text(&bus, &entry).await?;
         let evidence = format!(
             "AT-SPI text={text:?} outcome={} reason={}",
@@ -1036,15 +1119,28 @@ mod linux {
         )?;
 
         idle().await;
-        check_guard()?;
-        let _ = key_events(&x)?;
+        check_guard().await?;
+        let baseline = key_events(&x).await?;
         let approximate = probe
             .call("computer.type", json!({"target":&subject,"text":"┌"}))
             .await;
-        check_guard()?;
-        let posts = key_events(&x)?;
-        let unchanged = read_text(&bus, &entry).await? == text;
         run.detail(format_args!("row 8 computer.type: {approximate}"))?;
+        check_guard().await?;
+        let posts = match key_events(&x).await {
+            Ok(events) => events.count_since(&baseline),
+            Err(error) => {
+                run.row(8, Err(format!("raw-key witness failed: {error}").into()))?;
+                return Ok(());
+            }
+        };
+        let Some(posts) = posts else {
+            run.row(
+                8,
+                Err("raw-key witness lost across X11 observation reconnect".into()),
+            )?;
+            return Ok(());
+        };
+        let unchanged = read_text(&bus, &entry).await? == text;
         let evidence = format!(
             "reason={} posts_returned={} raw_key_events={posts} text_unchanged={unchanged} approximate_mapped={} exact_mapped={}",
             approximate["reason"], approximate["posts_returned"], present[4], present[5],
@@ -1074,14 +1170,17 @@ mod linux {
         ))
     }
 
-    fn describe_window(
+    async fn describe_window(
+        x: &X11Observer<'_>,
         id: Option<u32>,
         previous: &OwnedWindow,
         target: &OwnedWindow,
     ) -> Result<String> {
         match id {
             Some(id) if [previous.xid, target.xid].contains(&id) => {
-                Ok(format!("{id:#x}:{:?}", title_of(id)?))
+                let window = if id == previous.xid { previous } else { target };
+                window.check(x).await?;
+                Ok(format!("{id:#x}:{:?}", window.title))
             }
             Some(id) => Ok(format!("{id:#x}:not_owned")),
             None => Ok("none".into()),
@@ -1114,8 +1213,14 @@ mod linux {
             }
         };
         let trace = run.trace.clone();
-        let result = trace.scope("probe observation", check(&mut run)).await;
-        let flushed = run.trace_details().map_err(Into::into);
+        let stalls = Cell::new(0);
+        let result = trace
+            .scope("probe observation", check(&mut run, &stalls))
+            .await;
+        let flushed = run
+            .trace_details()
+            .and_then(|()| run.detail(format_args!("x11 observation stalls={}", stalls.get())))
+            .map_err(Into::into);
         if let Err(error) = result.and(flushed) {
             let _ = run.line(format_args!("ABORT: {error}"));
             process::exit(1);

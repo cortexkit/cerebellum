@@ -67,6 +67,9 @@ macro_rules! wire_step {
     };
 }
 
+#[cfg(feature = "desk-probe")]
+mod desk_probe;
+
 impl From<x11rb::errors::ConnectionError> for Error {
     fn from(_: x11rb::errors::ConnectionError) -> Self {
         Self::Connection
