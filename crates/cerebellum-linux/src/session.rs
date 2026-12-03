@@ -398,7 +398,8 @@ async fn resolve_bound_on(
                 return Err(NoSupportedSession);
             }
             if display.is_empty() {
-                // GDM can start Xorg after logind has created the session.
+                // The display manager (GNOME's GDM, for one) can start Xorg after
+                // logind has created the session, leaving its Display empty.
                 // Only the user manager may supply a candidate in that case.
                 if !manager_read {
                     return Err(NoSupportedSession);
