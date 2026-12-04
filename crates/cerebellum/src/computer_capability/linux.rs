@@ -3485,7 +3485,9 @@ mod tests {
             .unwrap();
         let reply: Value = serde_json::from_slice(&refusal.body).unwrap();
         assert_eq!(refusal.header.corr, 42);
-        assert_eq!(reply["reason"], "no_supported_session");
+        // A session read that never answers is a timed-out backend, not proof
+        // that the desktop session is unsupported.
+        assert_eq!(reply["reason"], "backend_unavailable");
         assert_eq!(queries.load(Ordering::Relaxed), 2);
     }
 
