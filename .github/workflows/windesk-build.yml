@@ -68,6 +68,12 @@ jobs:
         if: always()
         shell: bash
         run: cargo test --locked -p cerebellum-computer --lib windows_console_logon_local_admin_sid_
+      - name: Held-catalog signer controls
+        if: always()
+        shell: bash
+        run: |
+          cargo test --locked -p cerebellum-windows --lib signer_facts:: -- --test-threads=1
+          cargo test --locked -p cerebellum-computer --lib platform::windows::identity::live:: -- --test-threads=1
       - name: Windows identity and desk-trace filters
         if: always()
         shell: bash
