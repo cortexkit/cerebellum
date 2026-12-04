@@ -157,6 +157,8 @@ pub use devtools_pipe::{
 pub use file_identity::{file_identity, FileIdentity};
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
+#[cfg(all(windows, debug_assertions))]
+pub use image_file_facts::set_sparse_file;
 #[cfg(windows)]
 pub use image_file_facts::{
     lock_image_file, retain_image_process, system_windows_directory, ImageMappingReading,

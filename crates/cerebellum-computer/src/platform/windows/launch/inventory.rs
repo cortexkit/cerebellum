@@ -63,12 +63,23 @@ struct ImageFacts {
 
 enum State {
     Pending,
+    PendingIdle,
     Read(ImageFacts),
     Blocked,
     Unreadable(Instant),
 }
 
 type ReadWork = Box<dyn FnOnce() + Send>;
+
+fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
+    match result {
+        Ok(facts) => State::Read(facts),
+        Err(IdentityError::Shell) => State::Blocked,
+        // A hash that runs out of time has not completed first verification.
+        Err(IdentityError::ImageHashDeadline) => State::PendingIdle,
+        Err(_) => State::Unreadable(Instant::now()),
+    }
+}
 
 struct VerifyWork {
     entry: Candidate,
@@ -111,11 +122,7 @@ impl LaunchInventory {
                     };
                     #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
                     let result = verify();
-                    let state = match result {
-                        Ok((_, _, facts)) => State::Read(facts),
-                        Err(IdentityError::Shell) => State::Blocked,
-                        Err(_) => State::Unreadable(Instant::now()),
-                    };
+                    let state = verification_state(result.map(|(_, _, facts)| facts));
                     if let Ok(mut cache) = verifier_cache.lock() {
                         if let Some(slot @ State::Pending) = cache.get_mut(&job.entry.stamp) {
                             *slot = state;
@@ -194,6 +201,7 @@ impl LaunchInventory {
             entries.len()
         ));
         response.complete = complete;
+        let mut attempted = HashSet::new();
         for (entry, final_path) in entries {
             if Instant::now() >= end {
                 desk_note!(
@@ -212,7 +220,7 @@ impl LaunchInventory {
                 );
                 continue;
             }
-            match self.cached(&entry) {
+            match self.cached(&entry, attempted.insert(entry.stamp)) {
                 Some(State::Read(mut facts)) => {
                     // Hard links can share a file cache record but their
                     // names are entry facts, not a property of that record.
@@ -267,7 +275,7 @@ impl LaunchInventory {
         response
     }
 
-    fn cached(&self, entry: &Candidate) -> Option<State> {
+    fn cached(&self, entry: &Candidate, may_schedule: bool) -> Option<State> {
         // The lock error itself borrows the cache and adds no diagnostic detail.
         let mut cache = desk_step!(
             "installed.verifier.cache",
@@ -290,6 +298,9 @@ impl LaunchInventory {
                 return None;
             }
             _ => (),
+        }
+        if !may_schedule {
+            return None;
         }
         if cache.len() >= MAX_ENTRIES * 2 {
             cache.retain(|_, slot| matches!(slot, State::Pending));
@@ -372,6 +383,15 @@ pub(super) struct Fresh {
     pub final_path: PathBuf,
     pub principal: Principal,
     _entry_lock: File,
+}
+
+#[test]
+fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable() {
+    let slot = verification_state(Err(IdentityError::ImageHashDeadline));
+    assert!(!matches!(
+        slot,
+        State::Read(_) | State::Blocked | State::Unreadable(_)
+    ));
 }
 
 fn inspect(
