@@ -4,9 +4,10 @@
 //! accessibility proof and stay on that grab. The XID focus and event history
 //! bind the target. Screen extents are matched to the receiving X client's
 //! geometry before the grab because the app may need its own X round trip.
-//! Under the grab we recheck the classified AT-SPI object and X geometry before
-//! posting the key. The remaining limitation is that
-//! a re-layout inside an unchanged window between the pre-grab extents and the post isn't caught; focus history plus the under-grab state/role bound which widget receives the keys.
+//! The sensitive-field floor runs immediately before the grab; under the grab
+//! we check X geometry and drain accessibility events without querying the app.
+//! A re-layout inside an unchanged window between the pre-grab extents and
+//! the post may go unnoticed if the app does not announce a watched event.
 //! Qt applications must announce real focus changes; a focus change Qt does not announce between the anchoring event and the post is bounded only by the X-side window checks.
 //! A server grab does not stop app-side widget changes caused by events that
 //! the app queued before the grab. Matching ups are best-effort on the retained
@@ -42,9 +43,8 @@ const POLL: Duration = Duration::from_millis(2);
 const GRAB_LIMIT: Duration = Duration::from_millis(75);
 const HELD_INPUT_LIMIT: Duration = Duration::from_millis(600);
 const SUBSCRIBE_LIMIT: Duration = Duration::from_millis(50);
-// App reads normally take a fraction of the full grab budget. Cap each
-// reply, not the entire ancestry and uniqueness walk, so a busy app can
-// finish its X work before we try again.
+// Cap each app reply separately from the entire pre-grab floor so a busy
+// app can finish its X work before we try again.
 const APP_REPLY_LIMIT: Duration = Duration::from_millis(8);
 const APP_BUSY_RETRIES: usize = 3;
 
@@ -243,10 +243,11 @@ fn run_posts(
             check()?;
             let history = target.seat.watch_keyboard_focus(target.window.id)?;
             let classification_began = Instant::now();
-            if typing.requires_focus_anchor && events.is_none() && cutoff.is_none() {
+            if events.is_none() && cutoff.is_none() {
                 events = (typing.subscribe)(classification_began + SUBSCRIBE_LIMIT);
             }
-            if let Some(events) = &mut events {
+            {
+                let events = events.as_mut().ok_or(focus::UNREADABLE)?;
                 let fence = Instant::now() + SUBSCRIBE_LIMIT;
                 cerebellum_linux::atspi::bounded(
                     deadline.map_or(fence, |limit| fence.min(limit)),
@@ -336,7 +337,7 @@ fn run_posts(
                             _ => reason,
                         })
                 };
-                let (grab, grab_deadline) = {
+                let (grab, grab_deadline, lineage) = {
                     let _scope = admission.map_or_else(x11::operation_scope, x11::bracket_scope);
                     check_before_grab()?;
                     if !retry && (index != 0 || !first_in_unit) {
@@ -371,13 +372,24 @@ fn run_posts(
                             return Err(reason.into());
                         }
                     }
+                    let proof_end = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                    let events = events.as_mut().ok_or(focus::UNREADABLE)?;
+                    let verified = (|| {
+                        cerebellum_linux::atspi::bounded(proof_end, events.begin_keyboard_floor())
+                            .map_err(|_| focus::UNREADABLE)?;
+                        classified.verify_peer_set(proof_end, APP_REPLY_LIMIT)?;
+                        classified.verify_focus_history(events, proof_end, APP_REPLY_LIMIT)?;
+                        classified.verify_floor(proof_end, APP_REPLY_LIMIT)
+                    })();
+                    check_before_grab()?;
+                    let lineage = verified?;
                     let end = Instant::now() + GRAB_LIMIT;
                     let grab_deadline = admission.map_or(end, |limit| end.min(limit));
                     let _grab_io = x11::bracket_scope(grab_deadline);
                     let grab =
                         desk_step!("keyboard", "take X11 server grab", x.grab_keyboard_server())
                             .map_err(|_| UNAVAILABLE)?;
-                    (grab, grab_deadline)
+                    (grab, grab_deadline, lineage)
                 };
                 #[cfg(feature = "desk-probe")]
                 let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
@@ -395,9 +407,6 @@ fn run_posts(
                             return Err(FOCUS.into());
                         }
                         after_x_read(window.require_unchanged(target))?;
-                        let verified = classified.verify_peer_set(grab_deadline, APP_REPLY_LIMIT);
-                        check()?;
-                        verified?;
                         route
                     };
                     let devices = target.seat.keyboards()?;
@@ -432,28 +441,20 @@ fn run_posts(
                                 ))?;
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
-                            let verified = (|| {
-                                if let Some(events) = &mut events {
-                                    classified.verify_focus_history(
-                                        events,
-                                        grab_deadline,
-                                        APP_REPLY_LIMIT,
-                                    )?;
-                                }
-                                classified.verify_floor(
-                                    grab_deadline,
-                                    APP_REPLY_LIMIT,
-                                    events.as_mut(),
-                                )
-                            })();
-                            check()?;
-                            verified?;
                             after_x_read(desk_step!(
                                 "keyboard",
                                 "re-read X keyboard delivery path before post",
                                 route.check(x)
                             ))?;
                             after_x_read(typing.plan.sample().unchanged(target.seat.sample()?))?;
+                            // An app that silently changes its own focused field into a password or payment field in the few milliseconds between the pre-grab check and the key, without announcing the change over accessibility, receives the key. Only the app itself, or a same-user program driving it, can do this; the person's own input is watched throughout.
+                            let verified = classified.verify_announced_floor(
+                                events.as_mut().ok_or(focus::UNREADABLE)?,
+                                &lineage,
+                                grab_deadline,
+                            );
+                            check()?;
+                            verified?;
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }
@@ -529,8 +530,6 @@ fn run_posts(
                 {
                     cleaned = Some(held.release());
                 }
-                // Never ask the toolkit for more data under this grab after
-                // posting: it can need X to process the very key we sent.
                 // After a timeout, confirm ungrab outside the expired read scope.
                 desk_step!("keyboard", "release X11 server grab", grab.finish())
                     .map_err(|_| UNAVAILABLE)?;
@@ -557,7 +556,7 @@ fn run_posts(
                             #[cfg(feature = "desk-probe")]
                             cerebellum_linux::desk_trace::note(
                                 "keyboard",
-                                "app reply timed out under X11 grab",
+                                "app reply timed out before X11 grab",
                                 format_args!(
                                     "unit={index}; step={}; attempt={}; elapsed={:?}",
                                     unit.len() - remaining.len(),
@@ -571,9 +570,8 @@ fn run_posts(
                             if retries == APP_BUSY_RETRIES || stop() {
                                 return Err(focus::UNREADABLE);
                             }
-                            // Ungrab is confirmed. Give the app a round trip
-                            // without X frozen; keep the same input ledger and
-                            // focus history and retry only the unposted down.
+                            // Give the app a round trip while X is free. Keep
+                            // the same input ledger and retry the unposted down.
                             let end = Instant::now() + GRAB_LIMIT;
                             let ready_by = admission.map_or(end, |limit| end.min(limit));
                             classified.await_app_reply(ready_by)?;
@@ -706,12 +704,12 @@ pub fn run(
             if units == 0 {
                 return Ok(());
             }
-            let mut events = (typing.subscribe)(Instant::now() + SUBSCRIBE_LIMIT);
+            let mut events =
+                (typing.subscribe)(Instant::now() + SUBSCRIBE_LIMIT).ok_or(focus::UNREADABLE)?;
             if typing.requires_focus_anchor {
-                let history = events.as_mut().ok_or(focus::UNREADABLE)?;
                 cerebellum_linux::atspi::bounded(
                     Instant::now() + SUBSCRIBE_LIMIT,
-                    history.begin_fronting(),
+                    events.begin_fronting(),
                 )
                 .map_err(|_| focus::UNREADABLE)?;
             }
@@ -720,23 +718,18 @@ pub fn run(
                 .typing_costs
                 .lock()
                 .map_err(|_| UNAVAILABLE)?
-                .capacity(
-                    maximum_interval_ms,
-                    typing.interval,
-                    events.is_some(),
-                    Instant::now(),
-                );
+                .capacity(maximum_interval_ms, typing.interval, true, Instant::now());
             #[cfg(feature = "desk-probe")]
             cerebellum_linux::desk_trace::note(
                 "bracket",
                 "typing capacity estimate",
-                format_args!("{capacity} units in {maximum_interval_ms} ms; requested={units}; confirmed_focus_history={}", events.is_some()),
+                format_args!("{capacity} units in {maximum_interval_ms} ms; requested={units}; confirmed_focus_history=true"),
             );
             if units as u64 > capacity {
                 output.stop = Some(BracketStop::BoundExceeded);
                 return Ok(());
             }
-            events
+            Some(events)
         } else {
             None
         };

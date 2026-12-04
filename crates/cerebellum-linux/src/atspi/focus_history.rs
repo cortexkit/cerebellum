@@ -11,7 +11,11 @@ use super::*;
 
 const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 const REGISTRY_PATH: &str = "/org/a11y/atspi/registry";
-const FOCUS_EVENT: &str = "object:state-changed:focused";
+const FLOOR_EVENTS: [(&str, &str); 3] = [
+    ("StateChanged", "object:state-changed"),
+    ("PropertyChange", "object:property-change"),
+    ("ChildrenChanged", "object:children-changed"),
+];
 const ACTIVATE_EVENT: &str = "window:activate";
 const MAX_MESSAGES_PER_REPLY: usize = 64;
 
@@ -20,15 +24,24 @@ pub struct FocusHistory {
     // disconnect removes both the matches and the registry registration.
     connection: Connection,
     stream: MessageStream,
-    focus_rules: Vec<(String, OwnedMatchRule)>,
+    peers: Vec<String>,
     activation_rule: Option<OwnedMatchRule>,
     registry_rule: OwnedMatchRule,
+    registry_owner: String,
     root: Object,
     events: bool,
     sequence: u64,
     last_focus_change: u64,
     latest_focus_gain: Option<(Object, u64)>,
     activations: HashMap<String, u64>,
+    floor_changes: Option<FloorChanges>,
+}
+
+#[derive(Default)]
+pub struct FloorChanges {
+    pub state_changed: bool,
+    pub properties: Vec<String>,
+    pub children: Vec<Object>,
 }
 
 pub struct FocusReading {
@@ -57,20 +70,19 @@ impl FocusHistory {
             return Err(Error::Unreadable);
         }
         let Bus(connection, _, _) = Bus::connect(selected).await?;
-        let mut focus_rules = Vec::with_capacity(roots.len());
+        let mut rules = Vec::new();
         for peer in roots {
-            focus_rules.push((
-                peer.peer.clone(),
-                OwnedMatchRule::from(
+            for (member, _) in FLOOR_EVENTS {
+                rules.push(
                     MatchRule::builder()
                         .msg_type(Type::Signal)
                         .sender(peer.peer.as_str())
                         .interface("org.a11y.atspi.Event.Object")
-                        .member("StateChanged")
-                        .add_arg("focused")
-                        .build()?,
-                ),
-            ));
+                        .member(member)
+                        .build()?
+                        .to_string(),
+                );
+            }
         }
         let activation_rule = if watch_activation {
             Some(OwnedMatchRule::from(
@@ -96,22 +108,21 @@ impl FocusHistory {
         let mut history = Self {
             stream: MessageStream::from(&connection),
             connection,
-            focus_rules,
+            peers: roots.iter().map(|root| root.peer.clone()).collect(),
             activation_rule,
             registry_rule,
+            registry_owner: String::new(),
             root: root.clone(),
             events: false,
             sequence: 0,
             last_focus_change: 0,
             latest_focus_gain: None,
             activations: HashMap::new(),
+            floor_changes: None,
         };
         // Subscribe the receive queue before installing the bus matches.
-        let rules: Vec<_> = std::iter::once(&history.registry_rule)
-            .chain(history.focus_rules.iter().map(|(_, rule)| rule))
-            .chain(history.activation_rule.as_ref())
-            .map(|rule| rule.to_string())
-            .collect();
+        rules.push(history.registry_rule.to_string());
+        rules.extend(history.activation_rule.iter().map(|rule| rule.to_string()));
         for rule in rules {
             history
                 .call::<_, ()>(DBUS, DAEMON_PATH, DBUS, "AddMatch", &(rule,), None)
@@ -128,7 +139,7 @@ impl FocusHistory {
         // registrations: the registry only lists those to the target app.
         for (event, peer) in roots
             .iter()
-            .map(|peer| (FOCUS_EVENT, peer))
+            .flat_map(|peer| FLOOR_EVENTS.map(|(_, event)| (event, peer)))
             .chain(watch_activation.then_some((ACTIVATE_EVENT, root)))
         {
             history
@@ -142,10 +153,35 @@ impl FocusHistory {
                 )
                 .await?;
         }
+        history.registry_owner = owner;
         // Other listeners can cause the app to emit signals before our
         // registration is confirmed. Those signals cannot supply an anchor.
         history.clear_anchors();
         Ok(history)
+    }
+
+    async fn fence_daemon(&mut self) -> Result<(), Error> {
+        // The bus daemon can answer while X is frozen. Its reply is ordered
+        // after signals already routed to this connection, unlike an empty
+        // poll of the stream, which can miss messages still on the wire.
+        let owner: String = self
+            .call(DBUS, DAEMON_PATH, DBUS, "GetNameOwner", &(REGISTRY,), None)
+            .await?;
+        (owner == self.registry_owner)
+            .then_some(())
+            .ok_or(Error::Unreadable)
+    }
+
+    pub async fn begin_keyboard_floor(&mut self) -> Result<(), Error> {
+        self.floor_changes = None;
+        self.fence_daemon().await?;
+        self.floor_changes = Some(FloorChanges::default());
+        Ok(())
+    }
+
+    pub async fn drain_keyboard_floor(&mut self) -> Result<FloorChanges, Error> {
+        self.fence_daemon().await?;
+        self.floor_changes.take().ok_or(Error::Unreadable)
     }
 
     /// Drain events ordered before a reply from the target app.
@@ -200,12 +236,12 @@ impl FocusHistory {
         }
         let state = desk_step!(
             "keyboard",
-            "under-grab Accessible.GetState (ordered focus history)",
+            "pre-grab Accessible.GetState (ordered focus history)",
             self.object(field, "GetState", reply_deadline).await
         )?;
         let role = desk_step!(
             "keyboard",
-            "under-grab Accessible.GetRole (ordered focus history)",
+            "pre-grab Accessible.GetRole (ordered focus history)",
             self.object(field, "GetRole", reply_deadline).await
         )?;
         let role_name = if self.activation_rule.is_some() {
@@ -287,6 +323,7 @@ impl FocusHistory {
             let sender = header.sender().map(|name| name.as_str());
             if sender == Some(DBUS) && self.registry_rule.matches(&message)? {
                 // A new registry has not inherited this connection's listener.
+                self.registry_owner.clear();
                 return Err(Error::Unreadable);
             }
             if message.message_type() == Type::Signal {
@@ -309,13 +346,39 @@ impl FocusHistory {
     }
 
     fn observe_signal(&mut self, message: &Message) -> Result<(), Error> {
-        let mut focus_event = false;
         let header = message.header();
         let sender = header.sender().map(|sender| sender.as_str());
-        for (peer, rule) in &self.focus_rules {
-            if sender == Some(peer.as_str()) && rule.matches(message)? {
-                focus_event = true;
-                break;
+        let mut focus_event = false;
+        if let Some(peer) = sender.filter(|sender| self.peers.iter().any(|peer| peer == sender)) {
+            if header.interface().map(|name| name.as_str()) == Some("org.a11y.atspi.Event.Object") {
+                match header.member().map(|name| name.as_str()) {
+                    Some("StateChanged") => {
+                        focus_event = signal_kind(message)?.eq_ignore_ascii_case("focused");
+                        if let Some(changes) = &mut self.floor_changes {
+                            changes.state_changed = true;
+                        }
+                    }
+                    Some("PropertyChange") => {
+                        if let Some(changes) = &mut self.floor_changes {
+                            if changes.properties.len() == MAX_MESSAGES_PER_REPLY {
+                                return Err(Error::Unreadable);
+                            }
+                            changes.properties.push(signal_kind(message)?);
+                        }
+                    }
+                    Some("ChildrenChanged") => {
+                        if let Some(changes) = &mut self.floor_changes {
+                            if changes.children.len() == MAX_MESSAGES_PER_REPLY {
+                                return Err(Error::Unreadable);
+                            }
+                            changes.children.push(Object {
+                                peer: peer.to_owned(),
+                                path: signal_path(message)?,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if focus_event {
@@ -342,6 +405,10 @@ impl FocusHistory {
         }
         Ok(())
     }
+}
+
+fn signal_kind(message: &Message) -> Result<String, Error> {
+    Ok(message.body().deserialize_ignore_signature()?)
 }
 
 fn signal_path(message: &Message) -> Result<String, Error> {
@@ -379,10 +446,7 @@ mod tests {
         let mut history = FocusHistory {
             stream: MessageStream::from(&connection),
             connection,
-            focus_rules: vec![(
-                field.peer.clone(),
-                OwnedMatchRule::from(MatchRule::builder().member("StateChanged").build().unwrap()),
-            )],
+            peers: vec![field.peer.clone()],
             activation_rule: None,
             registry_rule: OwnedMatchRule::from(
                 MatchRule::builder()
@@ -390,12 +454,14 @@ mod tests {
                     .build()
                     .unwrap(),
             ),
+            registry_owner: String::new(),
             root: field.clone(),
             events: false,
             sequence: 0,
             last_focus_change: 0,
             latest_focus_gain: None,
             activations: HashMap::new(),
+            floor_changes: None,
         };
         let (timed_out, abandoned) = tokio::join!(
             history.read(

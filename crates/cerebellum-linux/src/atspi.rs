@@ -37,7 +37,7 @@ const ACTION: &str = "org.a11y.atspi.Action";
 pub const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
 mod focus_history;
-pub use focus_history::{FocusHistory, FocusReading};
+pub use focus_history::{FloorChanges, FocusHistory, FocusReading};
 
 pub type Attributes = HashMap<String, String>;
 type WireObject = (String, OwnedObjectPath);

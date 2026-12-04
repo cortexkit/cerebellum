@@ -90,7 +90,7 @@ impl ClassifiedFocus<'_> {
     pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
         // A toolkit can block on X while processing the preceding key. Let
         // it service a request before grabbing X again. The reply is not a
-        // focus proof; the under-grab checks still read fresh state.
+        // focus proof; the pre-grab floor still reads fresh state.
         desk_step!(
             "keyboard",
             "pre-grab app GetState round trip",
@@ -118,34 +118,23 @@ impl ClassifiedFocus<'_> {
         &self,
         deadline: Instant,
         budget: Duration,
-        history: Option<&mut atspi::FocusHistory>,
-    ) -> Result<(), FocusProofError> {
+    ) -> Result<Vec<Object>, FocusProofError> {
         // Focus signals say nothing about attributes or ancestry. Classify the
         // same object and check uniqueness again, even when focus changes are tracked.
         let result = desk_step!(
             "keyboard",
-            "complete under-grab sensitive-field proof",
+            "complete pre-grab sensitive-field proof",
             atspi::bounded(
                 deadline,
                 atspi::with_reply_budget(budget, async {
-                    let before = history.as_ref().map(|events| events.last_focus_change());
-                    let floor = tree::verify_keyboard_focus(
+                    Ok(tree::verify_keyboard_focus(
                         self.open,
                         &self.object,
                         &self.role,
                         self.window_ancestor.as_ref(),
                         self.qt_anchor_sequence.is_some(),
                     )
-                    .await;
-                    if let Some(history) = history.filter(|_| floor.is_ok()) {
-                        history.fence().await?;
-                        if Some(history.last_focus_change()) != before
-                            || self.anchor_changed(history)
-                        {
-                            return Ok(Err(input::FOCUS.into()));
-                        }
-                    }
-                    Ok(floor)
+                    .await)
                 })
             )
         )
@@ -154,6 +143,34 @@ impl ClassifiedFocus<'_> {
             return Err(FOCUS_UNREADABLE.into());
         }
         result
+    }
+
+    pub(super) fn verify_announced_floor(
+        &self,
+        history: &mut atspi::FocusHistory,
+        lineage: &[Object],
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let changes = desk_step!(
+            "keyboard",
+            "drain announced AT-SPI changes under X11 grab",
+            atspi::bounded(deadline, history.drain_keyboard_floor())
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        let property_changed = changes.properties.iter().any(|kind| {
+            matches!(
+                kind.strip_prefix("accessible-").unwrap_or(kind),
+                "role" | "name" | "parent"
+            )
+        });
+        if changes.state_changed
+            || property_changed
+            || changes.children.iter().any(|node| lineage.contains(node))
+            || self.anchor_changed(history)
+        {
+            return Err(input::FOCUS);
+        }
+        Ok(())
     }
 
     pub(super) fn extents_before_grab(
@@ -265,7 +282,7 @@ impl KeyboardFocus {
     ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
         // The bracket records X focus events before these samples. Passing
         // both samples is not enough: posting revalidates the object path
-        // while other X clients cannot change input focus.
+        // before grabbing X and checks for announced changes under the grab.
         if target.grant != &self.grant {
             return Err(STALE);
         }

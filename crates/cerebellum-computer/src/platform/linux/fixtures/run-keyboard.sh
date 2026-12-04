@@ -44,15 +44,18 @@ tests=(
     native_x11_chord_lets_the_app_finish_x_work_after_a_down
     native_x11_typing_retries_when_app_is_doing_x_work
     native_x11_typing_refuses_after_three_busy_retries
-    native_x11_first_floor_retries_without_focus_history
+    native_x11_first_floor_retries_before_grabbing
     native_x11_chord_busy_retries_release_the_held_modifier
     native_x11_typing_refuses_focus_change_during_retry_gap
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
     native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
     native_x11_new_payment_attribute_refuses_next_chord_down
-    native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus
-    native_x11_late_peer_stops_typing_on_both_history_paths
+    native_x11_pre_grab_floor_refuses_announced_state_change
+    native_x11_pre_grab_floor_refuses_announced_reparent
+    native_x11_pre_grab_floor_posts_for_unchanged_field
+    native_x11_unconfirmed_atspi_listener_refuses_before_fronting
+    native_x11_late_peer_stops_typing_on_both_focus_walks
     native_x11_keyboard_refuses_an_unattributed_registry_peer
     native_x11_keyboard_refuses_an_unreadable_singleton_toolkit
     native_x11_active_typing_still_confirms_a_text_change
@@ -70,7 +73,7 @@ tests=(
     native_x11_same_name_different_process_stays_ambiguous
     native_x11_qt_anchor_refuses_stale_or_ambiguous_focus
     native_x11_qt_anchor_refuses_secure_ancestors_and_editors
-    native_x11_qt_anchor_rechecks_the_editor_under_grab
+    native_x11_qt_anchor_rechecks_the_editor_before_grab
     native_x11_qt_anchor_refuses_a_new_focus_event_under_grab
     native_x11_gtk_still_requires_exactly_one_focused_accessible
     native_x11_exact_focus_refuses_sibling_before_accessibility_read
@@ -81,7 +84,7 @@ tests=(
     native_x11_grab_refuses_window_geometry_changed_since_extents
     native_x11_second_grab_requires_the_original_window_geometry
     native_x11_grab_refuses_same_window_password_switch_and_restores
-    native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts
+    native_x11_stalled_atspi_revalidation_never_grabs_or_posts
     native_x11_grab_panic_disconnects_and_releases_the_server
     native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects
     native_x11_stalled_read_restores_only_if_ungrab_is_confirmed

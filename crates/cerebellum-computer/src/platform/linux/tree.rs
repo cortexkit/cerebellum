@@ -95,6 +95,7 @@ pub(super) async fn floor(open: &Open, object: &Object, writing: bool) -> Result
 pub(super) struct KeyboardFloor {
     pub role: (u32, String),
     pub window_ancestor: Option<Object>,
+    lineage: Vec<Object>,
 }
 
 pub(super) async fn keyboard_floor(
@@ -103,6 +104,7 @@ pub(super) async fn keyboard_floor(
 ) -> Result<KeyboardFloor, FocusProofError> {
     let mut field = None;
     let mut window_ancestor = None;
+    let mut lineage = Vec::new();
     walk_floor(
         &open.live.bus,
         &open.root,
@@ -110,6 +112,7 @@ pub(super) async fn keyboard_floor(
         true,
         None,
         |current, raw| {
+            lineage.push(current.clone());
             if current == object {
                 field = Some(raw.clone());
             } else if current != &open.root && role(raw) == "AXWindow" {
@@ -122,6 +125,7 @@ pub(super) async fn keyboard_floor(
     Ok(KeyboardFloor {
         role: field.ok_or("focus_unreadable")?,
         window_ancestor,
+        lineage,
     })
 }
 
@@ -255,7 +259,7 @@ pub(super) async fn verify_keyboard_focus(
     expected_role: &(u32, String),
     expected_window: Option<&Object>,
     qt_anchored: bool,
-) -> Result<(), FocusProofError> {
+) -> Result<Vec<Object>, FocusProofError> {
     // GTK 3 under Mutter can leave the AT-SPI toplevel's ACTIVE bit clear
     // while it has X focus, and accessible names are independent of
     // _NET_WM_NAME. The caller verifies exact XID focus and its uninterrupted
@@ -263,7 +267,7 @@ pub(super) async fn verify_keyboard_focus(
     let bus = &open.live.bus;
     let bits = desk_step!(
         "keyboard",
-        "under-grab field GetState",
+        "pre-grab field GetState",
         bus.state(object).await
     )
     .map_err(floor_error)?;
@@ -278,7 +282,7 @@ pub(super) async fn verify_keyboard_focus(
     }
     let floor = desk_step!(
         "keyboard",
-        "under-grab classify AT-SPI field and ancestry",
+        "pre-grab classify AT-SPI field and ancestry",
         keyboard_floor(open, object).await
     )?;
     let observed_role = &floor.role;
@@ -286,7 +290,7 @@ pub(super) async fn verify_keyboard_focus(
         #[cfg(feature = "desk-probe")]
         note(
             "keyboard",
-            "under-grab field role changed",
+            "pre-grab field role changed",
             format_args!("expected={expected_role:?} observed={observed_role:?}"),
         );
         return Err("focus_unreadable".into());
@@ -297,7 +301,7 @@ pub(super) async fn verify_keyboard_focus(
     }
     let observed = desk_step!(
         "keyboard",
-        "under-grab select AT-SPI focus",
+        "pre-grab select AT-SPI focus",
         focused(
             open,
             qt_anchored.then_some(object),
@@ -311,12 +315,12 @@ pub(super) async fn verify_keyboard_focus(
         #[cfg(feature = "desk-probe")]
         note(
             "keyboard",
-            "under-grab focused object changed",
+            "pre-grab focused object changed",
             format_args!("expected={object:?} observed={observed:?}"),
         );
         return Err("focus_unreadable".into());
     }
-    Ok(())
+    Ok(floor.lineage)
 }
 
 pub(super) async fn focus_extents(

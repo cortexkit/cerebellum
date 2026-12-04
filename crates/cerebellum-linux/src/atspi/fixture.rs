@@ -1,6 +1,7 @@
 //! Private test services for the concrete protocol. All app identity comes
 //! from the bus daemon, just as it does with toolkit peers.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -69,7 +70,7 @@ impl Registry {
 struct FocusEvents {
     enabled: AtomicBool,
     attempts: AtomicUsize,
-    registered_app: Mutex<Option<String>>,
+    registered_apps: Mutex<HashSet<String>>,
 }
 
 struct EventRegistry(Arc<FocusEvents>);
@@ -77,21 +78,26 @@ struct EventRegistry(Arc<FocusEvents>);
 #[zbus::interface(name = "org.a11y.atspi.Registry")]
 impl EventRegistry {
     fn register_event(&self, event: &str, properties: Vec<&str>, app: &str) -> fdo::Result<()> {
-        if event == "object:state-changed:focused" {
+        if event == "object:state-changed" {
             self.0.attempts.fetch_add(1, Ordering::SeqCst);
         }
         if !self.0.enabled.load(Ordering::SeqCst) {
             return Err(fdo::Error::Failed("fixture listener not confirmed".into()));
         }
-        if !matches!(event, "object:state-changed:focused" | "window:activate")
-            || !properties.is_empty()
+        if !matches!(
+            event,
+            "object:state-changed"
+                | "object:property-change"
+                | "object:children-changed"
+                | "window:activate"
+        ) || !properties.is_empty()
             || !is_unique_name(app)
         {
             return Err(fdo::Error::InvalidArgs(
                 "expected a targeted focus listener".into(),
             ));
         }
-        *self.0.registered_app.lock().unwrap() = Some(app.into());
+        self.0.registered_apps.lock().unwrap().insert(app.into());
         Ok(())
     }
 }
@@ -172,6 +178,10 @@ impl TestAtspiBus {
 
     pub fn enable_keyboard_focus_events(&self) {
         self.focus_events.enabled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn disable_keyboard_focus_events(&self) {
+        self.focus_events.enabled.store(false, Ordering::SeqCst);
     }
 
     pub fn focus_registration_attempts(&self) -> usize {
@@ -363,6 +373,9 @@ pub enum KeyboardEvent {
     EditorUnfocused,
     TreeFocused,
     WindowActivated,
+    EditorDefunct,
+    WindowChildRemoved,
+    EditorNameChanged,
 }
 
 impl KeyboardEvent {
@@ -372,6 +385,9 @@ impl KeyboardEvent {
             Self::EditorUnfocused => (ENTRY, "Object", "StateChanged", "focused", 0),
             Self::TreeFocused => (TREE_ITEM, "Object", "StateChanged", "focused", 1),
             Self::WindowActivated => (WINDOW, "Window", "Activate", "", 0),
+            Self::EditorDefunct => (ENTRY, "Object", "StateChanged", "defunct", 1),
+            Self::WindowChildRemoved => (WINDOW, "Object", "ChildrenChanged", "remove", 0),
+            Self::EditorNameChanged => (ENTRY, "Object", "PropertyChange", "accessible-name", 0),
         };
         connection
             .emit_signal(
@@ -412,9 +428,11 @@ pub struct Effects {
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     keyboard_main_loop: tokio::sync::Mutex<()>,
     pub keyboard_entry_in_second_window: AtomicBool,
+    pub keyboard_entry_defunct: AtomicBool,
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub keyboard_entry_before_extents_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_password_role: AtomicBool,
+    pub keyboard_entry_stall_role: Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
     pub keyboard_editor_view: std::sync::OnceLock<KeyboardEditorView>,
     pub keyboard_events_before_classification: Mutex<Vec<KeyboardEvent>>,
     pub keyboard_qt_walk: std::sync::OnceLock<tokio::sync::Notify>,
@@ -585,6 +603,13 @@ impl TestAtspiApp {
 
     pub async fn emit_keyboard_event(&self, event: KeyboardEvent) {
         event.emit(&self.connection).await.unwrap();
+        // Confirm that the daemon routed the signal before a test proceeds.
+        fdo::DBusProxy::new(&self.connection)
+            .await
+            .unwrap()
+            .get_id()
+            .await
+            .unwrap();
     }
 
     pub fn register(&self) {
@@ -725,7 +750,18 @@ impl Accessible {
         children
     }
 
-    fn get_role(&self) -> u32 {
+    async fn get_role(&self) -> u32 {
+        let stall = self.node.path == ENTRY
+            && self
+                .effects
+                .keyboard_entry_stall_role
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|stall| stall());
+        if stall {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
         if self.node.path == WINDOW && self.effects.file_chooser.load(Ordering::SeqCst) {
             return 19;
         }
@@ -814,11 +850,10 @@ impl Accessible {
         let registered = self
             .effects
             .focus_events
-            .registered_app
+            .registered_apps
             .lock()
             .unwrap()
-            .as_deref()
-            == connection.unique_name().map(|name| name.as_str());
+            .contains(connection.unique_name().unwrap().as_str());
         if self.node.path == ROOT
             && registered
             && self.effects.keyboard_editor_view.get().is_some()
@@ -884,6 +919,9 @@ impl Accessible {
             }
         }
         let mut state = (1 << 8) | (1 << 24) | (1 << 25);
+        if self.node.path == ENTRY && self.effects.keyboard_entry_defunct.load(Ordering::SeqCst) {
+            state |= 1 << 6;
+        }
         if matches!(
             self.node.path,
             ENTRY | PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE

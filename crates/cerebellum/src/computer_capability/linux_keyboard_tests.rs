@@ -20,6 +20,7 @@ async fn native_x11_keyboard_matrix() {
     let authority = std::env::var("XAUTHORITY").unwrap();
     let desk = Desk::open(&display);
     let bus = TestAtspiBus::start().await;
+    bus.enable_keyboard_focus_events();
     let app = bus.app("Keyboard Fixture").await;
     let environment = Environment::from([
         ("DISPLAY".into(), display.clone()),
@@ -290,7 +291,7 @@ struct KeyboardRig {
     wire: crate::Planes,
     listener: x11::Connection,
     devices: x11::InputDevices,
-    app: cerebellum_linux::atspi::fixture::TestAtspiApp,
+    app: Arc<cerebellum_linux::atspi::fixture::TestAtspiApp>,
     bus: TestAtspiBus,
 }
 
@@ -324,6 +325,7 @@ impl KeyboardRig {
         let listener = x11::Connection::open_proven(&server).unwrap();
         let devices = listener.begin_input_observation().unwrap();
         let bus = TestAtspiBus::start().await;
+        bus.enable_keyboard_focus_events();
         let app = bus
             .app_with_focus_collection("Keyboard Fixture", collection)
             .await;
@@ -356,7 +358,7 @@ impl KeyboardRig {
             wire,
             listener,
             devices,
-            app,
+            app: Arc::new(app),
             bus,
         };
         rig.remember().await;
@@ -372,6 +374,32 @@ impl KeyboardRig {
             .linux_session
             .as_ref()
             .unwrap()
+    }
+
+    fn before_extents_reply(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .app
+            .effects
+            .keyboard_entry_before_extents_reply
+            .lock()
+            .unwrap() = Some(Box::new(hook));
+    }
+
+    fn announce_after_grab(
+        &self,
+        seat: &Seat,
+        event: KeyboardEvent,
+        change: impl FnOnce() + Send + 'static,
+    ) {
+        let runtime = tokio::runtime::Handle::current();
+        let app = self.app.clone();
+        cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(
+            &seat.connection,
+            move || {
+                change();
+                runtime.block_on(app.emit_keyboard_event(event));
+            },
+        );
     }
 
     async fn live_seat(&self) -> (u64, Arc<Seat>) {
@@ -612,7 +640,7 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "classified AT-SPI window ancestor",
             "classified X window name",
             "pre-grab AT-SPI GetExtents",
-            "under-grab field GetState",
+            "pre-grab field GetState",
             "Accessible.GetState",
             "Accessible.GetRole",
             "Accessible.GetRoleName",
@@ -654,10 +682,11 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
         ("pre-grab window snapshot", 1),
         ("take X11 server grab", 2),
         ("release X11 server grab", 2),
-        ("under-grab field GetState", 2),
-        ("under-grab classify AT-SPI field and ancestry", 2),
+        ("pre-grab field GetState", 2),
+        ("pre-grab classify AT-SPI field and ancestry", 2),
         ("under-grab X geometry re-read", 2),
-        ("complete under-grab sensitive-field proof", 2),
+        ("complete pre-grab sensitive-field proof", 2),
+        ("drain announced AT-SPI changes under X11 grab", 2),
         ("under-grab active keyboard routing probes", 2),
         ("under-grab passive keyboard routing probes", 2),
         ("re-read X keyboard delivery path before post", 2),
@@ -679,12 +708,15 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
                 "pre-grab window snapshot"
                     | "hold X11 server grab"
                     | "pre-grab app GetState round trip"
+                    | "complete pre-grab sensitive-field proof"
             ))
             .collect::<Vec<_>>(),
         [
             "pre-grab window snapshot",
+            "complete pre-grab sensitive-field proof",
             "hold X11 server grab",
             "pre-grab app GetState round trip",
+            "complete pre-grab sensitive-field proof",
             "hold X11 server grab",
         ],
     );
@@ -744,7 +776,8 @@ fn report_routing_ms(
         "under-grab passive keyboard routing probes",
         "re-read X keyboard delivery path before post",
         "re-read X keyboard delivery path after post",
-        "complete under-grab sensitive-field proof",
+        "complete pre-grab sensitive-field proof",
+        "drain announced AT-SPI changes under X11 grab",
         "hold X11 server grab",
     ] {
         let ms: Vec<_> = events
@@ -877,8 +910,8 @@ async fn native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_o
         assert_active_keyboard_refusal(&rig, reason).await;
         assert_eq!(
             reads.load(AtomicOrdering::SeqCst),
-            1,
-            "no tree walk after a valid Collection reply"
+            2,
+            "one history fence and one Collection reply, with no tree walk"
         );
     }
     rig.app
@@ -894,7 +927,7 @@ async fn native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_o
             .collection_calls
             .load(AtomicOrdering::SeqCst),
         5,
-        "classification and the under-grab verification each try Collection before falling back"
+        "classification and the pre-grab floor each try Collection before falling back"
     );
 }
 
@@ -950,11 +983,14 @@ async fn native_x11_confirmed_history_classifies_before_grab_but_refuses_a_stall
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
     let effects = rig.app.effects.clone();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+    rig.before_extents_reply(move || {
         assert_eq!(effects.collection_calls.load(AtomicOrdering::Acquire), 1);
         effects
             .collection_stalls
             .store(true, AtomicOrdering::Release);
+    });
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(&seat.connection, || {
+        panic!("a stalled floor must not grab X");
     });
 
     let reply = rig.type_text("a").await;
@@ -1135,62 +1171,26 @@ async fn native_x11_chord_lets_the_app_finish_x_work_after_a_down() {
     assert_keyboard_restore(&rig, &stack, &reply);
 }
 
-struct BusyApp {
-    x: x11::Connection,
+fn stall_app_floor(
     effects: Arc<cerebellum_linux::atspi::fixture::Effects>,
-    grabs: std::sync::atomic::AtomicUsize,
-    last_busy_ungrab: std::sync::OnceLock<std::time::Instant>,
-    focus_event_after_work: bool,
-}
-
-impl BusyApp {
-    fn for_rig(rig: &KeyboardRig, focus_event_after_work: bool) -> Arc<Self> {
-        Arc::new(Self {
-            x: rig.listener.reopen_proven().unwrap(),
-            effects: rig.app.effects.clone(),
-            grabs: 0.into(),
-            last_busy_ungrab: Default::default(),
-            focus_event_after_work,
-        })
-    }
-
-    fn stall_on_grabs(self: Arc<Self>, seat: Arc<Seat>, count: usize) {
-        use cerebellum_linux::x11::fixture::keyboard::{
-            after_next_server_grab, after_next_server_ungrab,
-        };
-
-        let next_seat = seat.clone();
-        after_next_server_grab(&seat.connection, move || {
-            self.grabs.fetch_add(1, AtomicOrdering::SeqCst);
-            let app = self.clone();
-            let pending = self
-                .effects
-                .keyboard_pending_work
-                .lock()
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+    count: usize,
+    focus_event: bool,
+) {
+    let app = Arc::downgrade(&effects);
+    *effects.keyboard_entry_stall_role.lock().unwrap() = Some(Box::new(move || {
+        if attempts.load(AtomicOrdering::SeqCst) >= count {
+            return false;
+        }
+        attempts.fetch_add(1, AtomicOrdering::SeqCst);
+        if focus_event {
+            app.upgrade()
                 .unwrap()
-                .replace(Box::new(move || {
-                    // This app-side round trip cannot finish until the observer
-                    // ungrabs X. The state request does not reply until it returns.
-                    let _io = x11::operation_scope();
-                    app.x.check().unwrap();
-                    if app.focus_event_after_work {
-                        app.effects
-                            .keyboard_focus_events_on_next_state
-                            .store(true, AtomicOrdering::SeqCst);
-                    }
-                }));
-            assert!(pending.is_none(), "the prior app work was not serviced");
-            if count > 1 {
-                self.stall_on_grabs(next_seat, count - 1);
-            } else {
-                after_next_server_ungrab(&next_seat.connection, move || {
-                    self.last_busy_ungrab
-                        .set(std::time::Instant::now())
-                        .unwrap();
-                });
-            }
-        });
-    }
+                .keyboard_focus_events_on_next_state
+                .store(true, AtomicOrdering::SeqCst);
+        }
+        true
+    }));
 }
 
 async fn type_with_busy_app(
@@ -1202,33 +1202,23 @@ async fn type_with_busy_app(
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    let app = BusyApp::for_rig(&rig, focus_event);
-    let front = Arc::new(std::sync::OnceLock::new());
-    let front_requested = front.clone();
-    rig.desk.on_next_target_front(move || {
-        front_requested.set(std::time::Instant::now()).unwrap();
-    });
-    let busy = app.clone();
-    let busy_seat = seat.clone();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let began = Arc::new(std::sync::OnceLock::new());
+    let start = began.clone();
+    let effects = rig.app.effects.clone();
+    let stalled = attempts.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
         &seat.connection,
         move || {
-            // Readiness before typing 'b' succeeds. Start the app's X work
-            // after that reply, as the observer takes the next grab.
-            busy.stall_on_grabs(busy_seat, count);
+            start.set(std::time::Instant::now()).unwrap();
+            stall_app_floor(effects, stalled, count, focus_event);
         },
     );
     let reply = rig.type_text("ab").await;
-    assert_eq!(app.grabs.load(AtomicOrdering::SeqCst), count, "{reply}");
-    // Measure from the WM's front request to the last busy ungrab, excluding
-    // preflight and the wire reply.
-    let elapsed = app
-        .last_busy_ungrab
-        .get()
-        .unwrap()
-        .duration_since(*front.get().unwrap());
+    assert_eq!(attempts.load(AtomicOrdering::SeqCst), count, "{reply}");
+    let elapsed = began.get().unwrap().elapsed();
     // Both the app and observer wires are still usable and the server is free.
-    app.x.check().unwrap();
+    rig.listener.check().unwrap();
     seat.connection.check().unwrap();
     (rig, stack, reply, elapsed)
 }
@@ -1264,17 +1254,18 @@ async fn native_x11_typing_refuses_after_three_busy_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
-async fn native_x11_first_floor_retries_without_focus_history() {
+async fn native_x11_first_floor_retries_before_grabbing() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
-    let (_, seat) = rig.live_seat().await;
-    let app = BusyApp::for_rig(&rig, false);
-    app.clone().stall_on_grabs(seat, 2);
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stalled = attempts.clone();
+    let effects = rig.app.effects.clone();
+    rig.before_extents_reply(move || stall_app_floor(effects, stalled, 2, false));
 
     let reply = rig.type_text("a").await;
     assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
-    assert_eq!(app.grabs.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
     let a = rig.code(b'a'.into());
     assert_eq!(
         rig.xtest_keys(),
@@ -1297,19 +1288,19 @@ async fn native_x11_chord_busy_retries_release_the_held_modifier() {
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    let app = BusyApp::for_rig(&rig, false);
-    let busy = app.clone();
-    let next_seat = seat.clone();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stalled = attempts.clone();
+    let effects = rig.app.effects.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
         &seat.connection,
         move || {
-            busy.stall_on_grabs(next_seat, 4);
+            stall_app_floor(effects, stalled, 4, false);
         },
     );
 
     let reply = rig.type_text("A").await;
     assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
-    assert_eq!(app.grabs.load(AtomicOrdering::SeqCst), 4, "{reply}");
+    assert_eq!(attempts.load(AtomicOrdering::SeqCst), 4, "{reply}");
     assert_eq!(reply["posts_returned"], 1, "{reply}");
     assert_eq!(reply["detail"]["held_state"], "released", "{reply}");
     let shift = rig.code(0xffe1);
@@ -1410,9 +1401,8 @@ async fn native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
     rig.bus.enable_keyboard_focus_events();
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
-    let (_, seat) = rig.live_seat().await;
     let effects = rig.app.effects.clone();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+    rig.before_extents_reply(move || {
         effects.window_payment.store(true, AtomicOrdering::Release);
     });
     let reply = rig.type_text("a").await;
@@ -1433,11 +1423,8 @@ async fn native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_new_payment_attribute_refuses_next_chord_down() {
-    for history in [true, false] {
-        let rig = KeyboardRig::start_fixture(None, true).await;
-        if history {
-            rig.bus.enable_keyboard_focus_events();
-        }
+    for collection in [true, false] {
+        let rig = KeyboardRig::start_fixture(None, collection).await;
         rig.background_focus(KeyboardFocus::Entry).await;
         let stack = rig.desk.stack();
         let (_, seat) = rig.live_seat().await;
@@ -1465,37 +1452,26 @@ async fn native_x11_new_payment_attribute_refuses_next_chord_down() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
-async fn native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus() {
+async fn native_x11_unconfirmed_atspi_listener_refuses_before_fronting() {
     let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.disable_keyboard_focus_events();
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
-    let (_, seat) = rig.live_seat().await;
-    let ambiguous = Arc::new(AtomicBool::new(false));
-    let read = Arc::clone(&ambiguous);
-    let desk = Arc::clone(&rig.desk);
-    rig.focus_reading(move || {
-        if desk.active_without_x() != Some(desk.target) {
-            KeyboardFocus::None
-        } else if read.load(AtomicOrdering::SeqCst) {
-            KeyboardFocus::Both
-        } else {
-            KeyboardFocus::Entry
-        }
-    });
-    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
-        ambiguous.store(true, AtomicOrdering::SeqCst);
-    });
     let reply = rig.type_text("ab").await;
     assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert_eq!(rig.bus.focus_registration_attempts(), 1);
     assert_eq!(
         rig.app
             .effects
             .collection_calls
             .load(AtomicOrdering::SeqCst),
-        3
+        0
     );
-    assert_first_tap_only(&rig, &stack, &reply);
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert!(rig.desk.requests().is_empty());
+    assert_eq!(rig.desk.stack(), stack);
 }
 
 fn assert_first_tap_only(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
@@ -1506,14 +1482,97 @@ fn assert_first_tap_only(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
     assert_keyboard_restore(rig, stack, reply);
 }
 
+async fn type_after_floor_event(event: Option<KeyboardEvent>) {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let app = rig.app.clone();
+    let runtime = tokio::runtime::Handle::current();
+    if event.is_none() {
+        let effects = app.effects.clone();
+        let ungrabbed = effects.clone();
+        let app_x = rig.listener.reopen_proven().unwrap();
+        cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(
+            &seat.connection,
+            move || {
+                // A toolkit that answers GetState only after its own X reply
+                // would stall on an under-grab call, even for an unchanged field.
+                *effects.keyboard_pending_work.lock().unwrap() = Some(Box::new(move || {
+                    let _io = x11::operation_scope();
+                    app_x.check().unwrap();
+                }));
+            },
+        );
+        cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+            &seat.connection,
+            move || {
+                assert!(ungrabbed
+                    .keyboard_pending_work
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .is_some());
+            },
+        );
+    }
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            if let Some(event) = event {
+                match event {
+                    KeyboardEvent::EditorDefunct => app
+                        .effects
+                        .keyboard_entry_defunct
+                        .store(true, AtomicOrdering::SeqCst),
+                    KeyboardEvent::WindowChildRemoved => app
+                        .effects
+                        .keyboard_entry_in_second_window
+                        .store(true, AtomicOrdering::SeqCst),
+                    _ => unreachable!("not a pre-grab floor fixture event"),
+                }
+                runtime.block_on(app.emit_keyboard_event(event));
+            }
+        },
+    );
+    let reply = rig.type_text("a").await;
+    if event.is_some() {
+        assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
+        assert_eq!(reply["posts_returned"], 0, "{reply}");
+        assert_eq!(reply["reason"], "focus_changed", "{reply}");
+        assert!(rig.desk.key_events().is_empty());
+    } else {
+        assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+        let code = u32::from(rig.code(b'a'.into()));
+        assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+        assert_eq!(rig.desk.key_events().len(), 2);
+    }
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
-async fn native_x11_late_peer_stops_typing_on_both_history_paths() {
-    for history in [true, false] {
-        let rig = KeyboardRig::start_fixture(None, true).await;
-        if history {
-            rig.bus.enable_keyboard_focus_events();
-        }
+async fn native_x11_pre_grab_floor_refuses_announced_state_change() {
+    type_after_floor_event(Some(KeyboardEvent::EditorDefunct)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_pre_grab_floor_refuses_announced_reparent() {
+    type_after_floor_event(Some(KeyboardEvent::WindowChildRemoved)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_pre_grab_floor_posts_for_unchanged_field() {
+    type_after_floor_event(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_peer_stops_typing_on_both_focus_walks() {
+    for collection in [true, false] {
+        let rig = KeyboardRig::start_fixture(None, collection).await;
         rig.background_focus(KeyboardFocus::Entry).await;
         let stack = rig.desk.stack();
         let (_, seat) = rig.live_seat().await;
@@ -1647,6 +1706,15 @@ async fn native_x11_same_process_qt_gtk_window_union() {
     assert!(rig.dispatch_active().await.is_err());
     assert!(rig.xtest_keys().is_empty());
 
+    queue_keyboard_events(&rig, &[KeyboardEvent::EditorFocused]);
+    let (_, seat) = rig.live_seat().await;
+    let runtime = tokio::runtime::Handle::current();
+    let other = gtk.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+        runtime.block_on(other.emit_keyboard_event(KeyboardEvent::EditorNameChanged));
+    });
+    assert_active_keyboard_refusal(&rig, "focus_changed").await;
+
     gtk.effects.empty_root.store(false, AtomicOrdering::SeqCst);
     gtk.effects.file_chooser.store(true, AtomicOrdering::SeqCst);
     *gtk.effects.pointer_window.lock().unwrap() = Some(rect);
@@ -1751,7 +1819,7 @@ async fn native_x11_qt_anchor_refuses_secure_ancestors_and_editors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
-async fn native_x11_qt_anchor_rechecks_the_editor_under_grab() {
+async fn native_x11_qt_anchor_rechecks_the_editor_before_grab() {
     let rig = KeyboardRig::start().await;
     background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
     queue_keyboard_events(
@@ -1759,31 +1827,25 @@ async fn native_x11_qt_anchor_rechecks_the_editor_under_grab() {
         &[KeyboardEvent::WindowActivated, KeyboardEvent::EditorFocused],
     );
     let stack = rig.desk.stack();
-    let grabbed = Arc::new(AtomicBool::new(false));
-    let grabbed_for_read = grabbed.clone();
+    let changed = Arc::new(AtomicBool::new(false));
+    let changed_for_read = changed.clone();
     let desk = rig.desk.clone();
     rig.focus_reading(move || {
         if desk.active_without_x() != Some(desk.target)
-            || grabbed_for_read.load(AtomicOrdering::SeqCst)
+            || changed_for_read.load(AtomicOrdering::SeqCst)
         {
             KeyboardFocus::None
         } else {
             KeyboardFocus::Kate
         }
     });
-    let (_, seat) = rig.live_seat().await;
-    let grabbed_for_hook = grabbed.clone();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
-        grabbed_for_hook.store(true, AtomicOrdering::SeqCst);
+    rig.before_extents_reply(move || {
+        changed.store(true, AtomicOrdering::SeqCst);
     });
     let reply = rig.type_text("a").await;
     assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
-    assert!(
-        grabbed.load(AtomicOrdering::SeqCst),
-        "the anchor was accepted before the grab"
-    );
     assert_eq!(rig.bus.focus_registration_attempts(), 1);
     assert_keyboard_restore(&rig, &stack, &reply);
 }
@@ -1799,21 +1861,9 @@ async fn native_x11_qt_anchor_refuses_a_new_focus_event_under_grab() {
     );
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    let effects = rig.app.effects.clone();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
-        effects
-            .keyboard_focus_events_on_next_state
-            .store(true, AtomicOrdering::SeqCst);
-    });
+    rig.announce_after_grab(&seat, KeyboardEvent::EditorUnfocused, || {});
     let reply = rig.type_text("a").await;
     assert_eq!(reply["reason"], "focus_changed", "{reply}");
-    assert_eq!(
-        rig.app
-            .effects
-            .keyboard_focus_events_sent
-            .load(AtomicOrdering::SeqCst),
-        2
-    );
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
     assert_keyboard_restore(&rig, &stack, &reply);
@@ -1831,7 +1881,7 @@ async fn native_x11_gtk_still_requires_exactly_one_focused_accessible() {
         rig.dispatch_active().await.unwrap().delivery_posts_returned,
         2
     );
-    assert_eq!(rig.bus.focus_registration_attempts(), 0);
+    assert_eq!(rig.bus.focus_registration_attempts(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2017,14 +2067,11 @@ async fn native_x11_grab_refuses_same_window_password_switch_and_restores() {
             KeyboardFocus::Entry
         }
     });
-    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
-        &seat.connection,
-        move || {
-            switched.store(true, AtomicOrdering::Release);
-        },
-    );
+    rig.announce_after_grab(&seat, KeyboardEvent::EditorUnfocused, move || {
+        switched.store(true, AtomicOrdering::Release);
+    });
     let reply = rig.type_text("a").await;
-    assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
     assert!(rig.desk.key_events().is_empty());
@@ -2034,7 +2081,7 @@ async fn native_x11_grab_refuses_same_window_password_switch_and_restores() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
-async fn native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts() {
+async fn native_x11_stalled_atspi_revalidation_never_grabs_or_posts() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
     let acquired = Arc::new(std::sync::OnceLock::new());
@@ -2046,23 +2093,15 @@ async fn native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts()
             KeyboardFocus::Entry
         }
     });
-    let grabbed = acquired.clone();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
-        grabbed.set(std::time::Instant::now()).unwrap();
+    rig.before_extents_reply(move || {
+        acquired.set(std::time::Instant::now()).unwrap();
+    });
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(&seat.connection, || {
+        panic!("a stalled floor must not grab X");
     });
     let dispatch = rig.dispatch_active().await;
     rig.listener.reopen_proven().unwrap().check().unwrap();
     rig.listener.check().unwrap();
-    let elapsed = acquired
-        .get()
-        .expect("the test reached the server grab")
-        .elapsed();
-    // Include scheduling, the X requests before the AT-SPI read and the
-    // peer's GetInputFocus round trip, but not a D-Bus default timeout.
-    assert!(
-        elapsed < Duration::from_millis(125),
-        "ungrab took {elapsed:?}"
-    );
     assert!(
         matches!(dispatch, Err(DriverError::SyntheticDispatchFailed(ref failed))
         if failed.posts_returned == 0 && matches!(&failed.refusal,
@@ -2105,12 +2144,9 @@ async fn native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects() {
             KeyboardFocus::Entry
         }
     });
-    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
-        &seat.connection,
-        move || {
-            changed.store(true, AtomicOrdering::Release);
-        },
-    );
+    rig.announce_after_grab(&seat, KeyboardEvent::EditorUnfocused, move || {
+        changed.store(true, AtomicOrdering::Release);
+    });
     cerebellum_linux::x11::fixture::keyboard::fail_next_ungrab_sync(&seat.connection);
     assert_active_keyboard_refusal(&rig, "observer_unavailable").await;
     assert!(!seat.is_live());
@@ -2138,15 +2174,12 @@ async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
         password.store(false, AtomicOrdering::Release);
         let switched = password.clone();
         let grabbed_seat = seat.clone();
-        cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(
-            &seat.connection,
-            move || {
-                cerebellum_linux::x11::fixture::keyboard::expire_read_wait_in_grab(
-                    &grabbed_seat.connection,
-                );
-                switched.store(true, AtomicOrdering::Release);
-            },
-        );
+        rig.announce_after_grab(&seat, KeyboardEvent::EditorUnfocused, move || {
+            cerebellum_linux::x11::fixture::keyboard::expire_read_wait_in_grab(
+                &grabbed_seat.connection,
+            );
+            switched.store(true, AtomicOrdering::Release);
+        });
         if !confirmed {
             cerebellum_linux::x11::fixture::keyboard::fail_next_ungrab_sync(&seat.connection);
         }
@@ -2159,7 +2192,7 @@ async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
         rig.listener.check().unwrap();
         assert_eq!(seat.is_live(), confirmed);
         if confirmed {
-            assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
+            assert_eq!(reply["reason"], "focus_changed", "{reply}");
             assert_keyboard_restore(&rig, &stack, &reply);
         } else {
             assert_eq!(reply["outcome"], "restore_failed", "{reply}");
@@ -2189,7 +2222,7 @@ async fn native_x11_fatal_observer_read_after_ungrab_is_observation_only() {
             KeyboardFocus::Entry
         }
     });
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+    rig.announce_after_grab(&seat, KeyboardEvent::EditorUnfocused, move || {
         password.store(true, AtomicOrdering::Release);
     });
     let killed = seat.clone();
