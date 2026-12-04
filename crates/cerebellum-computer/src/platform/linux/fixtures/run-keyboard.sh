@@ -56,6 +56,11 @@ tests=(
     native_x11_releases_the_key_without_rereading_accessibility
     native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_on_error
     native_x11_exact_focus_refuses_two_focused_accessibles
+    native_x11_qt_proxy_pair_types_into_the_editor
+    native_x11_qt_proxy_pair_rejects_other_focus_shapes
+    native_x11_qt_proxy_pair_refuses_secure_ancestors_and_editors
+    native_x11_qt_proxy_pair_requires_the_same_two_focused_objects_under_grab
+    native_x11_qt_proxy_pair_history_catches_a_focus_move_to_its_editors_sibling
     native_x11_exact_focus_refuses_sibling_before_accessibility_read
     native_x11_exact_focus_refuses_a_move_while_reading_accessibility
     native_x11_focus_history_refuses_away_and_back_during_classification

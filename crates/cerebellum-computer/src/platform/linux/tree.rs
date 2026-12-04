@@ -30,7 +30,11 @@ pub(super) fn enabled(bits: &[u32]) -> Option<bool> {
 }
 
 pub(super) fn editable(bits: &[u32], interfaces: &[String]) -> bool {
-    state(bits, EDITABLE) == Some(true) && has(interfaces, "EditableText")
+    has_editable_state(bits) && has(interfaces, "EditableText")
+}
+
+pub(super) fn has_editable_state(bits: &[u32]) -> bool {
+    state(bits, EDITABLE) == Some(true)
 }
 
 pub(super) fn has(interfaces: &[String], name: &str) -> bool {
@@ -92,19 +96,26 @@ pub(super) struct KeyboardFloor {
 
 pub(super) async fn keyboard_floor(
     open: &Open,
-    object: &Object,
+    focus: &FocusSelection,
 ) -> Result<KeyboardFloor, &'static str> {
     let mut field = None;
     let mut window_ancestor = None;
-    walk_floor(open, object, true, None, |current, raw| {
-        if current == object {
+    let mut saw_proxy = focus.proxy.is_none();
+    walk_floor(open, &focus.object, true, None, |current, raw| {
+        if current == &focus.object {
             field = Some(raw.clone());
-        } else if current != &open.root && role(raw) == "AXWindow" {
-            // The walk visits the toplevel after any nested dialog or frame.
-            window_ancestor = Some(current.clone());
+        } else {
+            saw_proxy |= focus.proxy.as_ref() == Some(current);
+            if current != &open.root && role(raw) == "AXWindow" {
+                // The walk visits the toplevel after any nested dialog or frame.
+                window_ancestor = Some(current.clone());
+            }
         }
     })
     .await?;
+    if !saw_proxy {
+        return Err("focus_unreadable");
+    }
     Ok(KeyboardFloor {
         role: field.ok_or("focus_unreadable")?,
         window_ancestor,
@@ -176,7 +187,9 @@ async fn walk_floor(
 
 async fn floor_role(bus: &Bus, object: &Object) -> Result<(u32, String), &'static str> {
     let raw = bus.role(object).await.map_err(floor_error)?;
-    if password(&raw) || payment(&bus.attributes(object).await.map_err(floor_error)?) {
+    if role(&raw) == "AXSecureTextField"
+        || payment(&bus.attributes(object).await.map_err(floor_error)?)
+    {
         return Err("secure_field_focused");
     }
     Ok(raw)
@@ -234,7 +247,7 @@ pub(super) fn focused_and_live(bits: &[u32]) -> bool {
 
 pub(super) async fn verify_keyboard_focus(
     open: &Open,
-    object: &Object,
+    focus: &FocusSelection,
     expected_role: &(u32, String),
     expected_window: Option<&Object>,
 ) -> Result<(), &'static str> {
@@ -243,13 +256,14 @@ pub(super) async fn verify_keyboard_focus(
     // _NET_WM_NAME. The caller verifies exact XID focus and its uninterrupted
     // history under the grab; here we revalidate the classified object path.
     let bus = &open.live.bus;
+    let object = &focus.object;
     let bits = desk_step!(
         "keyboard",
         "under-grab field GetState",
         bus.state(object).await
     )
     .map_err(floor_error)?;
-    if !focused_and_live(&bits) {
+    if !focused_and_live(&bits) || (focus.proxy.is_some() && !has_editable_state(&bits)) {
         #[cfg(feature = "desk-probe")]
         note(
             "keyboard",
@@ -261,7 +275,7 @@ pub(super) async fn verify_keyboard_focus(
     let floor = desk_step!(
         "keyboard",
         "under-grab classify AT-SPI field and ancestry",
-        keyboard_floor(open, object).await
+        keyboard_floor(open, focus).await
     )?;
     let observed_role = &floor.role;
     if observed_role != expected_role {
@@ -279,16 +293,16 @@ pub(super) async fn verify_keyboard_focus(
     }
     let observed = desk_step!(
         "keyboard",
-        "under-grab select sole focused AT-SPI object",
+        "under-grab select AT-SPI focus",
         focused(open, FocusWalk::Serial).await
     )
     .map_err(floor_error)?;
-    if observed != *object {
+    if observed != *focus {
         #[cfg(feature = "desk-probe")]
         note(
             "keyboard",
             "under-grab focused object changed",
-            format_args!("expected={object:?} observed={observed:?}"),
+            format_args!("expected={focus:?} observed={observed:?}"),
         );
         return Err("focus_unreadable");
     }
@@ -334,37 +348,55 @@ pub(super) enum FocusWalk {
     Serial,
 }
 
-pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<Object, Error> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FocusSelection {
+    pub object: Object,
+    pub proxy: Option<Object>,
+}
+
+pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelection, Error> {
     #[cfg(feature = "desk-probe")]
     let collection =
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI Collection.GetMatches");
     let matches = open.live.bus.focused_matches(&open.root).await;
     #[cfg(feature = "desk-probe")]
     drop(collection);
-    if let Ok(matches) = matches {
-        let [Some(focused)] = matches.as_slice() else {
-            return Err(Error::Unreadable);
-        };
-        return (focused.peer == open.root.peer && *focused != open.root)
-            .then(|| focused.clone())
-            .ok_or(Error::Unreadable);
+    let collection_pair = if let Ok(matches) = matches {
+        let is_child = |object: &Object| object.peer == open.root.peer && *object != open.root;
+        match matches.as_slice() {
+            [Some(object)] if is_child(object) => {
+                return Ok(FocusSelection {
+                    object: object.clone(),
+                    proxy: None,
+                });
+            }
+            [Some(a), Some(b)] if a != b && is_child(a) && is_child(b) => {
+                Some([a.clone(), b.clone()])
+            }
+            _ => return Err(Error::Unreadable),
+        }
+    } else {
+        None
+    };
+    let bus = &open.live.bus;
+    if collection_pair.is_some() && bus.toolkit_name(&open.root).await? != "Qt" {
+        return Err(walk_failure("multiple focused objects"));
     }
-    // GTK 4 and Qt can lack Collection on the application root. The full
-    // tree walk still must prove exactly one match within the same deadline.
+    // GTK 4 and Qt can lack Collection. A two-match Collection reply also
+    // needs a full walk: its limit is two, so it cannot rule out a third.
     #[cfg(feature = "desk-probe")]
     let _fallback =
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI focus tree walk fallback");
-    let bus = &open.live.bus;
     let bounds = ReadBounds::default();
     let mut pending: Vec<_> = bus
         .children(&open.root)
         .await?
         .into_iter()
-        .map(|child| (child, 1))
+        .map(|child| (child, 1, false))
         .collect();
     let mut seen = HashSet::from([open.root.clone()]);
-    let mut found = None;
-    let mut claim = |(object, depth): (Option<Object>, usize)| {
+    let mut found = Vec::new();
+    let mut claim = |(object, depth, below_focus): (Option<Object>, usize, bool)| {
         let object = object.ok_or_else(|| walk_failure("null child"))?;
         if object.peer != open.root.peer {
             return Err(walk_failure("foreign child peer"));
@@ -378,20 +410,21 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<Object, Erro
         if seen.len() > bounds.max_elements {
             return Err(walk_failure("tree element limit exceeded"));
         }
-        Ok((object, depth))
+        Ok((object, depth, below_focus))
     };
     match walk {
         FocusWalk::Serial => {
             // The under-grab fallback keeps reading one state at a time;
             // a refused state must not start another call under the grab.
             while let Some(candidate) = pending.pop() {
-                let (object, depth) = claim(candidate)?;
-                record_focus(&mut found, &object, &bus.state(&object).await?)?;
+                let (object, depth, below_focus) = claim(candidate)?;
+                let below_focus =
+                    record_focus(&mut found, &object, &bus.state(&object).await?, below_focus)?;
                 pending.extend(
                     bus.children(&object)
                         .await?
                         .into_iter()
-                        .map(|child| (child, depth + 1)),
+                        .map(|child| (child, depth + 1, below_focus)),
                 );
             }
         }
@@ -403,28 +436,62 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<Object, Erro
                     .rev()
                     .map(&mut claim)
                     .collect::<Result<Vec<_>, _>>()?;
-                let objects: Vec<_> = batch.iter().map(|(object, _)| object).collect();
+                let objects: Vec<_> = batch.iter().map(|(object, _, _)| object).collect();
                 let readings = bus.read_tree_batch(&objects).await?;
-                for ((object, depth), reading) in batch.iter().zip(readings) {
-                    record_focus(&mut found, object, &reading.state)?;
-                    pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));
+                for ((object, depth, below_focus), reading) in batch.iter().zip(readings) {
+                    let below_focus =
+                        record_focus(&mut found, object, &reading.state, *below_focus)?;
+                    pending.extend(
+                        reading
+                            .children
+                            .into_iter()
+                            .map(|child| (child, depth + 1, below_focus)),
+                    );
                 }
             }
         }
     }
-    found.ok_or_else(|| walk_failure("no focused object"))
+    match found.as_slice() {
+        [(object, _)] if collection_pair.is_none() => Ok(FocusSelection {
+            object: object.clone(),
+            proxy: None,
+        }),
+        [(proxy, false), (object, true)] => {
+            if let Some(matches) = collection_pair {
+                if !matches.contains(proxy) || !matches.contains(object) {
+                    return Err(walk_failure("Collection and focus walk disagree"));
+                }
+            } else if bus.toolkit_name(&open.root).await? != "Qt" {
+                return Err(walk_failure("multiple focused objects"));
+            }
+            // An app could expose a focused ancestor that is not a focus proxy; keys then go to its focused descendant, the same recipient Qt's own focus routing picks. This is accepted for Qt applications only.
+            Ok(FocusSelection {
+                object: object.clone(),
+                proxy: Some(proxy.clone()),
+            })
+        }
+        _ => Err(walk_failure("no supported focus selection")),
+    }
 }
 
-fn record_focus(found: &mut Option<Object>, object: &Object, bits: &[u32]) -> Result<(), Error> {
+fn record_focus(
+    found: &mut Vec<(Object, bool)>,
+    object: &Object,
+    bits: &[u32],
+    below_focus: bool,
+) -> Result<bool, Error> {
     if state(bits, DEFUNCT) != Some(false) {
         return Err(walk_failure("defunct object or missing state"));
     }
-    if state(bits, FOCUSED).ok_or_else(|| walk_failure("missing focus state"))?
-        && found.replace(object.clone()).is_some()
-    {
+    if !state(bits, FOCUSED).ok_or_else(|| walk_failure("missing focus state"))? {
+        return Ok(below_focus);
+    }
+    if found.len() == 2 || (!found.is_empty() && !below_focus) {
         return Err(walk_failure("multiple focused objects"));
     }
-    Ok(())
+    // Qt text widgets can expose EDITABLE without the EditableText interface.
+    found.push((object.clone(), has_editable_state(bits)));
+    Ok(true)
 }
 
 fn walk_failure(_reason: &'static str) -> Error {

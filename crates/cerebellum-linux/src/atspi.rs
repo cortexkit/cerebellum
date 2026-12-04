@@ -521,6 +521,11 @@ impl Bus {
         self.property(object, ACCESSIBLE, "Name").await
     }
 
+    pub async fn toolkit_name(&self, root: &Object) -> Result<String, Error> {
+        self.property(root, "org.a11y.atspi.Application", "ToolkitName")
+            .await
+    }
+
     pub async fn role(&self, object: &Object) -> Result<(u32, String), Error> {
         let raw = desk_step!(
             "AT-SPI",

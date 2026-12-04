@@ -48,7 +48,7 @@ pub struct KeyboardFocus {
 
 pub struct ClassifiedFocus<'a> {
     open: &'a Open,
-    object: Object,
+    focus: tree::FocusSelection,
     role: (u32, String),
     window_ancestor: Option<Object>,
 }
@@ -72,12 +72,16 @@ impl ClassifiedFocus<'_> {
         desk_step!(
             "keyboard",
             "pre-grab app GetState round trip",
-            atspi::bounded(deadline, self.open.live.bus.state(&self.object))
+            atspi::bounded(deadline, self.open.live.bus.state(&self.focus.object))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         (Instant::now() < deadline)
             .then_some(())
             .ok_or(FOCUS_UNREADABLE)
+    }
+
+    pub(super) fn has_focus_proxy(&self) -> bool {
+        self.focus.proxy.is_some()
     }
 
     pub(super) fn verify_under_grab(&self, deadline: Instant) -> Result<(), &'static str> {
@@ -89,7 +93,7 @@ impl ClassifiedFocus<'_> {
             atspi::bounded(deadline, async {
                 Ok(tree::verify_keyboard_focus(
                     self.open,
-                    &self.object,
+                    &self.focus,
                     &self.role,
                     self.window_ancestor.as_ref(),
                 )
@@ -113,7 +117,7 @@ impl ClassifiedFocus<'_> {
             atspi::bounded(deadline, async {
                 Ok(tree::focus_extents(
                     &self.open.live.bus,
-                    &self.object,
+                    &self.focus.object,
                     self.window_ancestor.as_ref(),
                 )
                 .await)
@@ -132,7 +136,7 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
             atspi::bounded(deadline, async {
-                Ok(history.read(&self.object, reply_deadline).await)
+                Ok(history.read(&self.focus.object, reply_deadline).await)
             })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
@@ -147,6 +151,7 @@ impl ClassifiedFocus<'_> {
         } else if Instant::now() >= deadline
             || reading.role != self.role.0
             || !tree::focused_and_live(&reading.state)
+            || (self.has_focus_proxy() && !tree::has_editable_state(&reading.state))
         {
             Err(FOCUS_UNREADABLE.into())
         } else {
@@ -172,7 +177,7 @@ impl KeyboardFocus {
         .ok()
     }
 
-    /// Read and classify the granted application's sole AT-SPI focus.
+    /// Read and classify the granted application's AT-SPI typing focus.
     pub fn read(
         &self,
         target: &input::bracket::Target<'_>,
@@ -224,12 +229,13 @@ impl KeyboardFocus {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
         let open = &self.open;
-        let object = desk_step!(
+        let focus = desk_step!(
             "keyboard",
-            "select sole focused AT-SPI object",
+            "select AT-SPI focus",
             atspi::bounded(deadline, tree::focused(open, tree::FocusWalk::Pipelined))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
+        let object = focus.object.clone();
         #[cfg(feature = "desk-probe")]
         let _classify = cerebellum_linux::desk_trace::phase(
             "keyboard",
@@ -239,7 +245,7 @@ impl KeyboardFocus {
             "keyboard",
             "classify AT-SPI field and ancestry",
             atspi::bounded(deadline, async {
-                Ok(tree::keyboard_floor(open, &object).await)
+                Ok(tree::keyboard_floor(open, &focus).await)
             })
             .map_err(|_| FOCUS_UNREADABLE)
             .flatten()
@@ -260,7 +266,7 @@ impl KeyboardFocus {
         Ok((
             ClassifiedFocus {
                 open,
-                object: object.clone(),
+                focus,
                 role: floor.role,
                 window_ancestor: floor.window_ancestor,
             },

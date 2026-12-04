@@ -382,6 +382,15 @@ fn run_posts(
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
                             if let Some(events) = &mut events {
+                                // The ordered field read alone cannot prove that
+                                // the Qt proxy is still focused and no third
+                                // object silently gained focus. Fence the whole
+                                // snapshot with the ordered history check below.
+                                if classified.has_focus_proxy() {
+                                    let verified = classified.verify_under_grab(grab_deadline);
+                                    check()?;
+                                    verified?;
+                                }
                                 // Fence again before each down in a chord. Ups only
                                 // release already-held keys on the retained wire.
                                 // Only the first down can retry without replaying

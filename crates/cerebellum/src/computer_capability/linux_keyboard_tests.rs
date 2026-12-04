@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use cerebellum_computer::platform::process_event::ProcessEventRefusal;
-use cerebellum_linux::atspi::fixture::KeyboardFocus;
+use cerebellum_linux::atspi::fixture::{KeyboardFocus, KeyboardProxyView, ProxyAncestor};
 use cerebellum_linux::x11::fixture::keyboard::{Desk, PeerWindow};
 
 fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
@@ -1274,6 +1274,182 @@ async fn native_x11_exact_focus_refuses_two_focused_accessibles() {
     let rig = KeyboardRig::start().await;
     rig.focus_reading(|| KeyboardFocus::Both);
     assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+}
+
+fn set_proxy_view(
+    rig: &KeyboardRig,
+    toolkit: &'static str,
+    ancestor: ProxyAncestor,
+    editor_editable: bool,
+) {
+    assert!(rig
+        .app
+        .effects
+        .keyboard_proxy_view
+        .set(KeyboardProxyView {
+            toolkit,
+            ancestor,
+            editor_editable,
+        })
+        .is_ok());
+    rig.focus_reading(|| KeyboardFocus::ProxyPair);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_proxy_pair_types_into_the_editor() {
+    let rig = KeyboardRig::start().await;
+    set_proxy_view(&rig, "Qt", ProxyAncestor::Panel, true);
+    let dispatch = rig.dispatch_active().await.unwrap();
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(dispatch.delivery_posts_returned, 2);
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_proxy_pair_rejects_other_focus_shapes() {
+    for (toolkit, focus, ancestor, editor_editable, collection) in [
+        (
+            "Qt",
+            KeyboardFocus::ProxySiblings,
+            ProxyAncestor::Panel,
+            true,
+            false,
+        ),
+        (
+            "Qt",
+            KeyboardFocus::ProxyTriple,
+            ProxyAncestor::Panel,
+            true,
+            false,
+        ),
+        (
+            "Qt",
+            KeyboardFocus::ProxyTriple,
+            ProxyAncestor::Panel,
+            true,
+            true,
+        ),
+        (
+            "Qt",
+            KeyboardFocus::ProxyPair,
+            ProxyAncestor::Editable,
+            true,
+            false,
+        ),
+        (
+            "Qt",
+            KeyboardFocus::ProxyPair,
+            ProxyAncestor::Panel,
+            false,
+            false,
+        ),
+        (
+            "gtk",
+            KeyboardFocus::ProxyPair,
+            ProxyAncestor::Panel,
+            true,
+            false,
+        ),
+    ] {
+        let rig = KeyboardRig::start_fixture(None, collection).await;
+        set_proxy_view(&rig, toolkit, ancestor, editor_editable);
+        rig.focus_reading(move || focus);
+        assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_proxy_pair_refuses_secure_ancestors_and_editors() {
+    for (ancestor, editor_password, editor_payment) in [
+        (ProxyAncestor::Password, false, false),
+        (ProxyAncestor::Payment, false, false),
+        (ProxyAncestor::Panel, true, false),
+        (ProxyAncestor::Panel, false, true),
+    ] {
+        let rig = KeyboardRig::start().await;
+        set_proxy_view(&rig, "Qt", ancestor, true);
+        rig.app
+            .effects
+            .keyboard_entry_password_role
+            .store(editor_password, AtomicOrdering::SeqCst);
+        rig.app
+            .effects
+            .entry_payment
+            .store(editor_payment, AtomicOrdering::SeqCst);
+        assert_active_keyboard_refusal(&rig, "secure_field_focused").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_proxy_pair_requires_the_same_two_focused_objects_under_grab() {
+    for changed in [KeyboardFocus::Entry, KeyboardFocus::ProxyTriple] {
+        let rig = KeyboardRig::start().await;
+        rig.bus.enable_keyboard_focus_events();
+        set_proxy_view(&rig, "Qt", ProxyAncestor::Panel, true);
+        rig.background_focus(KeyboardFocus::ProxyPair).await;
+        let stack = rig.desk.stack();
+        let grabbed = Arc::new(AtomicBool::new(false));
+        let grabbed_for_read = grabbed.clone();
+        let desk = rig.desk.clone();
+        rig.focus_reading(move || {
+            if desk.active_without_x() != Some(desk.target) {
+                KeyboardFocus::None
+            } else if grabbed_for_read.load(AtomicOrdering::SeqCst) {
+                changed
+            } else {
+                KeyboardFocus::ProxyPair
+            }
+        });
+        let (_, seat) = rig.live_seat().await;
+        let grabbed_for_hook = grabbed.clone();
+        cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(
+            &seat.connection,
+            move || {
+                grabbed_for_hook.store(true, AtomicOrdering::SeqCst);
+            },
+        );
+        let reply = rig.type_text("a").await;
+        assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+        assert_eq!(reply["posts_returned"], 0, "{reply}");
+        assert!(rig.xtest_keys().is_empty());
+        assert!(
+            grabbed.load(AtomicOrdering::SeqCst),
+            "the pair was accepted before the grab"
+        );
+        assert_eq!(rig.bus.focus_registration_attempts(), 1);
+        assert_keyboard_restore(&rig, &stack, &reply);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_proxy_pair_history_catches_a_focus_move_to_its_editors_sibling() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    set_proxy_view(&rig, "Qt", ProxyAncestor::Panel, true);
+    rig.background_focus(KeyboardFocus::ProxyPair).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let effects = rig.app.effects.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        effects
+            .keyboard_focus_events_on_next_state
+            .store(true, AtomicOrdering::SeqCst);
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(
+        rig.app
+            .effects
+            .keyboard_focus_events_sent
+            .load(AtomicOrdering::SeqCst),
+        2
+    );
+    assert_first_tap_only(&rig, &stack, &reply);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

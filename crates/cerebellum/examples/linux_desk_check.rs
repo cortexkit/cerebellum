@@ -8,7 +8,8 @@
 //! map exact EuroSign/Lstroke and the legacy `topleftradical` keysym (but not
 //! the exact U+250C keysym). The probe only reads the map; it never changes it.
 //! Pass `--repeat N` to measure background typing of 20 characters in Zenity
-//! (GTK 3), GNOME Text Editor (GTK 4) and Kate (Qt) rather than the numbered rows.
+//! (GTK 3), GNOME Text Editor (GTK 4), Kate and KWrite (Qt) rather than the numbered rows.
+//! Install the `kwrite` package on Plasma to include KWrite in the sweep.
 
 #[cfg(not(all(target_os = "linux", feature = "desk-probe")))]
 fn main() {
@@ -89,7 +90,7 @@ mod linux {
     const DESK_ROOT: &str = "/tmp/cereb-desk";
     const CALLER: &str = "linux-desk-check";
     const TIMEOUT: Duration = Duration::from_secs(8);
-    const KATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    const QT_EDITOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
     const REVIEWS: [(&str, Option<&str>, &str); 6] = [
         (
@@ -1244,19 +1245,25 @@ mod linux {
             server,
             connection: Reconnect::new(stalls),
         };
-        for (toolkit, executable, fresh, startup_timeout) in [
+        for (toolkit, executable, file_args, startup_timeout) in [
             ("GTK 3 (zenity)", "/usr/bin/zenity", None, TIMEOUT),
             (
                 "GTK 4 (gnome-text-editor)",
                 "/usr/bin/gnome-text-editor",
-                Some("--standalone"),
+                Some(&["--standalone"][..]),
                 TIMEOUT,
             ),
             (
                 "Qt (kate)",
                 "/usr/bin/kate",
-                Some("--startanon"),
-                KATE_STARTUP_TIMEOUT,
+                Some(&["--startanon"][..]),
+                QT_EDITOR_STARTUP_TIMEOUT,
+            ),
+            (
+                "Qt (kwrite)",
+                "/usr/bin/kwrite",
+                Some(&[][..]),
+                QT_EDITOR_STARTUP_TIMEOUT,
             ),
         ] {
             let mut sweep = REPEAT_LENGTHS.map(|length| (length, RepeatStats::default()));
@@ -1265,10 +1272,10 @@ mod linux {
                 let program = Path::new(executable).file_name().and_then(|name| name.to_str()).ok_or("invalid scratch program")?;
                 let title = format!("scratch-{program}-{title}");
                 let mut command = process::Command::new(executable);
-                if let Some(flag) = fresh {
+                if let Some(args) = file_args {
                     let document = run.scratch.join(format!("{title}.txt"));
                     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&document)?;
-                    command.arg(flag).arg(document);
+                    command.args(args).arg(document);
                 } else {
                     command.args(["--entry", "--title", &title, "--text", "Cerebellum scratch input only"]);
                 }
@@ -1277,6 +1284,8 @@ mod linux {
                     // Kate otherwise forks before opening its window, leaving
                     // the child we launched unable to prove window ownership.
                     command.arg("--block");
+                }
+                if matches!(program, "kate" | "kwrite") {
                     // This sweep proves window ownership on X11. Do not let an
                     // inherited Qt setting put the scratch window on Wayland.
                     command.env("QT_QPA_PLATFORM", "xcb");
