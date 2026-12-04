@@ -1,8 +1,26 @@
 use cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS;
+use cerebellum_computer::platform::windows_principal::Principal;
+use serde_json::Value;
 use std::time::Duration;
 
 type WindowOwner = (u32, u32);
 pub(super) const BLOCK_HOLD: Duration = Duration::from_secs(12);
+
+pub(super) fn classic_launch_target(listed: &Value) -> Option<&str> {
+    if listed["outcome"] != "completed" || listed["installed_list"] != "complete" {
+        return None;
+    }
+    listed["apps"].as_array()?.iter().find_map(|app| {
+        let id = app["bundle_identity"].as_str()?;
+        let principal = id.parse::<Principal>().ok()?;
+        (app["running"] == false
+            && matches!(principal, Principal::Signed { .. })
+            && principal
+                .executable()
+                .is_some_and(|name| name.eq_ignore_ascii_case("charmap.exe")))
+        .then_some(id)
+    })
+}
 
 pub(super) fn may_test_foreground(expected: WindowOwner, observed: Option<WindowOwner>) -> bool {
     observed == Some(expected)
@@ -76,6 +94,31 @@ pub(super) fn may_transfer_foreground(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_desk_inventory_warmup_requires_a_complete_snapshot_and_stopped_fixture() {
+        let principal = Principal::Signed {
+            root: [7; 32],
+            cn: "Fixture signer".into(),
+            organization: "Fixture organization".into(),
+            program: "charmap.exe".into(),
+        }
+        .to_string();
+        let mut reply = serde_json::json!({
+            "outcome": "completed",
+            "installed_list": "partial",
+            "apps": [{ "bundle_identity": principal, "running": false }],
+        });
+        assert_eq!(
+            classic_launch_target(&reply),
+            None,
+            "a partial snapshot can hide another match"
+        );
+        reply["installed_list"] = "complete".into();
+        assert_eq!(classic_launch_target(&reply), Some(principal.as_str()));
+        reply["apps"][0]["running"] = true.into();
+        assert_eq!(classic_launch_target(&reply), None);
+    }
 
     #[test]
     fn windows_desk_bracket_waits_for_idle_before_dispatch() {

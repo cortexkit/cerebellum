@@ -13,6 +13,7 @@ pub mod fronting;
 pub mod identity;
 #[cfg(windows)]
 pub mod launch;
+mod launch_queue;
 #[cfg(windows)]
 pub mod picture;
 use crate::capture::{

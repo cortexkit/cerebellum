@@ -1,6 +1,7 @@
 use super::super::identity::{
     installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp, Principal,
 };
+use super::super::launch_queue::{advanced_on_deadline, VerifyQueue};
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
     desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
@@ -105,11 +106,21 @@ enum State {
 
 type ReadWork = Box<dyn FnOnce(&mut ShortcutWalk) + Send>;
 
-#[derive(Default)]
 struct VerificationCache {
     slots: HashMap<ImageKey, State>,
     // Hash prefixes describe file bytes; access verdicts above describe paths.
     paused: HashMap<FileIdentity, (ImageStamp, ImageHash)>,
+    jobs: VerifyQueue<VerifyWork>,
+}
+
+impl Default for VerificationCache {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            paused: HashMap::new(),
+            jobs: VerifyQueue::new(MAX_ENTRIES),
+        }
+    }
 }
 
 impl VerificationCache {
@@ -121,10 +132,12 @@ impl VerificationCache {
             .map_or_else(ImageHash::default, |(_, hash)| hash)
     }
 
-    fn save_hash(&mut self, stamp: ImageStamp, hash: ImageHash, bound: usize) {
+    fn save_hash(&mut self, stamp: ImageStamp, hash: ImageHash, bound: usize) -> bool {
         if hash.offset() != 0 && self.paused.len() < bound {
             self.paused.insert(stamp.id, (stamp, hash));
+            return true;
         }
+        false
     }
 }
 
@@ -138,44 +151,71 @@ fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
     }
 }
 
-fn record_verification(
-    cache: &Mutex<VerificationCache>,
-    changed: &Condvar,
-    image: &ImageKey,
-    state: State,
-    hash: ImageHash,
-) {
-    if let Ok(mut cache) = cache.lock() {
-        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.slots.get_mut(image) {
-            let paused = matches!(state, State::PendingIdle);
-            *slot = state;
-            if paused {
-                cache.save_hash(image.stamp, hash, MAX_ENTRIES);
-            }
-            changed.notify_all();
-        }
-    }
-}
-
 fn verify_candidate(
     cache: &Mutex<VerificationCache>,
     changed: &Condvar,
-    image: &ImageKey,
-    inspect: impl FnOnce(&mut ImageHash) -> Result<ImageFacts, IdentityError>,
+    job: VerifyWork,
+    inspect: impl FnOnce(&Candidate, &mut ImageHash) -> Result<ImageFacts, IdentityError>,
 ) {
+    let image = &job.entry.image;
     let Ok(mut held) = cache.lock() else { return };
     let mut hash = held.take_hash(image.stamp);
     drop(held);
     let start = hash.offset();
-    let result = inspect(&mut hash);
-    let state = if matches!(result, Err(IdentityError::Deadline)) && hash.offset() > start {
-        // If hashing consumed part of the slice, give signature verification a
-        // fresh slice before applying the ordinary unreadable backoff.
+    let result = inspect(&job.entry, &mut hash);
+    let advanced = advanced_on_deadline(
+        matches!(
+            result,
+            Err(IdentityError::Deadline | IdentityError::ImageHashDeadline)
+        ),
+        start,
+        hash.offset(),
+    );
+    let state = if advanced {
         State::PendingIdle
     } else {
         verification_state(result)
     };
-    record_verification(cache, changed, image, state, hash);
+
+    let Ok(mut cache) = cache.lock() else { return };
+    if !matches!(
+        cache.slots.get(image),
+        Some(State::Pending | State::RetryPending)
+    ) {
+        cache.jobs.finish(None);
+        return;
+    }
+    let rotated = matches!(state, State::PendingIdle)
+        && cache.save_hash(image.stamp, hash, MAX_ENTRIES)
+        && advanced;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    {
+        // Do not copy arbitrary Start menu titles into the diagnostic log.
+        let title = match job.entry.title.as_str() {
+            "Character Map" => Some("Character Map"),
+            "Node.js" => Some("Node.js"),
+            "OpenCode" => Some("OpenCode"),
+            _ => None,
+        };
+        if let Some(title) = title {
+            let disposition = match &state {
+                State::PendingIdle if rotated => "rotated",
+                State::PendingIdle => "await_read",
+                State::Read(_) => "read",
+                State::Blocked => "blocked",
+                _ => "backoff",
+            };
+            desk_note!(
+                "installed.verifier.slice",
+                "title={title:?} resume_offset={start} disposition={disposition}"
+            );
+        }
+    }
+    if !rotated {
+        cache.slots.insert(image.clone(), state);
+    }
+    cache.jobs.finish(rotated.then_some(job));
+    changed.notify_all();
 }
 
 struct VerifyWork {
@@ -184,11 +224,15 @@ struct VerifyWork {
     trace: Option<cerebellum_windows::desk_trace::Context>,
 }
 
+fn next_job(cache: &Mutex<VerificationCache>) -> Option<VerifyWork> {
+    cache.lock().ok()?.jobs.start()
+}
+
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
     cache: Arc<Mutex<VerificationCache>>,
     changed: Arc<Condvar>,
-    verifier: mpsc::SyncSender<VerifyWork>,
+    verifier: mpsc::SyncSender<()>,
     reader: mpsc::SyncSender<ReadWork>,
     name_blocked: fn(&str) -> bool,
 }
@@ -197,42 +241,41 @@ impl LaunchInventory {
     pub(crate) fn start(name_blocked: fn(&str) -> bool) -> io::Result<Self> {
         let cache = Arc::new(Mutex::new(VerificationCache::default()));
         let changed = Arc::new(Condvar::new());
-        let (verifier, receive) = mpsc::sync_channel::<VerifyWork>(MAX_ENTRIES);
+        // The channel is only a wake-up. Jobs and verdicts share the same lock.
+        let (verifier, receive) = mpsc::sync_channel(1);
         let verifier_cache = cache.clone();
         let verifier_changed = changed.clone();
         std::thread::Builder::new()
             .name("windows-installed-verifier".into())
             .spawn(move || {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-                while let Ok(job) = receive.recv() {
-                    let end = Instant::now() + VERIFY_TIME;
-                    let verify = || {
-                        desk_note!(
-                            "installed.verifier.inspect",
-                            "checking: title={:?} target_filename={:?}",
-                            job.entry.title,
-                            job.entry.target.file_name()
-                        );
-                        verify_candidate(
-                            &verifier_cache,
-                            &verifier_changed,
-                            &job.entry.image,
-                            |hash| {
-                                desk_step!(
-                                    "installed.verifier.inspect",
-                                    inspect(&job.entry, end, hash, Inspection::Inventory)
-                                )
-                                .map(|(_, _, facts)| facts)
-                            },
-                        );
-                    };
-                    #[cfg(all(feature = "desk-probe", debug_assertions))]
-                    match job.trace {
-                        Some(trace) => trace.run(verify),
-                        None => verify(),
+                while receive.recv().is_ok() {
+                    while let Some(job) = next_job(&verifier_cache) {
+                        let end = Instant::now() + VERIFY_TIME;
+                        #[cfg(all(feature = "desk-probe", debug_assertions))]
+                        let trace = job.trace.clone();
+                        let verify = || {
+                            verify_candidate(
+                                &verifier_cache,
+                                &verifier_changed,
+                                job,
+                                |entry, hash| {
+                                    desk_step!(
+                                        "installed.verifier.inspect",
+                                        inspect(entry, end, hash, Inspection::Inventory)
+                                    )
+                                    .map(|(_, _, facts)| facts)
+                                },
+                            )
+                        };
+                        #[cfg(all(feature = "desk-probe", debug_assertions))]
+                        match trace {
+                            Some(trace) => trace.run(verify),
+                            None => verify(),
+                        }
+                        #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
+                        verify();
                     }
-                    #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
-                    verify();
                 }
             })?;
         let (reader, receive) = mpsc::sync_channel::<ReadWork>(1);
@@ -291,23 +334,37 @@ impl LaunchInventory {
         .ok()
     }
 
-    pub(in crate::platform::windows) fn listed(&self, timeout: Duration) -> InstalledApps {
-        self.listed_with(timeout, false)
+    pub(in crate::platform::windows) fn listed(
+        &self,
+        timeout: Duration,
+        hint: Option<&str>,
+    ) -> InstalledApps {
+        self.listed_with(timeout, false, hint)
     }
 
     pub(in crate::platform::windows) fn listed_for_open_app(
         &self,
         timeout: Duration,
+        target: &str,
     ) -> InstalledApps {
-        self.listed_with(timeout, true)
+        self.listed_with(timeout, true, Some(target))
     }
 
-    fn listed_with(&self, timeout: Duration, wait_for_first: bool) -> InstalledApps {
+    fn listed_with(
+        &self,
+        timeout: Duration,
+        wait_for_first: bool,
+        hint: Option<&str>,
+    ) -> InstalledApps {
         desk_note!("installed.listed", "remaining_budget={timeout:?}");
         let end = Instant::now() + timeout;
         let inventory = self.clone();
+        let hint = hint
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_lowercase);
         self.read(end, move |walk| {
-            inventory.read_list(walk, end, wait_for_first)
+            inventory.read_list(walk, end, wait_for_first, hint.as_deref())
         })
         .unwrap_or_default()
     }
@@ -317,6 +374,7 @@ impl LaunchInventory {
         walk: &mut ShortcutWalk,
         end: Instant,
         wait_for_first: bool,
+        hint: Option<&str>,
     ) -> InstalledApps {
         let remaining = end.saturating_duration_since(Instant::now());
         // A COM call can overrun its slice. Leave time to schedule verification
@@ -331,7 +389,7 @@ impl LaunchInventory {
             "candidates={} complete={complete}",
             entries.len()
         ));
-        self.list_candidates(end, wait_end, entries, complete, wait_for_first)
+        self.list_candidates(end, wait_end, entries, complete, wait_for_first, hint)
     }
 
     fn list_candidates(
@@ -341,6 +399,7 @@ impl LaunchInventory {
         entries: Vec<Candidate>,
         complete: bool,
         wait_for_first: bool,
+        hint: Option<&str>,
     ) -> InstalledApps {
         if complete {
             // Partial shortcut scans do not establish which candidates disappeared.
@@ -354,6 +413,9 @@ impl LaunchInventory {
             complete,
         };
         let mut attempted = HashSet::new();
+        // A title hint affects order only; the full inventory still decides completeness and uniqueness.
+        let hinted =
+            |entry: &Candidate| hint.is_some_and(|hint| entry.title.to_lowercase().contains(hint));
         if wait_for_first {
             // Schedule all candidates before waiting. A slow first verifier
             // must not prevent later candidates from entering the queue.
@@ -362,11 +424,17 @@ impl LaunchInventory {
                     response.complete = false;
                     break;
                 }
-                if self.blocked(entry, None) || !attempted.insert(entry.image.clone()) {
+                if self.blocked(entry, None) {
+                    continue;
+                }
+                let may_schedule = attempted.insert(entry.image.clone());
+                let priority = hinted(entry);
+                // A second shortcut for the same image can have the matching title.
+                if !may_schedule && !priority {
                     continue;
                 }
                 if !matches!(
-                    self.cached(entry, true),
+                    self.cached(entry, may_schedule, priority),
                     Some(State::Read(_) | State::Blocked | State::Pending)
                 ) {
                     response.complete = false;
@@ -401,6 +469,7 @@ impl LaunchInventory {
             match self.cached(
                 &entry,
                 !wait_for_first && attempted.insert(entry.image.clone()),
+                !wait_for_first && hinted(&entry),
             ) {
                 Some(State::Read(facts)) => {
                     if self.blocked(&entry, Some(&facts)) {
@@ -461,19 +530,22 @@ impl LaunchInventory {
             .is_ok_and(|(cache, _)| Instant::now() < end && readiness(&cache) == Some(false))
     }
 
-    fn cached(&self, entry: &Candidate, may_schedule: bool) -> Option<State> {
+    fn cached(&self, entry: &Candidate, may_schedule: bool, priority: bool) -> Option<State> {
         // The lock error itself borrows the cache and adds no diagnostic detail.
         let mut cache = desk_step!(
             "installed.verifier.cache",
             self.cache.lock().map_err(|_| "poisoned")
         )
         .ok()?;
-        let current = cache.slots.get(&entry.image);
+        let current = cache.slots.get(&entry.image).cloned();
         match current {
-            Some(State::Read(_) | State::Blocked) => return current.cloned(),
+            Some(State::Read(_) | State::Blocked) => return current,
             Some(State::Pending | State::RetryPending) => {
+                if priority {
+                    cache.jobs.promote(|job| job.entry.image == entry.image);
+                }
                 desk_note!("installed.verifier.cache", "pending verification");
-                return current.cloned();
+                return current;
             }
             Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => {
                 desk_note!(
@@ -481,12 +553,12 @@ impl LaunchInventory {
                     "unreadable; retry backoff elapsed={:?}",
                     time.elapsed()
                 );
-                return current.cloned();
+                return current;
             }
             _ => (),
         }
         if !may_schedule {
-            return current.cloned();
+            return current;
         }
         let queued = if matches!(current, Some(State::Unreadable(_))) {
             State::RetryPending
@@ -498,16 +570,22 @@ impl LaunchInventory {
                 .slots
                 .retain(|_, slot| matches!(slot, State::Pending | State::RetryPending));
         }
-        if desk_step!(
-            "installed.verifier.enqueue",
-            self.verifier.try_send(VerifyWork {
+        // Hold the cache lock while waking the worker; it cannot take work before
+        // the corresponding pending slot is installed. A full signal is already a wake-up.
+        if matches!(
+            self.verifier.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(()))
+        ) {
+            return None;
+        }
+        if cache.jobs.push(
+            VerifyWork {
                 entry: entry.clone(),
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 trace: cerebellum_windows::desk_trace::Context::capture(),
-            })
-        )
-        .is_ok()
-        {
+            },
+            priority,
+        ) {
             cache.slots.insert(entry.image.clone(), queued.clone());
             return Some(queued);
         }
@@ -591,11 +669,11 @@ mod wait_tests {
     use super::*;
     use crate::platform::windows::identity::{read_image_hash_for_test, ImageFixture};
 
-    fn fixture() -> (LaunchInventory, mpsc::Receiver<VerifyWork>, Candidate) {
+    fn fixture() -> (LaunchInventory, mpsc::Receiver<()>, Candidate) {
         let exe = std::env::current_exe().unwrap();
         let file = File::open(&exe).unwrap();
         let stamp = ImageStamp::read(&file).unwrap();
-        let (verifier, jobs) = mpsc::sync_channel(2);
+        let (verifier, wake) = mpsc::sync_channel(1);
         (
             LaunchInventory {
                 cache: Arc::new(Mutex::new(VerificationCache::default())),
@@ -604,7 +682,7 @@ mod wait_tests {
                 reader: mpsc::sync_channel(1).0,
                 name_blocked: |_| false,
             },
-            jobs,
+            wake,
             Candidate {
                 title: "Fixture".into(),
                 entry: r"C:\fixtures\Fixture.lnk".into(),
@@ -617,7 +695,7 @@ mod wait_tests {
     }
 
     fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
-        inventory.list_candidates(end, end, vec![entry], true, true)
+        inventory.list_candidates(end, end, vec![entry], true, true, None)
     }
 
     fn candidate(template: Candidate, image: &ImageFixture) -> Candidate {
@@ -639,7 +717,7 @@ mod wait_tests {
     fn windows_resume_hash_completes_the_catalog_with_character_map() {
         use sha2::{Digest, Sha256};
 
-        let (inventory, jobs, mut ready) = fixture();
+        let (inventory, _wake, mut ready) = fixture();
         ready.title = "Character Map".into();
         let charmap = Principal::Signed {
             root: [7; 32],
@@ -661,46 +739,49 @@ mod wait_tests {
         );
         let listed = |wait| {
             let end = Instant::now() + VERIFY_TIME;
-            inventory.list_candidates(end, end, vec![slow.clone(), ready.clone()], true, wait)
+            inventory.list_candidates(
+                end,
+                end,
+                vec![slow.clone(), ready.clone()],
+                true,
+                wait,
+                None,
+            )
         };
+        let partial = listed(false);
+        assert!(!partial.complete);
+        assert_eq!(partial.apps.len(), 1);
+        assert_eq!(partial.apps[0].bundle_identity, charmap.to_string());
         for _ in 0..3 {
-            let partial = listed(false);
-            assert!(!partial.complete);
-            assert_eq!(partial.apps.len(), 1);
-            assert_eq!(partial.apps[0].bundle_identity, charmap.to_string());
-            let job = jobs
-                .try_recv()
-                .expect("only the slow candidate should be queued");
+            let job = next_job(&inventory.cache).expect("the slow candidate needs no further read");
             assert_eq!(job.entry.image, slow.image);
-            verify_candidate(
-                &inventory.cache,
-                &inventory.changed,
-                &job.entry.image,
-                |hash| {
-                    let end = Instant::now() + VERIFY_TIME;
-                    inspect_with(&job.entry, end, |file, path| {
-                        // Permit one chunk, then expire before the next. The final
-                        // slice also has time for stamp validation and the verdict.
-                        let final_chunk = hash.offset() == 2 * 64 * 1024;
-                        let mut checks = 0;
-                        let sha256 = read_image_hash_for_test(file, hash, || {
-                            checks += 1;
-                            final_chunk || checks <= 3
-                        })?;
-                        Ok((
-                            Principal::Unsigned {
-                                sha256,
-                                image_name: path.file_name().unwrap().to_str().unwrap().into(),
-                            },
-                            None,
-                            false,
-                        ))
-                    })
-                    .map(|(_, _, facts)| facts)
-                },
-            );
-            assert!(jobs.try_recv().is_err(), "paused hash scheduled itself");
+            verify_candidate(&inventory.cache, &inventory.changed, job, |entry, hash| {
+                let end = Instant::now() + VERIFY_TIME;
+                inspect_with(entry, end, |file, path| {
+                    // Permit one chunk, then expire before the next. The final
+                    // slice also has time for stamp validation and the verdict.
+                    let final_chunk = hash.offset() == 2 * 64 * 1024;
+                    let mut checks = 0;
+                    let sha256 = read_image_hash_for_test(file, hash, || {
+                        checks += 1;
+                        final_chunk || checks <= 3
+                    })?;
+                    Ok((
+                        Principal::Unsigned {
+                            sha256,
+                            image_name: path.file_name().unwrap().to_str().unwrap().into(),
+                        },
+                        None,
+                        false,
+                    ))
+                })
+                .map(|(_, _, facts)| facts)
+            });
         }
+        assert!(
+            next_job(&inventory.cache).is_none(),
+            "completed hash requeued"
+        );
 
         let complete = listed(true);
         assert!(
@@ -714,6 +795,87 @@ mod wait_tests {
             image_name: image.0.file_name().unwrap().to_str().unwrap().to_owned(),
         };
         assert_eq!(complete.apps[0].bundle_identity, expected.to_string());
+    }
+
+    #[test]
+    fn windows_verifier_hint_promotes_a_queued_key_via_its_other_shortcut() {
+        let (inventory, _wake, running) = fixture();
+        let distinct = |title: &str| {
+            let mut entry = running.clone();
+            entry.title = title.into();
+            entry.image.path = PathBuf::from(format!("C:\\fixtures\\{title}.exe"));
+            entry
+        };
+        let ordinary = distinct("Ordinary");
+        let unnamed = distinct("Other shortcut");
+        let hinted = Candidate {
+            title: "Character Map".into(),
+            ..unnamed.clone()
+        };
+        assert!(matches!(
+            inventory.cached(&running, true, false),
+            Some(State::Pending)
+        ));
+        let in_flight = next_job(&inventory.cache).unwrap();
+        let end = Instant::now() + VERIFY_TIME;
+        let entries = vec![ordinary.clone(), unnamed, hinted.clone()];
+        assert!(
+            !inventory
+                .list_candidates(end, end, entries.clone(), false, false, None)
+                .complete
+        );
+        assert!(
+            !inventory
+                .list_candidates(end, end, entries, false, true, Some("character map"))
+                .complete
+        );
+        assert!(next_job(&inventory.cache).is_none());
+
+        let finish = |job| {
+            verify_candidate(&inventory.cache, &inventory.changed, job, |_, _| {
+                Err(IdentityError::Shell)
+            })
+        };
+        finish(in_flight);
+        let next = next_job(&inventory.cache).unwrap();
+        assert_eq!(next.entry.image, hinted.image);
+        finish(next);
+        let next = next_job(&inventory.cache).unwrap();
+        assert_eq!(next.entry.image, ordinary.image);
+        finish(next);
+        assert!(next_job(&inventory.cache).is_none());
+    }
+
+    #[test]
+    fn windows_verifier_no_progress_waits_for_a_read_and_preserves_backoff() {
+        let (inventory, _wake, entry) = fixture();
+        assert!(matches!(
+            inventory.cached(&entry, true, true),
+            Some(State::Pending)
+        ));
+        let job = next_job(&inventory.cache).unwrap();
+        verify_candidate(&inventory.cache, &inventory.changed, job, |_, _| {
+            Err(IdentityError::ImageHashDeadline)
+        });
+        assert!(next_job(&inventory.cache).is_none());
+        assert!(matches!(
+            inventory.cached(&entry, false, false),
+            Some(State::PendingIdle)
+        ));
+
+        assert!(matches!(
+            inventory.cached(&entry, true, true),
+            Some(State::Pending)
+        ));
+        let job = next_job(&inventory.cache).unwrap();
+        verify_candidate(&inventory.cache, &inventory.changed, job, |_, _| {
+            Err(IdentityError::Deadline)
+        });
+        assert!(matches!(
+            inventory.cached(&entry, true, true),
+            Some(State::Unreadable(_))
+        ));
+        assert!(next_job(&inventory.cache).is_none());
     }
 
     #[test]
@@ -738,11 +900,12 @@ mod wait_tests {
 
     #[test]
     fn windows_open_app_pending_first_verification_serves_within_budget() {
-        let (inventory, jobs, entry) = fixture();
+        let (inventory, wake, entry) = fixture();
         std::thread::scope(|scope| {
             let verifier = &inventory;
             scope.spawn(move || {
-                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                wake.recv_timeout(Duration::from_secs(2)).unwrap();
+                let job = next_job(&verifier.cache).unwrap();
                 let facts = ImageFacts {
                     principal: Principal::Unsigned {
                         sha256: [7; 32],
@@ -751,13 +914,7 @@ mod wait_tests {
                     original: None,
                     session_writable: false,
                 };
-                record_verification(
-                    &verifier.cache,
-                    &verifier.changed,
-                    &job.entry.image,
-                    State::Read(facts),
-                    ImageHash::default(),
-                );
+                verify_candidate(&verifier.cache, &verifier.changed, job, |_, _| Ok(facts));
             });
             let listed = list(&inventory, entry, Instant::now() + Duration::from_secs(2));
             assert!(
@@ -770,12 +927,15 @@ mod wait_tests {
 
     #[test]
     fn windows_open_app_pending_first_verification_refuses_at_deadline() {
-        let (inventory, jobs, entry) = fixture();
+        let (inventory, _wake, entry) = fixture();
         let end = Instant::now() + Duration::from_millis(100);
         let listed = list(&inventory, entry, end);
         assert!(!listed.complete);
         assert!(listed.apps.is_empty());
-        assert!(jobs.try_recv().is_ok(), "fixture was not queued");
+        assert!(
+            next_job(&inventory.cache).is_some(),
+            "fixture was not queued"
+        );
         assert!(
             Instant::now() >= end,
             "open did not wait for pending verification"
@@ -784,7 +944,7 @@ mod wait_tests {
 
     #[test]
     fn windows_open_app_pending_first_verification_does_not_wait_for_backoff() {
-        let (inventory, jobs, entry) = fixture();
+        let (inventory, _wake, entry) = fixture();
         inventory
             .cache
             .lock()
@@ -795,13 +955,16 @@ mod wait_tests {
         let listed = list(&inventory, entry, end);
         assert!(!listed.complete);
         assert!(listed.apps.is_empty());
-        assert!(jobs.try_recv().is_err(), "a backed-off entry was requeued");
+        assert!(
+            next_job(&inventory.cache).is_none(),
+            "a backed-off entry was requeued"
+        );
         assert!(Instant::now() < end, "open waited for a backed-off entry");
     }
 
     #[test]
     fn windows_open_app_pending_first_verification_counts_writable_entries_as_read() {
-        let (inventory, jobs, writable) = fixture();
+        let (inventory, _wake, writable) = fixture();
         let mut unrelated = writable.clone();
         unrelated.title = "Unrelated".into();
         unrelated.target = r"C:\fixtures\Unrelated.exe".into();
@@ -812,41 +975,34 @@ mod wait_tests {
         let end = Instant::now() + Duration::from_secs(2);
         assert!(
             !inventory
-                .list_candidates(end, end, entries.clone(), true, false)
+                .list_candidates(end, end, entries.clone(), true, false, None)
                 .complete
         );
         for (entry, session_writable) in entries.iter().zip([true, false]) {
-            let job = jobs
-                .try_recv()
-                .expect("each path needs its own verification");
+            let job = next_job(&inventory.cache).expect("each path needs its own verification");
             assert_eq!(job.entry.image, entry.image);
-            verify_candidate(
-                &inventory.cache,
-                &inventory.changed,
-                &job.entry.image,
-                |_| {
-                    if session_writable && !Inspection::Inventory.allows_writable() {
-                        return Err(IdentityError::SessionWritable);
-                    }
-                    Ok(ImageFacts {
-                        principal: Principal::Unsigned {
-                            sha256: [7; 32],
-                            image_name: entry
-                                .image
-                                .path
-                                .file_name()
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .into(),
-                        },
-                        original: None,
-                        session_writable,
-                    })
-                },
-            );
+            verify_candidate(&inventory.cache, &inventory.changed, job, |_, _| {
+                if session_writable && !Inspection::Inventory.allows_writable() {
+                    return Err(IdentityError::SessionWritable);
+                }
+                Ok(ImageFacts {
+                    principal: Principal::Unsigned {
+                        sha256: [7; 32],
+                        image_name: entry
+                            .image
+                            .path
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .into(),
+                    },
+                    original: None,
+                    session_writable,
+                })
+            });
         }
-        let listed = inventory.list_candidates(end, end, entries, true, true);
+        let listed = inventory.list_candidates(end, end, entries, true, true, None);
         assert!(
             listed.complete,
             "a verified writable entry must not make the list partial"
@@ -865,7 +1021,7 @@ mod wait_tests {
             .unwrap()
             .session_writable());
         assert!(
-            jobs.try_recv().is_err(),
+            next_job(&inventory.cache).is_none(),
             "a completed verdict must not be requeued"
         );
     }

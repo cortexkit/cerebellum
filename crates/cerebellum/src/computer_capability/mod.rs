@@ -2464,8 +2464,13 @@ where
         };
         let source = self.app_state_source.clone();
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
-        let listed =
-            target_resolution::read_inventory(source, move |mut running, mut installed| {
+        #[cfg(windows)]
+        let scheduling_hint = filter.clone();
+        let listed = target_resolution::read_inventory(
+            source,
+            #[cfg(windows)]
+            scheduling_hint,
+            move |mut running, mut installed| {
                 // The applications no agent may use are left out of the list
                 // rather than refusing all of it.
                 running.retain(|app| !lookup.running_app_hidden(app));
@@ -2478,8 +2483,9 @@ where
                     .apps
                     .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
                 (running, installed)
-            })
-            .await;
+            },
+        )
+        .await;
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {

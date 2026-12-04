@@ -5,8 +5,7 @@ use super::{
 };
 use crate::readback::{
     app_state_readback, element_id, fixture_root_element_ids, fixture_zoom_matches,
-    foreground_block_refused, password_element_id, stall_recovered, text, FocusWitness,
-    EDGE_FOCUS_MARKER,
+    foreground_block_refused, password_element_id, stall_recovered, text, EDGE_FOCUS_MARKER,
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{
@@ -17,7 +16,9 @@ use std::{process::Command, sync::OnceLock};
 
 const CLASSIC: &str = "Character Map";
 const FIXTURE: &str = "Win32 fixture";
+const INVENTORY_WARMUP_BOUND: Duration = Duration::from_secs(30);
 const EDGE_FOCUS_BOUND: Duration = Duration::from_secs(2);
+const EDGE_OPERATOR_FOCUS_BOUND: Duration = Duration::from_secs(90);
 const BRACKET_SETUP_BOUND: Duration = Duration::from_secs(5);
 
 pub(super) async fn check(run: &mut Run) -> Result<()> {
@@ -75,41 +76,45 @@ impl Drop for Launched {
     }
 }
 
+async fn warm_launch_inventory(run: &mut Run, probe: &Probe) -> Result<Option<String>> {
+    let until = Instant::now() + INVENTORY_WARMUP_BOUND;
+    let mut last_reply = Value::Null;
+    let mut timed_out = false;
+    while Instant::now() < until {
+        let call = probe.call(
+            run,
+            "L inventory warm-up",
+            "computer.list_apps",
+            json!({"text_filter":CLASSIC}),
+            false,
+        );
+        let Ok(listed) = tokio::time::timeout_at(until.into(), call).await else {
+            timed_out = true;
+            break;
+        };
+        last_reply = listed?;
+        if let Some(target) = crate::setup::classic_launch_target(&last_reply) {
+            return Ok(Some(target.to_owned()));
+        }
+        if last_reply["outcome"] != "completed" || last_reply["installed_list"] != "partial" {
+            break;
+        }
+        tokio::time::sleep_until((Instant::now() + Duration::from_secs(1)).min(until).into()).await;
+    }
+    run.row(
+        "L.setup",
+        CLASSIC,
+        false,
+        format_args!(
+            "inventory setup miss: no stopped, signed Character Map in a complete snapshot; launch rows not attempted; outcome={} installed_list={} warm_up_expired={}",
+            last_reply["outcome"], last_reply["installed_list"], timed_out || Instant::now() >= until,
+        ),
+    )?;
+    Ok(None)
+}
+
 async fn launch(run: &mut Run, probe: &Probe) -> Result<()> {
-    let until = Instant::now() + Duration::from_secs(30);
-    let target = loop {
-        let listed = probe
-            .call(
-                run,
-                "L discovery",
-                "computer.list_apps",
-                json!({"text_filter":CLASSIC}),
-                false,
-            )
-            .await?;
-        let found = listed["apps"].as_array().and_then(|apps| {
-            apps.iter().find(|app| {
-                app["running"] == false
-                    && app["bundle_identity"]
-                        .as_str()
-                        .and_then(|id| id.parse::<identity::Principal>().ok())
-                        .is_some_and(|id| {
-                            matches!(id, identity::Principal::Signed { .. })
-                                && id
-                                    .executable()
-                                    .is_some_and(|name| name.eq_ignore_ascii_case("charmap.exe"))
-                        })
-            })
-        });
-        if let Some(app) = found {
-            break app["bundle_identity"].as_str().map(str::to_owned);
-        }
-        if Instant::now() >= until || listed["outcome"] != "completed" {
-            break None;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
-    if let Some(target) = target {
+    if let Some(target) = warm_launch_inventory(run, probe).await? {
         for (row, force_refusal, stop) in [
             ("L.a/d", false, false),
             ("L.b", true, false),
@@ -174,17 +179,6 @@ async fn launch(run: &mut Run, probe: &Probe) -> Result<()> {
                 )?;
                 let _ = record_identity(run, CLASSIC, pid)?;
             }
-        }
-    } else {
-        for row in ["L.a", "L.b", "L.c", "L.d"] {
-            run.row(
-                row,
-                CLASSIC,
-                false,
-                format_args!(
-                    "no stopped, signed Win32 Character Map entry from installed inventory"
-                ),
-            )?;
         }
     }
 
@@ -368,15 +362,16 @@ async fn app_state(
     program: &Path,
     args: &[String],
 ) -> Result<()> {
+    let setup_row = if app == "Edge" { "S.setup" } else { "S" };
     let result = Process::spawn(Command::new(program).args(args));
     let mut child = match result {
         Ok(child) => child,
         Err(error) => {
             run.row(
-                "S",
+                setup_row,
                 app,
                 false,
-                format_args!("could not start owned instance: {error}"),
+                format_args!("fixture readiness miss: could not start owned instance: {error}"),
             )?;
             return Ok(());
         }
@@ -394,20 +389,56 @@ async fn app_state(
         record_identity(run, app, child.pid())?
     };
     let [window] = windows.as_slice() else {
-        run.row("S", app, false, format_args!("no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
+        run.row(setup_row, app, false, format_args!("fixture readiness miss: no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
         return Ok(());
     };
     let Some(grant) = grant else {
         run.row(
-            "S",
+            setup_row,
             app,
             false,
-            format_args!("one owned HWND but no identity grant for the spawned process"),
+            format_args!("fixture readiness miss: one owned HWND but no identity grant for the spawned process"),
         )?;
         return Ok(());
     };
-    let before_focus = if app == "Edge" {
-        wait_for_edge_focus(&grant, window.number).await
+    observe_owned_app_state(run, probe, app, &grant, window.number).await?;
+    if child
+        .windows()?
+        .iter()
+        .any(|current| current.number == window.number)
+    {
+        child.close(window.number)?;
+        let _ = child.wait_for(Duration::from_secs(2))?;
+    }
+    Ok(())
+}
+
+type EdgeFocus = (bool, Option<u32>);
+
+async fn observe_owned_app_state(
+    run: &mut Run,
+    probe: &Probe,
+    app: &str,
+    grant: &ProcessGrant,
+    hwnd: u32,
+) -> Result<()> {
+    let before = if app == "Edge" {
+        let bound = if run.operator_handoff {
+            run.line(format_args!("  Edge focus checkpoint: select the textarea in owned HWND {hwnd} (PID {}), then leave input alone; wait bound={}s", grant.pid, EDGE_OPERATOR_FOCUS_BOUND.as_secs()))?;
+            EDGE_OPERATOR_FOCUS_BOUND
+        } else {
+            EDGE_FOCUS_BOUND
+        };
+        match wait_for_edge_focus(grant, hwnd, bound).await {
+            Ok(witness) => {
+                run.line(format_args!("  S Edge witness phase=before exact_hwnd={hwnd} pid={} marker_matches={} native_hwnd={:?}", grant.pid, witness.0, witness.1))?;
+                Some(witness)
+            }
+            Err((first, last)) => {
+                run.row("S.setup", app, false, format_args!("fixture readiness miss: Edge witness phase=before exact_hwnd={hwnd} pid={} first_failed_check={first} last_failed_check={last}; read_state not attempted", grant.pid))?;
+                return Ok(());
+            }
+        }
     } else {
         None
     };
@@ -422,93 +453,150 @@ async fn app_state(
         )
         .await?;
     let unchanged = foreground == foreground_window_number();
-    let (passed, detail) = app_state_readback(
-        &reply,
-        unchanged,
-        (app == "Edge").then_some(|| {
-            let after_focus = edge_focus(&grant, window.number, Instant::now() + EDGE_FOCUS_BOUND);
-            (before_focus, after_focus)
-        }),
-    );
+    let witness = if let Some(before) = before {
+        match edge_focus(grant, hwnd, Instant::now() + EDGE_FOCUS_BOUND) {
+            Ok(after) => {
+                run.line(format_args!("  S Edge witness phase=after exact_hwnd={hwnd} pid={} marker_matches={} native_hwnd={:?}", grant.pid, after.0, after.1))?;
+                Some((Some(before), Some(after)))
+            }
+            Err(failure) => {
+                run.row("S.setup", app, false, format_args!("fixture readiness miss: Edge witness phase=after exact_hwnd={hwnd} pid={} first_failed_check={failure} foreground_unchanged={unchanged}; read_state reply not judged", grant.pid))?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let (passed, detail) = app_state_readback(&reply, unchanged, witness.map(|pair| move || pair));
     run.row(
         "S",
         app,
         passed,
         format_args!(
-            "exact_owned_hwnd={} pid={} {detail}",
-            window.number, grant.pid
+            "exact_owned_hwnd={hwnd} pid={} foreground_unchanged={unchanged} {detail}",
+            grant.pid
         ),
     )?;
-    if child
-        .windows()?
-        .iter()
-        .any(|current| current.number == window.number)
-    {
-        child.close(window.number)?;
-        let _ = child.wait_for(Duration::from_secs(2))?;
-    }
     Ok(())
 }
 
-async fn wait_for_edge_focus(grant: &ProcessGrant, hwnd: u32) -> FocusWitness {
-    // Wait for the owned Edge window to have focus on the scratch page's
-    // autofocus textarea. Observe readiness without activating the window.
-    let deadline = Instant::now() + EDGE_FOCUS_BOUND;
+async fn wait_for_edge_focus(
+    grant: &ProcessGrant,
+    hwnd: u32,
+    bound: Duration,
+) -> std::result::Result<EdgeFocus, (&'static str, &'static str)> {
+    // Observe the scratch textarea without activating the window.
+    let deadline = Instant::now() + bound;
+    let mut first_failure = None;
     loop {
-        let witness = edge_focus(grant, hwnd, deadline);
-        if witness == Some((true, None)) || Instant::now() >= deadline {
-            return witness;
-        }
+        let slice = (Instant::now() + EDGE_FOCUS_BOUND).min(deadline);
+        let last = match edge_focus(grant, hwnd, slice) {
+            Ok(witness) => return Ok(witness),
+            Err(failure) => failure,
+        };
+        let first = *first_failure.get_or_insert(last);
         tokio::time::sleep_until(
             (Instant::now() + Duration::from_millis(40))
                 .min(deadline)
                 .into(),
         )
         .await;
+        if Instant::now() >= deadline {
+            return Err((first, last));
+        }
     }
 }
 
-fn edge_focus(grant: &ProcessGrant, hwnd: u32, deadline: Instant) -> FocusWitness {
-    if Instant::now() >= deadline || foreground_window_number() != Some(hwnd) {
-        return None;
-    }
-    let generation = grant.process_generation_evidence.parse().ok()?;
+fn edge_focus(
+    grant: &ProcessGrant,
+    hwnd: u32,
+    deadline: Instant,
+) -> std::result::Result<EdgeFocus, &'static str> {
+    let foreground = move || {
+        (foreground_window_number() == Some(hwnd))
+            .then_some(())
+            .ok_or("foreground_hwnd")
+    };
+    foreground()?;
     let pid = grant.pid;
+    if !window_owner(hwnd).is_ok_and(|(owner, _)| owner == pid) {
+        return Err("hwnd_owner");
+    }
+    let generation = grant
+        .process_generation_evidence
+        .parse()
+        .map_err(|_| "process_generation")?;
     cerebellum_windows::with_scoped_uia(pid, generation, deadline, move |uia| {
-        if foreground_window_number() != Some(hwnd) {
-            return Ok::<_, cerebellum_windows::AccessibilityReadFailure>(None);
-        }
-        let Some(focus) = uia.focused()? else {
-            return Ok(None);
+        let observe = || {
+            foreground()?;
+            let focus = uia
+                .focused()
+                .map_err(|_| "focused_element_read")?
+                .ok_or("focused_element_present")?;
+            if uia.pid(&focus).map_err(|_| "focus_pid_read")? != pid {
+                return Err("focus_pid_matches");
+            }
+            if uia.name(&focus).map_err(|_| "focus_marker_read")? != EDGE_FOCUS_MARKER {
+                return Err("focus_marker_matches");
+            }
+            let native = uia
+                .native_window(&focus)
+                .map_err(|_| "focus_native_hwnd_read")?;
+            if native.is_some() {
+                return Err("focus_has_no_native_hwnd");
+            }
+            // A virtual focus can be in another window of the same process.
+            let root = uia.at_window(hwnd).map_err(|_| "owned_hwnd_uia_root")?;
+            let mut ancestor = uia.parent(&focus).map_err(|_| "focus_parent_read")?;
+            loop {
+                let element = ancestor.ok_or("focus_descends_from_owned_hwnd")?;
+                if uia
+                    .same(&element, &root)
+                    .map_err(|_| "focus_ancestor_compare")?
+                {
+                    break;
+                }
+                ancestor = uia.parent(&element).map_err(|_| "focus_parent_read")?;
+            }
+            let current = uia
+                .focused()
+                .map_err(|_| "focus_recheck_read")?
+                .ok_or("focus_recheck_present")?;
+            if !uia
+                .same(&focus, &current)
+                .map_err(|_| "focus_recheck_compare")?
+            {
+                return Err("focus_still_on_marker");
+            }
+            foreground()?;
+            Ok((true, native))
         };
-        if uia.pid(&focus)? != pid || foreground_window_number() != Some(hwnd) {
-            return Ok(None);
-        }
-        Ok(Some((
-            uia.name(&focus)? == EDGE_FOCUS_MARKER,
-            uia.native_window(&focus)?,
-        )))
+        Ok::<_, cerebellum_windows::AccessibilityReadFailure>(observe())
     })
-    .ok()
-    .flatten()
+    .map_err(|_| "scoped_uia")?
 }
 
 async fn edge(run: &mut Run, probe: &Probe) -> Result<()> {
     let Some(program_files) = env::var_os("ProgramFiles(x86)") else {
         run.row(
-            "S",
+            "S.setup",
             "Edge",
             false,
-            format_args!("no machine-wide Edge path"),
+            format_args!("fixture readiness miss: no machine-wide Edge path"),
         )?;
         return Ok(());
     };
     let program = PathBuf::from(program_files).join("Microsoft/Edge/Application/msedge.exe");
     let page = run.scratch.join("edge-fixture.html");
+    let instruction = if run.operator_handoff {
+        "<p>Edge checkpoint: select the textarea below, then leave input alone.</p>"
+    } else {
+        ""
+    };
     fs::write(
         &page,
         format!(
-            r#"<!doctype html><title>CK Desk Edge Fixture</title><textarea aria-label="{EDGE_FOCUS_MARKER}" autofocus>CK Desk scratch text</textarea>"#
+            r#"<!doctype html><title>CK Desk Edge Fixture</title>{instruction}<textarea aria-label="{EDGE_FOCUS_MARKER}" autofocus>CK Desk scratch text</textarea>"#
         ),
     )?;
     let args = [
@@ -1047,7 +1135,15 @@ async fn capture(
         ),
     )?;
     let close = cerebellum_windows::take_desk_capture_closes();
-    run.row("C.teardown", FIXTURE, close.as_ref().is_some_and(|close| close.hwnd == a && close.close_hresult.is_none() && close.border_required_before_close == Some(false)), format_args!("exact_hwnd={a} session_close={close:?}; a present/unknown border setting still needs an independent after-close observation"))?;
+    run.row(
+        "C.teardown.session_close",
+        FIXTURE,
+        close
+            .as_ref()
+            .is_some_and(|close| close.hwnd == a && close.close_hresult.is_none()),
+        format_args!("exact_hwnd={a} session_close={close:?}"),
+    )?;
+    run.line(format_args!("C.teardown.indicator UNVERIFIED commit={COMMIT} app={FIXTURE} exact_hwnd={a}; requires independent observation during capture and after close"))?;
     Ok(())
 }
 

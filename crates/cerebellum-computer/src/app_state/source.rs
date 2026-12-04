@@ -829,9 +829,19 @@ pub trait AppStateSource: Send + Sync {
         }
     }
 
+    /// Read the Windows inventory with an advisory title hint, not a filter.
+    #[cfg(windows)]
+    fn installed_apps_for_list(
+        &self,
+        timeout: Duration,
+        _text_filter: Option<&str>,
+    ) -> InstalledApps {
+        self.installed_apps(timeout)
+    }
+
     /// Read installed candidates for an open, within the same inventory budget.
     #[cfg(windows)]
-    fn installed_apps_for_open_app(&self, timeout: Duration) -> InstalledApps {
+    fn installed_apps_for_open_app(&self, timeout: Duration, _target: &str) -> InstalledApps {
         self.installed_apps(timeout)
     }
 

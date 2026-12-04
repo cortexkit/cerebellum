@@ -5,6 +5,7 @@ type Inventory = (Vec<RunningApp>, InstalledApps);
 
 pub(super) async fn read_inventory(
     source: Arc<dyn AppStateSource>,
+    #[cfg(windows)] scheduling_hint: Option<String>,
     filter: impl FnOnce(Vec<RunningApp>, InstalledApps) -> Inventory + Send + 'static,
 ) -> Result<Inventory, AppStateReadError> {
     #[cfg(windows)]
@@ -12,7 +13,9 @@ pub(super) async fn read_inventory(
         let installed_source = source.clone();
         let (running, installed) = windows_source::list_apps(
             move || source.running_apps(),
-            move |timeout| installed_source.installed_apps(timeout),
+            move |timeout| {
+                installed_source.installed_apps_for_list(timeout, scheduling_hint.as_deref())
+            },
         )
         .await?;
         // The running-app filter can read the process executable.

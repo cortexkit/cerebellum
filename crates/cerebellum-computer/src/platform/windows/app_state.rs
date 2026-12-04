@@ -806,6 +806,14 @@ impl AppStateSource for WindowsAppStateSource {
     }
 
     fn installed_apps(&self, timeout: Duration) -> InstalledApps {
+        self.installed_apps_for_list(timeout, None)
+    }
+
+    fn installed_apps_for_list(
+        &self,
+        timeout: Duration,
+        text_filter: Option<&str>,
+    ) -> InstalledApps {
         cerebellum_windows::desk_note!(
             "WindowsAppStateSource::installed_apps",
             "launch_inventory={} budget={timeout:?}",
@@ -813,14 +821,14 @@ impl AppStateSource for WindowsAppStateSource {
         );
         self.launch
             .as_ref()
-            .map(|launch| launch.listed(timeout))
+            .map(|launch| launch.listed(timeout, text_filter))
             .unwrap_or_default()
     }
 
-    fn installed_apps_for_open_app(&self, timeout: Duration) -> InstalledApps {
+    fn installed_apps_for_open_app(&self, timeout: Duration, target: &str) -> InstalledApps {
         self.launch
             .as_ref()
-            .map(|launch| launch.listed_for_open_app(timeout))
+            .map(|launch| launch.listed_for_open_app(timeout, target))
             .unwrap_or_default()
     }
 

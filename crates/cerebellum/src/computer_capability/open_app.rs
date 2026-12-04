@@ -76,9 +76,11 @@ where
         #[cfg(windows)]
         let listed = {
             let start = std::time::Instant::now();
+            let target = request.target.clone();
             super::windows_source::read_installed(move || {
                 source.installed_apps_for_open_app(
                     super::windows_source::INVENTORY_BOUND.saturating_sub(start.elapsed()),
+                    &target,
                 )
             })
             .await
