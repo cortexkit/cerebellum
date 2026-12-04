@@ -9,6 +9,7 @@ use crate::platform::linux::{kernel_generation, pointer::client_geometry};
 pub(in crate::platform::linux) const UNREADABLE: &str = "focus_unreadable";
 pub(super) const GRABBED: &str = "key_grabbed_elsewhere";
 
+#[derive(PartialEq, Eq)]
 pub(super) struct DeliveryPath {
     windows: Vec<u32>,
     focus_index: usize,

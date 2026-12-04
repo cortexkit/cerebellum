@@ -230,6 +230,12 @@ impl FocusHistory {
     where
         R: for<'d> zbus::wire::DynamicDeserialize<'d>,
     {
+        let reply_deadline = if let Ok(budget) = super::REPLY_BUDGET.try_with(|budget| *budget) {
+            let end = Instant::now() + budget;
+            Some(reply_deadline.map_or(end, |limit| end.min(limit)))
+        } else {
+            reply_deadline
+        };
         self.call(
             &object.peer,
             &object.path,

@@ -126,6 +126,17 @@ fn reply_sender(destination: &str, sender: Option<&str>) -> Result<(), Error> {
 pub(crate) enum CallError {
     Method(zbus::names::OwnedErrorName),
     Unreadable,
+    Timeout,
+}
+
+tokio::task_local! {
+    static REPLY_BUDGET: std::time::Duration;
+}
+
+/// Apply a timeout to each D-Bus reply in this read, including batched calls.
+/// The caller still supplies a deadline for the complete operation.
+pub async fn with_reply_budget<T>(budget: std::time::Duration, read: impl Future<Output = T>) -> T {
+    REPLY_BUDGET.scope(budget, read).await
 }
 
 pub(crate) async fn guarded_call<B, R>(
@@ -141,10 +152,15 @@ where
     R: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
     call_destination(destination).map_err(|_| CallError::Unreadable)?;
-    let (reply, error) = match connection
-        .call_method(Some(destination), path, Some(interface), method, body)
-        .await
-    {
+    let response = connection.call_method(Some(destination), path, Some(interface), method, body);
+    let result = if let Ok(budget) = REPLY_BUDGET.try_with(|budget| *budget) {
+        tokio::time::timeout(budget, response)
+            .await
+            .map_err(|_| CallError::Timeout)?
+    } else {
+        response.await
+    };
+    let (reply, error) = match result {
         Ok(reply) => (reply, None),
         Err(zbus::Error::MethodError(name, _, reply)) => (reply, Some(name)),
         // zbus converts standard freedesktop.org D-Bus errors (including
@@ -185,6 +201,7 @@ pub(crate) async fn unique_owner(connection: &Connection, name: &str) -> Result<
 impl From<CallError> for Error {
     fn from(error: CallError) -> Self {
         match error {
+            CallError::Timeout => Self::Timeout,
             CallError::Method(name)
                 if matches!(
                     name.as_str(),
@@ -484,6 +501,7 @@ impl Bus {
             .await
         {
             Ok(credentials) => credentials,
+            Err(Error::Timeout) => return Err(Error::Timeout),
             Err(error) => {
                 // Daemons can use different error names for missing
                 // credentials. Only absence of the unique name proves
