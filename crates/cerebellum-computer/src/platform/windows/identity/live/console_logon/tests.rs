@@ -440,7 +440,7 @@ fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
         (
             shell,
             "require_catalog_context(!matches.is_empty(), catalog_proven)?;",
-            "namespace.catalog_microsoft_root(&member, &catalog)",
+            "namespace.catalog_microsoft_root(member, &catalog)",
         ),
     ] {
         let gate = source
