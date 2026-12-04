@@ -4,7 +4,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 checker=${1:-$here/check-glibc.py}
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+source "$here/../lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
 cat > "$scratch/readelf" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -50,3 +51,4 @@ refuses '/fixture/native-host: requires GLIBC_2.29, exceeds GLIBC_2.28' GLIBC_2.
 refuses '/fixture/native-host: requires GLIBC_2.29, exceeds GLIBC_2.28' GLIBC_2.29 WEAK 0
 refuses '/fixture/native-host: cannot verify GLIBC_ABI_DT_RELR' GLIBC_ABI_DT_RELR none 0
 refuses '/fixture/module: readelf failed' GLIBC_2.28 none 1
+finished=1

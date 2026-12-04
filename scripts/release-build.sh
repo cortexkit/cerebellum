@@ -435,7 +435,8 @@ done
 if [[ "$target" == *-linux-* ]]; then
   source scripts/release/linux-zigbuild.sh
   zig_tools=$(mktemp -d)
-  trap 'rm -rf -- "$zig_tools"' EXIT
+  source scripts/lib/fail-closed-exit.sh
+  trap 'fail_closed_exit rm -rf -- "$zig_tools"' EXIT
   install_release_zigbuild "$zig_tools" "$target"
 
   cargo_target_dir=${CARGO_TARGET_DIR:-target}
@@ -469,3 +470,4 @@ echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
 cargo run --release --locked -q -p cerebellum --example what_ships
+finished=1
