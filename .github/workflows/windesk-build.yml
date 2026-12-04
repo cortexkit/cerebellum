@@ -96,6 +96,8 @@ jobs:
           cargo test --locked -p cerebellum-computer --lib platform::windows::app_state::uia::tests:: || rc=1
           cargo test --locked -p cerebellum-computer --lib windows_resume_hash_ -- --nocapture || rc=1
           cargo test --locked -p cerebellum --lib windows_open_app_ || rc=1
+          cargo test --locked -p cerebellum-computer --lib platform::windows::launch_queue:: || rc=1
+          cargo test --locked -p cerebellum-computer --lib windows_installed_ || rc=1
           cargo test --locked -p cerebellum-computer --lib --features desk-probe virtual_focus_trace_ || rc=1
           cargo test --locked -p cerebellum-computer --lib --features desk-probe windows_focus_trace_reports_if_the_handle_got_a_number_in_this_read || rc=1
           cargo test --locked -p cerebellum --lib --features desk-probe windows_focus_trace_distinguishes_a_numbered_row_from_a_header_only_id || rc=1
