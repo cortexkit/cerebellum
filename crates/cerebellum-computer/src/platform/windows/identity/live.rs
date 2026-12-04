@@ -3,9 +3,9 @@ use crate::platform::windows::app_state::windows::{eligible_state, is_default_de
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, file_identity, lock_image_file,
-    retain_image_process, window_identity_facts, window_owner, AuthenticodeFacts, FileIdentity,
-    ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields,
-    WindowIdentityFacts,
+    retain_image_process, retain_process_handle_for_image, window_identity_facts, window_owner,
+    AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
+    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -21,7 +21,23 @@ const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
+mod package;
 use console_logon::ConsoleLogon;
+
+fn classic_owner<T>(
+    package: std::io::Result<bool>,
+    read: impl FnOnce() -> Result<T, IdentityError>,
+) -> Result<Option<T>, IdentityError> {
+    // A same-user process that registers a package (for example a developer-mode
+    // loose registration) whose Install points at a classic app's folder only
+    // removes its own instance from classic resolution; it cannot become a
+    // target or hide a genuine classic instance.
+    if read_fact(package)? {
+        Ok(None)
+    } else {
+        read().map(Some)
+    }
+}
 
 // Verify the signature on the held catalog bytes and require the held image's
 // member hash in that catalog. WinTrust's primary-signer leaf certificate bytes
@@ -133,17 +149,54 @@ pub(in crate::platform::windows) fn retained_identity(
     deadline: Instant,
 ) -> Result<(RetainedProcessHandle, LiveIdentity), IdentityError> {
     within_deadline(deadline, move || {
-        let identity = read_identity(&process, deadline)?;
-        Ok((process, identity))
+        let limited = retain_limited(process.pid())?;
+        check_process_object(&limited, &process)?;
+        classic_owner(package::read(&limited), || {
+            read_identity(&process, deadline)
+        })?
+        .map(|identity| (process, identity))
+        .ok_or(IdentityError::ReadingUnavailable)
     })
 }
 
 pub fn live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
     within_deadline(deadline, move || {
-        let process = desk_step!("identity.OpenProcess", retain_image_process(pid))
-            .map_err(|_| IdentityError::ReadingUnavailable)?;
-        read_identity(&process, deadline)
+        let limited = retain_limited(pid)?;
+        classic_owner(package::read(&limited), || {
+            read_classic_identity(&limited, pid, deadline)
+        })?
+        .ok_or(IdentityError::ReadingUnavailable)
     })
+}
+
+fn retain_limited(pid: u32) -> Result<RetainedProcessHandle, IdentityError> {
+    desk_step!(
+        "identity.OpenProcess(limited)",
+        retain_process_handle_for_image(pid)
+    )
+    .map_err(|_| IdentityError::ReadingUnavailable)
+}
+
+fn check_process_object(
+    limited: &RetainedProcessHandle,
+    mapping: &RetainedProcessHandle,
+) -> Result<(), IdentityError> {
+    if !limited.same_process_object(mapping) {
+        return Err(IdentityError::ProcessChanged);
+    }
+    Ok(())
+}
+
+fn read_classic_identity(
+    limited: &RetainedProcessHandle,
+    pid: u32,
+    deadline: Instant,
+) -> Result<LiveIdentity, IdentityError> {
+    remaining(deadline)?;
+    let process = desk_step!("identity.OpenProcess(mapping)", retain_image_process(pid))
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    check_process_object(limited, &process)?;
+    read_identity(&process, deadline)
 }
 
 fn current_generation(process: &RetainedProcessHandle) -> Result<u64, IdentityError> {
@@ -658,10 +711,15 @@ fn read_inventory(
     }
     let mut inventory = IdentityInventory::default();
     let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    for number in read_fact(desk_step!(
+    let numbers = read_fact(desk_step!(
         "running.EnumDesktopWindows",
         desktop_window_numbers()
-    ))? {
+    ))?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    if exact_pid.is_none() {
+        package::trace_window_owners(&numbers, deadline);
+    }
+    for number in numbers {
         remaining(deadline)?;
         let root = desk_step!(
             "running.window_identity_facts",
@@ -714,7 +772,7 @@ fn read_inventory(
             .map(|root| root.title.clone())
             .filter(|title| !title.is_empty())
             .collect();
-        let process = match desk_step!("running.OpenProcess", retain_image_process(pid)) {
+        let process = match retain_limited(pid) {
             Ok(process) => process,
             Err(_error) => {
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -730,9 +788,24 @@ fn read_inventory(
                 .ok()
                 .and_then(|path| image_name(&path).ok()),
         );
-        let identity = match desk_step!("running.read_identity", read_identity(&process, deadline))
-        {
-            Ok(identity) => identity,
+        let identity = match desk_step!(
+            "running.read_identity",
+            classic_owner(package::read(&process), || read_classic_identity(
+                &process, pid, deadline
+            ))
+        ) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                // Exclude only the windows still bound to the proven process.
+                // A stale owner observation cannot make an inventory complete.
+                let unchanged = roots.iter().all(|root| {
+                    window_owner(root.number).is_ok_and(|owner| owner == (pid, root.tid))
+                });
+                if !unchanged || current_generation(&process).is_err() {
+                    inventory.unattributed_windows += 1;
+                }
+                continue;
+            }
             Err(IdentityError::Shell) => {
                 inventory.blocked.extend(names);
                 continue;
@@ -887,6 +960,9 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 }
 
 #[cfg(test)]
+mod package_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -986,7 +1062,7 @@ mod tests {
         ));
     }
 
-    fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
+    pub(super) fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
         let identity = LiveIdentity {
             principal: Principal::Unsigned {
                 sha256: [0; 32],

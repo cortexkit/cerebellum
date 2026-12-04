@@ -297,6 +297,61 @@ pub(crate) fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> 
     Ok(tag)
 }
 
+/// Names and IDs observed through no-follow, attribute-only opens.
+pub struct DosPathReading {
+    /// Absent if the traversal encountered a reparse point.
+    pub normalized: Option<String>,
+    /// The drive root, each ancestor, and the leaf, in order.
+    pub identities: Vec<crate::FileIdentity>,
+    pub is_directory: bool,
+}
+
+pub fn read_dos_path(path: &str) -> io::Result<DosPathReading> {
+    if !matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        || path.encode_utf16().count() > 32763
+        || (!path[3..].is_empty()
+            && path[3..]
+                .split('\\')
+                .any(|name| ambiguous_component(name) || name.encode_utf16().count() > 255))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    const ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let mut file = OpenOptions::new()
+        .access_mode(ACCESS)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(format!("{VERBATIM}{}", &path[..3]))?;
+    let mut names = path[3..]
+        .split('\\')
+        .filter(|name| !name.is_empty())
+        .peekable();
+    let mut identities = Vec::new();
+    loop {
+        let tag = attribute_tag(&file)?;
+        let is_directory = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(DosPathReading {
+                normalized: None,
+                identities,
+                is_directory,
+            });
+        }
+        identities.push(crate::file_identity(&file)?);
+        let Some(name) = names.next() else {
+            return Ok(DosPathReading {
+                normalized: Some(final_path(&file, VOLUME_NAME_DOS)?),
+                identities,
+                is_directory,
+            });
+        };
+        if !is_directory {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        file = open_relative_component(&file, name, ACCESS, SHARE_ALL)?;
+    }
+}
+
 pub(crate) fn check_attribute_kind(
     tag: FILE_ATTRIBUTE_TAG_INFO,
     directory: bool,

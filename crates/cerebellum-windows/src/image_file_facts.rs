@@ -7,11 +7,15 @@ use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::{
     Foundation::{
-        APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, HANDLE, WAIT_TIMEOUT,
+        CompareObjectHandles, APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ,
+        HANDLE, WAIT_TIMEOUT,
     },
     Storage::{
         FileSystem::{GetFinalPathNameByHandleW, FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
-        Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName},
+        Packaging::Appx::{
+            GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName,
+            GetPackagePathByFullName2, PackagePathType_Install,
+        },
     },
     System::SystemInformation::GetSystemWindowsDirectoryW,
     System::Threading::{
@@ -137,6 +141,11 @@ pub struct ProcessPackageFields {
 }
 
 impl RetainedProcessHandle {
+    pub fn same_process_object(&self, other: &Self) -> bool {
+        // Both handles remain open and refer to process objects.
+        unsafe { CompareObjectHandles(self.raw_handle(), other.raw_handle()) != 0 }
+    }
+
     pub fn package_full_name(&self) -> io::Result<Option<String>> {
         process_string(self.raw_handle(), GetPackageFullName)
     }
@@ -199,6 +208,49 @@ impl RetainedProcessHandle {
             Err(status) => Ok(ImageMappingReading::NtStatus(status)),
         }
     }
+}
+
+/// Read the package's Install path, not its mutable or effective path.
+pub fn package_install_path(full_name: &str) -> io::Result<PathBuf> {
+    if full_name.is_empty() || full_name.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name: Vec<_> = full_name.encode_utf16().chain([0]).collect();
+    let mut length = 0;
+    // The full name is NUL terminated; a null output probes the required size.
+    let status = unsafe {
+        GetPackagePathByFullName2(
+            name.as_ptr(),
+            PackagePathType_Install,
+            &mut length,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if !(2..=32768).contains(&length) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut path = vec![0; length as usize];
+    // The buffer has the probed capacity, in UTF-16 code units.
+    let status = unsafe {
+        GetPackagePathByFullName2(
+            name.as_ptr(),
+            PackagePathType_Install,
+            &mut length,
+            path.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let path = path
+        .get(..length as usize)
+        .and_then(|path| path.strip_suffix(&[0]))
+        .filter(|path| !path.is_empty() && !path.contains(&0))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
 fn process_string(

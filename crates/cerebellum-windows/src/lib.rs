@@ -161,8 +161,8 @@ pub use foreground_events::{ForegroundEvent, ForegroundEvents};
 pub use image_file_facts::set_sparse_file;
 #[cfg(windows)]
 pub use image_file_facts::{
-    lock_image_file, retain_image_process, system_windows_directory, ImageMappingReading,
-    LockedImageFile, ProcessPackageFields,
+    lock_image_file, package_install_path, retain_image_process, system_windows_directory,
+    ImageMappingReading, LockedImageFile, ProcessPackageFields,
 };
 #[cfg(windows)]
 pub use image_namespace::{ImageNamespace, ImageVolume};
