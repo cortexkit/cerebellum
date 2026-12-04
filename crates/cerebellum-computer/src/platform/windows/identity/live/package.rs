@@ -1,8 +1,11 @@
 use cerebellum_windows::identity::{ordinal_eq_ignore_case, read_dos_path, DosPathReading};
-use cerebellum_windows::{desk_note, package_install_path, RetainedProcessHandle};
+use cerebellum_windows::{
+    desk_note, machine_package_root, machine_package_volume_roots, package_install_path,
+    RetainedProcessHandle,
+};
 use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn read(process: &RetainedProcessHandle) -> io::Result<bool> {
     let package = process.package_full_name();
@@ -20,7 +23,14 @@ pub(super) fn read(process: &RetainedProcessHandle) -> io::Result<bool> {
             ))
         }
         (Ok(None), Ok(_), _) => Ok(false),
-        (_, Ok(image), Some(Ok(install))) => full_package(install, image, read_dos_path),
+        (Ok(Some(name)), Ok(image), Some(Ok(install))) => package_on_machine_volume(
+            name,
+            install,
+            image,
+            machine_package_root(),
+            machine_package_volume_roots,
+            read_dos_path,
+        ),
         _ => Err(io::ErrorKind::InvalidData.into()),
     };
     desk_note!(
@@ -114,6 +124,22 @@ fn long_form(path: &str, reading: &DosPathReading, directory: bool) -> io::Resul
     Ok(())
 }
 
+fn after_prefix<'a>(prefix: &str, path: &'a str) -> Option<impl Iterator<Item = &'a str>> {
+    let mut components = path.split_terminator('\\');
+    prefix
+        .split_terminator('\\')
+        .all(|part| {
+            components
+                .next()
+                .is_some_and(|other| ordinal_eq_ignore_case(OsStr::new(part), OsStr::new(other)))
+        })
+        .then_some(components)
+}
+
+fn strict_descendant(install: &str, image: &str) -> bool {
+    after_prefix(install, image).is_some_and(|mut suffix| suffix.next().is_some())
+}
+
 pub(super) fn full_package(
     install: &Path,
     image: &Path,
@@ -126,13 +152,7 @@ pub(super) fn full_package(
     let image_reading = read_path(image)?;
     long_form(image, &image_reading, false)?;
 
-    let mut image_components = image.split_terminator('\\');
-    if !install.split_terminator('\\').all(|part| {
-        image_components
-            .next()
-            .is_some_and(|other| ordinal_eq_ignore_case(OsStr::new(part), OsStr::new(other)))
-    }) || image_components.next().is_none()
-    {
+    if !strict_descendant(install, image) {
         return Ok(false);
     }
     // Case-insensitive string equality is not enough on a directory that can
@@ -147,4 +167,81 @@ pub(super) fn full_package(
         ));
     }
     Ok(true)
+}
+
+fn could_be_short_name(part: &str) -> bool {
+    let (stem, extension) = part.split_once('.').unwrap_or((part, ""));
+    !stem.is_empty()
+        && !part.contains(' ')
+        && !extension.contains('.')
+        && stem.encode_utf16().count() <= 8
+        && extension.encode_utf16().count() <= 3
+}
+
+fn textual_package(root: &str, name: &str, install: &str, image: &str) -> Option<io::Result<bool>> {
+    let mut suffix = after_prefix(root, install)?;
+    // Without a filesystem lookup, a component in the 8.3 format could be a
+    // short-name alias. Refuse even components that might be real long names.
+    if suffix
+        .next()
+        .is_some_and(|leaf| ordinal_eq_ignore_case(OsStr::new(leaf), OsStr::new(name)))
+        && suffix.next().is_none()
+        && strict_descendant(install, image)
+        && !image[3..].split('\\').any(could_be_short_name)
+    {
+        Some(Ok(true))
+    } else {
+        Some(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "package paths on a machine volume do not prove full-package ownership",
+        )))
+    }
+}
+
+fn machine_volume_verdict(
+    default_root: io::Result<PathBuf>,
+    other_roots: impl FnOnce() -> io::Result<Vec<PathBuf>>,
+    name: &str,
+    install: &str,
+    image: &str,
+) -> Option<io::Result<bool>> {
+    let default_root = default_root.ok()?;
+    let root = install_form(&default_root).ok()?;
+    if let Some(verdict) = textual_package(root, name, install, image) {
+        return Some(verdict);
+    }
+    let other_roots = other_roots();
+    desk_note!("running.package_root", "package_volumes={other_roots:?}");
+    other_roots.ok()?.iter().find_map(|root| {
+        let root = install_form(root).ok()?;
+        textual_package(root, name, install, image)
+    })
+}
+
+pub(super) fn package_on_machine_volume(
+    name: &str,
+    install: &Path,
+    image: &Path,
+    default_root: io::Result<PathBuf>,
+    other_roots: impl FnOnce() -> io::Result<Vec<PathBuf>>,
+    read_path: impl FnMut(&str) -> io::Result<DosPathReading>,
+) -> io::Result<bool> {
+    desk_note!("running.package_root", "registry={default_root:?}");
+    let verdict = (|| {
+        Ok::<_, io::Error>(machine_volume_verdict(
+            default_root,
+            other_roots,
+            name,
+            install_form(install)?,
+            dos_form(image)?,
+        ))
+    })();
+    desk_note!(
+        "running.package_root",
+        "textual_verdict={verdict:?} (None uses object walk)"
+    );
+    match verdict? {
+        Some(verdict) => verdict,
+        None => full_package(install, image, read_path),
+    }
 }
