@@ -43,6 +43,30 @@ pub enum ImageMappingReading {
 #[derive(Debug)]
 pub struct LockedImageFile(File);
 
+#[cfg(debug_assertions)]
+pub fn set_sparse_file(file: &File) -> io::Result<()> {
+    // FSCTL_SET_SPARSE requests that unwritten ranges of a fixture consume no disk space.
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    let mut returned = 0;
+    // No input or output buffer is required when enabling sparse storage.
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Open a file without sharing writes or deletes. Execute access is required
 /// by the kernel's image-mapping query; this operation never executes the file.
 pub fn lock_image_file(path: &Path) -> io::Result<LockedImageFile> {

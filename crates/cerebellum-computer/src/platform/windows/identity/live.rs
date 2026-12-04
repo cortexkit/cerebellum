@@ -2,13 +2,16 @@ use super::{shell_image, version::image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
-    desk_note, desk_step, desktop_window_numbers, lock_image_file, retain_image_process,
-    window_identity_facts, window_owner, AuthenticodeFacts, FileIdentity, ImageMappingReading,
-    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    desk_note, desk_step, desktop_window_numbers, file_identity, lock_image_file,
+    retain_image_process, window_identity_facts, window_owner, AuthenticodeFacts, FileIdentity,
+    ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields,
+    WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +31,8 @@ const HELD_CATALOG_PROVEN: bool = true;
 #[derive(Debug)]
 pub enum IdentityError {
     Deadline,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ImageHashDeadline,
     ReadingUnavailable,
     SessionWritable,
     ProcessChanged,
@@ -203,7 +208,7 @@ fn read_identity(
         return Err(IdentityError::Shell);
     }
 
-    let mut image = read_image(&file)?;
+    let mut image = read_image(&file, deadline)?;
     // Package metadata alone does not bind the AUMID to a sealed executable.
     let (principal, session_writable) = file_principal(
         &file,
@@ -242,10 +247,36 @@ struct ReadImage {
     version: super::version::VersionFacts,
 }
 
-fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
+#[derive(PartialEq, Eq)]
+struct ImageStamp {
+    id: FileIdentity,
+    len: u64,
+    last_write_time: u64,
+}
+
+impl ImageStamp {
+    fn read(file: &File) -> Result<Self, IdentityError> {
+        let metadata = read_fact(file.metadata())?;
+        Ok(Self {
+            id: read_fact(file_identity(file))?,
+            len: metadata.len(),
+            last_write_time: metadata.last_write_time(),
+        })
+    }
+}
+
+fn read_image(file: &LockedImageFile, deadline: Instant) -> Result<ReadImage, IdentityError> {
+    read_image_with(file, deadline, ImageStamp::read)
+}
+
+fn read_image_with(
+    file: &LockedImageFile,
+    _deadline: Instant,
+    mut stamp: impl FnMut(&File) -> Result<ImageStamp, IdentityError>,
+) -> Result<ReadImage, IdentityError> {
     let mut reader = file.read_only_handle();
-    let metadata = read_fact(desk_step!("image.metadata", reader.metadata()))?;
-    if metadata.len() > MAX_IMAGE_BYTES {
+    let metadata = desk_step!("image.metadata", stamp(reader))?;
+    if metadata.len > MAX_IMAGE_BYTES {
         desk_note!("image.metadata", "image exceeds byte bound");
         return Err(IdentityError::ReadingUnavailable);
     }
@@ -255,7 +286,7 @@ fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
         "image.read_to_end",
         reader.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)
     ))?;
-    if bytes.len() as u64 != metadata.len() {
+    if bytes.len() as u64 != metadata.len {
         desk_note!(
             "image.read_to_end",
             "byte count differs from held file metadata"
@@ -464,7 +495,7 @@ pub(in crate::platform::windows) fn installed_file_principal(
     if shell_image(&name) {
         return Err(IdentityError::Shell);
     }
-    let image = read_image(file)?;
+    let image = read_image(file, deadline)?;
     // Starting an installed executable does not have a running process that
     // can bound a writable app's approval.
     let (principal, _) = file_principal(file, &name, &image, deadline, false)?;
@@ -830,6 +861,102 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    struct ImageFixture(PathBuf);
+
+    impl ImageFixture {
+        fn new() -> (Self, File) {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "cerebellum-stream-image-{}-{}.exe",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = File::create_new(&path).unwrap();
+            let fixture = Self(path);
+            let mut header = [0; 512];
+            header[..2].copy_from_slice(b"MZ");
+            header[60] = 64;
+            header[64..68].copy_from_slice(b"PE\0\0");
+            header[84] = 224;
+            header[88..90].copy_from_slice(&0x10bu16.to_le_bytes());
+            header[148..152].copy_from_slice(&512u32.to_le_bytes());
+            file.write_all(&header).unwrap();
+            (fixture, file)
+        }
+
+        fn lock(&self) -> LockedImageFile {
+            lock_image_file(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for ImageFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn windows_stream_image_verifies_a_large_sparse_file() {
+        let (fixture, mut writer) = ImageFixture::new();
+        cerebellum_windows::set_sparse_file(&writer).unwrap();
+        writer.seek(SeekFrom::Start(200 * 1024 * 1024 - 1)).unwrap();
+        writer.write_all(&[0x5a]).unwrap();
+        drop(writer);
+        let locked = fixture.lock();
+        let start = Instant::now();
+        // Debug builds have no optimized SHA-256; deadline behavior is tested separately.
+        let image = read_image(&locked, start + Duration::from_secs(30));
+        println!("200 MiB sparse image read: {:?}", start.elapsed());
+        let image = image.expect("the held 200 MiB file should be read");
+        assert_eq!(
+            classic_principal(None, "fixture.exe", &image).unwrap().to_string(),
+            "win-unsigned:d05093a1b459fcbe0cb36b797fbe2924662ca14216bfc514c95acb8954793e32/fixture.exe"
+        );
+    }
+
+    #[test]
+    fn windows_stream_image_refuses_a_changed_held_file() {
+        let (fixture, writer) = ImageFixture::new();
+        let (other, other_writer) = ImageFixture::new();
+        drop((writer, other_writer));
+        let locked = fixture.lock();
+        let other_id = ImageStamp::read(other.lock().read_only_handle())
+            .unwrap()
+            .id;
+        for field in 0..3 {
+            let mut reads = 0;
+            let result = read_image_with(&locked, Instant::now() + IDENTITY_BOUND, |held| {
+                let mut stamp = ImageStamp::read(held)?;
+                reads += 1;
+                if reads > 1 {
+                    match field {
+                        0 => stamp.id = other_id,
+                        1 => stamp.len += 1,
+                        _ => stamp.last_write_time += 1,
+                    }
+                }
+                Ok(stamp)
+            });
+            assert!(
+                matches!(result, Err(IdentityError::ProcessChanged)),
+                "changed field {field} was accepted"
+            );
+            assert_eq!(reads, 2);
+        }
+    }
+
+    #[test]
+    fn windows_stream_image_with_expired_hash_budget_is_not_read() {
+        let (fixture, writer) = ImageFixture::new();
+        drop(writer);
+        assert!(matches!(
+            read_image(&fixture.lock(), Instant::now()),
+            Err(IdentityError::ImageHashDeadline)
+        ));
+    }
 
     fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
         let identity = LiveIdentity {

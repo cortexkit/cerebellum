@@ -70,6 +70,14 @@ enum State {
 
 type ReadWork = Box<dyn FnOnce() + Send>;
 
+fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
+    match result {
+        Ok(facts) => State::Read(facts),
+        Err(IdentityError::Shell) => State::Blocked,
+        Err(_) => State::Unreadable(Instant::now()),
+    }
+}
+
 struct VerifyWork {
     entry: Candidate,
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -111,11 +119,7 @@ impl LaunchInventory {
                     };
                     #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
                     let result = verify();
-                    let state = match result {
-                        Ok((_, _, facts)) => State::Read(facts),
-                        Err(IdentityError::Shell) => State::Blocked,
-                        Err(_) => State::Unreadable(Instant::now()),
-                    };
+                    let state = verification_state(result.map(|(_, _, facts)| facts));
                     if let Ok(mut cache) = verifier_cache.lock() {
                         if let Some(slot @ State::Pending) = cache.get_mut(&job.entry.stamp) {
                             *slot = state;
@@ -372,6 +376,15 @@ pub(super) struct Fresh {
     pub final_path: PathBuf,
     pub principal: Principal,
     _entry_lock: File,
+}
+
+#[test]
+fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable() {
+    let slot = verification_state(Err(IdentityError::ImageHashDeadline));
+    assert!(!matches!(
+        slot,
+        State::Read(_) | State::Blocked | State::Unreadable(_)
+    ));
 }
 
 fn inspect(

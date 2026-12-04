@@ -374,6 +374,13 @@ mod tests {
     }
 
     #[test]
+    fn windows_stream_image_refuses_a_version_leaf_outside_the_file() {
+        let mut bytes = version_image(&["Fixture.exe"]);
+        set32(&mut bytes, 512 + 72, 8192);
+        assert!(image_version(&bytes).is_err());
+    }
+
+    #[test]
     fn a_certificate_table_cannot_supply_unsigned_version_bytes() {
         let mut bytes = version_image(&["Fixture.exe"]);
         set32(&mut bytes, 88 + 96 + 32, 600);
