@@ -182,9 +182,7 @@ fn explorer_signature(
     let system_path = read_fact(system_windows_directory())?.join("explorer.exe");
     // Bypass the session's drive map. Match the normalized path as well as
     // the retained process's mapped file to reject a redirected system name.
-    let mut global = OsString::from(r"\\?\GLOBALROOT\GLOBAL??\");
-    global.push(&system_path);
-    let image = read_fact(lock_image_file(Path::new(&global)))?;
+    let image = read_fact(lock_image_file(Path::new(&global_path(&system_path))))?;
     let mut expected = OsString::from(r"\\?\");
     expected.push(system_path);
     let mapping = read_fact(process.image_mapping(&image))?;
@@ -198,8 +196,24 @@ fn explorer_signature(
     // The ordinary app-identity path already needs this witness for its ACL
     // check. Read the mapped system image and Microsoft-root chain directly.
     let namespace = read_fact(image.device_namespace())?;
+    explorer_signer(&namespace, deadline, catalog_proven, |_| {})
+}
+
+fn global_path(system_path: &Path) -> OsString {
+    let mut global = OsString::from(r"\\?\GLOBALROOT\GLOBAL??\");
+    global.push(system_path);
+    global
+}
+
+fn explorer_signer(
+    namespace: &ImageNamespace<'_>,
+    deadline: Instant,
+    catalog_proven: bool,
+    observe_embedded: impl FnOnce(&MicrosoftRootFacts),
+) -> Result<(), IdentityError> {
     remaining(deadline)?;
     let embedded = read_fact(namespace.embedded_microsoft_root())?;
+    observe_embedded(&embedded);
     if !matches!(embedded, MicrosoftRootFacts::EmbeddedAbsent) {
         return require_microsoft_root(embedded);
     }
