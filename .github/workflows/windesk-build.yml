@@ -5,7 +5,7 @@ name: Windows desk check build
 # admission tests. Never merged to main.
 on:
   push:
-    branches: [train/windesk]
+    branches: [train/windesk, train/windesk-red]
 
 permissions:
   contents: read
@@ -51,3 +51,20 @@ jobs:
       - name: Windows production admission tests
         shell: bash
         run: cargo test --locked -p cerebellum --lib windows_app_state_tests
+      - name: Inventory and liveness regressions (red on train/windesk-red)
+        if: always()
+        shell: bash
+        run: |
+          cargo test --locked -p cerebellum --lib windows_list_apps_installed_read_runs_while_running_read_is_stalled
+      - name: Liveness wait regression (red on train/windesk-red)
+        if: always()
+        shell: bash
+        run: cargo test --locked -p cerebellum-computer --lib windows_live_failed_liveness_read_is_not_a_process_change
+      - name: Windows identity and desk-trace filters
+        if: always()
+        shell: bash
+        run: |
+          cargo test --locked -p cerebellum-computer --lib platform::windows::identity::live::
+          cargo test --locked -p cerebellum-computer --lib launch_unbound_source_returns_default_partial_inventory
+          cargo test --locked -p cerebellum-windows --lib --features desk-probe desk_trace::tests::
+          cargo test --locked -p cerebellum-windows --lib shortcut_com_reads_target_and_unexpanded_arguments
