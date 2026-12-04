@@ -806,16 +806,22 @@ mod tests {
                 assert_eq!(x.pointer_position().unwrap(), end);
             }
             button::start_recording(x);
-            let up = seat
-                .post_pointer(
+            let (up, observation) = input::pointer_receipt_trace::capture(|| {
+                seat.post_pointer(
                     Event::Button(LEFT, false),
                     before.inputs,
                     Some(&press),
                     &mut capture,
                     || Ok(()),
                 )
-                .unwrap()
-                .unwrap();
+            });
+            println!(
+                "gtk4 {gesture} release observer: recorder_setup={recorder_error:?}; {}",
+                observation.join("; ")
+            );
+            let up = up
+                .unwrap_or_else(|error| panic!("gtk4 {gesture} release post: {error}"))
+                .unwrap_or_else(|error| panic!("gtk4 {gesture} release observation: {error}"));
             let trace = button::finish_recording(x);
             let all_up = buttons_match(&seat, None).unwrap();
             let deliveries = capture.and_then(|capture| match capture.deliveries() {

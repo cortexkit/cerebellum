@@ -13,6 +13,9 @@ use cerebellum_linux::x11::{
 use crate::dispatch::UserIdleEstimator;
 use crate::platform::{IdleReading, IdleUnreadable, InputObserverLiveness, ProcessGrant};
 
+#[cfg(test)]
+pub(super) mod pointer_receipt_trace;
+
 use super::kernel_generation;
 
 pub mod bracket;
@@ -118,9 +121,13 @@ impl Seat {
         pivot_map: Option<&KeyboardMap>,
     ) -> Result<Observation, ObservationFailure> {
         if !self.is_live() {
+            #[cfg(test)]
+            pointer_receipt_trace::drain(echo, observer.devices.pointer, None);
             return Err(ObservationFailure::Unavailable);
         }
         let drained = self.connection.drain_input_with_deadline();
+        #[cfg(test)]
+        pointer_receipt_trace::drain(echo, observer.devices.pointer, Some(&drained));
         let result = drained.and_then(|readings| {
             let button_time = echo.and_then(|echo| match echo.raw {
                 RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {
@@ -634,10 +641,12 @@ impl PointerPress {
             drop(cleanup.replace(x11::tight_scope()));
         }
         x.post_pointer_button(button, false)?;
-        if capture
-            .as_mut()
-            .is_some_and(|capture| capture.stop().is_err())
-        {
+        if capture.as_mut().is_some_and(|capture| {
+            let stopped = capture.stop();
+            #[cfg(test)]
+            pointer_receipt_trace::record_stop(&stopped);
+            stopped.is_err()
+        }) {
             *capture = None;
         }
         Ok(catcher.map(|window| window.id()))
