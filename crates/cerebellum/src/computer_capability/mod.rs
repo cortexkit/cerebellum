@@ -112,7 +112,7 @@ mod app_use;
 mod app_use_approval;
 pub mod cursor;
 mod element_actions;
-mod fronting;
+pub(crate) mod fronting;
 #[cfg(test)]
 mod fronting_tests;
 pub mod image_freshness;
@@ -138,6 +138,8 @@ mod operator_apps;
 mod web_replace;
 #[cfg(all(test, windows))]
 mod windows_app_state_tests;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+mod windows_desk_source;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
 #[cfg(windows)]

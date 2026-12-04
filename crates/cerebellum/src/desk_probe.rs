@@ -31,6 +31,113 @@ impl Default for DeskProbeCalls {
 }
 
 impl DeskProbeCalls {
+    /// Use the production Windows assembly with isolated journal storage.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows() -> Result<Self, String> {
+        use cerebellum_computer::platform::{validate_vocabulary_digests, WindowsElevation};
+        let context = crate::default_computer_context();
+        let inputs = &context.inputs;
+        if context.startup.windows_elevation != WindowsElevation::Medium
+            || validate_vocabulary_digests(&inputs.vocabulary_digests).is_err()
+            || inputs.release_signing_topology_revision.is_none()
+            || inputs.windows_app_identity_review_revision.as_deref()
+                != Some("desk-check-only/app-identity")
+            || inputs.windows_app_launch_review_revision.as_deref() != Some("desk-check-only/l")
+            || inputs.windows_app_state_review_revision.as_deref() != Some("desk-check-only/s")
+            || inputs.windows_capture_review_revision.as_deref() != Some("desk-check-only/c")
+            || inputs.windows_element_addressed_review_revision.as_deref()
+                != Some("desk-check-only/e")
+            || inputs.windows_fronting_review_revision.as_deref() != Some("desk-check-only/f")
+            || inputs.windows_input_bracket_review_revision.as_deref() != Some("desk-check-only/i")
+            || inputs.windows_takeover_review_revision.as_deref() != Some("desk-check-only/t")
+        {
+            return Err(
+                "Windows desk route requires the check-only build bindings and medium integrity"
+                    .into(),
+            );
+        }
+        let calls = Self::default();
+        calls
+            .planes
+            .computer
+            .as_ref()
+            .map_err(|error| format!("Windows computer plane unavailable: {error:?}"))?;
+        Ok(calls)
+    }
+
+    #[cfg(windows)]
+    pub fn windows_image_window(&self, image_id: &str) -> Option<u32> {
+        self.planes
+            .management
+            .app_state_sessions()
+            .image_window("windows-desk-check", image_id)
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_element_window(&self, element_id: &str) -> Option<u32> {
+        use cerebellum_computer::app_state::session::ElementResolution;
+        let ElementResolution::Live { handle, .. } = self
+            .planes
+            .management
+            .app_state_sessions()
+            .resolve("windows-desk-check", element_id)
+        else {
+            return None;
+        };
+        self.planes
+            .computer
+            .as_ref()
+            .ok()?
+            .windows_desk_element_window(&handle)
+    }
+
+    /// Exercise the native view-only bracket with the route's real restore
+    /// hooks. This does not advertise any otherwise withheld action.
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn windows_native_front(
+        &self,
+        grant: cerebellum_computer::platform::ProcessGrant,
+        bound_ms: u64,
+        lose_coverage: bool,
+        mut observe: impl FnMut() + Send + 'static,
+    ) -> Value {
+        use crate::computer_capability::fronting::{CellHooks, FrontingLock, ObligationParts};
+        use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+        use cerebellum_computer::platform::{PlatformDriver, WindowsPlatformDriver};
+
+        self.serve("computer.read_state", move |cancel| async move {
+            let terminal = TerminalArbiter::current().expect("desk route has a terminal");
+            let lock = match FrontingLock::process_wide().take(&cancel).await {
+                Ok(lock) => lock,
+                Err(stop) => return json!({"native_bracket_error": format!("{stop:?}")}),
+            };
+            tokio::task::spawn_blocking(move || {
+                let hooks = CellHooks::new(ObligationParts {
+                    terminal,
+                    lock: Some(Box::new(lock)),
+                    target_name: "desk fixture".into(),
+                    mode: FrontingMode::Background,
+                    purpose: FrontingPurpose::NeedsFront,
+                    restore_fallback: true,
+                });
+                let mut driver = WindowsPlatformDriver::default();
+                if !driver.accept_fronted_dispatch_hooks(Box::new(hooks.clone())) {
+                    return json!({"native_bracket_error":"driver refused restore hooks"});
+                }
+                if lose_coverage {
+                    cerebellum_computer::platform::windows::fronting::desk_lose_coverage_on_next_read();
+                }
+                match driver.read_fronted(&grant, bound_ms, &|| cancel.is_cancelled(), &mut observe) {
+                    Ok(report) => {
+                        let decision = hooks.end().decided;
+                        json!({"native_bracket": format!("{report:?}"), "restore": format!("{:?}", report.restore), "input_coverage_unavailable":decision.map(|end| end.input_coverage_unavailable), "person_input_during_fronting":decision.map(|end| end.person_input_during_fronting), "stop": format!("{:?}", report.stop), "interval_ms": report.longest_fronted_interval_ms})
+                    }
+                    Err(error) => json!({"native_bracket_error": format!("{error:?}")}),
+                }
+            }).await.unwrap_or_else(|error| json!({"native_bracket_error":error.to_string()}))
+        }).await
+    }
+
     /// Use the same isolated consent desk as the probe's question carrier, so
     /// terminal settlement reaches the desk that recorded the answer.
     pub fn with_consent_desk(
@@ -65,24 +172,98 @@ impl DeskProbeCalls {
         identity: cerebellum_core::journal::JournalIdentity,
         consent: crate::computer_grants::ConsentContext,
     ) -> Value {
+        cerebellum_linux::desk_trace::section(
+            name,
+            self.serve_native(
+                name,
+                arguments,
+                identity,
+                consent,
+                "linux-desk-check",
+                |_| {},
+            ),
+        )
+        .await
+    }
+
+    /// Serve with the isolated plane built from the actual Windows build bindings.
+    #[cfg(windows)]
+    pub async fn serve_windows(
+        &self,
+        name: &'static str,
+        arguments: Value,
+        identity: cerebellum_core::journal::JournalIdentity,
+        consent: crate::computer_grants::ConsentContext,
+    ) -> Value {
+        self.serve_native(
+            name,
+            arguments,
+            identity,
+            consent,
+            "windows-desk-check",
+            |_| {},
+        )
+        .await
+    }
+
+    /// Cancel through the registered route when a real suspended child is seen.
+    #[cfg(all(windows, debug_assertions))]
+    pub async fn stop_windows_launch(
+        &self,
+        arguments: Value,
+        identity: cerebellum_core::journal::JournalIdentity,
+        consent: crate::computer_grants::ConsentContext,
+    ) -> Value {
+        self.serve_native(
+            "computer.open_app",
+            arguments,
+            identity,
+            consent,
+            "windows-desk-check",
+            |cancel| {
+                cerebellum_computer::platform::windows::launch::desk_probe::arm(false, move || {
+                    cancel.cancel()
+                });
+            },
+        )
+        .await
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn serve_native(
+        &self,
+        name: &'static str,
+        arguments: Value,
+        identity: cerebellum_core::journal::JournalIdentity,
+        consent: crate::computer_grants::ConsentContext,
+        grantee: &'static str,
+        prepare: impl FnOnce(CancelHandle) + Send + 'static,
+    ) -> Value {
         use crate::computer_capability::{native_capture_backend, servable, ServeContext};
 
         let Ok(plane) = &self.planes.computer else {
             return json!({"outcome":"withheld", "error":format!("{:?}", self.planes.computer.as_ref().err())});
         };
         if !self.planes.computer_admitted.contains(name) {
+            #[cfg(windows)]
+            {
+                let withheld = crate::CapabilityWithheld::NotAdmitted;
+                return json!({"code": withheld.reason_code(), "message": format!("'{name}' is not served here: {}", withheld.remedy())});
+            }
+            #[cfg(target_os = "linux")]
             return json!({"outcome":"withheld", "error":"capability not admitted"});
         }
         let (plane, management) = (Arc::clone(plane), Arc::clone(&self.planes.management));
         let clock = Arc::clone(&self.planes.lease_clock);
-        let call = self.serve(name, move |cancel| async move {
+        self.serve(name, move |cancel| async move {
+            prepare(cancel.clone());
             plane
                 .serve(
                     servable(name).expect("an admitted computer capability"),
                     &arguments,
                     ServeContext {
                         cancel,
-                        grantee: "linux-desk-check",
+                        grantee,
                         identity,
                         management: &management,
                         consent,
@@ -93,8 +274,8 @@ impl DeskProbeCalls {
                 )
                 .await
                 .unwrap_or_else(|error| json!({"outcome":"withheld", "error":format!("{error:?}")}))
-        });
-        cerebellum_linux::desk_trace::section(name, call).await
+        })
+        .await
     }
 
     /// Run a computer call with production terminal arbitration, deadlines and

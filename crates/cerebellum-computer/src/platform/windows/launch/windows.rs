@@ -56,8 +56,10 @@ fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, 
     }
     let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
     let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
-    if !matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
-    {
+    let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let matches_image = matches_image & !super::desk_probe::observe(child.process());
+    if !matches_image {
         return Err(OpenAppError::IdentityMismatch);
     }
     if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {

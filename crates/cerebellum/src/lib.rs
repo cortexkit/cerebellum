@@ -110,7 +110,12 @@ pub mod coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
 pub mod custody;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "desk-probe"))]
+#[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "desk-probe"
+))]
 #[doc(hidden)]
 pub mod desk_probe;
 #[cfg(test)]

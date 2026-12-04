@@ -38,6 +38,8 @@ pub fn probe_choice(request: &Value) -> Option<&'static str> {
 pub struct AllowingCingulate {
     prefix: &'static str,
     next: AtomicU64,
+    #[cfg(windows)]
+    cards: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl AllowingCingulate {
@@ -45,7 +47,14 @@ impl AllowingCingulate {
         Self {
             prefix,
             next: AtomicU64::new(1),
+            #[cfg(windows)]
+            cards: Arc::default(),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn cards(&self) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        Arc::clone(&self.cards)
     }
 }
 
@@ -62,14 +71,20 @@ impl CingulateOpener for AllowingCingulate {
             );
             let script = ScriptedCingulate::new();
             // Opening a route can first flush reports for earlier grants.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let script = script.accept_execution_reports();
             script.then(
                 "consent.request",
                 Reply::Result(json!({"elicitation_id": id})),
             );
             let inner = script.open(live).await?;
-            Ok(Box::new(AllowingRoute { script, inner, id }) as Box<dyn CingulateRoute>)
+            Ok(Box::new(AllowingRoute {
+                script,
+                inner,
+                id,
+                #[cfg(windows)]
+                cards: Arc::clone(&self.cards),
+            }) as Box<dyn CingulateRoute>)
         })
     }
 }
@@ -79,6 +94,8 @@ struct AllowingRoute {
     script: Arc<ScriptedCingulate>,
     inner: Box<dyn CingulateRoute>,
     id: String,
+    #[cfg(windows)]
+    cards: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl CingulateRoute for AllowingRoute {
@@ -92,12 +109,19 @@ impl CingulateRoute for AllowingRoute {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         if method == "consent.request" {
+            #[cfg(windows)]
+            self.cards.lock().unwrap().push(json!({
+                "options": params["options"],
+                "answer": probe_choice(&params).unwrap_or("deny"),
+            }));
             let answer = match probe_choice(&params) {
                 Some(choice) => {
+                    #[cfg(not(windows))]
                     println!("  QUESTION {} -> ANSWER {choice}", params["message"]);
                     json!({"elicitation_id": self.id, "state": "answered", "answered_choice_id": choice})
                 }
                 None => {
+                    #[cfg(not(windows))]
                     println!(
                         "  QUESTION {} offers no probe choice; declining",
                         params["message"]

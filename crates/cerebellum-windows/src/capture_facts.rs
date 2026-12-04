@@ -102,7 +102,26 @@ impl From<windows::core::Error> for FrameReadError {
 
 struct CaptureDevice(IDirect3DDevice);
 struct FramePool(Direct3D11CaptureFramePool);
-struct Session(GraphicsCaptureSession);
+struct Session(
+    GraphicsCaptureSession,
+    #[cfg(all(feature = "desk-probe", debug_assertions))] u32,
+);
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[derive(Debug)]
+pub struct DeskCaptureClose {
+    pub hwnd: u32,
+    pub border_required_before_close: Option<bool>,
+    pub close_hresult: Option<i32>,
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+static DESK_CLOSE: std::sync::Mutex<Option<DeskCaptureClose>> = std::sync::Mutex::new(None);
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub fn take_desk_capture_closes() -> Option<DeskCaptureClose> {
+    DESK_CLOSE.lock().unwrap().take()
+}
 
 impl Drop for CaptureDevice {
     fn drop(&mut self) {
@@ -118,6 +137,17 @@ impl Drop for FramePool {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        {
+            let border_required_before_close = self.0.IsBorderRequired().ok();
+            let close_hresult = self.0.Close().err().map(|error| error.code().0);
+            *DESK_CLOSE.lock().unwrap() = Some(DeskCaptureClose {
+                hwnd: self.1,
+                border_required_before_close,
+                close_hresult,
+            });
+        }
+        #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
         let _ = self.0.Close();
     }
 }
@@ -166,7 +196,11 @@ fn first_window_frame(
         1,
         item.Size()?,
     )?);
-    let session = Session(pool.0.CreateCaptureSession(&item)?);
+    let session = Session(
+        pool.0.CreateCaptureSession(&item)?,
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        window,
+    );
     session.0.cast::<IGraphicsCaptureSession2>().map_err(|e| {
         if e.code() == E_NOINTERFACE {
             FrameReadError::CursorPropertyMissing

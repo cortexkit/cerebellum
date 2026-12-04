@@ -1,0 +1,300 @@
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use cerebellum::{
+    cingulate_client::{
+        desk::ConsentDesk,
+        live_call::{LiveCall, NotLive},
+    },
+    computer_grants::{AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier},
+    desk_probe::DeskProbeCalls,
+};
+use cerebellum_computer::platform::windows::{identity, launch::desk_probe as launch_trace};
+use cerebellum_core::{
+    clock::SystemClock,
+    dispatch::{DispatchTimingState, InFlightGuard},
+    identity::SessionKind,
+    journal::JournalIdentity,
+};
+use cerebellum_windows::{foreground_window_number, window_identity_facts, window_owner};
+use serde_json::{json, Value};
+use subc_protocol::{
+    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    Principal,
+};
+
+mod fixture;
+mod rows;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CALLER: &str = "windows-desk-check";
+const COMMIT: &str = match option_env!("CK_WINDOWS_DESK_COMMIT") {
+    Some(commit) => commit,
+    None => "unbound",
+};
+const REVIEWS: [(&str, Option<&str>, Option<&str>); 8] = [
+    (
+        "A",
+        option_env!("CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION"),
+        Some("desk-check-only/app-identity"),
+    ),
+    (
+        "L",
+        option_env!("CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION"),
+        Some("desk-check-only/l"),
+    ),
+    (
+        "S",
+        option_env!("CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION"),
+        Some("desk-check-only/s"),
+    ),
+    (
+        "C",
+        option_env!("CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION"),
+        Some("desk-check-only/c"),
+    ),
+    (
+        "E",
+        option_env!("CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION"),
+        Some("desk-check-only/e"),
+    ),
+    (
+        "F",
+        option_env!("CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION"),
+        Some("desk-check-only/f"),
+    ),
+    (
+        "I",
+        option_env!("CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION"),
+        Some("desk-check-only/i"),
+    ),
+    (
+        "T",
+        option_env!("CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION"),
+        Some("desk-check-only/t"),
+    ),
+];
+
+struct Run {
+    scratch: PathBuf,
+    log: fs::File,
+    failures: usize,
+}
+
+impl Run {
+    fn scratch() -> Result<PathBuf> {
+        if !matches!(
+            cerebellum_windows::current_session_provenance(),
+            cerebellum_windows::SessionProvenance::Console { session_id: 1.. }
+        ) || cerebellum_windows::input_desktop_name()?.as_str() != "Default"
+            || !cerebellum_windows::current_process_token_facts()
+                .is_some_and(|token| !token.elevated && token.integrity_rid == 0x2000)
+        {
+            return Err(
+                "a medium-integrity process on the active Default console desktop is required"
+                    .into(),
+            );
+        }
+        let scratch =
+            PathBuf::from(env::var_os("XDG_DATA_HOME").ok_or("XDG_DATA_HOME is required")?);
+        let exe = env::current_exe()?;
+        let parent = PathBuf::from(env::var_os("ProgramData").ok_or("ProgramData is required")?)
+            .join("cereb-desk");
+        if scratch.parent() != Some(parent.as_path()) || exe.parent() != Some(scratch.as_path()) {
+            return Err(
+                "run the staged probe from its private ProgramData/cereb-desk directory".into(),
+            );
+        }
+        for component in [&parent, &scratch] {
+            let metadata = fs::symlink_metadata(component)?;
+            if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+                return Err("scratch root and directory must not be reparse points".into());
+            }
+        }
+        fixture::require_private_directory(&scratch)?;
+        Ok(scratch)
+    }
+
+    fn prepare() -> Result<Self> {
+        let scratch = Self::scratch()?;
+        let log = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(scratch.join("run-windows.log"))?;
+        Ok(Self {
+            scratch,
+            log,
+            failures: 0,
+        })
+    }
+
+    fn line(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        writeln!(self.log, "{message}")?;
+        self.log.flush()
+    }
+
+    fn row(
+        &mut self,
+        id: &str,
+        app: &str,
+        pass: bool,
+        detail: std::fmt::Arguments<'_>,
+    ) -> io::Result<()> {
+        self.failures += usize::from(!pass);
+        let outcome = if pass { "PASS" } else { "FAIL" };
+        self.line(format_args!(
+            "{id} {outcome} commit={COMMIT} app={app} {detail}"
+        ))
+    }
+}
+
+struct Carrier {
+    desk: Arc<ConsentDesk>,
+    guard: Arc<InFlightGuard>,
+    stamp: ScopeStamp,
+}
+
+impl QuestionCarrier for Carrier {
+    fn desk(&self) -> Arc<ConsentDesk> {
+        Arc::clone(&self.desk)
+    }
+    fn live(&self) -> std::result::Result<LiveCall, NotLive> {
+        LiveCall::from_inbound(Some(&self.stamp), &self.guard, Arc::new(AlwaysOpenRoute))
+    }
+}
+
+struct Probe {
+    calls: DeskProbeCalls,
+    cards: Arc<Mutex<Vec<Value>>>,
+    carrier: Arc<Carrier>,
+    _drain: tokio::sync::watch::Sender<bool>,
+    drain: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Probe {
+    fn new() -> Result<Self> {
+        let route = crate::allowing_cingulate::AllowingCingulate::new("el_windows_desk_");
+        let cards = route.cards();
+        let desk = Arc::new(ConsentDesk::new(Arc::new(route)));
+        let clock = SystemClock::new();
+        let timing = Arc::new(DispatchTimingState::new(&clock));
+        let carrier = Arc::new(Carrier {
+            desk: Arc::clone(&desk),
+            guard: Arc::new(timing.enter(&clock)),
+            stamp: ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                },
+                CALLER,
+                1,
+                ScopeKind::Ephemeral,
+            )
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some(CALLER.into())))
+            .with_owner_authorized(true),
+        });
+        let (_drain, drain) = tokio::sync::watch::channel(false);
+        Ok(Self {
+            calls: DeskProbeCalls::windows()?.with_consent_desk(desk),
+            carrier,
+            cards,
+            _drain,
+            drain,
+        })
+    }
+
+    async fn call(
+        &self,
+        run: &mut Run,
+        label: &str,
+        name: &'static str,
+        args: Value,
+        stop: bool,
+    ) -> Result<Value> {
+        let identity = JournalIdentity {
+            witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+            principal: CALLER.into(),
+            conversation_key: CALLER.into(),
+            agent_project_id: CALLER.into(),
+            session_kind: SessionKind::Primary,
+            origin: Default::default(),
+            computer_order: None,
+        };
+        let consent = ConsentContext::new(
+            GrantCaller::new(CALLER.into(), CALLER.into(), false),
+            Some(self.carrier.clone()),
+            Arc::new(AlwaysOpenRoute),
+            self.drain.clone(),
+            None,
+        );
+        let began = Instant::now();
+        let reply = if stop {
+            self.calls
+                .stop_windows_launch(args, identity, consent)
+                .await
+        } else {
+            self.calls
+                .serve_windows(name, args, identity, consent)
+                .await
+        };
+        let mut summary = reply.clone();
+        if let Some(fields) = summary.as_object_mut() {
+            if let Some(tree) = fields.remove("state_text") {
+                fields.insert(
+                    "state_text_bytes".into(),
+                    json!(tree.as_str().map_or(0, str::len)),
+                );
+            }
+            if let Some(image) = fields.get_mut("image").and_then(Value::as_object_mut) {
+                image.remove("data_b64");
+            }
+        }
+        let cards = std::mem::take(&mut *self.cards.lock().unwrap());
+        run.line(format_args!(
+            "  {label} {name} elapsed_ms={} reply={summary} cards={}",
+            began.elapsed().as_millis(),
+            json!(cards)
+        ))?;
+        Ok(reply)
+    }
+}
+
+pub(super) fn main() -> i32 {
+    if env::var("CK_DESK_PROBE_APPROVED").as_deref() != Ok("1") {
+        return 2;
+    }
+    if let Some(mode) = env::args().nth(1) {
+        return fixture::helper(&mode);
+    }
+    let Ok(mut run) = Run::prepare() else {
+        return 2;
+    };
+    let result = (|| -> Result<()> {
+        run.line(format_args!("Windows console desk check commit={COMMIT}; production Windows assembly with isolated journal storage"))?;
+        if COMMIT.len() != 40 || !COMMIT.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("build with a full CK_WINDOWS_DESK_COMMIT".into());
+        }
+        for (row, actual, expected) in REVIEWS {
+            run.line(format_args!(
+                "  binding {row}: {actual:?}; expected={expected:?}"
+            ))?;
+            if actual != expected {
+                return Err("wrong review binding for this checklist".into());
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(rows::check(&mut run))
+    })();
+    if let Err(error) = result {
+        let _ = run.line(format_args!("check aborted: {error}"));
+        return 2;
+    }
+    i32::from(run.failures != 0)
+}
