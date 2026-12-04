@@ -585,11 +585,40 @@ impl ImageNamespace<'_> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         catalog.recheck_provider_file()?;
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        trace_catalog_path(&member.catalog);
         let bytes = catalog_bytes::read_catalog(member.catalog.file())?;
         let reading = catalog_from_bytes(member.image, &catalog.provider_path, &bytes, project)?;
         catalog.recheck_provider_file()?;
         Ok(reading)
     }
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn trace_catalog_path(catalog: &LockedImageFile) {
+    if crate::desk_trace::Context::capture().is_none() {
+        return;
+    }
+    if let (Ok(actual), Ok(system)) = (
+        final_path(catalog.file(), VOLUME_NAME_DOS),
+        crate::windows_system_directory(),
+    ) {
+        if let Some(path) = system_catroot_path(&actual, &system) {
+            crate::desk_note!("catalog.held_proof", "catalog_path={path:?}");
+        }
+    }
+}
+
+#[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
+fn system_catroot_path<'a>(actual: &'a str, system: &Path) -> Option<&'a Path> {
+    let path = Path::new(actual.strip_prefix(r"\\?\")?);
+    let system_catroot = system.join("CatRoot");
+    // Report only the installed system catalog directory, not arbitrary paths
+    // that the catalog index or a test fixture might name.
+    let catalog_root = path.parent()?.parent()?;
+    (ordinal_eq_ignore_case(catalog_root.as_os_str(), system_catroot.as_os_str())
+        && path.extension()?.eq_ignore_ascii_case("cat"))
+    .then_some(path)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -618,6 +647,11 @@ fn catalog_from_proof<T>(
     let catalog_path = wide_path(catalog_path)?;
     let mut digest = proof.digest;
     let tag = member_tag(&digest);
+    crate::desk_note!(
+        "catalog.held_proof",
+        "member_hash={}",
+        String::from_utf16_lossy(&tag[..tag.len() - 1])
+    );
     let mut input = WINTRUST_CATALOG_INFO {
         cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
         pcwszCatalogFilePath: catalog_path.as_ptr(),
@@ -684,7 +718,9 @@ fn bound_primary_signer<'a>(state: &'a WINTRUST_DATA, expected: &[u8]) -> Option
         (primary, chain, leaf)
     };
     let actual = certificate_der(leaf)?;
-    if !same_leaf_der(expected, actual) {
+    let leaf_matched = same_leaf_der(expected, actual);
+    crate::desk_note!("catalog.held_proof", "leaf_der_matched={leaf_matched}");
+    if !leaf_matched {
         return None;
     }
     Some(BoundSigner {

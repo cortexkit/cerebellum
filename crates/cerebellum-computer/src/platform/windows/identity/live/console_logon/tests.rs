@@ -371,11 +371,7 @@ fn windows_identity_withholds_unproven_catalog_context() {
 #[ignore = "requires native Windows explorer.exe and WinTrust; can run in session 0"]
 fn windows_native_explorer_embedded_signer_without_catalog() {
     let path = Path::new(r"C:\Windows\explorer.exe");
-    let catalog_proven = std::hint::black_box(super::super::HELD_CATALOG_PROVEN);
-    assert!(
-        !catalog_proven,
-        "the embedded-only control needs catalog trust off"
-    );
+    let catalog_proven = false;
     let image = lock_image_file(Path::new(&global_path(path))).expect("lock the system image");
     let namespace = image
         .device_namespace()
@@ -399,15 +395,20 @@ fn windows_native_explorer_embedded_signer_without_catalog() {
 fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
     let live = include_str!("../../live.rs");
     let shell = include_str!("../console_logon.rs");
-    assert!(live.contains("const HELD_CATALOG_PROVEN: bool = false;"));
     let compact: String = live.split_whitespace().collect();
     assert!(compact.contains("ConsoleLogon::read(deadline,HELD_CATALOG_PROVEN))?;"));
-    let live = live.split_once("fn signer_facts_with_logon(").unwrap().1;
+    let reader = live.split_once("fn read_catalog_signer<T>(").unwrap().1;
+    let (reader, live) = reader.split_once("fn signer_facts_with_logon(").unwrap();
     let shell = shell.split_once("fn explorer_signature(").unwrap().1;
     for (source, proof_gate, provider_read) in [
         (
-            live,
+            reader,
             "require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;",
+            "catalog_signer(matches.iter().map(read))",
+        ),
+        (
+            live,
+            "read_catalog_signer(&matches, |member|",
             "namespace.catalog_facts(member, &catalog)",
         ),
         (

@@ -84,6 +84,24 @@ fn windows_catalog_provider_path_must_name_the_walked_file() {
 }
 
 #[test]
+fn windows_catalog_trace_only_names_system_catroot_files() {
+    let system = Path::new(r"D:\Windows\System32");
+    let allowed = r"D:\WINDOWS\system32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\fixture.CAT";
+    assert_eq!(
+        system_catroot_path(&format!(r"\\?\{allowed}"), system),
+        Some(Path::new(allowed))
+    );
+    for denied in [
+        r"\\?\D:\Users\fixture\CatRoot\group\private.cat",
+        r"\\?\D:\Windows\System32\CatRoot2\group\fixture.cat",
+        r"\\?\D:\Windows\System32\CatRoot\group\fixture.txt",
+        r"\\?\C:\Windows\System32\CatRoot\group\fixture.cat",
+    ] {
+        assert!(system_catroot_path(denied, system).is_none());
+    }
+}
+
+#[test]
 fn windows_wintrust_verifies_a_catalog_with_namespace_handles_held() {
     use crate::image_namespace::diagnostics::filtered_writability;
     use crate::writability::namespace_diagnostics::browser_impersonation_token;

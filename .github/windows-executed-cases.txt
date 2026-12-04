@@ -6,6 +6,7 @@ unbound platform::windows::identity::live::console_logon::tests::windows_signer_
 unbound platform::windows::identity::live::tests::windows_signer_catalog_accepts_distinct_catalogs_with_the_same_signer
 unbound platform::windows::identity::live::tests::windows_signer_catalog_withholds_on_disagreement
 unbound platform::windows::identity::live::tests::windows_signer_catalog_withholds_on_an_unreadable_signer
+unbound platform::windows::identity::live::tests::windows_signer_catalog_gate_admits_candidates_to_proof_but_requires_membership
 unbound platform::windows::identity::live::tests::windows_catalog_measures_built_in_signer_admission
 unbound computer_capability::windows_identity::tests::windows_target_refuses_one_visible_match_in_a_partial_inventory
 unbound computer_capability::windows_identity::tests::windows_target_blocks_the_operator_final_basename_through_an_alias
@@ -39,10 +40,12 @@ unbound writability::tests::windows_image_and_catalog_namespace_reject_an_unboun
 unbound writability::tests::windows_namespace_withholds_on_nonempty_resource_policy
 unbound signer_facts::tests::windows_held_catalog_blocks_rename_and_replacement
 unbound signer_facts::tests::windows_catalog_provider_path_must_name_the_walked_file
+unbound signer_facts::tests::windows_catalog_trace_only_names_system_catroot_files
 unbound signer_facts::tests::windows_wintrust_verifies_a_catalog_with_namespace_handles_held
 unbound signer_facts::tests::windows_wintrust_ignores_pc_catalog_context_for_membership
 unbound signer_facts::tests::held_catalog_probe::windows_measures_catalog_byte_routes
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_binds_cmd_and_notepad_to_the_wintrust_leaf
+unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_a_binary_with_no_indexed_catalog
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_crossed_member
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_refuses_one_flipped_signature_byte
 unbound signer_facts::tests::hybrid_catalog::windows_hybrid_catalog_does_not_substitute_a_named_catalog_for_pe_bytes

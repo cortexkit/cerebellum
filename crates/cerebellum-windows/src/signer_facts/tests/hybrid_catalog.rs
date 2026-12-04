@@ -67,8 +67,34 @@ fn leaf_fields(signer: BoundSigner<'_>) -> Option<SignerFields> {
 }
 
 #[test]
+fn windows_hybrid_catalog_refuses_a_binary_with_no_indexed_catalog() {
+    let image = lock_image_file(&std::env::current_exe().unwrap()).unwrap();
+    let namespace = image.device_namespace().unwrap();
+    assert!(namespace.catalog_matches().unwrap().is_empty());
+
+    let cmd = lock_image_file(&crate::windows_system_directory().unwrap().join("cmd.exe")).unwrap();
+    let cmd_namespace = cmd.device_namespace().unwrap();
+    let mut candidate = cmd_namespace
+        .catalog_matches()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("cmd.exe has a catalog");
+    // Simulate an index nominating the held catalog for the unlisted image.
+    candidate.image = &image;
+    let catalog = candidate.catalog_namespace().unwrap();
+    let refused = namespace
+        .catalog_facts(&candidate, &catalog)
+        .expect_err("an unlisted binary was accepted for a held catalog");
+    assert_eq!(
+        refused.to_string(),
+        "catalog CTL does not list the held member digest"
+    );
+}
+
+#[test]
 fn windows_hybrid_catalog_refuses_crossed_member() {
-    with_cmd_catalog(|image, _, _| {
+    with_cmd_catalog(|image, catalog, _| {
         let matches = image.device_namespace().unwrap();
         let ids = matches
             .catalog_matches()
@@ -77,9 +103,10 @@ fn windows_hybrid_catalog_refuses_crossed_member() {
             .map(|candidate| file_identity(candidate.catalog.file()).unwrap())
             .collect();
         let (_, other_bytes) = unrelated_bytes("cmd.exe", &ids);
-        let refused = catalog_bytes::prove(&other_bytes, image)
-            .err()
-            .expect("crossed member was accepted");
+        // The provider path still names a catalog that WinTrust can verify
+        // for cmd.exe. It cannot supply membership missing from the held bytes.
+        let refused = catalog_from_bytes(image, &catalog.provider_path, &other_bytes, leaf_fields)
+            .expect_err("crossed member was accepted");
         assert_eq!(
             refused.to_string(),
             "catalog CTL does not list the held member digest"

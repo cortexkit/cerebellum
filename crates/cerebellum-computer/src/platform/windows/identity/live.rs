@@ -20,9 +20,10 @@ pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 mod console_logon;
 use console_logon::ConsoleLogon;
 
-// Do not consume catalog signers until the held-byte and WinTrust leaf
-// binding passes the native cases on both x64 and Arm64 Windows.
-const HELD_CATALOG_PROVEN: bool = false;
+// Verify the signature on the held catalog bytes and require the held image's
+// member hash in that catalog. WinTrust's primary-signer leaf certificate bytes
+// (DER) must exactly match those of the held catalog's signer.
+const HELD_CATALOG_PROVEN: bool = true;
 
 #[derive(Debug)]
 pub enum IdentityError {
@@ -396,6 +397,17 @@ fn require_catalog_context(has_matches: bool, proven: bool) -> Result<(), Identi
     Ok(())
 }
 
+fn read_catalog_signer<T>(
+    matches: &[T],
+    read: impl FnMut(&T) -> Result<AuthenticodeFacts, IdentityError>,
+) -> Result<Option<SignerFields>, IdentityError> {
+    require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
+    desk_step!(
+        "signer.image.catalog_consensus",
+        catalog_signer(matches.iter().map(read))
+    )
+}
+
 fn signer_facts_with_logon(
     file: &LockedImageFile,
     deadline: Instant,
@@ -423,26 +435,22 @@ fn signer_facts_with_logon(
         "signer.image.catalog_matches",
         namespace.catalog_matches()
     ))?;
-    require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
-    let signer = desk_step!(
-        "signer.image.catalog_consensus",
-        catalog_signer(matches.iter().map(|member| {
-            remaining(deadline)?;
-            let catalog = read_fact(desk_step!(
-                "signer.catalog_namespace",
-                member.catalog_namespace()
-            ))?;
-            desk_step!(
-                "signer.require_catalog_namespace",
-                logon.require_catalog_namespace(&catalog)
-            )?;
-            remaining(deadline)?;
-            read_fact(desk_step!(
-                "signer.image.catalog_facts",
-                namespace.catalog_facts(member, &catalog)
-            ))
-        }))
-    )?;
+    let signer = read_catalog_signer(&matches, |member| {
+        remaining(deadline)?;
+        let catalog = read_fact(desk_step!(
+            "signer.catalog_namespace",
+            member.catalog_namespace()
+        ))?;
+        desk_step!(
+            "signer.require_catalog_namespace",
+            logon.require_catalog_namespace(&catalog)
+        )?;
+        remaining(deadline)?;
+        read_fact(desk_step!(
+            "signer.image.catalog_facts",
+            namespace.catalog_facts(member, &catalog)
+        ))
+    })?;
     Ok((signer.map(AuthenticodeFacts::Signer), session_writable))
 }
 
@@ -845,6 +853,23 @@ mod tests {
                 "an unreadable catalog signer was ignored"
             );
         }
+    }
+
+    #[test]
+    fn windows_signer_catalog_gate_admits_candidates_to_proof_but_requires_membership() {
+        let mut reached_proof = false;
+        let result = read_catalog_signer(&[()], |_| {
+            reached_proof = true;
+            read_fact(Err(std::io::ErrorKind::InvalidData.into()))
+        });
+        assert!(
+            reached_proof,
+            "the catalog gate blocked the held-byte proof"
+        );
+        assert!(matches!(result, Err(IdentityError::ReadingUnavailable)));
+        assert!(read_catalog_signer(&[()], |_| Ok(catalog_fixture_signer()))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
