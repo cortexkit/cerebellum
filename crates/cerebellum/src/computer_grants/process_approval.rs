@@ -1,10 +1,13 @@
-//! Writable Windows installs can be approved in memory for one running process.
+//! An EXE or its checked directories being writable by the Windows session
+//! limits approval to one running process, in memory. The access checks cover
+//! those paths, not the app's loaded dependencies.
 
 use super::{
     lock, AnsweredQuestion, AppCode, AppIdentityUnreadable, ComputerGrants, GrantCaller, GrantNeed,
     Subject,
 };
 use crate::agent_grants::GrantHolder;
+use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -74,36 +77,48 @@ pub(super) fn read(need: &GrantNeed) -> Result<Option<ProcessScope>, AppIdentity
     Ok(Some(process.into()))
 }
 
-pub(super) fn revoke_conversation(state: &mut super::GrantState, conversation_key: &str) {
+pub(super) fn revoke_scopes(state: &mut super::GrantState, matches: impl Fn(&ScopeKey) -> bool) {
+    if state.raising_process_in.as_ref().is_some_and(&matches) {
+        state.raising_process_in = None;
+    }
+    state.process_approvals.retain(|(scope, _, _), approval| {
+        if !matches(scope) {
+            return true;
+        }
+        approval.revoke();
+        false
+    });
+    let keep = |subject: &Subject| !subject.process_scope().is_some_and(&matches);
     state
-        .process_approvals
-        .retain(|(conversation, _), approval| {
-            if conversation != conversation_key {
-                return true;
-            }
-            approval.revoke();
-            false
-        });
+        .questions
+        .retain(|_, question| keep(&question.subject));
+    state.applying.retain(|_, question| keep(&question.subject));
+    state.open_by_subject.retain(|subject, _| keep(subject));
 }
 
-#[derive(Debug)]
 pub(super) struct ProcessApproval {
     active: AtomicBool,
     process: ProcessScope,
     holder: GrantHolder,
     card_ref: String,
+    code: Arc<dyn AppCode>,
 }
 
 impl ProcessApproval {
     pub(super) fn revoke(&self) {
         self.active.store(false, Ordering::Release);
     }
+
+    fn is_live(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self.code.approved_process_alive(&(&self.process).into())
+            && self.active.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct ProcessApprovalUse {
     approval: Arc<ProcessApproval>,
-    code: Arc<dyn AppCode>,
 }
 
 impl std::fmt::Debug for ProcessApprovalUse {
@@ -117,7 +132,7 @@ impl std::fmt::Debug for ProcessApprovalUse {
 
 impl PartialEq for ProcessApprovalUse {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.approval, &other.approval) && Arc::ptr_eq(&self.code, &other.code)
+        Arc::ptr_eq(&self.approval, &other.approval)
     }
 }
 
@@ -125,11 +140,7 @@ impl Eq for ProcessApprovalUse {}
 
 impl ProcessApprovalUse {
     pub(crate) fn is_live(&self) -> bool {
-        self.approval.active.load(Ordering::Acquire)
-            && self
-                .code
-                .approved_process_alive(&(&self.approval.process).into())
-            && self.approval.active.load(Ordering::Acquire)
+        self.approval.is_live()
     }
 
     pub(super) fn card_ref(&self) -> &str {
@@ -138,14 +149,43 @@ impl ProcessApprovalUse {
 }
 
 impl ComputerGrants {
+    pub(crate) fn has_live_process_approvals(&self, scope: &ScopeKey) -> bool {
+        let approvals: Vec<_> = lock(&self.state)
+            .process_approvals
+            .iter()
+            .filter(|((key, _, _), _)| key == scope)
+            .map(|(key, approval)| (key.clone(), Arc::clone(approval)))
+            .collect();
+        let mut live = false;
+        for (key, approval) in approvals {
+            if approval.is_live() {
+                live = true;
+            } else {
+                approval.revoke();
+                let mut state = lock(&self.state);
+                if state
+                    .process_approvals
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &approval))
+                {
+                    state.process_approvals.remove(&key);
+                }
+            }
+        }
+        live
+    }
+
     pub(super) fn remember_process_approval(&self, open: &AnsweredQuestion) -> bool {
         let (
             Subject::AppProcess {
                 conversation_key,
                 process,
+                scope,
+                ..
             },
             Some(holder),
-        ) = (&open.subject, &open.holder)
+            Some(code),
+        ) = (&open.subject, &open.holder, &open.process_code)
         else {
             return false;
         };
@@ -161,11 +201,16 @@ impl ComputerGrants {
             process: process.clone(),
             holder: holder.clone(),
             card_ref: open.card_ref.clone(),
+            code: code.clone(),
         });
-        if let Some(previous) = state
-            .process_approvals
-            .insert((conversation_key.clone(), process.bundle.clone()), approval)
-        {
+        if let Some(previous) = state.process_approvals.insert(
+            (
+                scope.clone(),
+                conversation_key.clone(),
+                process.bundle.clone(),
+            ),
+            approval,
+        ) {
             previous.revoke();
         }
         true
@@ -174,22 +219,20 @@ impl ComputerGrants {
     pub(super) fn process_approval(
         &self,
         caller: &GrantCaller,
-        need: &GrantNeed,
         process: &ProcessScope,
     ) -> Option<ProcessApprovalUse> {
-        let GrantNeed::App { code, .. } = need else {
-            return None;
-        };
+        let scope = caller.scope.as_ref()?;
         let state = lock(&self.state);
-        let approval = state
-            .process_approvals
-            .get(&(caller.conversation_key.clone(), process.bundle.clone()))?;
+        let approval = state.process_approvals.get(&(
+            scope.clone(),
+            caller.conversation_key.clone(),
+            process.bundle.clone(),
+        ))?;
         if caller.holder.as_ref() != Some(&approval.holder) || *process != approval.process {
             return None;
         }
         Some(ProcessApprovalUse {
             approval: approval.clone(),
-            code: code.clone(),
         })
     }
 }

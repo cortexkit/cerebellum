@@ -25,6 +25,7 @@ struct ServiceState {
 pub(crate) struct CardService {
     state: Mutex<ServiceState>,
     changed: tokio::sync::Notify,
+    hold_receipt: watch::Sender<bool>,
     root: PathBuf,
 }
 
@@ -44,6 +45,7 @@ impl CardService {
         Arc::new(Self {
             state: Mutex::new(ServiceState::default()),
             changed: tokio::sync::Notify::new(),
+            hold_receipt: watch::channel(false).0,
             root,
         })
     }
@@ -215,14 +217,22 @@ impl CingulateRoute for ServiceRoute {
                 .to_string();
             match method {
                 wire::CONSENT_REQUEST => {
-                    let mut state = lock(&self.0.state);
-                    let id = format!("el_test_{}", state.requests.len() + 1);
-                    state.requests.push(params);
-                    state
-                        .records
-                        .insert(id.clone(), json!({"elicitation_id":id,"state":"pending"}));
-                    drop(state);
+                    let id = {
+                        let mut state = lock(&self.0.state);
+                        let id = format!("el_test_{}", state.requests.len() + 1);
+                        state.requests.push(params);
+                        state
+                            .records
+                            .insert(id.clone(), json!({"elicitation_id":id,"state":"pending"}));
+                        id
+                    };
                     self.0.changed.notify_waiters();
+                    let _ = self
+                        .0
+                        .hold_receipt
+                        .subscribe()
+                        .wait_for(|held| !*held)
+                        .await;
                     Ok(json!({"elicitation_id":id}))
                 }
                 wire::CONSENT_AWAIT => {
@@ -347,7 +357,7 @@ fn app_planes() -> Planes {
     CardService::install(planes, 1, 1)
 }
 
-fn app_request(corr: u64) -> Frame {
+pub(crate) fn app_request(corr: u64) -> Frame {
     Frame::build_with_version(PROTOCOL_VERSION, FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, corr, serde_json::to_vec(&json!({"method":"computer.open_target","params":{"bundle_identity":"com.example.Editor"}})).unwrap()).unwrap()
 }
 
@@ -853,8 +863,12 @@ impl QuestionCarrier for TestCarrier {
 fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
     let (tx, drain) = watch::channel(false);
     std::mem::forget(tx);
+    let mut caller = GrantCaller::new("conversation".into(), "test-project".into(), true);
+    caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&stamp(
+        "test-project",
+    )));
     ConsentContext::new(
-        GrantCaller::new("conversation".into(), "test-project".into(), true),
+        caller,
         Some(carrier),
         Arc::new(AlwaysOpenRoute),
         drain,
@@ -1614,4 +1628,4 @@ mod worker;
 mod holders;
 
 mod agent_app_ops;
-mod cards;
+pub(crate) mod cards;

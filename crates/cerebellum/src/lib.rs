@@ -1472,9 +1472,8 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
 /// the answer is unresolved everything stays, and the scope is asked about
 /// again when another route under it closes, or once per
 /// [`scope_watch::SCOPE_RECHECK_INTERVAL`], but only while a
-/// browser it opened is still open or an answered consent card awaits execution,
-/// and no route under it is bound. A bound route asks again when it closes;
-/// retained cards must learn a late session end even with no browser open.
+/// live process approval needs revocation, or while no route is bound and a
+/// browser or pending consent or held call still belongs to the scope.
 async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_watch::ScopeKey) {
     let mut drain = planes.drain_signal.subscribe();
     let closed_again = planes.scopes.closed_again(&key);
@@ -1485,14 +1484,21 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
     };
     loop {
         let answer = planes.scopes.describe(&writer, &key).await;
+        let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
+            == scope_watch::ScopeVerdict::Ended;
+        #[cfg(any(windows, test))]
+        if ended {
+            planes
+                .management
+                .computer_grants()
+                .revoke_process_scopes(|scope| scope == &key);
+        }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
             // Revocation below must find the holds already settled as ended.
             call_record_supervisor::settled_in_order(&planes).await;
         }
-        if scope_watch::classify(answer.as_ref(), key.scope_epoch)
-            == scope_watch::ScopeVerdict::Ended
-        {
+        if ended {
             // A head may end after its last route closed. Release its retained
             // bridge alias too, but never let an old epoch's watcher release
             // claims after the session's scope epoch advances. Uncertain
@@ -1535,11 +1541,19 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .awaiting_execution_sessions()
             .contains(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
-        if (!browser_open
-            && !consent_waiting
-            && !held_waiting
-            && !planes.user_browser.target().has_session(&key))
-            || planes.routes.carries_scope(&key)
+        #[cfg(any(windows, test))]
+        let process_approved = planes
+            .management
+            .computer_grants()
+            .has_live_process_approvals(&key);
+        #[cfg(not(any(windows, test)))]
+        let process_approved = false;
+        if !process_approved
+            && ((!browser_open
+                && !consent_waiting
+                && !held_waiting
+                && !planes.user_browser.target().has_session(&key))
+                || planes.routes.carries_scope(&key))
         {
             planes.scopes.finish(&key);
             return;
@@ -1695,6 +1709,14 @@ async fn scope_epoch_admits_bind(
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
+            #[cfg(any(windows, test))]
+            {
+                let current = scope_watch::ScopeKey::from_stamp(&stamp);
+                planes
+                    .management
+                    .computer_grants()
+                    .revoke_process_scopes(|scope| scope.precedes(&current));
+            }
             // Every lower epoch's session has ended, whether or not a route of
             // it is still bound: forget the cards they raised, here only.
             let _ = planes.consent.forget_sessions_before(
@@ -1935,6 +1957,7 @@ fn consent_context(
         computer_grants::GrantCaller {
             holder: permission_scope::authorizing_holder(facts),
             conversation_key: facts.identity.conversation_key.clone(),
+            scope: facts.scope.as_ref().map(scope_watch::ScopeKey::from_stamp),
             agent_project_id: facts.identity.agent_project_id.clone(),
             durable_identity_attested: facts.agent_project_id_attested
                 && facts.session_kind_attested

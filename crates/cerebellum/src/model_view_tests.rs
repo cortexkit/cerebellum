@@ -483,6 +483,7 @@ mod computer {
             holder: permission_scope::authorizing_holder(&facts),
             conversation_key: facts.identity.conversation_key,
             agent_project_id: facts.identity.agent_project_id,
+            scope: None,
             durable_identity_attested: true,
         };
         let need = computer_grants::GrantNeed::App {

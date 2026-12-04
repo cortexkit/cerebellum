@@ -849,6 +849,7 @@ async fn a_worker_acting_for_ckdesk_is_refused_a_development_build() {
         }),
         conversation_key: support::identity().conversation_key,
         agent_project_id: CKDESK.into(),
+        scope: None,
         durable_identity_attested: false,
     };
     assert_target_refused(&rig, &worker, DEV).await;
@@ -989,6 +990,7 @@ async fn list_apps_shows_development_builds_to_ckdesk_alone() {
                 holder: None,
                 conversation_key: support::identity().conversation_key,
                 agent_project_id: String::new(),
+                scope: None,
                 durable_identity_attested: false,
             },
             vec![],

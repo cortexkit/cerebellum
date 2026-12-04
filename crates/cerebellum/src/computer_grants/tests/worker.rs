@@ -60,6 +60,7 @@ fn caller(planes: &Planes) -> GrantCaller {
         }),
         conversation_key: facts.identity.conversation_key,
         agent_project_id: facts.identity.agent_project_id,
+        scope: None,
         durable_identity_attested: false,
     }
 }

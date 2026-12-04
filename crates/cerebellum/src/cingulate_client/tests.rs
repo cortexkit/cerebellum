@@ -134,6 +134,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         holder: Some(holder.clone()),
         conversation_key: "conversation-golden".into(),
         agent_project_id: "agent-golden".into(),
+        scope: None,
         durable_identity_attested: standing,
     };
     let site = |urgency| {
