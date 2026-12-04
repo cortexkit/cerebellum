@@ -781,6 +781,18 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "atspi-test-support")]
+    async fn selected_bus_id_mismatch_refuses_an_otherwise_proven_daemon() {
+        let selected = fixture::TestAtspiBus::start().await;
+        let unrelated = fixture::TestAtspiBus::start().await;
+        assert!(Bus::connect(&selected.selected).await.is_ok());
+        assert_ne!(selected.selected.id, unrelated.selected.id);
+        let mut mismatched = selected.selected.clone();
+        mismatched.id = unrelated.selected.id.clone();
+        assert!(matches!(Bus::connect(&mismatched).await, Err(Error::Stale)));
+    }
+
+    #[tokio::test]
     async fn bus_call_never_sends_to_an_activatable_name() {
         let (bus, mut fixture) = message_bus().await;
         assert_eq!(

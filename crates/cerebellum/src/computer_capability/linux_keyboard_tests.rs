@@ -1255,6 +1255,51 @@ fn assert_first_tap_only(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_peer_stops_typing_on_both_history_paths() {
+    for history in [true, false] {
+        let rig = KeyboardRig::start_fixture(None, true).await;
+        if history {
+            rig.bus.enable_keyboard_focus_events();
+        }
+        rig.background_focus(KeyboardFocus::Entry).await;
+        let stack = rig.desk.stack();
+        let (_, seat) = rig.live_seat().await;
+        let late = Arc::new(rig.bus.app("Late keyboard peer").await);
+        late.unregister();
+        let registering = late.clone();
+        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+            registering.register();
+        });
+        let reply = rig.type_text("ab").await;
+        assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+        assert_first_tap_only(&rig, &stack, &reply);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_refuses_an_unattributed_registry_peer() {
+    let rig = KeyboardRig::start().await;
+    let peer = rig.bus.app("Vanished keyboard peer").await;
+    let name = peer.peer().to_owned();
+    peer.close().await;
+    rig.bus.register_peer(&name);
+    assert_active_keyboard_refusal(&rig, "accessibility_tree_unavailable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_refuses_an_unreadable_singleton_toolkit() {
+    let rig = KeyboardRig::start().await;
+    rig.app
+        .effects
+        .unreadable_toolkit
+        .store(true, AtomicOrdering::SeqCst);
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_active_typing_still_confirms_a_text_change() {
     let rig = KeyboardRig::start().await;
     let effects = rig.app.effects.clone();

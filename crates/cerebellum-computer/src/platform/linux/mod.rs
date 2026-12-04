@@ -204,15 +204,16 @@ async fn process_peers(bus: &Bus, anchor: &Object, pid: u32) -> Result<Vec<Objec
                 atspi_peer_note("admit peer with matching daemon credentials", &root);
                 peers.push(root);
             }
-            Err(error) if bus.unix_pid(&root).await == Ok(pid) => {
-                #[cfg(feature = "desk-probe")]
-                atspi_peer_note(
-                    "refuse same-process peer without full daemon credentials",
-                    &root,
-                );
-                return Err(error);
+            Err(_) => {
+                // A Unix PID alone can rule out a peer, but cannot admit it.
+                // Without either reading there is no proof it is unrelated.
+                if !matches!(bus.unix_pid(&root).await, Ok(other) if other != 0 && other != pid) {
+                    #[cfg(feature = "desk-probe")]
+                    atspi_peer_note("refuse peer without proof it is unrelated", &root);
+                    return Err(Error::Unreadable);
+                }
             }
-            _ => (),
+            Ok(_) => (),
         }
     }
     Ok(peers)

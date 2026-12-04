@@ -91,9 +91,7 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "under-grab AT-SPI verification deadline",
             atspi::bounded(deadline, async {
-                if self.open.roots.len() > 1 {
-                    self.open.match_process_peers(self.pid).await?;
-                }
+                self.open.match_process_peers(self.pid).await?;
                 Ok(tree::verify_keyboard_focus(
                     self.open,
                     &self.object,
@@ -139,9 +137,7 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
             atspi::bounded(deadline, async {
-                if self.open.roots.len() > 1 {
-                    self.open.match_process_peers(self.pid).await?;
-                }
+                self.open.match_process_peers(self.pid).await?;
                 Ok(history.read(&self.object, reply_deadline).await)
             })
         )
@@ -408,15 +404,11 @@ impl Source {
             open.select_peer(&window.peer)?;
             Some(window)
         };
-        let toolkit = atspi::bounded(
+        let qt = atspi::bounded(
             Instant::now() + QUERY_LIMIT,
             open.live.bus.toolkit_name(&open.root),
-        );
-        let qt = if window.is_some() {
-            toolkit.map_err(|_| FOCUS_UNREADABLE)? == "Qt"
-        } else {
-            toolkit.is_ok_and(|name| name == "Qt")
-        };
+        )
+        .map_err(|_| FOCUS_UNREADABLE)? == "Qt";
         Ok(KeyboardFocus {
             open,
             grant: grant.clone(),

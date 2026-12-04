@@ -47,6 +47,9 @@ tests=(
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
     native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus
+    native_x11_late_peer_stops_typing_on_both_history_paths
+    native_x11_keyboard_refuses_an_unattributed_registry_peer
+    native_x11_keyboard_refuses_an_unreadable_singleton_toolkit
     native_x11_active_typing_still_confirms_a_text_change
     native_x11_active_typing_accepts_unset_atspi_window_active
     native_x11_refuses_extents_in_sibling_toplevel

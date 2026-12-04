@@ -406,6 +406,7 @@ pub struct Effects {
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
     pub empty_root: AtomicBool,
+    pub unreadable_toolkit: AtomicBool,
     pub file_chooser: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -447,11 +448,14 @@ struct Application(Arc<Effects>);
 #[zbus::interface(name = "org.a11y.atspi.Application")]
 impl Application {
     #[zbus(property)]
-    fn toolkit_name(&self) -> &str {
-        self.0
+    fn toolkit_name(&self) -> fdo::Result<&str> {
+        if self.0.unreadable_toolkit.load(Ordering::SeqCst) {
+            return Err(fdo::Error::Failed("ToolkitName unavailable".into()));
+        }
+        Ok(self.0
             .keyboard_editor_view
             .get()
-            .map_or("gtk", |view| view.toolkit)
+            .map_or("gtk", |view| view.toolkit))
     }
 }
 
@@ -582,11 +586,22 @@ impl TestAtspiApp {
         event.emit(&self.connection).await.unwrap();
     }
 
-    pub async fn close(self) {
+    pub fn register(&self) {
+        self.registry
+            .lock()
+            .unwrap()
+            .push((self.own.clone(), path(ROOT)));
+    }
+
+    pub fn unregister(&self) {
         self.registry
             .lock()
             .unwrap()
             .retain(|(peer, _)| peer != &self.own);
+    }
+
+    pub async fn close(self) {
+        self.unregister();
         self.connection.close().await.unwrap();
     }
 }
