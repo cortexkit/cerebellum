@@ -1431,32 +1431,43 @@ mod linux {
         .await
     }
 
-    enum DolphinNode {
-        Branch(Vec<Option<Object>>),
-        FileCell(Object),
+    // Menus can occupy hundreds of shallow nodes ahead of the central file view.
+    const DOLPHIN_VIEW_NODE_LIMIT: usize = 2048;
+    const DOLPHIN_VIEW_DEPTH_LIMIT: usize = 16;
+
+    fn dolphin_view_role(role: &str) -> bool {
+        matches!(
+            role,
+            "table" | "tree table" | "list" | "tree" | "layered pane"
+        )
     }
 
     async fn find_dolphin_file_cell(
         frame: Object,
-        mut inspect: impl AsyncFnMut(&Object) -> Result<DolphinNode>,
+        filename: &str,
+        mut inspect: impl AsyncFnMut(&Object) -> Result<(String, Vec<Option<Object>>)>,
+        mut describe: impl AsyncFnMut(&Object) -> Option<(String, String)>,
     ) -> Result<Option<(Object, Object)>> {
         let mut seen = HashSet::from([frame.clone()]);
-        let mut queue = VecDeque::from([frame]);
+        let mut queue = VecDeque::from([(frame, 0)]);
         // Check the window's shallow branches before descending through toolbars and menus.
-        while let Some(node) = queue.pop_front() {
-            match inspect(&node).await? {
-                DolphinNode::FileCell(cell) if cell.peer == node.peer => {
+        while let Some((node, depth)) = queue.pop_front() {
+            let (role, children) = inspect(&node).await?;
+            if dolphin_view_role(&role) {
+                if let Some(cell) =
+                    dolphin_named_cell(&node, &children, filename, &mut describe).await
+                {
                     return Ok(Some((cell, node)));
                 }
-                DolphinNode::FileCell(_) => (),
-                DolphinNode::Branch(children) => {
-                    for child in children.into_iter().flatten() {
-                        if seen.len() == 256 {
-                            break;
-                        }
-                        if child.peer == node.peer && seen.insert(child.clone()) {
-                            queue.push_back(child);
-                        }
+            }
+            // A view-like role can also be a wrapper or an unrelated sidebar.
+            if depth < DOLPHIN_VIEW_DEPTH_LIMIT {
+                for child in children.into_iter().flatten() {
+                    if seen.len() == DOLPHIN_VIEW_NODE_LIMIT {
+                        break;
+                    }
+                    if child.peer == node.peer && seen.insert(child.clone()) {
+                        queue.push_back((child, depth + 1));
                     }
                 }
             }
@@ -1465,19 +1476,19 @@ mod linux {
     }
 
     async fn dolphin_named_cell(
-        table: &Object,
-        children: Vec<Option<Object>>,
+        view: &Object,
+        children: &[Option<Object>],
         filename: &str,
         mut describe: impl AsyncFnMut(&Object) -> Option<(String, String)>,
     ) -> Option<Object> {
         let mut matched = None;
         // A one-file folder can still expose headers or metadata cells.
         for child in children
-            .into_iter()
+            .iter()
             .flatten()
-            .filter(|child| child.peer == table.peer)
+            .filter(|child| child.peer == view.peer)
         {
-            if describe(&child)
+            if describe(child)
                 .await
                 .is_some_and(|(role, name)| role == "cell" && name == filename)
                 && matched.replace(child).is_some()
@@ -1485,7 +1496,7 @@ mod linux {
                 return None;
             }
         }
-        matched
+        matched.cloned()
     }
 
     async fn dolphin_file_cell(
@@ -1493,41 +1504,34 @@ mod linux {
         frame: Object,
         filename: &str,
     ) -> Result<Option<(Object, Object)>> {
-        find_dolphin_file_cell(frame, async |node| {
-            let (role, children) = tokio::try_join!(bus.role(node), bus.children(node))
-                .map_err(|error| format!("Dolphin's AT-SPI view was unreadable: {error:?}"))?;
-            if role.1 == "table" {
-                let cell = dolphin_named_cell(node, children, filename, async |child| {
-                    let (role, name) = tokio::join!(bus.role(child), bus.name(child));
-                    Some((role.ok()?.1, name.ok()?))
-                })
-                .await;
-                if let Some(cell) = cell {
-                    return Ok(DolphinNode::FileCell(cell));
-                }
-                return Ok(DolphinNode::Branch(Vec::new()));
-            }
-            Ok(DolphinNode::Branch(children))
-        })
+        find_dolphin_file_cell(
+            frame,
+            filename,
+            async |node| {
+                let (role, children) = tokio::try_join!(bus.role(node), bus.children(node))
+                    .map_err(|error| format!("Dolphin's AT-SPI view was unreadable: {error:?}"))?;
+                Ok((role.1, children))
+            },
+            async |child| {
+                let (role, name) = tokio::join!(bus.role(child), bus.name(child));
+                Some((role.ok()?.1, name.ok()?))
+            },
+        )
         .await
     }
 
     const DOLPHIN_INVENTORY_CHILD_LIMIT: usize = 20;
 
-    async fn log_dolphin_tables(
+    async fn log_dolphin_views(
         run: &mut Run,
         bus: &Bus,
         frame: Object,
         filename: &str,
     ) -> Result<()> {
-        const NODE_LIMIT: usize = 256;
-        const DEPTH_LIMIT: usize = 8;
-        const ATSPI_ROLE_TABLE: u32 = 55;
-
         run.detail(format_args!(
-            "Qt (dolphin) AT-SPI inventory of owned frame: depth limit={DEPTH_LIMIT} node limit={NODE_LIMIT} table/cell child detail limit={DOLPHIN_INVENTORY_CHILD_LIMIT}"
+            "Qt (dolphin) AT-SPI inventory of owned frame: depth limit={DOLPHIN_VIEW_DEPTH_LIMIT} node limit={DOLPHIN_VIEW_NODE_LIMIT} view child detail limit={DOLPHIN_INVENTORY_CHILD_LIMIT}"
         ))?;
-        let mut table_count = 0;
+        let mut view_count = 0;
         let mut node_count = 0;
         let mut queue = VecDeque::from([(frame.clone(), 0, None)]);
         let mut seen = HashSet::from([frame]);
@@ -1539,21 +1543,20 @@ mod linux {
             run.detail(format_args!(
                 "Qt (dolphin) AT-SPI node[{index}]: parent={parent:?} depth={depth} role={role:?} child_count={child_count:?}"
             ))?;
-            if role
-                .as_ref()
-                .is_ok_and(|(id, name)| *id == ATSPI_ROLE_TABLE || name == "table")
-            {
-                let table = table_count;
-                table_count += 1;
+            if role.as_ref().is_ok_and(|(_, name)| dolphin_view_role(name)) {
+                let view_index = view_count;
+                view_count += 1;
                 run.detail(format_args!(
-                    "Qt (dolphin) AT-SPI table[{table}] at node[{index}]: role={role:?} child_count={child_count:?}"
+                    "Qt (dolphin) AT-SPI candidate view[{view_index}] at node[{index}]: role={role:?} child_count={child_count:?}"
                 ))?;
-                if let Ok(children) = children {
-                    log_dolphin_table_children(run, bus, &node, table, filename, children).await?;
+                if let Ok(children) = &children {
+                    log_dolphin_view_children(run, bus, &node, view_index, filename, children)
+                        .await?;
                 }
-            } else if depth < DEPTH_LIMIT {
+            }
+            if depth < DOLPHIN_VIEW_DEPTH_LIMIT {
                 for child in children.unwrap_or_default().into_iter().flatten() {
-                    if seen.len() == NODE_LIMIT {
+                    if seen.len() == DOLPHIN_VIEW_NODE_LIMIT {
                         break;
                     }
                     if child.peer == node.peer && seen.insert(child.clone()) {
@@ -1563,35 +1566,35 @@ mod linux {
             }
         }
         run.detail(format_args!(
-            "Qt (dolphin) AT-SPI inventory: found {table_count} tables in {node_count} nodes under the owned frame"
+            "Qt (dolphin) AT-SPI inventory: found {view_count} candidate views in {node_count} nodes under the owned frame"
         ))?;
         Ok(())
     }
 
-    async fn log_dolphin_table_children(
+    async fn log_dolphin_view_children(
         run: &mut Run,
         bus: &Bus,
-        table: &Object,
-        table_index: usize,
+        view: &Object,
+        view_index: usize,
         filename: &str,
-        children: Vec<Option<Object>>,
+        children: &[Option<Object>],
     ) -> Result<()> {
         for (index, child) in children
-            .into_iter()
+            .iter()
             .enumerate()
             .take(DOLPHIN_INVENTORY_CHILD_LIMIT)
         {
-            let Some(child) = child.filter(|child| child.peer == table.peer) else {
+            let Some(child) = child.as_ref().filter(|child| child.peer == view.peer) else {
                 continue;
             };
             let (role, name, children) =
-                tokio::join!(bus.role(&child), bus.name(&child), bus.children(&child));
+                tokio::join!(bus.role(child), bus.name(child), bus.children(child));
             let name_bytes = name.as_ref().map(String::len);
             let name_equals = name.as_deref().map(|name| name == filename);
             let name_contains = name.as_deref().map(|name| name.contains(filename));
             let child_count = children.as_ref().map(Vec::len);
             run.detail(format_args!(
-                "Qt (dolphin) AT-SPI table[{table_index}] child[{index}]: role={role:?} name_bytes={name_bytes:?} name_equals={name_equals:?} name_contains={name_contains:?} child_count={child_count:?}"
+                "Qt (dolphin) AT-SPI view[{view_index}] child[{index}]: role={role:?} name_bytes={name_bytes:?} name_equals={name_equals:?} name_contains={name_contains:?} child_count={child_count:?}"
             ))?;
             for (subindex, subchild) in children
                 .unwrap_or_default()
@@ -1606,7 +1609,7 @@ mod linux {
                 let name_bytes = name.as_ref().map(String::len);
                 let name_equals = name.as_deref().map(|name| name == filename);
                 run.detail(format_args!(
-                    "Qt (dolphin) AT-SPI table[{table_index}] child[{index}][{subindex}]: name_bytes={name_bytes:?} name_equals={name_equals:?}"
+                    "Qt (dolphin) AT-SPI view[{view_index}] child[{index}][{subindex}]: name_bytes={name_bytes:?} name_equals={name_equals:?}"
                 ))?;
             }
         }
@@ -1705,13 +1708,13 @@ mod linux {
                 let frame = owned_dolphin_frame(&bus, x, target).await?;
                 let cell = match frame {
                     Some(frame) => {
-                        waiting_for = "a table with a unique cell named for the scratch file";
+                        waiting_for = "a file view with a unique cell named for the scratch file";
                         dolphin_file_cell(&bus, frame, filename).await?
                     }
                     None => None,
                 };
                 if let Some((cell, view)) = cell {
-                    waiting_for = "a safe blank point below the scratch file cell inside its table";
+                    waiting_for = "a safe blank point below the scratch file cell inside its view";
                     let view = observed(bus.screen_extents(&view).await)?;
                     let bounds = observed(bus.screen_extents(&cell).await)?;
                     if let Some(point) = dolphin_blank_point(view, bounds) {
@@ -1727,10 +1730,10 @@ mod linux {
             let inventory = tokio::time::timeout(TIMEOUT, async {
                 let bus = observed(Bus::connect(a11y).await)?;
                 if let Some(frame) = owned_dolphin_frame(&bus, x, target).await? {
-                    log_dolphin_tables(run, &bus, frame, filename).await?;
+                    log_dolphin_views(run, &bus, frame, filename).await?;
                 } else {
                     run.detail(format_args!(
-                        "Qt (dolphin) AT-SPI table inventory: no owned frame"
+                        "Qt (dolphin) AT-SPI view inventory: no owned frame"
                     ))?;
                 }
                 Ok::<_, Box<dyn std::error::Error>>(())
@@ -1739,10 +1742,10 @@ mod linux {
             match inventory {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => run.detail(format_args!(
-                    "Qt (dolphin) AT-SPI table inventory failed: {error}"
+                    "Qt (dolphin) AT-SPI view inventory failed: {error}"
                 ))?,
                 Err(_) => run.detail(format_args!(
-                    "Qt (dolphin) AT-SPI table inventory timed out; entries may be incomplete"
+                    "Qt (dolphin) AT-SPI view inventory timed out; entries may be incomplete"
                 ))?,
             }
         }
@@ -1821,7 +1824,7 @@ mod linux {
         // change from the Home key proves that the file list got keyboard input.
         let selected = dolphin_selection(&bus, &cell, true).await?;
         run.detail(format_args!(
-            "Qt (dolphin) file list setup: table/cell; scratch cell state after blank click={cleared:#x}; after Home={selected:#x} (focused, selected, not editable)"
+            "Qt (dolphin) file list setup: view/cell; scratch cell state after blank click={cleared:#x}; after Home={selected:#x} (focused, selected, not editable)"
         ))?;
         Ok(())
     }
@@ -2498,27 +2501,86 @@ mod linux {
             let view = object("/file_view");
             let cell = object("/scratch_file");
             let mut visits = Vec::new();
-            let matched = find_dolphin_file_cell(frame, async |node| {
-                visits.push(node.path.clone());
-                Ok(match node.path.as_str() {
-                    "/frame" => DolphinNode::Branch(vec![
-                        Some(Object {
-                            peer: ":1.6".into(),
-                            path: "/foreign".into(),
-                        }),
-                        Some(view.clone()),
-                        Some(object("/toolbar")),
-                    ]),
-                    "/file_view" => DolphinNode::FileCell(cell.clone()),
-                    "/toolbar" => DolphinNode::Branch(vec![Some(object("/toolbar/menu"))]),
-                    "/toolbar/menu" => DolphinNode::Branch(Vec::new()),
-                    _ => panic!("visited a foreign peer"),
-                })
-            })
+            let matched = find_dolphin_file_cell(
+                frame,
+                "scratch",
+                async |node| {
+                    visits.push(node.path.clone());
+                    let (role, children) = match node.path.as_str() {
+                        "/frame" => (
+                            "frame",
+                            vec![
+                                Some(Object {
+                                    peer: ":1.6".into(),
+                                    path: "/foreign".into(),
+                                }),
+                                Some(view.clone()),
+                                Some(object("/toolbar")),
+                            ],
+                        ),
+                        "/file_view" => ("table", vec![Some(cell.clone())]),
+                        "/toolbar" => ("tool bar", vec![Some(object("/toolbar/menu"))]),
+                        "/toolbar/menu" => ("menu", Vec::new()),
+                        _ => panic!("visited a foreign peer"),
+                    };
+                    Ok((role.into(), children))
+                },
+                async |child| {
+                    assert_eq!(child, &cell);
+                    Some(("cell".into(), "scratch".into()))
+                },
+            )
             .await
             .unwrap();
             assert_eq!(matched, Some((cell, view)));
             assert_eq!(visits, ["/frame", "/file_view"]);
+        }
+
+        #[tokio::test]
+        async fn dolphin_setup_finds_exact_cells_in_views_beyond_the_old_node_cap() {
+            let object = |path: &str| Object {
+                peer: ":1.5".into(),
+                path: path.into(),
+            };
+            let filename = "scratch-dolphin-item";
+            let view = object("/file_view");
+            let cell = object("/scratch_file");
+            for view_role in ["table", "tree table", "list", "tree", "layered pane"] {
+                let matched = find_dolphin_file_cell(
+                    object("/frame"),
+                    filename,
+                    async |node| {
+                        let (role, children) = match node.path.as_str() {
+                            "/frame" => (
+                                "frame",
+                                ["/places", "/menus", "/layers"]
+                                    .map(|path| Some(object(path)))
+                                    .to_vec(),
+                            ),
+                            "/places" => ("list", vec![Some(object("/similar_name"))]),
+                            "/menus" => (
+                                "menu bar",
+                                (0..256)
+                                    .map(|i| Some(object(&format!("/menu_{i}"))))
+                                    .collect(),
+                            ),
+                            "/layers" => ("layered pane", vec![Some(object("/container"))]),
+                            "/container" => ("filler", vec![Some(view.clone())]),
+                            "/file_view" => (view_role, vec![Some(cell.clone())]),
+                            _ => ("menu item", Vec::new()),
+                        };
+                        Ok((role.into(), children))
+                    },
+                    async |child| match child.path.as_str() {
+                        "/similar_name" => Some(("cell".into(), format!("{filename}.bak"))),
+                        "/scratch_file" => Some(("cell".into(), filename.into())),
+                        _ => None,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(matched, Some((cell.clone(), view.clone())), "{view_role}");
+            }
         }
 
         #[tokio::test]
@@ -2540,7 +2602,7 @@ mod linux {
                     path: "/foreign".into(),
                 }),
             ];
-            let matched = dolphin_named_cell(&table, children, filename, async |child| {
+            let matched = dolphin_named_cell(&table, &children, filename, async |child| {
                 let (role, name) = match child.path.as_str() {
                     "/header" => ("column header", filename),
                     "/size" => ("cell", "0 B"),
@@ -2561,7 +2623,7 @@ mod linux {
             };
             let filename = "scratch-dolphin-item";
             let cells = vec![Some(object("/first")), Some(object("/second"))];
-            let matched = dolphin_named_cell(&object("/table"), cells, filename, async |_| {
+            let matched = dolphin_named_cell(&object("/table"), &cells, filename, async |_| {
                 Some(("cell".into(), filename.into()))
             })
             .await;
