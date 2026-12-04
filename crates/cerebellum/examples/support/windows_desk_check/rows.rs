@@ -9,7 +9,10 @@ use crate::readback::{
     EDGE_FOCUS_MARKER,
 };
 use cerebellum_computer::platform::ProcessGrant;
-use cerebellum_windows::{desktop_window_numbers, desktop_z_order, window_state_facts};
+use cerebellum_windows::{
+    desktop_window_numbers, desktop_z_order, retain_process_handle_for_image, window_state_facts,
+    ProcessStartTime,
+};
 use std::{
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
@@ -28,24 +31,19 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
         // applications on the desktop.
         return Ok(());
     }
-    for (app, program, args) in [
-        (
-            "Character Map",
-            system_program("System32/charmap.exe")?,
-            Vec::new(),
-        ),
-        (
-            "Explorer",
-            system_program("explorer.exe")?,
-            vec![format!("/separate,{}", run.scratch.display())],
-        ),
-        (
-            "Settings (UWP)",
-            system_program("ImmersiveControlPanel/SystemSettings.exe")?,
-            Vec::new(),
-        ),
-    ] {
-        app_state(run, &probe, app, &program, &args).await?;
+    app_state(
+        run,
+        &probe,
+        CLASSIC,
+        &system_program("System32/charmap.exe")?,
+        &[],
+    )
+    .await?;
+    explorer_shell_refusal(run)?;
+    for row in ["A", "S"] {
+        run.line(format_args!(
+            "{row} SKIP commit={COMMIT} app=Settings (UWP) spawned launcher hands off and exits; L.e is the package-open check and currently verifies refusal, not positive UWP activation"
+        ))?;
     }
     edge(run, &probe).await?;
     match fixture_rows(run, &probe).await {
@@ -228,13 +226,23 @@ fn record_identity(run: &mut Run, app: &'static str, pid: u32) -> Result<Option<
     let evidence = run.trace.observe(app, || {
         identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND)
     });
+    record_identity_result(run, app, pid, evidence)
+}
+
+fn record_identity_result(
+    run: &mut Run,
+    app: &'static str,
+    pid: u32,
+    evidence: std::result::Result<identity::LiveIdentity, identity::IdentityError>,
+) -> Result<Option<ProcessGrant>> {
     let classified = evidence.as_ref().is_ok_and(|live| {
         live.session_writable
             || matches!(
                 live.principal,
                 identity::Principal::Signed { .. } | identity::Principal::Packaged { .. }
             )
-    }) || matches!(evidence, Err(identity::IdentityError::SessionWritable));
+    }) || (app != "Edge"
+        && matches!(evidence, Err(identity::IdentityError::SessionWritable)));
     run.row(
         "A",
         app,
@@ -245,6 +253,100 @@ fn record_identity(run: &mut Run, app: &'static str, pid: u32) -> Result<Option<
     )?;
     run.trace_lines()?;
     Ok(evidence.ok().map(|live| live.grant(pid)))
+}
+
+fn explorer_shell_refusal(run: &mut Run) -> Result<()> {
+    const APP: &str = "Explorer shell refusal (negative)";
+    let program = system_program("explorer.exe")?;
+    let result =
+        Process::spawn(Command::new(program).arg(format!("/separate,{}", run.scratch.display())));
+    match result {
+        Ok(child) => {
+            let pid = child.pid();
+            let evidence = run.trace.observe(APP, || {
+                identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND)
+            });
+            run.row("A", APP, matches!(evidence, Err(identity::IdentityError::Shell)),
+                format_args!("expected Err(Shell) from owned shell image pid={pid}; live_identity={evidence:?}"))?;
+            run.trace_lines()?;
+        }
+        Err(error) => run.row(
+            "A",
+            APP,
+            false,
+            format_args!("could not start owned shell instance: {error}"),
+        )?,
+    }
+    run.line(format_args!(
+        "S SKIP commit={COMMIT} app={APP} no served state read in the shell-refusal check"
+    ))?;
+    Ok(())
+}
+
+fn owned_generation(child: &mut Process) -> Option<u64> {
+    if child.wait_for(Duration::ZERO).ok()?.is_some() {
+        return None;
+    }
+    let handle = retain_process_handle_for_image(child.pid()).ok()?;
+    match handle.creation_time() {
+        ProcessStartTime::Started(generation)
+            if handle.wait_for_exit_signal(0).ok() == Some(false)
+                && matches!(child.wait_for(Duration::ZERO), Ok(None)) =>
+        {
+            Some(generation)
+        }
+        _ => None,
+    }
+}
+
+async fn edge_identity(run: &mut Run, child: &mut Process) -> Result<Option<ProcessGrant>> {
+    use identity::IdentityError;
+
+    let pid = child.pid();
+    let Some(generation) = owned_generation(child) else {
+        return record_identity_result(run, "Edge", pid, Err(IdentityError::ProcessChanged));
+    };
+    let (mut evidence, worker) = run.trace.observe("Edge identity attempt 1", || {
+        identity::live_identity_for_desk_probe(pid, Instant::now() + identity::IDENTITY_BOUND)
+    });
+    run.line(format_args!(
+        "  Edge identity attempt=1 pid={pid} generation={generation} result={evidence:?}"
+    ))?;
+    run.trace_lines()?;
+    if matches!(evidence, Err(IdentityError::Deadline)) {
+        let end = tokio::time::Instant::now() + identity::IDENTITY_BOUND;
+        if let Some(worker) = worker.as_ref() {
+            while !worker.is_finished() && tokio::time::Instant::now() < end {
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(20)).min(end),
+                )
+                .await;
+            }
+        }
+        if !worker.is_some_and(|worker| worker.is_finished()) {
+            run.line(format_args!(
+                "  Edge identity retry not attempted: first worker did not report exit"
+            ))?;
+        } else if owned_generation(child) != Some(generation) {
+            run.line(format_args!(
+                "  Edge identity retry not attempted: owned process or generation changed"
+            ))?;
+            evidence = Err(IdentityError::ProcessChanged);
+        } else {
+            evidence = run.trace.observe("Edge identity attempt 2", || {
+                identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND)
+            });
+            run.line(format_args!(
+                "  Edge identity attempt=2 pid={pid} generation={generation} result={evidence:?}"
+            ))?;
+        }
+    }
+    if evidence.as_ref().is_ok_and(|live| {
+        live.generation != generation || owned_generation(child) != Some(generation)
+    }) {
+        evidence = Err(IdentityError::ProcessChanged);
+    }
+    record_identity_result(run, "Edge", pid, evidence)
 }
 
 async fn owned_windows(
@@ -288,7 +390,11 @@ async fn app_state(
         windows.len(),
         child.wait_for(Duration::ZERO)
     ))?;
-    let grant = record_identity(run, app, child.pid())?;
+    let grant = if app == "Edge" {
+        edge_identity(run, &mut child).await?
+    } else {
+        record_identity(run, app, child.pid())?
+    };
     let [window] = windows.as_slice() else {
         run.row("S", app, false, format_args!("no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
         return Ok(());

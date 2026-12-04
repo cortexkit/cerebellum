@@ -99,6 +99,14 @@ fn within_deadline<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
 ) -> Result<T, IdentityError> {
+    within_deadline_tracking(deadline, work, drop)
+}
+
+fn within_deadline_tracking<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
+    track_worker: impl FnOnce(std::thread::JoinHandle<()>),
+) -> Result<T, IdentityError> {
     static OCCUPIED: AtomicBool = AtomicBool::new(false);
     struct Occupied;
     impl Drop for Occupied {
@@ -124,13 +132,14 @@ fn within_deadline<T: Send + 'static>(
     };
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     let worker = cerebellum_windows::desk_trace::carry(worker);
-    desk_step!(
+    let worker = desk_step!(
         "identity.worker.spawn",
         std::thread::Builder::new()
             .name("windows-image-identity".into())
             .spawn(worker)
     )
     .map_err(|_| IdentityError::ReadingUnavailable)?;
+    track_worker(worker);
     let timeout = remaining(deadline)?;
     let result = desk_step!(
         "identity.worker.recv_timeout",
@@ -160,13 +169,34 @@ pub(in crate::platform::windows) fn retained_identity(
 }
 
 pub fn live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
-    within_deadline(deadline, move || {
-        let limited = retain_limited(pid)?;
-        classic_owner(package::read(&limited), || {
-            read_classic_identity(&limited, pid, deadline)
-        })?
-        .ok_or(IdentityError::ReadingUnavailable)
-    })
+    within_deadline(deadline, move || read_live_identity(pid, deadline))
+}
+
+/// Return the exact worker handle so the desk probe can check that a timed-out
+/// attempt has exited before retrying. This does not start any additional work.
+#[cfg(feature = "desk-probe")]
+pub fn live_identity_for_desk_probe(
+    pid: u32,
+    deadline: Instant,
+) -> (
+    Result<LiveIdentity, IdentityError>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    let mut worker = None;
+    let result = within_deadline_tracking(
+        deadline,
+        move || read_live_identity(pid, deadline),
+        |handle| worker = Some(handle),
+    );
+    (result, worker)
+}
+
+fn read_live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
+    let limited = retain_limited(pid)?;
+    classic_owner(package::read(&limited), || {
+        read_classic_identity(&limited, pid, deadline)
+    })?
+    .ok_or(IdentityError::ReadingUnavailable)
 }
 
 fn retain_limited(pid: u32) -> Result<RetainedProcessHandle, IdentityError> {
