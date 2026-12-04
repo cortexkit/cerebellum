@@ -1414,6 +1414,23 @@ mod linux {
         Ok(Some(frame))
     }
 
+    async fn owned_dolphin_frame(
+        bus: &Bus,
+        x: &X11Observer<'_>,
+        target: &OwnedWindow,
+    ) -> Result<Option<Object>> {
+        let pid = target.generation.pid;
+        let geometry = target
+            .check_and_read(x, Instant::now() + TIMEOUT, |wire| {
+                DeskProbeWindowExtents::read(wire, target.xid, pid)
+            })
+            .await?;
+        dolphin_target_frame(bus, pid, |role, state, rect| {
+            Ok(observed(geometry.match_child(role, state, rect))?.is_some())
+        })
+        .await
+    }
+
     enum DolphinNode {
         Branch(Vec<Option<Object>>),
         FileCell(Object),
@@ -1493,6 +1510,107 @@ mod linux {
             Ok(DolphinNode::Branch(children))
         })
         .await
+    }
+
+    const DOLPHIN_INVENTORY_CHILD_LIMIT: usize = 20;
+
+    async fn log_dolphin_tables(
+        run: &mut Run,
+        bus: &Bus,
+        frame: Object,
+        filename: &str,
+    ) -> Result<()> {
+        const NODE_LIMIT: usize = 256;
+        const DEPTH_LIMIT: usize = 8;
+        const ATSPI_ROLE_TABLE: u32 = 55;
+
+        run.detail(format_args!(
+            "Qt (dolphin) AT-SPI inventory of owned frame: depth limit={DEPTH_LIMIT} node limit={NODE_LIMIT} table/cell child detail limit={DOLPHIN_INVENTORY_CHILD_LIMIT}"
+        ))?;
+        let mut table_count = 0;
+        let mut node_count = 0;
+        let mut queue = VecDeque::from([(frame.clone(), 0, None)]);
+        let mut seen = HashSet::from([frame]);
+        while let Some((node, depth, parent)) = queue.pop_front() {
+            let index = node_count;
+            node_count += 1;
+            let (role, children) = tokio::join!(bus.role(&node), bus.children(&node));
+            let child_count = children.as_ref().map(Vec::len);
+            run.detail(format_args!(
+                "Qt (dolphin) AT-SPI node[{index}]: parent={parent:?} depth={depth} role={role:?} child_count={child_count:?}"
+            ))?;
+            if role
+                .as_ref()
+                .is_ok_and(|(id, name)| *id == ATSPI_ROLE_TABLE || name == "table")
+            {
+                let table = table_count;
+                table_count += 1;
+                run.detail(format_args!(
+                    "Qt (dolphin) AT-SPI table[{table}] at node[{index}]: role={role:?} child_count={child_count:?}"
+                ))?;
+                if let Ok(children) = children {
+                    log_dolphin_table_children(run, bus, &node, table, filename, children).await?;
+                }
+            } else if depth < DEPTH_LIMIT {
+                for child in children.unwrap_or_default().into_iter().flatten() {
+                    if seen.len() == NODE_LIMIT {
+                        break;
+                    }
+                    if child.peer == node.peer && seen.insert(child.clone()) {
+                        queue.push_back((child, depth + 1, Some(index)));
+                    }
+                }
+            }
+        }
+        run.detail(format_args!(
+            "Qt (dolphin) AT-SPI inventory: found {table_count} tables in {node_count} nodes under the owned frame"
+        ))?;
+        Ok(())
+    }
+
+    async fn log_dolphin_table_children(
+        run: &mut Run,
+        bus: &Bus,
+        table: &Object,
+        table_index: usize,
+        filename: &str,
+        children: Vec<Option<Object>>,
+    ) -> Result<()> {
+        for (index, child) in children
+            .into_iter()
+            .enumerate()
+            .take(DOLPHIN_INVENTORY_CHILD_LIMIT)
+        {
+            let Some(child) = child.filter(|child| child.peer == table.peer) else {
+                continue;
+            };
+            let (role, name, children) =
+                tokio::join!(bus.role(&child), bus.name(&child), bus.children(&child));
+            let name_bytes = name.as_ref().map(String::len);
+            let name_equals = name.as_deref().map(|name| name == filename);
+            let name_contains = name.as_deref().map(|name| name.contains(filename));
+            let child_count = children.as_ref().map(Vec::len);
+            run.detail(format_args!(
+                "Qt (dolphin) AT-SPI table[{table_index}] child[{index}]: role={role:?} name_bytes={name_bytes:?} name_equals={name_equals:?} name_contains={name_contains:?} child_count={child_count:?}"
+            ))?;
+            for (subindex, subchild) in children
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .take(DOLPHIN_INVENTORY_CHILD_LIMIT)
+            {
+                let Some(subchild) = subchild.filter(|subchild| subchild.peer == child.peer) else {
+                    continue;
+                };
+                let name = bus.name(&subchild).await;
+                let name_bytes = name.as_ref().map(String::len);
+                let name_equals = name.as_deref().map(|name| name == filename);
+                run.detail(format_args!(
+                    "Qt (dolphin) AT-SPI table[{table_index}] child[{index}][{subindex}]: name_bytes={name_bytes:?} name_equals={name_equals:?}"
+                ))?;
+            }
+        }
+        Ok(())
     }
 
     fn dolphin_blank_point(view: ScreenRect, cell: ScreenRect) -> Option<(i16, i16)> {
@@ -1584,16 +1702,7 @@ mod linux {
         let lookup = tokio::time::timeout(TIMEOUT, async {
             let bus = observed(Bus::connect(a11y).await)?;
             loop {
-                let pid = target.generation.pid;
-                let geometry = target
-                    .check_and_read(x, Instant::now() + TIMEOUT, |wire| {
-                        DeskProbeWindowExtents::read(wire, target.xid, pid)
-                    })
-                    .await?;
-                let frame = dolphin_target_frame(&bus, pid, |role, state, rect| {
-                    Ok(observed(geometry.match_child(role, state, rect))?.is_some())
-                })
-                .await?;
+                let frame = owned_dolphin_frame(&bus, x, target).await?;
                 let cell = match frame {
                     Some(frame) => {
                         waiting_for = "a table with a unique cell named for the scratch file";
@@ -1613,6 +1722,30 @@ mod linux {
             }
         })
         .await;
+        if !matches!(&lookup, Ok(Ok(_))) {
+            // Inventory after the lookup, so the extra reads do not delay finding the cell.
+            let inventory = tokio::time::timeout(TIMEOUT, async {
+                let bus = observed(Bus::connect(a11y).await)?;
+                if let Some(frame) = owned_dolphin_frame(&bus, x, target).await? {
+                    log_dolphin_tables(run, &bus, frame, filename).await?;
+                } else {
+                    run.detail(format_args!(
+                        "Qt (dolphin) AT-SPI table inventory: no owned frame"
+                    ))?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await;
+            match inventory {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => run.detail(format_args!(
+                    "Qt (dolphin) AT-SPI table inventory failed: {error}"
+                ))?,
+                Err(_) => run.detail(format_args!(
+                    "Qt (dolphin) AT-SPI table inventory timed out; entries may be incomplete"
+                ))?,
+            }
+        }
         let (bus, cell, point) =
             lookup.map_err(|_| format!("Dolphin did not expose {waiting_for}"))??;
 
@@ -1750,6 +1883,9 @@ mod linux {
                     let (document, directory) = if let Some(filename) = &list_file {
                         let directory = run.scratch.join(&title);
                         fs::DirBuilder::new().mode(0o700).create(&directory)?;
+                        run.detail(format_args!(
+                            "Qt (dolphin) opening scratch folder {directory:?}; expected file name {filename:?}"
+                        ))?;
                         (directory.join(filename), Some(directory))
                     } else {
                         (run.scratch.join(format!("{title}.txt")), None)
