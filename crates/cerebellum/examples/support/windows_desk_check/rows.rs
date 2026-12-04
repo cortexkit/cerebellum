@@ -397,6 +397,22 @@ fn element_id<'a>(reply: &'a Value, needle: &str) -> Option<&'a str> {
     ids.next().is_none().then_some(first)
 }
 
+fn fixture_root_element_ids(reply: &Value) -> Result<(&str, &str)> {
+    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
+    if outcome != "completed" {
+        let reason = reply["detail"]["reason"].as_str().unwrap_or("unreported");
+        return Err(format!(
+            "fixture S.two read_state did not complete: outcome={outcome} reason={reason}"
+        )
+        .into());
+    }
+    let a =
+        element_id(reply, fixture::FIRST).ok_or("fixture window A was not identified in state")?;
+    let b =
+        element_id(reply, fixture::SECOND).ok_or("fixture window B was not identified in state")?;
+    Ok((a, b))
+}
+
 fn registered_package_target(prefix: &str) -> Option<String> {
     let packages = cerebellum_windows::registered_packages().ok()?;
     let mut families = packages
@@ -447,10 +463,7 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
             false,
         )
         .await?;
-    let az =
-        element_id(&read, fixture::FIRST).ok_or("fixture window A was not identified in state")?;
-    let bz =
-        element_id(&read, fixture::SECOND).ok_or("fixture window B was not identified in state")?;
+    let (az, bz) = fixture_root_element_ids(&read)?;
     let (observed_a, observed_b) = (
         probe.calls.windows_element_window(az),
         probe.calls.windows_element_window(bz),
@@ -858,4 +871,29 @@ async fn withheld(run: &mut Run, probe: &Probe) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_desk_fixture_reports_state_refusal_before_parsing_windows() {
+        let refusal = json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "app_identity_unreadable"},
+        });
+        assert_eq!(
+            fixture_root_element_ids(&refusal).unwrap_err().to_string(),
+            "fixture S.two read_state did not complete: outcome=consent_unavailable reason=app_identity_unreadable"
+        );
+
+        let completed = json!({"outcome": "completed", "state_text": ""});
+        assert_eq!(
+            fixture_root_element_ids(&completed)
+                .unwrap_err()
+                .to_string(),
+            "fixture window A was not identified in state"
+        );
+    }
 }

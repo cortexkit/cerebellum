@@ -176,14 +176,23 @@ fn inspect_namespace_with(
 ) -> Option<bool> {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
-        if probe.saw_grant(crate::desk_step!(
+        let access = crate::desk_step!(
             "namespace.ancestor_access_check",
             namespace_access_check(
                 token,
                 directory,
                 namespace_directory_mask(index, ancestors.len(), executable),
             )
-        )) {
+        );
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if access.is_err() {
+            crate::desk_note!(
+                "namespace.ancestor_access_check",
+                "unreadable ancestor index={index} ancestor_count={} executable={executable}",
+                ancestors.len()
+            );
+        }
+        if probe.saw_grant(access) {
             return Some(true);
         }
     }
@@ -400,14 +409,18 @@ fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Re
             if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
                 return Err(io::Error::last_os_error());
             }
+            if ace.is_null() {
+                crate::desk_note!("namespace.dacl_ace", "missing ACE at index={index}");
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let ace_type = u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType });
             // AccessCheck's ordinary file mapping is not a proof for callback,
             // object-specific or otherwise unsupported ACE types.
-            if ace.is_null()
-                || !matches!(
-                    u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }),
-                    ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
-                )
-            {
+            if !matches!(ace_type, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
+                crate::desk_note!(
+                    "namespace.dacl_ace",
+                    "unsupported ACE at index={index} ace_type={ace_type:#04x}"
+                );
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
