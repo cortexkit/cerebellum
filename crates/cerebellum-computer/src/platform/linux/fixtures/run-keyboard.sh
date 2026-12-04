@@ -77,6 +77,7 @@ tests=(
     native_x11_grab_panic_disconnects_and_releases_the_server
     native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects
     native_x11_stalled_read_restores_only_if_ungrab_is_confirmed
+    native_x11_fatal_observer_read_after_ungrab_is_observation_only
     native_x11_cancel_after_down_still_releases_on_the_retained_wire
     native_x11_cutoff_after_down_still_releases_on_the_retained_wire
     native_x11_does_not_grab_when_next_tap_cannot_fit

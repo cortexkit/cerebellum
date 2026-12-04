@@ -804,7 +804,7 @@ pub fn run(
         if cutoff.input_held() {
             attempt.hooks.forgo_restore();
             output.restore = RestoreStatus::Failed {
-                left_in_front: Some(target.grant.pid),
+                left_in_front: None,
             };
         } else {
             let restore = attempt.hooks.decide_restore();
@@ -973,24 +973,33 @@ impl Restore {
             )
         };
         let failed = || {
-            let recovered;
-            let observation = if x.is_disconnected() {
-                recovered = x.reopen_proven().ok();
-                recovered.as_ref()
-            } else {
-                Some(x)
+            let front_pid = |wire: &x11::Connection| {
+                wire.active_window()
+                    .ok()
+                    .flatten()
+                    .and_then(|id| wire.owner_pid(id).ok().flatten())
             };
+            let mut observed = (!x.is_disconnected()).then(|| front_pid(x)).flatten();
+            if x.is_disconnected() {
+                // This new wire is only evidence of what is now in front.
+                observed = x.reopen_proven().ok().as_ref().and_then(front_pid);
+            }
             (
                 RestoreStatus::Failed {
-                    left_in_front: observation.and_then(|wire| {
-                        wire.active_window()
-                            .ok()
-                            .flatten()
-                            .and_then(|id| wire.owner_pid(id).ok().flatten())
-                    }),
+                    left_in_front: observed,
                 },
                 false,
                 x.is_disconnected(),
+            )
+        };
+        let unreadable = || {
+            if x.is_disconnected() {
+                return failed();
+            }
+            (
+                RestoreStatus::SkippedPerson { now_front: None },
+                false,
+                true,
             )
         };
         // A fresh wire can identify what was left in front, but cannot replay
@@ -1010,11 +1019,7 @@ impl Restore {
                 if !confirmed && Instant::now() >= self.settle_end {
                     return failed();
                 }
-                return (
-                    RestoreStatus::SkippedPerson { now_front: None },
-                    false,
-                    true,
-                );
+                return unreadable();
             };
             if person || (now != Some(target) && (confirmed || now != old)) {
                 return skipped(now, person);
@@ -1040,13 +1045,7 @@ impl Restore {
         }
         match state() {
             Ok((now, person)) if person || now != Some(target) => return skipped(now, person),
-            Err(_) => {
-                return (
-                    RestoreStatus::SkippedPerson { now_front: None },
-                    false,
-                    true,
-                )
-            }
+            Err(_) => return unreadable(),
             _ => {}
         }
         #[cfg(feature = "desk-probe")]
@@ -1073,11 +1072,7 @@ impl Restore {
         let mut restacked = false;
         while Instant::now() < end {
             let Ok((now, person)) = state() else {
-                return (
-                    RestoreStatus::SkippedPerson { now_front: None },
-                    false,
-                    true,
-                );
+                return unreadable();
             };
             if person || (now != old && now != Some(target)) {
                 return skipped(now, person);
@@ -1100,13 +1095,7 @@ impl Restore {
                 if !restacked {
                     match state() {
                         Ok((now, person)) if person || now != old => return skipped(now, person),
-                        Err(_) => {
-                            return (
-                                RestoreStatus::SkippedPerson { now_front: None },
-                                false,
-                                true,
-                            )
-                        }
+                        Err(_) => return unreadable(),
                         _ => {}
                     }
                     if !permit() || x.request_restack(target, self.above_id).is_err() {

@@ -231,7 +231,13 @@ impl Drop for GrabScope<'_> {
     }
 }
 
-struct BoundedStream(DefaultStream, AtomicUsize);
+struct BoundedStream(DefaultStream, AtomicUsize, AtomicBool);
+
+impl From<DefaultStream> for BoundedStream {
+    fn from(stream: DefaultStream) -> Self {
+        Self(stream, AtomicUsize::new(0), AtomicBool::new(false))
+    }
+}
 
 #[derive(Debug)]
 struct ReadReplyTimeout;
@@ -276,7 +282,7 @@ impl BoundedStream {
     fn check_write_deadline(&self) -> io::Result<()> {
         match finish_write_deadline() {
             Some(end) => check_deadline_at(Some(end))
-                .inspect_err(|error| self.shut_down_on_grab_io_failure(error)),
+                .inspect_err(|error| self.shut_down_on_io_failure(error)),
             None => check_deadline(),
         }
     }
@@ -335,19 +341,18 @@ impl BoundedStream {
     }
 
     fn shut_down(&self) {
+        self.2.store(true, Ordering::Release);
         // SAFETY: this stream owns the live descriptor.
         unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
     }
 
-    fn shut_down_on_grab_io_failure(&self, error: &io::Error) {
-        if self.1.load(Ordering::Acquire) & KEYBOARD_GRAB != 0
-            && !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )
-        {
-            // Some callers report an unreadable sample without its wire
-            // error. The socket must still release an armed keyboard grab.
+    fn shut_down_on_io_failure(&self, error: &io::Error) {
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            // Callers can report a failed read without its wire error. Retire a
+            // broken stream here so restore never relies on its lost history.
             self.shut_down();
         }
     }
@@ -361,7 +366,7 @@ impl Stream for BoundedStream {
             if error.kind() == io::ErrorKind::TimedOut && !mode.writable() {
                 return read_reply_timeout();
             }
-            self.shut_down_on_grab_io_failure(&error);
+            self.shut_down_on_io_failure(&error);
             error
         })
     }
@@ -371,16 +376,20 @@ impl Stream for BoundedStream {
         // nonblocking reader stops with WouldBlock. A blocking caller will
         // still get TimedOut from poll when it waits for an unread reply.
         check_deadline().map_err(|_| io::ErrorKind::WouldBlock)?;
-        self.0
-            .read(buf, fds)
-            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
+        let result = self.0.read(buf, fds);
+        match result {
+            Ok(0) if !buf.is_empty() => self.shut_down(),
+            Err(ref error) => self.shut_down_on_io_failure(error),
+            _ => {}
+        }
+        result
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         self.check_write_deadline()?;
         self.0
             .write(buf, fds)
-            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
+            .inspect_err(|error| self.shut_down_on_io_failure(error))
     }
 
     fn write_vectored(
@@ -391,7 +400,7 @@ impl Stream for BoundedStream {
         self.check_write_deadline()?;
         self.0
             .write_vectored(buf, fds)
-            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
+            .inspect_err(|error| self.shut_down_on_io_failure(error))
     }
 }
 
@@ -520,7 +529,6 @@ struct Atoms {
 pub struct Connection {
     wire: RustConnection<BoundedStream>,
     source: WireSource,
-    disconnected: AtomicBool,
     screen: usize,
     atoms: Atoms,
     facilities: Facilities,
@@ -578,7 +586,7 @@ impl Connection {
             "Connection::open_wire",
             "X11 setup/authentication",
             RustConnection::connect_to_stream_with_auth_info(
-                BoundedStream(stream, AtomicUsize::new(0)),
+                BoundedStream::from(stream),
                 screen,
                 name,
                 cookie.unwrap_or_default(),
@@ -681,7 +689,6 @@ impl Connection {
         Ok(Self {
             wire,
             source: WireSource::Proven(server.clone()),
-            disconnected: AtomicBool::new(false),
             screen,
             atoms,
             facilities,
@@ -699,9 +706,9 @@ impl Connection {
         })
     }
 
-    /// Whether this connection has been shut down after unconfirmed cleanup.
+    /// Whether this connection has been retired after fatal I/O or unconfirmed cleanup.
     pub fn is_disconnected(&self) -> bool {
-        self.disconnected.load(Ordering::Acquire)
+        self.wire.stream().2.load(Ordering::Acquire)
     }
 
     /// Open another connection to the same proven X server, verifying its peer again.
@@ -720,7 +727,6 @@ impl Connection {
     }
 
     fn disconnect(&self) {
-        self.disconnected.store(true, Ordering::Release);
         self.wire.stream().shut_down();
     }
 

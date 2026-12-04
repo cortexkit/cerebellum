@@ -35,7 +35,7 @@ fn wire() -> (Wire, Peer) {
     setup[6..8].copy_from_slice(&length.to_ne_bytes());
     server.write_all(&setup).unwrap();
     let (client, _) = DefaultStream::from_unix_stream(client).unwrap();
-    let wire = Wire::connect_to_stream(BoundedStream(client, Default::default()), 0).unwrap();
+    let wire = Wire::connect_to_stream(BoundedStream::from(client), 0).unwrap();
     server.read_exact(&mut [0; 12]).unwrap();
     (
         wire,
@@ -50,7 +50,6 @@ fn control(wire: Wire) -> Connection {
     Connection {
         wire,
         source: super::super::WireSource::InMemoryFixture,
-        disconnected: false.into(),
         screen: 0,
         atoms: Atoms {
             clients: 0,
@@ -304,6 +303,26 @@ fn stalled_keyboard_grab_confirmation_is_checked_for_cleanup() {
     assert!(!control.is_disconnected());
     assert_eq!(control.input_focus(), Ok(None));
     let _peer = server.join().unwrap();
+}
+
+#[test]
+fn lost_keyboard_ungrab_confirmation_retires_the_wire() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        peer.request(xproto::GRAB_SERVER_REQUEST);
+        peer.sync();
+        peer.request(xproto::UNGRAB_SERVER_REQUEST);
+        peer.sync_request();
+        peer.expect_closed();
+    });
+    let _operation = operation_scope();
+    assert_eq!(
+        control.grab_keyboard_server().unwrap().finish(),
+        Err(Error::Connection)
+    );
+    assert!(control.is_disconnected());
+    server.join().unwrap();
 }
 
 #[test]

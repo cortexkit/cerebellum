@@ -1875,6 +1875,42 @@ async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_fatal_observer_read_after_ungrab_is_observation_only() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let password = Arc::new(AtomicBool::new(false));
+    let switched = password.clone();
+    rig.focus_reading(move || {
+        if switched.load(AtomicOrdering::Acquire) {
+            KeyboardFocus::Password
+        } else {
+            KeyboardFocus::Entry
+        }
+    });
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+        password.store(true, AtomicOrdering::Release);
+    });
+    let killed = seat.clone();
+    let peer = rig.listener.reopen_proven().unwrap();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(&seat.connection, move || {
+        cerebellum_linux::x11::fixture::keyboard::disconnect_observer(&killed.connection, &peer);
+    });
+
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert!(reply["bundle_identity"].is_string(), "{reply}");
+    assert!(seat.connection.is_disconnected());
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_cancel_after_down_still_releases_on_the_retained_wire() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
