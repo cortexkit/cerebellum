@@ -1657,6 +1657,110 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_does_not_grab_when_next_tap_cannot_fit() {
+    let cutoff = Arc::new(std::sync::OnceLock::new());
+    let deadline = cutoff.clone();
+    let rig = KeyboardRig::start_fixture(
+        Some(Arc::new(move |_, checkpoint| {
+            if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
+                let end = x11::current_deadline().unwrap();
+                deadline.set(end).unwrap();
+                // Keep the later app wait inside its own 75 ms read bound.
+                wait_to(end - Duration::from_millis(70));
+            }
+        })),
+        true,
+    )
+    .await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let grabbed = Arc::new(AtomicBool::new(false));
+    let second = grabbed.clone();
+    let next_seat = seat.clone();
+    let effects = rig.app.effects.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            // The app is ready with less than the normal later-tap estimate left
+            // but the absolute input cutoff hasn't fired yet.
+            *effects.keyboard_pending_work.lock().unwrap() = Some(Box::new(move || {
+                wait_to(*cutoff.get().unwrap() - Duration::from_millis(9));
+            }));
+            cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+                &next_seat.connection,
+                move || {
+                    second.store(true, AtomicOrdering::SeqCst);
+                },
+            );
+        },
+    );
+
+    let reply = rig.type_text("ab").await;
+    assert!(!grabbed.load(AtomicOrdering::SeqCst), "{reply}");
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+fn wait_to(end: std::time::Instant) {
+    let remaining = end.saturating_duration_since(std::time::Instant::now());
+    std::thread::sleep(remaining.saturating_sub(Duration::from_millis(1)));
+    while std::time::Instant::now() < end {
+        std::hint::spin_loop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores() {
+    let cutoff = Arc::new(std::sync::OnceLock::new());
+    let deadline = cutoff.clone();
+    let rig = KeyboardRig::start_fixture(
+        Some(Arc::new(move |_, checkpoint| {
+            if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
+                let end = x11::current_deadline().unwrap();
+                deadline.set(end).unwrap();
+                // Leave enough time to admit the first tap but make its grab
+                // deadline the input cutoff rather than the 75 ms grab cap.
+                wait_to(end - Duration::from_millis(50));
+            }
+        })),
+        true,
+    )
+    .await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let reached = Arc::new(AtomicBool::new(false));
+    let state_request = reached.clone();
+    let grabbed_seat = seat.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+        cerebellum_linux::x11::fixture::keyboard::before_next_keyboard_state_request(
+            &grabbed_seat.connection,
+            move || {
+                let end = *cutoff.get().unwrap();
+                assert_eq!(x11::current_deadline(), Some(end));
+                state_request.store(true, AtomicOrdering::SeqCst);
+                wait_to(end);
+            },
+        );
+    });
+
+    let reply = rig.type_text("a").await;
+    assert!(reached.load(AtomicOrdering::SeqCst), "{reply}");
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
+    assert!(seat.is_live());
+    seat.connection.check().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();

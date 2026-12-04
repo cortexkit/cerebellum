@@ -54,6 +54,19 @@ pub fn after_next_server_grab(connection: &Connection, action: impl FnOnce() + S
         .is_none());
 }
 
+pub fn before_next_keyboard_state_request(
+    connection: &Connection,
+    action: impl FnOnce() + Send + 'static,
+) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_keyboard_state_request
+        .replace(Box::new(action))
+        .is_none());
+}
+
 pub fn after_next_server_ungrab(connection: &Connection, action: impl FnOnce() + Send + 'static) {
     assert!(connection
         .button_probe

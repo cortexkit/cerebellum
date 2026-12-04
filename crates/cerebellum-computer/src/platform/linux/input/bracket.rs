@@ -214,6 +214,12 @@ fn run_posts(
             Ok(())
         }
     };
+    let after_x_read = |result: Result<(), &'static str>| {
+        if result.is_err() {
+            check()?;
+        }
+        result
+    };
     let mut uncertain_post = false;
     let mut cleaned = None;
     let mut pivot = super::KeyboardPivot::default();
@@ -308,10 +314,30 @@ fn run_posts(
                         check_before_grab()?;
                         ready?;
                     }
-                    target.check()?;
-                    target.require_active()?;
-                    target.seat.require_unchanged_focus(history)?;
+                    {
+                        let _read = held.deadline.map(x11::read_cleanup_scope);
+                        after_x_read(target.check())?;
+                        after_x_read(target.require_active())?;
+                        after_x_read(target.seat.require_unchanged_focus(history))?;
+                    }
                     check_before_grab()?;
+                    if let Some(end) = deadline {
+                        let now = Instant::now();
+                        let reserve = target
+                            .seat
+                            .typing_costs
+                            .lock()
+                            .map_err(|_| UNAVAILABLE)?
+                            .unit_reserve(events.is_some(), index == 0, now);
+                        if end.saturating_duration_since(now) < reserve {
+                            let reason = if retry {
+                                focus::UNREADABLE
+                            } else {
+                                "fronting_bound_exceeded"
+                            };
+                            return Err(reason.into());
+                        }
+                    }
                     x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
                 };
                 #[cfg(feature = "desk-probe")]
@@ -321,19 +347,20 @@ fn run_posts(
                     let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
                     {
                         let _unit = x11::bracket_scope(grab_deadline);
-                        target.require_active()?;
-                        target.seat.require_unchanged_focus(history)?;
-                        desk_step!(
+                        let _read = held.deadline.map(x11::read_cleanup_scope);
+                        after_x_read(target.require_active())?;
+                        after_x_read(target.seat.require_unchanged_focus(history))?;
+                        after_x_read(desk_step!(
                             "keyboard",
                             "under-grab receiving X client proof",
                             focus::require_client(target)
-                        )?;
+                        ))?;
                         if events.is_none() {
                             let verified = classified.verify_under_grab(grab_deadline);
                             check()?;
                             verified?;
                         }
-                        window.require_unchanged(target)?;
+                        after_x_read(window.require_unchanged(target))?;
                     }
                     for (step_index, &step) in unit.iter().enumerate() {
                         let down = step.down();
@@ -344,11 +371,16 @@ fn run_posts(
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }
-                            target.check()?;
-                            typing
-                                .plan
-                                .check(target.seat, step, report.posts_returned != 0)?;
-                            target.seat.require_unchanged_focus(history)?;
+                            {
+                                let _read = held.deadline.map(x11::read_cleanup_scope);
+                                after_x_read(target.check())?;
+                                after_x_read(typing.plan.check(
+                                    target.seat,
+                                    step,
+                                    report.posts_returned != 0,
+                                ))?;
+                                after_x_read(target.seat.require_unchanged_focus(history))?;
+                            }
                             if let Some(events) = &mut events {
                                 // Fence again before each down in a chord. Ups only
                                 // release already-held keys on the retained wire.

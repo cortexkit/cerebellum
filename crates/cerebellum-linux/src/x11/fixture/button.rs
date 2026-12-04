@@ -21,6 +21,7 @@ pub(in crate::x11) struct Probe {
     pub(in crate::x11) before_release: Option<MapHook>,
     pub(in crate::x11) fail_catcher: bool,
     pub(in crate::x11) before_keyboard_grab: Option<Hook>,
+    pub(in crate::x11) before_keyboard_state_request: Option<Hook>,
     pub(in crate::x11) after_keyboard_grab: Option<Hook>,
     pub(in crate::x11) after_keyboard_ungrab: Option<Hook>,
     pub(in crate::x11) fail_keyboard_ungrab_sync: bool,

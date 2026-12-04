@@ -46,6 +46,23 @@ impl Default for TypingCosts {
 }
 
 impl TypingCosts {
+    fn work(&self, history: bool) -> (&WorkCosts, u64, u64) {
+        if history {
+            (&self.history, FIRST_WITH_HISTORY, LATER_WITH_HISTORY)
+        } else {
+            (&self.walk, FIRST_WITH_WALK, LATER_WITH_WALK)
+        }
+    }
+
+    pub(super) fn unit_reserve(&self, history: bool, first: bool, now: Instant) -> Duration {
+        let (costs, first_floor, later_floor) = self.work(history);
+        Duration::from_millis(if first {
+            typical(&costs.first, first_floor, now)
+        } else {
+            typical(&costs.later, later_floor, now)
+        })
+    }
+
     pub(super) fn capacity(
         &self,
         bound: u64,
@@ -54,15 +71,11 @@ impl TypingCosts {
         now: Instant,
     ) -> u64 {
         let transition = reserve(&self.transition, FRONT_AND_RESTORE, now);
-        let (classification, costs, first_floor, later_floor) = if history {
-            (
-                reserve(&self.classification, CLASSIFICATION, now),
-                &self.history,
-                FIRST_WITH_HISTORY,
-                LATER_WITH_HISTORY,
-            )
+        let (costs, first_floor, later_floor) = self.work(history);
+        let classification = if history {
+            reserve(&self.classification, CLASSIFICATION, now)
         } else {
-            (0, &self.walk, FIRST_WITH_WALK, LATER_WITH_WALK)
+            0
         };
         let first = typical(&costs.first, first_floor, now);
         let later = typical(&costs.later, later_floor, now);

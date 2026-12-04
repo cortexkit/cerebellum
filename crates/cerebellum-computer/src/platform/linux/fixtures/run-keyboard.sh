@@ -69,6 +69,8 @@ tests=(
     native_x11_stalled_read_restores_only_if_ungrab_is_confirmed
     native_x11_cancel_after_down_still_releases_on_the_retained_wire
     native_x11_cutoff_after_down_still_releases_on_the_retained_wire
+    native_x11_does_not_grab_when_next_tap_cannot_fit
+    native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores
     native_x11_later_unit_past_cutoff_releases_then_restores
     native_x11_session_switch_after_down_does_not_redirect_releases
     native_x11_grab_finishes_a_balanced_chord_before_the_next_unit

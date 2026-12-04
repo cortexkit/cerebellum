@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection as _;
-use x11rb::errors::{ReplyError, ReplyOrIdError};
+use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::res::{self, ConnectionExt as _};
@@ -33,6 +33,10 @@ use x11rb::x11_utils::Serialize as _;
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
+// x11rb assigns a sequence number before polling for writes. Once a read
+// request starts, give its bytes a short chance to finish without shifting
+// the reply deadline. An unfinished write can corrupt sequence or framing.
+const READ_REQUEST_WRITE_GRACE: Duration = Duration::from_millis(8);
 const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
@@ -122,6 +126,8 @@ fn checked_grab_probe(
 enum IoLimit {
     Deadline(Instant),
     Tight,
+    ReadCleanup(Instant),
+    FinishWrite(Instant),
 }
 
 thread_local! {
@@ -148,6 +154,12 @@ pub fn current_deadline() -> Option<Instant> {
 /// Bound X requests by the time remaining before the existing deadline.
 pub fn bracket_scope(deadline: Instant) -> IoScope {
     IoScope::enter(IoLimit::Deadline(deadline))
+}
+
+/// Allow started read requests to complete their writes by the cleanup bound.
+/// This grants no extra time to accept a reply or to send synthetic input.
+pub fn read_cleanup_scope(cleanup_deadline: Instant) -> IoScope {
+    IoScope::enter(IoLimit::ReadCleanup(cleanup_deadline))
 }
 
 /// Keep X I/O at the short limit even when nested in a longer operation.
@@ -188,10 +200,22 @@ fn io_limits() -> (Option<Instant>, bool) {
             .iter()
             .filter_map(|scope| match scope {
                 IoLimit::Deadline(deadline) => Some(*deadline),
-                IoLimit::Tight => None,
+                IoLimit::Tight | IoLimit::ReadCleanup(_) | IoLimit::FinishWrite(_) => None,
             })
             .min();
         (deadline, active.contains(&IoLimit::Tight))
+    })
+}
+
+fn finish_write_deadline() -> Option<Instant> {
+    IO_LIMITS.with_borrow(|active| {
+        active
+            .iter()
+            .filter_map(|scope| match scope {
+                IoLimit::FinishWrite(end) => Some(*end),
+                _ => None,
+            })
+            .min()
     })
 }
 
@@ -220,6 +244,10 @@ impl std::fmt::Display for ReadReplyTimeout {
 
 impl std::error::Error for ReadReplyTimeout {}
 
+fn read_reply_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, ReadReplyTimeout)
+}
+
 fn read_reply_timed_out(error: &ReplyError) -> bool {
     matches!(error,
         ReplyError::ConnectionError(x11rb::errors::ConnectionError::IoError(io_error))
@@ -228,7 +256,11 @@ fn read_reply_timed_out(error: &ReplyError) -> bool {
 }
 
 fn check_deadline() -> io::Result<()> {
-    if io_limits().0.is_some_and(|end| Instant::now() >= end) {
+    check_deadline_at(current_deadline())
+}
+
+fn check_deadline_at(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
@@ -241,9 +273,22 @@ fn check_request_deadline() -> Result<(), Error> {
 }
 
 impl BoundedStream {
+    fn check_write_deadline(&self) -> io::Result<()> {
+        match finish_write_deadline() {
+            Some(end) => check_deadline_at(Some(end))
+                .inspect_err(|error| self.shut_down_on_grab_io_failure(error)),
+            None => check_deadline(),
+        }
+    }
+
     fn wait_ready(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
         let (deadline, tight) = io_limits();
+        let deadline = if mode.writable() {
+            finish_write_deadline().or(deadline)
+        } else {
+            deadline
+        };
         let tight_end = started + IO_LIMIT;
         let deadline = match deadline {
             Some(end) if tight || self.1.load(Ordering::Acquire) != 0 => end.min(tight_end),
@@ -314,7 +359,7 @@ impl Stream for BoundedStream {
             // A stalled reply does not damage the request stream. Let the
             // grab guard attempt a checked ungrab before closing the socket.
             if error.kind() == io::ErrorKind::TimedOut && !mode.writable() {
-                return io::Error::new(io::ErrorKind::TimedOut, ReadReplyTimeout);
+                return read_reply_timeout();
             }
             self.shut_down_on_grab_io_failure(&error);
             error
@@ -332,7 +377,7 @@ impl Stream for BoundedStream {
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        check_deadline()?;
+        self.check_write_deadline()?;
         self.0
             .write(buf, fds)
             .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
@@ -343,7 +388,7 @@ impl Stream for BoundedStream {
         buf: &[IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
-        check_deadline()?;
+        self.check_write_deadline()?;
         self.0
             .write_vectored(buf, fds)
             .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
@@ -697,11 +742,45 @@ impl Connection {
         self.sync_sequence_raw().map_err(Error::from)
     }
 
+    fn send_read<T>(
+        &self,
+        send: impl FnOnce() -> Result<T, ConnectionError>,
+    ) -> Result<T, ConnectionError> {
+        let cleanup_end = IO_LIMITS.with_borrow(|active| {
+            active
+                .iter()
+                .filter_map(|scope| match scope {
+                    IoLimit::ReadCleanup(end) => Some(*end),
+                    _ => None,
+                })
+                .min()
+        });
+        let (Some(proof_end), Some(cleanup_end)) = (current_deadline(), cleanup_end) else {
+            return send();
+        };
+        if Instant::now() >= proof_end {
+            return Err(read_reply_timeout().into());
+        }
+        let _finish = IoScope::enter(IoLimit::FinishWrite(
+            (proof_end + READ_REQUEST_WRITE_GRACE).min(cleanup_end),
+        ));
+        // A failed send or flush can leave an incomplete frame or a missing
+        // sequence number. That wire is unsafe even before acquiring the grab.
+        let request = send().inspect_err(|_| self.disconnect())?;
+        // A cookie can be returned with bytes still buffered. Flush before
+        // restoring the original deadline for waiting on its reply.
+        self.wire.flush().inspect_err(|_| self.disconnect())?;
+        if Instant::now() >= proof_end {
+            return Err(read_reply_timeout().into());
+        }
+        Ok(request)
+    }
+
     fn sync_sequence_raw(&self) -> Result<u64, ReplyError> {
         let request = desk_step!(
             "Connection::sync_sequence",
             "send GetInputFocus",
-            self.wire.get_input_focus()
+            self.send_read(|| self.wire.get_input_focus())
         )?;
         let sequence = request.sequence_number();
         desk_step!(
@@ -1157,9 +1236,22 @@ impl Connection {
         let s = wire_step!(
             "Connection::keyboard_state",
             "XkbGetState",
-            self.wire
-                .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))?
-                .reply()?
+            self.send_read(|| {
+                #[cfg(feature = "x11-test-support")]
+                {
+                    let before = self
+                        .button_probe
+                        .lock()
+                        .unwrap()
+                        .before_keyboard_state_request
+                        .take();
+                    if let Some(before) = before {
+                        before();
+                    }
+                }
+                self.wire.xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))
+            })?
+            .reply()?
         );
         Ok(KeyboardState {
             group: s.group.into(),
@@ -1177,28 +1269,27 @@ impl Connection {
         Ok(wire_step!(
             "Connection::read_keyboard_map",
             "XkbGetMap",
-            self.wire
-                .xkb_get_map(
-                    device,
-                    keyboard_map_parts(),
-                    xkb::MapPart::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    xkb::VMod::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                )?
-                .reply()?
+            self.send_read(|| self.wire.xkb_get_map(
+                device,
+                keyboard_map_parts(),
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ))?
+            .reply()?
         ))
     }
 
@@ -1302,7 +1393,10 @@ impl Connection {
 
     pub fn input_focus(&self) -> Result<Option<u32>, Error> {
         check_request_deadline()?;
-        let focus = self.wire.get_input_focus()?.reply()?.focus;
+        let focus = self
+            .send_read(|| self.wire.get_input_focus())?
+            .reply()?
+            .focus;
         Ok((focus > 1).then_some(focus))
     }
 
@@ -1471,15 +1565,16 @@ impl Connection {
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
         check_request_deadline()?;
         let p = self
-            .wire
-            .get_property(
-                false,
-                self.root(),
-                atom,
-                xproto::AtomEnum::WINDOW,
-                0,
-                maximum,
-            )?
+            .send_read(|| {
+                self.wire.get_property(
+                    false,
+                    self.root(),
+                    atom,
+                    xproto::AtomEnum::WINDOW,
+                    0,
+                    maximum,
+                )
+            })?
             .reply()?;
         if p.type_ == x11rb::NONE {
             return Ok(Vec::new());
@@ -1539,12 +1634,11 @@ impl Connection {
         let ids = wire_step!(
             "Connection::owner_pid",
             "XRes QueryClientIds",
-            self.wire
-                .res_query_client_ids(&[res::ClientIdSpec {
-                    client: window,
-                    mask: res::ClientIdMask::LOCAL_CLIENT_PID,
-                }])?
-                .reply()?
+            self.send_read(|| self.wire.res_query_client_ids(&[res::ClientIdSpec {
+                client: window,
+                mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+            }]))?
+            .reply()?
         )
         .ids;
         Ok(match ids.as_slice() {
@@ -1568,11 +1662,12 @@ impl Connection {
         }
         check_request_deadline()?;
         let ids = self
-            .wire
-            .res_query_client_ids(&[res::ClientIdSpec {
-                client: window,
-                mask: res::ClientIdMask::CLIENT_XID,
-            }])?
+            .send_read(|| {
+                self.wire.res_query_client_ids(&[res::ClientIdSpec {
+                    client: window,
+                    mask: res::ClientIdMask::CLIENT_XID,
+                }])
+            })?
             .reply()?
             .ids;
         match ids.as_slice() {
@@ -1590,7 +1685,9 @@ impl Connection {
 
     pub fn window_mapped(&self, window: u32) -> Result<bool, Error> {
         check_request_deadline()?;
-        let attributes = self.wire.get_window_attributes(window)?.reply()?;
+        let attributes = self
+            .send_read(|| self.wire.get_window_attributes(window))?
+            .reply()?;
         Ok(attributes.map_state != xproto::MapState::UNMAPPED)
     }
 
@@ -1609,12 +1706,12 @@ impl Connection {
         let attributes = desk_step!(
             "Connection::facts",
             "send GetWindowAttributes",
-            self.wire.get_window_attributes(window)
+            self.send_read(|| self.wire.get_window_attributes(window))
         )?;
         let geometry = desk_step!(
             "Connection::facts",
             "send GetGeometry",
-            self.wire.get_geometry(window)
+            self.send_read(|| self.wire.get_geometry(window))
         )?;
         let a = desk_step!(
             "Connection::facts",
@@ -1640,7 +1737,7 @@ impl Connection {
 
     pub fn tree(&self, window: u32) -> Result<Tree, Error> {
         check_request_deadline()?;
-        let t = self.wire.query_tree(window)?.reply()?;
+        let t = self.send_read(|| self.wire.query_tree(window))?.reply()?;
         if t.children.len() > MAX_PROPERTY_WINDOWS as usize {
             return Err(Error::Unreadable);
         }
@@ -1653,8 +1750,7 @@ impl Connection {
 
     pub fn translate(&self, source: u32, destination: u32) -> Result<(i32, i32), Error> {
         let t = self
-            .wire
-            .translate_coordinates(source, destination, 0, 0)?
+            .send_read(|| self.wire.translate_coordinates(source, destination, 0, 0))?
             .reply()?;
         if !t.same_screen {
             return Err(Error::Unreadable);
