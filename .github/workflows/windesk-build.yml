@@ -37,6 +37,10 @@ jobs:
           export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true
           cargo build --locked -p cerebellum --target aarch64-pc-windows-msvc --features desk-probe --example windows_desk_check
           sha256sum target/aarch64-pc-windows-msvc/debug/examples/windows_desk_check.exe
+      - name: Desk check stack budget (red on train/windesk-red)
+        shell: bash
+        run: |
+          CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true cargo test --locked -p cerebellum --features desk-probe --example windows_desk_check windows_desk_check_layers_fit_their_stack_budget
       - uses: actions/upload-artifact@v4
         with:
           name: windows-desk-check-arm64
