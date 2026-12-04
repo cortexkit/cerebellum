@@ -116,9 +116,16 @@ pub(crate) fn creation_time(handle: HANDLE) -> ProcessStartTime {
 
     // SAFETY: the caller holds the live process handle, and every
     // output pointer names a writable `FILETIME` for the duration of this call.
-    let read = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
-    if read == 0 {
-        return process_access_failure().into();
+    if let Err(error) = crate::desk_step!("GetProcessTimes", {
+        let read =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if read == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    }) {
+        return classify_process_access_failure(error).into();
     }
 
     ProcessStartTime::Started(file_time_ticks(creation))
@@ -228,6 +235,11 @@ fn process_access_failure() -> ProcessAccessFailure {
     // SAFETY: this reads the calling thread's last-error value immediately after
     // a failing Windows call and before another Windows call can replace it.
     let code = unsafe { GetLastError() };
+    crate::desk_note!("OpenProcess.GetLastError", "Win32={code}");
+    classify_process_access_failure(code)
+}
+
+fn classify_process_access_failure(code: u32) -> ProcessAccessFailure {
     match code {
         ERROR_INVALID_PARAMETER => ProcessAccessFailure::NoSuchProcess,
         ERROR_ACCESS_DENIED => ProcessAccessFailure::AccessDenied,

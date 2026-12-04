@@ -82,6 +82,7 @@ const REVIEWS: [(&str, Option<&str>, Option<&str>); 8] = [
 ];
 
 struct Run {
+    trace: cerebellum_windows::desk_trace::Trace,
     scratch: PathBuf,
     log: fs::File,
     failures: usize,
@@ -128,6 +129,7 @@ impl Run {
             .create_new(true)
             .open(scratch.join("run-windows.log"))?;
         Ok(Self {
+            trace: Default::default(),
             scratch,
             log,
             failures: 0,
@@ -137,6 +139,17 @@ impl Run {
     fn line(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
         writeln!(self.log, "{message}")?;
         self.log.flush()
+    }
+
+    fn trace_lines(&mut self) -> io::Result<()> {
+        let (omitted, events) = self.trace.drain();
+        if omitted != 0 {
+            self.line(format_args!("  trace: {omitted} older steps omitted"))?;
+        }
+        for event in events {
+            self.line(format_args!("  {event}"))?;
+        }
+        Ok(())
     }
 
     fn row(
@@ -233,15 +246,20 @@ impl Probe {
             None,
         );
         let began = Instant::now();
-        let reply = if stop {
-            self.calls
-                .stop_windows_launch(args, identity, consent)
-                .await
-        } else {
-            self.calls
-                .serve_windows(name, args, identity, consent)
-                .await
-        };
+        let reply = run
+            .trace
+            .scope(name, async {
+                if stop {
+                    self.calls
+                        .stop_windows_launch(args, identity, consent)
+                        .await
+                } else {
+                    self.calls
+                        .serve_windows(name, args, identity, consent)
+                        .await
+                }
+            })
+            .await;
         let mut summary = reply.clone();
         if let Some(fields) = summary.as_object_mut() {
             if let Some(tree) = fields.remove("state_text") {
@@ -260,6 +278,7 @@ impl Probe {
             began.elapsed().as_millis(),
             json!(cards)
         ))?;
+        run.trace_lines()?;
         Ok(reply)
     }
 }
@@ -292,7 +311,8 @@ pub(super) fn main() -> i32 {
             .build()?;
         runtime.block_on(rows::check(&mut run))
     })();
-    if let Err(error) = result {
+    if let Err(error) = result.and_then(|()| run.trace_lines().map_err(Into::into)) {
+        let _ = run.trace_lines();
         let _ = run.line(format_args!("check aborted: {error}"));
         return 2;
     }

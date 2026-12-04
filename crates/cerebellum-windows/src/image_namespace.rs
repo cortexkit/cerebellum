@@ -50,12 +50,14 @@ impl LockedImageFile {
     /// Walk the normalized path of the held file from its global device root.
     /// The walked leaf must name the same file as the original handle.
     pub fn device_namespace(&self) -> io::Result<ImageNamespace<'_>> {
-        self.read_device_namespace(|_, _, _| {})
+        self.read_device_namespace(|_step, _, _error| {
+            crate::desk_note!(_step, "{_error:?}");
+        })
     }
 
     fn read_device_namespace(
         &self,
-        mut observe_error: impl FnMut(&str, &str, &io::Error),
+        mut observe_error: impl FnMut(&'static str, &str, &io::Error),
     ) -> io::Result<ImageNamespace<'_>> {
         let native = final_path(self.file(), VOLUME_NAME_NT)
             .inspect_err(|error| observe_error("held image final NT path", "", error))?;
@@ -175,12 +177,14 @@ impl ImageNamespace<'_> {
     }
 
     pub fn volume(&self) -> io::Result<ImageVolume> {
-        self.read_volume(|_, _| {})
+        self.read_volume(|_step, _error| {
+            crate::desk_note!(_step, "{_error:?}");
+        })
     }
 
     fn read_volume(
         &self,
-        mut observe_error: impl FnMut(&str, &io::Error),
+        mut observe_error: impl FnMut(&'static str, &io::Error),
     ) -> io::Result<ImageVolume> {
         let mut filesystem = [0; 32];
         let root = &self.ancestors[0];
@@ -254,6 +258,7 @@ fn device_information(root: &File) -> io::Result<FileFsDeviceInformation> {
         )
     };
     if status != 0 {
+        crate::desk_note!("NtQueryVolumeInformationFile", "NTSTATUS={status:#010x}");
         return Err(io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(status) } as i32,
         ));

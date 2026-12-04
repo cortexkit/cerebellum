@@ -110,15 +110,23 @@ pub struct ConsoleAccountFacts {
 pub fn console_account_facts() -> io::Result<ConsoleAccountFacts> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
+        crate::desk_note!("WTSGetActiveConsoleSessionId", "no active console session");
         return Err(refused());
     }
-    let name = account_name(session)?;
-    let mut sid = lookup_user(&name)?;
-    let user_sid = sid_bytes(sid.as_mut_ptr().cast())?;
+    let name = crate::desk_step!("console.WTSQuerySessionInformationW", account_name(session))?;
+    let mut sid = crate::desk_step!("console.LookupAccountNameW", lookup_user(&name))?;
+    let user_sid = crate::desk_step!("console.account_sid", sid_bytes(sid.as_mut_ptr().cast()))?;
     if unsafe { WTSGetActiveConsoleSessionId() } != session
-        || account_name(session)? != name
+        || crate::desk_step!(
+            "console.recheck.WTSQuerySessionInformationW",
+            account_name(session)
+        )? != name
         || unsafe { WTSGetActiveConsoleSessionId() } != session
     {
+        crate::desk_note!(
+            "console.account_facts",
+            "console session or account changed during read"
+        );
         return Err(refused());
     }
     Ok(ConsoleAccountFacts {
@@ -198,21 +206,43 @@ fn build_id(id: LUID) -> (u32, i32) {
 }
 
 fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
-    let stats = token_value::<TOKEN_STATISTICS>(token, TokenStatistics)?;
-    let user = token_data(token, TokenUser)?;
+    let stats = crate::desk_step!(
+        "GetTokenInformation(TokenStatistics)",
+        token_value::<TOKEN_STATISTICS>(token, TokenStatistics)
+    )?;
+    let user = crate::desk_step!(
+        "GetTokenInformation(TokenUser)",
+        token_data(token, TokenUser)
+    )?;
     let user_sid = sid_bytes(user.value::<TOKEN_USER>()?.User.Sid)?;
-    let data = token_data(token, TokenGroups)?;
+    let data = crate::desk_step!(
+        "GetTokenInformation(TokenGroups)",
+        token_data(token, TokenGroups)
+    )?;
     let groups = data
         .entries::<SID_AND_ATTRIBUTES>(offset_of!(TOKEN_GROUPS, Groups))?
         .iter()
         .map(|group| Ok((sid_bytes(group.Sid)?, group.Attributes)))
         .collect::<io::Result<Vec<_>>>()?;
-    let session = token_value::<u32>(token, TokenSessionId)?;
-    let elevated = token_value::<TOKEN_ELEVATION>(token, TokenElevation)?.TokenIsElevated != 0;
+    let session = crate::desk_step!(
+        "GetTokenInformation(TokenSessionId)",
+        token_value::<u32>(token, TokenSessionId)
+    )?;
+    let elevated = crate::desk_step!(
+        "GetTokenInformation(TokenElevation)",
+        token_value::<TOKEN_ELEVATION>(token, TokenElevation)
+    )?
+    .TokenIsElevated
+        != 0;
     let restricted = unsafe { IsTokenRestricted(token) } != 0;
-    let ownership_privilege = ownership_privilege(token).ok();
-    let after = token_value::<TOKEN_STATISTICS>(token, TokenStatistics)?;
+    let ownership_privilege =
+        crate::desk_step!("token.ownership_privilege", ownership_privilege(token)).ok();
+    let after = crate::desk_step!(
+        "recheck.GetTokenInformation(TokenStatistics)",
+        token_value::<TOKEN_STATISTICS>(token, TokenStatistics)
+    )?;
     if build_id(stats.ModifiedId) != build_id(after.ModifiedId) {
+        crate::desk_note!("token.facts", "token modified during read");
         return Err(refused());
     }
     Ok(DesktopTokenFacts {

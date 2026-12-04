@@ -157,14 +157,21 @@ impl ProviderState {
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         // The union and choice correspond, and caller-owned data (including
         // the retained file and strings) remains live until this state closes.
-        let status = unsafe {
-            WinVerifyTrust(
-                null_mut(),
-                &mut action,
-                (&mut self.0 as *mut WINTRUST_DATA).cast(),
-            )
-        };
-        if status != 0 {
+        let status = crate::desk_step!("WinVerifyTrust(VERIFY)", {
+            let status = unsafe {
+                WinVerifyTrust(
+                    null_mut(),
+                    &mut action,
+                    (&mut self.0 as *mut WINTRUST_DATA).cast(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(status)
+            }
+        });
+        if let Err(status) = status {
             return status_reading(status);
         }
         read(&self.0)
@@ -177,13 +184,20 @@ impl Drop for ProviderState {
             self.0.dwStateAction = WTD_STATEACTION_CLOSE;
             let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
             // Close the state from the same action, still borrowing its input.
-            unsafe {
-                WinVerifyTrust(
-                    null_mut(),
-                    &mut action,
-                    (&mut self.0 as *mut WINTRUST_DATA).cast(),
-                )
-            };
+            let _ = crate::desk_step!("WinVerifyTrust(CLOSE)", {
+                let status = unsafe {
+                    WinVerifyTrust(
+                        null_mut(),
+                        &mut action,
+                        (&mut self.0 as *mut WINTRUST_DATA).cast(),
+                    )
+                };
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(status)
+                }
+            });
         }
     }
 }
@@ -194,14 +208,23 @@ fn read_signer(state: &WINTRUST_DATA) -> Option<SignerFields> {
     unsafe {
         let data = WTHelperProvDataFromStateData(state.hWVTStateData);
         if data.is_null() {
+            crate::desk_note!("WTHelperProvDataFromStateData", "no provider data");
             return None;
         }
         let signer = WTHelperGetProvSignerFromChain(data, 0, 0, 0);
-        let leaf = WTHelperGetProvCertFromChain(signer, 0)
-            .as_ref()?
-            .pCert
-            .as_ref()?;
-        signer_fields(signer.as_ref()?, leaf)
+        let leaf = crate::desk_step!(
+            "WTHelperGetProvCertFromChain(leaf)",
+            WTHelperGetProvCertFromChain(signer, 0)
+                .as_ref()
+                .and_then(|cert| cert.pCert.as_ref())
+                .ok_or("no leaf certificate")
+        )
+        .ok()?;
+        crate::desk_step!(
+            "signer_fields",
+            signer_fields(signer.as_ref()?, leaf).ok_or("signer fields unavailable")
+        )
+        .ok()
     }
 }
 
@@ -236,6 +259,7 @@ fn microsoft_root(state: ProviderState) -> MicrosoftRootFacts {
         let chain = unsafe {
             let data = WTHelperProvDataFromStateData(state.hWVTStateData);
             if data.is_null() {
+                crate::desk_note!("WTHelperProvDataFromStateData", "no provider data");
                 return MicrosoftRootFacts::Unavailable;
             }
             WTHelperGetProvSignerFromChain(data, 0, 0, 0)
@@ -243,6 +267,7 @@ fn microsoft_root(state: ProviderState) -> MicrosoftRootFacts {
                 .and_then(|signer| signer.pChainContext.as_ref())
         };
         let Some(chain) = chain else {
+            crate::desk_note!("WTHelperGetProvSignerFromChain", "no primary signer chain");
             return MicrosoftRootFacts::Unavailable;
         };
         project_microsoft_root(chain)
@@ -250,7 +275,10 @@ fn microsoft_root(state: ProviderState) -> MicrosoftRootFacts {
 }
 
 fn project_microsoft_root(chain: &CERT_CHAIN_CONTEXT) -> MicrosoftRootFacts {
-    match crate::browser_image::trust::microsoft_root_status(chain) {
+    match crate::desk_step!(
+        "CertVerifyCertificateChainPolicy(MICROSOFT_ROOT)",
+        crate::browser_image::trust::microsoft_root_status(chain)
+    ) {
         Ok(microsoft_root) => MicrosoftRootFacts::Chain {
             errors: chain.TrustStatus.dwErrorStatus,
             microsoft_root,
@@ -264,12 +292,17 @@ fn name(cert: &CERT_CONTEXT, oid: &std::ffi::CStr) -> Option<String> {
     let oid = oid.as_ptr().cast_mut().cast();
     let len = unsafe { CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid, null_mut(), 0) };
     if len == 0 || len > 32768 {
+        crate::desk_note!("CertGetNameStringW(size)", "unexpected length={len}");
         return None;
     }
     let mut value = vec![0; len as usize];
     let read =
         unsafe { CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid, value.as_mut_ptr(), len) };
     if read != len || value.pop() != Some(0) || value.contains(&0) {
+        crate::desk_note!(
+            "CertGetNameStringW(read)",
+            "unexpected returned length or malformed UTF-16 buffer"
+        );
         return None;
     }
     String::from_utf16(&value).ok()
@@ -320,9 +353,18 @@ fn catalog_matches<'a>(
     let mut matches = Vec::new();
     let mut seen = HashSet::new();
     for &algorithm in algorithms {
-        let admin = Rc::new(CatalogAdmin::open(algorithm)?);
-        let hash: Rc<[u8]> = admin.hash(image, algorithm)?.into();
-        let mut current = admin.next(&hash, None)?;
+        crate::desk_note!("catalog_matches", "algorithm={algorithm:?}");
+        let admin = Rc::new(crate::desk_step!(
+            "CryptCATAdminAcquireContext2",
+            CatalogAdmin::open(algorithm)
+        )?);
+        let hash: Rc<[u8]> = crate::desk_step!(
+            "CryptCATAdminCalcHashFromFileHandle2",
+            admin.hash(image, algorithm)
+        )?
+        .into();
+        let mut current =
+            crate::desk_step!("CryptCATAdminEnumCatalogFromHash", admin.next(&hash, None))?;
         let mut count = 0;
         while let Some(entry) = current {
             count += 1;
@@ -330,8 +372,12 @@ fn catalog_matches<'a>(
             if count > MAX_CATALOG_ENTRIES {
                 return Err(io::Error::other("catalog enumeration exceeded its bound"));
             }
-            let catalog = open_catalog(&entry.path()?)?;
-            if seen.insert(file_identity(catalog.file())?) {
+            let path = crate::desk_step!("CryptCATCatalogInfoFromContext", entry.path())?;
+            let catalog = crate::desk_step!("catalog.open_catalog", open_catalog(&path))?;
+            if seen.insert(crate::desk_step!(
+                "catalog.file_identity",
+                file_identity(catalog.file())
+            )?) {
                 matches.push(CatalogMember {
                     #[cfg(test)]
                     admin: Rc::clone(&admin),
@@ -341,8 +387,15 @@ fn catalog_matches<'a>(
                     catalog,
                 });
             }
-            current = admin.next(&hash, Some(entry))?;
+            current = crate::desk_step!(
+                "CryptCATAdminEnumCatalogFromHash",
+                admin.next(&hash, Some(entry))
+            )?;
         }
+        crate::desk_note!(
+            "catalog_matches",
+            "algorithm={algorithm:?} matching_entries={count}"
+        );
     }
     Ok(matches)
 }
@@ -431,6 +484,19 @@ impl CatalogAdmin {
         let sized =
             unsafe { CryptCATAdminCalcHashFromFileHandle2(self.0, file, &mut len, null_mut(), 0) };
         if sized == 0 || len != algorithm.bytes() {
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            if sized == 0 {
+                let error = unsafe { GetLastError() };
+                crate::desk_note!(
+                    "CryptCATAdminCalcHashFromFileHandle2(size)",
+                    "Win32={error}"
+                );
+            } else {
+                crate::desk_note!(
+                    "CryptCATAdminCalcHashFromFileHandle2(size)",
+                    "unexpected digest length={len}"
+                );
+            }
             return Err(io::Error::other("catalog digest size unavailable"));
         }
         let mut hash = vec![0; len as usize];

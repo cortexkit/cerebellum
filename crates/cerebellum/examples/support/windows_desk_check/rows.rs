@@ -13,7 +13,8 @@ const CLASSIC: &str = "Character Map";
 const FIXTURE: &str = "Win32 fixture";
 
 pub(super) async fn check(run: &mut Run) -> Result<()> {
-    let probe = Probe::new()?;
+    let probe = run.trace.observe("configure", Probe::new)?;
+    run.trace_lines()?;
     launch(run, &probe).await?;
     for (app, program, args) in [
         (
@@ -211,8 +212,10 @@ async fn launch(run: &mut Run, probe: &Probe) -> Result<()> {
     Ok(())
 }
 
-fn record_identity(run: &mut Run, app: &str, pid: u32) -> Result<Option<ProcessGrant>> {
-    let evidence = identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND);
+fn record_identity(run: &mut Run, app: &'static str, pid: u32) -> Result<Option<ProcessGrant>> {
+    let evidence = run.trace.observe(app, || {
+        identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND)
+    });
     let classified = evidence.as_ref().is_ok_and(|live| {
         live.session_writable
             || matches!(
@@ -228,6 +231,7 @@ fn record_identity(run: &mut Run, app: &str, pid: u32) -> Result<Option<ProcessG
             "pid={pid} live_identity={evidence:?}; any offered cards are recorded on served calls"
         ),
     )?;
+    run.trace_lines()?;
     Ok(evidence.ok().map(|live| live.grant(pid)))
 }
 
@@ -248,7 +252,7 @@ async fn owned_windows(
 async fn app_state(
     run: &mut Run,
     probe: &Probe,
-    app: &str,
+    app: &'static str,
     program: &Path,
     args: &[String],
 ) -> Result<()> {
@@ -266,9 +270,24 @@ async fn app_state(
         }
     };
     let windows = owned_windows(&mut child, 1).await?;
+    run.line(format_args!(
+        "  {app} spawned pid={} visible_owned_windows={} child_status={:?}",
+        child.pid(),
+        windows.len(),
+        child.wait_for(Duration::ZERO)
+    ))?;
     let grant = record_identity(run, app, child.pid())?;
-    let (Some(grant), [window]) = (grant, windows.as_slice()) else {
+    let [window] = windows.as_slice() else {
         run.row("S", app, false, format_args!("no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
+        return Ok(());
+    };
+    let Some(grant) = grant else {
+        run.row(
+            "S",
+            app,
+            false,
+            format_args!("one owned HWND but no identity grant for the spawned process"),
+        )?;
         return Ok(());
     };
     let foreground = foreground_window_number();

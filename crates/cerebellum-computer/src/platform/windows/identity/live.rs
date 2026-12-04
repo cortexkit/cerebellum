@@ -2,9 +2,9 @@ use super::{shell_image, version::image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
-    desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
-    AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    desk_note, desk_step, desktop_window_numbers, lock_image_file, retain_image_process,
+    window_identity_facts, AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile,
+    ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -63,10 +63,13 @@ impl LiveIdentity {
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, IdentityError> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|time| !time.is_zero())
-        .ok_or(IdentityError::Deadline)
+    desk_step!(
+        "identity.deadline_check",
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or(IdentityError::Deadline)
+    )
 }
 
 // WinTrust and filesystem opens cannot be cancelled. Keep the worker occupied
@@ -84,25 +87,38 @@ fn within_deadline<T: Send + 'static>(
     }
     remaining(deadline)?;
     if OCCUPIED.swap(true, Ordering::Acquire) {
+        desk_note!(
+            "identity.worker",
+            "occupied by an earlier uncancellable read"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     let occupied = Occupied;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("windows-image-identity".into())
-        .spawn(move || {
-            subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-            let result = work();
-            drop(occupied);
-            let _ = send.send(result);
-        })
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    let result = receive
-        .recv_timeout(remaining(deadline)?)
-        .map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => IdentityError::Deadline,
-            std::sync::mpsc::RecvTimeoutError::Disconnected => IdentityError::ReadingUnavailable,
-        })?;
+    let worker = move || {
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+        let result = desk_step!("identity.worker.read", work());
+        drop(occupied);
+        let _ = send.send(result);
+    };
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let worker = cerebellum_windows::desk_trace::carry(worker);
+    desk_step!(
+        "identity.worker.spawn",
+        std::thread::Builder::new()
+            .name("windows-image-identity".into())
+            .spawn(worker)
+    )
+    .map_err(|_| IdentityError::ReadingUnavailable)?;
+    let timeout = remaining(deadline)?;
+    let result = desk_step!(
+        "identity.worker.recv_timeout",
+        receive.recv_timeout(timeout)
+    )
+    .map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => IdentityError::Deadline,
+        std::sync::mpsc::RecvTimeoutError::Disconnected => IdentityError::ReadingUnavailable,
+    })?;
     remaining(deadline)?;
     result
 }
@@ -119,18 +135,34 @@ pub(in crate::platform::windows) fn retained_identity(
 
 pub fn live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
     within_deadline(deadline, move || {
-        let process = retain_image_process(pid).map_err(|_| IdentityError::ReadingUnavailable)?;
+        let process = desk_step!("identity.OpenProcess", retain_image_process(pid))
+            .map_err(|_| IdentityError::ReadingUnavailable)?;
         read_identity(&process, deadline)
     })
 }
 
 fn current_generation(process: &RetainedProcessHandle) -> Result<u64, IdentityError> {
-    if !process.process_wait_pending() {
+    let exit = desk_step!(
+        "identity.WaitForSingleObject",
+        process.wait_for_exit_signal(0)
+    );
+    generation_from_observations(exit, || process.creation_time())
+}
+
+fn generation_from_observations(
+    exit: std::io::Result<bool>,
+    creation_time: impl FnOnce() -> ProcessStartTime,
+) -> Result<u64, IdentityError> {
+    if exit.map_err(|_| IdentityError::ReadingUnavailable)? {
+        desk_note!("identity.generation", "process handle signalled exit");
         return Err(IdentityError::ProcessChanged);
     }
-    match process.creation_time() {
+    match creation_time() {
         ProcessStartTime::Started(generation) => Ok(generation),
-        _ => Err(IdentityError::ReadingUnavailable),
+        _error => {
+            desk_note!("identity.generation", "creation time not read: {_error:?}");
+            Err(IdentityError::ReadingUnavailable)
+        }
     }
 }
 
@@ -138,8 +170,7 @@ fn mapped_id(
     process: &RetainedProcessHandle,
     file: &LockedImageFile,
 ) -> Result<FileIdentity, IdentityError> {
-    match process
-        .image_mapping(file)
+    match desk_step!("identity.image_mapping", process.image_mapping(file))
         .map_err(|_| IdentityError::ReadingUnavailable)?
     {
         ImageMappingReading::SameFile(id) => Ok(id),
@@ -152,20 +183,22 @@ fn read_identity(
     deadline: Instant,
 ) -> Result<LiveIdentity, IdentityError> {
     remaining(deadline)?;
-    let generation = current_generation(process)?;
-    let path = process
-        .image_path()
+    let generation = desk_step!("identity.initial_generation", current_generation(process))?;
+    let path = desk_step!("identity.QueryFullProcessImageNameW", process.image_path())
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    let image_name = image_name(&path)?;
+    let image_name = desk_step!("identity.image_name", image_name(&path))?;
     if shell_image(&image_name) {
         return Err(IdentityError::Shell);
     }
-    let file = lock_image_file(&path).map_err(|_| IdentityError::ReadingUnavailable)?;
-    let file_id = mapped_id(process, &file)?;
-    let image_path = file
-        .final_path()
+    let file = desk_step!("identity.lock_image_file", lock_image_file(&path))
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    if shell_image(&self::image_name(&image_path)?) {
+    let file_id = desk_step!("identity.initial_mapped_file", mapped_id(process, &file))?;
+    let image_path = desk_step!("identity.GetFinalPathNameByHandleW", file.final_path())
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    if shell_image(&desk_step!(
+        "identity.final_image_name",
+        self::image_name(&image_path)
+    )?) {
         return Err(IdentityError::Shell);
     }
 
@@ -179,7 +212,12 @@ fn read_identity(
         super::APP_IDENTITY_REVIEW.is_some(),
     )?;
     remaining(deadline)?;
-    if mapped_id(process, &file)? != file_id || current_generation(process)? != generation {
+    if desk_step!("identity.recheck_mapped_file", mapped_id(process, &file))? != file_id {
+        desk_note!("identity.recheck_mapped_file", "mapped file changed");
+        return Err(IdentityError::ProcessChanged);
+    }
+    if desk_step!("identity.recheck_generation", current_generation(process))? != generation {
+        desk_note!("identity.recheck_generation", "creation time changed");
         return Err(IdentityError::ProcessChanged);
     }
     let display_name = image
@@ -205,24 +243,28 @@ struct ReadImage {
 
 fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
     let mut reader = file.read_only_handle();
-    let metadata = reader
-        .metadata()
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    let metadata = read_fact(desk_step!("image.metadata", reader.metadata()))?;
     if metadata.len() > MAX_IMAGE_BYTES {
+        desk_note!("image.metadata", "image exceeds byte bound");
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut bytes = Vec::new();
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    reader
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    read_fact(desk_step!("image.seek", reader.seek(SeekFrom::Start(0))))?;
+    read_fact(desk_step!(
+        "image.read_to_end",
+        reader.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)
+    ))?;
     if bytes.len() as u64 != metadata.len() {
+        desk_note!(
+            "image.read_to_end",
+            "byte count differs from held file metadata"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
-    let version = image_version(&bytes).map_err(|()| IdentityError::ReadingUnavailable)?;
+    let version = desk_step!(
+        "image.parse_version",
+        image_version(&bytes).map_err(|()| IdentityError::ReadingUnavailable)
+    )?;
     if version
         .original_filename
         .as_deref()
@@ -242,7 +284,10 @@ fn file_principal(
 ) -> Result<(Principal, bool), IdentityError> {
     remaining(deadline)?;
     let (reading, session_writable) = signer_facts(file, deadline, allow_writable)?;
-    let principal = classic_principal(reading, image_name, image)?;
+    let principal = desk_step!(
+        "image.classic_principal",
+        classic_principal(reading, image_name, image)
+    )?;
     remaining(deadline)?;
     Ok((principal, session_writable))
 }
@@ -259,6 +304,10 @@ fn classic_principal(
     let principal = match reading {
         Some(AuthenticodeFacts::Signer(signer)) => {
             if signer.common_name.is_empty() && signer.organization.is_empty() {
+                desk_note!(
+                    "image.classic_principal",
+                    "signer common name and organization both absent"
+                );
                 return Err(IdentityError::ReadingUnavailable);
             }
             match &image.version.original_filename {
@@ -275,7 +324,13 @@ fn classic_principal(
         Some(AuthenticodeFacts::Status(status)) => {
             return Err(IdentityError::AuthenticodeStatus(status))
         }
-        _ => return Err(IdentityError::ReadingUnavailable),
+        _ => {
+            desk_note!(
+                "image.classic_principal",
+                "no bound signer for the held image"
+            );
+            return Err(IdentityError::ReadingUnavailable);
+        }
     };
     Ok(principal)
 }
@@ -309,9 +364,17 @@ fn signer_facts(
     deadline: Instant,
     allow_writable: bool,
 ) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
-    let logon = ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?;
-    let facts = signer_facts_with_logon(file, deadline, &logon, allow_writable)?;
-    facts_after_console_recheck(facts, || logon.recheck())
+    let logon = desk_step!(
+        "signer.ConsoleLogon::read",
+        ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)
+    )?;
+    let facts = desk_step!(
+        "signer.read_target",
+        signer_facts_with_logon(file, deadline, &logon, allow_writable)
+    )?;
+    facts_after_console_recheck(facts, || {
+        desk_step!("signer.ConsoleLogon::recheck", logon.recheck())
+    })
 }
 
 fn facts_after_console_recheck<T>(
@@ -324,6 +387,10 @@ fn facts_after_console_recheck<T>(
 
 fn require_catalog_context(has_matches: bool, proven: bool) -> Result<(), IdentityError> {
     if has_matches && !proven {
+        desk_note!(
+            "signer.require_catalog_context",
+            "catalog membership found; held-catalog proof is not enabled"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(())
@@ -335,23 +402,47 @@ fn signer_facts_with_logon(
     logon: &ConsoleLogon,
     allow_writable: bool,
 ) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
-    let namespace = read_fact(file.device_namespace())?;
-    let session_writable = logon.executable_namespace_writable(&namespace, allow_writable)?;
+    let namespace = read_fact(desk_step!(
+        "signer.image.device_namespace",
+        file.device_namespace()
+    ))?;
+    let session_writable = desk_step!(
+        "signer.executable_namespace_writable",
+        logon.executable_namespace_writable(&namespace, allow_writable)
+    )?;
     remaining(deadline)?;
-    let embedded = read_fact(namespace.embedded_facts())?;
+    let embedded = read_fact(desk_step!(
+        "signer.image.embedded_facts",
+        namespace.embedded_facts()
+    ))?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
         return Ok((Some(embedded), session_writable));
     }
     remaining(deadline)?;
-    let matches = read_fact(namespace.catalog_matches())?;
+    let matches = read_fact(desk_step!(
+        "signer.image.catalog_matches",
+        namespace.catalog_matches()
+    ))?;
     require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
-    let signer = catalog_signer(matches.iter().map(|member| {
-        remaining(deadline)?;
-        let catalog = read_fact(member.catalog_namespace())?;
-        logon.require_catalog_namespace(&catalog)?;
-        remaining(deadline)?;
-        read_fact(namespace.catalog_facts(member, &catalog))
-    }))?;
+    let signer = desk_step!(
+        "signer.image.catalog_consensus",
+        catalog_signer(matches.iter().map(|member| {
+            remaining(deadline)?;
+            let catalog = read_fact(desk_step!(
+                "signer.catalog_namespace",
+                member.catalog_namespace()
+            ))?;
+            desk_step!(
+                "signer.require_catalog_namespace",
+                logon.require_catalog_namespace(&catalog)
+            )?;
+            remaining(deadline)?;
+            read_fact(desk_step!(
+                "signer.image.catalog_facts",
+                namespace.catalog_facts(member, &catalog)
+            ))
+        }))
+    )?;
     Ok((signer.map(AuthenticodeFacts::Signer), session_writable))
 }
 
@@ -361,7 +452,7 @@ pub(in crate::platform::windows) fn installed_file_principal(
     deadline: Instant,
 ) -> Result<(Principal, Option<String>), IdentityError> {
     remaining(deadline)?;
-    let name = image_name(final_path)?;
+    let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
         return Err(IdentityError::Shell);
     }
@@ -466,14 +557,20 @@ type ListedIdentity = (u32, LiveIdentity, bool);
 pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, IdentityError> {
     let progress = Arc::new(Mutex::new(None));
     let worker = Arc::clone(&progress);
-    let result = within_deadline(deadline, move || read_inventory(deadline, Some(&worker)));
+    let result = desk_step!(
+        "running.identity_inventory",
+        within_deadline(deadline, move || read_inventory(deadline, Some(&worker)))
+    );
     if !matches!(result, Ok(_) | Err(IdentityError::Deadline)) || !is_default_desktop() {
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut progress = progress
         .lock()
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    progress.take().ok_or(IdentityError::ReadingUnavailable)
+    desk_step!(
+        "running.identity_progress",
+        progress.take().ok_or(IdentityError::ReadingUnavailable)
+    )
 }
 
 fn read_inventory(
@@ -481,17 +578,27 @@ fn read_inventory(
     listing: Option<&Mutex<Option<Vec<ListedIdentity>>>>,
 ) -> Result<IdentityInventory, IdentityError> {
     if !is_default_desktop() {
+        desk_note!(
+            "running.input_desktop",
+            "not the Default desktop or desktop read failed"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut inventory = IdentityInventory::default();
     let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    for number in desktop_window_numbers().map_err(|_| IdentityError::ReadingUnavailable)? {
+    for number in read_fact(desk_step!(
+        "running.EnumDesktopWindows",
+        desktop_window_numbers()
+    ))? {
         remaining(deadline)?;
-        let Ok(root) = window_identity_facts(number) else {
+        let Ok(root) = desk_step!(
+            "running.window_identity_facts",
+            window_identity_facts(number)
+        ) else {
             inventory.unattributed_windows += 1;
             continue;
         };
-        match eligible_state(&root) {
+        match desk_step!("running.eligible_state", eligible_state(&root)) {
             Ok(Some(_)) => (),
             Ok(None) => continue,
             Err(_) => {
@@ -499,7 +606,7 @@ fn read_inventory(
                 continue;
             }
         }
-        let Ok(pid) = frame_target_pid(&root) else {
+        let Ok(pid) = desk_step!("running.frame_target_pid", frame_target_pid(&root)) else {
             inventory.unattributed_windows += 1;
             continue;
         };
@@ -513,7 +620,7 @@ fn read_inventory(
     };
     for (pid, roots) in windows {
         remaining(deadline)?;
-        let process = retain_image_process(pid).ok();
+        let process = desk_step!("running.OpenProcess", retain_image_process(pid)).ok();
         let path_name = process
             .as_ref()
             .and_then(|p| p.image_path().ok())
@@ -529,7 +636,8 @@ fn read_inventory(
             inventory.unattributed_windows += 1;
             continue;
         };
-        let identity = match read_identity(&process, deadline) {
+        let identity = match desk_step!("running.read_identity", read_identity(&process, deadline))
+        {
             Ok(identity) => identity,
             Err(IdentityError::Shell) => {
                 inventory.blocked.extend(names);
@@ -607,6 +715,26 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_live_failed_liveness_read_is_not_a_process_change() {
+        let unavailable =
+            generation_from_observations(Err(std::io::Error::from_raw_os_error(6)), || {
+                panic!("a failed wait is not proof of liveness")
+            });
+        assert!(matches!(
+            unavailable,
+            Err(IdentityError::ReadingUnavailable)
+        ));
+        let exited = generation_from_observations(Ok(true), || {
+            panic!("an exited process cannot supply a live generation")
+        });
+        assert!(matches!(exited, Err(IdentityError::ProcessChanged)));
+        assert!(matches!(
+            generation_from_observations(Ok(false), || ProcessStartTime::Started(42)),
+            Ok(42)
+        ));
+    }
 
     #[test]
     fn windows_live_package_claims_do_not_bypass_classic_evidence() {

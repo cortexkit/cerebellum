@@ -153,19 +153,26 @@ impl RetainedProcessHandle {
         let mut handle = file.file().as_raw_handle();
         // The undocumented query reads a HANDLE from this buffer. Both the
         // supplied file handle and the process handle remain owned and open.
-        let status = unsafe {
-            NtQueryInformationProcess(
-                self.raw_handle(),
-                PROCESS_IMAGE_FILE_MAPPING,
-                (&mut handle as *mut HANDLE).cast(),
-                std::mem::size_of::<HANDLE>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if status == 0 {
-            file_identity(file.file()).map(ImageMappingReading::SameFile)
-        } else {
-            Ok(ImageMappingReading::NtStatus(status))
+        let query = crate::desk_step!("NtQueryInformationProcess(ProcessImageFileMapping)", {
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    self.raw_handle(),
+                    PROCESS_IMAGE_FILE_MAPPING,
+                    (&mut handle as *mut HANDLE).cast(),
+                    std::mem::size_of::<HANDLE>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(status)
+            }
+        });
+        match query {
+            Ok(()) => crate::desk_step!("image_mapping.file_identity", file_identity(file.file()))
+                .map(ImageMappingReading::SameFile),
+            Err(status) => Ok(ImageMappingReading::NtStatus(status)),
         }
     }
 }

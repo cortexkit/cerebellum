@@ -1,8 +1,8 @@
 use super::super::identity::{installed_file_principal, shell_image, IdentityError, Principal};
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
-    file_identity, lock_image_file, read_shortcut, start_menu_directories, FileIdentity,
-    LockedImageFile,
+    desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
+    FileIdentity, LockedImageFile,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -67,10 +67,16 @@ enum State {
 
 type ReadWork = Box<dyn FnOnce() + Send>;
 
+struct VerifyWork {
+    entry: Candidate,
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    trace: Option<cerebellum_windows::desk_trace::Context>,
+}
+
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
     cache: Arc<Mutex<HashMap<FileStamp, State>>>,
-    verifier: mpsc::SyncSender<Candidate>,
+    verifier: mpsc::SyncSender<VerifyWork>,
     reader: mpsc::SyncSender<ReadWork>,
     name_blocked: fn(&str) -> bool,
 }
@@ -78,21 +84,30 @@ pub(crate) struct LaunchInventory {
 impl LaunchInventory {
     pub(crate) fn start(name_blocked: fn(&str) -> bool) -> io::Result<Self> {
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let (verifier, receive) = mpsc::sync_channel::<Candidate>(MAX_ENTRIES);
+        let (verifier, receive) = mpsc::sync_channel::<VerifyWork>(MAX_ENTRIES);
         let verifier_cache = cache.clone();
         std::thread::Builder::new()
             .name("windows-installed-verifier".into())
             .spawn(move || {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-                while let Ok(entry) = receive.recv() {
+                while let Ok(job) = receive.recv() {
                     let end = Instant::now() + VERIFY_TIME;
-                    let state = match inspect(&entry, end) {
+                    let verify =
+                        || desk_step!("installed.verifier.inspect", inspect(&job.entry, end));
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    let result = match job.trace {
+                        Some(trace) => trace.run(verify),
+                        None => verify(),
+                    };
+                    #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
+                    let result = verify();
+                    let state = match result {
                         Ok((_, _, facts)) => State::Read(facts),
                         Err(IdentityError::Shell) => State::Blocked,
                         Err(_) => State::Unreadable(Instant::now()),
                     };
                     if let Ok(mut cache) = verifier_cache.lock() {
-                        if let Some(slot @ State::Pending) = cache.get_mut(&entry.stamp) {
+                        if let Some(slot @ State::Pending) = cache.get_mut(&job.entry.stamp) {
                             *slot = state;
                         }
                     }
@@ -121,20 +136,33 @@ impl LaunchInventory {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         let (send, receive) = mpsc::sync_channel(1);
+        let read = move || {
+            if Instant::now() < end {
+                let _ = send.send(work());
+            } else {
+                desk_note!(
+                    "installed.reader",
+                    "request expired before the worker started"
+                );
+            }
+        };
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        let read = cerebellum_windows::desk_trace::carry(read);
         // Do not queue stale reads behind a blocked filesystem or COM call.
-        self.reader
-            .try_send(Box::new(move || {
-                if Instant::now() < end {
-                    let _ = send.send(work());
-                }
-            }))
-            .ok()?;
-        receive
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .ok()
+        desk_step!(
+            "installed.reader.enqueue",
+            self.reader.try_send(Box::new(read))
+        )
+        .ok()?;
+        desk_step!(
+            "installed.reader.recv_timeout",
+            receive.recv_timeout(end.saturating_duration_since(Instant::now()))
+        )
+        .ok()
     }
 
     pub(in crate::platform::windows) fn listed(&self, timeout: Duration) -> InstalledApps {
+        desk_note!("installed.listed", "remaining_budget={timeout:?}");
         let end = Instant::now() + timeout;
         let inventory = self.clone();
         self.read(end, move || inventory.read_list(end))
@@ -147,14 +175,26 @@ impl LaunchInventory {
             complete: true,
         };
         let scan_end = end.checked_sub(Duration::from_millis(25)).unwrap_or(end);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        let scan = cerebellum_windows::desk_trace::Step::start("installed.candidates");
         let (entries, complete) = candidates(scan_end);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        scan.detail(format_args!(
+            "candidates={} complete={complete}",
+            entries.len()
+        ));
         response.complete = complete;
         for (entry, final_path) in entries {
             if Instant::now() >= end {
+                desk_note!(
+                    "installed.read_list",
+                    "deadline before all candidates could be checked against verifier cache"
+                );
                 response.complete = false;
                 break;
             }
             if self.blocked(&entry, &final_path, None) {
+                desk_note!("installed.read_list", "blocked before verifier lookup");
                 continue;
             }
             match self.cached(&entry) {
@@ -164,12 +204,17 @@ impl LaunchInventory {
                     if let Principal::Unsigned { image_name, .. } = &mut facts.principal {
                         let Some(name) = final_path.file_name().and_then(|name| name.to_str())
                         else {
+                            desk_note!(
+                                "installed.read_list",
+                                "unsigned candidate final name unavailable"
+                            );
                             response.complete = false;
                             continue;
                         };
                         *image_name = name.to_owned();
                     }
                     if self.blocked(&entry, &final_path, Some(&facts)) {
+                        desk_note!("installed.read_list", "blocked after verifier lookup");
                         continue;
                     }
                     let app = InstalledApp {
@@ -186,7 +231,9 @@ impl LaunchInventory {
                     };
                     response.apps.push(app);
                 }
-                Some(State::Blocked) => (),
+                Some(State::Blocked) => {
+                    desk_note!("installed.read_list", "verifier blocked shell image")
+                }
                 _ => response.complete = false,
             }
         }
@@ -194,18 +241,42 @@ impl LaunchInventory {
     }
 
     fn cached(&self, entry: &Candidate) -> Option<State> {
-        let mut cache = self.cache.lock().ok()?;
+        // The lock error itself borrows the cache and adds no diagnostic detail.
+        let mut cache = desk_step!(
+            "installed.verifier.cache",
+            self.cache.lock().map_err(|_| "poisoned")
+        )
+        .ok()?;
         match cache.get(&entry.stamp) {
             Some(State::Read(facts)) => return Some(State::Read(facts.clone())),
             Some(State::Blocked) => return Some(State::Blocked),
-            Some(State::Pending) => return None,
-            Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => return None,
+            Some(State::Pending) => {
+                desk_note!("installed.verifier.cache", "pending verification");
+                return None;
+            }
+            Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => {
+                desk_note!(
+                    "installed.verifier.cache",
+                    "unreadable; retry backoff elapsed={:?}",
+                    time.elapsed()
+                );
+                return None;
+            }
             _ => (),
         }
         if cache.len() >= MAX_ENTRIES * 2 {
             cache.retain(|_, slot| matches!(slot, State::Pending));
         }
-        if self.verifier.try_send(entry.clone()).is_ok() {
+        if desk_step!(
+            "installed.verifier.enqueue",
+            self.verifier.try_send(VerifyWork {
+                entry: entry.clone(),
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace: cerebellum_windows::desk_trace::Context::capture(),
+            })
+        )
+        .is_ok()
+        {
             cache.insert(entry.stamp, State::Pending);
         }
         None
@@ -279,15 +350,30 @@ fn inspect(
     end: Instant,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     let unreadable = |_| IdentityError::ReadingUnavailable;
-    let lock = lock_image_file(&candidate.target).map_err(unreadable)?;
-    let final_path = lock.final_path().map_err(unreadable)?;
+    let lock = desk_step!(
+        "installed.inspect.lock_image_file",
+        lock_image_file(&candidate.target)
+    )
+    .map_err(unreadable)?;
+    let final_path =
+        desk_step!("installed.inspect.final_path", lock.final_path()).map_err(unreadable)?;
     if !local_executable(&final_path)
-        || FileStamp::read(lock.read_only_handle()).map_err(unreadable)? != candidate.stamp
+        || desk_step!(
+            "installed.inspect.file_stamp",
+            FileStamp::read(lock.read_only_handle())
+        )
+        .map_err(unreadable)?
+            != candidate.stamp
     {
+        desk_note!(
+            "installed.inspect",
+            "final path is not a local executable or image stamp changed"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     let (principal, original) = installed_file_principal(&lock, &final_path, end)?;
     if Instant::now() >= end {
+        desk_note!("installed.inspect", "deadline after principal read");
         return Err(IdentityError::Deadline);
     }
     Ok((
@@ -318,20 +404,33 @@ fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
         .and_then(|name| name.to_str())
         .ok_or(io::ErrorKind::InvalidData)?
         .to_owned();
-    let lock = lock_shortcut(&path)?;
-    let link = read_shortcut(&path)?;
+    let lock = desk_step!("installed.shortcut.lock", lock_shortcut(&path))?;
+    let link = desk_step!("installed.shortcut.read", read_shortcut(&path))?;
     if !link.arguments.is_empty() || title.is_empty() || !local_executable(&link.target) {
+        desk_note!(
+            "installed.shortcut",
+            "skipped: arguments_present={} title_empty={} local_executable={}",
+            !link.arguments.is_empty(),
+            title.is_empty(),
+            local_executable(&link.target)
+        );
         return Ok(None);
     }
-    let shortcut_stamp = FileStamp::read(&lock)?;
-    let file = lock_image_file(&link.target)?;
-    let final_path = file.final_path()?;
+    let shortcut_stamp = desk_step!("installed.shortcut.file_stamp", FileStamp::read(&lock))?;
+    let file = desk_step!(
+        "installed.candidate.lock_image_file",
+        lock_image_file(&link.target)
+    )?;
+    let final_path = desk_step!("installed.candidate.final_path", file.final_path())?;
     Ok(Some((
         Candidate {
             title,
             entry: path,
             target: link.target,
-            stamp: FileStamp::read(file.read_only_handle())?,
+            stamp: desk_step!(
+                "installed.candidate.file_stamp",
+                FileStamp::read(file.read_only_handle())
+            )?,
             shortcut_stamp,
         },
         final_path,
@@ -363,27 +462,35 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
     directories.reverse();
     'shortcuts: while let Some(directory) = directories.pop() {
         if Instant::now() >= end || remaining == 0 {
+            desk_note!(
+                "installed.candidates",
+                "walk stopped: exhausted_entry_bound={} remaining_entries={remaining}",
+                remaining == 0
+            );
             return (discovered, false);
         }
         remaining -= 1;
         if !visited.insert(directory.clone()) {
             continue;
         }
-        match std::fs::read_dir(directory) {
+        match desk_step!("installed.read_dir", std::fs::read_dir(directory)) {
             Ok(list) => {
                 for entry in list {
                     if Instant::now() >= end || remaining == 0 {
                         break 'shortcuts;
                     }
                     remaining -= 1;
-                    match entry.and_then(|entry| Ok((entry.path(), entry.metadata()?))) {
+                    match desk_step!(
+                        "installed.entry.metadata",
+                        entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)))
+                    ) {
                         // Never follow a reparse point found in the Start menu tree.
                         Ok((_, metadata)) if metadata.file_attributes() & 0x400 != 0 => (),
                         Ok((path, metadata)) if metadata.is_dir() => directories.push(path),
                         Ok((path, metadata))
                             if metadata.is_file() && extension_is(&path, "lnk") =>
                         {
-                            record(shortcut(path))
+                            record(desk_step!("installed.shortcut.candidate", shortcut(path)))
                         }
                         Ok(_) => (),
                         Err(err) => record(Err(err)),
@@ -394,6 +501,11 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
         }
     }
     if Instant::now() >= end || remaining == 0 {
+        desk_note!(
+            "installed.candidates",
+            "walk stopped: exhausted_entry_bound={} remaining_entries={remaining}",
+            remaining == 0
+        );
         return (discovered, false);
     }
     // Package registration does not prove which protected image activation would run.

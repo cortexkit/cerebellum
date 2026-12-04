@@ -2464,26 +2464,22 @@ where
         };
         let source = self.app_state_source.clone();
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
-        let listed = tokio::task::spawn_blocking(move || {
-            let start = std::time::Instant::now();
-            let mut running = source.running_apps()?;
-            let mut installed = source
-                .installed_apps(std::time::Duration::from_secs(2).saturating_sub(start.elapsed()));
-            // The applications no agent may use are left out of the list
-            // rather than refusing all of it.
-            running.retain(|app| !lookup.running_app_hidden(app));
-            installed
-                .apps
-                .retain(|app| !operator_apps::installed_app_blocked(app));
-            let filter = filter.as_deref();
-            running.retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
-            installed
-                .apps
-                .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
-            Ok::<_, AppStateReadError>((running, installed))
-        })
-        .await
-        .unwrap_or(Err(AppStateReadError::Unreadable));
+        let listed =
+            target_resolution::read_inventory(source, move |mut running, mut installed| {
+                // The applications no agent may use are left out of the list
+                // rather than refusing all of it.
+                running.retain(|app| !lookup.running_app_hidden(app));
+                installed
+                    .apps
+                    .retain(|app| !operator_apps::installed_app_blocked(app));
+                let filter = filter.as_deref();
+                running.retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
+                installed
+                    .apps
+                    .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
+                (running, installed)
+            })
+            .await;
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {

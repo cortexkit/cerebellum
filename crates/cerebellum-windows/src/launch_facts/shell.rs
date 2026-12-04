@@ -18,7 +18,16 @@ const ACTIVATION_MANAGER: GUID = GUID::from_u128(0x45ba127d_10a8_46ea_8ab7_56ea9
 const IACTIVATION_MANAGER: GUID = GUID::from_u128(0x2e941141_7f97_4756_ba1d_9decde894a3d);
 
 pub fn start_menu_directories() -> [io::Result<PathBuf>; 2] {
-    [&FOLDERID_Programs, &FOLDERID_CommonPrograms].map(known_folder_path)
+    [
+        crate::desk_step!(
+            "SHGetKnownFolderPath(FOLDERID_Programs)",
+            known_folder_path(&FOLDERID_Programs)
+        ),
+        crate::desk_step!(
+            "SHGetKnownFolderPath(FOLDERID_CommonPrograms)",
+            known_folder_path(&FOLDERID_CommonPrograms)
+        ),
+    ]
 }
 
 /// Read Program Files, Program Files (x86) and the user's local application
@@ -49,14 +58,23 @@ pub struct ShortcutFields {
 }
 
 pub fn read_shortcut(shortcut: &Path) -> io::Result<ShortcutFields> {
-    let _apartment = Apartment::mta()?;
-    let link = Interface::create(&SHELL_LINK, &ISHELL_LINK_W, CLSCTX_INPROC_SERVER)?;
-    let persist = link.query(&IPERSIST_FILE)?;
+    let _apartment = crate::desk_step!("shortcut.CoInitializeEx", Apartment::mta())?;
+    let link = crate::desk_step!(
+        "shortcut.CoCreateInstance(IShellLinkW)",
+        Interface::create(&SHELL_LINK, &ISHELL_LINK_W, CLSCTX_INPROC_SERVER)
+    )?;
+    let persist = crate::desk_step!(
+        "shortcut.QueryInterface(IPersistFile)",
+        link.query(&IPERSIST_FILE)
+    )?;
     let name = wide(shortcut.as_os_str())?;
     // IPersistFile (0000010b-0000-0000-c000-000000000046), ObjIdl.h:12032–12041, Load slot 5.
     let load: unsafe extern "system" fn(Raw, *const u16, u32) -> HRESULT =
         unsafe { persist.method(5) };
-    status(unsafe { load(persist.raw(), name.as_ptr(), 0) })?;
+    crate::desk_step!(
+        "shortcut.IPersistFile::Load",
+        status(unsafe { load(persist.raw(), name.as_ptr(), 0) })
+    )?;
 
     // IShellLinkW (000214f9-0000-0000-c000-000000000046), ShObjIdl_core.h:13764–13808:
     // GetPath slot 3, GetArguments slot 10. Do not call Resolve or expand environment variables.
@@ -65,16 +83,22 @@ pub fn read_shortcut(shortcut: &Path) -> io::Result<ShortcutFields> {
     let args: unsafe extern "system" fn(Raw, *mut u16, i32) -> HRESULT = unsafe { link.method(10) };
     let mut target = vec![0; 32768];
     let mut arguments = vec![0; 32768];
-    status(unsafe {
-        path(
-            link.raw(),
-            target.as_mut_ptr(),
-            target.len() as i32,
-            null_mut(),
-            4,
-        )
-    })?;
-    status(unsafe { args(link.raw(), arguments.as_mut_ptr(), arguments.len() as i32) })?;
+    crate::desk_step!(
+        "shortcut.IShellLinkW::GetPath",
+        status(unsafe {
+            path(
+                link.raw(),
+                target.as_mut_ptr(),
+                target.len() as i32,
+                null_mut(),
+                4,
+            )
+        })
+    )?;
+    crate::desk_step!(
+        "shortcut.IShellLinkW::GetArguments",
+        status(unsafe { args(link.raw(), arguments.as_mut_ptr(), arguments.len() as i32) })
+    )?;
     Ok(ShortcutFields {
         target: PathBuf::from(read_buffer(&target)?),
         arguments: read_buffer(&arguments)?,

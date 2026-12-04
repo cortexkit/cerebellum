@@ -266,9 +266,10 @@ pub(crate) fn open_relative_component(
     };
     if result < 0 {
         // Translate an NTSTATUS, not the thread's unrelated Win32 last error.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(result) } as i32,
-        ));
+        return Err(io::Error::from_raw_os_error({
+            crate::desk_note!("NtOpenFile(relative component)", "NTSTATUS={result:#010x}");
+            unsafe { RtlNtStatusToDosError(result) as i32 }
+        }));
     }
     // The successful open transfers this handle to the caller.
     Ok(unsafe { File::from_raw_handle(handle) })

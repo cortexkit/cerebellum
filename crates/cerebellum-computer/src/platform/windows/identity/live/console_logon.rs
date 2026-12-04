@@ -11,9 +11,9 @@ use cerebellum_windows::writability::{
     SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
 };
 use cerebellum_windows::{
-    lock_image_file, retain_image_process, shell_window_facts, system_windows_directory,
-    ImageMappingReading, ImageNamespace, ImageVolume, MicrosoftRootFacts, RetainedProcessHandle,
-    ShellWindowFacts,
+    desk_note, desk_step, lock_image_file, retain_image_process, shell_window_facts,
+    system_windows_directory, ImageMappingReading, ImageNamespace, ImageVolume, MicrosoftRootFacts,
+    RetainedProcessHandle, ShellWindowFacts,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -44,23 +44,42 @@ enum NamespaceWritability {
 
 impl ConsoleLogon {
     pub(super) fn read(deadline: Instant, catalog_proven: bool) -> Result<Self, IdentityError> {
-        let account = read_fact(console_account_facts())?;
-        let shell = require_input_shell(read_fact(shell_window_facts())?)?;
-        let process =
-            retain_image_process(shell.pid).map_err(|_| IdentityError::ReadingUnavailable)?;
-        let generation = current_generation(&process)?;
-        let token = read_fact(DesktopAclToken::current())?;
-        let evaluated = read_fact(token.facts())?;
-        let witness = read_fact(process.primary_desktop_token_facts())?;
-        require_logon(
-            &account.user_sid,
-            account.session,
-            &evaluated,
-            &witness,
-            &read_fact(administrators_sid())?,
+        let account = read_fact(desk_step!("console.account_facts", console_account_facts()))?;
+        let shell = input_shell()?;
+        let process = desk_step!("console.shell.OpenProcess", retain_image_process(shell.pid))
+            .map_err(|_| IdentityError::ReadingUnavailable)?;
+        let generation = desk_step!(
+            "console.shell.initial_generation",
+            current_generation(&process)
+        )?;
+        let token = read_fact(desk_step!(
+            "console.current_acl_token",
+            DesktopAclToken::current()
+        ))?;
+        let evaluated = read_fact(desk_step!("console.evaluated_token_facts", token.facts()))?;
+        let witness = read_fact(desk_step!(
+            "console.shell_token_facts",
+            process.primary_desktop_token_facts()
+        ))?;
+        let admins = read_fact(desk_step!(
+            "console.administrators_sid",
+            administrators_sid()
+        ))?;
+        desk_step!(
+            "console.require_logon",
+            require_logon(
+                &account.user_sid,
+                account.session,
+                &evaluated,
+                &witness,
+                &admins,
+            )
         )?;
         remaining(deadline)?;
-        explorer_signature(&process, deadline, catalog_proven)?;
+        desk_step!(
+            "console.explorer_signature",
+            explorer_signature(&process, deadline, catalog_proven)
+        )?;
         let logon = Self {
             token,
             process,
@@ -72,7 +91,7 @@ impl ConsoleLogon {
                 witness,
             },
         };
-        logon.recheck()?;
+        desk_step!("console.initial_recheck", logon.recheck())?;
         Ok(logon)
     }
 
@@ -82,7 +101,7 @@ impl ConsoleLogon {
         allow_writable: bool,
     ) -> Result<bool, IdentityError> {
         signer_namespace_writable(
-            &read_fact(namespace.volume())?,
+            &read_fact(desk_step!("console.executable_volume", namespace.volume()))?,
             self.namespace_reading(namespace.executable_namespace_access(&self.token)),
             allow_writable,
         )
@@ -93,7 +112,7 @@ impl ConsoleLogon {
         namespace: &ImageNamespace<'_>,
     ) -> Result<(), IdentityError> {
         signer_namespace_writable(
-            &read_fact(namespace.volume())?,
+            &read_fact(desk_step!("console.catalog_volume", namespace.volume()))?,
             self.namespace_reading(namespace.catalog_namespace_access(&self.token)),
             false,
         )
@@ -101,6 +120,7 @@ impl ConsoleLogon {
     }
 
     fn namespace_reading(&self, access: NamespaceAccessFacts) -> NamespaceWritability {
+        desk_note!("console.namespace_access", "dacl_write={:?} acl_token_ownership_privilege={:?} evaluated_ownership_privilege={:?} witness_ownership_privilege={:?}", access.dacl_grants_write, access.evaluated_ownership_privilege, self.sample.evaluated.ownership_privilege, self.sample.witness.ownership_privilege);
         Self::namespace_ownership_floor(
             access,
             self.sample.evaluated.ownership_privilege,
@@ -129,20 +149,35 @@ impl ConsoleLogon {
     }
 
     pub(super) fn recheck(&self) -> Result<(), IdentityError> {
-        let shell = require_input_shell(read_fact(shell_window_facts())?)?;
-        let account = read_fact(console_account_facts())?;
-        let evaluated = read_fact(self.token.facts())?;
-        let witness = read_fact(self.process.primary_desktop_token_facts())?;
-        let generation = current_generation(&self.process)?;
-        require_stable_logon(
-            &self.sample,
-            &Sample {
-                account,
-                shell,
-                generation,
-                evaluated,
-                witness,
-            },
+        let shell = input_shell()?;
+        let account = read_fact(desk_step!(
+            "console.recheck.account_facts",
+            console_account_facts()
+        ))?;
+        let evaluated = read_fact(desk_step!(
+            "console.recheck.evaluated_token_facts",
+            self.token.facts()
+        ))?;
+        let witness = read_fact(desk_step!(
+            "console.recheck.shell_token_facts",
+            self.process.primary_desktop_token_facts()
+        ))?;
+        let generation = desk_step!(
+            "console.recheck.shell_generation",
+            current_generation(&self.process)
+        )?;
+        desk_step!(
+            "console.require_stable_logon",
+            require_stable_logon(
+                &self.sample,
+                &Sample {
+                    account,
+                    shell,
+                    generation,
+                    evaluated,
+                    witness,
+                },
+            )
         )
     }
 }
@@ -153,6 +188,10 @@ fn signer_namespace_writable(
     allow_writable: bool,
 ) -> Result<bool, IdentityError> {
     if !volume.fixed_local || !matches!(volume.filesystem.as_str(), "NTFS" | "ReFS") {
+        desk_note!(
+            "console.namespace_volume",
+            "not a fixed local NTFS or ReFS volume"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     match writability {
@@ -163,12 +202,30 @@ fn signer_namespace_writable(
     }
 }
 
+fn input_shell() -> Result<ShellWindowFacts, IdentityError> {
+    let shell = read_fact(desk_step!(
+        "console.shell_window_facts",
+        shell_window_facts()
+    ))?;
+    desk_step!("console.require_input_shell", require_input_shell(shell))
+}
+
 fn require_input_shell(shell: Option<ShellWindowFacts>) -> Result<ShellWindowFacts, IdentityError> {
-    let shell = shell.ok_or(IdentityError::ReadingUnavailable)?;
+    let Some(shell) = shell else {
+        desk_note!("console.require_input_shell", "no shell HWND");
+        return Err(IdentityError::ReadingUnavailable);
+    };
     if shell.station != "WinSta0"
         || shell.input_desktop != shell.thread_desktop
         || shell.input_desktop != shell.shell_desktop
     {
+        desk_note!(
+            "console.require_input_shell",
+            "interactive_station={} input_matches_thread={} input_matches_shell={}",
+            shell.station == "WinSta0",
+            shell.input_desktop == shell.thread_desktop,
+            shell.input_desktop == shell.shell_desktop
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(shell)
@@ -179,23 +236,42 @@ fn explorer_signature(
     deadline: Instant,
     catalog_proven: bool,
 ) -> Result<(), IdentityError> {
-    let system_path = read_fact(system_windows_directory())?.join("explorer.exe");
+    let system_path = read_fact(desk_step!(
+        "console.GetSystemWindowsDirectoryW",
+        system_windows_directory()
+    ))?
+    .join("explorer.exe");
     // Bypass the session's drive map. Match the normalized path as well as
     // the retained process's mapped file to reject a redirected system name.
-    let image = read_fact(lock_image_file(Path::new(&global_path(&system_path))))?;
+    let image = read_fact(desk_step!(
+        "console.explorer.lock_image_file",
+        lock_image_file(Path::new(&global_path(&system_path)))
+    ))?;
     let mut expected = OsString::from(r"\\?\");
     expected.push(system_path);
-    let mapping = read_fact(process.image_mapping(&image))?;
-    let actual = read_fact(image.final_path())?;
-    require_explorer_image(
-        matches!(mapping, ImageMappingReading::SameFile(_)),
-        &actual,
-        Path::new(&expected),
+    let mapping = read_fact(desk_step!(
+        "console.explorer.image_mapping",
+        process.image_mapping(&image)
+    ))?;
+    let actual = read_fact(desk_step!(
+        "console.explorer.GetFinalPathNameByHandleW",
+        image.final_path()
+    ))?;
+    desk_step!(
+        "console.require_explorer_image",
+        require_explorer_image(
+            matches!(mapping, ImageMappingReading::SameFile(_)),
+            &actual,
+            Path::new(&expected),
+        )
     )?;
 
     // The ordinary app-identity path already needs this witness for its ACL
     // check. Read the mapped system image and Microsoft-root chain directly.
-    let namespace = read_fact(image.device_namespace())?;
+    let namespace = read_fact(desk_step!(
+        "console.explorer.device_namespace",
+        image.device_namespace()
+    ))?;
     explorer_signer(&namespace, deadline, catalog_proven, |_| {})
 }
 
@@ -212,22 +288,43 @@ fn explorer_signer(
     observe_embedded: impl FnOnce(&MicrosoftRootFacts),
 ) -> Result<(), IdentityError> {
     remaining(deadline)?;
-    let embedded = read_fact(namespace.embedded_microsoft_root())?;
+    let embedded = read_fact(desk_step!(
+        "console.explorer.embedded_microsoft_root",
+        namespace.embedded_microsoft_root()
+    ))?;
     observe_embedded(&embedded);
     if !matches!(embedded, MicrosoftRootFacts::EmbeddedAbsent) {
-        return require_microsoft_root(embedded);
+        return desk_step!(
+            "console.explorer.require_microsoft_root",
+            require_microsoft_root(embedded)
+        );
     }
-    let matches = read_fact(namespace.catalog_matches())?;
+    let matches = read_fact(desk_step!(
+        "console.explorer.catalog_matches",
+        namespace.catalog_matches()
+    ))?;
     require_catalog_context(!matches.is_empty(), catalog_proven)?;
     if matches.is_empty() {
+        desk_note!(
+            "console.explorer.catalog_matches",
+            "no embedded signature and no catalog membership"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     for member in matches {
         remaining(deadline)?;
-        let catalog = read_fact(member.catalog_namespace())?;
-        require_microsoft_root(read_fact(
-            namespace.catalog_microsoft_root(&member, &catalog),
-        )?)?;
+        let catalog = read_fact(desk_step!(
+            "console.explorer.catalog_namespace",
+            member.catalog_namespace()
+        ))?;
+        let root = read_fact(desk_step!(
+            "console.explorer.catalog_microsoft_root",
+            namespace.catalog_microsoft_root(&member, &catalog)
+        ))?;
+        desk_step!(
+            "console.explorer.require_microsoft_root",
+            require_microsoft_root(root)
+        )?;
     }
     Ok(())
 }
@@ -238,15 +335,21 @@ fn require_explorer_image(
     expected: &Path,
 ) -> Result<(), IdentityError> {
     if !mapped {
+        desk_note!("console.require_explorer_image", "mapped file not proven");
         return Err(IdentityError::ReadingUnavailable);
     }
     if !ordinal_eq_ignore_case(actual.as_os_str(), expected.as_os_str()) {
+        desk_note!(
+            "console.require_explorer_image",
+            "final path is not the expected protected system path"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(())
 }
 
 fn require_microsoft_root(reading: MicrosoftRootFacts) -> Result<(), IdentityError> {
+    desk_note!("console.explorer.microsoft_root_facts", "{reading:?}");
     // WinTrust already reported success. As in the bridge's cached-revocation
     // rule, missing cache data is the only permitted primary-chain error.
     const OFFLINE_BITS: u32 =
@@ -263,13 +366,26 @@ fn require_microsoft_root(reading: MicrosoftRootFacts) -> Result<(), IdentityErr
 
 fn require_stable_logon(before: &Sample, after: &Sample) -> Result<(), IdentityError> {
     if before.generation != after.generation {
+        desk_note!("console.require_stable_logon", "shell generation changed");
         return Err(IdentityError::ProcessChanged);
     }
     if before.shell != after.shell || before.account != after.account {
+        desk_note!(
+            "console.require_stable_logon",
+            "shell_changed={} account_changed={}",
+            before.shell != after.shell,
+            before.account != after.account
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
-    require_stable_token(&before.evaluated, &after.evaluated)?;
-    require_stable_token(&before.witness, &after.witness)?;
+    desk_step!(
+        "console.recheck.evaluated_token_stable",
+        require_stable_token(&before.evaluated, &after.evaluated)
+    )?;
+    desk_step!(
+        "console.recheck.shell_token_stable",
+        require_stable_token(&before.witness, &after.witness)
+    )?;
     Ok(())
 }
 
@@ -291,26 +407,43 @@ fn require_logon(
     admins: &[u8],
 ) -> Result<(), IdentityError> {
     if evaluated.user_sid != console_sid || witness.user_sid != console_sid {
+        desk_note!("console.require_logon", "console SID mismatch");
         return Err(IdentityError::ReadingUnavailable);
     }
     if evaluated.session != session || witness.session != session {
+        desk_note!("console.require_logon", "session mismatch");
         return Err(IdentityError::ReadingUnavailable);
     }
     if evaluated.authentication_id != witness.authentication_id {
+        desk_note!("console.require_logon", "authentication ID mismatch");
         return Err(IdentityError::ReadingUnavailable);
     }
     if witness.elevated {
+        desk_note!("console.require_logon", "shell token elevated");
         return Err(IdentityError::ReadingUnavailable);
     }
     if evaluated.restricted || witness.restricted {
+        desk_note!("console.require_logon", "restricted token");
         return Err(IdentityError::ReadingUnavailable);
     }
-    if logon_group(&evaluated.groups)? != logon_group(&witness.groups)? {
+    if desk_step!(
+        "console.evaluated_logon_group",
+        logon_group(&evaluated.groups)
+    )? != desk_step!("console.shell_logon_group", logon_group(&witness.groups))?
+    {
+        desk_note!("console.require_logon", "logon group mismatch");
         return Err(IdentityError::ReadingUnavailable);
     }
-    let evaluated = effective_groups(&evaluated.groups, admins)?;
-    let witness = effective_groups(&witness.groups, admins)?;
+    let evaluated = desk_step!(
+        "console.evaluated_effective_groups",
+        effective_groups(&evaluated.groups, admins)
+    )?;
+    let witness = desk_step!(
+        "console.shell_effective_groups",
+        effective_groups(&witness.groups, admins)
+    )?;
     if !groups_match(&evaluated, &witness, admins) {
+        desk_note!("console.require_logon", "effective group mismatch");
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(())

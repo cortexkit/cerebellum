@@ -141,7 +141,11 @@ fn namespace_access_facts(
 ) -> NamespaceAccessFacts {
     let dacl_grants_write = inspect_namespace_with(token, ancestors, leaf, executable);
     let evaluated_ownership_privilege = if dacl_grants_write == Some(false) {
-        desktop_subject::has_ownership_privilege(token).ok()
+        crate::desk_step!(
+            "namespace.token_ownership_privilege",
+            desktop_subject::has_ownership_privilege(token)
+        )
+        .ok()
     } else {
         None
     };
@@ -172,15 +176,21 @@ fn inspect_namespace_with(
 ) -> Option<bool> {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
-        if probe.saw_grant(namespace_access_check(
-            token,
-            directory,
-            namespace_directory_mask(index, ancestors.len(), executable),
+        if probe.saw_grant(crate::desk_step!(
+            "namespace.ancestor_access_check",
+            namespace_access_check(
+                token,
+                directory,
+                namespace_directory_mask(index, ancestors.len(), executable),
+            )
         )) {
             return Some(true);
         }
     }
-    if probe.saw_grant(namespace_access_check(token, leaf, IMAGE_FILE_MASK)) {
+    if probe.saw_grant(crate::desk_step!(
+        "namespace.image_access_check",
+        namespace_access_check(token, leaf, IMAGE_FILE_MASK)
+    )) {
         return Some(true);
     }
     (!probe.incomplete).then_some(false)
@@ -367,8 +377,14 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
 }
 
 fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
-    let descriptor = namespace_security_descriptor(file)?;
-    require_no_resource_policy(&descriptor)?;
+    let descriptor = crate::desk_step!(
+        "namespace.GetSecurityInfo",
+        namespace_security_descriptor(file)
+    )?;
+    crate::desk_step!(
+        "namespace.require_no_resource_policy",
+        require_no_resource_policy(&descriptor)
+    )?;
     let mut present = 0;
     let mut dacl = null_mut();
     let mut defaulted = 0;
@@ -396,7 +412,8 @@ fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Re
             }
         }
     }
-    let (granted, access_status) = maximum_allowed(token, &descriptor)?;
+    let (granted, access_status) =
+        crate::desk_step!("namespace.AccessCheck", maximum_allowed(token, &descriptor))?;
     Ok(access_status && granted & mask != 0)
 }
 

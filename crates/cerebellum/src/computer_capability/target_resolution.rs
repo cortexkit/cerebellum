@@ -1,4 +1,36 @@
 use super::*;
+use cerebellum_computer::app_state::source::{InstalledApps, RunningApp};
+
+type Inventory = (Vec<RunningApp>, InstalledApps);
+
+pub(super) async fn read_inventory(
+    source: Arc<dyn AppStateSource>,
+    filter: impl FnOnce(Vec<RunningApp>, InstalledApps) -> Inventory + Send + 'static,
+) -> Result<Inventory, AppStateReadError> {
+    #[cfg(windows)]
+    {
+        let installed_source = source.clone();
+        let (running, installed) = windows_source::list_apps(
+            move || source.running_apps(),
+            move |timeout| installed_source.installed_apps(timeout),
+        )
+        .await?;
+        // The running-app filter can read the process executable.
+        tokio::task::spawn_blocking(move || filter(running, installed))
+            .await
+            .map_err(|_| AppStateReadError::Unreadable)
+    }
+    #[cfg(not(windows))]
+    tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let running = source.running_apps()?;
+        let installed = source
+            .installed_apps(std::time::Duration::from_secs(2).saturating_sub(start.elapsed()));
+        Ok(filter(running, installed))
+    })
+    .await
+    .unwrap_or(Err(AppStateReadError::Unreadable))
+}
 
 impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
 where

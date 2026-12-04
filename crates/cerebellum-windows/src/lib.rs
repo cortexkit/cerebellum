@@ -28,6 +28,39 @@ compile_error!("desk-probe is forbidden in Windows release builds");
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use capture_facts::{take_desk_capture_closes, DeskCaptureClose};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub mod desk_trace;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_step {
+    ($name:expr, $result:expr) => {
+        $crate::desk_trace::Step::start($name).result($result)
+    };
+}
+#[cfg(all(windows, not(all(feature = "desk-probe", debug_assertions))))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_step {
+    ($name:expr, $result:expr) => {
+        $result
+    };
+}
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_note {
+    ($name:expr, $($detail:tt)*) => {
+        $crate::desk_trace::Step::start($name).detail(format_args!($($detail)*))
+    };
+}
+#[cfg(all(windows, not(all(feature = "desk-probe", debug_assertions))))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_note {
+    ($name:expr, $($detail:tt)*) => {{}};
+}
 #[cfg(windows)]
 mod devtools_pipe;
 #[cfg(windows)]

@@ -10,6 +10,7 @@ use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -72,6 +73,12 @@ where
             return Box::pin(self.serve_linux_open_app(session, request, context)).await;
         }
         let source = self.app_state_source.clone();
+        #[cfg(windows)]
+        let listed = super::windows_source::read_installed(move || {
+            source.installed_apps(super::windows_source::INVENTORY_BOUND)
+        })
+        .await;
+        #[cfg(not(windows))]
         let listed =
             tokio::task::spawn_blocking(move || source.installed_apps(Duration::from_secs(2)))
                 .await

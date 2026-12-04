@@ -184,27 +184,39 @@ pub struct ShellWindowFacts {
 }
 
 pub fn shell_window_facts() -> io::Result<Option<ShellWindowFacts>> {
-    let input_desktop = input_desktop_name()?;
+    let input_desktop = crate::desk_step!("shell.OpenInputDesktop/name", input_desktop_name())?;
     // Read the shell registered on the caller's desktop, then report the
     // desktops involved so the caller can compare them to the input desktop.
     let hwnd = unsafe { GetShellWindow() };
     if hwnd.is_null() {
+        crate::desk_note!("shell.GetShellWindow", "no registered shell HWND");
         return Ok(None);
     }
     let mut pid = 0;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if tid == 0 || pid == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        crate::desk_note!("shell.GetWindowThreadProcessId", "{error:?}");
+        return Err(error);
     }
     Ok(Some(ShellWindowFacts {
         hwnd: hwnd as usize,
         pid,
         tid,
         // These calls borrow handles owned by the process or thread.
-        station: object_name(unsafe { GetProcessWindowStation() })?,
+        station: crate::desk_step!(
+            "shell.GetProcessWindowStation/name",
+            object_name(unsafe { GetProcessWindowStation() })
+        )?,
         input_desktop,
-        thread_desktop: object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })?,
-        shell_desktop: object_name(unsafe { GetThreadDesktop(tid) })?,
+        thread_desktop: crate::desk_step!(
+            "shell.GetThreadDesktop(caller)/name",
+            object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })
+        )?,
+        shell_desktop: crate::desk_step!(
+            "shell.GetThreadDesktop(shell)/name",
+            object_name(unsafe { GetThreadDesktop(tid) })
+        )?,
     }))
 }
 

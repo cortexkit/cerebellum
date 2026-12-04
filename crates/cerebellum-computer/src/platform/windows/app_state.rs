@@ -768,6 +768,11 @@ impl AppStateSource for WindowsAppStateSource {
     }
 
     fn installed_apps(&self, timeout: Duration) -> InstalledApps {
+        cerebellum_windows::desk_note!(
+            "WindowsAppStateSource::installed_apps",
+            "launch_inventory={} budget={timeout:?}",
+            self.launch.is_some()
+        );
         self.launch
             .as_ref()
             .map(|launch| launch.listed(timeout))

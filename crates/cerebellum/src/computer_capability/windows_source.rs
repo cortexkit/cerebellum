@@ -1,9 +1,58 @@
 //! Native Windows sources for the rows admitted by production assembly.
 
 use super::{operator_apps, windows_identity, ComputerPlane};
+use cerebellum_computer::app_state::source::{AppStateReadError, InstalledApps, RunningApp};
 use cerebellum_computer::platform::windows::app_state::WindowsAppStateSource;
 use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_windows::{desk_note, desk_step};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) const INVENTORY_BOUND: Duration = Duration::from_secs(2);
+
+pub(super) async fn list_apps(
+    running: impl FnOnce() -> Result<Vec<RunningApp>, AppStateReadError> + Send + 'static,
+    installed: impl FnOnce(Duration) -> InstalledApps + Send + 'static,
+) -> Result<(Vec<RunningApp>, InstalledApps), AppStateReadError> {
+    // Both readers can spend the whole window in native calls. Run them in
+    // parallel so a slow running-identity read cannot starve the Start menu.
+    let start = Instant::now();
+    let running = move || desk_step!("list_apps.running_apps", running());
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let running = cerebellum_windows::desk_trace::carry(running);
+    let (running, installed) = tokio::join!(
+        tokio::task::spawn_blocking(running),
+        read_installed(move || installed(INVENTORY_BOUND.saturating_sub(start.elapsed()))),
+    );
+    Ok((
+        running.map_err(|_| AppStateReadError::Unreadable)??,
+        installed,
+    ))
+}
+
+pub(super) async fn read_installed(
+    read: impl FnOnce() -> InstalledApps + Send + 'static,
+) -> InstalledApps {
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let read = {
+        use cerebellum_windows::desk_trace::{carry, Step};
+        carry(move || {
+            let step = Step::start("installed_apps");
+            let inventory = read();
+            step.detail(format_args!(
+                "count={} complete={}",
+                inventory.apps.len(),
+                inventory.complete
+            ));
+            inventory
+        })
+    };
+    desk_step!(
+        "installed_apps.join",
+        tokio::task::spawn_blocking(read).await
+    )
+    .unwrap_or_default()
+}
 
 impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B, R, T, S, D> {
     pub(crate) fn configure_windows_desktop(
@@ -12,15 +61,54 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
         launch_admitted: bool,
     ) {
         let mut source = WindowsAppStateSource::new(windows_identity::blocked);
+        desk_note!(
+            "configure_windows_desktop",
+            "launch_admitted={launch_admitted}"
+        );
         if launch_admitted {
-            if let Ok(inventory_source) = source.clone().with_launch_inventory(|name| {
-                operator_apps::identity_blocked(name)
-                    || operator_apps::title_names_operator_app(name)
-            }) {
+            if let Ok(inventory_source) = desk_step!(
+                "LaunchInventory::start",
+                source.clone().with_launch_inventory(|name| {
+                    operator_apps::identity_blocked(name)
+                        || operator_apps::title_names_operator_app(name)
+                })
+            ) {
                 source = inventory_source;
             }
         }
         self.app_state_source = Arc::new(source);
         self.permissions = permissions;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_list_apps_installed_read_runs_while_running_read_is_stalled() {
+        let (installed_started, wait_for_installed) = std::sync::mpsc::channel();
+        let (_, inventory) = list_apps(
+            move || {
+                wait_for_installed
+                    .recv_timeout(INVENTORY_BOUND)
+                    .map_err(|_| AppStateReadError::Unreadable)?;
+                Ok(Vec::new())
+            },
+            move |timeout| {
+                assert!(
+                    !timeout.is_zero(),
+                    "running read consumed the installed budget"
+                );
+                installed_started.send(()).unwrap();
+                InstalledApps {
+                    apps: Vec::new(),
+                    complete: true,
+                }
+            },
+        )
+        .await
+        .expect("installed reader did not run while the running reader was stalled");
+        assert!(inventory.complete);
     }
 }
