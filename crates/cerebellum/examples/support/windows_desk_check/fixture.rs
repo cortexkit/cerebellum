@@ -13,12 +13,14 @@ use std::{
 
 pub(super) const FIRST: &str = "CK Desk Fixture A";
 pub(super) const SECOND: &str = "CK Desk Fixture B";
+pub(super) const HANDOFF_TITLE: &str = "Click this window to continue the desk check";
 const COVER: &str = "CK Desk Fixture Cover";
 const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
 pub(super) const STALL: u32 = 0x8002;
 const ACTIVATE_COVER: u32 = 0x8003;
 const DESTROY_INVOKE: u32 = 0x8004;
+const HANDOFF_PROMPT: u32 = 0x8005;
 pub(super) const BLOCK_POSTS: &str = "CerebellumDeskBlockPosts";
 pub(super) const BLOCK_COMPLETED: &str = "CerebellumDeskBlockCompleted";
 pub(super) const STALL_COMPLETED: &str = "CerebellumDeskStallCompleted";
@@ -149,6 +151,10 @@ impl Process {
             return None;
         }
         window_count(frame as Hwnd, property)
+    }
+
+    pub(super) fn handoff_prompt(&mut self, frame: u32, visible: bool) -> io::Result<()> {
+        self.post(frame, HANDOFF_PROMPT, usize::from(visible), 0)
     }
 }
 
@@ -328,6 +334,17 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
         }
         return 0;
     }
+    if message == HANDOFF_PROMPT {
+        // The helper changes only its own A window's title, without activation.
+        // SAFETY: user32 supplies this procedure's HWND and the title is terminated.
+        unsafe {
+            SetWindowTextW(
+                window,
+                wide(if w == 0 { FIRST } else { HANDOFF_TITLE }).as_ptr(),
+            )
+        };
+        return 0;
+    }
     let mut completed = None;
     let text = match (message, (w & 0xffff) as i32) {
         (0x0111, INVOKE) => "CK DESK INVOKED",
@@ -339,7 +356,7 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
                 return unsafe { DefWindowProcW(window, message, w, l) };
             }
             increment(window, BLOCK_POSTS);
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(crate::setup::BLOCK_HOLD);
             completed = Some(BLOCK_COMPLETED);
             "CK DESK BLOCK FINISHED"
         }
@@ -392,7 +409,7 @@ fn make_windows(cover: bool) -> io::Result<()> {
                 wide(title).as_ptr(),
                 0x00cf0000,
                 80,
-                80,
+                if title == SECOND { 125 } else { 80 },
                 510,
                 325,
                 null_mut(),

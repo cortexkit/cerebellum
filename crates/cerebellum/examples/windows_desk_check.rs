@@ -1,6 +1,9 @@
 //! Operator-run native Windows desktop checklist. Never run this in CI or on
 //! an operator's regular desktop. Use the runner from a disposable, signed-in
-//! console VM and leave the keyboard and mouse alone while it runs.
+//! console VM and leave the keyboard and mouse alone while it runs, except
+//! at the explicit checkpoint if the runner forwards `--operator-handoff`.
+//! At that checkpoint, click the title bar of the owned fixture when it asks,
+//! then leave input alone again. The default does not request a handoff.
 //!
 //! In the guest (e.g. through `prlctl exec`), run
 //! `powershell -NoProfile -File windows-desk-run.ps1 -Binary C:\staging\windows_desk_check.exe -Approved`.

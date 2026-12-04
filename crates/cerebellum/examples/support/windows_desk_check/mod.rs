@@ -33,6 +33,7 @@ use subc_protocol::{
 use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
+mod handoff;
 mod rows;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -89,6 +90,8 @@ struct Run {
     scratch: PathBuf,
     log: fs::File,
     failures: usize,
+    operator_handoff: bool,
+    image_phase: Option<Duration>,
 }
 
 impl Run {
@@ -125,7 +128,7 @@ impl Run {
         Ok(scratch)
     }
 
-    fn prepare() -> Result<Self> {
+    fn prepare(operator_handoff: bool) -> Result<Self> {
         let scratch = Self::scratch()?;
         let log = fs::OpenOptions::new()
             .write(true)
@@ -136,6 +139,8 @@ impl Run {
             scratch,
             log,
             failures: 0,
+            operator_handoff,
+            image_phase: None,
         })
     }
 
@@ -251,6 +256,19 @@ impl Probe {
         args: Value,
         stop: bool,
     ) -> Result<Value> {
+        self.call_at_reply(run, label, name, args, stop, || {})
+            .await
+    }
+
+    async fn call_at_reply(
+        &self,
+        run: &mut Run,
+        label: &str,
+        name: &'static str,
+        args: Value,
+        stop: bool,
+        observe_reply: impl FnOnce(),
+    ) -> Result<Value> {
         let identity = JournalIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
             principal: CALLER.into(),
@@ -272,16 +290,27 @@ impl Probe {
         // in each enclosing poll frame, so an unboxed serve future would be
         // copied into this call, every row function and the runtime's
         // block_on frames. Boxing keeps only a pointer in those frames.
-        let reply = run
+        let observe_image = name == "computer.read_state" && args["include_image"] == true;
+        let (reply, image_phase) = run
             .trace
             .scope(name, async {
                 if stop {
-                    Box::pin(self.calls.stop_windows_launch(args, identity, consent)).await
+                    (
+                        Box::pin(self.calls.stop_windows_launch(args, identity, consent)).await,
+                        None,
+                    )
                 } else {
-                    Box::pin(self.calls.serve_windows(name, args, identity, consent)).await
+                    let call = Box::pin(self.calls.serve_windows(name, args, identity, consent));
+                    if observe_image {
+                        cerebellum::desk_probe::windows_image_phase(call).await
+                    } else {
+                        (call.await, None)
+                    }
                 }
             })
             .await;
+        observe_reply();
+        run.image_phase = image_phase;
         let mut summary = reply.clone();
         if let Some(fields) = summary.as_object_mut() {
             if let Some(tree) = fields.remove("state_text") {
@@ -344,10 +373,12 @@ pub(super) fn main() -> i32 {
 }
 
 fn run_approved() -> i32 {
-    if let Some(mode) = env::args().nth(1) {
-        return fixture::helper(&mode);
-    }
-    let Ok(mut run) = Run::prepare() else {
+    let operator_handoff = match env::args().nth(1).as_deref() {
+        Some("--operator-handoff") if env::args().nth(2).is_none() => true,
+        Some(mode) => return fixture::helper(mode),
+        None => false,
+    };
+    let Ok(mut run) = Run::prepare(operator_handoff) else {
         return 2;
     };
     let result = (|| -> Result<()> {
@@ -404,6 +435,8 @@ mod tests {
             scratch: PathBuf::new(),
             log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
             failures: 0,
+            operator_handoff: false,
+            image_phase: None,
         };
         run_check(&mut run, PROBE_LAYERS_STACK_BYTES).expect("the launch rows ran to their end");
     }

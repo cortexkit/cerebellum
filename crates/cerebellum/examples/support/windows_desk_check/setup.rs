@@ -1,4 +1,32 @@
+use std::time::Duration;
+
 type WindowOwner = (u32, u32);
+pub(super) const BLOCK_HOLD: Duration = Duration::from_secs(12);
+
+pub(super) fn may_test_foreground(expected: WindowOwner, observed: Option<WindowOwner>) -> bool {
+    observed == Some(expected)
+}
+
+pub(super) fn handoff_confirmed(
+    elapsed_since_click: Option<Duration>,
+    expected: WindowOwner,
+    observed: Option<WindowOwner>,
+) -> bool {
+    elapsed_since_click.is_some_and(|age| age <= Duration::from_secs(1))
+        && may_test_foreground(expected, observed)
+}
+
+pub(super) fn fresh_image_within_budget(
+    exact_changed_image: bool,
+    marker_seen: bool,
+    image_phase: Option<Duration>,
+) -> bool {
+    exact_changed_image
+        && marker_seen
+        && image_phase.is_some_and(|elapsed| {
+            elapsed <= Duration::from_millis(cerebellum::budgets::CAPTURE_IMAGE_MS)
+        })
+}
 
 pub(super) fn run_approved(
     approved: bool,
@@ -29,6 +57,53 @@ pub(super) fn may_transfer_foreground(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_desk_skips_the_foreground_arm_before_reading_without_exact_ownership() {
+        let owned = (10, 100);
+        assert!(may_test_foreground(owned, Some(owned)));
+        for observed in [None, Some((10, 200)), Some((20, 100)), Some((20, 200))] {
+            assert!(!may_test_foreground(owned, observed));
+        }
+    }
+
+    #[test]
+    fn windows_desk_handoff_requires_a_recent_click_and_exact_foreground() {
+        let owned = (10, 100);
+        let recent = Some(Duration::from_millis(20));
+        assert!(handoff_confirmed(recent, owned, Some(owned)));
+        assert!(!handoff_confirmed(recent, owned, Some((10, 200))));
+        assert!(!handoff_confirmed(recent, owned, Some((20, 100))));
+        assert!(!handoff_confirmed(None, owned, Some(owned)));
+        assert!(!handoff_confirmed(
+            Some(Duration::from_secs(2)),
+            owned,
+            Some(owned)
+        ));
+    }
+
+    #[test]
+    fn windows_desk_block_hold_outlasts_two_uia_windows() {
+        let uia = cerebellum_computer::app_state::source::ReadBounds::default().timeout;
+        assert!(
+            BLOCK_HOLD > 2 * uia,
+            "hold must outlast the action and readback bounds"
+        );
+    }
+
+    #[test]
+    fn windows_desk_freshness_uses_measured_image_phase_not_whole_read() {
+        let image = Some(Duration::from_secs(2));
+        assert!(fresh_image_within_budget(true, true, image));
+        assert!(!fresh_image_within_budget(false, true, image));
+        assert!(!fresh_image_within_budget(true, false, image));
+        assert!(!fresh_image_within_budget(true, true, None));
+        assert!(!fresh_image_within_budget(
+            true,
+            true,
+            Some(Duration::from_millis(2001))
+        ));
+    }
 
     #[test]
     fn windows_desk_initializes_display_before_running_approved_probe() {

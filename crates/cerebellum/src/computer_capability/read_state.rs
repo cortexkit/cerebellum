@@ -785,6 +785,8 @@ where
         image_plan.gate = Some(work.gate());
         // The read's own row records any front this call made.
         fronting::action_row_started();
+        #[cfg(all(windows, feature = "desk-probe"))]
+        let image_phase = crate::desk_probe::take_windows_image_phase();
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
@@ -851,7 +853,9 @@ where
                     }
                 };
                 if let Some(plan) = &image_plan.background_picture {
-                    return read_image_background::capture(
+                    #[cfg(all(windows, feature = "desk-probe"))]
+                    let began = image_phase.as_ref().map(|_| std::time::Instant::now());
+                    let captured = read_image_background::capture(
                         backend,
                         &grant,
                         plan,
@@ -860,6 +864,11 @@ where
                         &trace,
                         make_driver.as_ref(),
                     );
+                    #[cfg(all(windows, feature = "desk-probe"))]
+                    if let Some((observed, began)) = image_phase.zip(began) {
+                        let _ = observed.send(began.elapsed());
+                    }
+                    return captured;
                 }
                 // The observed bracket posts a heartbeat, just as keys does;
                 // do not mistake that input for the person's next action.

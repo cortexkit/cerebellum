@@ -15,6 +15,30 @@ use tokio::sync::mpsc;
 
 use crate::{CancelHandle, HealthState, JournalPersistence, Planes, TerminalArbiter};
 
+#[cfg(windows)]
+tokio::task_local! {
+    static WINDOWS_IMAGE_PHASE: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<Duration>>>;
+}
+
+/// Observe only the background image phase of the Windows desk call. The
+/// observation is separate from the served reply and cannot outlive this call.
+#[cfg(windows)]
+pub async fn windows_image_phase<T>(work: impl Future<Output = T>) -> (T, Option<Duration>) {
+    let (observed, mut elapsed) = tokio::sync::oneshot::channel();
+    let result = WINDOWS_IMAGE_PHASE
+        .scope(std::cell::RefCell::new(Some(observed)), work)
+        .await;
+    (result, elapsed.try_recv().ok())
+}
+
+#[cfg(windows)]
+pub(crate) fn take_windows_image_phase() -> Option<tokio::sync::oneshot::Sender<Duration>> {
+    WINDOWS_IMAGE_PHASE
+        .try_with(|phase| phase.take())
+        .ok()
+        .flatten()
+}
+
 pub struct DeskProbeCalls {
     planes: Planes,
     correlation: AtomicU64,

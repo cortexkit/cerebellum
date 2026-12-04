@@ -1,5 +1,6 @@
 use super::{
     fixture::{self, Process},
+    handoff::{self, Foreground},
     *,
 };
 use crate::readback::{
@@ -499,7 +500,18 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
     actions(run, probe, target, az, a).await?;
-    blocking_action(run, probe, &child, target, az, a, true).await?;
+    let handoff_permitted = !run.operator_handoff || handoff::operator(run, &mut child, a).await?;
+    let front = Foreground::observe();
+    if handoff_permitted && front.matches(a, child.pid()) {
+        blocking_action(run, probe, &child, target, az, a, true).await?;
+    } else {
+        run.row(
+            "E.blocking_foreground_refusal",
+            FIXTURE,
+            false,
+            format_args!("foreground setup required owned hwnd={a} pid={}; {}; no read or dispatch attempted; use --operator-handoff", child.pid(), front.describe()),
+        )?;
+    }
 
     let cover_binary = run.scratch.join("windows-desk-cover.exe");
     fs::copy(env::current_exe()?, &cover_binary)?;
@@ -510,12 +522,36 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         .ok_or("cover fixture produced no owned HWND")?
         .number;
     let _ = record_identity(run, "Win32 cover fixture", cover.pid())?;
-    establish_cover_foreground(&mut child, a, &mut cover, covering).await?;
+    if handoff_permitted {
+        establish_cover_foreground(&mut child, a, &mut cover, covering).await?;
+    }
     blocking_action(run, probe, &child, target, az, a, false).await?;
     stale_actions(run, probe, &mut child, target, bz, a, b).await?;
     stall_recovery(run, probe, &mut child, target, a).await?;
-    capture(run, probe, &mut child, target, a, covering).await?;
-    fronting(run, probe, &grant, &mut child, a, &mut cover, covering).await?;
+    let cover_owner = (covering, cover.pid());
+    capture(
+        run,
+        probe,
+        &mut child,
+        target,
+        a,
+        cover_owner,
+        handoff_permitted,
+    )
+    .await?;
+    if handoff_permitted {
+        fronting(run, probe, &grant, &mut child, a, &mut cover, covering).await?;
+    } else {
+        run.row(
+            "F",
+            FIXTURE,
+            false,
+            format_args!(
+                "foreground handoff not confirmed; no native bracket attempted; {}",
+                Foreground::observe().describe()
+            ),
+        )?;
+    }
     child.minimize(a)?;
     let minimized = probe
         .call(
@@ -609,12 +645,7 @@ async fn actions(run: &mut Run, probe: &Probe, target: &str, az: &str, a: u32) -
         };
         run.row(row, FIXTURE, reply["outcome"] == expected && (expected != "completed" || effect == Some(true)), format_args!("hwnd={a} element_id={id} outcome={} expected={expected} effect_on_exact_target={effect:?} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
     }
-    run.row(
-        "E.provider_failed",
-        FIXTURE,
-        false,
-        format_args!("stock Win32 proxy does not supply a controlled provider HRESULT failure"),
-    )?;
+    run.line(format_args!("E.provider_failed SKIP commit={COMMIT} app={FIXTURE} not reachable on stock Win32 controls; HRESULT mapping unit test: accessibility::tests::hresult_categories_keep_distinct_recovery_paths"))?;
     Ok(())
 }
 
@@ -670,13 +701,19 @@ async fn blocking_action(
         ).map_err(Into::into);
     };
     let began = Instant::now();
+    let mut counts_at_reply = None;
     let reply = probe
-        .call(
+        .call_at_reply(
             run,
             row,
             "computer.press_element",
             json!({"element_id":id}),
             false,
+            || {
+                counts_at_reply = child
+                    .count(a, fixture::BLOCK_POSTS)
+                    .zip(child.count(a, fixture::BLOCK_COMPLETED));
+            },
         )
         .await?;
     let elapsed_ms = began.elapsed().as_millis();
@@ -685,7 +722,7 @@ async fn blocking_action(
     // Let the owned UI thread finish an observed blocking dispatch before the
     // following rows ask its provider to read anything else.
     let completed = !foreground
-        && wait_for_fixture(Duration::from_secs(6), || {
+        && wait_for_fixture(crate::setup::BLOCK_HOLD, || {
             child
                 .count(a, fixture::BLOCK_COMPLETED)
                 .is_some_and(|count| count.checked_sub(completed_before) == Some(1))
@@ -701,10 +738,10 @@ async fn blocking_action(
         } else {
             reply["outcome"] == "dispatch_outcome_unknown"
                 && posts == Some(1)
+                && counts_at_reply == Some((posts_before + 1, completed_before))
                 && completed
-                && elapsed_ms < 5000
         };
-    run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} block_completed={completed} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
+    run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} counts_before=({posts_before},{completed_before}) counts_at_reply={counts_at_reply:?} block_completed={completed} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
     Ok(())
 }
 
@@ -872,30 +909,46 @@ async fn capture(
     child: &mut Process,
     target: &str,
     a: u32,
-    cover: u32,
+    (cover, cover_pid): (u32, u32),
+    handoff_permitted: bool,
 ) -> Result<()> {
-    let front = foreground_window_number();
-    let stack = desktop_z_order()?;
-    let bounds = |hwnd| window_state_facts(hwnd).ok().map(|facts| facts.bounds);
-    let covered = front == Some(cover)
-        && bounds(a).is_some_and(|target| bounds(cover) == Some(target))
-        && stack
+    let front = Foreground::observe();
+    let covered = if handoff_permitted && front.matches(cover, cover_pid) {
+        let stack = desktop_z_order()?;
+        let bounds = |hwnd| window_state_facts(hwnd).ok().map(|facts| facts.bounds);
+        let same_bounds = bounds(a).is_some_and(|target| bounds(cover) == Some(target));
+        let above = stack
             .iter()
             .position(|&n| n == cover)
             .zip(stack.iter().position(|&n| n == a))
             .is_some_and(|(cover, target)| cover < target);
+        if !same_bounds || !above {
+            run.row("C.covered", FIXTURE, false, format_args!("cover geometry not established: target={a} cover={cover} same_bounds={same_bounds} above={above}; covered read not attempted"))?;
+        }
+        same_bounds && above
+    } else {
+        run.row("C.covered", FIXTURE, false, format_args!("foreground setup required owned cover={cover} pid={cover_pid}; {}; covered read not attempted", front.describe()))?;
+        false
+    };
     let request = json!({"target":target,"include_image":true});
     let before = probe
         .call(
             run,
-            "C.covered",
+            if covered {
+                "C.covered"
+            } else {
+                "C.fresh baseline"
+            },
             "computer.read_state",
             request.clone(),
             false,
         )
         .await?;
     let before = image_evidence(probe, &before);
-    run.row("C.covered", FIXTURE, covered && before.as_ref().is_some_and(|(window, _)| *window == a) && front == foreground_window_number(), format_args!("covered={covered} target={a} cover={cover} foreground_before={front:?} image={before:?}"))?;
+    if covered {
+        let foreground_unchanged = Foreground::observe().matches(cover, cover_pid);
+        run.row("C.covered", FIXTURE, foreground_unchanged && before.as_ref().is_some_and(|(window, _)| *window == a), format_args!("covered=true target={a} cover={cover} foreground_unchanged={foreground_unchanged} image={before:?}"))?;
+    }
     let began = Instant::now();
     let _ = cerebellum_windows::take_desk_capture_closes();
     child.send(a, fixture::CHANGE)?;
@@ -904,20 +957,19 @@ async fn capture(
         .call(run, "C.fresh", "computer.read_state", request, false)
         .await?;
     let after = image_evidence(probe, &changed);
-    let elapsed_ms = began.elapsed().as_millis();
+    let end_to_end_ms = began.elapsed().as_millis();
+    let image_phase = run.image_phase;
     let fresh = before
         .as_ref()
         .zip(after.as_ref())
         .is_some_and(|((left, prior), (right, hash))| *left == a && *right == a && prior != hash);
+    let marker_seen = text(&changed).contains("CK DESK CHANGED CONTENT");
     run.row(
         "C.fresh",
         FIXTURE,
-        fresh
-            && elapsed_ms <= u128::from(cerebellum::budgets::CAPTURE_IMAGE_MS)
-            && text(&changed).contains("CK DESK CHANGED CONTENT"),
+        crate::setup::fresh_image_within_budget(fresh, marker_seen, image_phase),
         format_args!(
-            "elapsed_ms={elapsed_ms} image_after={after:?} owned_content_change={}",
-            text(&changed).contains("CK DESK CHANGED CONTENT")
+            "end_to_end_ms={end_to_end_ms} image_phase={image_phase:?} exact_changed_image={fresh} image_after={after:?} owned_content_change={marker_seen}"
         ),
     )?;
     let close = cerebellum_windows::take_desk_capture_closes();
@@ -977,7 +1029,7 @@ async fn fronting(
                 row,
                 FIXTURE,
                 false,
-                format_args!("owned cover {previous} not established as foreground; observed={:?}; native bracket not run", foreground_window_number()),
+                format_args!("foreground setup required owned cover={previous} pid={}; {}; native bracket not attempted", cover.pid(), Foreground::observe().describe()),
             )?;
             continue;
         }
@@ -991,14 +1043,16 @@ async fn fronting(
         } else {
             None
         };
-        if !window_owner(previous).is_ok_and(|(pid, _)| pid == cover.pid())
-            || foreground_window_number() != Some(previous)
-        {
+        let front = Foreground::observe();
+        if !front.matches(previous, cover.pid()) {
             run.row(
                 row,
                 FIXTURE,
                 false,
-                format_args!("owned cover {previous} lost foreground before the native bracket"),
+                format_args!(
+                    "owned cover {previous} lost foreground before the native bracket; {}",
+                    front.describe()
+                ),
             )?;
             continue;
         }
