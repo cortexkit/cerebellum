@@ -369,6 +369,8 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     keyboard_checkpoint_for_test: Option<Arc<TestKeyboardCheckpoint>>,
     #[cfg(test)]
+    pointer_fronting_interval_ms_for_test: Option<u64>,
+    #[cfg(test)]
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
     daemon_proof_for_test: Option<Arc<DaemonProofForTest>>,
@@ -676,6 +678,8 @@ impl LinuxSession {
             picture_front_for_test: None,
             #[cfg(test)]
             keyboard_checkpoint_for_test: None,
+            #[cfg(test)]
+            pointer_fronting_interval_ms_for_test: None,
             #[cfg(test)]
             proof_for_test: None,
             #[cfg(test)]
@@ -2559,10 +2563,16 @@ impl PlatformDriver for LinuxDriver {
             scroll_guard,
         };
         let report = if let Some(hooks) = hooks.as_deref_mut() {
+            let maximum_interval_ms = 300;
+            #[cfg(test)]
+            let maximum_interval_ms = self
+                .session
+                .pointer_fronting_interval_ms_for_test
+                .unwrap_or(maximum_interval_ms);
             let report = bracket::run(
                 target,
                 &stack,
-                300,
+                maximum_interval_ms,
                 cancelled,
                 hooks,
                 bracket::Work::Pointer(posting),
