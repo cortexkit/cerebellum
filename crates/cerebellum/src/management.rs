@@ -138,6 +138,18 @@ pub trait TargetResolver: Send + Sync {
     }
 
     #[cfg(windows)]
+    fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
+        if matches!(
+            self.resolve_with_policy(&expected.bundle_identity)?,
+            TargetResolution::Resolved(current) if &current == expected
+        ) {
+            Ok(())
+        } else {
+            Err(crate::computer_capability::windows_identity::unreadable())
+        }
+    }
+
+    #[cfg(windows)]
     fn resolves_windows_names(&self) -> bool {
         false
     }
@@ -406,6 +418,14 @@ impl TargetResolver for PlatformResolver {
             ));
         }
         crate::computer_capability::windows_identity::resolve_target(target)
+    }
+
+    #[cfg(windows)]
+    fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
+        if !Self::HAS_APP_IDENTITY_READER {
+            return Err(crate::computer_capability::windows_identity::unreadable());
+        }
+        crate::computer_capability::windows_identity::prove_exact_process(expected)
     }
 
     #[cfg(windows)]
@@ -1042,35 +1062,56 @@ impl ManagementPlane {
         consent: &ConsentContext,
         cancel: &CancelHandle,
     ) -> Result<(ProcessGrant, crate::computer_grants::GrantAdmission), AppRefusal> {
-        let grant = self
-            .resolve_process(bundle_identity)
-            .map_err(AppRefusal::Resolution)?;
+        #[cfg(windows)]
+        let exact = self
+            .computer_grants
+            .exact_process_approval(&consent.caller, bundle_identity.trim());
+        let resolve_principal = || {
+            self.resolve_process(bundle_identity)
+                .map_err(AppRefusal::Resolution)
+        };
+        #[cfg(windows)]
+        let grant = match &exact {
+            Some(grant) => {
+                self.resolver
+                    .prove_exact_process(grant)
+                    .map_err(AppRefusal::Resolution)?;
+                grant.clone()
+            }
+            None => resolve_principal()?,
+        };
+        #[cfg(not(windows))]
+        let grant = resolve_principal()?;
         let need = self.app_need(bundle_identity, &grant, self.application_name(&grant));
         let admission = self
             .computer_grants
             .require(&need, consent, cancel)
             .await
             .map_err(AppRefusal::Consent)?;
+        #[cfg(windows)]
+        if exact.is_some() && !admission.is_process_bound() {
+            return Err(AppRefusal::Resolution(
+                crate::computer_capability::windows_identity::unreadable(),
+            ));
+        }
         let grant = if admission.waited {
-            let current = self
-                .resolve_process(bundle_identity)
-                .map_err(AppRefusal::Resolution)?;
+            #[cfg(windows)]
+            if admission.is_process_bound() {
+                self.resolver
+                    .prove_exact_process(&grant)
+                    .map_err(AppRefusal::Resolution)?;
+                return Ok((grant, admission));
+            }
+            let current = resolve_principal()?;
             // A different process may answer to the name after the wait. The
             // grant is then checked against it too, so a process that did not
             // satisfy the signature the person approved does not act under
             // the answer; its retry asks again.
             if current != grant
-                && ({
-                    #[cfg(windows)]
-                    let process_bound = admission.is_process_bound();
-                    #[cfg(not(windows))]
-                    let process_bound = false;
-                    process_bound
-                        || !self.computer_grants.holds(
-                            &consent.caller,
-                            &self.app_need(bundle_identity, &current, String::new()),
-                        )
-                })
+                && !self.computer_grants.holds(
+                    &consent.caller,
+                    &self.app_need(bundle_identity, &current, String::new()),
+                )
             {
                 return Err(AppRefusal::Consent(
                     crate::computer_grants::ConsentRefusal::Unavailable {

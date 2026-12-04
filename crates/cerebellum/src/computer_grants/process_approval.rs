@@ -149,6 +149,25 @@ impl ProcessApprovalUse {
 }
 
 impl ComputerGrants {
+    #[cfg(windows)]
+    pub(crate) fn exact_process_approval(
+        &self,
+        caller: &GrantCaller,
+        canonical_identity: &str,
+    ) -> Option<ProcessGrant> {
+        let scope = caller.scope.as_ref()?;
+        let approval = lock(&self.state)
+            .process_approvals
+            .get(&(
+                scope.clone(),
+                caller.conversation_key.clone(),
+                canonical_identity.to_owned(),
+            ))?
+            .clone();
+        (caller.holder.as_ref() == Some(&approval.holder) && approval.is_live())
+            .then(|| (&approval.process).into())
+    }
+
     pub(crate) fn has_live_process_approvals(&self, scope: &ScopeKey) -> bool {
         let approvals: Vec<_> = lock(&self.state)
             .process_approvals

@@ -3,8 +3,8 @@ use crate::platform::windows::app_state::windows::{eligible_state, is_default_de
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, lock_image_file, retain_image_process,
-    window_identity_facts, AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile,
-    ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    window_identity_facts, window_owner, AuthenticodeFacts, FileIdentity, ImageMappingReading,
+    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -555,7 +555,7 @@ impl IdentityInventory {
 }
 
 pub fn identity_inventory(deadline: Instant) -> Result<IdentityInventory, IdentityError> {
-    within_deadline(deadline, move || read_inventory(deadline, None))
+    within_deadline(deadline, move || read_inventory(deadline, None, None))
 }
 
 type ListedIdentity = (u32, LiveIdentity, bool);
@@ -567,7 +567,11 @@ pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, Ide
     let worker = Arc::clone(&progress);
     let result = desk_step!(
         "running.identity_inventory",
-        within_deadline(deadline, move || read_inventory(deadline, Some(&worker)))
+        within_deadline(deadline, move || read_inventory(
+            deadline,
+            Some(&worker),
+            None
+        ))
     );
     if !matches!(result, Ok(_) | Err(IdentityError::Deadline)) || !is_default_desktop() {
         return Err(IdentityError::ReadingUnavailable);
@@ -584,6 +588,7 @@ pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, Ide
 fn read_inventory(
     deadline: Instant,
     listing: Option<&Mutex<Option<Vec<ListedIdentity>>>>,
+    exact_pid: Option<u32>,
 ) -> Result<IdentityInventory, IdentityError> {
     if !is_default_desktop() {
         desk_note!(
@@ -599,23 +604,40 @@ fn read_inventory(
         desktop_window_numbers()
     ))? {
         remaining(deadline)?;
-        let Ok(root) = desk_step!(
+        let root = desk_step!(
             "running.window_identity_facts",
-            window_identity_facts(number)
-        ) else {
-            inventory.unattributed_windows += 1;
-            continue;
+            window_root(
+                exact_pid,
+                || window_owner(number),
+                || window_identity_facts(number)
+            )
+        );
+        let root = match root {
+            Ok(Some(root)) => root,
+            Ok(None) => continue,
+            Err(_) => {
+                inventory.unattributed_windows += 1;
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                if let Ok((pid, _)) = window_owner(number) {
+                    trace_unreadable_owner(pid, None, "window facts unreadable");
+                }
+                continue;
+            }
         };
         match desk_step!("running.eligible_state", eligible_state(&root)) {
             Ok(Some(_)) => (),
             Ok(None) => continue,
             Err(_) => {
                 inventory.unattributed_windows += 1;
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(root.pid, None, "window eligibility unreadable");
                 continue;
             }
         }
         let Ok(pid) = desk_step!("running.frame_target_pid", frame_target_pid(&root)) else {
             inventory.unattributed_windows += 1;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            trace_unreadable_owner(root.pid, None, "frame owner unproven");
             continue;
         };
         windows.entry(pid).or_default().push(root);
@@ -628,22 +650,27 @@ fn read_inventory(
     };
     for (pid, roots) in windows {
         remaining(deadline)?;
-        let process = desk_step!("running.OpenProcess", retain_image_process(pid)).ok();
-        let path_name = process
-            .as_ref()
-            .and_then(|p| p.image_path().ok())
-            .and_then(|path| image_name(&path).ok());
         let mut names: Vec<_> = roots
             .iter()
             .map(|root| root.title.clone())
             .filter(|title| !title.is_empty())
             .collect();
-        names.extend(path_name);
-        let Some(process) = process else {
-            inventory.unreadable.extend(names);
-            inventory.unattributed_windows += 1;
-            continue;
+        let process = match desk_step!("running.OpenProcess", retain_image_process(pid)) {
+            Ok(process) => process,
+            Err(_error) => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(pid, None, _error);
+                inventory.unreadable.extend(names);
+                inventory.unattributed_windows += 1;
+                continue;
+            }
         };
+        names.extend(
+            process
+                .image_path()
+                .ok()
+                .and_then(|path| image_name(&path).ok()),
+        );
         let identity = match desk_step!("running.read_identity", read_identity(&process, deadline))
         {
             Ok(identity) => identity,
@@ -652,7 +679,9 @@ fn read_inventory(
                 continue;
             }
             Err(IdentityError::Deadline) => return Err(IdentityError::Deadline),
-            Err(_) => {
+            Err(_error) => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(pid, Some(&process), _error);
                 inventory.unreadable.extend(names);
                 inventory.unattributed_windows += 1;
                 continue;
@@ -673,6 +702,12 @@ fn read_inventory(
             .count();
         if window_count != roots.len() {
             inventory.unattributed_windows += roots.len() - window_count;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            trace_unreadable_owner(
+                pid,
+                Some(&process),
+                "window ownership changed or unreadable",
+            );
         }
         if window_count > 0 {
             remaining(deadline)?;
@@ -695,6 +730,78 @@ fn read_inventory(
     }
     remaining(deadline)?;
     Ok(inventory)
+}
+
+fn window_root(
+    exact_pid: Option<u32>,
+    owner: impl FnOnce() -> std::io::Result<(u32, u32)>,
+    facts: impl FnOnce() -> std::io::Result<WindowIdentityFacts>,
+) -> std::io::Result<Option<WindowIdentityFacts>> {
+    let Some(target_pid) = exact_pid else {
+        return facts().map(Some);
+    };
+    let (pid, tid) = owner()?;
+    if pid == 0 || tid == 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    if pid != target_pid {
+        return Ok(None);
+    }
+    let root = facts()?;
+    if (root.pid, root.tid) != (pid, tid) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(root))
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn trace_unreadable_owner(
+    pid: u32,
+    retained: Option<&RetainedProcessHandle>,
+    cause: impl std::fmt::Debug,
+) {
+    if cerebellum_windows::desk_trace::Context::capture().is_none() {
+        return;
+    }
+    let inspected = retained
+        .is_none()
+        .then(|| cerebellum_windows::retain_process_handle_for_image(pid));
+    let process = retained.or_else(|| inspected.as_ref()?.as_ref().ok());
+    let image = process.and_then(|process| image_name(&process.image_path().ok()?).ok());
+    let integrity_rid = process.and_then(|process| Some(process.token_facts()?.integrity_rid));
+    let query_open_error = inspected.as_ref().and_then(|result| result.as_ref().err());
+    desk_note!(
+        "running.unreadable_owner",
+        "pid={pid} image_basename={image:?} integrity_rid={integrity_rid:?} cause={cause:?} query_open_error={query_open_error:?}"
+    );
+}
+
+/// Re-read only the windows of a process whose generation is already known.
+pub fn exact_process_identity(
+    grant: &ProcessGrant,
+    deadline: Instant,
+) -> Result<LiveIdentity, IdentityError> {
+    let grant = grant.clone();
+    within_deadline(deadline, move || {
+        let inventory = read_inventory(deadline, None, Some(grant.pid))?;
+        exact_identity_in_inventory(&grant, inventory)
+    })
+}
+
+fn exact_identity_in_inventory(
+    grant: &ProcessGrant,
+    mut inventory: IdentityInventory,
+) -> Result<LiveIdentity, IdentityError> {
+    inventory
+        .require_complete()
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    let Some(app) = inventory.apps.pop() else {
+        return Err(IdentityError::ReadingUnavailable);
+    };
+    if app.pid != grant.pid || !app.identity.matches_grant(grant) {
+        return Err(IdentityError::ProcessChanged);
+    }
+    Ok(app.identity)
 }
 
 pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -> TargetResolution {
@@ -723,6 +830,80 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
+        let identity = LiveIdentity {
+            principal: Principal::Unsigned {
+                sha256: [0; 32],
+                image_name: "fixture.exe".into(),
+            },
+            image_path: r"C:\fixtures\fixture.exe".into(),
+            image_name: "fixture.exe".into(),
+            original_filename: None,
+            display_name: "Fixture".into(),
+            generation: 42,
+            session_writable: true,
+        };
+        let grant = identity.grant(123);
+        let inventory = IdentityInventory {
+            apps: vec![RunningIdentity {
+                pid: grant.pid,
+                identity,
+                window_count: 1,
+            }],
+            ..Default::default()
+        };
+        (grant, inventory)
+    }
+
+    fn unreadable_window() -> std::io::Result<WindowIdentityFacts> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    #[test]
+    fn windows_exact_process_serves_with_an_unreadable_foreign_window() {
+        let (grant, inventory) = exact_fixture();
+        assert!(window_root(Some(grant.pid), || Ok((456, 789)), unreadable_window)
+            .expect("an unreadable window with a proven foreign pid must not make the inventory partial")
+            .is_none());
+        assert!(exact_identity_in_inventory(&grant, inventory)
+            .unwrap()
+            .matches_grant(&grant));
+    }
+
+    #[test]
+    fn windows_exact_process_refuses_when_its_own_window_is_unreadable() {
+        let (grant, mut inventory) = exact_fixture();
+        let unreadable = window_root(Some(grant.pid), || Ok((grant.pid, 789)), unreadable_window);
+        assert!(unreadable.is_err());
+        inventory.unattributed_windows += usize::from(unreadable.is_err());
+        assert!(exact_identity_in_inventory(&grant, inventory).is_err());
+    }
+
+    #[test]
+    fn windows_exact_process_refuses_when_window_owner_is_unreadable() {
+        for owner in [
+            Ok((0, 789)),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ] {
+            let (grant, mut inventory) = exact_fixture();
+            let unreadable = window_root(Some(grant.pid), || owner, || panic!("owner unknown"));
+            assert!(unreadable.is_err());
+            inventory.unattributed_windows += usize::from(unreadable.is_err());
+            assert!(exact_identity_in_inventory(&grant, inventory).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_exact_process_requires_verified_identity_and_generation() {
+        let (mut grant, inventory) = exact_fixture();
+        assert!(exact_identity_in_inventory(&grant, IdentityInventory::default()).is_err());
+        grant.process_generation_evidence = "43".into();
+        assert!(matches!(
+            exact_identity_in_inventory(&grant, inventory),
+            Err(IdentityError::ProcessChanged)
+        ));
+    }
 
     #[test]
     fn windows_live_failed_liveness_read_is_not_a_process_change() {

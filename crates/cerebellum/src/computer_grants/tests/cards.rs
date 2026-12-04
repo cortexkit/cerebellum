@@ -148,6 +148,90 @@ impl AppCode for AppProcessFixture {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_exact_process_admission_does_not_depend_on_principal_inventory() {
+    use crate::management::{ManagementPlane, TargetResolver};
+    use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    const TARGET: &str = "com.example.Editor";
+    struct Resolver {
+        fixture: AppProcessFixture,
+        partial: AtomicBool,
+        exact_reads: AtomicU32,
+    }
+    impl TargetResolver for Resolver {
+        fn resolve(&self, target: &str) -> TargetResolution {
+            if self.partial.load(Relaxed) {
+                TargetResolution::Unreadable(UnreadableReason::PartialWindowList {
+                    unreadable_owners: 1,
+                })
+            } else {
+                self.fixture.resolve(target)
+            }
+        }
+
+        fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
+            assert_eq!(
+                Some(expected.clone()),
+                self.fixture.process_approval().unwrap()
+            );
+            self.exact_reads.fetch_add(1, Relaxed);
+            Ok(())
+        }
+
+        fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
+            self.fixture.app_code(grant)
+        }
+    }
+
+    let service = CardService::new();
+    let grants = grants();
+    let consent = Arc::new(context(TestCarrier::new(&service)));
+    let resolver = Arc::new(Resolver {
+        fixture: AppProcessFixture {
+            pid: 23,
+            generation: Arc::new(1.into()),
+            writable: true,
+        },
+        partial: AtomicBool::new(false),
+        exact_reads: AtomicU32::new(0),
+    });
+    let management = Arc::new(ManagementPlane::with_computer_grants(
+        resolver.clone(),
+        grants,
+    ));
+    let task = tokio::spawn({
+        let (management, consent) = (management.clone(), consent.clone());
+        async move {
+            management
+                .admit_app(TARGET, &consent, &CancelHandle::pending())
+                .await
+        }
+    });
+    let card = service.card(1, 1).await;
+    resolver.partial.store(true, Relaxed);
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    let (approved, admission) = task.await.unwrap().expect("exact recheck after consent");
+    assert!(admission.is_process_bound());
+    assert!(admission.commit());
+    let (again, admission) = management
+        .admit_app(TARGET, &consent, &CancelHandle::pending())
+        .await
+        .expect("existing exact process approval");
+    assert_eq!(again, approved);
+    assert!(admission.is_process_bound());
+    assert_eq!(resolver.exact_reads.load(Relaxed), 2);
+    assert_eq!(
+        management.resolve_process(TARGET).unwrap_err()["outcome"],
+        "targets_unreadable"
+    );
+}
+
 #[tokio::test]
 async fn writable_app_approval_only_covers_the_exact_running_process() {
     use std::sync::atomic::Ordering::Relaxed;

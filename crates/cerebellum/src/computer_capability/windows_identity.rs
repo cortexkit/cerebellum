@@ -2,8 +2,8 @@ use super::{operator_apps, target_resolution::names_in_part};
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::platform::{
     windows::identity::{
-        identity_inventory, live_identity, resolve_principal, shell_image, IdentityError,
-        IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+        exact_process_identity, identity_inventory, live_identity, resolve_principal, shell_image,
+        IdentityError, IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
     },
     ProcessGrant, TargetResolution,
 };
@@ -33,7 +33,7 @@ pub(super) fn blocked(identity: &LiveIdentity) -> bool {
         || operator_apps::identity_blocked(&identity.principal.to_string())
 }
 
-fn unreadable() -> Value {
+pub(crate) fn unreadable() -> Value {
     json!({
         "outcome": "consent_unavailable",
         "detail": { "reason": "app_identity_unreadable" },
@@ -153,6 +153,23 @@ pub(crate) fn resolve_target(target: &str) -> Result<TargetResolution, Value> {
         Err(_) => return Err(unreadable()),
     };
     resolve_in_inventory(target, &inventory)
+}
+
+pub(crate) fn prove_exact_process(grant: &ProcessGrant) -> Result<(), Value> {
+    if shell_target(&grant.bundle_identity)
+        || operator_apps::identity_blocked(&grant.bundle_identity)
+    {
+        return Err(operator_apps::refusal());
+    }
+    let identity =
+        exact_process_identity(grant, Instant::now() + IDENTITY_BOUND).map_err(|_| unreadable())?;
+    if blocked(&identity) {
+        return Err(operator_apps::refusal());
+    }
+    if !identity.session_writable {
+        return Err(unreadable());
+    }
+    Ok(())
 }
 
 fn read(grant: &ProcessGrant) -> Result<LiveIdentity, AppIdentityUnreadable> {
