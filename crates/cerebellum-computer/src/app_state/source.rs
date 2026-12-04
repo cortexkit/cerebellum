@@ -829,6 +829,12 @@ pub trait AppStateSource: Send + Sync {
         }
     }
 
+    /// Read installed candidates for an open, within the same inventory budget.
+    #[cfg(windows)]
+    fn installed_apps_for_open_app(&self, timeout: Duration) -> InstalledApps {
+        self.installed_apps(timeout)
+    }
+
     /// Read and validate the signature of the selected bundle on disk.
     fn bundle_signature(&self, _app: &InstalledApp) -> Result<BundleSignature, AppStateReadError> {
         Err(AppStateReadError::UnsupportedOnPlatform)

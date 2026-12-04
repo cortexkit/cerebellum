@@ -74,10 +74,15 @@ where
         }
         let source = self.app_state_source.clone();
         #[cfg(windows)]
-        let listed = super::windows_source::read_installed(move || {
-            source.installed_apps(super::windows_source::INVENTORY_BOUND)
-        })
-        .await;
+        let listed = {
+            let start = std::time::Instant::now();
+            super::windows_source::read_installed(move || {
+                source.installed_apps_for_open_app(
+                    super::windows_source::INVENTORY_BOUND.saturating_sub(start.elapsed()),
+                )
+            })
+            .await
+        };
         #[cfg(not(windows))]
         let listed =
             tokio::task::spawn_blocking(move || source.installed_apps(Duration::from_secs(2)))

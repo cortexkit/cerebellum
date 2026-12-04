@@ -779,6 +779,13 @@ impl AppStateSource for WindowsAppStateSource {
             .unwrap_or_default()
     }
 
+    fn installed_apps_for_open_app(&self, timeout: Duration) -> InstalledApps {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.listed_for_open_app(timeout))
+            .unwrap_or_default()
+    }
+
     fn bundle_signature(&self, app: &InstalledApp) -> Result<BundleSignature, AppStateReadError> {
         self.launch
             .as_ref()

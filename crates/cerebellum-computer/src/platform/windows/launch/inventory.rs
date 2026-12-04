@@ -179,18 +179,25 @@ impl LaunchInventory {
     }
 
     pub(in crate::platform::windows) fn listed(&self, timeout: Duration) -> InstalledApps {
+        self.listed_with(timeout, false)
+    }
+
+    pub(in crate::platform::windows) fn listed_for_open_app(
+        &self,
+        timeout: Duration,
+    ) -> InstalledApps {
+        self.listed_with(timeout, true)
+    }
+
+    fn listed_with(&self, timeout: Duration, wait_for_first: bool) -> InstalledApps {
         desk_note!("installed.listed", "remaining_budget={timeout:?}");
         let end = Instant::now() + timeout;
         let inventory = self.clone();
-        self.read(end, move || inventory.read_list(end))
+        self.read(end, move || inventory.read_list(end, wait_for_first))
             .unwrap_or_default()
     }
 
-    fn read_list(&self, end: Instant) -> InstalledApps {
-        let mut response = InstalledApps {
-            apps: Vec::new(),
-            complete: true,
-        };
+    fn read_list(&self, end: Instant, wait_for_first: bool) -> InstalledApps {
         let scan_end = end.checked_sub(Duration::from_millis(25)).unwrap_or(end);
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         let scan = cerebellum_windows::desk_trace::Step::start("installed.candidates");
@@ -200,7 +207,20 @@ impl LaunchInventory {
             "candidates={} complete={complete}",
             entries.len()
         ));
-        response.complete = complete;
+        self.list_candidates(end, entries, complete, wait_for_first)
+    }
+
+    fn list_candidates(
+        &self,
+        end: Instant,
+        entries: Vec<(Candidate, PathBuf)>,
+        complete: bool,
+        _wait_for_first: bool,
+    ) -> InstalledApps {
+        let mut response = InstalledApps {
+            apps: Vec::new(),
+            complete,
+        };
         let mut attempted = HashSet::new();
         for (entry, final_path) in entries {
             if Instant::now() >= end {
@@ -392,6 +412,97 @@ fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable()
         slot,
         State::Read(_) | State::Blocked | State::Unreadable(_)
     ));
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn fixture() -> (LaunchInventory, mpsc::Receiver<VerifyWork>, Candidate) {
+        let exe = std::env::current_exe().unwrap();
+        let stamp = FileStamp::read(&File::open(&exe).unwrap()).unwrap();
+        let (verifier, jobs) = mpsc::sync_channel(2);
+        (
+            LaunchInventory {
+                cache: Arc::new(Mutex::new(HashMap::new())),
+                verifier,
+                reader: mpsc::sync_channel(1).0,
+                name_blocked: |_| false,
+            },
+            jobs,
+            Candidate {
+                title: "Fixture".into(),
+                entry: r"C:\fixtures\Fixture.lnk".into(),
+                raw_target: exe.clone(),
+                target: exe,
+                stamp,
+                shortcut_stamp: stamp,
+            },
+        )
+    }
+
+    fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
+        inventory.list_candidates(end, vec![(entry.clone(), entry.target)], true, true)
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_serves_within_budget() {
+        let (inventory, jobs, entry) = fixture();
+        std::thread::scope(|scope| {
+            let verifier = &inventory;
+            scope.spawn(move || {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                let facts = ImageFacts {
+                    principal: Principal::Unsigned {
+                        sha256: [7; 32],
+                        image_name: "fixture.exe".into(),
+                    },
+                    original: None,
+                };
+                verifier
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .insert(job.entry.stamp, State::Read(facts));
+            });
+            let listed = list(&inventory, entry, Instant::now() + Duration::from_secs(2));
+            assert!(
+                listed.complete,
+                "first verification should finish in this call"
+            );
+            assert_eq!(listed.apps.len(), 1);
+        });
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_refuses_at_deadline() {
+        let (inventory, jobs, entry) = fixture();
+        let end = Instant::now() + Duration::from_millis(100);
+        let listed = list(&inventory, entry, end);
+        assert!(!listed.complete);
+        assert!(listed.apps.is_empty());
+        assert!(jobs.try_recv().is_ok(), "fixture was not queued");
+        assert!(
+            Instant::now() >= end,
+            "open did not wait for pending verification"
+        );
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_does_not_wait_for_backoff() {
+        let (inventory, jobs, entry) = fixture();
+        inventory
+            .cache
+            .lock()
+            .unwrap()
+            .insert(entry.stamp, State::Unreadable(Instant::now()));
+        let end = Instant::now() + Duration::from_secs(2);
+        let listed = list(&inventory, entry, end);
+        assert!(!listed.complete);
+        assert!(listed.apps.is_empty());
+        assert!(jobs.try_recv().is_err(), "a backed-off entry was requeued");
+        assert!(Instant::now() < end, "open waited for a backed-off entry");
+    }
 }
 
 fn inspect(
