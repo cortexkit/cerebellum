@@ -95,6 +95,13 @@ jobs:
           cargo test --locked -p cerebellum-computer --lib windows_full_package || rc=1
           cargo test --locked -p cerebellum-computer --lib platform::windows::launch::inventory::shortcut_cache::tests:: || rc=1
           exit $rc
+      - name: Desk probe parser and consent setup
+        if: always()
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+        run: cargo test --locked -p cerebellum --features desk-probe --example windows_desk_check windows_desk_
       - name: Windows identity and desk-trace filters
         if: always()
         shell: bash
