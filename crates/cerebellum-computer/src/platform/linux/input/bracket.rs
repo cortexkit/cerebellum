@@ -1,6 +1,7 @@
 //! X11 keyboard actuation under the caller's front and restore obligation.
 //!
-//! Each balanced unit holds one server grab. The XID focus and event history
+//! Each new down takes a server grab; consecutive matching ups need no new
+//! accessibility proof and stay on that grab. The XID focus and event history
 //! bind the target. Screen extents are matched to the receiving X client's
 //! geometry before the grab because the app may need its own X round trip.
 //! Under the grab we recheck the classified AT-SPI object and X geometry before
@@ -39,12 +40,13 @@ const SETTLE: Duration = Duration::from_millis(200);
 const RESTORE_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(2);
 const GRAB_LIMIT: Duration = Duration::from_millis(75);
+const HELD_INPUT_LIMIT: Duration = Duration::from_millis(600);
 const SUBSCRIBE_LIMIT: Duration = Duration::from_millis(50);
-// On GNOME/Xorg healthy GetState replies took well under a few ms and
-// healthy grabs about 5 ms total. Leave room for both GetState and GetRole
-// without holding the server for the 75 ms cap when the app is waiting on X.
+// App reads normally take a fraction of the full grab budget. Cap each
+// reply, not the entire ancestry and uniqueness walk, so a busy app can
+// finish its X work before we try again.
 const APP_REPLY_LIMIT: Duration = Duration::from_millis(8);
-const APP_BUSY_RETRIES: usize = 2;
+const APP_BUSY_RETRIES: usize = 3;
 
 pub type EpochCheck = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
@@ -205,10 +207,11 @@ fn run_posts(
     mut events: Option<FocusHistory>,
     report: &mut BracketReport,
 ) -> Result<(), SequencePostFailure> {
+    let front_held_deadline = cutoff.and_then(CutoffGate::deadline);
     let mut held = Held {
         seat: target.seat,
         keys: Vec::new(),
-        deadline: cutoff.and_then(CutoffGate::deadline),
+        deadline: front_held_deadline,
     };
     let stop = || stopped() || cutoff.is_some_and(CutoffGate::closed);
     let check = || {
@@ -310,19 +313,35 @@ fn run_posts(
                 Instant::now()
             };
             let x = &target.seat.connection;
-            let mut attempt = |retry: bool| -> Result<(), FocusProofError> {
+            // The grab budget limits the display freeze before each down.
+            // The held-input budget spans every grab and retry in the chord.
+            held.deadline = front_held_deadline.or_else(|| Some(Instant::now() + HELD_INPUT_LIMIT));
+            let admission = deadline.or(held.deadline);
+            let mut unit_route = None;
+            let mut attempt = |steps: &[keyboard::Step],
+                               first_in_unit: bool,
+                               retry: bool|
+             -> Result<(), FocusProofError> {
                 let check_before_grab = || {
-                    check().map_err(|reason| match reason {
-                        "fronting_bound_exceeded" if retry => focus::UNREADABLE,
-                        _ => reason,
-                    })
+                    check()
+                        .and_then(|()| {
+                            if held.deadline.is_some_and(|end| Instant::now() >= end) {
+                                Err("fronting_bound_exceeded")
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(|reason| match reason {
+                            "fronting_bound_exceeded" if retry => focus::UNREADABLE,
+                            _ => reason,
+                        })
                 };
-                let grab = {
-                    let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
+                let (grab, grab_deadline) = {
+                    let _scope = admission.map_or_else(x11::operation_scope, x11::bracket_scope);
                     check_before_grab()?;
-                    if index != 0 || retry {
+                    if !retry && (index != 0 || !first_in_unit) {
                         // The initial snapshot already talked to the toolkit.
-                        // Later units need a separate round trip after each key.
+                        // Later downs need a separate round trip after each key.
                         let ready_by = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
                         let ready = classified.await_app_reply(ready_by);
                         check_before_grab()?;
@@ -335,7 +354,7 @@ fn run_posts(
                         after_x_read(target.seat.require_unchanged_focus(history))?;
                     }
                     check_before_grab()?;
-                    if let Some(end) = deadline {
+                    if let Some(end) = deadline.filter(|_| first_in_unit) {
                         let now = Instant::now();
                         let reserve = target
                             .seat
@@ -352,13 +371,17 @@ fn run_posts(
                             return Err(reason.into());
                         }
                     }
-                    x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
+                    let end = Instant::now() + GRAB_LIMIT;
+                    let grab_deadline = admission.map_or(end, |limit| end.min(limit));
+                    let _grab_io = x11::bracket_scope(grab_deadline);
+                    let grab =
+                        desk_step!("keyboard", "take X11 server grab", x.grab_keyboard_server())
+                            .map_err(|_| UNAVAILABLE)?;
+                    (grab, grab_deadline)
                 };
                 #[cfg(feature = "desk-probe")]
                 let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
-                let unit_result = (|| {
-                    let end = Instant::now() + GRAB_LIMIT;
-                    let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
+                let step_result = (|| -> Result<_, FocusProofError> {
                     let route = {
                         let _unit = x11::bracket_scope(grab_deadline);
                         let _read = held.deadline.map(x11::read_cleanup_scope);
@@ -368,12 +391,17 @@ fn run_posts(
                             "under-grab X keyboard delivery path",
                             focus::DeliveryPath::read(target)
                         )?;
+                        if unit_route.as_ref().is_some_and(|initial| initial != &route) {
+                            return Err(FOCUS.into());
+                        }
                         after_x_read(window.require_unchanged(target))?;
-                        classified.verify_peer_set(grab_deadline)?;
+                        let verified = classified.verify_peer_set(grab_deadline, APP_REPLY_LIMIT);
+                        check()?;
+                        verified?;
                         route
                     };
                     let devices = target.seat.keyboards()?;
-                    for (step_index, &step) in unit.iter().enumerate() {
+                    for &step in steps {
                         let down = step.down();
                         let code = step.code();
                         if down {
@@ -396,7 +424,7 @@ fn run_posts(
                                     step,
                                     report.posts_returned != 0,
                                 ))?;
-                                let suffix = if step_index == 0 { &unit[1..] } else { &[] };
+                                let suffix = if first_in_unit { &unit[1..] } else { &[] };
                                 after_x_read(desk_step!(
                                     "keyboard",
                                     "under-grab passive keyboard routing probes",
@@ -404,20 +432,20 @@ fn run_posts(
                                 ))?;
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
-                            if let Some(events) = &mut events {
-                                // Fence again before each down in a chord. Ups only
-                                // release already-held keys on the retained wire.
-                                // Only the first down can retry without replaying
-                                // any key. Later chord downs still fail closed.
-                                let reply_deadline =
-                                    (step_index == 0).then(|| Instant::now() + APP_REPLY_LIMIT);
-                                classified.verify_focus_history(
-                                    events,
+                            let verified = (|| {
+                                if let Some(events) = &mut events {
+                                    classified.verify_focus_history(
+                                        events,
+                                        grab_deadline,
+                                        APP_REPLY_LIMIT,
+                                    )?;
+                                }
+                                classified.verify_floor(
                                     grab_deadline,
-                                    reply_deadline,
-                                )?;
-                            }
-                            let verified = classified.verify_floor(grab_deadline, events.as_mut());
+                                    APP_REPLY_LIMIT,
+                                    events.as_mut(),
+                                )
+                            })();
                             check()?;
                             verified?;
                             after_x_read(desk_step!(
@@ -445,7 +473,8 @@ fn run_posts(
                         // finish an admitted unit, within the held-input deadline.
                         // A paired up stays on the retained wire; its recipient
                         // is not proved to be the same as the down's.
-                        let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
+                        let _posted =
+                            x11::bracket_scope(front_held_deadline.unwrap_or(grab_deadline));
                         let mut routed = Ok(());
                         let observed = typing
                             .plan
@@ -492,58 +521,87 @@ fn run_posts(
                             check()?;
                         }
                     }
-                    let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
+                    let _posted = x11::bracket_scope(front_held_deadline.unwrap_or(grab_deadline));
                     x.check().map_err(|_| UNAVAILABLE)?;
-                    Ok(())
+                    Ok(route)
                 })();
-                if unit_result.is_err() && !held.keys.is_empty() {
+                if matches!(step_result, Err(FocusProofError::Refused(_))) && !held.keys.is_empty()
+                {
                     cleaned = Some(held.release());
                 }
-                debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
-                // A read timeout can leave the observer wire usable. Check the
-                // ungrab outside the expired unit scope before giving up the wire.
-                grab.finish().map_err(|_| UNAVAILABLE)?;
+                // Never ask the toolkit for more data under this grab after
+                // posting: it can need X to process the very key we sent.
+                // After a timeout, confirm ungrab outside the expired read scope.
+                desk_step!("keyboard", "release X11 server grab", grab.finish())
+                    .map_err(|_| UNAVAILABLE)?;
                 #[cfg(feature = "desk-probe")]
                 drop(hold);
-                unit_result
+                unit_route = Some(step_result?);
+                Ok(())
             };
-            for retries in 0..=APP_BUSY_RETRIES {
-                match attempt(retries != 0) {
-                    Ok(()) => break,
-                    Err(FocusProofError::Refused(reason)) => return Err(reason),
-                    Err(FocusProofError::AppBusy) => {
-                        if stopped() {
-                            return Err("cancelled");
+            let mut remaining = unit;
+            let mut retry_cost = Duration::ZERO;
+            while let [down, rest @ ..] = remaining {
+                debug_assert!(down.down());
+                let length = 1 + rest
+                    .iter()
+                    .position(|step| step.down())
+                    .unwrap_or(rest.len());
+                let (steps, next) = remaining.split_at(length);
+                for retries in 0..=APP_BUSY_RETRIES {
+                    let attempt_began = Instant::now();
+                    match attempt(steps, remaining.len() == unit.len(), retries != 0) {
+                        Ok(()) => break,
+                        Err(FocusProofError::Refused(reason)) => return Err(reason),
+                        Err(FocusProofError::AppBusy) => {
+                            #[cfg(feature = "desk-probe")]
+                            cerebellum_linux::desk_trace::note(
+                                "keyboard",
+                                "app reply timed out under X11 grab",
+                                format_args!(
+                                    "unit={index}; step={}; attempt={}; elapsed={:?}",
+                                    unit.len() - remaining.len(),
+                                    retries + 1,
+                                    attempt_began.elapsed()
+                                ),
+                            );
+                            if stopped() {
+                                return Err("cancelled");
+                            }
+                            if retries == APP_BUSY_RETRIES || stop() {
+                                return Err(focus::UNREADABLE);
+                            }
+                            // Ungrab is confirmed. Give the app a round trip
+                            // without X frozen; keep the same input ledger and
+                            // focus history and retry only the unposted down.
+                            let end = Instant::now() + GRAB_LIMIT;
+                            let ready_by = admission.map_or(end, |limit| end.min(limit));
+                            classified.await_app_reply(ready_by)?;
+                            retry_cost += attempt_began.elapsed();
                         }
-                        if retries == APP_BUSY_RETRIES || stop() {
-                            return Err(focus::UNREADABLE);
-                        }
-                        // Ungrab is already confirmed. The next pre-grab
-                        // round trip lets the toolkit finish its X work;
-                        // the same ordered history keeps any focus events.
-                        #[cfg(feature = "desk-probe")]
-                        cerebellum_linux::desk_trace::note(
-                            "keyboard",
-                            "app busy under X11 grab; retrying typing unit",
-                            format_args!("index={index}; retry={}", retries + 1),
-                        );
                     }
                 }
+                remaining = next;
             }
+            debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
             if cutoff.is_some() {
                 let work_ended = Instant::now();
+                let measured_began = work_began + retry_cost;
                 #[cfg(feature = "desk-probe")]
                 cerebellum_linux::desk_trace::note(
                     "keyboard",
                     "typing unit work sample",
-                    format_args!("{:?}; index={index}", work_ended.duration_since(work_began)),
+                    format_args!(
+                        "{:?}; index={index}; retry_work={retry_cost:?}",
+                        work_ended.duration_since(measured_began)
+                    ),
                 );
                 target
                     .seat
                     .typing_costs
                     .lock()
                     .map_err(|_| UNAVAILABLE)?
-                    .record_unit(work_began, work_ended, events.is_some(), index == 0);
+                    .record_unit(measured_began, work_ended, events.is_some(), index == 0);
             }
             report.units_posted += 1;
             report.slowest_unit_ms = report

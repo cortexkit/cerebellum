@@ -57,9 +57,27 @@ pub struct ClassifiedFocus<'a> {
     pid: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(super) enum FocusProofError {
     AppBusy,
     Refused(&'static str),
+}
+
+impl FocusProofError {
+    pub(super) fn refusal(self) -> &'static str {
+        match self {
+            Self::AppBusy => FOCUS_UNREADABLE,
+            Self::Refused(reason) => reason,
+        }
+    }
+
+    fn app_reply(error: atspi::Error) -> Self {
+        if error == atspi::Error::Timeout {
+            Self::AppBusy
+        } else {
+            Self::Refused(FOCUS_UNREADABLE)
+        }
+    }
 }
 
 impl From<&'static str> for FocusProofError {
@@ -84,43 +102,56 @@ impl ClassifiedFocus<'_> {
             .ok_or(FOCUS_UNREADABLE)
     }
 
-    pub(super) fn verify_peer_set(&self, deadline: Instant) -> Result<(), &'static str> {
-        atspi::bounded(deadline, self.open.match_process_peers(self.pid))
-            .map_err(|_| FOCUS_UNREADABLE)
+    pub(super) fn verify_peer_set(
+        &self,
+        deadline: Instant,
+        budget: Duration,
+    ) -> Result<(), FocusProofError> {
+        atspi::bounded(
+            deadline,
+            atspi::with_reply_budget(budget, self.open.match_process_peers(self.pid)),
+        )
+        .map_err(FocusProofError::app_reply)
     }
 
     pub(super) fn verify_floor(
         &self,
         deadline: Instant,
+        budget: Duration,
         history: Option<&mut atspi::FocusHistory>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), FocusProofError> {
         // Focus signals say nothing about attributes or ancestry. Classify the
         // same object and check uniqueness again, even when focus changes are tracked.
         let result = desk_step!(
             "keyboard",
             "complete under-grab sensitive-field proof",
-            atspi::bounded(deadline, async {
-                let before = history.as_ref().map(|events| events.last_focus_change());
-                let floor = tree::verify_keyboard_focus(
-                    self.open,
-                    &self.object,
-                    &self.role,
-                    self.window_ancestor.as_ref(),
-                    self.qt_anchor_sequence.is_some(),
-                )
-                .await;
-                if let Some(history) = history.filter(|_| floor.is_ok()) {
-                    history.fence().await?;
-                    if Some(history.last_focus_change()) != before || self.anchor_changed(history) {
-                        return Ok(Err(input::FOCUS));
+            atspi::bounded(
+                deadline,
+                atspi::with_reply_budget(budget, async {
+                    let before = history.as_ref().map(|events| events.last_focus_change());
+                    let floor = tree::verify_keyboard_focus(
+                        self.open,
+                        &self.object,
+                        &self.role,
+                        self.window_ancestor.as_ref(),
+                        self.qt_anchor_sequence.is_some(),
+                    )
+                    .await;
+                    if let Some(history) = history.filter(|_| floor.is_ok()) {
+                        history.fence().await?;
+                        if Some(history.last_focus_change()) != before
+                            || self.anchor_changed(history)
+                        {
+                            return Ok(Err(input::FOCUS.into()));
+                        }
                     }
-                }
-                Ok(floor)
-            })
+                    Ok(floor)
+                })
+            )
         )
-        .map_err(|_| FOCUS_UNREADABLE)?;
+        .map_err(FocusProofError::app_reply)?;
         if Instant::now() >= deadline {
-            return Err(FOCUS_UNREADABLE);
+            return Err(FOCUS_UNREADABLE.into());
         }
         result
     }
@@ -148,20 +179,17 @@ impl ClassifiedFocus<'_> {
         &self,
         history: &mut atspi::FocusHistory,
         deadline: Instant,
-        reply_deadline: Option<Instant>,
+        budget: Duration,
     ) -> Result<(), FocusProofError> {
         let reading = desk_step!(
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
-            atspi::bounded(deadline, async {
-                Ok(history.read(&self.object, reply_deadline).await)
-            })
+            atspi::bounded(
+                deadline,
+                atspi::with_reply_budget(budget, history.read(&self.object, None))
+            )
         )
-        .map_err(|_| FOCUS_UNREADABLE)?;
-        let reading = match reading {
-            Err(atspi::Error::Timeout) => return Err(FocusProofError::AppBusy),
-            result => result.map_err(|_| FOCUS_UNREADABLE)?,
-        };
+        .map_err(FocusProofError::app_reply)?;
         let changed = if self.qt_anchor_sequence.is_some() {
             self.anchor_changed(history)
         } else {
@@ -340,7 +368,9 @@ impl KeyboardFocus {
             "keyboard",
             "classify AT-SPI field and ancestry",
             atspi::bounded(deadline, async {
-                Ok(tree::keyboard_floor(open, &object).await)
+                Ok(tree::keyboard_floor(open, &object)
+                    .await
+                    .map_err(FocusProofError::refusal))
             })
             .map_err(|_| FOCUS_UNREADABLE)
             .flatten()
