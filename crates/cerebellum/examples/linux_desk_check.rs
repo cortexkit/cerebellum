@@ -760,7 +760,7 @@ mod linux {
             let process = generation(pid)?;
             let until = Instant::now() + startup_timeout;
             let no_window = |last_seen: Option<usize>| {
-                format!("PID {pid} did not create exactly one owned X11 window ({title}) within {startup_timeout:?}; last viewable windows owned by PID: {last_seen:?}")
+                format!("PID {pid} did not settle on exactly one owned X11 window with the scratch title ({title}) within {startup_timeout:?}; last viewable windows owned by PID: {last_seen:?}")
             };
             let mut last_seen = None;
             loop {
@@ -768,28 +768,44 @@ mod linux {
                 if Instant::now() >= until {
                     return Err(no_window(last_seen).into());
                 }
-                let windows = match x.read(until, |wire| owned_xids(wire, pid)).await {
+                let sample = x
+                    .read(until, |wire| {
+                        let windows = owned_xids(wire, pid)?;
+                        let ready = if let [xid] = windows.as_slice() {
+                            // An editor can map a window before publishing the scratch title.
+                            match wire.desk_probe_window_title(*xid) {
+                                Ok(current) if current.contains(&title) => Some(*xid),
+                                Ok(_) | Err(x11::Error::Unreadable | x11::Error::WindowGone) => {
+                                    None
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((windows.len(), ready))
+                    })
+                    .await;
+                let (window_count, ready) = match sample {
                     Err(_) if Instant::now() >= until => {
                         check_running(&mut child)?;
                         return Err(no_window(last_seen).into());
                     }
                     result => result?,
                 };
-                last_seen = Some(windows.len());
-                if let [xid] = windows.as_slice() {
-                    let window = Self {
-                        _child: child,
-                        generation: process,
-                        xid: *xid,
-                        title,
-                    };
-                    window.check_and_read(x, until, |_| Ok(())).await?;
-                    return Ok(window);
-                }
+                last_seen = Some(window_count);
                 if generation(pid)? != process {
                     return Err(
                         format!("PID {pid} changed generation before mapping ({title})").into(),
                     );
+                }
+                if let Some(xid) = ready {
+                    return Ok(Self {
+                        _child: child,
+                        generation: process,
+                        xid,
+                        title,
+                    });
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1007,12 +1023,12 @@ mod linux {
         Ok(())
     }
 
-    async fn refresh_target_read(
+    async fn target_read_reply(
         run: &mut Run,
         probe: &Probe,
         subject: &str,
         phase: &str,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let read = probe
             .call("computer.read_state", json!({"target":subject}))
             .await;
@@ -1020,6 +1036,10 @@ mod linux {
             "{phase} computer.read_state: outcome={} reason={}",
             read["outcome"], read["reason"],
         ))?;
+        Ok(read)
+    }
+
+    fn check_target_read(read: &Value, phase: &str) -> Result<()> {
         if read["outcome"] != "completed" {
             return Err(format!(
                 "{phase}: the Linux plane could not read the owned input window; see the log"
@@ -1029,12 +1049,59 @@ mod linux {
         Ok(())
     }
 
+    async fn refresh_target_read(
+        run: &mut Run,
+        probe: &Probe,
+        subject: &str,
+        phase: &str,
+    ) -> Result<()> {
+        check_target_read(&target_read_reply(run, probe, subject, phase).await?, phase)
+    }
+
+    async fn wait_for_repeat_target_read(
+        run: &mut Run,
+        probe: &Probe,
+        subject: &str,
+        toolkit: &str,
+        x: &X11Observer<'_>,
+        target: &OwnedWindow,
+        startup_timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + startup_timeout;
+        let phase = format!("{toolkit} startup");
+        loop {
+            target.check_and_read(x, deadline, |_| Ok(())).await?;
+            let reply = target_read_reply(run, probe, subject, &phase).await?;
+            run.trace_details()?;
+            // A mapped window can precede its accessibility tree. Retry only
+            // during startup, never to recover a refused input attempt.
+            let retry_delay = Duration::from_millis(50);
+            if reply["outcome"] != "targets_unreadable"
+                || reply["reason"] != "accessibility_tree_unavailable"
+                || Instant::now() + retry_delay >= deadline
+            {
+                return check_target_read(&reply, &phase);
+            }
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+
     async fn after_fresh_target_read<T>(
         read: impl Future<Output = Result<()>>,
         action: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         read.await?;
         action.await
+    }
+
+    async fn repeat_typing_attempt<T>(
+        prepare: impl Future<Output = Result<()>>,
+        read: impl Future<Output = Result<()>>,
+        type_text: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        // Moving focus after a read makes the harness look like person input.
+        prepare.await?;
+        after_fresh_target_read(read, type_text).await
     }
 
     async fn key_events(x: &X11Observer<'_>) -> Result<KeyEvents> {
@@ -1227,11 +1294,10 @@ mod linux {
                 }
                 let probe = Probe::new();
                 let mismatch = probe.calls.require_linux_target(target.xid, target.generation)?;
-                let refreshed = refresh_target_read(run, &probe, &app.subject, toolkit).await;
-                run.trace_details()?;
-                refreshed?;
                 // Finish starting the editor and warming its accessibility
-                // tree before choosing the previous window for the sweep.
+                // tree before choosing the previous window for the sweep. The
+                // warm-up read is not the baseline for typing.
+                wait_for_repeat_target_read(run, &probe, &app.subject, toolkit, &x, &target, startup_timeout).await?;
                 let previous_title = format!("Cerebellum previous {}", target.generation.pid);
                 let previous = OwnedWindow::start(
                     &x,
@@ -1239,18 +1305,41 @@ mod linux {
                     previous_title,
                     TIMEOUT,
                 ).await?;
-                previous.activate(&x).await?;
                 for attempt in 1..=count {
                     for (length, stats) in &mut sweep {
-                        idle().await;
-                        target.check(&x).await?;
-                        previous.check(&x).await?;
-                        if x.active_window().await? != Some(previous.xid) {
-                            return Err("refusing to repeat: the owned previous window is not active".into());
-                        }
-                        let began = Instant::now();
-                        let reply = probe.call("computer.type", json!({"target":&app.subject,"text":&REPEAT_TEXT[..*length]})).await;
-                        let elapsed = began.elapsed();
+                        let phase = format!("{toolkit} attempt {attempt}, {length} characters");
+                        let require_previous = async || -> Result<()> {
+                            let active = previous.check_and_read(
+                                &x, Instant::now() + TIMEOUT, x11::Connection::active_window,
+                            ).await?;
+                            if active != Some(previous.xid) {
+                                return Err("refusing to repeat: the owned previous window is not active".into());
+                            }
+                            Ok(())
+                        };
+                        let (reply, elapsed) = repeat_typing_attempt(
+                            async {
+                                // Later attempts rely on restoration; do not
+                                // take focus back if the desk has moved on.
+                                if attempt == 1 && *length == REPEAT_LENGTHS[0] {
+                                    previous.activate(&x).await?;
+                                }
+                                idle().await;
+                                target.check(&x).await?;
+                                require_previous().await
+                            },
+                            async {
+                                let result = refresh_target_read(run, &probe, &app.subject, &phase).await;
+                                run.trace_details()?;
+                                result
+                            },
+                            async {
+                                require_previous().await?;
+                                let began = Instant::now();
+                                let reply = probe.call("computer.type", json!({"target":&app.subject,"text":&REPEAT_TEXT[..*length]})).await;
+                                Ok((reply, began.elapsed()))
+                            },
+                        ).await?;
                         stats.calls.push(elapsed);
                         let trace = run.typing_trace()?;
                         stats.grabs.extend(&trace.grabs);
@@ -1806,6 +1895,32 @@ mod linux {
             reply["posts_returned"] = json!(2);
             assert_eq!(typing.posts(&reply), Some(2));
             assert!(!repeat_succeeded(&reply, typing.posts(&reply), 4));
+        }
+
+        #[tokio::test]
+        async fn repeat_typing_uses_a_read_after_window_arrangement() {
+            let active = Cell::new(1);
+            let read_active = Cell::new(None);
+            repeat_typing_attempt(
+                async {
+                    active.set(2);
+                    Ok(())
+                },
+                async {
+                    read_active.set(Some(active.get()));
+                    Ok(())
+                },
+                async {
+                    assert_eq!(
+                        read_active.get(),
+                        Some(active.get()),
+                        "typing used a read from before the previous window was active"
+                    );
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
         }
 
         #[tokio::test]
