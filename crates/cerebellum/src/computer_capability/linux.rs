@@ -52,6 +52,25 @@ pub(crate) const IDENTITY_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION");
 pub(crate) const LAUNCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Whether a Linux computer row's release gates all pass. `bound` reports one
+/// named gate. Typing and key chords also need the attendance contract, and each
+/// row needs the Linux review its delivery path depends on.
+pub(crate) fn row_gate_passes(id: &str, bound: impl Fn(&str) -> bool) -> bool {
+    let Some(capability) = ComputerCapability::parse(id) else {
+        return false;
+    };
+    bound("release_signing_topology_revision")
+        && (!matches!(
+            capability,
+            ComputerCapability::Type | ComputerCapability::Keys
+        ) || (bound("attendance_contract_owner") && bound("attendance_contract_revision")))
+        && LinuxReleaseInputs::row_reviewed(
+            capability,
+            &bound,
+            LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED,
+        )
+}
+
 pub(crate) fn compiled_reviews() -> LinuxReleaseInputs {
     LinuxReleaseInputs {
         app_identity: IDENTITY_REVIEW.map(str::to_owned),

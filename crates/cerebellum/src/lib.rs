@@ -110,8 +110,6 @@ pub mod coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
 pub mod custody;
-#[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
-compile_error!("desk-probe is forbidden in Windows release builds");
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", windows),
     feature = "desk-probe"
@@ -647,23 +645,7 @@ fn declaration_gate_passes(
         return gate_passes(outcomes, "release_signing_topology_revision");
     }
     #[cfg(target_os = "linux")]
-    {
-        use computer::audit::ComputerCapability;
-        let Some(capability) = ComputerCapability::parse(id) else {
-            return false;
-        };
-        let bound = |gate: &str| gate_passes(outcomes, gate);
-        bound("release_signing_topology_revision")
-            && (!matches!(
-                capability,
-                ComputerCapability::Type | ComputerCapability::Keys
-            ) || (bound("attendance_contract_owner") && bound("attendance_contract_revision")))
-            && computer::platform::LinuxReleaseInputs::row_reviewed(
-                capability,
-                bound,
-                computer::platform::LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED,
-            )
-    }
+    return computer_capability::linux::row_gate_passes(id, |gate| gate_passes(outcomes, gate));
     #[cfg(not(target_os = "linux"))]
     if matches!(
         id,

@@ -1,6 +1,9 @@
 //! Isolated route arbitration for manually approved desk probes. This wrapper
 //! supplies the terminal that owns any release or restore, as the frame loop does.
 
+#[cfg(all(windows, not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
