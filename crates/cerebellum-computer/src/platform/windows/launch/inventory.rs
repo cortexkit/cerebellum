@@ -14,6 +14,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod shortcut_cache;
+
 const MAX_ENTRIES: usize = 4096;
 const VERIFY_TIME: Duration = Duration::from_secs(2);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
