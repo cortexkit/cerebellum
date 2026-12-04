@@ -36,6 +36,7 @@ tests=(
     native_x11_background_password_is_refused_and_restored
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
+    native_x11_background_typing_admits_thirty_characters
     native_x11_overlong_text_refuses_before_fronting_or_posting
     native_x11_confirmed_history_classifies_before_grab_but_refuses_a_stalled_recheck
     native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_grab

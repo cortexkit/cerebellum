@@ -1798,7 +1798,7 @@ where
         }
         let front_with_app_grant = route == fronting::ChordRoute::FrontWithAppGrant;
         if front_with_app_grant {
-            bracket_bound = Some(crate::budgets::FRONTING_BRACKET_MS);
+            bracket_bound = Some(self.app_grant_keyboard_bound(capability));
         }
         if route == fronting::ChordRoute::TakeoverBracket {
             match management

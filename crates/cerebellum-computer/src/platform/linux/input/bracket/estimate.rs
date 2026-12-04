@@ -68,9 +68,11 @@ impl TypingCosts {
         bound: u64,
         interval: Duration,
         history: bool,
+        restore_request_reserve: Duration,
         now: Instant,
     ) -> u64 {
-        let transition = reserve(&self.transition, FRONT_AND_RESTORE, now);
+        let transition_floor = FRONT_AND_RESTORE.max(round_up_ms(restore_request_reserve));
+        let transition = reserve(&self.transition, transition_floor, now);
         let (costs, first_floor, later_floor) = self.work(history);
         let classification = if history {
             reserve(&self.classification, CLASSIFICATION, now)
@@ -157,15 +159,38 @@ mod tests {
         let mut costs = TypingCosts::default();
         // 40 ms to front and restore, 29 to classify and take the window
         // snapshot, 8 for the first unit, and 10 + 20 per repeat.
-        assert_eq!(costs.capacity(166, interval, true, now), 3);
-        assert_eq!(costs.capacity(167, interval, true, now), 4);
-        assert_eq!(costs.capacity(167, interval, false, now), 2);
+        assert_eq!(costs.capacity(166, interval, true, Duration::ZERO, now), 3);
+        assert_eq!(costs.capacity(167, interval, true, Duration::ZERO, now), 4);
+        assert_eq!(costs.capacity(167, interval, false, Duration::ZERO, now), 2);
         costs.history.first.record(55, now);
-        assert_eq!(costs.capacity(123, interval, true, now), 0);
-        assert_eq!(costs.capacity(124, interval, true, now), 1);
-        assert_eq!(costs.capacity(200, interval, true, now), 3);
+        assert_eq!(costs.capacity(123, interval, true, Duration::ZERO, now), 0);
+        assert_eq!(costs.capacity(124, interval, true, Duration::ZERO, now), 1);
+        assert_eq!(costs.capacity(200, interval, true, Duration::ZERO, now), 3);
         let aged = now + crate::dispatch::UNIT_POST_COST_MAX_AGE;
-        assert_eq!(costs.capacity(200, interval, true, aged), 5);
+        assert_eq!(costs.capacity(200, interval, true, Duration::ZERO, aged), 5);
+    }
+
+    #[test]
+    fn one_second_fronted_typing_capacity_counts_the_restore_request_reserve() {
+        let now = Instant::now();
+        let interval = Duration::ZERO;
+        let restore_reserve = Duration::from_millis(50);
+        let mut costs = TypingCosts::default();
+        assert_eq!(
+            costs.capacity(1_000, interval, true, restore_reserve, now),
+            92
+        );
+        // A larger minimum reserve for fronting and restoring leaves time for one less tap.
+        assert_eq!(costs.capacity(977, interval, true, Duration::ZERO, now), 91);
+        assert_eq!(
+            costs.capacity(977, interval, true, restore_reserve, now),
+            90
+        );
+        costs.record_transition(Duration::from_millis(200), 30);
+        assert_eq!(
+            costs.capacity(1_000, interval, true, restore_reserve, Instant::now()),
+            74
+        );
     }
 
     #[test]
@@ -178,9 +203,9 @@ mod tests {
         }
         // 40 + 29 + 8 for the first unit, 53 + 20 for the second, and
         // 19 + 20 for the third. The later spike cannot block a single unit.
-        assert_eq!(costs.capacity(77, interval, true, now), 1);
-        assert_eq!(costs.capacity(188, interval, true, now), 2);
-        assert_eq!(costs.capacity(189, interval, true, now), 3);
+        assert_eq!(costs.capacity(77, interval, true, Duration::ZERO, now), 1);
+        assert_eq!(costs.capacity(188, interval, true, Duration::ZERO, now), 2);
+        assert_eq!(costs.capacity(189, interval, true, Duration::ZERO, now), 3);
     }
 
     #[test]
@@ -189,13 +214,22 @@ mod tests {
         let mut costs = TypingCosts::default();
         costs.history.first.record(13, now);
         costs.history.later.record(50, now);
-        assert_eq!(costs.capacity(200, Duration::ZERO, true, now), 3);
+        assert_eq!(
+            costs.capacity(200, Duration::ZERO, true, Duration::ZERO, now),
+            3
+        );
         costs.history.later.record(11, now);
         costs.history.later.record(8, now);
         // 40 + 29 + 13, then 50 once and 11 per repeat. In a short sample
         // window, including 50 in the upper quartile would count it on every repeat.
-        assert_eq!(costs.capacity(200, Duration::ZERO, true, now), 8);
-        assert_eq!(costs.capacity(200, Duration::from_millis(20), true, now), 3);
+        assert_eq!(
+            costs.capacity(200, Duration::ZERO, true, Duration::ZERO, now),
+            8
+        );
+        assert_eq!(
+            costs.capacity(200, Duration::from_millis(20), true, Duration::ZERO, now),
+            3
+        );
     }
 
     #[test]
@@ -208,11 +242,11 @@ mod tests {
         }
         // First walk costs 40 + 55, first repeat costs 60 + 20, and a
         // second repeat costs 32 + 20, not another 60 + 20.
-        assert_eq!(costs.capacity(95, interval, false, now), 1);
-        assert_eq!(costs.capacity(174, interval, false, now), 1);
-        assert_eq!(costs.capacity(175, interval, false, now), 2);
-        assert_eq!(costs.capacity(226, interval, false, now), 2);
-        assert_eq!(costs.capacity(227, interval, false, now), 3);
+        assert_eq!(costs.capacity(95, interval, false, Duration::ZERO, now), 1);
+        assert_eq!(costs.capacity(174, interval, false, Duration::ZERO, now), 1);
+        assert_eq!(costs.capacity(175, interval, false, Duration::ZERO, now), 2);
+        assert_eq!(costs.capacity(226, interval, false, Duration::ZERO, now), 2);
+        assert_eq!(costs.capacity(227, interval, false, Duration::ZERO, now), 3);
     }
 
     #[test]
@@ -221,10 +255,10 @@ mod tests {
         let interval = Duration::from_millis(20);
         let mut costs = TypingCosts::default();
         costs.record_unit(now - Duration::from_millis(55), now, true, false);
-        assert_eq!(costs.capacity(200, interval, true, now), 2);
+        assert_eq!(costs.capacity(200, interval, true, Duration::ZERO, now), 2);
         for _ in 0..8 {
             costs.record_unit(now - Duration::from_millis(5), now, true, false);
         }
-        assert_eq!(costs.capacity(200, interval, true, now), 5);
+        assert_eq!(costs.capacity(200, interval, true, Duration::ZERO, now), 5);
     }
 }

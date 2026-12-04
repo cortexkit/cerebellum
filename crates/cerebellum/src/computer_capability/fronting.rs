@@ -27,7 +27,8 @@ use cerebellum_computer::app_state::person::SeenMarks;
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::app_state::source::AppStateSource;
 use cerebellum_computer::audit::{
-    FrontingRecord, FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore,
+    ComputerCapability, FrontingRecord, FrontingRecordMode, FrontingRecordPurpose,
+    FrontingRecordRestore,
 };
 use cerebellum_computer::dispatch::{
     begin_observed_sequence, heartbeat_liveness, not_fronted_reason, AbortReason, BracketOutcome,
@@ -1313,6 +1314,16 @@ where
             shortcut,
             system_wide,
         ))
+    }
+
+    pub(super) fn app_grant_keyboard_bound(&self, capability: ComputerCapability) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.linux_session.is_some() && capability == ComputerCapability::Type {
+            return crate::budgets::X11_TYPING_FRONTING_BRACKET_MS;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = capability;
+        crate::budgets::FRONTING_BRACKET_MS
     }
 
     pub(super) fn keyboard_row(&self, capability: &str) -> Option<FrozenDispatchRow> {

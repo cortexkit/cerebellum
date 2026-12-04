@@ -181,6 +181,8 @@ pub struct Typing<'a> {
     pub floor: &'a KeyboardFloor<'a>,
     pub subscribe: &'a dyn Fn(Instant) -> Option<FocusHistory>,
     pub requires_focus_anchor: bool,
+    /// When set, end new posts this far ahead of the restore request deadline.
+    pub restore_request_reserve: Option<Duration>,
 }
 
 pub fn type_active(
@@ -699,7 +701,9 @@ pub fn run(
         drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);
+        let mut restore_request_reserve = None;
         let events = if let Work::Type(typing) = &work {
+            restore_request_reserve = typing.restore_request_reserve;
             let units = typing.plan.units().len();
             if units == 0 {
                 return Ok(());
@@ -718,7 +722,13 @@ pub fn run(
                 .typing_costs
                 .lock()
                 .map_err(|_| UNAVAILABLE)?
-                .capacity(maximum_interval_ms, typing.interval, true, Instant::now());
+                .capacity(
+                    maximum_interval_ms,
+                    typing.interval,
+                    true,
+                    restore_request_reserve.unwrap_or_default(),
+                    Instant::now(),
+                );
             #[cfg(feature = "desk-probe")]
             cerebellum_linux::desk_trace::note(
                 "bracket",
@@ -735,14 +745,25 @@ pub fn run(
         };
         let cutoff = Arc::new(CutoffGate::new());
         let origin = Instant::now();
-        let input_end = origin + Duration::from_millis(maximum_interval_ms);
+        let bound = Duration::from_millis(maximum_interval_ms);
+        let bound_end = origin + bound;
         let settle_end = origin + FRONT_WAIT + SETTLE;
-        let restore_end = input_end.max(settle_end) + RESTORE_WAIT;
-        cutoff.set_bound(input_end, restore_end);
+        let (input_end, request_end, restore_end) = if let Some(reserve) = restore_request_reserve {
+            (
+                origin + bound.saturating_sub(reserve),
+                bound_end,
+                bound_end + RESTORE_WAIT,
+            )
+        } else {
+            let end = bound_end.max(settle_end) + RESTORE_WAIT;
+            (bound_end, end, end)
+        };
+        cutoff.set_bound(input_end, request_end);
         #[cfg(feature = "desk-probe")]
         let trace = keyboard.then(|| {
             cerebellum_linux::desk_trace::note("bracket", "effective cutoffs", format_args!(
-                "new key posts stop at +{maximum_interval_ms} ms; FRONT_WAIT={FRONT_WAIT:?}; restore request deadline +{:?} (max(input cutoff, FRONT_WAIT + SETTLE) + RESTORE_WAIT)",
+                "new key posts stop at +{:?}; FRONT_WAIT={FRONT_WAIT:?}; restore request deadline +{:?}; latest restore confirmation +{:?}",
+                input_end.duration_since(origin), request_end.duration_since(origin),
                 restore_end.duration_since(origin),
             ));
             cerebellum_linux::desk_trace::Timeline::capture(origin, input_end, restore_end)
@@ -761,6 +782,7 @@ pub fn run(
             origin,
             sample,
             settle_end,
+            request_end,
             restore_end,
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
@@ -1016,6 +1038,7 @@ struct Restore {
     origin: Instant,
     sample: Sample,
     settle_end: Instant,
+    request_end: Instant,
     restore_end: Instant,
     #[cfg(feature = "desk-probe")]
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
@@ -1130,6 +1153,7 @@ impl Restore {
         drop(preparation);
         let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
         if !permit() || {
+            let _request_io = x11::bracket_scope(self.request_end);
             #[cfg(feature = "desk-probe")]
             let _request = self
                 .trace

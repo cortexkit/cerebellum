@@ -246,11 +246,17 @@ async fn native_x11_keyboard_matrix() {
     assert!(desk.key_events().is_empty());
     assert!(desk.requests().ends_with(&[desk.target, desk.previous]));
 
-    // The slow front and successful restore used more than the typing
-    // allowance. The seat reserves that time even when the WM is fast again.
+    // Ninety taps fit with a cold transition estimate but not after the slow
+    // front. The seat uses the measured time even when the window manager is fast again.
     desk.delay(0);
     let before = desk.requests();
-    let reply = call("a").await;
+    let reply = call(concat!(
+        "abcdefghijklmnopqrstuvwxyz",
+        "abcdefghijklmnopqrstuvwxyz",
+        "abcdefghijklmnopqrstuvwxyz",
+        "abcdefghijkl",
+    ))
+    .await;
     assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
@@ -946,7 +952,15 @@ async fn native_x11_background_unreadable_focus_is_refused_and_restored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_background_focus_read_spends_the_fronting_bound() {
-    let rig = KeyboardRig::start().await;
+    let rig = KeyboardRig::start_with(Some(Arc::new(|_, checkpoint| {
+        if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
+            // Start the slow read late enough to hit the typing cutoff
+            // before the AT-SPI query times out on its own.
+            let end = x11::current_deadline().expect("fronted focus read has a deadline");
+            wait_to(end - Duration::from_millis(150));
+        }
+    })))
+    .await;
     rig.background_focus(KeyboardFocus::Slow).await;
     let stack = rig.desk.stack();
     let reply = rig.type_text("a").await;
@@ -960,12 +974,33 @@ async fn native_x11_background_focus_read_spends_the_fronting_bound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_background_typing_admits_thirty_characters() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let text = "abcdefghijklmnopqrstuvwxyzabcd";
+    let reply = rig.type_text(text).await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let expected: Vec<_> = text
+        .bytes()
+        .flat_map(|byte| {
+            let code = u32::from(rig.code(byte.into()));
+            [(code, true), (code, false)]
+        })
+        .collect();
+    assert_eq!(rig.xtest_keys(), expected);
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_overlong_text_refuses_before_fronting_or_posting() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
-    let reply = rig.type_text("abcdefghijklmnopqrst").await;
+    let reply = rig.type_text(&"a".repeat(300)).await;
     assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
     assert!(rig.desk.key_events().is_empty());
@@ -2296,7 +2331,7 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
     cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, || {
         // Stall the first returned down past the input cutoff, but not the
         // separate deadline for confirming an already-admitted release.
-        std::thread::sleep(Duration::from_millis(210));
+        wait_into_typing_restore_reserve();
     });
     let reply = rig.type_text("ab").await;
     assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
@@ -2307,7 +2342,10 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         .get()
         .unwrap()
         .duration_since(*grabbed.get().unwrap());
-    assert!(hold < Duration::from_millis(600), "grab held for {hold:?}");
+    assert!(
+        hold < Duration::from_millis(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS),
+        "grab held for {hold:?}"
+    );
     assert_keyboard_restore(&rig, &stack, &reply);
 }
 
@@ -2365,6 +2403,12 @@ fn wait_to(end: std::time::Instant) {
     while std::time::Instant::now() < end {
         std::hint::spin_loop();
     }
+}
+
+fn wait_into_typing_restore_reserve() {
+    let request_end = x11::current_deadline().expect("an admitted key has a cleanup deadline");
+    let half_reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS / 2);
+    wait_to(request_end - half_reserve);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2430,7 +2474,7 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
             cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&next.connection, || {
                 // The second down was already admitted. Only its paired release
                 // may still post once the bracket's input deadline passes.
-                std::thread::sleep(Duration::from_millis(210));
+                wait_into_typing_restore_reserve();
             });
         },
     );

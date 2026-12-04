@@ -47,6 +47,11 @@ pub const FRONTING_READ_MS: u64 = 300;
 pub const FRONTING_BRACKET_MS: u64 = 200;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
+/// Linux X11 app-grant typing, from the front request to the restore request.
+#[cfg(target_os = "linux")]
+pub(crate) const X11_TYPING_FRONTING_BRACKET_MS: u64 = 1_000;
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+pub(crate) const X11_TYPING_FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
 /// How far before `FRONTING_BRACKET_MS` an app-use front's restore reserve
 /// starts, so that the restore request itself, not merely the start of the
 /// work leading to it, is made by the deadline. The work between the start
@@ -1211,6 +1216,13 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 23] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_keyboard_fronting_stays_at_200_ms() {
+        assert_eq!(FRONTING_BRACKET_MS, 200);
+        #[cfg(target_os = "linux")]
+        assert_eq!(X11_TYPING_FRONTING_BRACKET_MS, 1_000);
+    }
 
     #[test]
     fn paced_text_limit_reserves_posting_overhead_within_45_seconds() {
