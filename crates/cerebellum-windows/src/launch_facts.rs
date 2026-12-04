@@ -5,7 +5,8 @@ mod shell;
 mod tests;
 
 pub use packages::{
-    package_applications, registered_packages, PackageApplication, RegisteredPackage,
+    machine_package_root, machine_package_volume_roots, package_applications, registered_packages,
+    PackageApplication, RegisteredPackage,
 };
 pub(crate) use shell::known_folder_path;
 pub use shell::{
