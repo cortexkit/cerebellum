@@ -1314,6 +1314,59 @@ async fn native_x11_qt_requires_a_confirmed_focus_anchor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_same_process_qt_gtk_window_union() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    set_editor_view(&rig, "Qt", EditorContainer::Panel);
+    let gtk = Arc::new(rig.bus.app("Keyboard Fixture").await);
+    gtk.effects.empty_root.store(true, AtomicOrdering::SeqCst);
+    let rect = client_extents(&rig.listener, rig.desk.target);
+    *rig.app.effects.pointer_window.lock().unwrap() = Some(rect);
+    rig.focus_reading(|| KeyboardFocus::Kate);
+    queue_keyboard_events(
+        &rig,
+        &[KeyboardEvent::WindowActivated, KeyboardEvent::EditorFocused],
+    );
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+    rig.desk.key_events();
+
+    queue_keyboard_events(&rig, &[KeyboardEvent::EditorFocused]);
+    let runtime = tokio::runtime::Handle::current();
+    let other = gtk.clone();
+    *rig.app
+        .effects
+        .keyboard_entry_before_extents_reply
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        runtime.block_on(other.emit_keyboard_event(KeyboardEvent::EditorFocused));
+    }));
+    assert!(rig.dispatch_active().await.is_err());
+    assert!(rig.xtest_keys().is_empty());
+
+    gtk.effects.empty_root.store(false, AtomicOrdering::SeqCst);
+    gtk.effects.file_chooser.store(true, AtomicOrdering::SeqCst);
+    *gtk.effects.pointer_window.lock().unwrap() = Some(rect);
+    *gtk.effects.keyboard_entry_extents.lock().unwrap() = Some(rect);
+    *gtk.effects.keyboard_focus.lock().unwrap() = Some(Box::new(|| KeyboardFocus::Entry));
+    assert!(
+        rig.dispatch_active().await.is_err(),
+        "two peers match the same XID"
+    );
+    assert!(rig.xtest_keys().is_empty());
+
+    *rig.app.effects.pointer_window.lock().unwrap() = Some((rect.0 + 1, rect.1, rect.2, rect.3));
+    assert_eq!(
+        rig.dispatch_active().await.unwrap().delivery_posts_returned,
+        2
+    );
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_qt_anchor_types_into_the_focused_editor() {
     // Collection's FOCUSED matches can include Qt widgets that cannot receive typing.
     let rig = KeyboardRig::start_fixture(None, true).await;
@@ -2341,7 +2394,8 @@ async fn x11_keyboard_peer_fixture() {
     let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
     let window = cerebellum_linux::x11::fixture::keyboard::PeerWindow::open(&display, parent);
     let application = if let Some(address) = request["bus"].as_str() {
-        Some(cerebellum_linux::atspi::fixture::connect_application(address, PEER_NAME).await)
+        let name = request["name"].as_str().unwrap_or(PEER_NAME);
+        Some(cerebellum_linux::atspi::fixture::connect_application(address, name).await)
     } else {
         None
     };
@@ -2357,13 +2411,17 @@ async fn x11_keyboard_peer_fixture() {
 }
 
 async fn start_peer(rig: &KeyboardRig, parent: Option<u32>) -> (u32, u32) {
+    start_peer_named(rig, parent, PEER_NAME).await
+}
+
+async fn start_peer_named(rig: &KeyboardRig, parent: Option<u32>, name: &str) -> (u32, u32) {
     let directory = peer_directory();
     let bus = parent
         .is_none()
         .then_some(rig.bus.selected.address.as_str());
     publish_fixture_file(
         &directory.join("request"),
-        &json!({"parent": parent, "bus": bus}),
+        &json!({"parent": parent, "bus": bus, "name": name}),
     );
     let ready = wait_for_fixture_file(&directory.join("ready")).await;
     let window = u32::try_from(ready["window"].as_u64().unwrap()).unwrap();
@@ -2381,6 +2439,19 @@ async fn finish_peer() -> Vec<(u32, u8, bool, u16)> {
     let directory = peer_directory();
     publish_fixture_file(&directory.join("finish"), &json!(true));
     serde_json::from_value(wait_for_fixture_file(&directory.join("keys")).await).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display and the separate fixture process"]
+async fn native_x11_same_name_different_process_stays_ambiguous() {
+    let rig = KeyboardRig::start().await;
+    start_peer_named(&rig, None, "Keyboard Fixture").await;
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "ambiguous_app", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["candidates"].as_array().unwrap().len(), 2);
+    assert!(rig.xtest_keys().is_empty());
+    assert!(finish_peer().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

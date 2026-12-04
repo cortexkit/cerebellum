@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use cerebellum_linux::x11::{self, Connection, Rect, WindowFacts};
 
 use super::input::{self, bracket, PointerPress, Seat, PERSON};
-use super::{atspi, tree, Error, Source};
+use super::{atspi, tree, Error, Object, Open, Source};
 use crate::dispatch::{BracketReport, CutoffGate};
 use crate::platform::process_event::SequencePostFailure;
 use crate::platform::{
@@ -34,50 +34,20 @@ impl Source {
             .open(target.grant, deadline)
             .map_err(|_| UNVERIFIABLE)?;
         let point = (i32::from(point.0), i32::from(point.1));
-        let extents = screen_extents(rect);
         let bus = &open.live.bus;
-        let windows = atspi::bounded(deadline, async {
-            let mut windows = Vec::new();
-            for child in bus.children(&open.root).await? {
-                let child = child.ok_or(Error::Unreadable)?;
-                if child.peer != open.root.peer {
-                    return Err(Error::Unreadable);
-                }
-                if tree::role(&bus.role(&child).await?) == "AXWindow"
-                    && tree::state(&bus.state(&child).await?, SHOWING).ok_or(Error::Unreadable)?
-                {
-                    let geometry = bus.screen_extents(&child).await?;
-                    windows.push((child, geometry));
-                }
-            }
-            Ok(windows)
-        })
-        .map_err(|_| UNVERIFIABLE)?;
-        // GTK 3 can report the window manager's decorations as part of a
-        // top-level rectangle. Only consider the alternate geometry after
-        // proving the frame belongs to this client alone.
-        let frame = if windows.iter().any(|(_, geometry)| *geometry != extents) {
-            outer_frame(target, rect)
-        } else {
-            None
-        };
-        let mut matches = windows.into_iter().filter_map(|(child, geometry)| {
-            if geometry == extents {
-                Some((child, None))
-            } else {
-                frame
-                    .filter(|frame| geometry == screen_extents(frame.rect))
-                    .map(|frame| (child, Some(frame)))
-            }
-        });
-        let (mut current, matched_frame) = matches.next().ok_or(UNVERIFIABLE)?;
-        if matches.next().is_some() {
-            return Err(UNVERIFIABLE);
-        }
+        let (mut current, matched_frame) = match_window(
+            &open,
+            &target.seat.connection,
+            target.window.id,
+            target.grant.pid,
+            rect,
+            deadline,
+        )?;
+        let peer = current.peer.clone();
         atspi::bounded(deadline, async {
             let mut seen = std::collections::HashSet::new();
             for _ in 0..64 {
-                if current.peer != open.root.peer || !seen.insert(current.clone()) {
+                if current.peer != peer || !seen.insert(current.clone()) {
                     return Err(Error::Unreadable);
                 }
                 if tree::password(&bus.role(&current).await?)
@@ -87,7 +57,7 @@ impl Source {
                 }
                 match bus.accessible_at_screen_point(&current, point).await? {
                     Some(child) if child != current => {
-                        if child.peer != open.root.peer
+                        if child.peer != peer
                             || bus.parent(&child).await?.as_ref() != Some(&current)
                         {
                             return Err(Error::Unreadable);
@@ -99,7 +69,7 @@ impl Source {
                         // does not establish that the point is safe.
                         for child in bus.children(&current).await? {
                             let child = child.ok_or(Error::Unreadable)?;
-                            if child.peer != open.root.peer {
+                            if child.peer != peer {
                                 return Err(Error::Unreadable);
                             }
                             if tree::state(&bus.state(&child).await?, SHOWING)
@@ -131,6 +101,58 @@ impl Source {
     }
 }
 
+pub(super) fn match_window(
+    open: &Open,
+    x: &Connection,
+    client: u32,
+    pid: u32,
+    rect: Rect,
+    deadline: Instant,
+) -> Result<(Object, Option<OuterFrame>), &'static str> {
+    let extents = screen_extents(rect);
+    let bus = &open.live.bus;
+    let windows = atspi::bounded(deadline, async {
+        let mut windows = Vec::new();
+        for root in &open.roots {
+            for child in bus.children(root).await? {
+                let child = child.ok_or(Error::Unreadable)?;
+                if child.peer != root.peer {
+                    return Err(Error::Unreadable);
+                }
+                if tree::role(&bus.role(&child).await?) == "AXWindow"
+                    && tree::state(&bus.state(&child).await?, SHOWING).ok_or(Error::Unreadable)?
+                {
+                    let geometry = bus.screen_extents(&child).await?;
+                    windows.push((child, geometry));
+                }
+            }
+        }
+        Ok(windows)
+    })
+    .map_err(|_| UNVERIFIABLE)?;
+    // GTK 3 can include the window manager's decorations. Only consider the
+    // alternate geometry after proving the frame belongs to this client alone.
+    let frame = if windows.iter().any(|(_, geometry)| *geometry != extents) {
+        outer_frame_for(x, client, pid, rect)
+    } else {
+        None
+    };
+    let mut matches = windows.into_iter().filter_map(|(child, geometry)| {
+        if geometry == extents {
+            Some((child, None))
+        } else {
+            frame
+                .filter(|frame| geometry == screen_extents(frame.rect))
+                .map(|frame| (child, Some(frame)))
+        }
+    });
+    let matched = matches.next().ok_or(UNVERIFIABLE)?;
+    if matches.next().is_some() {
+        return Err(UNVERIFIABLE);
+    }
+    Ok(matched)
+}
+
 fn screen_extents(rect: Rect) -> (i32, i32, i32, i32) {
     (
         rect.x,
@@ -141,7 +163,7 @@ fn screen_extents(rect: Rect) -> (i32, i32, i32, i32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OuterFrame {
+pub(super) struct OuterFrame {
     id: u32,
     owner: u32,
     rect: Rect,

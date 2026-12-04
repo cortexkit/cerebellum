@@ -58,6 +58,8 @@ tests=(
     native_x11_exact_focus_refuses_two_focused_accessibles
     native_x11_qt_requires_a_confirmed_focus_anchor
     native_x11_qt_anchor_types_into_the_focused_editor
+    native_x11_same_process_qt_gtk_window_union
+    native_x11_same_name_different_process_stays_ambiguous
     native_x11_qt_anchor_refuses_stale_or_ambiguous_focus
     native_x11_qt_anchor_refuses_secure_ancestors_and_editors
     native_x11_qt_anchor_rechecks_the_editor_under_grab
@@ -106,7 +108,7 @@ failed=0
 for test in "${tests[@]}"; do
     mode=single
     case "$test" in
-        native_x11_two_conversations_and_two_processes_serialize_the_seat|native_x11_foreign_focused_child_is_refused_before_any_post) mode=peer ;;
+        native_x11_two_conversations_and_two_processes_serialize_the_seat|native_x11_foreign_focused_child_is_refused_before_any_post|native_x11_same_name_different_process_stays_ambiguous) mode=peer ;;
     esac
     mkdir -m 700 "$work/$test"
     # xauth needs the inherited environment, but neither client uses an

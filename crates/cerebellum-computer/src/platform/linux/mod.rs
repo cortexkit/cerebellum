@@ -1,4 +1,9 @@
 //! Epoch-bound AT-SPI application and element identities.
+//!
+//! Registry peers on the selected bus that prove the same PID and process generation form one app's window set.
+//! Every connection in a same-process union belongs to one proven process; a connection can still mis-describe its own windows, as a single connection can.
+//! A peer on a different accessibility bus is not present in the selected bus's registry and cannot join the union.
+//! A registry entry whose connection credentials and daemon PID lookup both fail is not attributed to any app; it cannot be read or targeted, and it does not block other apps.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -144,7 +149,50 @@ pub struct Application {
 struct Open {
     live: Live,
     root: Object,
+    roots: Vec<Object>,
     app: VerifiedApp,
+}
+
+impl Open {
+    fn select_peer(&mut self, peer: &str) -> Result<(), &'static str> {
+        self.root = self
+            .roots
+            .iter()
+            .find(|root| root.peer == peer)
+            .ok_or(STALE)?
+            .clone();
+        Ok(())
+    }
+
+    async fn match_process_peers(&self, pid: u32) -> Result<(), Error> {
+        let current = process_peers(&self.live.bus, &self.root, pid).await?;
+        if current.len() != self.roots.len()
+            || current.iter().any(|root| !self.roots.contains(root))
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}
+
+async fn process_peers(bus: &Bus, anchor: &Object, pid: u32) -> Result<Vec<Object>, Error> {
+    let registry = bus.applications().await?;
+    if !registry.contains(anchor) {
+        return Err(Error::Stale);
+    }
+    let mut seen = HashSet::from([anchor.clone()]);
+    let mut peers = vec![anchor.clone()];
+    for root in registry {
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        match bus.pid(&root).await {
+            Ok(actual) if actual == pid => peers.push(root),
+            Err(error) if bus.unix_pid(&root).await == Ok(pid) => return Err(error),
+            _ => (),
+        }
+    }
+    Ok(peers)
 }
 
 impl Source {
@@ -236,7 +284,24 @@ impl Source {
                 &grant.bundle_identity,
             )
             .map_err(|e| e.reason())?;
-        Ok(Open { live, root, app })
+        let roots =
+            atspi::bounded(deadline, process_peers(&live.bus, &root, grant.pid)).map_err(reason)?;
+        for _peer in roots.iter().skip(1) {
+            self.0
+                .reprove(
+                    &live.bus,
+                    grant.pid,
+                    &binding.generation,
+                    &grant.bundle_identity,
+                )
+                .map_err(|error| error.reason())?;
+        }
+        Ok(Open {
+            live,
+            root,
+            roots,
+            app,
+        })
     }
 
     pub fn verify(&self, grant: &ProcessGrant) -> Result<(), &'static str> {
@@ -267,10 +332,8 @@ impl Source {
         deadline: Instant,
     ) -> Result<(&'a Token, Open), &'static str> {
         let token = element.as_any().downcast_ref::<Token>().ok_or(STALE)?;
-        let open = self.open(&token.grant, deadline)?;
-        if token.object.peer != open.root.peer {
-            return Err(STALE);
-        }
+        let mut open = self.open(&token.grant, deadline)?;
+        open.select_peer(&token.object.peer)?;
         Ok((token, open))
     }
 
@@ -281,12 +344,13 @@ impl Source {
         bounds: ReadBounds,
     ) -> Result<RawAppState, &'static str> {
         let deadline = Instant::now() + bounds.timeout;
-        let open = self.open(target, deadline)?;
+        let mut open = self.open(target, deadline)?;
         let object = if let Some(handle) = element {
             let token = handle.as_any().downcast_ref::<Token>().ok_or(STALE)?;
-            if &token.grant != target || token.object.peer != open.root.peer {
+            if &token.grant != target {
                 return Err(STALE);
             }
+            open.select_peer(&token.object.peer)?;
             &token.object
         } else {
             &open.root

@@ -540,15 +540,14 @@ impl LinuxSession {
                 return Err(json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
                     "remedy": "quit all but one matching instance, then retry"}));
             }
-            if let [(app, grant)] = verified.as_slice() {
+            if let Some((app, grant)) = verified.first() {
                 source.verify(grant).map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
-                return Ok(((*grant).clone(), proof.display_name(Some(&app.name))));
+                return Ok(((**grant).clone(), proof.display_name(Some(&app.name))));
             }
             if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
                 return Err(semantic_read_refusal(reason.reason()));
             }
-            if !verified.is_empty() { return Err(semantic_read_refusal("accessibility_tree_unavailable")); }
             if epoch.key.kind == SessionKind::X11 {
                 let desktop = epoch.x11.as_ref().ok_or_else(|| semantic_read_refusal("backend_unavailable"))?;
                 let pids = desktop.desktop.window_owner_pids()
@@ -2244,7 +2243,12 @@ impl LinuxDriver {
         let focused = desk_step!(
             "keyboard",
             "bind AT-SPI root and process in preflight",
-            self.source().prepare_keyboard_focus(&request.target, live)
+            self.source().prepare_keyboard_focus(
+                &request.target,
+                live,
+                &seat.connection,
+                window.id
+            )
         )
         .map_err(input_preflight)?;
         let selected_bus = session_epoch.key.accessibility.clone();

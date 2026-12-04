@@ -86,7 +86,7 @@ pub(super) fn payment(attributes: &Attributes) -> bool {
 }
 
 pub(super) async fn floor(open: &Open, object: &Object, writing: bool) -> Result<(), &'static str> {
-    walk_floor(open, object, writing, None, |_, _| {}).await
+    walk_floor(&open.live.bus, &open.root, object, writing, None, |_, _| {}).await
 }
 
 pub(super) struct KeyboardFloor {
@@ -100,14 +100,21 @@ pub(super) async fn keyboard_floor(
 ) -> Result<KeyboardFloor, &'static str> {
     let mut field = None;
     let mut window_ancestor = None;
-    walk_floor(open, object, true, None, |current, raw| {
-        if current == object {
-            field = Some(raw.clone());
-        } else if current != &open.root && role(raw) == "AXWindow" {
-            // The walk visits the toplevel after any nested dialog or frame.
-            window_ancestor = Some(current.clone());
-        }
-    })
+    walk_floor(
+        &open.live.bus,
+        &open.root,
+        object,
+        true,
+        None,
+        |current, raw| {
+            if current == object {
+                field = Some(raw.clone());
+            } else if current != &open.root && role(raw) == "AXWindow" {
+                // The walk visits the toplevel after any nested dialog or frame.
+                window_ancestor = Some(current.clone());
+            }
+        },
+    )
     .await?;
     Ok(KeyboardFloor {
         role: field.ok_or("focus_unreadable")?,
@@ -121,13 +128,13 @@ const MAX_FLOOR_NODES: usize = 64;
 type ReadFloors = HashMap<Object, Option<usize>>;
 
 async fn walk_floor(
-    open: &Open,
+    bus: &Bus,
+    root: &Object,
     object: &Object,
     writing: bool,
     cache: Option<&mut ReadFloors>,
     mut seen_role: impl FnMut(&Object, &(u32, String)),
 ) -> Result<(), &'static str> {
-    let bus = &open.live.bus;
     let mut current = object.clone();
     let mut visited = Vec::new();
     let mut web = false;
@@ -136,7 +143,7 @@ async fn walk_floor(
             // Skip cache insertion: an ancestor closer to the root can still pass.
             return Err("focus_unreadable");
         }
-        if current.peer != open.root.peer || visited.contains(&current) {
+        if current.peer != root.peer || visited.contains(&current) {
             break Err("focus_unreadable");
         }
         if let Some(verdict) = cache.as_ref().and_then(|cache| cache.get(&current)) {
@@ -150,7 +157,7 @@ async fn walk_floor(
             }
             Err(reason) => break Err(reason),
         }
-        if current == open.root {
+        if current == *root {
             break Ok(0);
         }
         current = match bus.parent(&current).await {
@@ -643,11 +650,6 @@ pub(super) async fn read(
     zoomed: bool,
     bounds: ReadBounds,
 ) -> Result<RawAppState, Error> {
-    let roots = if zoomed {
-        vec![Some(object.clone())]
-    } else {
-        open.live.bus.children(object).await?
-    };
     let mut read = Reader {
         open,
         grant,
@@ -661,12 +663,20 @@ pub(super) async fn read(
             read_bound_reached: false,
         },
     };
-    for root in roots {
-        if let Some(root) = read.node(root, 0).await? {
-            read.state.roots.push(root);
+    if zoomed {
+        if let Some(element) = read.node(&open.root, Some(object.clone()), 0).await? {
+            read.state.roots.push(element);
         }
-        if read.state.read_bound_reached {
-            break;
+    } else {
+        for root in &open.roots {
+            for child in open.live.bus.children(root).await? {
+                if let Some(window) = read.node(root, child, 0).await? {
+                    read.state.roots.push(window);
+                }
+                if read.state.read_bound_reached {
+                    return Ok(read.state);
+                }
+            }
         }
     }
     Ok(read.state)
@@ -682,15 +692,20 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn node(&mut self, object: Option<Object>, depth: usize) -> NodeFuture<'_> {
+    fn node<'a>(
+        &'a mut self,
+        root: &'a Object,
+        object: Option<Object>,
+        depth: usize,
+    ) -> NodeFuture<'a> {
         Box::pin(async move {
             if depth > self.bounds.max_depth || self.visited.len() >= self.bounds.max_elements {
                 self.state.read_bound_reached = true;
                 return Ok(None);
             }
-            let Some(object) = object.filter(|object| {
-                object.peer == self.open.root.peer && self.visited.insert(object.clone())
-            }) else {
+            let Some(object) = object
+                .filter(|object| object.peer == root.peer && self.visited.insert(object.clone()))
+            else {
                 self.state.unreadable_subtrees += 1;
                 return Ok(None);
             };
@@ -712,7 +727,7 @@ impl Reader<'_> {
             let window = translated == Some("AXWindow");
             let active = state(&bits, ACTIVE) == Some(true);
             let value = if has(&interfaces, "Text")
-                && walk_floor(self.open, &object, false, Some(&mut self.floors), |_, _| {})
+                && walk_floor(bus, root, &object, false, Some(&mut self.floors), |_, _| {})
                     .await
                     .is_ok()
             {
@@ -739,7 +754,7 @@ impl Reader<'_> {
             match bus.children(&object).await {
                 Ok(references) => {
                     for child in references {
-                        if let Some(child) = self.node(child, depth + 1).await? {
+                        if let Some(child) = self.node(root, child, depth + 1).await? {
                             children.push(child);
                         }
                         if self.state.read_bound_reached {

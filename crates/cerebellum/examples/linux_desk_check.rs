@@ -1289,7 +1289,7 @@ mod linux {
             ))?;
             for root in apps {
                 let (unix_pid, credentials_pid, name, toolkit_name) = tokio::join!(
-                    bus.desk_probe_unix_pid(&root),
+                    bus.unix_pid(&root),
                     bus.pid(&root),
                     bus.name(&root),
                     bus.toolkit_name(&root),

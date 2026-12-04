@@ -475,6 +475,10 @@ impl Bus {
         if !object.is_unique() {
             return Err(Error::Unreadable);
         }
+        #[cfg(feature = "atspi-test-support")]
+        if fixture::credentials_fail(self.1.pid, &object.peer) {
+            return Err(Error::Unreadable);
+        }
         let mut credentials: HashMap<String, OwnedVariant> = match self
             .daemon("GetConnectionCredentials", &(&object.peer,))
             .await
@@ -495,9 +499,8 @@ impl Bus {
             .ok_or(Error::Unreadable)
     }
 
-    /// Read the daemon's Unix PID using GetConnectionUnixProcessID rather than GetConnectionCredentials.
-    #[cfg(feature = "desk-probe")]
-    pub async fn desk_probe_unix_pid(&self, object: &Object) -> Result<u32, Error> {
+    /// Read the daemon's Unix PID without requesting its full credential record.
+    pub async fn unix_pid(&self, object: &Object) -> Result<u32, Error> {
         if !object.is_unique() {
             return Err(Error::Unreadable);
         }

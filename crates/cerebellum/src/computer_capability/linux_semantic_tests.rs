@@ -787,11 +787,64 @@ async fn poll_started(effects: &Effects, baseline: usize) {
 }
 
 #[tokio::test]
+async fn linux_same_process_gtk_theme_peer_does_not_hide_the_qt_editor() {
+    use cerebellum_linux::atspi::fixture::{EditorContainer, KeyboardEditorView};
+
+    let bus = TestAtspiBus::start().await;
+    let gtk = bus.app("Kate Fixture").await;
+    gtk.effects.empty_root.store(true, Ordering::SeqCst);
+    let qt = bus.app("Kate Fixture").await;
+    assert!(qt
+        .effects
+        .keyboard_editor_view
+        .set(KeyboardEditorView {
+            toolkit: "Qt",
+            container: EditorContainer::Panel,
+        })
+        .is_ok());
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+
+    let reply = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Kate Fixture"}),
+        || {},
+    )
+    .await;
+
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert!(state_text(&reply).contains("button Apply"), "{reply}");
+}
+
+#[tokio::test]
+async fn linux_same_process_daemon_pid_without_full_credentials_refuses_the_app() {
+    let bus = TestAtspiBus::start().await;
+    let _editor = bus.app("Kate Fixture").await;
+    let gtk = bus.app("Kate Fixture").await;
+    let root = atspi::Object {
+        peer: gtk.peer().to_owned(),
+        path: atspi::ROOT.into(),
+    };
+    let _failure = bus.fail_credentials_for(&gtk);
+    let reader = atspi::Bus::connect(&bus.selected).await.unwrap();
+    assert_eq!(reader.pid(&root).await, Err(atspi::Error::Unreadable));
+    assert_eq!(reader.unix_pid(&root).await, Ok(std::process::id()));
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+
+    let reply = wire(&planes, "read_state", json!({"target":"Kate Fixture"})).await;
+
+    assert_eq!(reply["outcome"], "targets_unreadable", "{reply}");
+    assert_eq!(reply["reason"], "accessibility_tree_unavailable", "{reply}");
+}
+
+#[tokio::test]
 async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
     for kind in [SessionKind::X11, SessionKind::Wayland] {
         let bus = TestAtspiBus::start().await;
         let editor = bus.app("Semantic Editor").await;
         let other = bus.app("Unrelated Editor").await;
+        // The two fixture connections share this test's PID, but only the editor is active.
+        other.effects.window_inactive.store(true, Ordering::SeqCst);
         let (planes, _) = rig(kind, bus.selected.clone(), false);
         let listed = wire(&planes, "list_apps", json!({})).await;
         assert_eq!(listed["outcome"], "completed", "{listed}");

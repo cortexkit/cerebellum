@@ -4,7 +4,7 @@ use crate::app_state::source::{
 };
 
 use super::*;
-use cerebellum_linux::session::AccessibilityBus;
+use cerebellum_linux::{session::AccessibilityBus, x11};
 
 const FOCUS_UNREADABLE: &str = "focus_unreadable";
 
@@ -45,6 +45,7 @@ pub struct KeyboardFocus {
     open: Open,
     grant: ProcessGrant,
     qt: bool,
+    window: Option<Object>,
 }
 
 pub struct ClassifiedFocus<'a> {
@@ -53,6 +54,7 @@ pub struct ClassifiedFocus<'a> {
     qt_anchor_sequence: Option<u64>,
     role: (u32, String),
     window_ancestor: Option<Object>,
+    pid: u32,
 }
 
 pub(super) enum FocusProofError {
@@ -89,6 +91,9 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "under-grab AT-SPI verification deadline",
             atspi::bounded(deadline, async {
+                if self.open.roots.len() > 1 {
+                    self.open.match_process_peers(self.pid).await?;
+                }
                 Ok(tree::verify_keyboard_focus(
                     self.open,
                     &self.object,
@@ -134,6 +139,9 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
             atspi::bounded(deadline, async {
+                if self.open.roots.len() > 1 {
+                    self.open.match_process_peers(self.pid).await?;
+                }
                 Ok(history.read(&self.object, reply_deadline).await)
             })
         )
@@ -191,7 +199,12 @@ impl KeyboardFocus {
         }
         atspi::bounded(
             deadline,
-            atspi::FocusHistory::subscribe(selected, &self.open.root, self.qt),
+            atspi::FocusHistory::subscribe_process(
+                selected,
+                &self.open.root,
+                &self.open.roots,
+                self.qt,
+            ),
         )
         .ok()
     }
@@ -218,6 +231,27 @@ impl KeyboardFocus {
             );
             target.check()?;
             target.require_active()?;
+        }
+        if let Some(window) = &self.window {
+            let deadline = Instant::now() + QUERY_LIMIT;
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            let x = &target.seat.connection;
+            atspi::bounded(deadline, self.open.match_process_peers(self.grant.pid))
+                .map_err(|_| FOCUS_UNREADABLE)?;
+            let rect = pointer::client_geometry(x, target.window.id, &self.grant)
+                .map_err(|_| FOCUS_UNREADABLE)?;
+            let (now, _) = pointer::match_window(
+                &self.open,
+                x,
+                target.window.id,
+                self.grant.pid,
+                rect,
+                deadline,
+            )
+            .map_err(|_| FOCUS_UNREADABLE)?;
+            if &now != window {
+                return Err(FOCUS_UNREADABLE);
+            }
         }
         let focus = self.read_accessibility(cutoff, read_before, history);
         if cutoff.is_some_and(|end| Instant::now() >= end) {
@@ -263,7 +297,13 @@ impl KeyboardFocus {
                     history.last_focus_change()
                 ),
             );
-            Some(anchor.ok_or(FOCUS_UNREADABLE)?)
+            let (field, sequence) = anchor.ok_or(FOCUS_UNREADABLE)?;
+            if field.peer != open.root.peer
+                || (open.roots.len() > 1 && history.last_focus_change() != sequence)
+            {
+                return Err(FOCUS_UNREADABLE);
+            }
+            Some((field, sequence))
         } else {
             None
         };
@@ -287,6 +327,13 @@ impl KeyboardFocus {
             .map_err(|_| FOCUS_UNREADABLE)
             .flatten()
         )?;
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|window| floor.window_ancestor.as_ref() != Some(window))
+        {
+            return Err(FOCUS_UNREADABLE);
+        }
         if let (Some((_, anchor)), Some(history)) = (qt_anchor, history) {
             let window = floor.window_ancestor.as_ref().ok_or(FOCUS_UNREADABLE)?;
             let activation = history.last_window_activation(window);
@@ -327,6 +374,7 @@ impl KeyboardFocus {
                 qt_anchor_sequence: qt_anchor.map(|(_, sequence)| sequence),
                 role: floor.role,
                 window_ancestor: floor.window_ancestor,
+                pid: self.grant.pid,
             },
             Arc::new(Token {
                 object,
@@ -345,18 +393,35 @@ impl Source {
         &self,
         grant: &ProcessGrant,
         live: Live,
+        x: &x11::Connection,
+        xid: u32,
     ) -> Result<KeyboardFocus, &'static str> {
         let binding = Binding::decode(&grant.process_generation_evidence)?;
-        let open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
-        let qt = atspi::bounded(
+        let mut open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
+        let window = if open.roots.len() == 1 {
+            None
+        } else {
+            let rect = pointer::client_geometry(x, xid, grant).map_err(|_| FOCUS_UNREADABLE)?;
+            let (window, _) =
+                pointer::match_window(&open, x, xid, grant.pid, rect, Instant::now() + QUERY_LIMIT)
+                    .map_err(|_| FOCUS_UNREADABLE)?;
+            open.select_peer(&window.peer)?;
+            Some(window)
+        };
+        let toolkit = atspi::bounded(
             Instant::now() + QUERY_LIMIT,
             open.live.bus.toolkit_name(&open.root),
-        )
-        .is_ok_and(|name| name == "Qt");
+        );
+        let qt = if window.is_some() {
+            toolkit.map_err(|_| FOCUS_UNREADABLE)? == "Qt"
+        } else {
+            toolkit.is_ok_and(|name| name == "Qt")
+        };
         Ok(KeyboardFocus {
             open,
             grant: grant.clone(),
             qt,
+            window,
         })
     }
 
@@ -430,10 +495,17 @@ impl AppStateSource for Source {
         let apps = self
             .inventory()
             .map_err(|_| AppStateReadError::Unreadable)?;
+        let mut processes = HashSet::new();
         Ok(apps
             .into_iter()
             .filter_map(|app| {
                 let grant = app.grant?;
+                if !processes.insert((
+                    grant.pid,
+                    kernel_generation(&grant.process_generation_evidence),
+                )) {
+                    return None;
+                }
                 Some(RunningApp {
                     name: app.name,
                     bundle_identity: grant.bundle_identity,

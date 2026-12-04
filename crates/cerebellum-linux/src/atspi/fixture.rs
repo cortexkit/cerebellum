@@ -10,6 +10,27 @@ use zbus::fdo;
 
 use super::*;
 
+static CREDENTIAL_FAILURES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+pub struct CredentialFailure(u32, String);
+
+impl Drop for CredentialFailure {
+    fn drop(&mut self) {
+        CREDENTIAL_FAILURES
+            .lock()
+            .unwrap()
+            .retain(|(pid, peer)| *pid != self.0 || peer != &self.1);
+    }
+}
+
+pub(super) fn credentials_fail(daemon: u32, peer: &str) -> bool {
+    CREDENTIAL_FAILURES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(pid, name)| *pid == daemon && name == peer)
+}
+
 /// Close a cached client without stopping its daemon or other clients.
 pub async fn disconnect_client(bus: Bus) {
     bus.0.close().await.unwrap();
@@ -76,6 +97,11 @@ impl EventRegistry {
 }
 
 impl TestAtspiBus {
+    pub fn fail_credentials_for(&self, app: &TestAtspiApp) -> CredentialFailure {
+        let key = (self.selected.daemon.pid, app.peer().to_owned());
+        CREDENTIAL_FAILURES.lock().unwrap().push(key.clone());
+        CredentialFailure(key.0, key.1)
+    }
     pub fn daemon_pid(&self) -> u32 {
         self.daemon.id()
     }
@@ -379,6 +405,8 @@ pub struct Effects {
     pub unreadable_role: AtomicBool,
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
+    pub empty_root: AtomicBool,
+    pub file_chooser: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     keyboard_main_loop: tokio::sync::Mutex<()>,
@@ -640,6 +668,9 @@ impl Accessible {
     }
 
     fn get_children(&self) -> Vec<WireObject> {
+        if self.node.path == ROOT && self.effects.empty_root.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         if self.node.path == ENTRY {
             if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
                 read_started.notify_one();
@@ -679,6 +710,9 @@ impl Accessible {
     }
 
     fn get_role(&self) -> u32 {
+        if self.node.path == WINDOW && self.effects.file_chooser.load(Ordering::SeqCst) {
+            return 19;
+        }
         if self.node.path == UNREADABLE_ROLE && self.effects.unreadable_role.load(Ordering::SeqCst)
         {
             0
@@ -712,6 +746,9 @@ impl Accessible {
         }
     }
     fn get_role_name(&self) -> &str {
+        if self.node.path == WINDOW && self.effects.file_chooser.load(Ordering::SeqCst) {
+            return "file chooser";
+        }
         if self.node.path == ENTRY
             && (self.effects.keyboard_qt_walk.get().is_some()
                 || self.effects.keyboard_editor_view.get().is_some())
