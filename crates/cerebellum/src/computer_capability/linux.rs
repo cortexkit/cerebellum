@@ -2354,8 +2354,6 @@ impl LinuxDriver {
         {
             return Err(input_preflight(input::FOCUS));
         }
-        plan.probe(&seat, window.id, cancelled)
-            .map_err(input_preflight)?;
         drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);

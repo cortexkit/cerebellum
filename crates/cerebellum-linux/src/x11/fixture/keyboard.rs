@@ -104,6 +104,25 @@ pub fn device_key_on_wire(connection: &Connection, keyboard: u16, key: u8, down:
     device_key(&connection.wire, keyboard, key, down);
 }
 
+pub fn warp_pointer_on_wire(connection: &Connection, window: u32) {
+    warp_pointer(&connection.wire, window);
+}
+
+pub fn fail_next_passive_keyboard_probe(connection: &Connection) {
+    connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .fail_keyboard_passive_probe = true;
+}
+
+fn warp_pointer(wire: &impl x11rb::connection::Connection, window: u32) {
+    wire.warp_pointer(x11rb::NONE, window, 0, 0, 0, 0, 3, 3)
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 pub fn replace_keysym_on_wire(connection: &Connection, code: u8, replacement: u8) {
     connection
         .wire
@@ -562,6 +581,14 @@ impl Desk {
         button_child(&self.app, self.target)
     }
 
+    pub fn nested_child(&self, parent: u32) -> u32 {
+        button_child(&self.app, parent)
+    }
+
+    pub fn warp_pointer(&self, window: u32) {
+        warp_pointer(&self.app, window);
+    }
+
     pub fn hide_target_child(&self, child: u32) {
         self.app.unmap_window(child).unwrap().check().unwrap();
     }
@@ -660,6 +687,10 @@ impl Desk {
     }
 
     pub fn lock_caps(&self) {
+        self.lock_modifiers(u16::from(x::ModMask::LOCK) as u8, true);
+    }
+
+    pub fn lock_modifiers(&self, mask: u8, enable: bool) {
         assert!(
             self.app
                 .xkb_use_extension(1, 0)
@@ -668,11 +699,12 @@ impl Desk {
                 .unwrap()
                 .supported
         );
+        let mask = x::ModMask::from(u16::from(mask));
         self.app
             .xkb_latch_lock_state(
                 u16::from(xkb::ID::USE_CORE_KBD),
-                x::ModMask::LOCK,
-                x::ModMask::LOCK,
+                mask,
+                if enable { mask } else { x::ModMask::default() },
                 false,
                 xkb::Group::default(),
                 x::ModMask::default(),
@@ -734,15 +766,24 @@ impl Desk {
     }
 
     pub fn xi_grab(&self, code: u8, mods: u32, enable: bool) {
+        self.xi_grab_for(
+            self.wm.root,
+            xinput::Device::ALL_MASTER.into(),
+            code,
+            mods,
+            enable,
+        );
+    }
+
+    pub fn xi_grab_for(&self, window: u32, id: u16, code: u8, mods: u32, enable: bool) {
         let x = &self.wm.x;
         x.xinput_xi_query_version(2, 1).unwrap().reply().unwrap();
         let kind = xinput::GrabType::KEYCODE;
-        let id = xinput::Device::ALL_MASTER;
         if enable {
             let reply = x
                 .xinput_xi_passive_grab_device(
                     x11rb::CURRENT_TIME,
-                    self.wm.root,
+                    window,
                     0_u32,
                     u32::from(code),
                     id,
@@ -758,7 +799,7 @@ impl Desk {
                 .unwrap();
             assert!(reply.modifiers.is_empty(), "{reply:?}");
         } else {
-            x.xinput_xi_passive_ungrab_device(self.wm.root, u32::from(code), id, kind, &[mods])
+            x.xinput_xi_passive_ungrab_device(window, u32::from(code), id, kind, &[mods])
                 .unwrap()
                 .check()
                 .unwrap();
@@ -786,6 +827,62 @@ impl Desk {
                 .check()
                 .unwrap();
         }
+    }
+
+    pub fn active_xi_grab(&self, id: u16, legacy: bool) {
+        let x = &self.wm.x;
+        let mode = x::GrabMode::ASYNC;
+        let status = if legacy {
+            x.xinput_grab_device(
+                self.target,
+                x11rb::CURRENT_TIME,
+                mode,
+                mode,
+                false,
+                id as u8,
+                &[],
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status
+        } else {
+            x.xinput_xi_grab_device(
+                self.target,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                id,
+                mode,
+                mode,
+                xinput::GrabOwner::NO_OWNER,
+                &[],
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status
+        };
+        assert_eq!(status, x::GrabStatus::SUCCESS);
+    }
+
+    pub fn legacy_key_grab(&self, window: u32, code: u8, mods: u8, device: u16, modifier: u16) {
+        let mode = x::GrabMode::ASYNC;
+        self.wm
+            .x
+            .xinput_grab_device_key(
+                window,
+                x::ModMask::from(u16::from(mods)),
+                modifier as u8,
+                device as u8,
+                code,
+                mode,
+                mode,
+                false,
+                &[],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
     }
 }
 

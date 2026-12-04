@@ -1,7 +1,5 @@
 //! Plan every XTEST post against one read-only XKB snapshot.
 
-use std::collections::BTreeSet;
-
 use cerebellum_linux::x11::{KeyLevel, KeyboardMap, KeyboardState};
 use xkeysym::Keysym;
 
@@ -10,7 +8,7 @@ use crate::platform::blocked_chord::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 
-use super::{ancestors, KeyboardPivot, Sample, Seat};
+use super::{KeyboardPivot, Sample, Seat};
 
 mod shortcuts;
 pub use shortcuts::{read_shortcuts, Shortcuts};
@@ -18,7 +16,6 @@ pub use shortcuts::{read_shortcuts, Shortcuts};
 pub const MAP: &str = "keymap_changed";
 pub const LOCK_REASON: &str = "lock";
 const UNTYPABLE: &str = "character_not_typable";
-const GRABBED: &str = "key_grabbed_elsewhere";
 const BINDINGS: &str = "shortcut_bindings_unreadable";
 const SHIFT: u8 = 1;
 const CAPS: u8 = 2;
@@ -30,7 +27,6 @@ pub struct Plan {
     units: Vec<Vec<Step>>,
     sample: Sample,
     start: KeyboardState,
-    lock_variants: u8,
     map: KeyboardMap,
     slave: u16,
     master: u16,
@@ -50,6 +46,10 @@ impl Step {
 
     pub(super) fn down(self) -> bool {
         self.down
+    }
+
+    pub(super) fn own_mods(self) -> u8 {
+        self.own_mods
     }
 }
 
@@ -97,14 +97,6 @@ impl Plan {
             pressed,
             shortcuts,
         };
-        let lock_variants = map
-            .codes()
-            .filter_map(|code| {
-                (map.level(code, start.group, 0)?.keysym == 0xff7f)
-                    .then(|| map.modmap(code))
-                    .flatten()
-            })
-            .fold(CAPS, |mask, num| mask | num);
         let units = match action {
             SyntheticAction::TypeText { text } => text
                 .chars()
@@ -119,56 +111,10 @@ impl Plan {
             units,
             sample,
             start,
-            lock_variants,
             map,
             slave,
             master,
         })
-    }
-
-    pub fn probe(
-        &self,
-        seat: &Seat,
-        target: u32,
-        stopped: &dyn Fn() -> bool,
-    ) -> Result<(), &'static str> {
-        let _operation = cerebellum_linux::x11::operation_scope();
-        let x = &seat.connection;
-        if stopped() {
-            return Err("cancelled");
-        }
-        x.probe_active_keyboard().map_err(|_| GRABBED)?;
-        let mut windows = ancestors(x, target).map_err(|_| GRABBED)?;
-        // An active client can have focus on its own child, where a passive
-        // grab can also intercept the key.
-        if let Some(focus) = x.input_focus().map_err(|_| GRABBED)? {
-            let chain = ancestors(x, focus).map_err(|_| GRABBED)?;
-            if let Some(index) = chain.iter().position(|id| *id == target) {
-                windows.extend_from_slice(&chain[..index]);
-            }
-        }
-        let mut keys = BTreeSet::new();
-        for step in self.units.iter().flatten() {
-            let base = (self.start.effective | step.own_mods) & !self.lock_variants;
-            let mut variant = self.lock_variants;
-            loop {
-                keys.insert((step.code, base | variant));
-                if variant == 0 {
-                    break;
-                }
-                variant = (variant - 1) & self.lock_variants;
-            }
-        }
-        for window in windows {
-            for &(key, modifiers) in &keys {
-                if stopped() {
-                    return Err("cancelled");
-                }
-                x.probe_passive_key(window, key, modifiers)
-                    .map_err(|_| GRABBED)?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn check(&self, seat: &Seat, step: Step, posted: bool) -> Result<(), &'static str> {
@@ -191,8 +137,9 @@ impl Plan {
         seat: &Seat,
         step: Step,
         pivot: &mut KeyboardPivot,
+        after_post: impl FnOnce(),
     ) -> Result<Result<(), &'static str>, cerebellum_linux::x11::Error> {
-        seat.post_planned_key(step.code, step.down, &self.map, pivot)
+        seat.post_planned_key(step.code, step.down, &self.map, pivot, after_post)
     }
 }
 

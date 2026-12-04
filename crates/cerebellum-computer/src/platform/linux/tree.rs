@@ -459,7 +459,8 @@ async fn focused(
         let objects: Vec<_> = batch.iter().map(|(object, _)| object).collect();
         let readings = bus.read_tree_batch(&objects).await?;
         for ((object, depth), reading) in batch.iter().zip(readings) {
-            if let Err(reason) = record_focus(bus, &mut found, object, &reading.state, anchor).await {
+            if let Err(reason) = record_focus(bus, &mut found, object, &reading.state, anchor).await
+            {
                 return Err(refuse(reason));
             }
             pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));

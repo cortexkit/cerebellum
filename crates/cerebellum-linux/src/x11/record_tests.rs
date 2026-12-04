@@ -64,6 +64,7 @@ fn control(wire: Wire) -> Connection {
             resource: false,
         },
         shape: false,
+        probe_focus: Default::default(),
         #[cfg(feature = "x11-test-support")]
         read_count: Default::default(),
         #[cfg(feature = "x11-test-support")]

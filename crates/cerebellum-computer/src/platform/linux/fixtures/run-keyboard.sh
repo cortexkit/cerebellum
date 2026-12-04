@@ -96,6 +96,16 @@ tests=(
     native_x11_cleanup_is_unknown_while_a_second_device_holds_the_key
     native_x11_unconfirmed_second_device_release_prevents_restore
     native_x11_foreign_focused_child_is_refused_before_any_post
+    native_x11_late_core_active_grab_refuses_before_posts
+    native_x11_late_core_passive_ancestor_grab_refuses_modifier_down
+    native_x11_late_xi2_grab_on_intermediate_delivery_window_refuses
+    native_x11_late_legacy_passive_grab_refuses_before_posts
+    native_x11_late_xi2_active_grab_refuses_before_posts
+    native_x11_late_legacy_active_grab_refuses_before_posts
+    native_x11_pointer_over_foreign_child_refuses_before_posts
+    native_x11_route_change_after_post_reports_unknown_and_releases
+    native_x11_later_chord_probe_refusal_releases_the_modifier
+    native_x11_numlock_grab_modifier_subset_refuses_before_posts
     native_x11_caps_lock_does_not_change_planned_case
     native_x11_real_same_group_map_change_aborts_after_the_first_post
 )

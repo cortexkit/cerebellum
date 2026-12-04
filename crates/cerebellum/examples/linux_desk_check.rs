@@ -12,6 +12,8 @@
 //! Install the `kwrite` package on Plasma to include KWrite in the sweep.
 //! Install the `dolphin` package for the Qt file-list refusal. Close any existing
 //! Dolphin windows first so the scratch launch cannot reuse their process.
+//! Use `--grab-popup` for the operator-assisted keyboard-grab row. Open a menu
+//! in the scratch editor when the run log prompts, then leave input idle.
 
 #[cfg(not(all(target_os = "linux", feature = "desk-probe")))]
 fn main() {
@@ -329,7 +331,12 @@ mod linux {
         }
     }
 
-    async fn check(run: &mut Run, stalls: &Cell<usize>, repeat: Option<usize>) -> Result<()> {
+    async fn check(
+        run: &mut Run,
+        stalls: &Cell<usize>,
+        repeat: Option<usize>,
+        grab_popup: bool,
+    ) -> Result<()> {
         let (desktop, logind) = observed(desk_step!(
             "check",
             "resolve logind/AT-SPI session",
@@ -366,10 +373,174 @@ mod linux {
         if let Some(repeat) = repeat {
             return repeat_keyboard(run, &desktop, &server, &reader, stalls, repeat).await;
         }
+        if grab_popup {
+            return keyboard_grab_popup_row(run, &desktop, &server, stalls, plasma).await;
+        }
         let probe = Probe::new();
         launch_rows(run, &probe, &reader, environment, plasma).await?;
         run.trace_details()?;
         keyboard_rows(run, &probe, &desktop, &server, &reader, stalls).await
+    }
+
+    async fn keyboard_grab_popup_row(
+        run: &mut Run,
+        desktop: &session::DesktopSession,
+        server: &x11::ProvenX11Server,
+        stalls: &Cell<usize>,
+        plasma: bool,
+    ) -> Result<()> {
+        let (row, executable, args, startup) = if plasma {
+            (10, "/usr/bin/kwrite", &[][..], QT_EDITOR_STARTUP_TIMEOUT)
+        } else {
+            (
+                9,
+                "/usr/bin/gnome-text-editor",
+                &["--standalone"][..],
+                TIMEOUT,
+            )
+        };
+        let title = format!("scratch-grab-menu-{}", process::id());
+        let document = run.scratch.join(format!("{title}.txt"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&document)?
+            .write_all(b"Cerebellum scratch menu check\n")?;
+        let mut command = process::Command::new(executable);
+        command
+            .args(args)
+            .arg(&document)
+            .env("GTK_A11Y", "atspi")
+            .env("GSETTINGS_BACKEND", "memory")
+            .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+            .env("QT_QPA_PLATFORM", "xcb");
+        for (variable, name) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let directory = run.scratch.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            command.env(variable, directory);
+        }
+        let x = X11Observer {
+            server,
+            connection: Reconnect::new(stalls),
+        };
+        let target = OwnedWindow::start(&x, &mut command, title, startup).await?;
+        target.activate(&x).await?;
+        let bus = observed(
+            Bus::connect(
+                desktop
+                    .accessibility
+                    .as_ref()
+                    .ok_or("AT-SPI is unavailable")?,
+            )
+            .await,
+        )?;
+        let wire = observed(x11::Connection::open_proven(server))?;
+        let devices = observed(wire.begin_input_observation())?;
+        let pid = target.generation.pid;
+        let snapshot =
+            || async { tokio::time::timeout(TIMEOUT, shown_editor_menus(&bus, pid)).await? };
+        let closed = snapshot().await?;
+        run.detail(format_args!(
+            "row {row}: open a menu in the scratch editor now, then leave input idle (20 seconds)"
+        ))?;
+        let until = Instant::now() + Duration::from_secs(20);
+        let open = loop {
+            if Instant::now() >= until {
+                return Err("no new showing scratch editor menu was observed".into());
+            }
+            let now = snapshot().await?;
+            if now
+                .iter()
+                .any(|entry| !closed.iter().any(|(object, _)| object == &entry.0))
+            {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        target.check(&x).await?;
+        let before_focus = observed(wire.input_focus())?;
+        let began = Instant::now();
+        let grab_deadline = began + Duration::from_millis(75);
+        let grab = {
+            let _scope = x11::bracket_scope(grab_deadline);
+            observed(wire.grab_keyboard_server())?
+        };
+        let probed = (|| {
+            let _scope = x11::bracket_scope(grab_deadline);
+            let focus = observed(wire.input_focus())?.ok_or("no X input focus")?;
+            if observed(wire.active_window())? != Some(target.xid)
+                || observed(wire.window_generation(target.xid))?
+                    != (pid, target.generation.start_ticks.to_string())
+                || observed(wire.owner_pid(focus))? != Some(pid)
+                || observed(wire.resource_client(focus))?
+                    != observed(wire.resource_client(target.xid))?
+                || Some(focus) != before_focus
+            {
+                return Err("the scratch editor no longer owns X input focus".into());
+            }
+            observed(
+                grab.probe_active_keyboard(target.xid, (devices.keyboard, devices.keyboard_master)),
+            )
+        })();
+        observed(grab.finish())?;
+        let elapsed = began.elapsed();
+        // Give the toolkit a chance to process the X focus notifications.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = snapshot().await?;
+        let unchanged = open == after && observed(wire.input_focus())? == before_focus;
+        run.detail(format_args!("row {row}: successful_probe={} menu_and_focus_unchanged={unchanged} grab_elapsed={elapsed:?}; zero key posts", probed.is_ok()))?;
+        probed?;
+        if !unchanged {
+            return Err(
+                "the successful grab probe changed the scratch editor menu or focus".into(),
+            );
+        }
+        run.detail(format_args!(
+            "{row} PASS scratch editor menu and focus unchanged"
+        ))?;
+        Ok(())
+    }
+
+    async fn shown_editor_menus(
+        bus: &Bus,
+        pid: u32,
+    ) -> Result<std::collections::HashSet<(Object, Vec<u32>)>> {
+        let mut pending = Vec::new();
+        for root in observed(bus.applications().await)? {
+            if observed(bus.pid(&root).await).ok() == Some(pid) {
+                pending.push(root);
+            }
+        }
+        if pending.is_empty() {
+            return Err("the scratch editor did not register on the selected AT-SPI bus".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut showing = std::collections::HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node.clone()) || seen.len() > 512 {
+                return Err("scratch editor menu tree is cyclic or exceeds its read bound".into());
+            }
+            let (_, role) = observed(bus.role(&node).await)?;
+            if matches!(role.as_str(), "menu" | "popup menu" | "list box") {
+                let state = observed(bus.state(&node).await)?;
+                const SHOWING: u32 = 1 << 25;
+                if state.first().is_some_and(|bits| bits & SHOWING != 0) {
+                    showing.insert((node.clone(), state));
+                }
+            }
+            for child in observed(bus.children(&node).await)?.into_iter().flatten() {
+                if child.peer != node.peer {
+                    return Err("scratch editor menu tree crosses an AT-SPI peer".into());
+                }
+                pending.push(child);
+            }
+        }
+        Ok(showing)
     }
 
     async fn launch_rows(
@@ -2427,7 +2598,19 @@ mod linux {
 
     #[tokio::main]
     pub async fn main() {
-        let repeat = repeat_count(env::args().skip(1)).unwrap_or_else(|error| {
+        let mut arguments = env::args().skip(1).peekable();
+        let grab_popup = arguments.peek().is_some_and(|arg| arg == "--grab-popup");
+        let parsed = if grab_popup {
+            arguments.next();
+            if arguments.next().is_none() {
+                Ok(None)
+            } else {
+                Err("--grab-popup does not take further arguments".into())
+            }
+        } else {
+            repeat_count(arguments)
+        };
+        let repeat = parsed.unwrap_or_else(|error| {
             eprintln!("linux_desk_check: {error}");
             process::exit(2);
         });
@@ -2441,7 +2624,10 @@ mod linux {
         let trace = run.trace.clone();
         let stalls = Cell::new(0);
         let result = trace
-            .scope("probe observation", check(&mut run, &stalls, repeat))
+            .scope(
+                "probe observation",
+                check(&mut run, &stalls, repeat, grab_popup),
+            )
             .await;
         let cleaned = run.cleanup_editor();
         let flushed = run

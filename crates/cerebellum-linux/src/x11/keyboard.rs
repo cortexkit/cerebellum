@@ -6,6 +6,9 @@ use super::{
 };
 use std::sync::atomic::Ordering;
 
+mod routing;
+pub use routing::KeyboardGrabMods;
+
 impl Connection {
     /// Subscribe on the same connection that drains input and takes the grab.
     pub fn watch_keyboard_focus(&self, window: u32) -> Result<(), Error> {

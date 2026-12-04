@@ -153,7 +153,9 @@ impl ClassifiedFocus<'_> {
         let reading = desk_step!(
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
-            atspi::bounded(deadline, async { Ok(history.read(&self.object, reply_deadline).await) })
+            atspi::bounded(deadline, async {
+                Ok(history.read(&self.object, reply_deadline).await)
+            })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         let reading = match reading {
@@ -428,7 +430,8 @@ impl Source {
             Instant::now() + QUERY_LIMIT,
             open.live.bus.toolkit_name(&open.root),
         )
-        .map_err(|_| FOCUS_UNREADABLE)? == "Qt";
+        .map_err(|_| FOCUS_UNREADABLE)?
+            == "Qt";
         Ok(KeyboardFocus {
             open,
             grant: grant.clone(),

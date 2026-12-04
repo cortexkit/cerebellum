@@ -245,6 +245,7 @@ impl Seat {
         down: bool,
         map: &KeyboardMap,
         pivot: &mut KeyboardPivot,
+        after_post: impl FnOnce(),
     ) -> Result<Result<(), &'static str>, Error> {
         #[cfg(feature = "desk-probe")]
         let queue = cerebellum_linux::desk_trace::phase("keyboard", "lock observer for next post");
@@ -264,6 +265,7 @@ impl Seat {
         let sequence = self.connection.post_key(code, down)?;
         #[cfg(feature = "desk-probe")]
         drop(sending);
+        after_post();
         #[cfg(feature = "desk-probe")]
         let _confirmation =
             cerebellum_linux::desk_trace::phase("keyboard", "confirm XTEST echo and keyboard map");

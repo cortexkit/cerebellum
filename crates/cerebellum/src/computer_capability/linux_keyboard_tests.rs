@@ -422,8 +422,17 @@ impl KeyboardRig {
         interval: Duration,
         cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<DispatchResult, DriverError> {
+        self.dispatch_active_action(SyntheticAction::type_text(text), interval, cancelled)
+            .await
+    }
+
+    async fn dispatch_active_action(
+        &self,
+        action: SyntheticAction,
+        interval: Duration,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<DispatchResult, DriverError> {
         let mut driver = self.session().driver();
-        let action = SyntheticAction::type_text(text);
         let dispatch = move || {
             let target = driver
                 .source()
@@ -646,6 +655,11 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
         ("under-grab field GetState", 2),
         ("under-grab classify AT-SPI field and ancestry", 2),
         ("under-grab X geometry re-read", 2),
+        ("complete under-grab sensitive-field proof", 2),
+        ("under-grab active keyboard routing probes", 2),
+        ("under-grab passive keyboard routing probes", 2),
+        ("re-read X keyboard delivery path before post", 2),
+        ("re-read X keyboard delivery path after post", 4),
         ("inter-key pacing", 1),
     ] {
         assert_eq!(
@@ -654,6 +668,7 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "{phase}"
         );
     }
+    report_routing_ms("no modifiers (two taps)", &events);
     assert_eq!(
         requests
             .into_iter()
@@ -671,6 +686,62 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "hold X11 server grab",
         ],
     );
+
+    let num_lock = num_lock_mod(&rig);
+    rig.desk.lock_modifiers(num_lock, true);
+    for (case, text, posts) in [("NumLock", "a", 2), ("Shift+NumLock", "A", 4)] {
+        let reply = trace
+            .scope("computer.type", rig.dispatch_active_text(text, || false))
+            .await;
+        let (omitted, events) = trace.drain();
+        assert_eq!(omitted, 0);
+        report_routing_ms(case, &events);
+        assert_eq!(reply.unwrap().delivery_posts_returned, posts);
+    }
+    rig.desk.lock_modifiers(num_lock, false);
+    use cerebellum_computer::platform::synthetic::{SyntheticKey, SyntheticKeyModifiers};
+    let chord = SyntheticAction::key_combination(
+        SyntheticKey::T,
+        SyntheticKeyModifiers {
+            control: true,
+            option: true,
+            ..SyntheticKeyModifiers::NONE
+        },
+    );
+    let reply = trace
+        .scope(
+            "computer.keys",
+            rig.dispatch_active_action(chord, Duration::ZERO, || false),
+        )
+        .await;
+    let (omitted, events) = trace.drain();
+    assert_eq!(omitted, 0);
+    report_routing_ms("Ctrl+Alt chord", &events);
+    assert_eq!(reply.unwrap().delivery_posts_returned, 6);
+}
+
+#[cfg(all(test, feature = "desk-probe"))]
+fn report_routing_ms(
+    case: &str,
+    events: &std::collections::VecDeque<cerebellum_linux::desk_trace::Event>,
+) {
+    for phase in [
+        "under-grab X keyboard delivery path",
+        "under-grab active keyboard routing probes",
+        "under-grab passive keyboard routing probes",
+        "re-read X keyboard delivery path before post",
+        "re-read X keyboard delivery path after post",
+        "complete under-grab sensitive-field proof",
+        "hold X11 server grab",
+    ] {
+        let ms: Vec<_> = events
+            .iter()
+            .filter(|event| event.request() == phase)
+            .map(|event| event.elapsed().as_secs_f64() * 1000.)
+            .collect();
+        println!("private Xvfb {case}: {phase} ms={ms:?}");
+        assert!(!ms.is_empty(), "{case}: no {phase} timing");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1230,7 +1301,10 @@ async fn native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
     assert!(rig.xtest_keys().is_empty());
     assert!(rig.desk.key_events().is_empty());
     assert_eq!(
-        rig.app.effects.keyboard_focus_events_sent.load(AtomicOrdering::Acquire),
+        rig.app
+            .effects
+            .keyboard_focus_events_sent
+            .load(AtomicOrdering::Acquire),
         0
     );
     assert_keyboard_restore(&rig, &stack, &reply);
@@ -1248,15 +1322,21 @@ async fn native_x11_new_payment_attribute_refuses_next_chord_down() {
         let stack = rig.desk.stack();
         let (_, seat) = rig.live_seat().await;
         let effects = rig.app.effects.clone();
-        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
-            effects.entry_payment.store(true, AtomicOrdering::Release);
-        });
+        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(
+            &seat.connection,
+            move || {
+                effects.entry_payment.store(true, AtomicOrdering::Release);
+            },
+        );
         let reply = rig.type_text("A").await;
         assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
         let shift = u32::from(rig.code(0xffe1));
         assert_eq!(rig.xtest_keys(), [(shift, true), (shift, false)]);
         assert_eq!(
-            rig.app.effects.keyboard_focus_events_sent.load(AtomicOrdering::Acquire),
+            rig.app
+                .effects
+                .keyboard_focus_events_sent
+                .load(AtomicOrdering::Acquire),
             0
         );
         assert_keyboard_restore(&rig, &stack, &reply);
@@ -1320,9 +1400,12 @@ async fn native_x11_late_peer_stops_typing_on_both_history_paths() {
         let late = Arc::new(rig.bus.app("Late keyboard peer").await);
         late.unregister();
         let registering = late.clone();
-        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
-            registering.register();
-        });
+        cerebellum_linux::x11::fixture::keyboard::after_next_key_post(
+            &seat.connection,
+            move || {
+                registering.register();
+            },
+        );
         let reply = rig.type_text("ab").await;
         assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
         assert_first_tap_only(&rig, &stack, &reply);
@@ -1991,9 +2074,15 @@ async fn native_x11_fatal_observer_read_after_ungrab_is_observation_only() {
     });
     let killed = seat.clone();
     let peer = rig.listener.reopen_proven().unwrap();
-    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(&seat.connection, move || {
-        cerebellum_linux::x11::fixture::keyboard::disconnect_observer(&killed.connection, &peer);
-    });
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            cerebellum_linux::x11::fixture::keyboard::disconnect_observer(
+                &killed.connection,
+                &peer,
+            );
+        },
+    );
 
     let reply = rig.type_text("a").await;
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");
@@ -2422,6 +2511,184 @@ async fn native_x11_unconfirmed_second_device_release_prevents_restore() {
         [rig.desk.target],
         "no restore request while the key can still be down"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_core_active_grab_refuses_before_posts() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            desk.active_grab(true);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "key_grabbed_elsewhere").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_core_passive_ancestor_grab_refuses_modifier_down() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            // AnyKey at zero modifiers also matches the Shift down used to type 'A'.
+            desk.core_grab(desk.frame, 0, 0, true);
+        },
+    );
+    let reply = rig.type_text("A").await;
+    assert_eq!(reply["reason"], "key_grabbed_elsewhere", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_xi2_grab_on_intermediate_delivery_window_refuses() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    let code = rig.code(b'a'.into());
+    let device = rig.devices.keyboard_master;
+    let middle = desk.target_child();
+    let leaf = desk.nested_child(middle);
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            desk.warp_pointer(leaf);
+            desk.xi_grab_for(middle, device, code, 0, true);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "key_grabbed_elsewhere").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_legacy_passive_grab_refuses_before_posts() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let code = rig.code(b'a'.into());
+    let device = rig.devices.keyboard;
+    let modifier = rig.desk.physical_keyboard();
+    let desk = rig.desk.clone();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            desk.legacy_key_grab(desk.frame, code, 0, device, modifier);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "key_grabbed_elsewhere").await;
+}
+
+async fn late_active_device_grab_refuses(legacy: bool) {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let device = rig.devices.keyboard;
+    let desk = rig.desk.clone();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            desk.active_xi_grab(device, legacy);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "key_grabbed_elsewhere").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_xi2_active_grab_refuses_before_posts() {
+    late_active_device_grab_refuses(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_legacy_active_grab_refuses_before_posts() {
+    late_active_device_grab_refuses(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_pointer_over_foreign_child_refuses_before_posts() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+    let child = PeerWindow::open(&display, Some(rig.desk.target));
+    let desk = rig.desk.clone();
+    let xid = child.window;
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            desk.warp_pointer(xid);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+    assert!(child.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_route_change_after_post_reports_unknown_and_releases() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let child = rig.desk.target_child();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post_on_wire(
+        &seat.connection,
+        move |wire| cerebellum_linux::x11::fixture::keyboard::warp_pointer_on_wire(wire, child),
+    );
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(reply["posts_returned"], 1, "{reply}");
+    let a = u32::from(rig.code(b'a'.into()));
+    assert_eq!(rig.xtest_keys(), [(a, true), (a, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_later_chord_probe_refusal_releases_the_modifier() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post_on_wire(
+        &seat.connection,
+        cerebellum_linux::x11::fixture::keyboard::fail_next_passive_keyboard_probe,
+    );
+    // Let the preview and Shift down succeed, then fail the current probe.
+    let reply = rig.type_text("A").await;
+    assert_eq!(reply["reason"], "key_grabbed_elsewhere", "{reply}");
+    assert_eq!(reply["posts_returned"], 1, "{reply}");
+    assert_eq!(reply["detail"]["held_state"], "released", "{reply}");
+    let shift = u32::from(rig.code(0xffe1));
+    assert_eq!(rig.xtest_keys(), [(shift, true), (shift, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_numlock_grab_modifier_subset_refuses_before_posts() {
+    let rig = KeyboardRig::start().await;
+    let num_lock = num_lock_mod(&rig);
+    rig.desk.lock_modifiers(num_lock, true);
+    assert_eq!(
+        rig.listener.keyboard_state().unwrap().effective & num_lock,
+        num_lock
+    );
+    // A non-NumLock grab does not match the derived NumLock state, but it
+    // would match a server cache computed with NumLock ignored.
+    rig.desk
+        .core_grab(rig.desk.frame, rig.code(b'a'.into()), 0, true);
+    assert_active_keyboard_refusal(&rig, "key_grabbed_elsewhere").await;
+}
+
+fn num_lock_mod(rig: &KeyboardRig) -> u8 {
+    let map = rig.listener.keyboard_map_for(rig.devices.keyboard).unwrap();
+    let mask = map.modmap(rig.code(0xff7f)).unwrap();
+    assert_ne!(mask, 0);
+    mask
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

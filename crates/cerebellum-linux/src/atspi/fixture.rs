@@ -452,7 +452,8 @@ impl Application {
         if self.0.unreadable_toolkit.load(Ordering::SeqCst) {
             return Err(fdo::Error::Failed("ToolkitName unavailable".into()));
         }
-        Ok(self.0
+        Ok(self
+            .0
             .keyboard_editor_view
             .get()
             .map_or("gtk", |view| view.toolkit))

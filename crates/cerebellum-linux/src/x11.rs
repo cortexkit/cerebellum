@@ -45,7 +45,7 @@ mod keyboard;
 mod record;
 pub(crate) mod server;
 pub use button::{ReleaseWindow, ServerGrab};
-pub use keyboard::KeyboardGrab;
+pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
 pub use server::ProvenX11Server;
 
@@ -533,6 +533,7 @@ pub struct Connection {
     atoms: Atoms,
     facilities: Facilities,
     shape: bool,
+    probe_focus: std::sync::Mutex<Vec<(u64, xproto::NotifyMode)>>,
     #[cfg(feature = "x11-test-support")]
     read_count: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "x11-test-support")]
@@ -693,6 +694,7 @@ impl Connection {
             atoms,
             facilities,
             shape,
+            probe_focus: Default::default(),
             #[cfg(feature = "x11-test-support")]
             read_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "x11-test-support")]
@@ -1093,8 +1095,10 @@ impl Connection {
 
     fn drain_pending_input(&self) -> Result<Vec<InputReading>, Error> {
         let mut readings = Vec::new();
+        let mut probes = self.probe_focus.lock().map_err(|_| Error::Unreadable)?;
         for _ in 0..4096 {
             let Some((event, sequence)) = self.wire.poll_for_event_with_sequence()? else {
+                probes.clear();
                 return Ok(readings);
             };
             #[cfg(feature = "x11-test-support")]
@@ -1146,8 +1150,16 @@ impl Connection {
                 Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
                     InputReading::Destroyed(e.window)
                 }
-                Event::FocusIn(e) if e.response_type & 0x80 == 0 => InputReading::Focus(e.event),
-                Event::FocusOut(e) if e.response_type & 0x80 == 0 => InputReading::Focus(e.event),
+                Event::FocusIn(e)
+                    if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
+                {
+                    InputReading::Focus(e.event)
+                }
+                Event::FocusOut(e)
+                    if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
+                {
+                    InputReading::Focus(e.event)
+                }
                 Event::PropertyNotify(e)
                     if e.response_type & 0x80 == 0
                         && e.window == self.root()
@@ -1456,23 +1468,34 @@ impl Connection {
     }
 
     pub fn probe_active_keyboard(&self) -> Result<(), Error> {
+        self.probe_core_active_keyboard(self.root(), false)
+    }
+
+    fn probe_core_active_keyboard(&self, window: u32, track_focus: bool) -> Result<(), Error> {
         self.probe_grab(
             || {
-                let reply = self
-                    .wire
-                    .grab_keyboard(
-                        false,
-                        self.root(),
-                        x11rb::CURRENT_TIME,
-                        xproto::GrabMode::ASYNC,
-                        xproto::GrabMode::ASYNC,
-                    )?
-                    .reply()?;
+                let grab = self.wire.grab_keyboard(
+                    false,
+                    window,
+                    x11rb::CURRENT_TIME,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )?;
+                if track_focus {
+                    self.note_probe_focus(grab.sequence_number(), xproto::NotifyMode::GRAB)?;
+                }
+                let reply = grab.reply()?;
                 (reply.status == xproto::GrabStatus::SUCCESS)
                     .then_some(())
                     .ok_or(Error::Unreadable)
             },
-            || Ok(self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?),
+            || {
+                let ungrab = self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?;
+                if track_focus {
+                    self.note_probe_focus(ungrab.sequence_number(), xproto::NotifyMode::UNGRAB)?;
+                }
+                Ok(ungrab.check()?)
+            },
         )
     }
 

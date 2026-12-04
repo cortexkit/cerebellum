@@ -359,19 +359,20 @@ fn run_posts(
                 let unit_result = (|| {
                     let end = Instant::now() + GRAB_LIMIT;
                     let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
-                    {
+                    let route = {
                         let _unit = x11::bracket_scope(grab_deadline);
                         let _read = held.deadline.map(x11::read_cleanup_scope);
                         after_x_read(target.require_active())?;
-                        after_x_read(target.seat.require_unchanged_focus(history))?;
-                        after_x_read(desk_step!(
+                        let route = desk_step!(
                             "keyboard",
-                            "under-grab receiving X client proof",
-                            focus::require_client(target)
-                        ))?;
+                            "under-grab X keyboard delivery path",
+                            focus::DeliveryPath::read(target)
+                        )?;
                         after_x_read(window.require_unchanged(target))?;
                         classified.verify_peer_set(grab_deadline)?;
-                    }
+                        route
+                    };
+                    let devices = target.seat.keyboards()?;
                     for (step_index, &step) in unit.iter().enumerate() {
                         let down = step.down();
                         let code = step.code();
@@ -384,10 +385,22 @@ fn run_posts(
                             {
                                 let _read = held.deadline.map(x11::read_cleanup_scope);
                                 after_x_read(target.check())?;
+                                after_x_read(desk_step!(
+                                    "keyboard",
+                                    "under-grab active keyboard routing probes",
+                                    grab.probe_active_keyboard(target.window.id, devices)
+                                        .map_err(|_| focus::GRABBED)
+                                ))?;
                                 after_x_read(typing.plan.check(
                                     target.seat,
                                     step,
                                     report.posts_returned != 0,
+                                ))?;
+                                let suffix = if step_index == 0 { &unit[1..] } else { &[] };
+                                after_x_read(desk_step!(
+                                    "keyboard",
+                                    "under-grab passive keyboard routing probes",
+                                    route.probe_passive_down(&grab, devices, step, suffix)
                                 ))?;
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
@@ -407,6 +420,12 @@ fn run_posts(
                             let verified = classified.verify_floor(grab_deadline, events.as_mut());
                             check()?;
                             verified?;
+                            after_x_read(desk_step!(
+                                "keyboard",
+                                "re-read X keyboard delivery path before post",
+                                route.check(x)
+                            ))?;
+                            after_x_read(typing.plan.sample().unchanged(target.seat.sample()?))?;
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }
@@ -427,15 +446,24 @@ fn run_posts(
                         // A paired up stays on the retained wire; its recipient
                         // is not proved to be the same as the down's.
                         let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
-                        let observed =
-                            typing
-                                .plan
-                                .post(target.seat, step, &mut pivot)
-                                .map_err(|_| {
-                                    uncertain_post = true;
-                                    UNAVAILABLE
-                                })?;
+                        let mut routed = Ok(());
+                        let observed = typing
+                            .plan
+                            .post(target.seat, step, &mut pivot, || {
+                                routed = desk_step!(
+                                    "keyboard",
+                                    "re-read X keyboard delivery path after post",
+                                    route.check(x)
+                                );
+                            })
+                            .map_err(|_| {
+                                uncertain_post = true;
+                                UNAVAILABLE
+                            })?;
                         report.posts_returned += 1;
+                        if routed.is_err() {
+                            uncertain_post = true;
+                        }
                         if !down {
                             #[cfg(feature = "desk-probe")]
                             let _all_up = cerebellum_linux::desk_trace::phase(
@@ -452,6 +480,7 @@ fn run_posts(
                                 gate.all_released();
                             }
                         }
+                        routed?;
                         observed?;
                         #[cfg(feature = "desk-probe")]
                         let _sample = cerebellum_linux::desk_trace::phase(

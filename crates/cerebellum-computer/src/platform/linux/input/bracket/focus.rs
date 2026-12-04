@@ -1,38 +1,118 @@
-//! Bind the AT-SPI focus to the X11 client that will receive the key.
+//! Check the sampled focus and delivery path before sending X11 keyboard input.
 
-use cerebellum_linux::x11::Rect;
+use cerebellum_linux::x11::{Connection, KeyboardGrab, Rect};
 
 use super::Target;
+use crate::platform::linux::input::{ancestors, keyboard::Step, FOCUS, MAX_ANCESTORS};
 use crate::platform::linux::{kernel_generation, pointer::client_geometry};
 
 pub(in crate::platform::linux) const UNREADABLE: &str = "focus_unreadable";
+pub(super) const GRABBED: &str = "key_grabbed_elsewhere";
 
-pub(super) fn require_client(target: &Target<'_>) -> Result<(), &'static str> {
-    let x = &target.seat.connection;
-    let focus = x.input_focus().map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)?;
-    let xid = target.window.id;
-    let mask = x.resource_id_mask();
-    let base = xid & !mask;
-    let focus_base = focus & !mask;
-    let target_owner = x.resource_client(xid);
-    let focus_owner = if focus == xid {
-        target_owner
-    } else {
-        x.resource_client(focus)
-    };
-    // A reparented window can be inside the target and share its process, but
-    // XTEST delivers to the focused X client, not to the app's process ID.
-    #[cfg(feature = "desk-probe")]
-    cerebellum_linux::desk_trace::note(
-        "keyboard",
-        "under-grab X focus client",
-        format_args!(
-            "target={xid:#x} base={base:#x} XRes={target_owner:?}; focus={focus:#x} base={focus_base:#x} XRes={focus_owner:?}"
-        ),
-    );
-    (mask != 0 && base == focus_base && target_owner == Ok(base) && focus_owner == Ok(base))
-        .then_some(())
-        .ok_or(UNREADABLE)
+pub(super) struct DeliveryPath {
+    windows: Vec<u32>,
+    focus_index: usize,
+}
+
+impl DeliveryPath {
+    pub(super) fn read(target: &Target<'_>) -> Result<Self, &'static str> {
+        let x = &target.seat.connection;
+        let focus = x.input_focus().map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)?;
+        let mut windows = ancestors(x, focus)?;
+        windows.reverse();
+        let focus_index = windows.len() - 1;
+        let xid = target.window.id;
+        if !windows.contains(&xid) {
+            return Err(FOCUS);
+        }
+        windows.extend(pointer_descendants(x, &windows)?);
+        let mask = x.resource_id_mask();
+        let base = xid & !mask;
+        if mask == 0 || x.resource_client(xid) != Ok(base) {
+            return Err(UNREADABLE);
+        }
+        // XRes identifies the owner of the source and focus windows, not the
+        // subscribers: a same-user X client that selects key events on a window
+        // in the delivery path can receive or take the keystrokes, and cerebellum can't detect it.
+        for &window in &windows[focus_index..] {
+            if window != xid && (window & !mask != base || x.resource_client(window) != Ok(base)) {
+                return Err(UNREADABLE);
+            }
+        }
+        Ok(Self {
+            windows,
+            focus_index,
+        })
+    }
+
+    pub(super) fn probe_passive_down(
+        &self,
+        grab: &KeyboardGrab<'_>,
+        devices: (u16, u16),
+        step: Step,
+        chord_suffix: &[Step],
+    ) -> Result<(), &'static str> {
+        if chord_suffix.iter().any(|next| next.down()) {
+            let start = grab.read_grab_mods(devices.1).map_err(|_| GRABBED)?;
+            for next in chord_suffix.iter().filter(|next| next.down()) {
+                // This preview can only reject an already registered chord
+                // grab before sending any modifier. It can't admit a down.
+                let mut prospective = start.clone();
+                prospective.master.derived |= next.own_mods();
+                prospective.master.effective |= next.own_mods();
+                for (id, mods) in &mut prospective.legacy {
+                    if [devices.0, devices.1].contains(&u16::from(*id)) {
+                        mods.derived |= next.own_mods();
+                        mods.effective |= next.own_mods();
+                    }
+                }
+                for &window in &self.windows {
+                    grab.probe_passive_key(window, next.code(), devices, &prospective)
+                        .map_err(|_| GRABBED)?;
+                }
+            }
+        }
+        let current = grab.read_grab_mods(devices.1).map_err(|_| GRABBED)?;
+        for &window in &self.windows {
+            grab.probe_passive_key(window, step.code(), devices, &current)
+                .map_err(|_| GRABBED)?;
+        }
+        Ok(())
+    }
+
+    // The ancestry is stable while we hold GrabServer, but hardware input can
+    // still move the pointer. Re-read the route without repeating XRes calls.
+    pub(super) fn check(&self, x: &Connection) -> Result<(), &'static str> {
+        let (prefix, descendants) = self.windows.split_at(self.focus_index + 1);
+        if x.input_focus().map_err(|_| FOCUS)? != prefix.last().copied()
+            || pointer_descendants(x, prefix).map_err(|_| FOCUS)? != descendants
+        {
+            return Err(FOCUS);
+        }
+        Ok(())
+    }
+}
+
+fn pointer_descendants(x: &Connection, root_to_focus: &[u32]) -> Result<Vec<u32>, &'static str> {
+    for pair in root_to_focus.windows(2) {
+        if x.pointer_child(pair[0]).map_err(|_| UNREADABLE)? != Some(pair[1]) {
+            // The pointer is outside the focus subtree; delivery starts at focus.
+            return Ok(Vec::new());
+        }
+    }
+    let mut window = *root_to_focus.last().ok_or(UNREADABLE)?;
+    let mut tail = Vec::new();
+    while let Some(child) = x.pointer_child(window).map_err(|_| UNREADABLE)? {
+        if root_to_focus.len() + tail.len() >= MAX_ANCESTORS
+            || root_to_focus.contains(&child)
+            || tail.contains(&child)
+        {
+            return Err(UNREADABLE);
+        }
+        tail.push(child);
+        window = child;
+    }
+    Ok(tail)
 }
 
 pub(super) struct WindowSnapshot {
