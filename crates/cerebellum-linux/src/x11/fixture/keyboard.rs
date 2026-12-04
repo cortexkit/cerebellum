@@ -693,6 +693,17 @@ impl Drop for Desk {
 
 impl Wm {
     fn focus(&self, id: Option<u32>) {
+        // The driver reads _NET_ACTIVE_WINDOW before checking X input focus.
+        // Do not announce the new active client before it actually has focus.
+        self.x
+            .set_input_focus(
+                x::InputFocus::PARENT,
+                id.unwrap_or(self.root),
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
         self.x
             .change_property32(
                 x::PropMode::REPLACE,
@@ -700,15 +711,6 @@ impl Wm {
                 self.active,
                 x::AtomEnum::WINDOW,
                 &[id.unwrap_or(0)],
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-        self.x
-            .set_input_focus(
-                x::InputFocus::PARENT,
-                id.unwrap_or(self.root),
-                x11rb::CURRENT_TIME,
             )
             .unwrap()
             .check()
