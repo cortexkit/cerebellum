@@ -1447,6 +1447,30 @@ mod linux {
         Ok(None)
     }
 
+    async fn dolphin_named_cell(
+        table: &Object,
+        children: Vec<Option<Object>>,
+        filename: &str,
+        mut describe: impl AsyncFnMut(&Object) -> Option<(String, String)>,
+    ) -> Option<Object> {
+        let mut matched = None;
+        // A one-file folder can still expose headers or metadata cells.
+        for child in children
+            .into_iter()
+            .flatten()
+            .filter(|child| child.peer == table.peer)
+        {
+            if describe(&child)
+                .await
+                .is_some_and(|(role, name)| role == "cell" && name == filename)
+                && matched.replace(child).is_some()
+            {
+                return None;
+            }
+        }
+        matched
+    }
+
     async fn dolphin_file_cell(
         bus: &Bus,
         frame: Object,
@@ -1456,16 +1480,13 @@ mod linux {
             let (role, children) = tokio::try_join!(bus.role(node), bus.children(node))
                 .map_err(|error| format!("Dolphin's AT-SPI view was unreadable: {error:?}"))?;
             if role.1 == "table" {
-                // Before choosing a blank click, require the table to show exactly one file.
-                if let [Some(child)] = children.as_slice() {
-                    if child.peer == node.peer {
-                        let (role, name) = tokio::join!(bus.role(child), bus.name(child));
-                        if role.is_ok_and(|(_, role)| role == "cell")
-                            && name.is_ok_and(|name| name == filename)
-                        {
-                            return Ok(DolphinNode::FileCell(child.clone()));
-                        }
-                    }
+                let cell = dolphin_named_cell(node, children, filename, async |child| {
+                    let (role, name) = tokio::join!(bus.role(child), bus.name(child));
+                    Some((role.ok()?.1, name.ok()?))
+                })
+                .await;
+                if let Some(cell) = cell {
+                    return Ok(DolphinNode::FileCell(cell));
                 }
                 return Ok(DolphinNode::Branch(Vec::new()));
             }
@@ -1575,7 +1596,7 @@ mod linux {
                 .await?;
                 let cell = match frame {
                     Some(frame) => {
-                        waiting_for = "a table containing only the scratch file cell";
+                        waiting_for = "a table with a unique cell named for the scratch file";
                         dolphin_file_cell(&bus, frame, filename).await?
                     }
                     None => None,
@@ -1714,7 +1735,7 @@ mod linux {
             (
                 "Qt (dolphin)",
                 "/usr/bin/dolphin",
-                Some(&["--new-window", "--select"][..]),
+                Some(&["--new-window"][..]),
                 QT_EDITOR_STARTUP_TIMEOUT,
             ),
         ] {
@@ -1726,15 +1747,17 @@ mod linux {
                 let mut command = process::Command::new(executable);
                 let list_file = (program == "dolphin").then(|| format!("{title}-item"));
                 if let Some(args) = file_args {
-                    let document = if let Some(filename) = &list_file {
+                    let (document, directory) = if let Some(filename) = &list_file {
                         let directory = run.scratch.join(&title);
                         fs::DirBuilder::new().mode(0o700).create(&directory)?;
-                        directory.join(filename)
+                        (directory.join(filename), Some(directory))
                     } else {
-                        run.scratch.join(format!("{title}.txt"))
+                        (run.scratch.join(format!("{title}.txt")), None)
                     };
                     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&document)?;
-                    command.args(args).arg(document);
+                    // Open Dolphin's fresh one-file directory directly, rather than asking it
+                    // to find the file's parent and select the file at startup.
+                    command.args(args).arg(directory.unwrap_or(document));
                 } else {
                     command.args(["--entry", "--title", &title, "--text", "Cerebellum scratch input only"]);
                 }
@@ -2360,6 +2383,53 @@ mod linux {
             .unwrap();
             assert_eq!(matched, Some((cell, view)));
             assert_eq!(visits, ["/frame", "/file_view"]);
+        }
+
+        #[tokio::test]
+        async fn dolphin_setup_finds_the_named_file_among_extra_cells() {
+            let object = |path: &str| Object {
+                peer: ":1.5".into(),
+                path: path.into(),
+            };
+            let filename = "scratch-dolphin-item";
+            let table = object("/table");
+            let cell = object("/file");
+            let children = vec![
+                Some(object("/header")),
+                Some(object("/size")),
+                Some(cell.clone()),
+                None,
+                Some(Object {
+                    peer: ":1.6".into(),
+                    path: "/foreign".into(),
+                }),
+            ];
+            let matched = dolphin_named_cell(&table, children, filename, async |child| {
+                let (role, name) = match child.path.as_str() {
+                    "/header" => ("column header", filename),
+                    "/size" => ("cell", "0 B"),
+                    "/file" => ("cell", filename),
+                    _ => panic!("read a foreign peer"),
+                };
+                Some((role.into(), name.into()))
+            })
+            .await;
+            assert_eq!(matched, Some(cell));
+        }
+
+        #[tokio::test]
+        async fn dolphin_setup_refuses_two_cells_with_the_scratch_filename() {
+            let object = |path: &str| Object {
+                peer: ":1.5".into(),
+                path: path.into(),
+            };
+            let filename = "scratch-dolphin-item";
+            let cells = vec![Some(object("/first")), Some(object("/second"))];
+            let matched = dolphin_named_cell(&object("/table"), cells, filename, async |_| {
+                Some(("cell".into(), filename.into()))
+            })
+            .await;
+            assert!(matched.is_none());
         }
 
         #[test]
