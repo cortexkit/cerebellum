@@ -488,7 +488,11 @@ impl Bus {
     }
 
     pub async fn children(&self, object: &Object) -> Result<Vec<Option<Object>>, Error> {
-        let children: Vec<WireObject> = self.object(object, ACCESSIBLE, "GetChildren", &()).await?;
+        let children: Vec<WireObject> = desk_step!(
+            "AT-SPI",
+            "Accessible.GetChildren",
+            self.object(object, ACCESSIBLE, "GetChildren", &()).await
+        )?;
         Ok(children
             .into_iter()
             .map(|child| Object::from_wire(child, &object.peer))
@@ -496,7 +500,11 @@ impl Bus {
     }
 
     pub async fn parent(&self, object: &Object) -> Result<Option<Object>, Error> {
-        let value: OwnedVariant = self.property(object, ACCESSIBLE, "Parent").await?;
+        let value: OwnedVariant = desk_step!(
+            "AT-SPI",
+            "Properties.Get(Accessible.Parent)",
+            self.property(object, ACCESSIBLE, "Parent").await
+        )?;
         let value = WireObject::try_from(value).map_err(|_| Error::Unreadable)?;
         Ok(Object::from_wire(value, &object.peer))
     }
@@ -506,8 +514,16 @@ impl Bus {
     }
 
     pub async fn role(&self, object: &Object) -> Result<(u32, String), Error> {
-        let raw = self.object(object, ACCESSIBLE, "GetRole", &()).await?;
-        let name: String = self.object(object, ACCESSIBLE, "GetRoleName", &()).await?;
+        let raw = desk_step!(
+            "AT-SPI",
+            "Accessible.GetRole",
+            self.object(object, ACCESSIBLE, "GetRole", &()).await
+        )?;
+        let name: String = desk_step!(
+            "AT-SPI",
+            "Accessible.GetRoleName",
+            self.object(object, ACCESSIBLE, "GetRoleName", &()).await
+        )?;
         if raw == 0 || name.is_empty() {
             return Err(Error::Unreadable);
         }
@@ -515,11 +531,19 @@ impl Bus {
     }
 
     pub async fn attributes(&self, object: &Object) -> Result<Attributes, Error> {
-        self.object(object, ACCESSIBLE, "GetAttributes", &()).await
+        desk_step!(
+            "AT-SPI",
+            "Accessible.GetAttributes",
+            self.object(object, ACCESSIBLE, "GetAttributes", &()).await
+        )
     }
 
     pub async fn state(&self, object: &Object) -> Result<Vec<u32>, Error> {
-        self.object(object, ACCESSIBLE, "GetState", &()).await
+        desk_step!(
+            "AT-SPI",
+            "Accessible.GetState",
+            self.object(object, ACCESSIBLE, "GetState", &()).await
+        )
     }
 
     /// Ask for up to two matches so callers can distinguish sole focus from ambiguity.
@@ -539,14 +563,17 @@ impl Bus {
             MATCH_ALL,
             false,
         );
-        let references: Vec<WireObject> = self
-            .object(
+        let references: Vec<WireObject> = desk_step!(
+            "AT-SPI",
+            "Collection.GetMatches",
+            self.object(
                 root,
                 COLLECTION,
                 "GetMatches",
                 &(rule, SORT_CANONICAL, 2_i32, true),
             )
-            .await?;
+            .await
+        )?;
         Ok(references
             .into_iter()
             .map(|object| Object::from_wire(object, &root.peer))

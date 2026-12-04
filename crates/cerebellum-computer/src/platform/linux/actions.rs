@@ -69,17 +69,20 @@ impl ClassifiedFocus<'_> {
             .ok_or(FOCUS_UNREADABLE)
     }
 
-    pub(super) fn verify_under_grab(
-        &self,
-        deadline: Instant,
-    ) -> Result<Option<tree::ScreenExtents>, &'static str> {
+    pub(super) fn verify_under_grab(&self, deadline: Instant) -> Result<(), &'static str> {
         // Share the X11 chain deadline; no AT-SPI call may wait out a D-Bus
         // default timeout while the X server is grabbed.
         let result = desk_step!(
             "keyboard",
             "under-grab AT-SPI verification deadline",
             atspi::bounded(deadline, async {
-                Ok(tree::verify_keyboard_focus(self.open, &self.object, &self.role).await)
+                Ok(tree::verify_keyboard_focus(
+                    self.open,
+                    &self.object,
+                    &self.role,
+                    self.window_ancestor.as_ref(),
+                )
+                .await)
             })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
@@ -89,13 +92,13 @@ impl ClassifiedFocus<'_> {
         result
     }
 
-    pub(super) fn extents_under_grab(
+    pub(super) fn extents_before_grab(
         &self,
         deadline: Instant,
     ) -> Result<Option<tree::ScreenExtents>, &'static str> {
         desk_step!(
             "keyboard",
-            "under-grab AT-SPI extents deadline",
+            "pre-grab AT-SPI extents deadline",
             atspi::bounded(deadline, async {
                 Ok(tree::focus_extents(
                     &self.open.live.bus,

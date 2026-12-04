@@ -236,7 +236,8 @@ pub(super) async fn verify_keyboard_focus(
     open: &Open,
     object: &Object,
     expected_role: &(u32, String),
-) -> Result<Option<ScreenExtents>, &'static str> {
+    expected_window: Option<&Object>,
+) -> Result<(), &'static str> {
     // GTK 3 under Mutter can leave the AT-SPI toplevel's ACTIVE bit clear
     // while it has X focus, and accessible names are independent of
     // _NET_WM_NAME. The caller verifies exact XID focus and its uninterrupted
@@ -272,6 +273,10 @@ pub(super) async fn verify_keyboard_focus(
         );
         return Err("focus_unreadable");
     }
+    // The pre-grab containment proof may have used the toplevel's extents.
+    if floor.window_ancestor.as_ref() != expected_window {
+        return Err("focus_unreadable");
+    }
     let observed = desk_step!(
         "keyboard",
         "under-grab select sole focused AT-SPI object",
@@ -287,7 +292,7 @@ pub(super) async fn verify_keyboard_focus(
         );
         return Err("focus_unreadable");
     }
-    focus_extents(bus, object, floor.window_ancestor.as_ref()).await
+    Ok(())
 }
 
 pub(super) async fn focus_extents(
@@ -312,7 +317,7 @@ async fn keyboard_extents(
     #[cfg(feature = "desk-probe")]
     note(
         "keyboard",
-        "under-grab AT-SPI GetExtents",
+        "pre-grab AT-SPI GetExtents",
         format_args!("object={object:?} extents={reading:?}"),
     );
     match reading {

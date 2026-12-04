@@ -586,7 +586,15 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "classified AT-SPI field",
             "classified AT-SPI window ancestor",
             "classified X window name",
+            "pre-grab AT-SPI GetExtents",
             "under-grab field GetState",
+            "Accessible.GetState",
+            "Accessible.GetRole",
+            "Accessible.GetRoleName",
+            "Accessible.GetAttributes",
+            "Properties.Get(Accessible.Parent)",
+            "Collection.GetMatches",
+            "under-grab X geometry re-read",
             "AT-SPI Collection.GetMatches",
             "hold X11 server grab",
             "XTEST key press request",
@@ -600,6 +608,7 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             rendered.contains("AT-SPI focus tree walk fallback"),
             !collection
         );
+        assert_eq!(rendered.contains("Accessible.GetChildren"), !collection);
     }
 }
 
@@ -812,6 +821,44 @@ async fn native_x11_confirmed_history_classifies_before_the_first_grab() {
             .collection_calls
             .load(AtomicOrdering::SeqCst),
         1
+    );
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_get_extents_can_make_an_app_x_round_trip() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let app_x = rig.listener.reopen_proven().unwrap();
+    let target = rig.desk.target;
+    let round_trip = Arc::new(std::sync::OnceLock::new());
+    let completed = round_trip.clone();
+    *rig.app
+        .effects
+        .keyboard_entry_before_extents_reply
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _io = x11::operation_scope();
+        completed
+            .set(app_x.translate(target, app_x.root()))
+            .unwrap();
+    }));
+
+    let reply = rig.type_text("a").await;
+    assert_eq!(rig.bus.focus_registration_attempts(), 1);
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert!(matches!(round_trip.get(), Some(Ok(_))), "{round_trip:?}");
+    let code = rig.code(b'a'.into());
+    assert_eq!(
+        rig.xtest_keys(),
+        [(u32::from(code), true), (u32::from(code), false)]
+    );
+    assert_eq!(
+        rig.desk.key_events(),
+        [(target, code, true, 0), (target, code, false, 0)]
     );
     assert_keyboard_restore(&rig, &stack, &reply);
 }
@@ -1125,6 +1172,30 @@ async fn native_x11_grab_refuses_focus_move_after_last_pre_grab_check() {
     );
     assert_active_keyboard_refusal(&rig, "focus_changed").await;
     assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.previous));
+    assert!(seat.is_live(), "policy refusal must confirm the ungrab");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_grab_refuses_window_geometry_changed_since_extents() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    let target = desk.target;
+    let old = client_extents(&rig.listener, target);
+    let local = rig.listener.facts(target).unwrap().rect;
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            // A one-pixel move still passes extents containment's rounding slop.
+            desk.place_window(target, local.x + 1, local.y);
+        },
+    );
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+    assert_eq!(
+        client_extents(&rig.listener, target),
+        (old.0 + 1, old.1, old.2, old.3)
+    );
     assert!(seat.is_live(), "policy refusal must confirm the ungrab");
 }
 

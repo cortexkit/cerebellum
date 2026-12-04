@@ -35,22 +35,54 @@ pub(super) fn require_client(target: &Target<'_>) -> Result<(), &'static str> {
         .ok_or(UNREADABLE)
 }
 
-pub(super) fn require_window(
-    target: &Target<'_>,
-    extents: Option<(i32, i32, i32, i32)>,
-) -> Result<(), &'static str> {
-    if let Some(extents) = extents {
-        let client = client_geometry(&target.seat.connection, target.window.id, target.grant)
-            .map_err(|_| UNREADABLE)?;
+pub(super) struct WindowSnapshot {
+    geometry: Rect,
+    has_extents: bool,
+}
+
+impl WindowSnapshot {
+    pub(super) fn read(
+        target: &Target<'_>,
+        extents: Option<(i32, i32, i32, i32)>,
+    ) -> Result<Self, &'static str> {
+        let geometry = geometry(target)?;
         #[cfg(feature = "desk-probe")]
         cerebellum_linux::desk_trace::note(
             "keyboard",
-            "under-grab AT-SPI screen extents and X client geometry",
-            format_args!("extents={extents:?} client={client:?}"),
+            "pre-grab AT-SPI screen extents and X client geometry",
+            format_args!("extents={extents:?} client={geometry:?}"),
         );
-        return contains(client, extents).then_some(()).ok_or(UNREADABLE);
+        if extents.is_some_and(|extents| !contains(geometry, extents)) {
+            return Err(UNREADABLE);
+        }
+        Ok(Self {
+            geometry,
+            has_extents: extents.is_some(),
+        })
     }
-    require_only_mapped_window(target)
+
+    pub(super) fn require_unchanged(&self, target: &Target<'_>) -> Result<(), &'static str> {
+        let now = desk_step!(
+            "keyboard",
+            "under-grab X geometry re-read",
+            geometry(target)
+        )?;
+        if now != self.geometry {
+            return Err(UNREADABLE);
+        }
+        if self.has_extents {
+            return Ok(());
+        }
+        desk_step!(
+            "keyboard",
+            "under-grab window proof by single mapped client",
+            require_only_mapped_window(target)
+        )
+    }
+}
+
+fn geometry(target: &Target<'_>) -> Result<Rect, &'static str> {
+    client_geometry(&target.seat.connection, target.window.id, target.grant).map_err(|_| UNREADABLE)
 }
 
 fn contains(client: Rect, (x, y, width, height): (i32, i32, i32, i32)) -> bool {

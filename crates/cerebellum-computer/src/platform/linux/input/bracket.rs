@@ -1,8 +1,11 @@
 //! X11 keyboard actuation under the caller's front and restore obligation.
 //!
 //! Each balanced unit holds one server grab. The XID focus and event history
-//! bind the target. Before posting, the classified AT-SPI object path is
-//! checked again and its window is matched to the receiving X client.
+//! bind the target. Screen extents are matched to the receiving X client's
+//! geometry before the grab because the app may need its own X round trip.
+//! Under the grab we recheck the classified AT-SPI object and X geometry before
+//! posting the key. The remaining limitation is that
+//! a re-layout inside an unchanged window between the pre-grab extents and the post isn't caught; focus history plus the under-grab state/role bound which widget receives the keys.
 //! A server grab does not stop app-side widget changes caused by events that
 //! the app queued before the grab. Matching ups are best-effort on the retained
 //! wire, not bound to the recipient of the down.
@@ -271,18 +274,22 @@ fn run_posts(
                 Instant::now()
             };
             let x = &target.seat.connection;
-            let grab = {
+            let (window, grab) = {
                 let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
                 check()?;
                 let ready_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
                 let ready = classified.await_app_reply(ready_deadline);
                 check()?;
                 ready?;
+                let extents_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                let extents = classified.extents_before_grab(extents_deadline);
+                check()?;
+                let window = focus::WindowSnapshot::read(target, extents?)?;
                 target.check()?;
                 target.require_active()?;
                 target.seat.require_unchanged_focus(history)?;
                 check()?;
-                x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
+                (window, x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?)
             };
             #[cfg(feature = "desk-probe")]
             let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
@@ -298,22 +305,12 @@ fn run_posts(
                         "under-grab receiving X client proof",
                         focus::require_client(target)
                     )?;
-                    let extents = if events.is_some() {
-                        classified.extents_under_grab(grab_deadline)
-                    } else {
-                        classified.verify_under_grab(grab_deadline)
-                    };
-                    check()?;
-                    let extents = extents?;
-                    desk_step!(
-                        "keyboard",
-                        if extents.is_some() {
-                            "under-grab window proof by screen extents"
-                        } else {
-                            "under-grab window proof by single mapped client"
-                        },
-                        focus::require_window(target, extents)
-                    )?;
+                    if events.is_none() {
+                        let verified = classified.verify_under_grab(grab_deadline);
+                        check()?;
+                        verified?;
+                    }
+                    window.require_unchanged(target)?;
                 }
                 for &step in unit {
                     let down = step.down();

@@ -89,6 +89,7 @@ mod linux {
     const DESK_ROOT: &str = "/tmp/cereb-desk";
     const CALLER: &str = "linux-desk-check";
     const TIMEOUT: Duration = Duration::from_secs(8);
+    const KATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
     const REVIEWS: [(&str, Option<&str>, &str); 6] = [
         (
@@ -742,13 +743,23 @@ mod linux {
             x: &X11Observer<'_>,
             command: &mut process::Command,
             title: String,
+            startup_timeout: Duration,
         ) -> Result<Self> {
             let child = Child::start(command)?;
             let pid = child.0.id();
             let process = generation(pid)?;
-            let until = Instant::now() + TIMEOUT;
+            let until = Instant::now() + startup_timeout;
+            let no_window = || {
+                format!("PID {pid} did not create exactly one owned X11 window ({title}) within {startup_timeout:?}")
+            };
             loop {
-                let windows = x.read(until, |wire| owned_xids(wire, pid)).await?;
+                if Instant::now() >= until {
+                    return Err(no_window().into());
+                }
+                let windows = match x.read(until, |wire| owned_xids(wire, pid)).await {
+                    Err(_) if Instant::now() >= until => return Err(no_window().into()),
+                    result => result?,
+                };
                 if let [xid] = windows.as_slice() {
                     let window = Self {
                         _child: child,
@@ -759,11 +770,10 @@ mod linux {
                     window.check_and_read(x, until, |_| Ok(())).await?;
                     return Ok(window);
                 }
-                if Instant::now() >= until || generation(pid)? != process {
-                    return Err(format!(
-                        "PID {pid} did not create exactly one owned X11 window ({title})"
-                    )
-                    .into());
+                if generation(pid)? != process {
+                    return Err(
+                        format!("PID {pid} changed generation before mapping ({title})").into(),
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1151,14 +1161,20 @@ mod linux {
             server,
             connection: Reconnect::new(stalls),
         };
-        for (toolkit, executable, fresh) in [
-            ("GTK 3 (zenity)", "/usr/bin/zenity", None),
+        for (toolkit, executable, fresh, startup_timeout) in [
+            ("GTK 3 (zenity)", "/usr/bin/zenity", None, TIMEOUT),
             (
                 "GTK 4 (gnome-text-editor)",
                 "/usr/bin/gnome-text-editor",
                 Some("--standalone"),
+                TIMEOUT,
             ),
-            ("Qt (kate)", "/usr/bin/kate", Some("--startanon")),
+            (
+                "Qt (kate)",
+                "/usr/bin/kate",
+                Some("--startanon"),
+                KATE_STARTUP_TIMEOUT,
+            ),
         ] {
             let mut sweep = REPEAT_LENGTHS.map(|length| (length, RepeatStats::default()));
             let result = async {
@@ -1180,7 +1196,7 @@ mod linux {
                     command.env(variable, scratch);
                 }
                 command.env("GSETTINGS_BACKEND", "memory");
-                let target = OwnedWindow::start(&x, &mut command, title).await?;
+                let target = OwnedWindow::start(&x, &mut command, title, startup_timeout).await?;
                 let app = observed(reader.prove(target.generation.pid))?;
                 if app.generation != target.generation {
                     return Err("the scratch editor changed process generation".into());
@@ -1190,6 +1206,7 @@ mod linux {
                     &x,
                     process::Command::new("/usr/bin/xmessage").args(["-title", &previous_title, "Cerebellum desk check: previous window"]),
                     previous_title,
+                    TIMEOUT,
                 ).await?;
                 previous.activate(&x).await?;
                 let probe = Probe::new();
@@ -1313,6 +1330,7 @@ mod linux {
                 ])
                 .env("GTK_A11Y", "atspi"),
             target_title.clone(),
+            TIMEOUT,
         )
         .await?;
         let app = observed(desk_step!(
@@ -1336,6 +1354,7 @@ mod linux {
                 "Cerebellum desk check: previous window",
             ]),
             previous_title.clone(),
+            TIMEOUT,
         )
         .await?;
         previous.activate(&x).await?;

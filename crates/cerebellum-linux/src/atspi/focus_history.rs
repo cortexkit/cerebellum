@@ -105,8 +105,16 @@ impl FocusHistory {
         if field.peer != self.root.peer {
             return Err(Error::Unreadable);
         }
-        let state = self.object(field, "GetState").await?;
-        let role = self.object(field, "GetRole").await?;
+        let state = desk_step!(
+            "keyboard",
+            "under-grab Accessible.GetState (ordered focus history)",
+            self.object(field, "GetState").await
+        )?;
+        let role = desk_step!(
+            "keyboard",
+            "under-grab Accessible.GetRole (ordered focus history)",
+            self.object(field, "GetRole").await
+        )?;
         Ok(FocusReading {
             event_seen: self.events,
             state,

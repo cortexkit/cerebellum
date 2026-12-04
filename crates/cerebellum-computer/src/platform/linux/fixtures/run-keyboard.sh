@@ -38,6 +38,7 @@ tests=(
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_overlong_text_refuses_before_fronting_or_posting
     native_x11_confirmed_history_classifies_before_the_first_grab
+    native_x11_get_extents_can_make_an_app_x_round_trip
     native_x11_app_finishes_x_work_between_typing_grabs
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
@@ -56,6 +57,7 @@ tests=(
     native_x11_focus_history_refuses_away_and_back_during_classification
     native_x11_history_refuses_active_property_changes_without_core_focus_change
     native_x11_grab_refuses_focus_move_after_last_pre_grab_check
+    native_x11_grab_refuses_window_geometry_changed_since_extents
     native_x11_grab_refuses_same_window_password_switch_and_restores
     native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts
     native_x11_grab_panic_disconnects_and_releases_the_server

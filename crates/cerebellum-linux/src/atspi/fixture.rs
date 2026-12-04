@@ -298,6 +298,7 @@ pub struct Effects {
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_in_second_window: AtomicBool,
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
+    pub keyboard_entry_before_extents_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_password_role: AtomicBool,
     pub keyboard_focus_events_on_next_state: AtomicBool,
     pub keyboard_focus_events_sent: AtomicUsize,
@@ -381,6 +382,15 @@ impl Component {
     async fn get_extents(&self, coordinates: u32) -> fdo::Result<(i32, i32, i32, i32)> {
         if self.0 == ENTRY && coordinates == 0 {
             self.1.finish_keyboard_pending_work().await;
+            let before_reply = self
+                .1
+                .keyboard_entry_before_extents_reply
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(work) = before_reply {
+                tokio::task::spawn_blocking(work).await.unwrap();
+            }
             return self
                 .1
                 .keyboard_entry_extents
