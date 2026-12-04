@@ -64,6 +64,10 @@ jobs:
         if: always()
         shell: bash
         run: cargo test --locked -p cerebellum-computer --lib windows_live_failed_liveness_read_is_not_a_process_change
+      - name: UAC local-admin group rule (red on train/windesk-red)
+        if: always()
+        shell: bash
+        run: cargo test --locked -p cerebellum-computer --lib windows_console_logon_local_admin_sid_
       - name: Windows identity and desk-trace filters
         if: always()
         shell: bash
