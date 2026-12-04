@@ -577,9 +577,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "796cddc99592de3a17ae51e54ad19e18cd765d5bd36ec96a6fecce230547e752"
+checksum = "7d71fac6f5fd5b5dc551c5a9e67ea5cfe46e1eaf3da619b87ecdfc67a341ed75"
 dependencies = [
  "cortexkit-avatar-drawn-heads",
  "cortexkit-avatar-genome",
@@ -595,9 +595,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-drawn-heads"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bb526765f4b74980cc2a749c0dba587fa1935d7ed50f4753a8ff1179ef9b60e"
+checksum = "06496f39a87e3bdb707042e9ca7a87e0c03d96b42dbdcd142b40a3a287cc4b1a"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -655,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-small-robots"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07820644ceb5cd79fbed6f0afd958d0968188162c3138a5044ce23f95e4e8a14"
+checksum = "52c93395ec4c7ce2b86cc42b56d0f392142c81a3bedd00e45b71869ad651015a"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -665,9 +665,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-sprouts"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0337748e1230d7de836b35414605f2c662a9fa41fccffd95a167a12463d13ecd"
+checksum = "54b4de28d5285bf9f6bfd5b06a564b3085b5c0e9699deadb748f10f4d495c136"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -675,9 +675,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-svg"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3eeebb5dbbd7a96da0d02c72257df29496aa632b837d385f5ab57d6d66178d6"
+checksum = "841f1ffc2f798254d10a1bffcbd1d21900ac6a59fcec9b9982ceed4c84154ed6"
 dependencies = [
  "cortexkit-avatar-phenotype",
  "cortexkit-avatar-tables",
@@ -694,9 +694,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-wild-plus"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5df6eb1e4a7eecf1d5f404c967863e7d6b75e4a56ece7534988421e0138733"
+checksum = "81859e7e6ed0175cffdc022b0265b4203e501b8635fa94a93502338e94dcfd75"
 dependencies = [
  "cortexkit-avatar-svg",
 ]
@@ -758,9 +758,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "166d2af88591b901fe5c1553d63284fc68f278d7c1c20016abee928ab6c37f1a"
+checksum = "caf650d456dc0d130d9775cca37cada059e76fec4e637bad1eb8775d38ccbf46"
 dependencies = [
  "cortexkit-log",
  "cortexkit-store-types",
@@ -777,9 +777,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04c0d8a8422a7678870ea36e450e7f1de79fcdc2e6213ecca449ff5cf4870858"
+checksum = "7d35d32cd6742598135cf8ccca8909edb52fed26dad572fd8ee6e862f276288d"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
