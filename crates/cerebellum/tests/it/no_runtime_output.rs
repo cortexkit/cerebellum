@@ -45,7 +45,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "println!(\"ck-cerebellum-native-host {}\", env!(\"CARGO_PKG_VERSION\"));",
+        "println!(\"{version}{suffix}\");",
         "exact `--version` answers before the relay starts, for setup checking the installed binary",
     ),
     (

@@ -292,7 +292,7 @@ jobs:
           fi
 
       # No private checkout credential belongs in the public release build.
-      - name: Build attested module
+      - name: Build attested module and native messaging host
         shell: bash
         run: |
           if [[ -n "$BRIDGE_REVIEW" ]]; then
@@ -304,10 +304,6 @@ jobs:
             export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           fi
           bash scripts/release-build.sh
-      - name: Build macOS native messaging host
-        if: runner.os == 'macOS'
-        run: cargo build --locked --release -p cerebellum-native-host --bin ck-cerebellum-native-host
-
       - name: Sign reviewed Linux or Windows executables
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
         env:
@@ -459,7 +455,7 @@ jobs:
               binary=${archive%"-$PLATFORM.zip"}
               case "$binary" in
                 ck-cerebellum) role=cerebellum; expected="ck-cerebellum ($RELEASE_COMMIT) tree=clean" ;;
-                ck-cerebellum-native-host) role=host; expected="ck-cerebellum-native-host $HOST_VERSION" ;;
+                ck-cerebellum-native-host) role=host; expected="ck-cerebellum-native-host $HOST_VERSION ($RELEASE_COMMIT)" ;;
                 *) echo "::error::Unexpected archive: $archive"; exit 1 ;;
               esac
               image="$wrapper/$binary$suffix"

@@ -17,6 +17,17 @@ fn print_usage() {
     println!("{usage}");
 }
 
+fn print_version() {
+    let version = concat!("ck-cerebellum-native-host ", env!("CARGO_PKG_VERSION"));
+    let revision = env!("CEREBELLUM_BUILD_REV");
+    let suffix = if env!("CEREBELLUM_BUILD_TREE") == "clean" && revision != "unknown" {
+        format!(" ({revision})")
+    } else {
+        String::new()
+    };
+    println!("{version}{suffix}");
+}
+
 /// Refuse a bad command line by name and point at `--help`.
 ///
 /// Errors go to stderr and exit non-zero; stdout carries native-messaging
@@ -47,7 +58,7 @@ fn main() -> ExitCode {
             }
             if args.len() == 1 {
                 if first == "--version" {
-                    println!("ck-cerebellum-native-host {}", env!("CARGO_PKG_VERSION"));
+                    print_version();
                     return ExitCode::SUCCESS;
                 }
                 if let Err(reason) = cerebellum_native_host::check_build_gate() {

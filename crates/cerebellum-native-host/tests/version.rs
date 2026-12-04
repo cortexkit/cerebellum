@@ -1,7 +1,7 @@
 use std::process::Command;
 
 #[test]
-fn version_prints_name_and_package_version_without_a_browser() {
+fn version_prints_package_version_and_clean_build_revision_without_a_browser() {
     #[allow(
         clippy::disallowed_methods,
         reason = "this standalone version probe only runs the native messaging host"
@@ -14,15 +14,15 @@ fn version_prints_name_and_package_version_without_a_browser() {
     .expect("start the native host");
 
     assert!(output.status.success(), "native host --version failed");
-    assert_eq!(
-        output.stdout,
-        concat!(
-            "ck-cerebellum-native-host ",
-            env!("CARGO_PKG_VERSION"),
-            "\n"
-        )
-        .as_bytes()
-    );
+    let mut expected = concat!("ck-cerebellum-native-host ", env!("CARGO_PKG_VERSION")).to_owned();
+    let revision = env!("CEREBELLUM_BUILD_REV");
+    if env!("CEREBELLUM_BUILD_TREE") == "clean" && revision != "unknown" {
+        assert_eq!(revision.len(), 40);
+        assert!(revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        expected.push_str(&format!(" ({revision})"));
+    }
+    expected.push('\n');
+    assert_eq!(output.stdout, expected.as_bytes());
     assert!(output.stderr.is_empty());
 }
 

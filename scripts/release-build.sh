@@ -417,6 +417,10 @@ target=$(rustc --print host-tuple)
 case "$target" in
   *-linux-*)   [[ -z $linux_review ]] || build_host=true; unset CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
   *-windows-*) [[ -z $windows_review ]] || build_host=true; unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION ;;
+  *-apple-darwin)
+    build_host=true
+    unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
+    unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY ;;
   *) unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
 esac
 if ! $build_host; then
