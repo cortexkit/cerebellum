@@ -1,0 +1,217 @@
+use serde_json::Value;
+
+pub(super) const EDGE_FOCUS_MARKER: &str = "CK DESK EDGE VIRTUAL";
+pub(super) type FocusWitness = Option<(bool, Option<u32>)>;
+
+pub(super) fn app_state_readback(
+    reply: &Value,
+    unchanged: bool,
+    edge_focus: Option<impl FnOnce() -> (FocusWitness, FocusWitness)>,
+) -> (bool, String) {
+    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
+    if outcome != "completed" {
+        let reason = refusal_reason(reply);
+        return (
+            false,
+            format!("read_state refused: outcome={outcome} reason={reason}"),
+        );
+    }
+    // The full read names the first window in the header even when its own
+    // numbered line is omitted from the outline.
+    let has_window = text(reply).lines().next().is_some_and(|header| {
+        header
+            .split_once(" · window \"")
+            .is_some_and(|(_, rest)| rest.contains('"'))
+    });
+    let window_roots = text(reply).lines().skip(1).filter_map(window_line).count();
+    let focus = edge_focus.map(|read_focus| read_focus());
+    let marker_id = focus.and_then(|_| element_id(reply, EDGE_FOCUS_MARKER));
+    let virtual_focus = focus.map(|(before, after)| {
+        before == Some((true, None))
+            && after == before
+            && marker_id.is_some_and(|id| reply["focused_element_id"] == id)
+    });
+    (
+        has_window && virtual_focus.unwrap_or(true) && unchanged,
+        format!("window_in_state_header={has_window} numbered_window_roots={window_roots} foreground_unchanged={unchanged} virtual_focus_marker_id={marker_id:?} virtual_focus_marker_selected={virtual_focus:?} independent_uia_focus_(marker,native_hwnd)_before_after={focus:?} focused_id={}", reply["focused_element_id"]),
+    )
+}
+
+fn refusal_reason(reply: &Value) -> &str {
+    reply["reason"]
+        .as_str()
+        .or_else(|| reply["detail"]["reason"].as_str())
+        .unwrap_or("unreported")
+}
+
+pub(super) fn text(reply: &Value) -> &str {
+    reply["state_text"].as_str().unwrap_or_default()
+}
+
+fn numbered_line(line: &str) -> Option<(&str, &str)> {
+    let (id, description) = line.split_once(' ')?;
+    let (tag, number) = id.split_at_checked(2)?;
+    (tag.bytes().all(|byte| byte.is_ascii_lowercase())
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit()))
+    .then_some((id, description))
+}
+
+pub(super) fn element_id<'a>(reply: &'a Value, needle: &str) -> Option<&'a str> {
+    let mut ids = text(reply)
+        .lines()
+        .skip(1)
+        .filter_map(|line| numbered_line(line.trim_start()))
+        .filter_map(|(id, description)| description.contains(needle).then_some(id));
+    let first = ids.next()?;
+    ids.next().is_none().then_some(first)
+}
+
+fn window_line(line: &str) -> Option<(&str, &str)> {
+    let (id, description) = numbered_line(line)?;
+    let title = if description == "window" {
+        ""
+    } else {
+        description.strip_prefix("window ")?
+    };
+    // A window can carry a renderer marker such as `(focused)` before its title.
+    let title = if title.starts_with('(') {
+        title.split_once(')')?.1.trim_start()
+    } else {
+        title
+    };
+    Some((id, title))
+}
+
+pub(super) fn fixture_root_element_ids<'a>(
+    reply: &'a Value,
+    first: &str,
+    second: &str,
+) -> Result<(&'a str, &'a str), Box<dyn std::error::Error>> {
+    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
+    if outcome != "completed" {
+        let reason = refusal_reason(reply);
+        return Err(format!(
+            "fixture S.two read_state did not complete: outcome={outcome} reason={reason}"
+        )
+        .into());
+    }
+    let root = |title| {
+        let mut ids = text(reply)
+            .lines()
+            .skip(1)
+            .filter_map(window_line)
+            .filter_map(|(id, label)| (label == title).then_some(id));
+        let first = ids.next()?;
+        ids.next().is_none().then_some(first)
+    };
+    let a = root(first).ok_or("fixture window A was not identified in state")?;
+    let b = root(second).ok_or("fixture window B was not identified in state")?;
+    Ok((a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn windows_desk_owned_read_reports_refusal_without_checking_focus() {
+        let refusal = json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "app_identity_unreadable"},
+        });
+        let (passed, detail) = app_state_readback(
+            &refusal,
+            true,
+            Some(|| panic!("a refused read must not check UIA focus")),
+        );
+        assert!(!passed);
+        assert_eq!(
+            detail,
+            "read_state refused: outcome=consent_unavailable reason=app_identity_unreadable"
+        );
+    }
+
+    #[test]
+    fn windows_desk_owned_read_requires_the_virtual_focus_witness_and_reply_to_agree() {
+        let completed = json!({
+            "outcome": "completed",
+            "state_text": format!("Fixture · window \"\" · focused vi28\n  vi28 text area {EDGE_FOCUS_MARKER}\n"),
+            "focused_element_id": "vi28",
+        });
+        let virtual_marker = Some((true, None));
+        let matching_focus = || (virtual_marker, virtual_marker);
+        assert!(app_state_readback(&completed, true, Some(matching_focus)).0);
+        assert!(!app_state_readback(&completed, false, Some(matching_focus)).0);
+        assert!(!app_state_readback(&completed, true, Some(|| (None, virtual_marker))).0);
+        assert!(!app_state_readback(&completed, true, Some(|| (virtual_marker, None))).0);
+        assert!(
+            !app_state_readback(
+                &completed,
+                true,
+                Some(|| (Some((true, Some(99))), virtual_marker))
+            )
+            .0
+        );
+
+        let mut wrong_id = completed.clone();
+        wrong_id["focused_element_id"] = json!("vi1");
+        assert!(!app_state_readback(&wrong_id, true, Some(matching_focus)).0);
+
+        let mut no_window = completed;
+        no_window["state_text"] = json!(format!(
+            "Fixture · focused vi28\n  vi28 text area {EDGE_FOCUS_MARKER} AXWindow\n"
+        ));
+        assert!(!app_state_readback(&no_window, true, Some(matching_focus)).0);
+    }
+
+    const FIRST: &str = "CK Desk Fixture A";
+    const SECOND: &str = "CK Desk Fixture B";
+
+    #[test]
+    fn windows_desk_fixture_reports_state_refusal_before_parsing_windows() {
+        for (fields, reason) in [
+            (json!({"reason": "no_agent_session"}), "no_agent_session"),
+            (
+                json!({"detail": {"reason": "app_identity_unreadable"}}),
+                "app_identity_unreadable",
+            ),
+        ] {
+            let mut refusal = fields;
+            refusal["outcome"] = json!("consent_unavailable");
+            assert_eq!(
+                fixture_root_element_ids(&refusal, FIRST, SECOND)
+                    .unwrap_err()
+                    .to_string(),
+                format!("fixture S.two read_state did not complete: outcome=consent_unavailable reason={reason}")
+            );
+        }
+
+        let completed = json!({"outcome": "completed", "state_text": ""});
+        assert_eq!(
+            fixture_root_element_ids(&completed, FIRST, SECOND)
+                .unwrap_err()
+                .to_string(),
+            "fixture window A was not identified in state"
+        );
+    }
+
+    #[test]
+    fn windows_desk_fixture_uses_numbered_window_lines_not_the_header_or_children() {
+        let state = json!({
+            "outcome": "completed",
+            "state_text": format!("Fixture · window \"{FIRST}\"\nvi1 window (focused) {FIRST}\nvi2 window {SECOND}\n"),
+        });
+        assert_eq!(
+            fixture_root_element_ids(&state, FIRST, SECOND).unwrap(),
+            ("vi1", "vi2")
+        );
+
+        let mut child = state;
+        child["state_text"] = json!(format!(
+            "Fixture · window \"{FIRST}\"\nvi1 window {FIRST}\n  vi2 text {SECOND}\n"
+        ));
+        assert!(fixture_root_element_ids(&child, FIRST, SECOND).is_err());
+    }
+}

@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,6 +14,7 @@ use cerebellum::{
     },
     computer_grants::{AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier},
     desk_probe::DeskProbeCalls,
+    scope_watch::ScopeKey,
 };
 use cerebellum_computer::platform::windows::{identity, launch::desk_probe as launch_trace};
 use cerebellum_core::{
@@ -28,6 +29,8 @@ use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
     Principal,
 };
+
+use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
 mod rows;
@@ -173,6 +176,15 @@ struct Carrier {
     stamp: ScopeStamp,
 }
 
+impl Carrier {
+    fn grant_caller(&self) -> GrantCaller {
+        // A running-process approval is bound to the same session scope as its card.
+        let mut caller = GrantCaller::new(CALLER.into(), CALLER.into(), false);
+        caller.scope = Some(ScopeKey::from_stamp(&self.stamp));
+        caller
+    }
+}
+
 impl QuestionCarrier for Carrier {
     fn desk(&self) -> Arc<ConsentDesk> {
         Arc::clone(&self.desk)
@@ -184,7 +196,7 @@ impl QuestionCarrier for Carrier {
 
 struct Probe {
     calls: DeskProbeCalls,
-    cards: Arc<Mutex<Vec<Value>>>,
+    route: Arc<AllowingCingulate>,
     carrier: Arc<Carrier>,
     _drain: tokio::sync::watch::Sender<bool>,
     drain: tokio::sync::watch::Receiver<bool>,
@@ -203,9 +215,8 @@ impl Probe {
     }
 
     fn with_calls(calls: DeskProbeCalls) -> Self {
-        let route = crate::allowing_cingulate::AllowingCingulate::new("el_windows_desk_");
-        let cards = route.cards();
-        let desk = Arc::new(ConsentDesk::new(Arc::new(route)));
+        let route = Arc::new(AllowingCingulate::new("el_windows_desk_"));
+        let desk = Arc::new(ConsentDesk::new(route.clone()));
         let clock = SystemClock::new();
         let timing = Arc::new(DispatchTimingState::new(&clock));
         let carrier = Arc::new(Carrier {
@@ -226,7 +237,7 @@ impl Probe {
         Self {
             calls: calls.with_consent_desk(desk),
             carrier,
-            cards,
+            route,
             _drain,
             drain,
         }
@@ -250,7 +261,7 @@ impl Probe {
             computer_order: None,
         };
         let consent = ConsentContext::new(
-            GrantCaller::new(CALLER.into(), CALLER.into(), false),
+            self.carrier.grant_caller(),
             Some(self.carrier.clone()),
             Arc::new(AlwaysOpenRoute),
             self.drain.clone(),
@@ -283,7 +294,7 @@ impl Probe {
                 image.remove("data_b64");
             }
         }
-        let cards = std::mem::take(&mut *self.cards.lock().unwrap());
+        let cards = std::mem::take(&mut *self.route.cards().lock().unwrap());
         run.line(format_args!(
             "  {label} {name} elapsed_ms={} reply={summary} cards={}",
             began.elapsed().as_millis(),
@@ -360,6 +371,14 @@ pub(super) fn main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_desk_grant_caller_uses_the_probe_card_scope() {
+        let probe = Probe::new().unwrap();
+        let caller = probe.carrier.grant_caller();
+        assert!(caller.scope.unwrap().names(&probe.carrier.stamp));
+        assert!(!caller.durable_identity_attested);
+    }
 
     /// Stack budget for the checklist's own row, trace and route layers above
     /// the computer call, leaving the rest of `CHECK_STACK_BYTES` for the call.

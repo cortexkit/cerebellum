@@ -17,6 +17,10 @@ fn main() {
 #[path = "support/allowing_cingulate.rs"]
 mod allowing_cingulate;
 
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/readback.rs"]
+mod readback;
+
 #[cfg(all(windows, feature = "desk-probe"))]
 #[path = "support/windows_desk_check/mod.rs"]
 mod windows;

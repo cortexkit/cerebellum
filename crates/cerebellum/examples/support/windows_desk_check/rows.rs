@@ -2,6 +2,9 @@ use super::{
     fixture::{self, Process},
     *,
 };
+use crate::readback::{
+    app_state_readback, element_id, fixture_root_element_ids, text, FocusWitness, EDGE_FOCUS_MARKER,
+};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{desktop_window_numbers, desktop_z_order, window_state_facts};
 use std::{
@@ -11,7 +14,6 @@ use std::{
 
 const CLASSIC: &str = "Character Map";
 const FIXTURE: &str = "Win32 fixture";
-const EDGE_FOCUS_MARKER: &str = "CK DESK EDGE VIRTUAL";
 const EDGE_FOCUS_BOUND: Duration = Duration::from_secs(2);
 
 pub(super) async fn check(run: &mut Run) -> Result<()> {
@@ -341,35 +343,6 @@ async fn app_state(
     Ok(())
 }
 
-type FocusWitness = Option<(bool, Option<u32>)>;
-
-fn app_state_readback(
-    reply: &Value,
-    unchanged: bool,
-    edge_focus: Option<impl FnOnce() -> (FocusWitness, FocusWitness)>,
-) -> (bool, String) {
-    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
-    if outcome != "completed" {
-        let reason = reply["detail"]["reason"].as_str().unwrap_or("unreported");
-        return (
-            false,
-            format!("read_state refused: outcome={outcome} reason={reason}"),
-        );
-    }
-    let has_window = text(reply).contains("AXWindow");
-    let focus = edge_focus.map(|read_focus| read_focus());
-    let virtual_focus = focus.map(|(before, after)| {
-        before == Some((true, None))
-            && after == before
-            && element_id(reply, EDGE_FOCUS_MARKER)
-                .is_some_and(|id| reply["focused_element_id"] == id)
-    });
-    (
-        has_window && virtual_focus.unwrap_or(true) && unchanged,
-        format!("ax_window_in_state_text={has_window} foreground_unchanged={unchanged} virtual_focus_marker_selected={virtual_focus:?} independent_uia_focus_(marker,native_hwnd)_before_after={focus:?} focused_id={}", reply["focused_element_id"]),
-    )
-}
-
 async fn wait_for_edge_focus(grant: &ProcessGrant, hwnd: u32) -> FocusWitness {
     // Wait for the owned Edge window to have focus on the scratch page's
     // autofocus textarea. Observe readiness without activating the window.
@@ -446,35 +419,6 @@ async fn edge(run: &mut Run, probe: &Probe) -> Result<()> {
     app_state(run, probe, "Edge", &program, &args).await
 }
 
-fn text(reply: &Value) -> &str {
-    reply["state_text"].as_str().unwrap_or_default()
-}
-
-fn element_id<'a>(reply: &'a Value, needle: &str) -> Option<&'a str> {
-    let mut ids = text(reply)
-        .lines()
-        .filter(|line| line.contains(needle))
-        .filter_map(|line| line.split_whitespace().next());
-    let first = ids.next()?;
-    ids.next().is_none().then_some(first)
-}
-
-fn fixture_root_element_ids(reply: &Value) -> Result<(&str, &str)> {
-    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
-    if outcome != "completed" {
-        let reason = reply["detail"]["reason"].as_str().unwrap_or("unreported");
-        return Err(format!(
-            "fixture S.two read_state did not complete: outcome={outcome} reason={reason}"
-        )
-        .into());
-    }
-    let a =
-        element_id(reply, fixture::FIRST).ok_or("fixture window A was not identified in state")?;
-    let b =
-        element_id(reply, fixture::SECOND).ok_or("fixture window B was not identified in state")?;
-    Ok((a, b))
-}
-
 fn registered_package_target(prefix: &str) -> Option<String> {
     let packages = cerebellum_windows::registered_packages().ok()?;
     let mut families = packages
@@ -516,16 +460,21 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         return Err("identity reader did not produce an exact fixture grant".into());
     };
     let target = &grant.bundle_identity;
-    let read = probe
-        .call(
-            run,
-            "S.two",
-            "computer.read_state",
-            json!({"target":target}),
-            false,
-        )
-        .await?;
-    let (az, bz) = fixture_root_element_ids(&read)?;
+    let read = {
+        // The probe owns both windows. Accept only the process-only card for
+        // this fixture while making the first read; later calls reuse it.
+        let _permit = probe.route.allow_running_app(&grant)?;
+        probe
+            .call(
+                run,
+                "S.two",
+                "computer.read_state",
+                json!({"target":target,"role_filter":"Window"}),
+                false,
+            )
+            .await?
+    };
+    let (az, bz) = fixture_root_element_ids(&read, fixture::FIRST, fixture::SECOND)?;
     let (observed_a, observed_b) = (
         probe.calls.windows_element_window(az),
         probe.calls.windows_element_window(bz),
@@ -933,78 +882,4 @@ async fn withheld(run: &mut Run, probe: &Probe) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_desk_owned_read_reports_refusal_without_checking_focus() {
-        let refusal = json!({
-            "outcome": "consent_unavailable",
-            "detail": {"reason": "app_identity_unreadable"},
-        });
-        let (passed, detail) = app_state_readback(
-            &refusal,
-            true,
-            Some(|| panic!("a refused read must not check UIA focus")),
-        );
-        assert!(!passed);
-        assert_eq!(
-            detail,
-            "read_state refused: outcome=consent_unavailable reason=app_identity_unreadable"
-        );
-    }
-
-    #[test]
-    fn windows_desk_owned_read_requires_the_virtual_focus_witness_and_reply_to_agree() {
-        let completed = json!({
-            "outcome": "completed",
-            "state_text": format!("el_window AXWindow\n  el_marker AXTextArea {EDGE_FOCUS_MARKER}"),
-            "focused_element_id": "el_marker",
-        });
-        let virtual_marker = Some((true, None));
-        let matching_focus = || (virtual_marker, virtual_marker);
-        assert!(app_state_readback(&completed, true, Some(matching_focus)).0);
-        assert!(!app_state_readback(&completed, false, Some(matching_focus)).0);
-        assert!(!app_state_readback(&completed, true, Some(|| (None, virtual_marker))).0);
-        assert!(!app_state_readback(&completed, true, Some(|| (virtual_marker, None))).0);
-        assert!(
-            !app_state_readback(
-                &completed,
-                true,
-                Some(|| (Some((true, Some(99))), virtual_marker))
-            )
-            .0
-        );
-
-        let mut wrong_id = completed.clone();
-        wrong_id["focused_element_id"] = json!("el_window");
-        assert!(!app_state_readback(&wrong_id, true, Some(matching_focus)).0);
-
-        let mut no_window = completed;
-        no_window["state_text"] = json!(format!("el_marker AXTextArea {EDGE_FOCUS_MARKER}"));
-        assert!(!app_state_readback(&no_window, true, Some(matching_focus)).0);
-    }
-
-    #[test]
-    fn windows_desk_fixture_reports_state_refusal_before_parsing_windows() {
-        let refusal = json!({
-            "outcome": "consent_unavailable",
-            "detail": {"reason": "app_identity_unreadable"},
-        });
-        assert_eq!(
-            fixture_root_element_ids(&refusal).unwrap_err().to_string(),
-            "fixture S.two read_state did not complete: outcome=consent_unavailable reason=app_identity_unreadable"
-        );
-
-        let completed = json!({"outcome": "completed", "state_text": ""});
-        assert_eq!(
-            fixture_root_element_ids(&completed)
-                .unwrap_err()
-                .to_string(),
-            "fixture window A was not identified in state"
-        );
-    }
 }
