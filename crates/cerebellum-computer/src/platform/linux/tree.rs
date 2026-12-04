@@ -294,7 +294,13 @@ pub(super) async fn verify_keyboard_focus(
     let observed = desk_step!(
         "keyboard",
         "under-grab select AT-SPI focus",
-        focused(open, FocusWalk::Serial).await
+        focused(
+            open,
+            FocusWalk::Serial,
+            #[cfg(feature = "desk-probe")]
+            None,
+        )
+        .await
     )
     .map_err(floor_error)?;
     if observed != *focus {
@@ -343,7 +349,7 @@ async fn keyboard_extents(
     }
 }
 
-pub(super) enum FocusWalk {
+enum FocusWalk {
     Pipelined,
     Serial,
 }
@@ -354,7 +360,39 @@ pub(super) struct FocusSelection {
     pub proxy: Option<Object>,
 }
 
-pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelection, Error> {
+const MULTIPLE_FOCUS: &str = "multiple focused objects";
+
+pub(super) fn focused_before_grab(open: &Open, deadline: Instant) -> Result<FocusSelection, Error> {
+    #[cfg(feature = "desk-probe")]
+    let mut refused = false;
+    let selection = atspi::bounded(
+        deadline,
+        focused(
+            open,
+            FocusWalk::Pipelined,
+            #[cfg(feature = "desk-probe")]
+            Some(&mut refused),
+        ),
+    );
+    #[cfg(feature = "desk-probe")]
+    if refused && cerebellum_linux::desk_trace::is_recording() {
+        trace_refused_focus(open, deadline);
+    }
+    selection
+}
+
+async fn focused(
+    open: &Open,
+    walk: FocusWalk,
+    #[cfg(feature = "desk-probe")] refused: Option<&mut bool>,
+) -> Result<FocusSelection, Error> {
+    let refuse = |reason| {
+        #[cfg(feature = "desk-probe")]
+        if let Some(refused) = refused {
+            *refused = true;
+        }
+        walk_failure(reason)
+    };
     #[cfg(feature = "desk-probe")]
     let collection =
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI Collection.GetMatches");
@@ -380,7 +418,7 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelecti
     };
     let bus = &open.live.bus;
     if collection_pair.is_some() && bus.toolkit_name(&open.root).await? != "Qt" {
-        return Err(walk_failure("multiple focused objects"));
+        return Err(refuse(MULTIPLE_FOCUS));
     }
     // GTK 4 and Qt can lack Collection. A two-match Collection reply also
     // needs a full walk: its limit is two, so it cannot rule out a third.
@@ -419,7 +457,8 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelecti
             while let Some(candidate) = pending.pop() {
                 let (object, depth, below_focus) = claim(candidate)?;
                 let below_focus =
-                    record_focus(&mut found, &object, &bus.state(&object).await?, below_focus)?;
+                    record_focus(&mut found, &object, &bus.state(&object).await?, below_focus)
+                        .map_err(walk_failure)?;
                 pending.extend(
                     bus.children(&object)
                         .await?
@@ -440,7 +479,11 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelecti
                 let readings = bus.read_tree_batch(&objects).await?;
                 for ((object, depth, below_focus), reading) in batch.iter().zip(readings) {
                     let below_focus =
-                        record_focus(&mut found, object, &reading.state, *below_focus)?;
+                        match record_focus(&mut found, object, &reading.state, *below_focus) {
+                            Ok(below_focus) => below_focus,
+                            Err(MULTIPLE_FOCUS) => return Err(refuse(MULTIPLE_FOCUS)),
+                            Err(reason) => return Err(walk_failure(reason)),
+                        };
                     pending.extend(
                         reading
                             .children
@@ -459,10 +502,10 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelecti
         [(proxy, false), (object, true)] => {
             if let Some(matches) = collection_pair {
                 if !matches.contains(proxy) || !matches.contains(object) {
-                    return Err(walk_failure("Collection and focus walk disagree"));
+                    return Err(refuse("Collection and focus walk disagree"));
                 }
             } else if bus.toolkit_name(&open.root).await? != "Qt" {
-                return Err(walk_failure("multiple focused objects"));
+                return Err(refuse(MULTIPLE_FOCUS));
             }
             // An app could expose a focused ancestor that is not a focus proxy; keys then go to its focused descendant, the same recipient Qt's own focus routing picks. This is accepted for Qt applications only.
             Ok(FocusSelection {
@@ -470,6 +513,7 @@ pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<FocusSelecti
                 proxy: Some(proxy.clone()),
             })
         }
+        [_, _, ..] => Err(refuse("no supported focus selection")),
         _ => Err(walk_failure("no supported focus selection")),
     }
 }
@@ -479,15 +523,15 @@ fn record_focus(
     object: &Object,
     bits: &[u32],
     below_focus: bool,
-) -> Result<bool, Error> {
+) -> Result<bool, &'static str> {
     if state(bits, DEFUNCT) != Some(false) {
-        return Err(walk_failure("defunct object or missing state"));
+        return Err("defunct object or missing state");
     }
-    if !state(bits, FOCUSED).ok_or_else(|| walk_failure("missing focus state"))? {
+    if !state(bits, FOCUSED).ok_or("missing focus state")? {
         return Ok(below_focus);
     }
     if found.len() == 2 || (!found.is_empty() && !below_focus) {
-        return Err(walk_failure("multiple focused objects"));
+        return Err(MULTIPLE_FOCUS);
     }
     // Qt text widgets can expose EDITABLE without the EditableText interface.
     found.push((object.clone(), has_editable_state(bits)));
@@ -502,6 +546,106 @@ fn walk_failure(_reason: &'static str) -> Error {
         format_args!("{_reason}"),
     );
     Error::Unreadable
+}
+
+#[cfg(feature = "desk-probe")]
+struct RefusedFocusReading {
+    object: Object,
+    depth: usize,
+    editable: bool,
+    ancestor: Option<usize>,
+    ancestor_of_another: bool,
+}
+
+#[cfg(feature = "desk-probe")]
+fn trace_refused_focus(open: &Open, deadline: Instant) {
+    // The selection stops at the first ambiguity and Collection caps its reply
+    // at two. Re-read the scoped tree for the trace, never to reconsider the refusal.
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+    let bus = &open.live.bus;
+    let mut found = Vec::new();
+    let toolkit_name = atspi::bounded(deadline, bus.toolkit_name(&open.root)).ok();
+    let complete = atspi::bounded(deadline, read_refused_focus_tree(open, &mut found)).is_ok();
+    note(
+        "keyboard",
+        "AT-SPI refused focus snapshot",
+        format_args!(
+            "focused={} complete={complete} ToolkitName={toolkit_name:?}",
+            found.len()
+        ),
+    );
+    for (index, reading) in found.into_iter().enumerate() {
+        let role = atspi::bounded(deadline, bus.role(&reading.object))
+            .ok()
+            .map(|(_, name)| name);
+        note(
+            "keyboard",
+            "AT-SPI refused focused object",
+            format_args!(
+                "index={index} role={role:?} EDITABLE={} depth={} nearest_focused_ancestor={:?} ancestor_of_another_focused={}",
+                reading.editable, reading.depth, reading.ancestor, reading.ancestor_of_another,
+            ),
+        );
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+async fn read_refused_focus_tree(
+    open: &Open,
+    found: &mut Vec<RefusedFocusReading>,
+) -> Result<(), Error> {
+    let bus = &open.live.bus;
+    let bounds = ReadBounds::default();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(Some(open.root.clone()), 0, None::<usize>)];
+    while !pending.is_empty() {
+        let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
+        let batch = pending
+            .drain(start..)
+            .rev()
+            .map(|(object, depth, ancestor)| {
+                let object = object.ok_or(Error::Unreadable)?;
+                if object.peer != open.root.peer
+                    || depth > bounds.max_depth
+                    || seen.len() >= bounds.max_elements
+                    || !seen.insert(object.clone())
+                {
+                    return Err(Error::Unreadable);
+                }
+                Ok((object, depth, ancestor))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let objects: Vec<_> = batch.iter().map(|(object, _, _)| object).collect();
+        let readings = bus.read_tree_batch(&objects).await?;
+        for ((object, depth, ancestor), reading) in batch.into_iter().zip(readings) {
+            if state(&reading.state, DEFUNCT) != Some(false) {
+                return Err(Error::Unreadable);
+            }
+            let ancestor = if state(&reading.state, FOCUSED).ok_or(Error::Unreadable)? {
+                if let Some(parent) = ancestor {
+                    found[parent].ancestor_of_another = true;
+                }
+                let index = found.len();
+                found.push(RefusedFocusReading {
+                    object,
+                    depth,
+                    editable: has_editable_state(&reading.state),
+                    ancestor,
+                    ancestor_of_another: false,
+                });
+                Some(index)
+            } else {
+                ancestor
+            };
+            pending.extend(
+                reading
+                    .children
+                    .into_iter()
+                    .map(|child| (child, depth + 1, ancestor)),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn read(

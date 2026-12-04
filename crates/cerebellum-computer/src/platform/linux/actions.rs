@@ -232,7 +232,7 @@ impl KeyboardFocus {
         let focus = desk_step!(
             "keyboard",
             "select AT-SPI focus",
-            atspi::bounded(deadline, tree::focused(open, tree::FocusWalk::Pipelined))
+            tree::focused_before_grab(open, deadline)
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         let object = focus.object.clone();
