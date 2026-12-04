@@ -40,6 +40,9 @@ tests=(
     native_x11_confirmed_history_classifies_before_the_first_grab
     native_x11_get_extents_can_make_an_app_x_round_trip
     native_x11_app_finishes_x_work_between_typing_grabs
+    native_x11_typing_retries_when_app_is_doing_x_work
+    native_x11_typing_refuses_after_two_busy_retries
+    native_x11_typing_refuses_focus_change_during_retry_gap
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
     native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus

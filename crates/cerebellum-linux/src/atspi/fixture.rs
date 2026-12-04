@@ -296,6 +296,7 @@ pub struct Effects {
     pub ambiguous_pointer_window: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    keyboard_main_loop: tokio::sync::Mutex<()>,
     pub keyboard_entry_in_second_window: AtomicBool,
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub keyboard_entry_before_extents_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -593,6 +594,13 @@ impl Accessible {
         &self,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<Vec<u32>> {
+        // A second state request to the entry cannot overtake the toolkit's
+        // pending X work or the signals sent while handling the first request.
+        let _entry = if self.node.path == ENTRY {
+            Some(self.effects.keyboard_main_loop.lock().await)
+        } else {
+            None
+        };
         if self.node.path == ENTRY {
             self.effects.finish_keyboard_pending_work().await;
         }

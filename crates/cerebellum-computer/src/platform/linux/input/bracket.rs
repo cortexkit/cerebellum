@@ -26,7 +26,7 @@ use crate::platform::{
     HeldStateDisposition, IdleReading, ProcessGrant,
 };
 
-use super::super::ClassifiedFocus;
+use super::super::{actions::FocusProofError, ClassifiedFocus};
 use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON, UNAVAILABLE};
 
 mod estimate;
@@ -39,6 +39,11 @@ const RESTORE_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(2);
 const GRAB_LIMIT: Duration = Duration::from_millis(75);
 const SUBSCRIBE_LIMIT: Duration = Duration::from_millis(50);
+// On GNOME/Xorg healthy GetState replies took well under a few ms and
+// healthy grabs about 5 ms total. Leave room for both GetState and GetRole
+// without holding the server for the 75 ms cap when the app is waiting on X.
+const APP_REPLY_LIMIT: Duration = Duration::from_millis(8);
+const APP_BUSY_RETRIES: usize = 2;
 
 pub type EpochCheck = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
@@ -285,134 +290,173 @@ fn run_posts(
                 Instant::now()
             };
             let x = &target.seat.connection;
-            let grab = {
-                let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
-                check()?;
-                if index != 0 {
-                    // The initial snapshot already talked to the toolkit.
-                    // Later units need a separate round trip after each key.
-                    let ready_by = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
-                    let ready = classified.await_app_reply(ready_by);
-                    check()?;
-                    ready?;
-                }
-                target.check()?;
-                target.require_active()?;
-                target.seat.require_unchanged_focus(history)?;
-                check()?;
-                x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
-            };
-            #[cfg(feature = "desk-probe")]
-            let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
-            let unit_result = (|| {
-                let end = Instant::now() + GRAB_LIMIT;
-                let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
-                {
-                    let _unit = x11::bracket_scope(grab_deadline);
+            let mut attempt = |retry: bool| -> Result<(), FocusProofError> {
+                let check_before_grab = || {
+                    check().map_err(|reason| match reason {
+                        "fronting_bound_exceeded" if retry => focus::UNREADABLE,
+                        _ => reason,
+                    })
+                };
+                let grab = {
+                    let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
+                    check_before_grab()?;
+                    if index != 0 || retry {
+                        // The initial snapshot already talked to the toolkit.
+                        // Later units need a separate round trip after each key.
+                        let ready_by = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                        let ready = classified.await_app_reply(ready_by);
+                        check_before_grab()?;
+                        ready?;
+                    }
+                    target.check()?;
                     target.require_active()?;
                     target.seat.require_unchanged_focus(history)?;
-                    desk_step!(
-                        "keyboard",
-                        "under-grab receiving X client proof",
-                        focus::require_client(target)
-                    )?;
-                    if events.is_none() {
-                        let verified = classified.verify_under_grab(grab_deadline);
-                        check()?;
-                        verified?;
-                    }
-                    window.require_unchanged(target)?;
-                }
-                for &step in unit {
-                    let down = step.down();
-                    let code = step.code();
-                    if down {
+                    check_before_grab()?;
+                    x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
+                };
+                #[cfg(feature = "desk-probe")]
+                let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
+                let unit_result = (|| {
+                    let end = Instant::now() + GRAB_LIMIT;
+                    let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
+                    {
                         let _unit = x11::bracket_scope(grab_deadline);
-                        check()?;
-                        if Instant::now() >= grab_deadline {
-                            return Err(focus::UNREADABLE);
-                        }
-                        target.check()?;
-                        typing
-                            .plan
-                            .check(target.seat, step, report.posts_returned != 0)?;
+                        target.require_active()?;
                         target.seat.require_unchanged_focus(history)?;
-                        if let Some(events) = &mut events {
-                            // Fence again before each down in a chord. Ups only
-                            // release already-held keys on the retained wire.
-                            classified.verify_focus_history(events, grab_deadline)?;
+                        desk_step!(
+                            "keyboard",
+                            "under-grab receiving X client proof",
+                            focus::require_client(target)
+                        )?;
+                        if events.is_none() {
+                            let verified = classified.verify_under_grab(grab_deadline);
+                            check()?;
+                            verified?;
                         }
-                        check()?;
-                        if Instant::now() >= grab_deadline {
+                        window.require_unchanged(target)?;
+                    }
+                    for (step_index, &step) in unit.iter().enumerate() {
+                        let down = step.down();
+                        let code = step.code();
+                        if down {
+                            let _unit = x11::bracket_scope(grab_deadline);
+                            check()?;
+                            if Instant::now() >= grab_deadline {
+                                return Err(focus::UNREADABLE.into());
+                            }
+                            target.check()?;
+                            typing
+                                .plan
+                                .check(target.seat, step, report.posts_returned != 0)?;
+                            target.seat.require_unchanged_focus(history)?;
+                            if let Some(events) = &mut events {
+                                // Fence again before each down in a chord. Ups only
+                                // release already-held keys on the retained wire.
+                                // Only the first down can retry without replaying
+                                // any key. Later chord downs still fail closed.
+                                let reply_deadline =
+                                    (step_index == 0).then(|| Instant::now() + APP_REPLY_LIMIT);
+                                classified.verify_focus_history(
+                                    events,
+                                    grab_deadline,
+                                    reply_deadline,
+                                )?;
+                            }
+                            check()?;
+                            if Instant::now() >= grab_deadline {
+                                return Err(focus::UNREADABLE.into());
+                            }
+                            if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
+                                return Err("fronting_bound_exceeded".into());
+                            }
+                            report.generation_verifications += 1;
+                            held.keys.push(code);
+                        } else {
+                            require_held(&held.keys, code)?;
+                        }
+                        if held.deadline.is_some_and(|end| Instant::now() >= end) {
+                            // Cleanup can still attempt the up, but cannot confirm it.
+                            return Err("fronting_bound_exceeded".into());
+                        }
+                        // The grab may outlive the 75 ms pre-down bound only to
+                        // finish an admitted unit, within the held-input deadline.
+                        // A paired up stays on the retained wire; its recipient
+                        // is not proved to be the same as the down's.
+                        let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
+                        let observed =
+                            typing
+                                .plan
+                                .post(target.seat, step, &mut pivot)
+                                .map_err(|_| {
+                                    uncertain_post = true;
+                                    UNAVAILABLE
+                                })?;
+                        report.posts_returned += 1;
+                        if !down {
+                            #[cfg(feature = "desk-probe")]
+                            let _all_up = cerebellum_linux::desk_trace::phase(
+                                "keyboard",
+                                "query all-device key release confirmation",
+                            );
+                            if !target.seat.keys_confirmed_up(&[code]) {
+                                return Err("held_input_unconfirmed".into());
+                            }
+                            held.keys.retain(|&held| held != code);
+                        }
+                        if held.keys.is_empty() {
+                            if let Some(gate) = cutoff {
+                                gate.all_released();
+                            }
+                        }
+                        observed?;
+                        #[cfg(feature = "desk-probe")]
+                        let _sample = cerebellum_linux::desk_trace::phase(
+                            "keyboard",
+                            "check seat sample after confirmed post",
+                        );
+                        typing.plan.sample().unchanged(target.seat.sample()?)?;
+                        if !down {
+                            check()?;
+                        }
+                    }
+                    let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
+                    x.check().map_err(|_| UNAVAILABLE)?;
+                    Ok(())
+                })();
+                if unit_result.is_err() && !held.keys.is_empty() {
+                    cleaned = Some(held.release());
+                }
+                debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
+                // A read timeout can leave the observer wire usable. Check the
+                // ungrab outside the expired unit scope before giving up the wire.
+                grab.finish().map_err(|_| UNAVAILABLE)?;
+                #[cfg(feature = "desk-probe")]
+                drop(hold);
+                unit_result
+            };
+            for retries in 0..=APP_BUSY_RETRIES {
+                match attempt(retries != 0) {
+                    Ok(()) => break,
+                    Err(FocusProofError::Refused(reason)) => return Err(reason),
+                    Err(FocusProofError::AppBusy) => {
+                        if stopped() {
+                            return Err("cancelled");
+                        }
+                        if retries == APP_BUSY_RETRIES || stop() {
                             return Err(focus::UNREADABLE);
                         }
-                        if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
-                            return Err("fronting_bound_exceeded");
-                        }
-                        report.generation_verifications += 1;
-                        held.keys.push(code);
-                    } else {
-                        require_held(&held.keys, code)?;
-                    }
-                    if held.deadline.is_some_and(|end| Instant::now() >= end) {
-                        // Cleanup can still attempt the up, but cannot confirm it.
-                        return Err("fronting_bound_exceeded");
-                    }
-                    // The grab may outlive the 75 ms pre-down bound only to
-                    // finish an admitted unit, within the held-input deadline.
-                    // A paired up stays on the retained wire; its recipient
-                    // is not proved to be the same as the down's.
-                    let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
-                    let observed =
-                        typing
-                            .plan
-                            .post(target.seat, step, &mut pivot)
-                            .map_err(|_| {
-                                uncertain_post = true;
-                                UNAVAILABLE
-                            })?;
-                    report.posts_returned += 1;
-                    if !down {
+                        // Ungrab is already confirmed. The next pre-grab
+                        // round trip lets the toolkit finish its X work;
+                        // the same ordered history keeps any focus events.
                         #[cfg(feature = "desk-probe")]
-                        let _all_up = cerebellum_linux::desk_trace::phase(
+                        cerebellum_linux::desk_trace::note(
                             "keyboard",
-                            "query all-device key release confirmation",
+                            "app busy under X11 grab; retrying typing unit",
+                            format_args!("index={index}; retry={}", retries + 1),
                         );
-                        if !target.seat.keys_confirmed_up(&[code]) {
-                            return Err("held_input_unconfirmed");
-                        }
-                        held.keys.retain(|&held| held != code);
-                    }
-                    if held.keys.is_empty() {
-                        if let Some(gate) = cutoff {
-                            gate.all_released();
-                        }
-                    }
-                    observed?;
-                    #[cfg(feature = "desk-probe")]
-                    let _sample = cerebellum_linux::desk_trace::phase(
-                        "keyboard",
-                        "check seat sample after confirmed post",
-                    );
-                    typing.plan.sample().unchanged(target.seat.sample()?)?;
-                    if !down {
-                        check()?;
                     }
                 }
-                let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
-                x.check().map_err(|_| UNAVAILABLE)?;
-                Ok(())
-            })();
-            if unit_result.is_err() && !held.keys.is_empty() {
-                cleaned = Some(held.release());
             }
-            debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
-            // A read timeout can leave the observer wire usable. Check the
-            // ungrab outside the expired unit scope before giving up the wire.
-            grab.finish().map_err(|_| UNAVAILABLE)?;
-            #[cfg(feature = "desk-probe")]
-            drop(hold);
-            unit_result?;
             if cutoff.is_some() {
                 let work_ended = Instant::now();
                 #[cfg(feature = "desk-probe")]

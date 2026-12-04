@@ -53,6 +53,17 @@ pub struct ClassifiedFocus<'a> {
     window_ancestor: Option<Object>,
 }
 
+pub(super) enum FocusProofError {
+    AppBusy,
+    Refused(&'static str),
+}
+
+impl From<&'static str> for FocusProofError {
+    fn from(reason: &'static str) -> Self {
+        Self::Refused(reason)
+    }
+}
+
 impl ClassifiedFocus<'_> {
     pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
         // A toolkit can block on X while processing the preceding key. Let
@@ -115,22 +126,29 @@ impl ClassifiedFocus<'_> {
         &self,
         history: &mut atspi::FocusHistory,
         deadline: Instant,
-    ) -> Result<(), &'static str> {
+        reply_deadline: Option<Instant>,
+    ) -> Result<(), FocusProofError> {
         let reading = desk_step!(
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
-            atspi::bounded(deadline, history.read(&self.object))
+            atspi::bounded(deadline, async {
+                Ok(history.read(&self.object, reply_deadline).await)
+            })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
+        let reading = match reading {
+            Err(atspi::Error::Timeout) => return Err(FocusProofError::AppBusy),
+            result => result.map_err(|_| FOCUS_UNREADABLE)?,
+        };
         if reading.event_seen {
-            Err(input::FOCUS)
+            Err(input::FOCUS.into())
         } else if reading.role == tree::PASSWORD_ROLE {
-            Err("secure_field_focused")
+            Err("secure_field_focused".into())
         } else if Instant::now() >= deadline
             || reading.role != self.role.0
             || !tree::focused_and_live(&reading.state)
         {
-            Err(FOCUS_UNREADABLE)
+            Err(FOCUS_UNREADABLE.into())
         } else {
             Ok(())
         }

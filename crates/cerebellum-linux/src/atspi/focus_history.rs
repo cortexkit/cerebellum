@@ -69,11 +69,11 @@ impl FocusHistory {
             history.focus_rule.to_string(),
         ] {
             history
-                .call::<_, ()>(DBUS, DAEMON_PATH, DBUS, "AddMatch", &(rule,))
+                .call::<_, ()>(DBUS, DAEMON_PATH, DBUS, "AddMatch", &(rule,), None)
                 .await?;
         }
         let owner: String = history
-            .call(DBUS, DAEMON_PATH, DBUS, "GetNameOwner", &(REGISTRY,))
+            .call(DBUS, DAEMON_PATH, DBUS, "GetNameOwner", &(REGISTRY,), None)
             .await?;
         if !is_unique_name(&owner) {
             return Err(Error::Unreadable);
@@ -88,6 +88,7 @@ impl FocusHistory {
                 REGISTRY,
                 "RegisterEvent",
                 &(FOCUS_EVENT, Vec::<String>::new(), root.peer.as_str()),
+                None,
             )
             .await?;
         Ok(history)
@@ -96,24 +97,30 @@ impl FocusHistory {
     /// Discard events ordered before the app's reply, before classifying it.
     pub async fn begin_classification(&mut self) -> Result<(), Error> {
         let root = self.root.clone();
-        let _: Vec<u32> = self.object(&root, "GetState").await?;
+        let _: Vec<u32> = self.object(&root, "GetState", None).await?;
         self.events = false;
         Ok(())
     }
 
-    pub async fn read(&mut self, field: &Object) -> Result<FocusReading, Error> {
+    /// Read on the ordered queue. A reply deadline abandons only the wait,
+    /// not a partially sent request; the caller must bound the entire read.
+    pub async fn read(
+        &mut self,
+        field: &Object,
+        reply_deadline: Option<Instant>,
+    ) -> Result<FocusReading, Error> {
         if field.peer != self.root.peer {
             return Err(Error::Unreadable);
         }
         let state = desk_step!(
             "keyboard",
             "under-grab Accessible.GetState (ordered focus history)",
-            self.object(field, "GetState").await
+            self.object(field, "GetState", reply_deadline).await
         )?;
         let role = desk_step!(
             "keyboard",
             "under-grab Accessible.GetRole (ordered focus history)",
-            self.object(field, "GetRole").await
+            self.object(field, "GetRole", reply_deadline).await
         )?;
         Ok(FocusReading {
             event_seen: self.events,
@@ -122,12 +129,24 @@ impl FocusHistory {
         })
     }
 
-    async fn object<R>(&mut self, object: &Object, method: &str) -> Result<R, Error>
+    async fn object<R>(
+        &mut self,
+        object: &Object,
+        method: &str,
+        reply_deadline: Option<Instant>,
+    ) -> Result<R, Error>
     where
         R: for<'d> zbus::wire::DynamicDeserialize<'d>,
     {
-        self.call(&object.peer, &object.path, ACCESSIBLE, method, &())
-            .await
+        self.call(
+            &object.peer,
+            &object.path,
+            ACCESSIBLE,
+            method,
+            &(),
+            reply_deadline,
+        )
+        .await
     }
 
     async fn call<B, R>(
@@ -137,12 +156,16 @@ impl FocusHistory {
         interface: &str,
         member: &str,
         body: &B,
+        reply_deadline: Option<Instant>,
     ) -> Result<R, Error>
     where
         B: Serialize + DynamicType,
         R: for<'d> zbus::wire::DynamicDeserialize<'d>,
     {
         call_destination(destination)?;
+        if reply_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::Timeout);
+        }
         let request = Message::method_call(path, member)
             .destination(destination)
             .interface(interface)
@@ -154,9 +177,14 @@ impl FocusHistory {
         // zbus backpressures this unfiltered queue rather than dropping its
         // messages. Refuse a flooded queue instead of deciding from a prefix.
         for _ in 0..MAX_MESSAGES_PER_REPLY {
-            let message = poll_fn(|cx| Pin::new(&mut self.stream).poll_next(cx))
-                .await
-                .ok_or(Error::Unreadable)??;
+            let next = poll_fn(|cx| Pin::new(&mut self.stream).poll_next(cx));
+            let message = match reply_deadline {
+                Some(end) => tokio::time::timeout_at(end.into(), next)
+                    .await
+                    .map_err(|_| Error::Timeout)?,
+                None => next.await,
+            }
+            .ok_or(Error::Unreadable)??;
             let header = message.header();
             let sender = header.sender().map(|name| name.as_str());
             if sender == Some(DBUS) && self.registry_rule.matches(&message)? {
@@ -166,10 +194,15 @@ impl FocusHistory {
             if self.focus_rule.matches(&message)? {
                 self.events = true;
             }
+            // An abandoned request may still reply on this queue. Only the
+            // current serial and its original destination can answer it.
             if header.reply_serial() == Some(serial) {
                 reply_sender(destination, sender)?;
                 if message.message_type() != Type::MethodReturn || self.connection.is_closed() {
                     return Err(Error::Unreadable);
+                }
+                if reply_deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(Error::Timeout);
                 }
                 return Ok(message.body().deserialize()?);
             }
@@ -184,10 +217,81 @@ impl From<zbus::Error> for Error {
     }
 }
 
-#[cfg(all(test, feature = "atspi-test-support"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn ordered_focus_history_discards_an_abandoned_reply_during_retry() {
+        let (connection, mut fixture) = reply_fixture::ReplyFixture::new().await;
+        let field = Object {
+            peer: ":1.42".into(),
+            path: "/fixture/entry".into(),
+        };
+        let mut history = FocusHistory {
+            stream: MessageStream::from(&connection),
+            connection,
+            focus_rule: OwnedMatchRule::from(
+                MatchRule::builder().member("StateChanged").build().unwrap(),
+            ),
+            registry_rule: OwnedMatchRule::from(
+                MatchRule::builder()
+                    .member("NameOwnerChanged")
+                    .build()
+                    .unwrap(),
+            ),
+            root: field.clone(),
+            events: false,
+        };
+        let (timed_out, abandoned) = tokio::join!(
+            history.read(
+                &field,
+                Some(Instant::now() + std::time::Duration::from_millis(8))
+            ),
+            fixture.request(&field.peer, "GetState"),
+        );
+        assert!(matches!(timed_out, Err(Error::Timeout)));
+
+        for sender in [":1.42", ":1.43"] {
+            let answer = async {
+                let retry = fixture.request(&field.peer, "GetState").await;
+                // The old reply is from the right app but has the wrong
+                // serial. It also has a different state from the fresh reply.
+                fixture.reply(
+                    Message::method_return(&abandoned.header())
+                        .sender(field.peer.as_str())
+                        .build(&vec![0_u32, 0])
+                        .unwrap(),
+                );
+                fixture.reply(
+                    Message::method_return(&retry.header())
+                        .sender(sender)
+                        .build(&vec![1_u32 << STATE_FOCUSED, 0])
+                        .unwrap(),
+                );
+                if sender == field.peer {
+                    let role = fixture.request(&field.peer, "GetRole").await;
+                    fixture.reply(
+                        Message::method_return(&role.header())
+                            .sender(sender)
+                            .build(&61_u32)
+                            .unwrap(),
+                    );
+                }
+            };
+            let (reading, ()) = tokio::join!(history.read(&field, None), answer);
+            if sender == field.peer {
+                let reading = reading.unwrap();
+                assert_eq!(reading.state, [1 << STATE_FOCUSED, 0]);
+                assert_eq!(reading.role, 61);
+            } else {
+                assert!(matches!(reading, Err(Error::Unreadable)));
+                fixture.assert_no_request();
+            }
+        }
+    }
+
+    #[cfg(feature = "atspi-test-support")]
     #[tokio::test]
     async fn a_disconnected_focus_history_cannot_report_unchanged_focus() {
         let bus = fixture::TestAtspiBus::start().await;
@@ -203,9 +307,12 @@ mod tests {
         };
         let mut history = FocusHistory::subscribe(&bus.selected, &root).await.unwrap();
         history.begin_classification().await.unwrap();
-        assert!(!history.read(&field).await.unwrap().event_seen);
+        assert!(!history.read(&field, None).await.unwrap().event_seen);
         history.connection.clone().close().await.unwrap();
-        assert!(matches!(history.read(&field).await, Err(Error::Unreadable)));
+        assert!(matches!(
+            history.read(&field, None).await,
+            Err(Error::Unreadable)
+        ));
         let bus = Bus::connect(&bus.selected).await.unwrap();
         assert_eq!(
             bus.state(&field).await.unwrap()[0] & (1 << STATE_FOCUSED),

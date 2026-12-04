@@ -980,6 +980,144 @@ async fn native_x11_app_finishes_x_work_between_typing_grabs() {
     assert_keyboard_restore(&rig, &stack, &reply);
 }
 
+struct BusyApp {
+    x: x11::Connection,
+    effects: Arc<cerebellum_linux::atspi::fixture::Effects>,
+    grabs: std::sync::atomic::AtomicUsize,
+    last_busy_ungrab: std::sync::OnceLock<std::time::Instant>,
+    focus_event_after_work: bool,
+}
+
+impl BusyApp {
+    fn stall_on_grabs(self: Arc<Self>, seat: Arc<Seat>, count: usize) {
+        use cerebellum_linux::x11::fixture::keyboard::{
+            after_next_server_grab, after_next_server_ungrab,
+        };
+
+        let next_seat = seat.clone();
+        after_next_server_grab(&seat.connection, move || {
+            self.grabs.fetch_add(1, AtomicOrdering::SeqCst);
+            let app = self.clone();
+            let pending = self
+                .effects
+                .keyboard_pending_work
+                .lock()
+                .unwrap()
+                .replace(Box::new(move || {
+                    // This app-side round trip cannot finish until the observer
+                    // ungrabs X. The state request does not reply until it returns.
+                    let _io = x11::operation_scope();
+                    app.x.check().unwrap();
+                    if app.focus_event_after_work {
+                        app.effects
+                            .keyboard_focus_events_on_next_state
+                            .store(true, AtomicOrdering::SeqCst);
+                    }
+                }));
+            assert!(pending.is_none(), "the prior app work was not serviced");
+            if count > 1 {
+                self.stall_on_grabs(next_seat, count - 1);
+            } else {
+                after_next_server_ungrab(&next_seat.connection, move || {
+                    self.last_busy_ungrab
+                        .set(std::time::Instant::now())
+                        .unwrap();
+                });
+            }
+        });
+    }
+}
+
+async fn type_with_busy_app(
+    count: usize,
+    focus_event: bool,
+) -> (KeyboardRig, Vec<u32>, Value, Duration) {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let app = Arc::new(BusyApp {
+        x: rig.listener.reopen_proven().unwrap(),
+        effects: rig.app.effects.clone(),
+        grabs: 0.into(),
+        last_busy_ungrab: Default::default(),
+        focus_event_after_work: focus_event,
+    });
+    let front = Arc::new(std::sync::OnceLock::new());
+    let front_requested = front.clone();
+    rig.desk.on_next_target_front(move || {
+        front_requested.set(std::time::Instant::now()).unwrap();
+    });
+    let busy = app.clone();
+    let busy_seat = seat.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            // Readiness before typing 'b' succeeds. Start the app's X work
+            // after that reply, as the observer takes the next grab.
+            busy.stall_on_grabs(busy_seat, count);
+        },
+    );
+    let reply = rig.type_text("ab").await;
+    assert_eq!(app.grabs.load(AtomicOrdering::SeqCst), count, "{reply}");
+    // Measure from the WM's front request to the last busy ungrab, excluding
+    // preflight and the wire reply.
+    let elapsed = app
+        .last_busy_ungrab
+        .get()
+        .unwrap()
+        .duration_since(*front.get().unwrap());
+    // Both the app and observer wires are still usable and the server is free.
+    app.x.check().unwrap();
+    seat.connection.check().unwrap();
+    (rig, stack, reply, elapsed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_typing_retries_when_app_is_doing_x_work() {
+    let (rig, stack, reply, _) = type_with_busy_app(1, false).await;
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let a = rig.code(b'a'.into());
+    let b = rig.code(b'b'.into());
+    let keys = [(a, true), (a, false), (b, true), (b, false)];
+    assert_eq!(
+        rig.desk.key_events(),
+        keys.map(|(code, down)| (rig.desk.target, code, down, 0))
+    );
+    assert_eq!(
+        rig.xtest_keys(),
+        keys.map(|(code, down)| (u32::from(code), down))
+    );
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_typing_refuses_after_two_busy_retries() {
+    let (rig, stack, reply, elapsed) = type_with_busy_app(3, false).await;
+    assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
+    assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+    assert!(elapsed < Duration::from_millis(150), "{elapsed:?}: {reply}");
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_typing_refuses_focus_change_during_retry_gap() {
+    let (rig, stack, reply, _) = type_with_busy_app(1, true).await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(
+        rig.app
+            .effects
+            .keyboard_focus_events_sent
+            .load(AtomicOrdering::SeqCst),
+        2
+    );
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {

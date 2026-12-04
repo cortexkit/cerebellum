@@ -1207,6 +1207,9 @@ mod linux {
                 }
                 command.env("GTK_A11Y", "atspi").env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
                 if program == "kate" {
+                    // Kate otherwise forks before opening its window, leaving
+                    // the child we launched unable to prove window ownership.
+                    command.arg("--block");
                     // This sweep proves window ownership on X11. Do not let an
                     // inherited Qt setting put the scratch window on Wayland.
                     command.env("QT_QPA_PLATFORM", "xcb");
@@ -1222,6 +1225,13 @@ mod linux {
                 if app.generation != target.generation {
                     return Err("the scratch editor changed process generation".into());
                 }
+                let probe = Probe::new();
+                let mismatch = probe.calls.require_linux_target(target.xid, target.generation)?;
+                let refreshed = refresh_target_read(run, &probe, &app.subject, toolkit).await;
+                run.trace_details()?;
+                refreshed?;
+                // Finish starting the editor and warming its accessibility
+                // tree before choosing the previous window for the sweep.
                 let previous_title = format!("Cerebellum previous {}", target.generation.pid);
                 let previous = OwnedWindow::start(
                     &x,
@@ -1230,11 +1240,6 @@ mod linux {
                     TIMEOUT,
                 ).await?;
                 previous.activate(&x).await?;
-                let probe = Probe::new();
-                let mismatch = probe.calls.require_linux_target(target.xid, target.generation)?;
-                let refreshed = refresh_target_read(run, &probe, &app.subject, toolkit).await;
-                run.trace_details()?;
-                refreshed?;
                 for attempt in 1..=count {
                     for (length, stats) in &mut sweep {
                         idle().await;
