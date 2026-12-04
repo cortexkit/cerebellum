@@ -192,7 +192,14 @@ struct Probe {
 
 impl Probe {
     fn new() -> Result<Self> {
-        Ok(Self::with_calls(DeskProbeCalls::windows()?))
+        // Unit tests never assemble the live Windows plane. Test builds carry
+        // none of the CEREBELLUM_WINDOWS_*_REVIEW_REVISION build bindings, so
+        // the default `DeskProbeCalls` refuses every row without acting.
+        #[cfg(test)]
+        let calls = DeskProbeCalls::default();
+        #[cfg(not(test))]
+        let calls = DeskProbeCalls::windows()?;
+        Ok(Self::with_calls(calls))
     }
 
     fn with_calls(calls: DeskProbeCalls) -> Self {
@@ -250,9 +257,10 @@ impl Probe {
             None,
         );
         let began = Instant::now();
-        // The unoptimized serve futures are large. Box them before the trace
-        // scope and checklist futures can move their storage through the
-        // Windows main thread's 1 MiB stack.
+        // An unoptimized build gives every awaited future its own stack slot
+        // in each enclosing poll frame, so an unboxed serve future would be
+        // copied into this call, every row function and the runtime's
+        // block_on frames. Boxing keeps only a pointer in those frames.
         let reply = run
             .trace
             .scope(name, async {
@@ -286,6 +294,36 @@ impl Probe {
     }
 }
 
+/// Stack for the thread that runs the checklist, instead of the 1 MiB that
+/// Windows gives the main thread. Production serves each route on a Tokio
+/// worker thread, which has 2 MiB by default. The checklist polls that same
+/// route beneath its own row and trace futures, measured at about 125 KiB of
+/// poll frames in this unoptimized build, so it gets twice the worker stack.
+const CHECK_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Poll `rows::check` through a multi-threaded runtime on a thread of its own
+/// with the given stack.
+fn run_check(run: &mut Run, stack_bytes: usize) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let check = std::thread::Builder::new()
+            .name("windows-desk-check".into())
+            .stack_size(stack_bytes)
+            .spawn_scoped(scope, || -> std::result::Result<(), String> {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .block_on(rows::check(run))
+                    .map_err(|error| error.to_string())
+            })?;
+        check
+            .join()
+            .map_err(|_| "the checklist thread panicked")??;
+        Ok(())
+    })
+}
+
 pub(super) fn main() -> i32 {
     if env::var("CK_DESK_PROBE_APPROVED").as_deref() != Ok("1") {
         return 2;
@@ -309,10 +347,7 @@ pub(super) fn main() -> i32 {
                 return Err("wrong review binding for this checklist".into());
             }
         }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(rows::check(&mut run))
+        run_check(&mut run, CHECK_STACK_BYTES)
     })();
     if let Err(error) = result.and_then(|()| run.trace_lines().map_err(Into::into)) {
         let _ = run.trace_lines();
@@ -326,36 +361,26 @@ pub(super) fn main() -> i32 {
 mod tests {
     use super::*;
 
+    /// Stack budget for the checklist's own row, trace and route layers above
+    /// the computer call, leaving the rest of `CHECK_STACK_BYTES` for the call.
+    /// The layers measured about 125 KiB in an unoptimized ARM64 build, and
+    /// about 936 KiB before the serve futures were boxed.
+    const PROBE_LAYERS_STACK_BYTES: usize = 512 * 1024;
+
+    /// Run the probe's own caller, `run_check`, within the layers' budget.
+    /// Test builds carry no Windows review bindings, so the default plane
+    /// that `Probe::new` uses under test refuses each row before the computer
+    /// call, and `rows::check` stops after the launch rows, so no application
+    /// starts. An oversized poll frame aborts the whole test binary with a
+    /// stack overflow rather than failing this test alone.
     #[test]
-    fn windows_desk_list_apps_fits_the_main_thread_stack() {
-        std::thread::Builder::new()
-            .name("windows-desk-main-stack".into())
-            .stack_size(1024 * 1024)
-            .spawn(|| {
-                // Exercise the same traced call as the probe on a Windows main
-                // thread's stack budget without running the live checklist.
-                let mut run = Run {
-                    trace: Default::default(),
-                    scratch: PathBuf::new(),
-                    log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
-                    failures: 0,
-                };
-                let probe = Probe::with_calls(DeskProbeCalls::default());
-                tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(probe.call(
-                        &mut run,
-                        "L discovery",
-                        "computer.list_apps",
-                        json!({"text_filter":"Character Map"}),
-                        false,
-                    ))
-                    .expect("the traced route returned a reply");
-            })
-            .unwrap()
-            .join()
-            .expect("the probe caller completed on a 1 MiB stack");
+    fn windows_desk_check_layers_fit_their_stack_budget() {
+        let mut run = Run {
+            trace: Default::default(),
+            scratch: PathBuf::new(),
+            log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
+            failures: 0,
+        };
+        run_check(&mut run, PROBE_LAYERS_STACK_BYTES).expect("the launch rows ran to their end");
     }
 }

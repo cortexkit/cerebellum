@@ -16,6 +16,11 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
     let probe = run.trace.observe("configure", Probe::new)?;
     run.trace_lines()?;
     launch(run, &probe).await?;
+    if cfg!(test) {
+        // The stack-budget test ends here: the rows below start real
+        // applications on the desktop.
+        return Ok(());
+    }
     for (app, program, args) in [
         (
             "Character Map",

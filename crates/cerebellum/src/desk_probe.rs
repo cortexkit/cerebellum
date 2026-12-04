@@ -308,7 +308,11 @@ impl DeskProbeCalls {
         let terminal = Arc::new(TerminalArbiter::new(request.clone()));
         let registration = self.planes.cancellations.register((1, 1, correlation));
         *registration.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
-        let work = call(registration.handle.clone());
+        // Boxed so the route and every caller's poll frame hold a pointer
+        // rather than the whole computer call: unoptimized builds give every
+        // awaited future its own stack slot, and the desk checklists poll
+        // this route beneath their own row and trace futures.
+        let work = Box::pin(call(registration.handle.clone()));
         let (proxy, outgoing) = mpsc::channel(1);
         let (writer, mut replies) = mpsc::channel(1);
         let now = tokio::time::Instant::now();
