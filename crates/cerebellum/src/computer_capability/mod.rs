@@ -140,6 +140,8 @@ mod web_replace;
 mod windows_app_state_tests;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
+#[cfg(windows)]
+mod windows_source;
 #[doc(hidden)]
 pub use operator_apps::development_build_snapshot;
 pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
