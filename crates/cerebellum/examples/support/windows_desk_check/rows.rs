@@ -11,6 +11,8 @@ use std::{
 
 const CLASSIC: &str = "Character Map";
 const FIXTURE: &str = "Win32 fixture";
+const EDGE_FOCUS_MARKER: &str = "CK DESK EDGE VIRTUAL";
+const EDGE_FOCUS_BOUND: Duration = Duration::from_secs(2);
 
 pub(super) async fn check(run: &mut Run) -> Result<()> {
     let probe = run.trace.observe("configure", Probe::new)?;
@@ -295,6 +297,11 @@ async fn app_state(
         )?;
         return Ok(());
     };
+    let before_focus = if app == "Edge" {
+        wait_for_edge_focus(&grant, window.number).await
+    } else {
+        None
+    };
     let foreground = foreground_window_number();
     let reply = probe
         .call(
@@ -305,16 +312,24 @@ async fn app_state(
             false,
         )
         .await?;
-    let read = text(&reply);
     let unchanged = foreground == foreground_window_number();
-    let focus = (app == "Edge")
-        .then(|| edge_focus(&grant, window.number))
-        .flatten();
-    let virtual_focus = app != "Edge"
-        || (focus == Some((true, None))
-            && element_id(&reply, "CK DESK EDGE VIRTUAL")
-                .is_some_and(|id| reply["focused_element_id"] == id));
-    run.row("S", app, reply["outcome"] == "completed" && read.contains("AXWindow") && virtual_focus && unchanged, format_args!("exact_owned_hwnd={} pid={} window_rendered={} virtual_focus_marker_selected={virtual_focus} independent_uia_focus_(marker,native_hwnd)={focus:?} focused_id={}", window.number, grant.pid, read.contains("AXWindow"), reply["focused_element_id"]))?;
+    let (passed, detail) = app_state_readback(
+        &reply,
+        unchanged,
+        (app == "Edge").then_some(|| {
+            let after_focus = edge_focus(&grant, window.number, Instant::now() + EDGE_FOCUS_BOUND);
+            (before_focus, after_focus)
+        }),
+    );
+    run.row(
+        "S",
+        app,
+        passed,
+        format_args!(
+            "exact_owned_hwnd={} pid={} {detail}",
+            window.number, grant.pid
+        ),
+    )?;
     if child
         .windows()?
         .iter()
@@ -326,29 +341,74 @@ async fn app_state(
     Ok(())
 }
 
-fn edge_focus(grant: &ProcessGrant, hwnd: u32) -> Option<(bool, Option<u32>)> {
+type FocusWitness = Option<(bool, Option<u32>)>;
+
+fn app_state_readback(
+    reply: &Value,
+    unchanged: bool,
+    edge_focus: Option<impl FnOnce() -> (FocusWitness, FocusWitness)>,
+) -> (bool, String) {
+    let outcome = reply["outcome"].as_str().unwrap_or("unreported");
+    if outcome != "completed" {
+        let reason = reply["detail"]["reason"].as_str().unwrap_or("unreported");
+        return (
+            false,
+            format!("read_state refused: outcome={outcome} reason={reason}"),
+        );
+    }
+    let has_window = text(reply).contains("AXWindow");
+    let focus = edge_focus.map(|read_focus| read_focus());
+    let virtual_focus = focus.map(|(before, after)| {
+        before == Some((true, None))
+            && after == before
+            && element_id(reply, EDGE_FOCUS_MARKER)
+                .is_some_and(|id| reply["focused_element_id"] == id)
+    });
+    (
+        has_window && virtual_focus.unwrap_or(true) && unchanged,
+        format!("ax_window_in_state_text={has_window} foreground_unchanged={unchanged} virtual_focus_marker_selected={virtual_focus:?} independent_uia_focus_(marker,native_hwnd)_before_after={focus:?} focused_id={}", reply["focused_element_id"]),
+    )
+}
+
+async fn wait_for_edge_focus(grant: &ProcessGrant, hwnd: u32) -> FocusWitness {
+    // Wait for the owned Edge window to have focus on the scratch page's
+    // autofocus textarea. Observe readiness without activating the window.
+    let deadline = Instant::now() + EDGE_FOCUS_BOUND;
+    loop {
+        let witness = edge_focus(grant, hwnd, deadline);
+        if witness == Some((true, None)) || Instant::now() >= deadline {
+            return witness;
+        }
+        tokio::time::sleep_until(
+            (Instant::now() + Duration::from_millis(40))
+                .min(deadline)
+                .into(),
+        )
+        .await;
+    }
+}
+
+fn edge_focus(grant: &ProcessGrant, hwnd: u32, deadline: Instant) -> FocusWitness {
+    if Instant::now() >= deadline || foreground_window_number() != Some(hwnd) {
+        return None;
+    }
     let generation = grant.process_generation_evidence.parse().ok()?;
     let pid = grant.pid;
-    cerebellum_windows::with_scoped_uia(
-        pid,
-        generation,
-        Instant::now() + Duration::from_secs(2),
-        move |uia| {
-            if foreground_window_number() != Some(hwnd) {
-                return Ok::<_, cerebellum_windows::AccessibilityReadFailure>(None);
-            }
-            let Some(focus) = uia.focused()? else {
-                return Ok(None);
-            };
-            if uia.pid(&focus)? != pid || foreground_window_number() != Some(hwnd) {
-                return Ok(None);
-            }
-            Ok(Some((
-                uia.name(&focus)? == "CK DESK EDGE VIRTUAL",
-                uia.native_window(&focus)?,
-            )))
-        },
-    )
+    cerebellum_windows::with_scoped_uia(pid, generation, deadline, move |uia| {
+        if foreground_window_number() != Some(hwnd) {
+            return Ok::<_, cerebellum_windows::AccessibilityReadFailure>(None);
+        }
+        let Some(focus) = uia.focused()? else {
+            return Ok(None);
+        };
+        if uia.pid(&focus)? != pid || foreground_window_number() != Some(hwnd) {
+            return Ok(None);
+        }
+        Ok(Some((
+            uia.name(&focus)? == EDGE_FOCUS_MARKER,
+            uia.native_window(&focus)?,
+        )))
+    })
     .ok()
     .flatten()
 }
@@ -367,7 +427,9 @@ async fn edge(run: &mut Run, probe: &Probe) -> Result<()> {
     let page = run.scratch.join("edge-fixture.html");
     fs::write(
         &page,
-        r#"<!doctype html><title>CK Desk Edge Fixture</title><textarea aria-label="CK DESK EDGE VIRTUAL" autofocus>CK Desk scratch text</textarea>"#,
+        format!(
+            r#"<!doctype html><title>CK Desk Edge Fixture</title><textarea aria-label="{EDGE_FOCUS_MARKER}" autofocus>CK Desk scratch text</textarea>"#
+        ),
     )?;
     let args = [
         format!(
@@ -876,6 +938,55 @@ async fn withheld(run: &mut Run, probe: &Probe) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_desk_owned_read_reports_refusal_without_checking_focus() {
+        let refusal = json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "app_identity_unreadable"},
+        });
+        let (passed, detail) = app_state_readback(
+            &refusal,
+            true,
+            Some(|| panic!("a refused read must not check UIA focus")),
+        );
+        assert!(!passed);
+        assert_eq!(
+            detail,
+            "read_state refused: outcome=consent_unavailable reason=app_identity_unreadable"
+        );
+    }
+
+    #[test]
+    fn windows_desk_owned_read_requires_the_virtual_focus_witness_and_reply_to_agree() {
+        let completed = json!({
+            "outcome": "completed",
+            "state_text": format!("el_window AXWindow\n  el_marker AXTextArea {EDGE_FOCUS_MARKER}"),
+            "focused_element_id": "el_marker",
+        });
+        let virtual_marker = Some((true, None));
+        let matching_focus = || (virtual_marker, virtual_marker);
+        assert!(app_state_readback(&completed, true, Some(matching_focus)).0);
+        assert!(!app_state_readback(&completed, false, Some(matching_focus)).0);
+        assert!(!app_state_readback(&completed, true, Some(|| (None, virtual_marker))).0);
+        assert!(!app_state_readback(&completed, true, Some(|| (virtual_marker, None))).0);
+        assert!(
+            !app_state_readback(
+                &completed,
+                true,
+                Some(|| (Some((true, Some(99))), virtual_marker))
+            )
+            .0
+        );
+
+        let mut wrong_id = completed.clone();
+        wrong_id["focused_element_id"] = json!("el_window");
+        assert!(!app_state_readback(&wrong_id, true, Some(matching_focus)).0);
+
+        let mut no_window = completed;
+        no_window["state_text"] = json!(format!("el_marker AXTextArea {EDGE_FOCUS_MARKER}"));
+        assert!(!app_state_readback(&no_window, true, Some(matching_focus)).0);
+    }
 
     #[test]
     fn windows_desk_fixture_reports_state_refusal_before_parsing_windows() {
