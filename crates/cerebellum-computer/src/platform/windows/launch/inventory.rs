@@ -11,7 +11,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_ENTRIES: usize = 4096;
@@ -61,9 +61,11 @@ struct ImageFacts {
     original: Option<String>,
 }
 
+#[derive(Clone)]
 enum State {
     Pending,
     PendingIdle,
+    RetryPending,
     Read(ImageFacts),
     Blocked,
     Unreadable(Instant),
@@ -81,6 +83,20 @@ fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
     }
 }
 
+fn record_verification(
+    cache: &Mutex<HashMap<FileStamp, State>>,
+    changed: &Condvar,
+    stamp: FileStamp,
+    state: State,
+) {
+    if let Ok(mut cache) = cache.lock() {
+        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.get_mut(&stamp) {
+            *slot = state;
+            changed.notify_all();
+        }
+    }
+}
+
 struct VerifyWork {
     entry: Candidate,
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -90,6 +106,7 @@ struct VerifyWork {
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
     cache: Arc<Mutex<HashMap<FileStamp, State>>>,
+    changed: Arc<Condvar>,
     verifier: mpsc::SyncSender<VerifyWork>,
     reader: mpsc::SyncSender<ReadWork>,
     name_blocked: fn(&str) -> bool,
@@ -98,8 +115,10 @@ pub(crate) struct LaunchInventory {
 impl LaunchInventory {
     pub(crate) fn start(name_blocked: fn(&str) -> bool) -> io::Result<Self> {
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        let changed = Arc::new(Condvar::new());
         let (verifier, receive) = mpsc::sync_channel::<VerifyWork>(MAX_ENTRIES);
         let verifier_cache = cache.clone();
+        let verifier_changed = changed.clone();
         std::thread::Builder::new()
             .name("windows-installed-verifier".into())
             .spawn(move || {
@@ -123,11 +142,7 @@ impl LaunchInventory {
                     #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
                     let result = verify();
                     let state = verification_state(result.map(|(_, _, facts)| facts));
-                    if let Ok(mut cache) = verifier_cache.lock() {
-                        if let Some(slot @ State::Pending) = cache.get_mut(&job.entry.stamp) {
-                            *slot = state;
-                        }
-                    }
+                    record_verification(&verifier_cache, &verifier_changed, job.entry.stamp, state);
                 }
             })?;
         let (reader, receive) = mpsc::sync_channel::<ReadWork>(1);
@@ -141,6 +156,7 @@ impl LaunchInventory {
             })?;
         Ok(Self {
             cache,
+            changed,
             verifier,
             reader,
             name_blocked,
@@ -179,18 +195,25 @@ impl LaunchInventory {
     }
 
     pub(in crate::platform::windows) fn listed(&self, timeout: Duration) -> InstalledApps {
+        self.listed_with(timeout, false)
+    }
+
+    pub(in crate::platform::windows) fn listed_for_open_app(
+        &self,
+        timeout: Duration,
+    ) -> InstalledApps {
+        self.listed_with(timeout, true)
+    }
+
+    fn listed_with(&self, timeout: Duration, wait_for_first: bool) -> InstalledApps {
         desk_note!("installed.listed", "remaining_budget={timeout:?}");
         let end = Instant::now() + timeout;
         let inventory = self.clone();
-        self.read(end, move || inventory.read_list(end))
+        self.read(end, move || inventory.read_list(end, wait_for_first))
             .unwrap_or_default()
     }
 
-    fn read_list(&self, end: Instant) -> InstalledApps {
-        let mut response = InstalledApps {
-            apps: Vec::new(),
-            complete: true,
-        };
+    fn read_list(&self, end: Instant, wait_for_first: bool) -> InstalledApps {
         let scan_end = end.checked_sub(Duration::from_millis(25)).unwrap_or(end);
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         let scan = cerebellum_windows::desk_trace::Step::start("installed.candidates");
@@ -200,8 +223,43 @@ impl LaunchInventory {
             "candidates={} complete={complete}",
             entries.len()
         ));
-        response.complete = complete;
+        self.list_candidates(end, entries, complete, wait_for_first)
+    }
+
+    fn list_candidates(
+        &self,
+        end: Instant,
+        entries: Vec<(Candidate, PathBuf)>,
+        complete: bool,
+        wait_for_first: bool,
+    ) -> InstalledApps {
+        let mut response = InstalledApps {
+            apps: Vec::new(),
+            complete,
+        };
         let mut attempted = HashSet::new();
+        if wait_for_first {
+            // Schedule all candidates before waiting. A slow first verifier
+            // must not prevent later candidates from entering the queue.
+            for (entry, path) in &entries {
+                if Instant::now() >= end {
+                    response.complete = false;
+                    break;
+                }
+                if self.blocked(entry, path, None) || !attempted.insert(entry.stamp) {
+                    continue;
+                }
+                if !matches!(
+                    self.cached(entry, true),
+                    Some(State::Read(_) | State::Blocked | State::Pending)
+                ) {
+                    response.complete = false;
+                }
+            }
+            if response.complete {
+                response.complete = self.wait_for_first_verification(&attempted, end);
+            }
+        }
         for (entry, final_path) in entries {
             if Instant::now() >= end {
                 desk_note!(
@@ -220,7 +278,7 @@ impl LaunchInventory {
                 );
                 continue;
             }
-            match self.cached(&entry, attempted.insert(entry.stamp)) {
+            match self.cached(&entry, !wait_for_first && attempted.insert(entry.stamp)) {
                 Some(State::Read(mut facts)) => {
                     // Hard links can share a file cache record but their
                     // names are entry facts, not a property of that record.
@@ -275,6 +333,27 @@ impl LaunchInventory {
         response
     }
 
+    fn wait_for_first_verification(&self, stamps: &HashSet<FileStamp>, end: Instant) -> bool {
+        let Ok(cache) = self.cache.lock() else {
+            return false;
+        };
+        let readiness = |cache: &HashMap<FileStamp, State>| {
+            let mut pending = false;
+            for stamp in stamps {
+                match cache.get(stamp) {
+                    Some(State::Read(_) | State::Blocked) => (),
+                    Some(State::Pending) => pending = true,
+                    _ => return None,
+                }
+            }
+            Some(pending)
+        };
+        let time = end.saturating_duration_since(Instant::now());
+        self.changed
+            .wait_timeout_while(cache, time, |cache| readiness(cache) == Some(true))
+            .is_ok_and(|(cache, _)| Instant::now() < end && readiness(&cache) == Some(false))
+    }
+
     fn cached(&self, entry: &Candidate, may_schedule: bool) -> Option<State> {
         // The lock error itself borrows the cache and adds no diagnostic detail.
         let mut cache = desk_step!(
@@ -282,12 +361,12 @@ impl LaunchInventory {
             self.cache.lock().map_err(|_| "poisoned")
         )
         .ok()?;
-        match cache.get(&entry.stamp) {
-            Some(State::Read(facts)) => return Some(State::Read(facts.clone())),
-            Some(State::Blocked) => return Some(State::Blocked),
-            Some(State::Pending) => {
+        let current = cache.get(&entry.stamp);
+        match current {
+            Some(State::Read(_) | State::Blocked) => return current.cloned(),
+            Some(State::Pending | State::RetryPending) => {
                 desk_note!("installed.verifier.cache", "pending verification");
-                return None;
+                return current.cloned();
             }
             Some(State::Unreadable(time)) if time.elapsed() < RETRY_AFTER => {
                 desk_note!(
@@ -295,15 +374,20 @@ impl LaunchInventory {
                     "unreadable; retry backoff elapsed={:?}",
                     time.elapsed()
                 );
-                return None;
+                return current.cloned();
             }
             _ => (),
         }
         if !may_schedule {
-            return None;
+            return current.cloned();
         }
+        let queued = if matches!(current, Some(State::Unreadable(_))) {
+            State::RetryPending
+        } else {
+            State::Pending
+        };
         if cache.len() >= MAX_ENTRIES * 2 {
-            cache.retain(|_, slot| matches!(slot, State::Pending));
+            cache.retain(|_, slot| matches!(slot, State::Pending | State::RetryPending));
         }
         if desk_step!(
             "installed.verifier.enqueue",
@@ -315,7 +399,8 @@ impl LaunchInventory {
         )
         .is_ok()
         {
-            cache.insert(entry.stamp, State::Pending);
+            cache.insert(entry.stamp, queued.clone());
+            return Some(queued);
         }
         None
     }
@@ -388,10 +473,100 @@ pub(super) struct Fresh {
 #[test]
 fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable() {
     let slot = verification_state(Err(IdentityError::ImageHashDeadline));
-    assert!(!matches!(
-        slot,
-        State::Read(_) | State::Blocked | State::Unreadable(_)
-    ));
+    assert!(matches!(slot, State::PendingIdle));
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn fixture() -> (LaunchInventory, mpsc::Receiver<VerifyWork>, Candidate) {
+        let exe = std::env::current_exe().unwrap();
+        let stamp = FileStamp::read(&File::open(&exe).unwrap()).unwrap();
+        let (verifier, jobs) = mpsc::sync_channel(2);
+        (
+            LaunchInventory {
+                cache: Arc::new(Mutex::new(HashMap::new())),
+                changed: Arc::new(Condvar::new()),
+                verifier,
+                reader: mpsc::sync_channel(1).0,
+                name_blocked: |_| false,
+            },
+            jobs,
+            Candidate {
+                title: "Fixture".into(),
+                entry: r"C:\fixtures\Fixture.lnk".into(),
+                raw_target: exe.clone(),
+                target: exe,
+                stamp,
+                shortcut_stamp: stamp,
+            },
+        )
+    }
+
+    fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
+        inventory.list_candidates(end, vec![(entry.clone(), entry.target)], true, true)
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_serves_within_budget() {
+        let (inventory, jobs, entry) = fixture();
+        std::thread::scope(|scope| {
+            let verifier = &inventory;
+            scope.spawn(move || {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                let facts = ImageFacts {
+                    principal: Principal::Unsigned {
+                        sha256: [7; 32],
+                        image_name: "fixture.exe".into(),
+                    },
+                    original: None,
+                };
+                record_verification(
+                    &verifier.cache,
+                    &verifier.changed,
+                    job.entry.stamp,
+                    State::Read(facts),
+                );
+            });
+            let listed = list(&inventory, entry, Instant::now() + Duration::from_secs(2));
+            assert!(
+                listed.complete,
+                "first verification should finish in this call"
+            );
+            assert_eq!(listed.apps.len(), 1);
+        });
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_refuses_at_deadline() {
+        let (inventory, jobs, entry) = fixture();
+        let end = Instant::now() + Duration::from_millis(100);
+        let listed = list(&inventory, entry, end);
+        assert!(!listed.complete);
+        assert!(listed.apps.is_empty());
+        assert!(jobs.try_recv().is_ok(), "fixture was not queued");
+        assert!(
+            Instant::now() >= end,
+            "open did not wait for pending verification"
+        );
+    }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_does_not_wait_for_backoff() {
+        let (inventory, jobs, entry) = fixture();
+        inventory
+            .cache
+            .lock()
+            .unwrap()
+            .insert(entry.stamp, State::Unreadable(Instant::now()));
+        let end = Instant::now() + Duration::from_secs(2);
+        let listed = list(&inventory, entry, end);
+        assert!(!listed.complete);
+        assert!(listed.apps.is_empty());
+        assert!(jobs.try_recv().is_err(), "a backed-off entry was requeued");
+        assert!(Instant::now() < end, "open waited for a backed-off entry");
+    }
 }
 
 fn inspect(
