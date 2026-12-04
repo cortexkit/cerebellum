@@ -425,7 +425,13 @@ fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
     assert!(compact.contains("ConsoleLogon::read(deadline,HELD_CATALOG_PROVEN))?;"));
     let reader = live.split_once("fn read_catalog_signer<T>(").unwrap().1;
     let (reader, live) = reader.split_once("fn signer_facts_with_logon(").unwrap();
-    let shell = shell.split_once("fn explorer_signature(").unwrap().1;
+    // The shell witness reads catalog roots only through the closure it hands
+    // to `require_bound_catalog_roots`, which checks the gate before calling it.
+    let signer = shell.split_once("fn explorer_signer(").unwrap().1;
+    let bound = shell
+        .split_once("fn require_bound_catalog_roots<T>(")
+        .unwrap()
+        .1;
     for (source, proof_gate, provider_read) in [
         (
             reader,
@@ -438,9 +444,14 @@ fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
             "namespace.catalog_facts(member, &catalog)",
         ),
         (
-            shell,
-            "require_catalog_context(!matches.is_empty(), catalog_proven)?;",
+            signer,
+            "require_bound_catalog_roots(&matches, catalog_proven, |member|",
             "namespace.catalog_microsoft_root(member, &catalog)",
+        ),
+        (
+            bound,
+            "require_catalog_context(!matches.is_empty(), catalog_proven)?;",
+            "read_bound_root(member)",
         ),
     ] {
         let gate = source
