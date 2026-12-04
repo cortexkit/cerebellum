@@ -182,8 +182,15 @@ impl FrameEvidence {
 }
 
 fn outer_frame(target: &bracket::Target<'_>, client_rect: Rect) -> Option<OuterFrame> {
-    let x = &target.seat.connection;
-    let client = target.window.id;
+    outer_frame_for(
+        &target.seat.connection,
+        target.window.id,
+        target.grant.pid,
+        client_rect,
+    )
+}
+
+fn outer_frame_for(x: &Connection, client: u32, pid: u32, client_rect: Rect) -> Option<OuterFrame> {
     let root = x.root();
     let id = x.tree(client).ok()?.parent;
     if id == root || id == client {
@@ -214,7 +221,68 @@ fn outer_frame(target: &bracket::Target<'_>, client_rect: Rect) -> Option<OuterF
         facts,
         managed_clients,
     }
-    .bind(client, root, target.grant.pid, client_rect)
+    .bind(client, root, pid, client_rect)
+}
+
+/// Geometry for the probe's already-owned X11 window and its optional decoration frame.
+#[cfg(feature = "desk-probe")]
+#[derive(Debug)]
+pub struct DeskProbeWindowExtents {
+    client: Rect,
+    frame: Option<OuterFrame>,
+}
+
+#[cfg(feature = "desk-probe")]
+impl DeskProbeWindowExtents {
+    pub fn read(x: &Connection, client: u32, pid: u32) -> Result<Self, x11::Error> {
+        let facts = x.facts(client)?;
+        if !facts.viewable
+            || !facts.input_output
+            || facts.override_redirect
+            || x.owner_pid(client)? != Some(pid)
+        {
+            return Err(x11::Error::Unreadable);
+        }
+        let (left, top) = x.translate(client, x.root())?;
+        let rect = Rect {
+            x: left,
+            y: top,
+            ..facts.rect
+        };
+        Ok(Self {
+            client: rect,
+            frame: outer_frame_for(x, client, pid, rect),
+        })
+    }
+
+    /// Apply the pointer destination's role, visibility, and exact extents rules to one child.
+    pub fn match_child(
+        &self,
+        role: &(u32, String),
+        states: Option<&[u32]>,
+        extents: Option<(i32, i32, i32, i32)>,
+    ) -> Result<Option<&'static str>, x11::Error> {
+        if tree::role(role) != "AXWindow" {
+            return Ok(None);
+        }
+        if !states
+            .and_then(|bits| tree::state(bits, SHOWING))
+            .ok_or(x11::Error::Unreadable)?
+        {
+            return Ok(None);
+        }
+        let extents = extents.ok_or(x11::Error::Unreadable)?;
+        if extents == screen_extents(self.client) {
+            Ok(Some("client"))
+        } else if self
+            .frame
+            .is_some_and(|frame| extents == screen_extents(frame.rect))
+        {
+            Ok(Some("decoration_frame"))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 pub fn active_client(x: &Connection, grant: &ProcessGrant) -> Result<u32, &'static str> {
@@ -939,6 +1007,43 @@ mod tests {
         assert_eq!(
             frame().bind(CLIENT, ROOT, TARGET, CLIENT_RECT),
             Some(frame().frame)
+        );
+    }
+
+    #[cfg(feature = "desk-probe")]
+    #[test]
+    fn desk_probe_maps_showing_file_chooser_to_exact_outer_frame() {
+        let frame = frame().frame;
+        let geometry = DeskProbeWindowExtents {
+            client: CLIENT_RECT,
+            frame: Some(frame),
+        };
+        let role = (19, "file chooser".to_owned());
+        let showing = [1 << SHOWING];
+        let outer = screen_extents(frame.rect);
+        assert_eq!(
+            geometry.match_child(&role, Some(&showing), Some(outer)),
+            Ok(Some("decoration_frame"))
+        );
+        assert_eq!(
+            geometry.match_child(&role, Some(&showing), Some(screen_extents(CLIENT_RECT))),
+            Ok(Some("client"))
+        );
+        assert_eq!(
+            geometry.match_child(&role, Some(&[0]), Some(outer)),
+            Ok(None)
+        );
+        assert_eq!(
+            geometry.match_child(
+                &role,
+                Some(&showing),
+                Some((outer.0 + 1, outer.1, outer.2, outer.3))
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            geometry.match_child(&role, Some(&showing), None),
+            Err(x11::Error::Unreadable)
         );
     }
 

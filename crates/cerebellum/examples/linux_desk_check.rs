@@ -63,6 +63,7 @@ mod linux {
         computer_grants::{AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier},
         desk_probe::{DeskProbeCalls, LINUX_LAUNCH_DISCOVERY_TIMEOUT},
     };
+    use cerebellum_computer::platform::linux::pointer::DeskProbeWindowExtents;
     use cerebellum_core::{
         clock::SystemClock,
         dispatch::{DispatchTimingState, InFlightGuard},
@@ -1266,10 +1267,15 @@ mod linux {
         let x_address = x
             .read(deadline, x11::Connection::desk_probe_atspi_bus_address)
             .await;
+        let pid = target.generation.pid;
+        let geometry = target
+            .check_and_read(x, deadline, |wire| {
+                DeskProbeWindowExtents::read(wire, target.xid, pid)
+            })
+            .await;
         let selected = desktop.accessibility.as_ref();
         run.detail(format_args!(
-            "{toolkit} startup AT-SPI: child pid={} xid={:#x} XRes pid={xres:?}; cerebellum address={:?} (AT_SPI_BUS_ADDRESS override={} else org.a11y.Bus.GetAddress); X root AT_SPI_BUS={x_address:?}",
-            target.generation.pid,
+            "{toolkit} startup AT-SPI: child pid={pid} xid={:#x} XRes pid={xres:?}; cerebellum address={:?} (AT_SPI_BUS_ADDRESS override={} else org.a11y.Bus.GetAddress); X root AT_SPI_BUS={x_address:?}; X geometry={geometry:?}",
             target.xid,
             selected.map(|bus| &bus.address),
             desktop.environment.contains_key("AT_SPI_BUS_ADDRESS"),
@@ -1282,17 +1288,20 @@ mod linux {
                 apps.len()
             ))?;
             for root in apps {
-                let (pid, credentials_pid, name, toolkit_name) = tokio::join!(
+                let (unix_pid, credentials_pid, name, toolkit_name) = tokio::join!(
                     bus.desk_probe_unix_pid(&root),
                     bus.pid(&root),
                     bus.name(&root),
                     bus.toolkit_name(&root),
                 );
                 run.detail(format_args!(
-                    "{toolkit} startup AT-SPI app peer={:?} ToolkitName={toolkit_name:?} Name={name:?} GetConnectionUnixProcessID={pid:?} credentials pid={credentials_pid:?} matches XRes={}",
+                    "{toolkit} startup AT-SPI app peer={:?} ToolkitName={toolkit_name:?} Name={name:?} GetConnectionUnixProcessID={unix_pid:?} credentials pid={credentials_pid:?} matches XRes={}",
                     root.peer,
-                    pid.as_ref().is_ok_and(|pid| xres.as_ref().is_ok_and(|xres| xres.as_ref() == Some(pid))),
+                    unix_pid.as_ref().is_ok_and(|pid| xres.as_ref().is_ok_and(|xres| xres.as_ref() == Some(pid))),
                 ))?;
+                if unix_pid == Ok(pid) || credentials_pid == Ok(pid) {
+                    log_qt_peer_children(run, toolkit, &bus, &root, geometry.as_ref().ok()).await?;
+                }
             }
             Ok::<_, Box<dyn std::error::Error>>(())
         };
@@ -1304,6 +1313,62 @@ mod linux {
             Err(_) => run.detail(format_args!(
                 "{toolkit} startup AT-SPI registry diagnostic timed out"
             ))?,
+        }
+        Ok(())
+    }
+
+    async fn log_qt_peer_children(
+        run: &mut Run,
+        toolkit: &str,
+        bus: &Bus,
+        root: &Object,
+        geometry: Option<&DeskProbeWindowExtents>,
+    ) -> Result<()> {
+        let children = match bus.children(root).await {
+            Ok(children) => children,
+            Err(error) => {
+                run.detail(format_args!(
+                    "{toolkit} startup AT-SPI peer={:?} root children unreadable: {error:?}",
+                    root.peer
+                ))?;
+                return Ok(());
+            }
+        };
+        run.detail(format_args!(
+            "{toolkit} startup AT-SPI peer={:?} root child count={}",
+            root.peer,
+            children.len()
+        ))?;
+        for (index, child) in children.into_iter().enumerate() {
+            let Some(child) = child.filter(|child| child.peer == root.peer) else {
+                run.detail(format_args!(
+                    "{toolkit} startup AT-SPI peer={:?} root child[{index}] missing or foreign; target match=unreadable",
+                    root.peer
+                ))?;
+                continue;
+            };
+            let (role, name_bytes, state, extents) = tokio::join!(
+                bus.role(&child),
+                async { bus.name(&child).await.map(|name| name.len()) },
+                bus.state(&child),
+                bus.screen_extents(&child),
+            );
+            let target_match =
+                geometry
+                    .zip(role.as_ref().ok())
+                    .map_or("unreadable", |(geometry, role)| {
+                        geometry
+                            .match_child(
+                                role,
+                                state.as_deref().ok(),
+                                extents.as_ref().ok().copied(),
+                            )
+                            .map_or("unreadable", |matched| matched.unwrap_or("no"))
+                    });
+            run.detail(format_args!(
+                "{toolkit} startup AT-SPI peer={:?} root child[{index}]: role={role:?} name_bytes={name_bytes:?} state={state:x?} extents={extents:?} target match={target_match}",
+                root.peer
+            ))?;
         }
         Ok(())
     }
