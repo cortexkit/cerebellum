@@ -41,11 +41,17 @@ struct Candidate {
     entry: PathBuf,
     raw_target: PathBuf,
     target: PathBuf,
-    stamp: ImageStamp,
+    image: ImageKey,
     shortcut_stamp: FileStamp,
 }
 
-type DiscoveredShortcut = (Candidate, PathBuf);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ImageKey {
+    stamp: ImageStamp,
+    // Hard links share a file stamp, but the directories on their paths can
+    // grant different access to the signed-in user.
+    path: PathBuf,
+}
 
 /// Evidence pinned to the selected record through consent and dispatch. A
 /// concurrent inventory read cannot replace it under the caller's approval.
@@ -53,12 +59,16 @@ type DiscoveredShortcut = (Candidate, PathBuf);
 pub struct InstalledWindowsEntry {
     candidate: Candidate,
     principal: Principal,
-    final_path: PathBuf,
+    session_writable: bool,
 }
 
 impl InstalledWindowsEntry {
     pub fn executable_name(&self) -> Option<&str> {
         self.candidate.target.file_name()?.to_str()
+    }
+
+    pub fn session_writable(&self) -> bool {
+        self.session_writable
     }
 }
 
@@ -66,6 +76,21 @@ impl InstalledWindowsEntry {
 struct ImageFacts {
     principal: Principal,
     original: Option<String>,
+    session_writable: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Inspection {
+    Inventory,
+    Launch,
+}
+
+impl Inspection {
+    fn allows_writable(self) -> bool {
+        // An inventory can name a verified writable app. Launch approval must
+        // stay bound to executable bytes the signed-in user cannot replace.
+        matches!(self, Self::Inventory)
+    }
 }
 
 #[derive(Clone)]
@@ -82,7 +107,8 @@ type ReadWork = Box<dyn FnOnce(&mut ShortcutWalk) + Send>;
 
 #[derive(Default)]
 struct VerificationCache {
-    slots: HashMap<ImageStamp, State>,
+    slots: HashMap<ImageKey, State>,
+    // Hash prefixes describe file bytes; access verdicts above describe paths.
     paused: HashMap<FileIdentity, (ImageStamp, ImageHash)>,
 }
 
@@ -115,16 +141,16 @@ fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
 fn record_verification(
     cache: &Mutex<VerificationCache>,
     changed: &Condvar,
-    stamp: ImageStamp,
+    image: &ImageKey,
     state: State,
     hash: ImageHash,
 ) {
     if let Ok(mut cache) = cache.lock() {
-        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.slots.get_mut(&stamp) {
+        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.slots.get_mut(image) {
             let paused = matches!(state, State::PendingIdle);
             *slot = state;
             if paused {
-                cache.save_hash(stamp, hash, MAX_ENTRIES);
+                cache.save_hash(image.stamp, hash, MAX_ENTRIES);
             }
             changed.notify_all();
         }
@@ -134,11 +160,11 @@ fn record_verification(
 fn verify_candidate(
     cache: &Mutex<VerificationCache>,
     changed: &Condvar,
-    stamp: ImageStamp,
+    image: &ImageKey,
     inspect: impl FnOnce(&mut ImageHash) -> Result<ImageFacts, IdentityError>,
 ) {
     let Ok(mut held) = cache.lock() else { return };
-    let mut hash = held.take_hash(stamp);
+    let mut hash = held.take_hash(image.stamp);
     drop(held);
     let start = hash.offset();
     let result = inspect(&mut hash);
@@ -149,7 +175,7 @@ fn verify_candidate(
     } else {
         verification_state(result)
     };
-    record_verification(cache, changed, stamp, state, hash);
+    record_verification(cache, changed, image, state, hash);
 }
 
 struct VerifyWork {
@@ -190,11 +216,11 @@ impl LaunchInventory {
                         verify_candidate(
                             &verifier_cache,
                             &verifier_changed,
-                            job.entry.stamp,
+                            &job.entry.image,
                             |hash| {
                                 desk_step!(
                                     "installed.verifier.inspect",
-                                    inspect(&job.entry, end, hash)
+                                    inspect(&job.entry, end, hash, Inspection::Inventory)
                                 )
                                 .map(|(_, _, facts)| facts)
                             },
@@ -312,13 +338,13 @@ impl LaunchInventory {
         &self,
         end: Instant,
         wait_end: Instant,
-        entries: Vec<DiscoveredShortcut>,
+        entries: Vec<Candidate>,
         complete: bool,
         wait_for_first: bool,
     ) -> InstalledApps {
         if complete {
             // Partial shortcut scans do not establish which candidates disappeared.
-            let present: HashSet<_> = entries.iter().map(|(entry, _)| entry.stamp).collect();
+            let present: HashSet<_> = entries.iter().map(|entry| entry.image.stamp).collect();
             if let Ok(mut cache) = self.cache.lock() {
                 cache.paused.retain(|_, (stamp, _)| present.contains(stamp));
             }
@@ -331,12 +357,12 @@ impl LaunchInventory {
         if wait_for_first {
             // Schedule all candidates before waiting. A slow first verifier
             // must not prevent later candidates from entering the queue.
-            for (entry, path) in &entries {
+            for entry in &entries {
                 if Instant::now() >= end {
                     response.complete = false;
                     break;
                 }
-                if self.blocked(entry, path, None) || !attempted.insert(entry.stamp) {
+                if self.blocked(entry, None) || !attempted.insert(entry.image.clone()) {
                     continue;
                 }
                 if !matches!(
@@ -354,7 +380,7 @@ impl LaunchInventory {
                 wait.detail(format_args!("complete={}", response.complete));
             }
         }
-        for (entry, final_path) in entries {
+        for entry in entries {
             if Instant::now() >= end {
                 desk_note!(
                     "installed.read_list",
@@ -363,7 +389,7 @@ impl LaunchInventory {
                 response.complete = false;
                 break;
             }
-            if self.blocked(&entry, &final_path, None) {
+            if self.blocked(&entry, None) {
                 desk_note!(
                     "installed.read_list",
                     "blocked before verifier lookup: title={:?} target_filename={:?}",
@@ -372,25 +398,12 @@ impl LaunchInventory {
                 );
                 continue;
             }
-            match self.cached(&entry, !wait_for_first && attempted.insert(entry.stamp)) {
-                Some(State::Read(mut facts)) => {
-                    // Hard links can share a file cache record but their
-                    // names are entry facts, not a property of that record.
-                    if let Principal::Unsigned { image_name, .. } = &mut facts.principal {
-                        let Some(name) = final_path.file_name().and_then(|name| name.to_str())
-                        else {
-                            desk_note!(
-                                "installed.read_list",
-                                "unsigned candidate final name unavailable: title={:?} target_filename={:?}",
-                                entry.title,
-                                entry.target.file_name()
-                            );
-                            response.complete = false;
-                            continue;
-                        };
-                        *image_name = name.to_owned();
-                    }
-                    if self.blocked(&entry, &final_path, Some(&facts)) {
+            match self.cached(
+                &entry,
+                !wait_for_first && attempted.insert(entry.image.clone()),
+            ) {
+                Some(State::Read(facts)) => {
+                    if self.blocked(&entry, Some(&facts)) {
                         desk_note!(
                             "installed.read_list",
                             "blocked after verifier lookup: title={:?} target_filename={:?}",
@@ -408,7 +421,7 @@ impl LaunchInventory {
                         windows_entry: Some(Arc::new(InstalledWindowsEntry {
                             candidate: entry,
                             principal: facts.principal,
-                            final_path,
+                            session_writable: facts.session_writable,
                         })),
                     };
                     response.apps.push(app);
@@ -427,14 +440,14 @@ impl LaunchInventory {
         response
     }
 
-    fn wait_for_first_verification(&self, stamps: &HashSet<ImageStamp>, end: Instant) -> bool {
+    fn wait_for_first_verification(&self, images: &HashSet<ImageKey>, end: Instant) -> bool {
         let Ok(cache) = self.cache.lock() else {
             return false;
         };
         let readiness = |cache: &VerificationCache| {
             let mut pending = false;
-            for stamp in stamps {
-                match cache.slots.get(stamp) {
+            for image in images {
+                match cache.slots.get(image) {
                     Some(State::Read(_) | State::Blocked) => (),
                     Some(State::Pending) => pending = true,
                     _ => return None,
@@ -455,7 +468,7 @@ impl LaunchInventory {
             self.cache.lock().map_err(|_| "poisoned")
         )
         .ok()?;
-        let current = cache.slots.get(&entry.stamp);
+        let current = cache.slots.get(&entry.image);
         match current {
             Some(State::Read(_) | State::Blocked) => return current.cloned(),
             Some(State::Pending | State::RetryPending) => {
@@ -495,13 +508,13 @@ impl LaunchInventory {
         )
         .is_ok()
         {
-            cache.slots.insert(entry.stamp, queued.clone());
+            cache.slots.insert(entry.image.clone(), queued.clone());
             return Some(queued);
         }
         None
     }
 
-    fn blocked(&self, entry: &Candidate, final_path: &Path, facts: Option<&ImageFacts>) -> bool {
+    fn blocked(&self, entry: &Candidate, facts: Option<&ImageFacts>) -> bool {
         let blocked = |name: &str| shell_image(name) || (self.name_blocked)(name);
         let file_blocked = |path: &Path| {
             path.file_name()
@@ -510,7 +523,7 @@ impl LaunchInventory {
         };
         blocked(&entry.title)
             || file_blocked(&entry.target)
-            || file_blocked(final_path)
+            || file_blocked(&entry.image.path)
             || facts.is_some_and(|facts| {
                 facts.original.as_deref().is_some_and(blocked)
                     || blocked(&facts.principal.to_string())
@@ -526,7 +539,8 @@ impl LaunchInventory {
     fn read_fresh(&self, app: InstalledApp, end: Instant) -> Option<Fresh> {
         let evidence = app.windows_entry?;
         let entry = &evidence.candidate;
-        if app.name != entry.title
+        if evidence.session_writable()
+            || app.name != entry.title
             || app.path != entry.entry
             || app.bundle_identity != evidence.principal.to_string()
         {
@@ -542,10 +556,10 @@ impl LaunchInventory {
         {
             return None;
         }
-        let (file, final_path, facts) = inspect(entry, end, &mut ImageHash::default()).ok()?;
+        let (file, final_path, facts) =
+            inspect(entry, end, &mut ImageHash::default(), Inspection::Launch).ok()?;
         if facts.principal != evidence.principal
-            || final_path != evidence.final_path
-            || self.blocked(entry, &final_path, Some(&facts))
+            || self.blocked(entry, Some(&facts))
             || Instant::now() >= end
         {
             return None;
@@ -595,24 +609,28 @@ mod wait_tests {
                 title: "Fixture".into(),
                 entry: r"C:\fixtures\Fixture.lnk".into(),
                 raw_target: exe.clone(),
-                target: exe,
-                stamp,
+                target: exe.clone(),
+                image: ImageKey { stamp, path: exe },
                 shortcut_stamp: FileStamp::read(&file).unwrap(),
             },
         )
     }
 
     fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
-        inventory.list_candidates(end, end, vec![(entry.clone(), entry.target)], true, true)
+        inventory.list_candidates(end, end, vec![entry], true, true)
     }
 
     fn candidate(template: Candidate, image: &ImageFixture) -> Candidate {
+        let file = lock_image_file(&image.0).unwrap();
         Candidate {
             title: "Large Image".into(),
             entry: r"C:\fixtures\Large Image.lnk".into(),
             target: image.0.clone(),
             raw_target: image.0.clone(),
-            stamp: ImageStamp::read(&File::open(&image.0).unwrap()).unwrap(),
+            image: ImageKey {
+                stamp: ImageStamp::read(file.read_only_handle()).unwrap(),
+                path: file.final_path().unwrap(),
+            },
             ..template
         }
     }
@@ -634,24 +652,16 @@ mod wait_tests {
         drop(writer);
         let slow = candidate(ready.clone(), &image);
         inventory.cache.lock().unwrap().slots.insert(
-            ready.stamp,
+            ready.image.clone(),
             State::Read(ImageFacts {
                 principal: charmap.clone(),
                 original: None,
+                session_writable: false,
             }),
         );
         let listed = |wait| {
             let end = Instant::now() + VERIFY_TIME;
-            inventory.list_candidates(
-                end,
-                end,
-                vec![
-                    (slow.clone(), slow.target.clone()),
-                    (ready.clone(), ready.target.clone()),
-                ],
-                true,
-                wait,
-            )
+            inventory.list_candidates(end, end, vec![slow.clone(), ready.clone()], true, wait)
         };
         for _ in 0..3 {
             let partial = listed(false);
@@ -661,14 +671,14 @@ mod wait_tests {
             let job = jobs
                 .try_recv()
                 .expect("only the slow candidate should be queued");
-            assert_eq!(job.entry.stamp, slow.stamp);
+            assert_eq!(job.entry.image, slow.image);
             verify_candidate(
                 &inventory.cache,
                 &inventory.changed,
-                job.entry.stamp,
+                &job.entry.image,
                 |hash| {
                     let end = Instant::now() + VERIFY_TIME;
-                    inspect_with(&job.entry, end, |file, _| {
+                    inspect_with(&job.entry, end, |file, path| {
                         // Permit one chunk, then expire before the next. The final
                         // slice also has time for stamp validation and the verdict.
                         let final_chunk = hash.offset() == 2 * 64 * 1024;
@@ -680,9 +690,10 @@ mod wait_tests {
                         Ok((
                             Principal::Unsigned {
                                 sha256,
-                                image_name: "fixture.exe".into(),
+                                image_name: path.file_name().unwrap().to_str().unwrap().into(),
                             },
                             None,
+                            false,
                         ))
                     })
                     .map(|(_, _, facts)| facts)
@@ -738,11 +749,12 @@ mod wait_tests {
                         image_name: "fixture.exe".into(),
                     },
                     original: None,
+                    session_writable: false,
                 };
                 record_verification(
                     &verifier.cache,
                     &verifier.changed,
-                    job.entry.stamp,
+                    &job.entry.image,
                     State::Read(facts),
                     ImageHash::default(),
                 );
@@ -778,7 +790,7 @@ mod wait_tests {
             .lock()
             .unwrap()
             .slots
-            .insert(entry.stamp, State::Unreadable(Instant::now()));
+            .insert(entry.image.clone(), State::Unreadable(Instant::now()));
         let end = Instant::now() + Duration::from_secs(2);
         let listed = list(&inventory, entry, end);
         assert!(!listed.complete);
@@ -786,15 +798,87 @@ mod wait_tests {
         assert!(jobs.try_recv().is_err(), "a backed-off entry was requeued");
         assert!(Instant::now() < end, "open waited for a backed-off entry");
     }
+
+    #[test]
+    fn windows_open_app_pending_first_verification_counts_writable_entries_as_read() {
+        let (inventory, jobs, writable) = fixture();
+        let mut unrelated = writable.clone();
+        unrelated.title = "Unrelated".into();
+        unrelated.target = r"C:\fixtures\Unrelated.exe".into();
+        unrelated.image.path = unrelated.target.clone();
+        // Two paths to the same file can have different permissions.
+        assert_eq!(writable.image.stamp, unrelated.image.stamp);
+        let entries = vec![writable, unrelated];
+        let end = Instant::now() + Duration::from_secs(2);
+        assert!(
+            !inventory
+                .list_candidates(end, end, entries.clone(), true, false)
+                .complete
+        );
+        for (entry, session_writable) in entries.iter().zip([true, false]) {
+            let job = jobs
+                .try_recv()
+                .expect("each path needs its own verification");
+            assert_eq!(job.entry.image, entry.image);
+            verify_candidate(
+                &inventory.cache,
+                &inventory.changed,
+                &job.entry.image,
+                |_| {
+                    if session_writable && !Inspection::Inventory.allows_writable() {
+                        return Err(IdentityError::SessionWritable);
+                    }
+                    Ok(ImageFacts {
+                        principal: Principal::Unsigned {
+                            sha256: [7; 32],
+                            image_name: entry
+                                .image
+                                .path
+                                .file_name()
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .into(),
+                        },
+                        original: None,
+                        session_writable,
+                    })
+                },
+            );
+        }
+        let listed = inventory.list_candidates(end, end, entries, true, true);
+        assert!(
+            listed.complete,
+            "a verified writable entry must not make the list partial"
+        );
+        assert_eq!(listed.apps.len(), 2);
+        assert_eq!(listed.apps[0].name, "Fixture");
+        assert!(listed.apps[0]
+            .windows_entry
+            .as_ref()
+            .unwrap()
+            .session_writable());
+        assert_eq!(listed.apps[1].name, "Unrelated");
+        assert!(!listed.apps[1]
+            .windows_entry
+            .as_ref()
+            .unwrap()
+            .session_writable());
+        assert!(
+            jobs.try_recv().is_err(),
+            "a completed verdict must not be requeued"
+        );
+    }
 }
 
 fn inspect(
     candidate: &Candidate,
     end: Instant,
     hash: &mut ImageHash,
+    purpose: Inspection,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     inspect_with(candidate, end, |file, path| {
-        installed_file_principal(file, path, end, hash)
+        installed_file_principal(file, path, end, hash, purpose.allows_writable())
     })
 }
 
@@ -804,7 +888,7 @@ fn inspect_with(
     principal: impl FnOnce(
         &LockedImageFile,
         &Path,
-    ) -> Result<(Principal, Option<String>), IdentityError>,
+    ) -> Result<(Principal, Option<String>, bool), IdentityError>,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     let unreadable = |_| IdentityError::ReadingUnavailable;
     let lock = desk_step!(
@@ -815,26 +899,27 @@ fn inspect_with(
     let final_path =
         desk_step!("installed.inspect.final_path", lock.final_path()).map_err(unreadable)?;
     if !local_executable(&final_path)
+        || final_path != candidate.image.path
         || desk_step!(
             "installed.inspect.file_stamp",
             ImageStamp::read(lock.read_only_handle())
         )
         .map_err(unreadable)?
-            != candidate.stamp
+            != candidate.image.stamp
     {
         desk_note!(
             "installed.inspect",
-            "final path is not a local executable or image stamp changed"
+            "final path is not a local executable or image path or stamp changed"
         );
         return Err(IdentityError::ReadingUnavailable);
     }
-    let (principal, original) = principal(&lock, &final_path)?;
+    let (principal, original, session_writable) = principal(&lock, &final_path)?;
     if desk_step!(
         "installed.inspect.recheck_file_stamp",
         ImageStamp::read(lock.read_only_handle())
     )
     .map_err(unreadable)?
-        != candidate.stamp
+        != candidate.image.stamp
     {
         return Err(IdentityError::ProcessChanged);
     }
@@ -848,6 +933,7 @@ fn inspect_with(
         ImageFacts {
             principal,
             original,
+            session_writable,
         },
     ))
 }
@@ -904,7 +990,7 @@ fn shortcut(
     cache: &mut ShortcutCache,
     path: PathBuf,
     common_programs: bool,
-) -> io::Result<Option<DiscoveredShortcut>> {
+) -> io::Result<Option<Candidate>> {
     let title = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -957,17 +1043,17 @@ fn shortcut(
         "candidate: title={title:?} target_filename={:?}",
         target.file_name()
     );
-    Ok(Some((
-        Candidate {
-            title,
-            entry: path,
-            raw_target: link.target,
-            target,
+    Ok(Some(Candidate {
+        title,
+        entry: path,
+        raw_target: link.target,
+        target,
+        image: ImageKey {
             stamp,
-            shortcut_stamp,
+            path: final_path,
         },
-        final_path,
-    )))
+        shortcut_stamp,
+    }))
 }
 
 fn lock_shortcut(path: &Path) -> io::Result<File> {
@@ -982,7 +1068,7 @@ struct ShortcutWalk {
 }
 
 impl ShortcutWalk {
-    fn candidates(&mut self, end: Instant) -> (Vec<DiscoveredShortcut>, bool) {
+    fn candidates(&mut self, end: Instant) -> (Vec<Candidate>, bool) {
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         let enumerate = cerebellum_windows::desk_trace::Step::start("installed.shortcut.enumerate");
         let (paths, enumerated) = shortcut_paths(end);
@@ -1001,12 +1087,8 @@ impl ShortcutWalk {
         &mut self,
         paths: Vec<(PathBuf, bool)>,
         mut has_time: impl FnMut() -> bool,
-        mut parse: impl FnMut(
-            &mut ShortcutCache,
-            PathBuf,
-            bool,
-        ) -> io::Result<Option<DiscoveredShortcut>>,
-    ) -> (Vec<DiscoveredShortcut>, bool) {
+        mut parse: impl FnMut(&mut ShortcutCache, PathBuf, bool) -> io::Result<Option<Candidate>>,
+    ) -> (Vec<Candidate>, bool) {
         // Start processing at the next unvisited path from the previous call,
         // but only if it still appears in the fresh enumeration.
         let start = self

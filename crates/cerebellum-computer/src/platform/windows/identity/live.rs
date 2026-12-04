@@ -644,17 +644,17 @@ pub(in crate::platform::windows) fn installed_file_principal(
     final_path: &Path,
     deadline: Instant,
     hash: &mut ImageHash,
-) -> Result<(Principal, Option<String>), IdentityError> {
+    allow_writable: bool,
+) -> Result<(Principal, Option<String>, bool), IdentityError> {
     remaining(deadline)?;
     let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
         return Err(IdentityError::Shell);
     }
     let image = read_image_with(file, hash, || Instant::now() < deadline, ImageStamp::read)?;
-    // Starting an installed executable does not have a running process that
-    // can bound a writable app's approval.
-    let (principal, _) = file_principal(file, &name, &image, deadline, false)?;
-    Ok((principal, image.version.original_filename))
+    let (principal, session_writable) =
+        file_principal(file, &name, &image, deadline, allow_writable)?;
+    Ok((principal, image.version.original_filename, session_writable))
 }
 
 fn image_name(path: &Path) -> Result<String, IdentityError> {
