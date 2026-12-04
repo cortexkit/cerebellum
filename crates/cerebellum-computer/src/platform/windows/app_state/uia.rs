@@ -12,6 +12,9 @@ const MAX_PATH: usize = 64;
 const MENU_BAR: i32 = 50010;
 const MENU_ITEM: i32 = 50011;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn role(control: i32, password: bool, root: bool, menu_bar_item: bool) -> String {
     if password {
         return "AXSecureTextField".into();
@@ -120,12 +123,21 @@ impl<'a> UiWindow<'a> {
         })
     }
 
-    pub fn node(&self, element: &UiaElementRef) -> ReadResult<Node> {
+    fn element_key(&self, element: &UiaElementRef) -> ReadResult<ElementKey> {
         self.contained(element)?;
-        let runtime_id = self.uia.runtime_id(element)?.ok_or(ReadError::Gone)?;
-        let fingerprint = self.fingerprint(element)?;
+        Ok(ElementKey {
+            pid: self.pid,
+            generation: self.generation,
+            hwnd: self.window.root.number,
+            runtime_id: self.uia.runtime_id(element)?.ok_or(ReadError::Gone)?,
+            fingerprint: self.fingerprint(element)?,
+        })
+    }
+
+    pub fn node(&self, element: &UiaElementRef) -> ReadResult<Node> {
+        let key = self.element_key(element)?;
         let is_root = self.uia.same(&self.root, element)?;
-        let menu_bar_item = if !is_root && fingerprint.control_type == MENU_ITEM {
+        let menu_bar_item = if !is_root && key.fingerprint.control_type == MENU_ITEM {
             let parent = self.uia.parent(element)?.ok_or(ReadError::Unreadable)?;
             self.contained(&parent)?;
             self.uia.control_type(&parent)? == MENU_BAR
@@ -133,7 +145,7 @@ impl<'a> UiWindow<'a> {
             false
         };
         let role = role(
-            fingerprint.control_type,
+            key.fingerprint.control_type,
             self.uia.password(element)?,
             is_root,
             menu_bar_item,
@@ -141,13 +153,7 @@ impl<'a> UiWindow<'a> {
         Ok(Node {
             role,
             token: Element {
-                key: ElementKey {
-                    pid: self.pid,
-                    generation: self.generation,
-                    hwnd: self.window.root.number,
-                    runtime_id,
-                    fingerprint,
-                },
+                key,
                 proof: self.window.proof.clone(),
                 name: self.uia.name(element)?,
             },
@@ -271,31 +277,28 @@ impl<'a> UiWindow<'a> {
 
     pub fn focused(&self, native: Option<u32>) -> ReadResult<Option<ElementHandle>> {
         let Some(hwnd) = native else { return Ok(None) };
+        Ok(Some(focused_node(self, hwnd)?.handle()))
+    }
+
+    fn focused_binding(&self, hwnd: u32) -> ReadResult<()> {
+        current(self.process, self.generation)?;
+        self.confirm()?;
         if !window_owner(hwnd).is_ok_and(|(pid, _)| pid == self.pid)
             || root_window_number(hwnd) != Some(self.window.root.number)
         {
             return Err(ReadError::Unreadable);
         }
-        let found = match self.uia.focused()? {
-            Some(focused) if self.uia.native_window(&focused)? == Some(hwnd) => focused,
-            _ => self.uia.at_window(hwnd)?,
-        };
-        if self.uia.native_window(&found)? != Some(hwnd) {
-            return Err(ReadError::Unreadable);
-        }
-        let node = self.node(&found)?;
-        self.find(&node.token.key)?;
         let thread = self.window.proof.content_window_and_thread().1;
         let now =
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
-        if now.focus != native
+        if now.focus != Some(hwnd)
             || !now.active.is_some_and(|active| {
                 active == self.window.root.number || active == self.window.content()
             })
         {
             return Err(ReadError::Unreadable);
         }
-        Ok(Some(node.handle()))
+        Ok(())
     }
 
     pub fn find(&self, key: &ElementKey) -> ReadResult<UiaElementRef> {
@@ -367,33 +370,13 @@ impl<'a> UiWindow<'a> {
         *count = count.checked_sub(1).ok_or(ReadError::Bound)?;
         let node = self.node(element)?;
         let enabled = self.enabled(element)?;
-        let mut children = Vec::new();
-        let mut unreadable_children = 0;
-        let mut next = self.uia.child(element).or_else(|e| {
-            recoverable(e.into()).map(|()| {
-                unreadable_children += 1;
-                None
-            })
-        })?;
-        while let Some(child) = next {
-            if depth == 0 || *count == 0 {
-                unreadable_children += 1;
-                break;
-            }
-            match self.tree_inner(&child, depth - 1, count, values) {
-                Ok(child) => children.push(child),
-                Err(error) => {
-                    recoverable(error)?;
-                    unreadable_children += 1;
-                }
-            }
-            next = self.uia.sibling(&child).or_else(|e| {
-                recoverable(e.into()).map(|()| {
-                    unreadable_children += 1;
-                    None
-                })
-            })?;
-        }
+        let (children, unreadable_children) = read_children(
+            depth,
+            count,
+            self.uia.child(element).map_err(ReadError::from),
+            |child| Ok(self.uia.sibling(child)?),
+            |child, depth, count| self.tree_inner(child, depth, count, values),
+        )?;
         let candidate_value = values
             && matches!(
                 node.role.as_str(),
@@ -499,9 +482,153 @@ impl<'a> UiWindow<'a> {
     }
 }
 
+trait FocusScope {
+    type Ref;
+    type Node;
+
+    fn focused_element(&self) -> ReadResult<Option<Self::Ref>>;
+    fn native_window(&self, element: &Self::Ref) -> ReadResult<Option<u32>>;
+    fn at_window(&self, hwnd: u32) -> ReadResult<Self::Ref>;
+    fn node(&self, element: &Self::Ref) -> ReadResult<Self::Node>;
+    fn key(node: &Self::Node) -> &ElementKey;
+    fn element_key(&self, element: &Self::Ref) -> ReadResult<ElementKey>;
+    fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref>;
+    fn is_root(&self, element: &Self::Ref) -> ReadResult<bool>;
+    fn same(&self, left: &Self::Ref, right: &Self::Ref) -> ReadResult<bool>;
+    fn focused_binding(&self, hwnd: u32) -> ReadResult<()>;
+}
+
+impl FocusScope for UiWindow<'_> {
+    type Ref = UiaElementRef;
+    type Node = Node;
+
+    fn focused_element(&self) -> ReadResult<Option<Self::Ref>> {
+        Ok(self.uia.focused()?)
+    }
+
+    fn native_window(&self, element: &Self::Ref) -> ReadResult<Option<u32>> {
+        Ok(self.uia.native_window(element)?)
+    }
+
+    fn at_window(&self, hwnd: u32) -> ReadResult<Self::Ref> {
+        Ok(self.uia.at_window(hwnd)?)
+    }
+
+    fn node(&self, element: &Self::Ref) -> ReadResult<Node> {
+        self.node(element)
+    }
+
+    fn key(node: &Node) -> &ElementKey {
+        &node.token.key
+    }
+
+    fn element_key(&self, element: &Self::Ref) -> ReadResult<ElementKey> {
+        self.element_key(element)
+    }
+
+    fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref> {
+        self.find(key)
+    }
+
+    fn is_root(&self, element: &Self::Ref) -> ReadResult<bool> {
+        Ok(self.uia.same(&self.root, element)?)
+    }
+
+    fn same(&self, left: &Self::Ref, right: &Self::Ref) -> ReadResult<bool> {
+        Ok(self.uia.same(left, right)?)
+    }
+
+    fn focused_binding(&self, hwnd: u32) -> ReadResult<()> {
+        self.focused_binding(hwnd)
+    }
+}
+
+fn focused_node<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
+    scope.focused_binding(hwnd)?;
+    let found = match scope.focused_element()? {
+        Some(focused) => match scope.native_window(&focused)? {
+            Some(native) if native == hwnd => focused,
+            None => match virtual_focus(scope, &focused, hwnd) {
+                Ok(node) => return Ok(node),
+                Err(_) => scope.at_window(hwnd)?,
+            },
+            _ => scope.at_window(hwnd)?,
+        },
+        None => scope.at_window(hwnd)?,
+    };
+    if scope.native_window(&found)? != Some(hwnd) {
+        return Err(ReadError::Unreadable);
+    }
+    let node = scope.node(&found)?;
+    scope.find(S::key(&node))?;
+    scope.focused_binding(hwnd)?;
+    Ok(node)
+}
+
+fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> ReadResult<S::Node> {
+    // Global UIA focus can name an HWND-less element in another window, even
+    // in the same process. Read its node only after a lookup from the bound root.
+    let key = scope.element_key(candidate)?;
+    let resolved = scope.find(&key)?;
+    if scope.is_root(&resolved)?
+        || scope.native_window(&resolved)?.is_some()
+        || !scope.same(candidate, &resolved)?
+    {
+        return Err(ReadError::Unreadable);
+    }
+    let node = scope.node(&resolved)?;
+    // UIA focus can move between virtual elements without changing hwndFocus.
+    let now = scope.focused_element()?.ok_or(ReadError::Gone)?;
+    if S::key(&node) != &key
+        || scope.native_window(&now)?.is_some()
+        || !scope.same(&resolved, &now)?
+        || scope.element_key(&now)? != key
+    {
+        return Err(ReadError::Unreadable);
+    }
+    scope.focused_binding(hwnd)?;
+    Ok(node)
+}
+
 fn recoverable(error: ReadError) -> ReadResult<()> {
     match error {
         ReadError::Replaced | ReadError::Deadline | ReadError::Permission => Err(error),
         _ => Ok(()),
     }
+}
+
+fn read_children<T>(
+    depth: usize,
+    count: &mut usize,
+    first: ReadResult<Option<T>>,
+    mut sibling: impl FnMut(&T) -> ReadResult<Option<T>>,
+    mut read: impl FnMut(&T, usize, &mut usize) -> ReadResult<RawElement>,
+) -> ReadResult<(Vec<RawElement>, usize)> {
+    let mut children = Vec::new();
+    let mut unreadable = 0;
+    let mut next = first;
+    loop {
+        let child = match next {
+            Ok(Some(child)) => child,
+            Ok(None) => break,
+            Err(error) => {
+                recoverable(error)?;
+                unreadable += 1;
+                break;
+            }
+        };
+        if depth == 0 || *count == 0 {
+            unreadable += 1;
+            break;
+        }
+        match read(&child, depth - 1, count) {
+            Ok(child) => children.push(child),
+            Err(error) => {
+                recoverable(error)?;
+                unreadable += 1;
+            }
+        }
+        next = sibling(&child);
+    }
+    Ok((children, unreadable))
 }

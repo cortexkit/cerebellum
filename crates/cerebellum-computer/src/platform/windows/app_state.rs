@@ -397,47 +397,28 @@ impl WindowsAppStateSource {
             let active = values
                 .then(|| active_window(&windows).ok().flatten())
                 .flatten();
-            let mut raw = RawAppState {
-                roots: Vec::new(),
-                focused: None,
-                unreadable_subtrees: windows.unreadable,
-                read_bound_reached: false,
-            };
+            let mut focused = None;
             let mut count = bounds.max_elements;
-            for window in &windows.eligible {
-                let scope = UiWindow::new(uia, process, pid, generation, window);
-                let tree = scope.and_then(|scope| {
+            let mut raw = collect_forest(
+                windows.unreadable,
+                windows.eligible.iter().map(|window| {
+                    let scope = UiWindow::new(uia, process, pid, generation, window)?;
                     let mut root =
                         scope.tree(scope.root(), bounds.max_depth, &mut count, values)?;
                     let is_active =
                         active.is_some_and(|(active, _)| active.root.number == window.root.number);
                     root.focused_window = is_active;
-                    if values && is_active {
-                        if let Some((_, info)) = active {
-                            raw.focused = scope.focused(info.focus).ok().flatten();
-                        }
-                    }
+                    let focus = active
+                        .filter(|_| is_active)
+                        .and_then(|(_, info)| scope.focused(info.focus).ok().flatten());
                     scope.confirm()?;
+                    if is_active {
+                        focused = focus;
+                    }
                     Ok(root)
-                });
-                match tree {
-                    Ok(root) => {
-                        raw.unreadable_subtrees += unreadable_children(&root);
-                        raw.roots.push(root);
-                    }
-                    Err(ReadError::Bound) => {
-                        raw.read_bound_reached = true;
-                        break;
-                    }
-                    Err(
-                        error @ (ReadError::Deadline
-                        | ReadError::Gone
-                        | ReadError::Replaced
-                        | ReadError::Permission),
-                    ) => return Err(error),
-                    Err(_) => raw.unreadable_subtrees += 1,
-                }
-            }
+                }),
+            )?;
+            raw.focused = focused;
             Ok(raw)
         })?;
         let mut cache = self
@@ -462,6 +443,40 @@ impl WindowsAppStateSource {
             .collect();
         Ok(RawAppState { roots, ..raw })
     }
+}
+
+fn collect_forest(
+    unreadable_windows: usize,
+    trees: impl IntoIterator<Item = ReadResult<RawElement>>,
+) -> ReadResult<RawAppState> {
+    let mut raw = RawAppState {
+        roots: Vec::new(),
+        focused: None,
+        unreadable_subtrees: unreadable_windows,
+        read_bound_reached: false,
+    };
+    for tree in trees {
+        match tree {
+            Ok(root) => {
+                raw.unreadable_subtrees += unreadable_children(&root);
+                raw.roots.push(root);
+            }
+            Err(ReadError::Bound) => {
+                raw.read_bound_reached = true;
+                break;
+            }
+            Err(
+                error @ (ReadError::Deadline
+                | ReadError::Gone
+                | ReadError::Replaced
+                | ReadError::Permission),
+            ) => {
+                return Err(error);
+            }
+            Err(_) => raw.unreadable_subtrees += 1,
+        }
+    }
+    Ok(raw)
 }
 
 fn unreadable_children(root: &RawElement) -> usize {
