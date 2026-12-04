@@ -54,6 +54,29 @@ pub fn after_next_server_grab(connection: &Connection, action: impl FnOnce() + S
         .is_none());
 }
 
+pub fn after_next_server_ungrab(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .after_keyboard_ungrab
+        .replace(Box::new(action))
+        .is_none());
+}
+
+pub fn expire_read_wait_in_grab(connection: &Connection) {
+    use x11rb::rust_connection::{PollMode, Stream as _};
+
+    let stream = connection.wire.stream();
+    assert_ne!(
+        stream.1.load(Ordering::Acquire) & super::super::KEYBOARD_GRAB,
+        0
+    );
+    let _expired = super::super::bracket_scope(Instant::now());
+    let error = stream.poll(PollMode::Readable).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
 pub fn fail_next_ungrab_sync(connection: &Connection) {
     connection
         .button_probe

@@ -215,24 +215,42 @@ fn run_posts(
         if typing.plan.units().next().is_none() {
             return Ok(());
         }
-        let (history, mut classified) = {
+        let (history, classified) = {
             let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
             check()?;
             let history = target.seat.watch_keyboard_focus(target.window.id)?;
-            #[cfg(feature = "desk-probe")]
-            let _reading = events.is_none().then(|| {
-                cerebellum_linux::desk_trace::phase(
-                    "keyboard",
-                    "AT-SPI focus with both X input-focus checks",
+            let classification_began = Instant::now();
+            if let Some(events) = &mut events {
+                // Registration is confirmed before classification. Discard
+                // focus events from bringing the target window forward before
+                // the walk, so a change during or after classification is
+                // still visible to the ordered history check before each down.
+                let fence = classification_began + SUBSCRIBE_LIMIT;
+                cerebellum_linux::atspi::bounded(
+                    deadline.map_or(fence, |limit| fence.min(limit)),
+                    events.begin_classification(),
                 )
-            });
-            // Without a confirmed listener retain both the original initial
-            // read and the complete revalidation on every unit.
-            let classified = events.is_none().then(|| (typing.floor)(target, deadline));
+                .map_err(|_| focus::UNREADABLE)?;
+            }
+            #[cfg(feature = "desk-probe")]
+            let _reading = cerebellum_linux::desk_trace::phase(
+                "keyboard",
+                "AT-SPI focus with both X input-focus checks",
+            );
+            let classified = (typing.floor)(target, deadline);
             // Report the cutoff or a focus change before an incomplete read.
             check()?;
             target.seat.require_unchanged_focus(history)?;
-            (history, classified.transpose()?)
+            let classified = classified?;
+            if cutoff.is_some() && events.is_some() {
+                target
+                    .seat
+                    .typing_costs
+                    .lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .record_classification(first_began);
+            }
+            (history, classified)
         };
         for (index, unit) in typing.plan.units().enumerate() {
             let began = Instant::now();
@@ -247,7 +265,7 @@ fn run_posts(
                     std::thread::sleep(POLL.min(typing.interval.saturating_sub(since.elapsed())));
                 }
             }
-            let work_began = if index == 0 {
+            let work_began = if index == 0 && events.is_none() {
                 first_began
             } else {
                 Instant::now()
@@ -267,56 +285,41 @@ fn run_posts(
             let unit_result = (|| {
                 let end = Instant::now() + GRAB_LIMIT;
                 let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
-                let _unit = x11::bracket_scope(grab_deadline);
-                target.require_active()?;
-                target.seat.require_unchanged_focus(history)?;
-                desk_step!(
-                    "keyboard",
-                    "under-grab receiving X client proof",
-                    focus::require_client(target)
-                )?;
-                if let Some(events) = &mut events {
-                    if classified.is_none() {
-                        // The activation can itself cause focus signals. Fence
-                        // those out before the first full walk, not after it.
-                        cerebellum_linux::atspi::bounded(
-                            grab_deadline,
-                            events.begin_classification(),
-                        )
-                        .map_err(|_| focus::UNREADABLE)?;
-                        #[cfg(feature = "desk-probe")]
-                        let _reading = cerebellum_linux::desk_trace::phase(
-                            "keyboard",
-                            "AT-SPI focus with both X input-focus checks",
-                        );
-                        classified = Some((typing.floor)(target, Some(grab_deadline))?);
-                    }
-                }
-                let classified = classified.as_ref().ok_or(focus::UNREADABLE)?;
-                let extents = if events.is_some() {
-                    classified.extents_under_grab(grab_deadline)
-                } else {
-                    classified.verify_under_grab(grab_deadline)
-                };
-                check()?;
-                let extents = extents?;
-                desk_step!(
-                    "keyboard",
-                    if extents.is_some() {
-                        "under-grab window proof by screen extents"
+                {
+                    let _unit = x11::bracket_scope(grab_deadline);
+                    target.require_active()?;
+                    target.seat.require_unchanged_focus(history)?;
+                    desk_step!(
+                        "keyboard",
+                        "under-grab receiving X client proof",
+                        focus::require_client(target)
+                    )?;
+                    let extents = if events.is_some() {
+                        classified.extents_under_grab(grab_deadline)
                     } else {
-                        "under-grab window proof by single mapped client"
-                    },
-                    focus::require_window(target, extents)
-                )?;
-                if Instant::now() >= grab_deadline {
-                    return Err(focus::UNREADABLE);
+                        classified.verify_under_grab(grab_deadline)
+                    };
+                    check()?;
+                    let extents = extents?;
+                    desk_step!(
+                        "keyboard",
+                        if extents.is_some() {
+                            "under-grab window proof by screen extents"
+                        } else {
+                            "under-grab window proof by single mapped client"
+                        },
+                        focus::require_window(target, extents)
+                    )?;
                 }
                 for &step in unit {
                     let down = step.down();
                     let code = step.code();
                     if down {
+                        let _unit = x11::bracket_scope(grab_deadline);
                         check()?;
+                        if Instant::now() >= grab_deadline {
+                            return Err(focus::UNREADABLE);
+                        }
                         target.check()?;
                         typing
                             .plan
@@ -328,6 +331,9 @@ fn run_posts(
                             classified.verify_focus_history(events, grab_deadline)?;
                         }
                         check()?;
+                        if Instant::now() >= grab_deadline {
+                            return Err(focus::UNREADABLE);
+                        }
                         if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
                             return Err("fronting_bound_exceeded");
                         }
@@ -340,12 +346,11 @@ fn run_posts(
                         // Cleanup can still attempt the up, but cannot confirm it.
                         return Err("fronting_bound_exceeded");
                     }
-                    // A planned up only undoes a held press. It goes to the
-                    // retained wire even if focus or permission changed, without
-                    // evidence that the same recipient will receive it.
-                    let _posted = held
-                        .deadline
-                        .map_or_else(x11::operation_scope, x11::bracket_scope);
+                    // The grab may outlive the 75 ms pre-down bound only to
+                    // finish an admitted unit, within the held-input deadline.
+                    // A paired up stays on the retained wire; its recipient
+                    // is not proved to be the same as the down's.
+                    let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
                     let observed =
                         typing
                             .plan
@@ -382,18 +387,17 @@ fn run_posts(
                         check()?;
                     }
                 }
+                let _posted = x11::bracket_scope(held.deadline.unwrap_or(grab_deadline));
                 x.check().map_err(|_| UNAVAILABLE)?;
                 Ok(())
             })();
-            if unit_result == Err(UNAVAILABLE) {
-                drop(grab);
-            } else {
-                if unit_result.is_err() && !held.keys.is_empty() {
-                    cleaned = Some(held.release());
-                }
-                debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
-                grab.finish().map_err(|_| UNAVAILABLE)?;
+            if unit_result.is_err() && !held.keys.is_empty() {
+                cleaned = Some(held.release());
             }
+            debug_assert!(held.keys.is_empty(), "a typing unit must release every key");
+            // A read timeout can leave the observer wire usable. Check the
+            // ungrab outside the expired unit scope before giving up the wire.
+            grab.finish().map_err(|_| UNAVAILABLE)?;
             #[cfg(feature = "desk-probe")]
             drop(hold);
             unit_result?;
@@ -403,7 +407,7 @@ fn run_posts(
                     .typing_costs
                     .lock()
                     .map_err(|_| UNAVAILABLE)?
-                    .record_unit(work_began, events.is_some(), index == 0);
+                    .record_unit(work_began, Instant::now(), events.is_some(), index == 0);
             }
             report.units_posted += 1;
             report.slowest_unit_ms = report
@@ -703,6 +707,14 @@ pub fn run(
     if let Err(reason) = outcome {
         output.stop = Some(stop(reason));
     }
+    #[cfg(feature = "desk-probe")]
+    if keyboard {
+        cerebellum_linux::desk_trace::note(
+            "keyboard",
+            "typing posts returned",
+            format_args!("{}", output.posts_returned),
+        );
+    }
     hooks.finished(&BracketOutcome {
         report: output.clone(),
         person_input_during_fronting: person,
@@ -844,18 +856,31 @@ impl Restore {
             )
         };
         let failed = || {
+            let recovered;
+            let observation = if x.is_disconnected() {
+                recovered = x.reopen_proven().ok();
+                recovered.as_ref()
+            } else {
+                Some(x)
+            };
             (
                 RestoreStatus::Failed {
-                    left_in_front: x
-                        .active_window()
-                        .ok()
-                        .flatten()
-                        .and_then(|id| x.owner_pid(id).ok().flatten()),
+                    left_in_front: observation.and_then(|wire| {
+                        wire.active_window()
+                            .ok()
+                            .flatten()
+                            .and_then(|id| wire.owner_pid(id).ok().flatten())
+                    }),
                 },
                 false,
-                false,
+                x.is_disconnected(),
             )
         };
+        // A fresh wire can identify what was left in front, but cannot replay
+        // the hardware input or window destruction events that restore needs.
+        if x.is_disconnected() {
+            return failed();
+        }
         loop {
             if !confirmed && Instant::now() >= self.settle_end {
                 return failed();

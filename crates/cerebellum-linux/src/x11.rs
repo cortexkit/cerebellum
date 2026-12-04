@@ -209,6 +209,24 @@ impl Drop for GrabScope<'_> {
 
 struct BoundedStream(DefaultStream, AtomicUsize);
 
+#[derive(Debug)]
+struct ReadReplyTimeout;
+
+impl std::fmt::Display for ReadReplyTimeout {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("timed out waiting for an X reply")
+    }
+}
+
+impl std::error::Error for ReadReplyTimeout {}
+
+fn read_reply_timed_out(error: &ReplyError) -> bool {
+    matches!(error,
+        ReplyError::ConnectionError(x11rb::errors::ConnectionError::IoError(io_error))
+            if io_error.get_ref().is_some_and(|cause| cause.is::<ReadReplyTimeout>())
+    )
+}
+
 fn check_deadline() -> io::Result<()> {
     if io_limits().0.is_some_and(|end| Instant::now() >= end) {
         return Err(io::ErrorKind::TimedOut.into());
@@ -292,8 +310,15 @@ impl BoundedStream {
 
 impl Stream for BoundedStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
-        self.wait_ready(mode)
-            .inspect_err(|error| self.shut_down_on_grab_io_failure(error))
+        self.wait_ready(mode).map_err(|error| {
+            // A stalled reply does not damage the request stream. Let the
+            // grab guard attempt a checked ungrab before closing the socket.
+            if error.kind() == io::ErrorKind::TimedOut && !mode.writable() {
+                return io::Error::new(io::ErrorKind::TimedOut, ReadReplyTimeout);
+            }
+            self.shut_down_on_grab_io_failure(&error);
+            error
+        })
     }
 
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
@@ -634,6 +659,15 @@ impl Connection {
         self.disconnected.load(Ordering::Acquire)
     }
 
+    /// Open another connection to the same proven X server, verifying its peer again.
+    pub fn reopen_proven(&self) -> Result<Self, Error> {
+        match &self.source {
+            WireSource::Proven(server) => Self::open_proven(server),
+            #[cfg(test)]
+            WireSource::InMemoryFixture => Err(Error::SessionUnproven),
+        }
+    }
+
     fn grab_scope(&self) -> GrabScope<'_> {
         let grabs = &self.wire.stream().1;
         grabs.fetch_add(1, Ordering::AcqRel);
@@ -962,13 +996,12 @@ impl Connection {
 
     pub fn drain_input_with_deadline(&self) -> Result<Vec<InputReading>, InputDrainError> {
         check_deadline().map_err(|_| InputDrainError::SyncDeadline)?;
-        self.sync_sequence_raw().map_err(|error| match &error {
-            ReplyError::ConnectionError(x11rb::errors::ConnectionError::IoError(io_error))
-                if io_error.kind() == io::ErrorKind::TimedOut && check_deadline().is_err() =>
-            {
+        self.sync_sequence_raw().map_err(|error| {
+            if read_reply_timed_out(&error) {
                 InputDrainError::SyncDeadline
+            } else {
+                InputDrainError::Wire(error.into())
             }
-            _ => InputDrainError::Wire(error.into()),
         })?;
         self.drain_pending_input().map_err(InputDrainError::Wire)
     }

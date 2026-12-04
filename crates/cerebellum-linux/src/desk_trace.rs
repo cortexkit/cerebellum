@@ -84,6 +84,10 @@ impl Event {
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
 }
 
 impl fmt::Display for Event {

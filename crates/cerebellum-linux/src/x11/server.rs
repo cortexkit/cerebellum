@@ -352,6 +352,9 @@ mod tests {
         let proven = ProvenX11Server::for_fixture_at(&directory.0, &first, None).unwrap();
         let desktop = Connection::open_proven(&proven).unwrap();
         assert!(desktop.button_recorder().is_ok());
+        let closed = Connection::open_proven(&proven).unwrap();
+        closed.disconnect();
+        assert!(closed.reopen_proven().is_ok());
 
         let other = ProvenX11Server::for_fixture(&second, None).unwrap();
         assert_ne!(other.0.pid(), proven.0.pid());
@@ -365,6 +368,10 @@ mod tests {
         fs::hard_link(socket(&second), &selected).unwrap();
         assert!(matches!(
             Connection::open_proven(&proven),
+            Err(Error::SessionUnproven)
+        ));
+        assert!(matches!(
+            closed.reopen_proven(),
             Err(Error::SessionUnproven)
         ));
         assert!(matches!(

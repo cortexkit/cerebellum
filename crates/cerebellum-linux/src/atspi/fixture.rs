@@ -303,6 +303,7 @@ pub struct Effects {
     focus_events: Arc<FocusEvents>,
     pub collection_calls: AtomicUsize,
     pub collection_fails: AtomicBool,
+    pub collection_stalls: AtomicBool,
 }
 
 impl Effects {
@@ -319,7 +320,7 @@ struct Collection(Arc<Effects>);
 
 #[zbus::interface(name = "org.a11y.atspi.Collection")]
 impl Collection {
-    fn get_matches(
+    async fn get_matches(
         &self,
         rule: CollectionRule,
         sortby: u32,
@@ -345,6 +346,9 @@ impl Collection {
         }
         if self.0.collection_fails.load(Ordering::SeqCst) {
             return Err(fdo::Error::Failed("fixture Collection failure".into()));
+        }
+        if self.0.collection_stalls.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let matching = match self.0.focus() {
             KeyboardFocus::None => &[][..],

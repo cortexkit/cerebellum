@@ -36,6 +36,7 @@ tests=(
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_overlong_text_refuses_before_fronting_or_posting
+    native_x11_confirmed_history_classifies_before_the_first_grab
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
     native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus
@@ -57,6 +58,7 @@ tests=(
     native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts
     native_x11_grab_panic_disconnects_and_releases_the_server
     native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects
+    native_x11_stalled_read_restores_only_if_ungrab_is_confirmed
     native_x11_cancel_after_down_still_releases_on_the_retained_wire
     native_x11_cutoff_after_down_still_releases_on_the_retained_wire
     native_x11_session_switch_after_down_does_not_redirect_releases

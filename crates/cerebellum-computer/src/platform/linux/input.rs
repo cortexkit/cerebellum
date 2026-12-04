@@ -153,11 +153,10 @@ impl Seat {
         });
         match result {
             Ok(observation) => Ok(observation),
-            // A read-only sync timeout did not drain events. Keep the stream
-            // so the next phase can take a fresh sample of hardware input.
-            Err(InputDrainError::SyncDeadline) if echo.is_none() => {
-                Err(ObservationFailure::Deadline)
-            }
+            // A stalled sync reply did not drain events. Refuse an unverified
+            // post, but keep the stream; a later drain treats any late echo
+            // as other input rather than crediting it to a different post.
+            Err(InputDrainError::SyncDeadline) => Err(ObservationFailure::Deadline),
             Err(_) => {
                 observer.watches.clear();
                 self.live.store(false, Ordering::Release);

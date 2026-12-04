@@ -202,23 +202,21 @@ mod linux {
         }
 
         fn trace_details(&mut self) -> io::Result<()> {
-            self.trace_grab_times().map(drop)
+            self.typing_trace().map(drop)
         }
 
-        fn trace_grab_times(&mut self) -> io::Result<Vec<Duration>> {
+        fn typing_trace(&mut self) -> io::Result<TypingTrace> {
             let (omitted, events) = self.trace.drain();
-            let mut grabs = Vec::new();
+            let mut trace = TypingTrace::default();
             if omitted != 0 {
                 writeln!(self.log, "trace: {omitted} older records omitted")?;
             }
             for event in events {
-                if event.request() == "hold X11 server grab" {
-                    grabs.push(event.elapsed());
-                }
+                trace.observe(&event);
                 writeln!(self.log, "{event}")?;
             }
             self.log.flush()?;
-            Ok(grabs)
+            Ok(trace)
         }
 
         fn cleanup_editor(&mut self) -> Result<()> {
@@ -1082,6 +1080,37 @@ mod linux {
     }
 
     #[derive(Default)]
+    struct TypingTrace {
+        grabs: Vec<Duration>,
+        posts: Option<u64>,
+    }
+
+    impl TypingTrace {
+        fn observe(&mut self, event: &cerebellum_linux::desk_trace::Event) {
+            match event.request() {
+                "hold X11 server grab" => self.grabs.push(event.elapsed()),
+                "typing posts returned" => self.posts = event.detail().and_then(|n| n.parse().ok()),
+                _ => {}
+            }
+        }
+
+        fn posts(&self, reply: &Value) -> Option<u64> {
+            // Successful replies omit the post count. The bracket trace has
+            // the count of requests that actually returned, not an estimate.
+            reply["posts_returned"].as_u64().or(self.posts)
+        }
+    }
+
+    fn repeat_succeeded(reply: &Value, posts: Option<u64>, length: usize) -> bool {
+        posts == Some(2 * length as u64)
+            && matches!(
+                reply["outcome"].as_str(),
+                Some("delivery_unconfirmed" | "completed")
+            )
+            && reply["fronting"]["restore"] == "restored"
+    }
+
+    #[derive(Default)]
     struct RepeatStats {
         succeeded: usize,
         refusals: BTreeMap<String, usize>,
@@ -1179,18 +1208,19 @@ mod linux {
                         let reply = probe.call("computer.type", json!({"target":&app.subject,"text":&REPEAT_TEXT[..*length]})).await;
                         let elapsed = began.elapsed();
                         stats.calls.push(elapsed);
-                        let grabs = run.trace_grab_times()?;
-                        stats.grabs.extend(&grabs);
+                        let trace = run.typing_trace()?;
+                        stats.grabs.extend(&trace.grabs);
                         if mismatch.load(Ordering::Acquire) {
                             return Err("the served typing target was not the owned scratch window".into());
                         }
                         let outcome = reply["outcome"].as_str().unwrap_or("missing_outcome");
                         let reason = reply["reason"].as_str().unwrap_or("no_reason");
                         let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
-                        let posts = reply["posts_returned"].as_u64().unwrap_or_default();
-                        let balanced = posts / 2;
-                        run.detail(format_args!("{toolkit} attempt {attempt}: {balanced}/{length} balanced lowercase taps in {elapsed:?}; per-unit grab holds={grabs:?}; outcome={outcome} reason={reason} posts={posts} restore={restore}"))?;
-                        if posts == 2 * *length as u64 && matches!(outcome, "delivery_unconfirmed" | "completed") && restore == "restored" {
+                        let posts = trace.posts(&reply);
+                        let balanced = posts.map_or_else(|| "unknown".to_owned(), |n| (n / 2).to_string());
+                        let post_count = posts.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                        run.detail(format_args!("{toolkit} attempt {attempt}: {balanced}/{length} balanced lowercase taps in {elapsed:?}; per-unit grab holds={:?}; outcome={outcome} reason={reason} posts={post_count} restore={restore}", trace.grabs))?;
+                        if repeat_succeeded(&reply, posts, *length) {
                             stats.succeeded += 1;
                         } else {
                             *stats.refusals.entry(format!("{outcome}/{reason} (restore={restore})")).or_default() += 1;
@@ -1656,6 +1686,32 @@ mod linux {
             );
             assert_eq!(median_and_max(&mut []), (None, None));
         }
+
+        #[tokio::test]
+        async fn repeat_counts_completed_using_returned_posts_from_the_trace() {
+            let trace = Trace::default();
+            trace
+                .scope("typing fixture", async {
+                    cerebellum_linux::desk_trace::note(
+                        "keyboard",
+                        "typing posts returned",
+                        format_args!("8"),
+                    );
+                })
+                .await;
+            let mut typing = TypingTrace::default();
+            for event in trace.drain().1 {
+                typing.observe(&event);
+            }
+            let mut reply = json!({"outcome": "completed", "fronting": {"restore": "restored"}});
+            assert_eq!(typing.posts(&reply), Some(8));
+            assert!(repeat_succeeded(&reply, typing.posts(&reply), 4));
+            assert!(!repeat_succeeded(&reply, typing.posts(&reply), 8));
+            reply["posts_returned"] = json!(2);
+            assert_eq!(typing.posts(&reply), Some(2));
+            assert!(!repeat_succeeded(&reply, typing.posts(&reply), 4));
+        }
+
         #[tokio::test]
         async fn typing_waits_for_a_successful_fresh_read() {
             let fresh = Cell::new(false);

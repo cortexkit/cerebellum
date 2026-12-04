@@ -2,10 +2,10 @@ use std::time::{Duration, Instant};
 
 use crate::dispatch::UnitPostCosts;
 
-// Floor estimates leave room for the first tree walk and ancestry read, then
-// distinguish bounded state/role reads from repeated walks on older registries.
-const FIRST_WITH_HISTORY: u64 = 35;
-const LATER_WITH_HISTORY: u64 = 8;
+// With a confirmed history, reserve the once-per-bracket classification
+// separately from the identical checks on each posting unit.
+const CLASSIFICATION: u64 = 27;
+const UNIT_WITH_HISTORY: u64 = 8;
 const FIRST_WITH_WALK: u64 = 55;
 const LATER_WITH_WALK: u64 = 30;
 const FRONT_AND_RESTORE: u64 = 40;
@@ -25,7 +25,8 @@ impl WorkCosts {
 }
 
 pub(in crate::platform::linux::input) struct TypingCosts {
-    history: WorkCosts,
+    classification: UnitPostCosts,
+    history_unit: UnitPostCosts,
     walk: WorkCosts,
     transition: UnitPostCosts,
 }
@@ -33,7 +34,8 @@ pub(in crate::platform::linux::input) struct TypingCosts {
 impl Default for TypingCosts {
     fn default() -> Self {
         Self {
-            history: WorkCosts::new(),
+            classification: UnitPostCosts::new(),
+            history_unit: UnitPostCosts::new(),
             walk: WorkCosts::new(),
             transition: UnitPostCosts::new(),
         }
@@ -41,44 +43,59 @@ impl Default for TypingCosts {
 }
 
 impl TypingCosts {
-    fn work(&mut self, history: bool) -> &mut WorkCosts {
-        if history {
-            &mut self.history
-        } else {
-            &mut self.walk
-        }
-    }
-
     pub(super) fn capacity(
-        &mut self,
+        &self,
         bound: u64,
         interval: Duration,
         history: bool,
         now: Instant,
     ) -> u64 {
         let transition = reserve(&self.transition, FRONT_AND_RESTORE, now);
-        let work = self.work(history);
-        let (first, later) = if history {
-            (FIRST_WITH_HISTORY, LATER_WITH_HISTORY)
+        let (classification, first, later) = if history {
+            let unit = reserve(&self.history_unit, UNIT_WITH_HISTORY, now);
+            (
+                reserve(&self.classification, CLASSIFICATION, now),
+                unit,
+                unit,
+            )
         } else {
-            (FIRST_WITH_WALK, LATER_WITH_WALK)
+            (
+                0,
+                reserve(&self.walk.first, FIRST_WITH_WALK, now),
+                reserve(&self.walk.later, LATER_WITH_WALK, now),
+            )
         };
-        let base = transition.saturating_add(reserve(&work.first, first, now));
-        let additional = round_up_ms(interval).saturating_add(reserve(&work.later, later, now));
+        let pacing = round_up_ms(interval);
+        #[cfg(feature = "desk-probe")]
+        cerebellum_linux::desk_trace::note(
+            "bracket",
+            "typing reserves",
+            format_args!("front_and_restore={transition} ms; pre_grab_classification={classification} ms; first_unit={first} ms; later_unit={later} ms; pacing={pacing} ms per gap"),
+        );
+        let base = transition
+            .saturating_add(classification)
+            .saturating_add(first);
+        let additional = pacing.saturating_add(later);
         bound
             .checked_sub(base)
             .map_or(0, |left| 1 + left / additional)
     }
 
-    pub(super) fn record_unit(&mut self, began: Instant, history: bool, first: bool) {
-        let now = Instant::now();
-        let work = self.work(history);
-        let costs = if first {
-            &mut work.first
+    pub(super) fn record_unit(&mut self, began: Instant, now: Instant, history: bool, first: bool) {
+        let costs = if history {
+            &mut self.history_unit
+        } else if first {
+            &mut self.walk.first
         } else {
-            &mut work.later
+            &mut self.walk.later
         };
         costs.record(round_up_ms(now.duration_since(began)), now);
+    }
+
+    pub(super) fn record_classification(&mut self, began: Instant) {
+        let now = Instant::now();
+        self.classification
+            .record(round_up_ms(now.duration_since(began)), now);
     }
 
     pub(super) fn record_transition(&mut self, front: Duration, restore_ms: u64) {
@@ -104,18 +121,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capacity_counts_the_first_walk_all_pacing_and_recent_slow_units() {
+    fn capacity_counts_classification_all_pacing_and_recent_slow_units() {
         let now = Instant::now();
         let interval = Duration::from_millis(20);
         let mut costs = TypingCosts::default();
-        // 40 ms to front and restore, 35 for the first unit, and 28 for each
-        // later unit (including its 20 ms pause).
+        // 40 ms to front and restore, 27 to classify, 8 per unit and 20 per gap.
         assert_eq!(costs.capacity(158, interval, true, now), 3);
         assert_eq!(costs.capacity(159, interval, true, now), 4);
         assert_eq!(costs.capacity(159, interval, false, now), 2);
-        costs.history.later.record(55, now);
+        costs.history_unit.record(55, now);
         assert_eq!(costs.capacity(200, interval, true, now), 2);
         let aged = now + crate::dispatch::UNIT_POST_COST_MAX_AGE;
         assert_eq!(costs.capacity(200, interval, true, aged), 5);
+    }
+
+    #[test]
+    fn later_history_units_evict_a_slow_first_unit_without_waiting_for_its_age() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(20);
+        let mut costs = TypingCosts::default();
+        costs.record_unit(now - Duration::from_millis(55), now, true, true);
+        assert_eq!(costs.capacity(200, interval, true, now), 2);
+        for _ in 0..8 {
+            costs.record_unit(now - Duration::from_millis(5), now, true, false);
+        }
+        assert_eq!(costs.capacity(200, interval, true, now), 5);
     }
 }

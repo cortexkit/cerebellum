@@ -255,6 +255,58 @@ fn deadline_drops_grab_without_losing_operation_scope() {
 }
 
 #[test]
+fn stalled_keyboard_read_leaves_the_wire_available_for_checked_ungrab() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        peer.request(xproto::GRAB_SERVER_REQUEST);
+        peer.sync();
+        // The reply to this query never arrives. The cleanup round trip can
+        // still confirm that the server processed UngrabServer.
+        peer.sync_request();
+        peer.request(xproto::UNGRAB_SERVER_REQUEST);
+        peer.sync();
+        peer.sync();
+        peer
+    });
+    let _operation = operation_scope();
+    let grab = control.grab_keyboard_server().unwrap();
+    {
+        let _short = bracket_scope(std::time::Instant::now() + Duration::from_millis(20));
+        assert!(matches!(
+            control.drain_input_with_deadline(),
+            Err(super::super::InputDrainError::SyncDeadline)
+        ));
+    }
+    assert_eq!(grab.finish(), Ok(()));
+    assert!(!control.is_disconnected());
+    assert!(control.drain_input_with_deadline().unwrap().is_empty());
+    let _peer = server.join().unwrap();
+}
+
+#[test]
+fn stalled_keyboard_grab_confirmation_is_checked_for_cleanup() {
+    let (control_wire, mut peer) = wire();
+    let control = control(control_wire);
+    let server = thread::spawn(move || {
+        peer.request(xproto::GRAB_SERVER_REQUEST);
+        peer.sync_request();
+        peer.request(xproto::UNGRAB_SERVER_REQUEST);
+        peer.sync();
+        peer.sync();
+        peer
+    });
+    let _operation = operation_scope();
+    assert!(matches!(
+        control.grab_keyboard_server(),
+        Err(Error::Connection)
+    ));
+    assert!(!control.is_disconnected());
+    assert_eq!(control.input_focus(), Ok(None));
+    let _peer = server.join().unwrap();
+}
+
+#[test]
 fn deadline_stalled_release_catcher_ungrabs_or_disconnects() {
     for confirm in [true, false] {
         let (control_wire, mut peer) = wire();

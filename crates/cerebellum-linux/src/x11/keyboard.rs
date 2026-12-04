@@ -1,7 +1,8 @@
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
 use super::{
-    bracket_scope, check_request_deadline, Connection, Error, GrabScope, IO_LIMIT, KEYBOARD_GRAB,
+    bracket_scope, check_request_deadline, read_reply_timed_out, Connection, Error, GrabScope,
+    IO_LIMIT, KEYBOARD_GRAB,
 };
 use std::sync::atomic::Ordering;
 
@@ -73,7 +74,12 @@ impl Connection {
             armed: true,
         };
         // A failed reply does not establish that GrabServer was not processed.
-        self.wire.grab_server()?.check()?;
+        if let Err(error) = self.wire.grab_server()?.check() {
+            if read_reply_timed_out(&error) {
+                grab.finish()?;
+            }
+            return Err(error.into());
+        }
         #[cfg(feature = "x11-test-support")]
         {
             let after = self.button_probe.lock().unwrap().after_keyboard_grab.take();
@@ -115,6 +121,19 @@ impl KeyboardGrab<'_> {
         let _short = bracket_scope(deadline);
         self.x.wire.ungrab_server()?.check()?;
         self.armed = false;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let after = self
+                .x
+                .button_probe
+                .lock()
+                .unwrap()
+                .after_keyboard_ungrab
+                .take();
+            if let Some(after) = after {
+                after();
+            }
+        }
         Ok(())
     }
 }
