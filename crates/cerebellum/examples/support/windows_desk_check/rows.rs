@@ -4,7 +4,8 @@ use super::{
 };
 use crate::readback::{
     app_state_readback, element_id, fixture_root_element_ids, fixture_zoom_matches,
-    password_element_id, text, FocusWitness, EDGE_FOCUS_MARKER,
+    foreground_block_refused, password_element_id, stall_recovered, text, FocusWitness,
+    EDGE_FOCUS_MARKER,
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{desktop_window_numbers, desktop_z_order, window_state_facts};
@@ -497,39 +498,8 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
             && fixture_zoom_matches(&zoom, az, fixture::FIRST),
         format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
-    let second = probe
-        .call(
-            run,
-            "E.stale setup",
-            "computer.read_state",
-            json!({"target":target,"zoom":bz}),
-            false,
-        )
-        .await?;
-    actions(run, probe, &mut child, target, az, a, b, &second).await?;
-
-    child.send(a, fixture::STALL)?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let partial = probe
-        .call(
-            run,
-            "S.partial",
-            "computer.read_state",
-            json!({"target":target}),
-            false,
-        )
-        .await?;
-    run.row(
-        "S.partial",
-        FIXTURE,
-        partial["outcome"] == "completed"
-            && partial["unreadable_subtrees"].as_u64().unwrap_or(0) > 0,
-        format_args!(
-            "stalled_ui_thread_ms=5000 unreadable_subtrees={}",
-            partial["unreadable_subtrees"]
-        ),
-    )?;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    actions(run, probe, target, az, a).await?;
+    blocking_action(run, probe, &child, target, az, a, true).await?;
 
     let cover_binary = run.scratch.join("windows-desk-cover.exe");
     fs::copy(env::current_exe()?, &cover_binary)?;
@@ -541,6 +511,9 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         .number;
     let _ = record_identity(run, "Win32 cover fixture", cover.pid())?;
     establish_cover_foreground(&mut child, a, &mut cover, covering).await?;
+    blocking_action(run, probe, &child, target, az, a, false).await?;
+    stale_actions(run, probe, &mut child, target, bz, a, b).await?;
+    stall_recovery(run, probe, &mut child, target, a).await?;
     capture(run, probe, &mut child, target, a, covering).await?;
     fronting(run, probe, &grant, &mut child, a, &mut cover, covering).await?;
     child.minimize(a)?;
@@ -564,17 +537,7 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn actions(
-    run: &mut Run,
-    probe: &Probe,
-    child: &mut Process,
-    target: &str,
-    az: &str,
-    a: u32,
-    b: u32,
-    second: &Value,
-) -> Result<()> {
+async fn actions(run: &mut Run, probe: &Probe, target: &str, az: &str, a: u32) -> Result<()> {
     let read = probe
         .call(
             run,
@@ -606,20 +569,13 @@ async fn actions(
             "secure_field_refused",
             None,
         ),
-        (
-            "E.blocking",
-            "CK DESK BLOCK",
-            "computer.press_element",
-            "dispatch_outcome_unknown",
-            None,
-        ),
     ] {
         let id = if row == "E.password" {
             password_element_id(&read)
-                .filter(|id| probe.calls.windows_element_window(id) == Some(a))
         } else {
             element_id(&read, label)
-        };
+        }
+        .filter(|id| probe.calls.windows_element_window(id) == Some(a));
         let Some(id) = id else {
             run.row(
                 row,
@@ -647,12 +603,11 @@ async fn actions(
                     false,
                 )
                 .await?;
-            text(&after).contains(marker) && !text(&after).contains(fixture::SECOND)
+            Some(fixture_zoom_matches(&after, az, fixture::FIRST) && text(&after).contains(marker))
         } else {
-            true
+            None
         };
-        let bounded = row != "E.blocking" || elapsed_ms < 5000;
-        run.row(row, FIXTURE, reply["outcome"] == expected && effect && bounded, format_args!("hwnd={a} element_id={id} outcome={} expected={expected} effect_on_exact_target={effect} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
+        run.row(row, FIXTURE, reply["outcome"] == expected && (expected != "completed" || effect == Some(true)), format_args!("hwnd={a} element_id={id} outcome={} expected={expected} effect_on_exact_target={effect:?} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
     }
     run.row(
         "E.provider_failed",
@@ -660,35 +615,241 @@ async fn actions(
         false,
         format_args!("stock Win32 proxy does not supply a controlled provider HRESULT failure"),
     )?;
-    child.close(b)?;
-    let end = Instant::now() + Duration::from_secs(2);
-    while window_owner(b).is_ok_and(|(pid, _)| pid == child.pid()) && Instant::now() < end {
+    Ok(())
+}
+
+async fn blocking_action(
+    run: &mut Run,
+    probe: &Probe,
+    child: &Process,
+    target: &str,
+    az: &str,
+    a: u32,
+    foreground: bool,
+) -> Result<()> {
+    let row = if foreground {
+        "E.blocking_foreground_refusal"
+    } else {
+        "E.blocking"
+    };
+    let read = probe
+        .call(
+            run,
+            row,
+            "computer.read_state",
+            json!({"target":target,"zoom":az}),
+            false,
+        )
+        .await?;
+    let id = element_id(&read, "CK DESK BLOCK")
+        .filter(|id| probe.calls.windows_element_window(id) == Some(a));
+    let foreground_owner = || {
+        let hwnd = foreground_window_number()?;
+        Some((hwnd, window_owner(hwnd).ok()?))
+    };
+    let front_before = foreground_owner();
+    let exact_fixture = || window_owner(a).is_ok_and(|(pid, _)| pid == child.pid());
+    let verified = exact_fixture()
+        && front_before.is_some_and(|(hwnd, (pid, _))| {
+            if foreground {
+                hwnd == a && pid == child.pid()
+            } else {
+                pid != child.pid()
+            }
+        });
+    let counts = child
+        .count(a, fixture::BLOCK_POSTS)
+        .zip(child.count(a, fixture::BLOCK_COMPLETED));
+    let (Some(id), Some((posts_before, completed_before))) = (id.filter(|_| verified), counts)
+    else {
+        return run.row(
+            row,
+            FIXTURE,
+            false,
+            format_args!("hwnd={a} requires_foreground={foreground} observed={front_before:?} element_id={id:?} fixture_counts={counts:?}; no action attempted"),
+        ).map_err(Into::into);
+    };
+    let began = Instant::now();
+    let reply = probe
+        .call(
+            run,
+            row,
+            "computer.press_element",
+            json!({"element_id":id}),
+            false,
+        )
+        .await?;
+    let elapsed_ms = began.elapsed().as_millis();
+    let front_after = foreground_owner();
+    let same_placement = exact_fixture() && front_after == front_before;
+    // Let the owned UI thread finish an observed blocking dispatch before the
+    // following rows ask its provider to read anything else.
+    let completed = !foreground
+        && wait_for_fixture(Duration::from_secs(6), || {
+            child
+                .count(a, fixture::BLOCK_COMPLETED)
+                .is_some_and(|count| count.checked_sub(completed_before) == Some(1))
+        })
+        .await;
+    let posts = child
+        .count(a, fixture::BLOCK_POSTS)
+        .and_then(|after| after.checked_sub(posts_before));
+    let effect = posts.is_some_and(|posts| posts != 0);
+    let pass = same_placement
+        && if foreground {
+            foreground_block_refused(&reply, posts)
+        } else {
+            reply["outcome"] == "dispatch_outcome_unknown"
+                && posts == Some(1)
+                && completed
+                && elapsed_ms < 5000
+        };
+    run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} block_completed={completed} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
+    Ok(())
+}
+
+async fn wait_for_fixture(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
+    loop {
+        if ready() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let gone = !window_owner(b).is_ok_and(|(pid, _)| pid == child.pid());
-    if let Some(id) = element_id(second, "CK DESK INVOKE") {
-        let stale = probe
+}
+
+async fn stall_recovery(
+    run: &mut Run,
+    probe: &Probe,
+    child: &mut Process,
+    target: &str,
+    a: u32,
+) -> Result<()> {
+    const ROW: &str = "S.stall_recovery";
+    let next = child
+        .count(a, fixture::STALL_COMPLETED)
+        .and_then(|count| count.checked_add(1))
+        .ok_or("owned fixture did not publish its stall counter")?;
+    child.send(a, fixture::STALL)?;
+    let recovered = wait_for_fixture(Duration::from_secs(7), || {
+        child.count(a, fixture::STALL_COMPLETED) == Some(next)
+    })
+    .await;
+    if !recovered {
+        run.row(
+            ROW,
+            FIXTURE,
+            false,
+            format_args!("hwnd={a} did not acknowledge completion of its 5000 ms stall"),
+        )?;
+        return Ok(());
+    }
+    let read = probe
+        .call(
+            run,
+            ROW,
+            "computer.read_state",
+            json!({"target":target}),
+            false,
+        )
+        .await?;
+    let complete = stall_recovered(&read) && text(&read).contains("CK DESK RESUMED");
+    run.row(
+        ROW,
+        FIXTURE,
+        complete,
+        format_args!(
+            "hwnd={a} stalled_ui_thread_ms=5000 outcome={} unreadable_subtrees={}",
+            read["outcome"], read["unreadable_subtrees"]
+        ),
+    )?;
+    Ok(())
+}
+
+async fn stale_actions(
+    run: &mut Run,
+    probe: &Probe,
+    child: &mut Process,
+    target: &str,
+    bz: &str,
+    a: u32,
+    b: u32,
+) -> Result<()> {
+    let window_set = |child: &mut Process, includes_b: bool| -> Result<bool> {
+        let windows = child.windows()?;
+        let expected_count = if includes_b { 2 } else { 1 };
+        Ok(windows.len() == expected_count
+            && windows.iter().any(|window| window.number == a)
+            && windows.iter().any(|window| window.number == b) == includes_b)
+    };
+    for (row, close_window, label) in [
+        ("E.stale", false, "CK DESK INVOKE"),
+        ("E.window_closed", true, "CK DESK BLOCK"),
+    ] {
+        let read = probe
             .call(
                 run,
-                "E.stale",
+                row,
+                "computer.read_state",
+                json!({"target":target,"zoom":bz}),
+                false,
+            )
+            .await?;
+        let id = element_id(&read, label).filter(|id| {
+            fixture_zoom_matches(&read, bz, fixture::SECOND)
+                && probe.calls.windows_element_window(id) == Some(b)
+        });
+        let both_owned = window_set(child, true)?;
+        let Some(id) = id.filter(|_| both_owned) else {
+            run.row(
+                row,
+                FIXTURE,
+                false,
+                format_args!("hwnd={b} no exact live reference from window B; no action attempted"),
+            )?;
+            continue;
+        };
+        let removed = if close_window {
+            child.close(b)?;
+            b
+        } else {
+            let Some(control) = child.invoke_control(b) else {
+                run.row(
+                    row,
+                    FIXTURE,
+                    false,
+                    format_args!("hwnd={b} owned invoke control not found; no action attempted"),
+                )?;
+                continue;
+            };
+            child.destroy_invoke(b, control)?;
+            control
+        };
+        let gone =
+            wait_for_fixture(Duration::from_secs(2), || window_owner(removed).is_err()).await;
+        if !gone || !window_set(child, !close_window)? {
+            run.row(row, FIXTURE, false, format_args!("hwnd={b} removed_hwnd={removed} gone={gone} close_window={close_window}; required window set not proven, no action attempted"))?;
+            continue;
+        }
+        let reply = probe
+            .call(
+                run,
+                row,
                 "computer.press_element",
                 json!({"element_id":id}),
                 false,
             )
             .await?;
-        run.row(
-            "E.stale",
-            FIXTURE,
-            gone && stale["outcome"] == "stale_element",
-            format_args!("closed_hwnd={b} gone={gone} exact_reply={stale}"),
-        )?;
-    } else {
-        run.row(
-            "E.stale",
-            FIXTURE,
-            false,
-            format_args!("closed_hwnd={b} no retained element from window B"),
-        )?;
+        let after_matches = window_set(child, !close_window)?;
+        let expected = if close_window {
+            reply["outcome"] == "state_changed_by_person" && reply["reason"] == "window_changed"
+        } else {
+            reply["outcome"] == "stale_element"
+        };
+        run.row(row, FIXTURE, after_matches && expected, format_args!("hwnd={b} removed_hwnd={removed} close_window={close_window} expected_window_set_after={after_matches} exact_reply={reply}"))?;
     }
     Ok(())
 }

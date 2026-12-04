@@ -18,7 +18,12 @@ const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
 pub(super) const STALL: u32 = 0x8002;
 const ACTIVATE_COVER: u32 = 0x8003;
+const DESTROY_INVOKE: u32 = 0x8004;
+pub(super) const BLOCK_POSTS: &str = "CerebellumDeskBlockPosts";
+pub(super) const BLOCK_COMPLETED: &str = "CerebellumDeskBlockCompleted";
+pub(super) const STALL_COMPLETED: &str = "CerebellumDeskStallCompleted";
 const WM_CLOSE: u32 = 0x0010;
+const WM_NCDESTROY: u32 = 0x0082;
 const EDIT: i32 = 101;
 const LABEL: i32 = 102;
 const INVOKE: i32 = 103;
@@ -117,6 +122,33 @@ impl Process {
 
     pub(super) fn close(&mut self, number: u32) -> io::Result<()> {
         self.send(number, WM_CLOSE)
+    }
+
+    pub(super) fn invoke_control(&self, frame: u32) -> Option<u32> {
+        if fixture_owner(frame, SECOND) != Some(self.pid()) {
+            return None;
+        }
+        // SAFETY: this reads the child of the exact owned B window by its control ID.
+        let control = unsafe { GetDlgItem(frame as Hwnd, INVOKE) } as usize as u32;
+        window_owner(control)
+            .is_ok_and(|(pid, _)| pid == self.pid())
+            .then_some(control)
+    }
+
+    pub(super) fn destroy_invoke(&mut self, frame: u32, control: u32) -> io::Result<()> {
+        if self.invoke_control(frame) != Some(control) {
+            return Err(io::Error::other(
+                "owned B no longer has the referenced button",
+            ));
+        }
+        self.post(frame, DESTROY_INVOKE, control as usize, 0)
+    }
+
+    pub(super) fn count(&self, frame: u32, property: &str) -> Option<usize> {
+        if fixture_owner(frame, FIRST) != Some(self.pid()) {
+            return None;
+        }
+        window_count(frame as Hwnd, property)
     }
 }
 
@@ -219,6 +251,10 @@ unsafe extern "system" {
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
     fn GetDlgItem(window: Hwnd, id: i32) -> Hwnd;
+    fn DestroyWindow(window: Hwnd) -> i32;
+    fn GetPropW(window: Hwnd, name: *const u16) -> Handle;
+    fn RemovePropW(window: Hwnd, name: *const u16) -> Handle;
+    fn SetPropW(window: Hwnd, name: *const u16, value: Handle) -> i32;
     fn SetWindowTextW(window: Hwnd, text: *const u16) -> i32;
     fn PostMessageW(window: Hwnd, msg: u32, w: usize, l: isize) -> i32;
 }
@@ -238,7 +274,32 @@ fn fixture_owner(hwnd: u32, title: &str) -> Option<u32> {
     (window.class == CLASS && window.title == title && window.visible_style).then_some(window.pid)
 }
 
+fn window_count(window: Hwnd, property: &str) -> Option<usize> {
+    // SAFETY: the name is terminated. The window property stores an integer,
+    // not a pointer to data. Null means the fixture did not publish the count.
+    let value = unsafe { GetPropW(window, wide(property).as_ptr()) } as usize;
+    value.checked_sub(1)
+}
+
+fn set_window_count(window: Hwnd, property: &str, count: usize) -> bool {
+    // SAFETY: the name is terminated. Store count + 1 so zero is distinguishable
+    // from a missing property; nothing ever dereferences this value.
+    (unsafe { SetPropW(window, wide(property).as_ptr(), (count + 1) as Handle) }) != 0
+}
+
+fn increment(window: Hwnd, property: &str) {
+    if let Some(count) = window_count(window, property) {
+        set_window_count(window, property, count + 1);
+    }
+}
+
 unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: isize) -> isize {
+    if message == WM_NCDESTROY {
+        for property in [BLOCK_POSTS, BLOCK_COMPLETED, STALL_COMPLETED] {
+            // SAFETY: clean up our own properties on the window being destroyed.
+            unsafe { RemovePropW(window, wide(property).as_ptr()) };
+        }
+    }
     if message == ACTIVATE_COVER {
         let source = window as usize as u32;
         let cover = w as u32;
@@ -254,10 +315,37 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
         }
         return 0;
     }
+    if message == DESTROY_INVOKE {
+        if fixture_owner(window as usize as u32, SECOND) == Some(std::process::id()) {
+            // SAFETY: the fixture thread destroys only its own B window's child
+            // and only if it still has the expected HWND.
+            unsafe {
+                let control = GetDlgItem(window, INVOKE);
+                if !control.is_null() && control as usize == w {
+                    DestroyWindow(control);
+                }
+            }
+        }
+        return 0;
+    }
+    let mut completed = None;
     let text = match (message, (w & 0xffff) as i32) {
         (0x0111, INVOKE) => "CK DESK INVOKED",
-        (0x0111, BLOCK) | (STALL, _) => {
+        (0x0111, BLOCK) => {
+            // SAFETY: compare the notification's sender to our own child HWND.
+            let button = unsafe { GetDlgItem(window, BLOCK) };
+            if button.is_null() || l as Hwnd != button {
+                // SAFETY: forward the untouched message delivered by user32.
+                return unsafe { DefWindowProcW(window, message, w, l) };
+            }
+            increment(window, BLOCK_POSTS);
             std::thread::sleep(Duration::from_secs(5));
+            completed = Some(BLOCK_COMPLETED);
+            "CK DESK BLOCK FINISHED"
+        }
+        (STALL, _) => {
+            std::thread::sleep(Duration::from_secs(5));
+            completed = Some(STALL_COMPLETED);
             "CK DESK RESUMED"
         }
         (CHANGE, _) => "CK DESK CHANGED CONTENT 88888888888888",
@@ -269,6 +357,9 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
     // SAFETY: the synchronous call borrows a terminated buffer and the HWND
     // passed here is the child control of this procedure's own window.
     unsafe { SetWindowTextW(GetDlgItem(window, LABEL), wide(text).as_ptr()) };
+    if let Some(property) = completed {
+        increment(window, property);
+    }
     0
 }
 
@@ -311,6 +402,13 @@ fn make_windows(cover: bool) -> io::Result<()> {
             );
             if frame.is_null() {
                 return Err(io::Error::last_os_error());
+            }
+            if title == FIRST {
+                for property in [BLOCK_POSTS, BLOCK_COMPLETED, STALL_COMPLETED] {
+                    if !set_window_count(frame, property, 0) {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
             }
             for (index, (kind, text, id, flags)) in [
                 ("Static", "CK DESK CONTENT BEFORE", LABEL, 0),

@@ -48,6 +48,21 @@ pub(super) fn text(reply: &Value) -> &str {
     reply["state_text"].as_str().unwrap_or_default()
 }
 
+pub(super) fn stall_recovered(reply: &Value) -> bool {
+    reply["outcome"] == "completed"
+        && reply["unreadable_subtrees"].as_u64() == Some(0)
+        && reply["truncation"].is_null()
+}
+
+pub(super) fn foreground_block_refused(reply: &Value, posts: Option<usize>) -> bool {
+    reply["outcome"] == "observer_unavailable"
+        && reply["reason"] == "hardware_input_observer_unavailable"
+        && reply["remedy"]
+            .as_str()
+            .is_some_and(|remedy| remedy.contains("Nothing was sent."))
+        && posts == Some(0)
+}
+
 fn numbered_line(line: &str) -> Option<(&str, &str)> {
     let (id, description) = line.split_once(' ')?;
     let (tag, number) = id.split_at_checked(2)?;
@@ -132,6 +147,39 @@ pub(super) fn fixture_root_element_ids<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn windows_desk_stall_recovery_requires_an_explicit_complete_read() {
+        assert!(stall_recovered(
+            &json!({"outcome":"completed","unreadable_subtrees":0})
+        ));
+        for reply in [
+            json!({"outcome":"completed"}),
+            json!({"outcome":"completed","unreadable_subtrees":1}),
+            json!({"outcome":"completed","unreadable_subtrees":0,"truncation":"limited"}),
+            json!({"outcome":"timed_out","unreadable_subtrees":0}),
+        ] {
+            assert!(!stall_recovered(&reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn windows_desk_foreground_refusal_requires_zero_observed_posts() {
+        let reply = json!({
+            "outcome":"observer_unavailable",
+            "reason":"hardware_input_observer_unavailable",
+            "remedy":"Nothing was sent. Call read_state again."
+        });
+        assert!(foreground_block_refused(&reply, Some(0)));
+        assert!(!foreground_block_refused(&reply, None));
+        assert!(!foreground_block_refused(&reply, Some(1)));
+        let mut unknown = reply.clone();
+        unknown["outcome"] = json!("dispatch_outcome_unknown");
+        assert!(!foreground_block_refused(&unknown, Some(0)));
+        let mut no_delivery_claim = reply;
+        no_delivery_claim["remedy"] = json!("Call read_state again.");
+        assert!(!foreground_block_refused(&no_delivery_claim, Some(0)));
+    }
 
     #[test]
     fn windows_desk_owned_read_reports_refusal_without_checking_focus() {
