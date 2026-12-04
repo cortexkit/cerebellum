@@ -250,17 +250,16 @@ impl Probe {
             None,
         );
         let began = Instant::now();
+        // The unoptimized serve futures are large. Box them before the trace
+        // scope and checklist futures can move their storage through the
+        // Windows main thread's 1 MiB stack.
         let reply = run
             .trace
             .scope(name, async {
                 if stop {
-                    self.calls
-                        .stop_windows_launch(args, identity, consent)
-                        .await
+                    Box::pin(self.calls.stop_windows_launch(args, identity, consent)).await
                 } else {
-                    self.calls
-                        .serve_windows(name, args, identity, consent)
-                        .await
+                    Box::pin(self.calls.serve_windows(name, args, identity, consent)).await
                 }
             })
             .await;
