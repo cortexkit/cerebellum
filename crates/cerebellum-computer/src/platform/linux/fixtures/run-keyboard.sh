@@ -30,6 +30,7 @@ cp -- "$binary" "$work/keyboard-fixture"
 prefix=computer_capability::linux::semantic_tests::keyboard_tests::
 tests=(
     native_x11_keyboard_matrix
+    native_x11_keyboard_matrix_late_front_misses_restore
     native_x11_background_field_receives_keys_only_after_activation
     native_x11_keyboard_bracket_reuses_preflight_session_until_restore
     native_x11_background_password_is_refused_and_restored

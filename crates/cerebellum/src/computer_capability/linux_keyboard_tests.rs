@@ -237,22 +237,50 @@ async fn native_x11_keyboard_matrix() {
     desk.delay(230);
     let reply = call("a").await;
     assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
     assert_eq!(desk.active(), Some(desk.previous));
     assert_eq!(desk.stack(), initial);
     assert!(desk.key_events().is_empty());
     assert!(desk.requests().ends_with(&[desk.target, desk.previous]));
 
-    desk.delay(450);
-    let _ = read().await;
-    let before = desk.requests().len();
+    // The slow front and successful restore used more than the typing
+    // allowance. The seat reserves that time even when the WM is fast again.
+    desk.delay(0);
+    let before = desk.requests();
     let reply = call("a").await;
-    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "not_needed", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(desk.active(), Some(desk.target));
-    assert_eq!(desk.requests().len(), before + 1);
+    assert_eq!(desk.active(), Some(desk.previous));
+    assert_eq!(desk.stack(), initial);
+    assert_eq!(desk.requests(), before);
     assert!(desk.key_events().is_empty());
     app.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_matrix_late_front_misses_restore() {
+    // Start with a new seat so no prior transition can refuse at preflight.
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    assert!(rig.desk.requests().is_empty());
+    rig.desk.delay(450);
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while rig.desk.active() != Some(rig.desk.target) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the WM eventually honors the original front request");
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert!(rig.desk.key_events().is_empty());
 }
 
 struct KeyboardRig {
