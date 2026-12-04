@@ -5,7 +5,7 @@ name: Windows desk check build
 # admission tests. Never merged to main.
 on:
   push:
-    branches: [train/windesk, train/windesk-red]
+    branches: [train/windesk, 'train/windesk-red*']
 
 permissions:
   contents: read
@@ -84,6 +84,15 @@ jobs:
           cargo test --locked -p cerebellum-computer --lib windows_exact_process_ || rc=1
           cargo test --locked -p cerebellum --lib windows_exact_process_admission_does_not_depend_on_principal_inventory || rc=1
           cargo test --locked -p cerebellum --lib windows_target_refuses_one_visible_match_in_a_partial_inventory || rc=1
+          exit $rc
+      - name: Stream, pending-wait and full-package rules (red on train/windesk-red-*)
+        if: always()
+        shell: bash
+        run: |
+          set +e; rc=0
+          cargo test --locked -p cerebellum-computer --lib windows_stream_image -- --nocapture || rc=1
+          cargo test --locked -p cerebellum-computer --lib windows_open_app_pending_first_verification || rc=1
+          cargo test --locked -p cerebellum-computer --lib windows_full_package || rc=1
           exit $rc
       - name: Windows identity and desk-trace filters
         if: always()
