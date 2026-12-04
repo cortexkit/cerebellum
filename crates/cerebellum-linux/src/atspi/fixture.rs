@@ -301,6 +301,7 @@ pub struct Effects {
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub keyboard_entry_before_extents_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_password_role: AtomicBool,
+    pub keyboard_qt_walk: std::sync::OnceLock<tokio::sync::Notify>,
     pub keyboard_focus_events_on_next_state: AtomicBool,
     pub keyboard_focus_events_sent: AtomicUsize,
     focus_events: Arc<FocusEvents>,
@@ -527,6 +528,11 @@ impl Accessible {
     }
 
     fn get_children(&self) -> Vec<WireObject> {
+        if self.node.path == ENTRY {
+            if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
+                read_started.notify_one();
+            }
+        }
         let mut children: Vec<_> = self
             .node
             .children
@@ -562,12 +568,18 @@ impl Accessible {
                 .load(Ordering::SeqCst)
         {
             40
+        } else if self.node.path == ENTRY && self.effects.keyboard_qt_walk.get().is_some() {
+            61
         } else {
             self.node.role
         }
     }
     fn get_role_name(&self) -> &str {
-        self.node.role_name
+        if self.node.path == ENTRY && self.effects.keyboard_qt_walk.get().is_some() {
+            "text"
+        } else {
+            self.node.role_name
+        }
     }
 
     fn get_attributes(&self) -> fdo::Result<Attributes> {
@@ -594,6 +606,11 @@ impl Accessible {
         &self,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<Vec<u32>> {
+        if self.node.path == LABEL {
+            if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
+                read_started.notified().await;
+            }
+        }
         // A second state request to the entry cannot overtake the toolkit's
         // pending X work or the signals sent while handling the first request.
         let _entry = if self.node.path == ENTRY {

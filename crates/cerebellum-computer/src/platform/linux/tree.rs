@@ -280,7 +280,7 @@ pub(super) async fn verify_keyboard_focus(
     let observed = desk_step!(
         "keyboard",
         "under-grab select sole focused AT-SPI object",
-        focused(open).await
+        focused(open, FocusWalk::Serial).await
     )
     .map_err(floor_error)?;
     if observed != *object {
@@ -329,7 +329,12 @@ async fn keyboard_extents(
     }
 }
 
-pub(super) async fn focused(open: &Open) -> Result<Object, Error> {
+pub(super) enum FocusWalk {
+    Pipelined,
+    Serial,
+}
+
+pub(super) async fn focused(open: &Open, walk: FocusWalk) -> Result<Object, Error> {
     #[cfg(feature = "desk-probe")]
     let collection =
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI Collection.GetMatches");
@@ -351,37 +356,85 @@ pub(super) async fn focused(open: &Open) -> Result<Object, Error> {
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI focus tree walk fallback");
     let bus = &open.live.bus;
     let bounds = ReadBounds::default();
-    let mut pending = vec![(Some(open.root.clone()), 0)];
-    let mut seen = HashSet::new();
-    let mut focused = None;
-    while let Some((object, depth)) = pending.pop() {
-        let object = object.ok_or(Error::Unreadable)?;
-        if object.peer != open.root.peer
-            || !seen.insert(object.clone())
-            || depth > bounds.max_depth
-            || seen.len() > bounds.max_elements
-        {
-            return Err(Error::Unreadable);
+    let mut pending: Vec<_> = bus
+        .children(&open.root)
+        .await?
+        .into_iter()
+        .map(|child| (child, 1))
+        .collect();
+    let mut seen = HashSet::from([open.root.clone()]);
+    let mut found = None;
+    let mut claim = |(object, depth): (Option<Object>, usize)| {
+        let object = object.ok_or_else(|| walk_failure("null child"))?;
+        if object.peer != open.root.peer {
+            return Err(walk_failure("foreign child peer"));
         }
-        if object != open.root {
-            let bits = bus.state(&object).await?;
-            if state(&bits, DEFUNCT) != Some(false) {
-                return Err(Error::Unreadable);
-            }
-            if state(&bits, FOCUSED).ok_or(Error::Unreadable)?
-                && focused.replace(object.clone()).is_some()
-            {
-                return Err(Error::Unreadable);
+        if !seen.insert(object.clone()) {
+            return Err(walk_failure("repeated object"));
+        }
+        if depth > bounds.max_depth {
+            return Err(walk_failure("tree depth exceeded"));
+        }
+        if seen.len() > bounds.max_elements {
+            return Err(walk_failure("tree element limit exceeded"));
+        }
+        Ok((object, depth))
+    };
+    match walk {
+        FocusWalk::Serial => {
+            // The under-grab fallback keeps reading one state at a time;
+            // a refused state must not start another call under the grab.
+            while let Some(candidate) = pending.pop() {
+                let (object, depth) = claim(candidate)?;
+                record_focus(&mut found, &object, &bus.state(&object).await?)?;
+                pending.extend(
+                    bus.children(&object)
+                        .await?
+                        .into_iter()
+                        .map(|child| (child, depth + 1)),
+                );
             }
         }
-        pending.extend(
-            bus.children(&object)
-                .await?
-                .into_iter()
-                .map(|child| (child, depth + 1)),
-        );
+        FocusWalk::Pipelined => {
+            while !pending.is_empty() {
+                let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
+                let batch = pending
+                    .drain(start..)
+                    .rev()
+                    .map(&mut claim)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let objects: Vec<_> = batch.iter().map(|(object, _)| object).collect();
+                let readings = bus.read_tree_batch(&objects).await?;
+                for ((object, depth), reading) in batch.iter().zip(readings) {
+                    record_focus(&mut found, object, &reading.state)?;
+                    pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));
+                }
+            }
+        }
     }
-    focused.ok_or(Error::Unreadable)
+    found.ok_or_else(|| walk_failure("no focused object"))
+}
+
+fn record_focus(found: &mut Option<Object>, object: &Object, bits: &[u32]) -> Result<(), Error> {
+    if state(bits, DEFUNCT) != Some(false) {
+        return Err(walk_failure("defunct object or missing state"));
+    }
+    if state(bits, FOCUSED).ok_or_else(|| walk_failure("missing focus state"))?
+        && found.replace(object.clone()).is_some()
+    {
+        return Err(walk_failure("multiple focused objects"));
+    }
+    Ok(())
+}
+
+fn walk_failure(_reason: &'static str) -> Error {
+    #[cfg(feature = "desk-probe")]
+    note(
+        "keyboard",
+        "AT-SPI focus tree walk refused",
+        format_args!("{_reason}"),
+    );
+    Error::Unreadable
 }
 
 pub(super) async fn read(

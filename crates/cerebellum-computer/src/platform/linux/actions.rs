@@ -227,7 +227,7 @@ impl KeyboardFocus {
         let object = desk_step!(
             "keyboard",
             "select sole focused AT-SPI object",
-            atspi::bounded(deadline, tree::focused(open))
+            atspi::bounded(deadline, tree::focused(open, tree::FocusWalk::Pipelined))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         #[cfg(feature = "desk-probe")]

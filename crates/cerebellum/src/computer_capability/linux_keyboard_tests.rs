@@ -886,6 +886,29 @@ async fn native_x11_confirmed_history_classifies_before_the_first_grab() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_grab() {
+    let rig = KeyboardRig::start().await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    // Like Qt, this app has no Collection and exposes the editable widget as
+    // focused text. Hold one sibling's reply until the entry's child query
+    // arrives so serial client round trips cannot pass by running on a fast host.
+    rig.app
+        .effects
+        .keyboard_qt_walk
+        .set(tokio::sync::Notify::new())
+        .unwrap();
+
+    let reply = rig.type_text("a").await;
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)], "{reply}");
+    assert_eq!(rig.bus.focus_registration_attempts(), 1);
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_get_extents_can_make_an_app_x_round_trip() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();

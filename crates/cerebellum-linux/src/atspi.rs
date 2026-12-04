@@ -2,13 +2,14 @@
 //! service, enables accessibility, or uses a well-known name for an app.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -52,6 +53,8 @@ type CollectionRule = (
     bool,
 );
 pub const STATE_FOCUSED: usize = 12;
+/// Each node needs two calls; one batch can have at most 16 calls in flight.
+pub const TREE_BATCH_NODES: usize = 8;
 
 #[cfg(feature = "atspi-test-support")]
 pub mod fixture;
@@ -63,6 +66,11 @@ pub(crate) mod reply_fixture;
 pub struct Object {
     pub peer: String,
     pub path: String,
+}
+
+pub struct TreeNodeReading {
+    pub state: Vec<u32>,
+    pub children: Vec<Option<Object>>,
 }
 
 impl Object {
@@ -544,6 +552,53 @@ impl Bus {
             "Accessible.GetState",
             self.object(object, ACCESSIBLE, "GetState", &()).await
         )
+    }
+
+    /// Read raw state and child references in request order. Keep the calls in
+    /// this future so dropping it at the caller's deadline stops the batch.
+    pub async fn read_tree_batch(
+        &self,
+        objects: &[&Object],
+    ) -> Result<Vec<TreeNodeReading>, Error> {
+        if objects.len() > TREE_BATCH_NODES {
+            return Err(Error::Unreadable);
+        }
+        let mut batch: Vec<_> = objects
+            .iter()
+            .map(|&object| {
+                let call = Box::pin(async move {
+                    let (state, children) =
+                        tokio::try_join!(self.state(object), self.children(object))?;
+                    Ok::<_, Error>(TreeNodeReading { state, children })
+                });
+                (Some(call), None)
+            })
+            .collect();
+        poll_fn(|cx| {
+            let mut waiting = false;
+            for (call, reply) in &mut batch {
+                if let Some(pending) = call {
+                    match pending.as_mut().poll(cx) {
+                        Poll::Pending => waiting = true,
+                        Poll::Ready(result) => {
+                            *reply = Some(result?);
+                            *call = None;
+                        }
+                    }
+                }
+            }
+            if waiting {
+                Poll::Pending
+            } else {
+                Poll::Ready(
+                    batch
+                        .iter_mut()
+                        .map(|(_, reply)| reply.take().ok_or(Error::Unreadable))
+                        .collect(),
+                )
+            }
+        })
+        .await
     }
 
     /// Ask for up to two matches so callers can distinguish sole focus from ambiguity.

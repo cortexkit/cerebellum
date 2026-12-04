@@ -38,6 +38,7 @@ tests=(
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_overlong_text_refuses_before_fronting_or_posting
     native_x11_confirmed_history_classifies_before_the_first_grab
+    native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_grab
     native_x11_get_extents_can_make_an_app_x_round_trip
     native_x11_app_finishes_x_work_between_typing_grabs
     native_x11_typing_retries_when_app_is_doing_x_work
