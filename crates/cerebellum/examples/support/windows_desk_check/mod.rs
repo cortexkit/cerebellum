@@ -192,6 +192,10 @@ struct Probe {
 
 impl Probe {
     fn new() -> Result<Self> {
+        Ok(Self::with_calls(DeskProbeCalls::windows()?))
+    }
+
+    fn with_calls(calls: DeskProbeCalls) -> Self {
         let route = crate::allowing_cingulate::AllowingCingulate::new("el_windows_desk_");
         let cards = route.cards();
         let desk = Arc::new(ConsentDesk::new(Arc::new(route)));
@@ -212,13 +216,13 @@ impl Probe {
             .with_owner_authorized(true),
         });
         let (_drain, drain) = tokio::sync::watch::channel(false);
-        Ok(Self {
-            calls: DeskProbeCalls::windows()?.with_consent_desk(desk),
+        Self {
+            calls: calls.with_consent_desk(desk),
             carrier,
             cards,
             _drain,
             drain,
-        })
+        }
     }
 
     async fn call(
@@ -317,4 +321,42 @@ pub(super) fn main() -> i32 {
         return 2;
     }
     i32::from(run.failures != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_desk_list_apps_fits_the_main_thread_stack() {
+        std::thread::Builder::new()
+            .name("windows-desk-main-stack".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                // Exercise the same traced call as the probe on a Windows main
+                // thread's stack budget without running the live checklist.
+                let mut run = Run {
+                    trace: Default::default(),
+                    scratch: PathBuf::new(),
+                    log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
+                    failures: 0,
+                };
+                let probe = Probe::with_calls(DeskProbeCalls::default());
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(probe.call(
+                        &mut run,
+                        "L discovery",
+                        "computer.list_apps",
+                        json!({"text_filter":"Character Map"}),
+                        false,
+                    ))
+                    .expect("the traced route returned a reply");
+            })
+            .unwrap()
+            .join()
+            .expect("the probe caller completed on a 1 MiB stack");
+    }
 }
