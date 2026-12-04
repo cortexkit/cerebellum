@@ -123,8 +123,8 @@ fn record_verification(
         if let Some(slot @ (State::Pending | State::RetryPending)) = cache.slots.get_mut(&stamp) {
             let paused = matches!(state, State::PendingIdle);
             *slot = state;
-            if paused && hash.offset() != 0 {
-                cache.save_hash(stamp, ImageHash::default(), MAX_ENTRIES);
+            if paused {
+                cache.save_hash(stamp, hash, MAX_ENTRIES);
             }
             changed.notify_all();
         }
