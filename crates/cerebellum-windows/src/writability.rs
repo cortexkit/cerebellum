@@ -446,7 +446,7 @@ fn unconditional_namespace_allows(acl: &mut [u8], count: u16) -> io::Result<()> 
             .ok_or(io::ErrorKind::InvalidData)?;
         let ordinary_size = match kind {
             ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE => size,
-            ACCESS_ALLOWED_CALLBACK_ACE_TYPE => conditional_allow_size(ace)?,
+            ACCESS_ALLOWED_CALLBACK_ACE_TYPE if false => conditional_allow_size(ace)?,
             _ => {
                 crate::desk_note!(
                     "namespace.dacl_ace",
