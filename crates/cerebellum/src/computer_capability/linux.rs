@@ -47,6 +47,14 @@ macro_rules! desk_step {
     };
 }
 
+fn traced_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    #[cfg(feature = "desk-probe")]
+    let work = desk_trace::carry(work);
+    tokio::task::spawn_blocking(work)
+}
+
 pub(crate) const IDENTITY_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION");
 pub(crate) const LAUNCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -519,29 +527,58 @@ impl LinuxSession {
             .refresh()
             .await
             .map_err(|failure| failure.reply(ComputerCapability::ReadState))?;
-        tokio::task::spawn_blocking(move || {
-            let apps = source.inventory().map_err(semantic_read_refusal)?;
+        traced_blocking(move || {
+            let apps = desk_step!(
+                "LinuxSession::select",
+                "read AT-SPI inventory",
+                source.inventory()
+            )
+            .map_err(semantic_read_refusal)?;
             let qualified = cerebellum_linux::identity::is_subject(&target);
-            let mut matches: Vec<_> = apps.iter().filter(|app| {
-                if qualified {
-                    app.grant.as_ref().is_some_and(|grant| grant.bundle_identity == target)
-                } else {
-                    app.name.eq_ignore_ascii_case(&target)
-                }
-            }).collect();
+            let mut matches: Vec<_> = apps
+                .iter()
+                .filter(|app| {
+                    if qualified {
+                        app.grant
+                            .as_ref()
+                            .is_some_and(|grant| grant.bundle_identity == target)
+                    } else {
+                        app.name.eq_ignore_ascii_case(&target)
+                    }
+                })
+                .collect();
             if matches.is_empty() && !qualified {
-                matches.extend(apps.iter().filter(|app| super::target_resolution::names_in_part(&app.name, &target)));
+                matches.extend(
+                    apps.iter()
+                        .filter(|app| super::target_resolution::names_in_part(&app.name, &target)),
+                );
             }
-            if matches.iter().any(|app| app.proof == Err(IdentityRefusal::OperatorAppBlocked)) {
+            if matches
+                .iter()
+                .any(|app| app.proof == Err(IdentityRefusal::OperatorAppBlocked))
+            {
                 return Err(semantic_read_refusal("operator_app_blocked"));
             }
-            let verified: Vec<_> = matches.iter().filter_map(|app| app.grant.as_ref().map(|grant| (*app, grant))).collect();
-            if verified.iter().any(|(_, first)| verified.iter().any(|(_, other)| first.pid != other.pid)) {
-                return Err(json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
-                    "remedy": "quit all but one matching instance, then retry"}));
+            let verified: Vec<_> = matches
+                .iter()
+                .filter_map(|app| app.grant.as_ref().map(|grant| (*app, grant)))
+                .collect();
+            if verified
+                .iter()
+                .any(|(_, first)| verified.iter().any(|(_, other)| first.pid != other.pid))
+            {
+                return Err(
+                    json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
+                    "remedy": "quit all but one matching instance, then retry"}),
+                );
             }
             if let Some((app, grant)) = verified.first() {
-                source.verify(grant).map_err(semantic_read_refusal)?;
+                desk_step!(
+                    "LinuxSession::select",
+                    "verify selected AT-SPI target",
+                    source.verify(grant)
+                )
+                .map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
                 return Ok(((**grant).clone(), proof.display_name(Some(&app.name))));
             }
@@ -549,16 +586,26 @@ impl LinuxSession {
                 return Err(semantic_read_refusal(reason.reason()));
             }
             if epoch.key.kind == SessionKind::X11 {
-                let desktop = epoch.x11.as_ref().ok_or_else(|| semantic_read_refusal("backend_unavailable"))?;
-                let pids = desktop.desktop.window_owner_pids()
+                let desktop = epoch
+                    .x11
+                    .as_ref()
+                    .ok_or_else(|| semantic_read_refusal("backend_unavailable"))?;
+                let pids = desktop
+                    .desktop
+                    .window_owner_pids()
                     .map_err(|_| semantic_read_refusal("backend_unavailable"))?;
                 for pid in pids {
                     if let Ok(app) = session.prove_process(pid, None) {
                         let matches = if qualified {
                             app.subject == target
                         } else {
-                            app.path.file_name().and_then(|name| name.to_str()).is_some_and(|name|
-                                name.eq_ignore_ascii_case(&target) || super::target_resolution::names_in_part(name, &target))
+                            app.path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| {
+                                    name.eq_ignore_ascii_case(&target)
+                                        || super::target_resolution::names_in_part(name, &target)
+                                })
                         };
                         if matches {
                             return Err(semantic_read_refusal("accessibility_tree_unavailable"));
@@ -601,7 +648,7 @@ impl LinuxSession {
             None => {
                 let source = Source(self.clone());
                 let selected = grant.clone();
-                tokio::task::spawn_blocking(move || source.bound_display_name(&selected))
+                traced_blocking(move || source.bound_display_name(&selected))
                     .await
                     .unwrap_or(Err("backend_unavailable"))
                     .map_err(|reason| AppRefusal::Resolution(semantic_read_refusal(reason)))?
@@ -630,9 +677,15 @@ impl LinuxSession {
     ) -> Result<(), &'static str> {
         let grant = grant.clone();
         let source = Source(self.clone());
-        tokio::task::spawn_blocking(move || source.verify(&grant))
-            .await
-            .unwrap_or(Err("backend_unavailable"))
+        traced_blocking(move || {
+            desk_step!(
+                "LinuxSession::verify_bound",
+                "verify bound AT-SPI target",
+                source.verify(&grant)
+            )
+        })
+        .await
+        .unwrap_or(Err("backend_unavailable"))
     }
 
     pub(super) fn driver(self: &Arc<Self>) -> LinuxDriver {
@@ -2112,15 +2165,24 @@ impl LinuxDriver {
                 let limit = x11::current_deadline()
                     .map(Instant::from_std)
                     .map_or(limit, |deadline| limit.min(deadline));
-                let (active, locked) = runtime
-                    .block_on(async { timeout_at(limit, logind.active_and_locked()).await })
-                    .map_err(|_| "no_supported_session")?
-                    .map_err(|_| "no_supported_session")?;
+                let (active, locked) = desk_step!(
+                    "keyboard session",
+                    "retained logind reply",
+                    runtime
+                        .block_on(async { timeout_at(limit, logind.active_and_locked()).await })
+                        .map_err(|_| "logind read timed out")
+                        .and_then(|reply| reply.map_err(|_| "logind read failed"))
+                )
+                .map_err(|_| "no_supported_session")?;
                 if locked {
                     return Err("screen_locked");
                 }
                 if !active {
-                    return Err("no_supported_session");
+                    return desk_step!(
+                        "keyboard session",
+                        "require retained logind session to be active",
+                        Err("no_supported_session")
+                    );
                 }
             }
             if !seat.is_live() {

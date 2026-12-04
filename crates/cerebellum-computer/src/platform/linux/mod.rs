@@ -169,16 +169,28 @@ impl Open {
         if current.len() != self.roots.len()
             || current.iter().any(|root| !self.roots.contains(root))
         {
-            return Err(Error::Stale);
+            return desk_step!(
+                "AT-SPI app peers",
+                "require unchanged same-process peer set",
+                Err(Error::Stale)
+            );
         }
         Ok(())
     }
 }
 
 async fn process_peers(bus: &Bus, anchor: &Object, pid: u32) -> Result<Vec<Object>, Error> {
-    let registry = bus.applications().await?;
+    let registry = desk_step!(
+        "AT-SPI app peers",
+        "read registry",
+        bus.applications().await
+    )?;
     if !registry.contains(anchor) {
-        return Err(Error::Stale);
+        return desk_step!(
+            "AT-SPI app peers",
+            "require bound peer in registry",
+            Err(Error::Stale)
+        );
     }
     let mut seen = HashSet::from([anchor.clone()]);
     let mut peers = vec![anchor.clone()];
@@ -187,12 +199,32 @@ async fn process_peers(bus: &Bus, anchor: &Object, pid: u32) -> Result<Vec<Objec
             continue;
         }
         match bus.pid(&root).await {
-            Ok(actual) if actual == pid => peers.push(root),
-            Err(error) if bus.unix_pid(&root).await == Ok(pid) => return Err(error),
+            Ok(actual) if actual == pid => {
+                #[cfg(feature = "desk-probe")]
+                atspi_peer_note("admit peer with matching daemon credentials", &root);
+                peers.push(root);
+            }
+            Err(error) if bus.unix_pid(&root).await == Ok(pid) => {
+                #[cfg(feature = "desk-probe")]
+                atspi_peer_note(
+                    "refuse same-process peer without full daemon credentials",
+                    &root,
+                );
+                return Err(error);
+            }
             _ => (),
         }
     }
     Ok(peers)
+}
+
+#[cfg(feature = "desk-probe")]
+fn atspi_peer_note(decision: &'static str, root: &Object) {
+    cerebellum_linux::desk_trace::note(
+        "AT-SPI app peers",
+        decision,
+        format_args!("peer={}", root.peer),
+    );
 }
 
 impl Source {
@@ -271,7 +303,12 @@ impl Source {
             return Err(STALE);
         }
         let root = binding.root();
-        let actual_pid = atspi::bounded(deadline, live.bus.pid(&root)).map_err(reason)?;
+        let actual_pid = desk_step!(
+            "AT-SPI app peers",
+            "prove bound peer's daemon credentials",
+            atspi::bounded(deadline, live.bus.pid(&root))
+        )
+        .map_err(reason)?;
         if actual_pid != grant.pid {
             return Err(STALE);
         }
@@ -284,17 +321,26 @@ impl Source {
                 &grant.bundle_identity,
             )
             .map_err(|e| e.reason())?;
-        let roots =
-            atspi::bounded(deadline, process_peers(&live.bus, &root, grant.pid)).map_err(reason)?;
+        let roots = desk_step!(
+            "AT-SPI app peers",
+            "resolve same-process peer set",
+            atspi::bounded(deadline, process_peers(&live.bus, &root, grant.pid))
+        )
+        .map_err(reason)?;
         for _peer in roots.iter().skip(1) {
-            self.0
-                .reprove(
+            #[cfg(feature = "desk-probe")]
+            atspi_peer_note("verify executable for additional peer", _peer);
+            desk_step!(
+                "AT-SPI app peers",
+                "reprove same-process peer executable",
+                self.0.reprove(
                     &live.bus,
                     grant.pid,
                     &binding.generation,
                     &grant.bundle_identity,
                 )
-                .map_err(|error| error.reason())?;
+            )
+            .map_err(|error| error.reason())?;
         }
         Ok(Open {
             live,

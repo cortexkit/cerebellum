@@ -175,7 +175,7 @@ where
             sessions.zoom_expands_menus(&conversation_key, &grant, parsed.zoom.as_deref());
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
-        let read = tokio::task::spawn_blocking(move || {
+        let read = move || {
             let _ax = read_work.bound_ax();
             // Expanding menus presses them, so it is a mutation: a call stopped
             // while it waited for this worker reads nothing further.
@@ -256,9 +256,10 @@ where
                 cerebellum_computer::audit::AccessibilityReadScope::current(),
                 Some(seen),
             ))
-        })
-        .await
-        .unwrap_or(Some((
+        };
+        #[cfg(all(target_os = "linux", feature = "desk-probe"))]
+        let read = cerebellum_linux::desk_trace::carry(read);
+        let read = tokio::task::spawn_blocking(read).await.unwrap_or(Some((
             Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
             None,
             None,

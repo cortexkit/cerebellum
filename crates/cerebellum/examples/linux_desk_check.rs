@@ -764,7 +764,9 @@ mod linux {
             let process = generation(pid)?;
             let until = Instant::now() + startup_timeout;
             let no_window = |last_seen: Option<usize>| {
-                format!("PID {pid} did not settle on exactly one owned X11 window with the scratch title ({title}) within {startup_timeout:?}; last viewable windows owned by PID: {last_seen:?}")
+                format!(
+                    "PID {pid} did not settle on exactly one owned X11 window with the scratch title ({title}) within {startup_timeout:?}; last viewable windows owned by PID: {last_seen:?}"
+                )
             };
             let mut last_seen = None;
             loop {
@@ -1373,20 +1375,51 @@ mod linux {
         Ok(())
     }
 
-    async fn dolphin_file_cell(
+    type ScreenRect = (i32, i32, i32, i32);
+
+    async fn dolphin_target_frame(
         bus: &Bus,
-        target: &OwnedWindow,
-        filename: &str,
-    ) -> Result<Option<(Object, Object)>> {
-        let mut queue = Vec::new();
+        pid: u32,
+        matches_window: impl Fn(&(u32, String), Option<&[u32]>, Option<ScreenRect>) -> Result<bool>,
+    ) -> Result<Option<Object>> {
+        let mut matched = None;
         for root in observed(bus.applications().await)? {
-            if bus.pid(&root).await == Ok(target.generation.pid) {
-                if observed(bus.toolkit_name(&root).await)? != "Qt" {
-                    return Err("Dolphin did not report the Qt toolkit".into());
+            if bus.pid(&root).await != Ok(pid) {
+                continue;
+            }
+            for child in observed(bus.children(&root).await)?
+                .into_iter()
+                .flatten()
+                .filter(|child| child.peer == root.peer)
+            {
+                let (role, state, extents) = tokio::join!(
+                    bus.role(&child),
+                    bus.state(&child),
+                    bus.screen_extents(&child),
+                );
+                if matches_window(&observed(role)?, state.as_deref().ok(), extents.ok())?
+                    && matched.replace((root.clone(), child)).is_some()
+                {
+                    return Err("multiple AT-SPI frames match Dolphin's owned window".into());
                 }
-                queue.push(root);
             }
         }
+        let Some((root, frame)) = matched else {
+            return Ok(None);
+        };
+        // A theme integration can register its own peer without owning the window.
+        if observed(bus.toolkit_name(&root).await)? != "Qt" {
+            return Err("Dolphin's window peer did not report the Qt toolkit".into());
+        }
+        Ok(Some(frame))
+    }
+
+    async fn dolphin_file_cell(
+        bus: &Bus,
+        frame: Object,
+        filename: &str,
+    ) -> Result<Option<(Object, Object)>> {
+        let mut queue = vec![frame];
         for _ in 0..256 {
             let Some(node) = queue.pop() else { break };
             let view = if bus.name(&node).await.is_ok_and(|name| name == filename)
@@ -1410,8 +1443,6 @@ mod linux {
         }
         Ok(None)
     }
-
-    type ScreenRect = (i32, i32, i32, i32);
 
     fn dolphin_blank_point(view: ScreenRect, cell: ScreenRect) -> Option<(i16, i16)> {
         let (x, y, width, height) = view;
@@ -1501,7 +1532,21 @@ mod linux {
         let (bus, cell, point) = tokio::time::timeout(TIMEOUT, async {
             let bus = observed(Bus::connect(a11y).await)?;
             loop {
-                if let Some((cell, view)) = dolphin_file_cell(&bus, target, filename).await? {
+                let pid = target.generation.pid;
+                let geometry = target
+                    .check_and_read(x, Instant::now() + TIMEOUT, |wire| {
+                        DeskProbeWindowExtents::read(wire, target.xid, pid)
+                    })
+                    .await?;
+                let frame = dolphin_target_frame(&bus, pid, |role, state, rect| {
+                    Ok(observed(geometry.match_child(role, state, rect))?.is_some())
+                })
+                .await?;
+                let cell = match frame {
+                    Some(frame) => dolphin_file_cell(&bus, frame, filename).await?,
+                    None => None,
+                };
+                if let Some((cell, view)) = cell {
                     let view = observed(bus.screen_extents(&view).await)?;
                     let bounds = observed(bus.screen_extents(&cell).await)?;
                     if let Some(point) = dolphin_blank_point(view, bounds) {
@@ -2219,6 +2264,36 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn dolphin_toolkit_comes_from_the_peer_owning_the_window() {
+            use cerebellum_linux::atspi::fixture::{
+                EditorContainer, KeyboardEditorView, TestAtspiBus,
+            };
+
+            let fixture = TestAtspiBus::start().await;
+            let gtk = fixture.app("Dolphin theme").await;
+            gtk.effects.empty_root.store(true, Ordering::SeqCst);
+            let qt = fixture.app("Dolphin").await;
+            assert!(qt
+                .effects
+                .keyboard_editor_view
+                .set(KeyboardEditorView {
+                    toolkit: "Qt",
+                    container: EditorContainer::Panel,
+                })
+                .is_ok());
+            let rect = (116, 129, 682, 512);
+            *qt.effects.pointer_window.lock().unwrap() = Some(rect);
+            let bus = Bus::connect(&fixture.selected).await.unwrap();
+            let matched = dolphin_target_frame(&bus, process::id(), |role, _, extents| {
+                Ok(role.1 == "frame" && extents == Some(rect))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(matched.peer, qt.peer());
+        }
 
         #[test]
         fn dolphin_setup_requires_selection_to_clear_before_home() {
