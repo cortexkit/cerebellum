@@ -59,6 +59,8 @@ pub struct ShortcutFields {
 
 pub fn read_shortcut(shortcut: &Path) -> io::Result<ShortcutFields> {
     let _apartment = crate::desk_step!("shortcut.CoInitializeEx", Apartment::mta())?;
+    // A successful Load on a reused ShellLink can still leave fields from the
+    // previous file. Use a fresh COM object for every shortcut we parse.
     let link = crate::desk_step!(
         "shortcut.CoCreateInstance(IShellLinkW)",
         Interface::create(&SHELL_LINK, &ISHELL_LINK_W, CLSCTX_INPROC_SERVER)
@@ -67,7 +69,7 @@ pub fn read_shortcut(shortcut: &Path) -> io::Result<ShortcutFields> {
         "shortcut.QueryInterface(IPersistFile)",
         link.query(&IPERSIST_FILE)
     )?;
-    let name = wide(shortcut.as_os_str())?;
+    let name = crate::desk_step!("shortcut.encode_path", wide(shortcut.as_os_str()))?;
     // IPersistFile (0000010b-0000-0000-c000-000000000046), ObjIdl.h:12032–12041, Load slot 5.
     let load: unsafe extern "system" fn(Raw, *const u16, u32) -> HRESULT =
         unsafe { persist.method(5) };
@@ -99,9 +101,13 @@ pub fn read_shortcut(shortcut: &Path) -> io::Result<ShortcutFields> {
         "shortcut.IShellLinkW::GetArguments",
         status(unsafe { args(link.raw(), arguments.as_mut_ptr(), arguments.len() as i32) })
     )?;
+    crate::desk_step!("shortcut.decode_fields", decode_fields(&target, &arguments))
+}
+
+fn decode_fields(target: &[u16], arguments: &[u16]) -> io::Result<ShortcutFields> {
     Ok(ShortcutFields {
-        target: PathBuf::from(read_buffer(&target)?),
-        arguments: read_buffer(&arguments)?,
+        target: PathBuf::from(read_buffer(target)?),
+        arguments: read_buffer(arguments)?,
     })
 }
 

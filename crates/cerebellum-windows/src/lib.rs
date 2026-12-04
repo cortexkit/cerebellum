@@ -154,7 +154,7 @@ pub use devtools_pipe::{
     DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
 };
 #[cfg(windows)]
-pub use file_identity::{file_identity, FileIdentity};
+pub use file_identity::{file_change_time, file_identity, FileIdentity};
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
 #[cfg(all(windows, debug_assertions))]

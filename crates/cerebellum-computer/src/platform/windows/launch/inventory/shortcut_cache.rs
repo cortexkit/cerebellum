@@ -1,40 +1,95 @@
-use super::{FileIdentity, ShortcutFields};
+use super::{FileIdentity, ShortcutFields, MAX_ENTRIES};
+use cerebellum_windows::{desk_note, file_change_time, file_identity};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const MAX_CACHED_FIELD_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reading {
-    pub(super) identity: FileIdentity,
-    pub(super) size: u64,
-    pub(super) last_write: u64,
-    pub(super) change_time: i64,
+    identity: FileIdentity,
+    size: u64,
+    last_write: u64,
+    change_time: i64,
+}
+
+impl Reading {
+    pub(super) fn read(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            identity: file_identity(file)?,
+            size: metadata.len(),
+            last_write: metadata.last_write_time(),
+            change_time: file_change_time(file)?,
+        })
+    }
+}
+
+struct ParsedShortcut {
+    path: PathBuf,
+    reading: Reading,
+    observed: Instant,
+    fields: ShortcutFields,
 }
 
 #[derive(Default)]
 pub(super) struct ShortcutCache {
-    entries: HashMap<FileIdentity, ShortcutFields>,
+    entries: HashMap<FileIdentity, ParsedShortcut>,
 }
 
 impl ShortcutCache {
-    fn fields(
+    pub(super) fn fields(
         &mut self,
-        _path: &Path,
+        path: &Path,
         reading: Option<Reading>,
-        _now: Instant,
+        now: Instant,
         parse: impl FnOnce() -> io::Result<ShortcutFields>,
     ) -> io::Result<ShortcutFields> {
+        let Some(reading) = reading else {
+            desk_note!("installed.shortcut.cache", "metadata unavailable; parsing");
+            return parse();
+        };
+        if let Some(entry) = self.entries.get(&reading.identity) {
+            // A hard link at another path need not have the same relative target.
+            if entry.path.as_os_str() == path.as_os_str()
+                && entry.reading == reading
+                && now.duration_since(entry.observed) < MAX_AGE
+            {
+                desk_note!("installed.shortcut.cache", "hit");
+                return Ok(entry.fields.clone());
+            }
+            self.entries.remove(&reading.identity);
+        }
+        desk_note!("installed.shortcut.cache", "miss; parsing");
         let fields = parse()?;
-        if let Some(reading) = reading {
-            self.entries.insert(reading.identity, fields.clone());
+        // Oversized fields get the same admission checks but are not retained.
+        if self.entries.len() < MAX_ENTRIES
+            && fields.target.as_os_str().len() + fields.arguments.len() <= MAX_CACHED_FIELD_BYTES
+        {
+            self.entries.insert(
+                reading.identity,
+                ParsedShortcut {
+                    path: path.to_owned(),
+                    reading,
+                    observed: now,
+                    fields: fields.clone(),
+                },
+            );
         }
         Ok(fields)
     }
 
-    fn retain(&mut self, _now: Instant, _present: Option<&HashSet<&Path>>) {}
+    pub(super) fn retain(&mut self, now: Instant, present: Option<&HashSet<&Path>>) {
+        self.entries.retain(|_, entry| {
+            now.duration_since(entry.observed) < MAX_AGE
+                && present.is_none_or(|present| present.contains(entry.path.as_path()))
+        });
+    }
 }
 
 #[cfg(test)]

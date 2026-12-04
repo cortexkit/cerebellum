@@ -14,8 +14,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
 mod shortcut_cache;
+use shortcut_cache::{Reading as ShortcutReading, ShortcutCache};
 
 const MAX_ENTRIES: usize = 4096;
 const VERIFY_TIME: Duration = Duration::from_secs(2);
@@ -42,6 +42,8 @@ struct Candidate {
     stamp: FileStamp,
     shortcut_stamp: FileStamp,
 }
+
+type DiscoveredShortcut = (Candidate, PathBuf);
 
 /// Evidence pinned to the selected record through consent and dispatch. A
 /// concurrent inventory read cannot replace it under the caller's approval.
@@ -74,7 +76,7 @@ enum State {
     Unreadable(Instant),
 }
 
-type ReadWork = Box<dyn FnOnce() + Send>;
+type ReadWork = Box<dyn FnOnce(&mut ShortcutWalk) + Send>;
 
 fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
     match result {
@@ -153,8 +155,9 @@ impl LaunchInventory {
             .name("windows-installed-reader".into())
             .spawn(move || {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+                let mut walk = ShortcutWalk::default();
                 while let Ok(read) = receive.recv() {
-                    read();
+                    read(&mut walk);
                 }
             })?;
         Ok(Self {
@@ -169,12 +172,12 @@ impl LaunchInventory {
     fn read<T: Send + 'static>(
         &self,
         end: Instant,
-        work: impl FnOnce() -> T + Send + 'static,
+        work: impl FnOnce(&mut ShortcutWalk) -> T + Send + 'static,
     ) -> Option<T> {
         let (send, receive) = mpsc::sync_channel(1);
-        let read = move || {
+        let read = move |walk: &mut ShortcutWalk| {
             if Instant::now() < end {
-                let _ = send.send(work());
+                let _ = send.send(work(walk));
             } else {
                 desk_note!(
                     "installed.reader",
@@ -183,7 +186,13 @@ impl LaunchInventory {
             }
         };
         #[cfg(all(feature = "desk-probe", debug_assertions))]
-        let read = cerebellum_windows::desk_trace::carry(read);
+        let read = {
+            let trace = cerebellum_windows::desk_trace::Context::capture();
+            move |walk: &mut ShortcutWalk| match trace {
+                Some(trace) => trace.run(|| read(walk)),
+                None => read(walk),
+            }
+        };
         // Do not queue stale reads behind a blocked filesystem or COM call.
         desk_step!(
             "installed.reader.enqueue",
@@ -212,27 +221,39 @@ impl LaunchInventory {
         desk_note!("installed.listed", "remaining_budget={timeout:?}");
         let end = Instant::now() + timeout;
         let inventory = self.clone();
-        self.read(end, move || inventory.read_list(end, wait_for_first))
-            .unwrap_or_default()
+        self.read(end, move |walk| {
+            inventory.read_list(walk, end, wait_for_first)
+        })
+        .unwrap_or_default()
     }
 
-    fn read_list(&self, end: Instant, wait_for_first: bool) -> InstalledApps {
-        let scan_end = end.checked_sub(Duration::from_millis(25)).unwrap_or(end);
+    fn read_list(
+        &self,
+        walk: &mut ShortcutWalk,
+        end: Instant,
+        wait_for_first: bool,
+    ) -> InstalledApps {
+        let remaining = end.saturating_duration_since(Instant::now());
+        // A COM call can overrun its slice. Leave time to schedule verification
+        // and collect cached results without extending the caller's deadline.
+        let scan_end = end - (remaining / 4).min(Duration::from_millis(100));
+        let wait_end = end - (remaining / 8).min(Duration::from_millis(25));
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         let scan = cerebellum_windows::desk_trace::Step::start("installed.candidates");
-        let (entries, complete) = candidates(scan_end);
+        let (entries, complete) = walk.candidates(scan_end);
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         scan.detail(format_args!(
             "candidates={} complete={complete}",
             entries.len()
         ));
-        self.list_candidates(end, entries, complete, wait_for_first)
+        self.list_candidates(end, wait_end, entries, complete, wait_for_first)
     }
 
     fn list_candidates(
         &self,
         end: Instant,
-        entries: Vec<(Candidate, PathBuf)>,
+        wait_end: Instant,
+        entries: Vec<DiscoveredShortcut>,
         complete: bool,
         wait_for_first: bool,
     ) -> InstalledApps {
@@ -260,7 +281,11 @@ impl LaunchInventory {
                 }
             }
             if response.complete {
-                response.complete = self.wait_for_first_verification(&attempted, end);
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                let wait = cerebellum_windows::desk_trace::Step::start("installed.verifier.wait");
+                response.complete = self.wait_for_first_verification(&attempted, wait_end);
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                wait.detail(format_args!("complete={}", response.complete));
             }
         }
         for (entry, final_path) in entries {
@@ -426,7 +451,7 @@ impl LaunchInventory {
 
     pub(super) fn fresh(&self, app: InstalledApp, end: Instant) -> Option<Fresh> {
         let inventory = self.clone();
-        self.read(end, move || inventory.read_fresh(app, end))
+        self.read(end, move |_| inventory.read_fresh(app, end))
             .flatten()
     }
 
@@ -508,7 +533,7 @@ mod wait_tests {
     }
 
     fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
-        inventory.list_candidates(end, vec![(entry.clone(), entry.target)], true, true)
+        inventory.list_candidates(end, end, vec![(entry.clone(), entry.target)], true, true)
     }
 
     #[test]
@@ -661,15 +686,28 @@ fn shortcut_target(link: &ShortcutFields) -> io::Result<Option<PathBuf>> {
     Ok(local_executable(&target).then_some(target))
 }
 
-fn shortcut(path: PathBuf, common_programs: bool) -> io::Result<Option<(Candidate, PathBuf)>> {
+fn shortcut(
+    cache: &mut ShortcutCache,
+    path: PathBuf,
+    common_programs: bool,
+) -> io::Result<Option<DiscoveredShortcut>> {
     let title = path
         .file_stem()
         .and_then(|name| name.to_str())
         .ok_or(io::ErrorKind::InvalidData)?
         .to_owned();
     let lock = desk_step!("installed.shortcut.lock", lock_shortcut(&path))?;
-    let link = desk_step!("installed.shortcut.read", read_shortcut(&path))?;
-    let target = shortcut_target(&link)?;
+    let reading = desk_step!(
+        "installed.shortcut.cache_metadata",
+        ShortcutReading::read(&lock)
+    );
+    // The cache only serves listing and name matching; fresh() locks and re-reads
+    // the selected shortcut at launch. A same-user program that rewrites a shortcut
+    // and restores its timestamps can make the listing stale until the entry ages out.
+    let link = cache.fields(&path, reading.ok(), Instant::now(), || {
+        desk_step!("installed.shortcut.read", read_shortcut(&path))
+    })?;
+    let target = desk_step!("installed.shortcut.filter", shortcut_target(&link))?;
     let Some(target) = target.filter(|_| !title.is_empty()) else {
         desk_note!(
             "installed.shortcut",
@@ -723,32 +761,100 @@ fn lock_shortcut(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode(1).open(path)
 }
 
-fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
-    let mut discovered = Vec::new();
+#[derive(Default)]
+struct ShortcutWalk {
+    cache: ShortcutCache,
+    resume_at: Option<PathBuf>,
+}
+
+impl ShortcutWalk {
+    fn candidates(&mut self, end: Instant) -> (Vec<DiscoveredShortcut>, bool) {
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        let enumerate = cerebellum_windows::desk_trace::Step::start("installed.shortcut.enumerate");
+        let (paths, enumerated) = shortcut_paths(end);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        enumerate.detail(format_args!(
+            "shortcuts={} complete={enumerated}",
+            paths.len()
+        ));
+        let present = enumerated.then(|| paths.iter().map(|(path, _)| path.as_path()).collect());
+        self.cache.retain(Instant::now(), present.as_ref());
+        let (entries, scanned) = self.scan(paths, || Instant::now() < end, shortcut);
+        (entries, enumerated && scanned && Instant::now() < end)
+    }
+
+    fn scan(
+        &mut self,
+        paths: Vec<(PathBuf, bool)>,
+        mut has_time: impl FnMut() -> bool,
+        mut parse: impl FnMut(
+            &mut ShortcutCache,
+            PathBuf,
+            bool,
+        ) -> io::Result<Option<DiscoveredShortcut>>,
+    ) -> (Vec<DiscoveredShortcut>, bool) {
+        // Start processing at the next unvisited path from the previous call,
+        // but only if it still appears in the fresh enumeration.
+        let start = self
+            .resume_at
+            .take()
+            .and_then(|next| paths.iter().position(|(path, _)| *path == next))
+            .unwrap_or(0);
+        desk_note!(
+            "installed.shortcut.scan",
+            "resume_index={start} shortcuts={}",
+            paths.len()
+        );
+        let mut complete = true;
+        let mut discovered = Vec::new();
+        let mut paths: Vec<_> = paths.into_iter().enumerate().collect();
+        paths.rotate_left(start);
+        for (index, (path, common_programs)) in paths {
+            if !has_time() {
+                desk_note!("installed.shortcut.scan", "deadline: next_index={index}");
+                self.resume_at = Some(path);
+                complete = false;
+                break;
+            }
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            let title = path.file_stem().map(|name| name.to_os_string());
+            match desk_step!(
+                "installed.shortcut.candidate",
+                parse(&mut self.cache, path, common_programs)
+            ) {
+                Ok(Some(item)) => discovered.push((index, item)),
+                Ok(None) => (),
+                Err(_) => {
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    desk_note!("installed.shortcut", "unreadable: title={title:?}");
+                    complete = false;
+                }
+            }
+        }
+        discovered.sort_unstable_by_key(|(index, _)| *index);
+        (
+            discovered.into_iter().map(|(_, item)| item).collect(),
+            complete,
+        )
+    }
+}
+
+fn shortcut_paths(end: Instant) -> (Vec<(PathBuf, bool)>, bool) {
+    let mut paths = Vec::new();
     let mut complete = true;
     let mut remaining = MAX_ENTRIES;
-    let mut record = |result| match result {
-        Ok(Some(item)) => discovered.push(item),
-        Ok(None) => (),
-        Err(_) => complete = false,
-    };
     let mut directories = Vec::new();
     for (path, common_programs) in start_menu_directories().into_iter().zip([false, true]) {
         match path {
             Ok(path) => directories.push((path, common_programs)),
-            Err(err) => record(Err(err)),
+            Err(_) => complete = false,
         }
     }
     let mut visited = HashSet::new();
     directories.reverse();
     'shortcuts: while let Some((directory, common_programs)) = directories.pop() {
         if Instant::now() >= end || remaining == 0 {
-            desk_note!(
-                "installed.candidates",
-                "walk stopped: exhausted_entry_bound={} remaining_entries={remaining}",
-                remaining == 0
-            );
-            return (discovered, false);
+            break;
         }
         remaining -= 1;
         if !visited.insert(directory.clone()) {
@@ -773,41 +879,70 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
                         Ok((path, metadata))
                             if metadata.is_file() && extension_is(&path, "lnk") =>
                         {
-                            #[cfg(all(feature = "desk-probe", debug_assertions))]
-                            let title = path.file_stem().map(|name| name.to_os_string());
-                            let result = desk_step!(
-                                "installed.shortcut.candidate",
-                                shortcut(path, common_programs)
-                            );
-                            #[cfg(all(feature = "desk-probe", debug_assertions))]
-                            if result.is_err() {
-                                desk_note!("installed.shortcut", "unreadable: title={title:?}");
-                            }
-                            record(result);
+                            paths.push((path, common_programs));
                         }
                         Ok(_) => (),
-                        Err(err) => record(Err(err)),
+                        Err(_) => complete = false,
                     }
                 }
             }
-            Err(err) => record(Err(err)),
+            Err(_) => complete = false,
         }
     }
     if Instant::now() >= end || remaining == 0 {
         desk_note!(
-            "installed.candidates",
+            "installed.shortcut.enumerate",
             "walk stopped: exhausted_entry_bound={} remaining_entries={remaining}",
             remaining == 0
         );
-        return (discovered, false);
+        return (paths, false);
     }
     // Package registration does not prove which protected image activation would run.
-    (discovered, complete)
+    (paths, complete)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_scan_resumes_at_the_next_path_after_deadline() {
+        let paths = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (PathBuf::from(*name), false))
+                .collect()
+        };
+        let mut walk = ShortcutWalk::default();
+        let mut first = true;
+        let mut visited = Vec::new();
+        let (_, complete) = walk.scan(
+            paths(&["first.lnk", "next.lnk", "last.lnk"]),
+            || std::mem::take(&mut first),
+            |_, path, _| {
+                visited.push(path);
+                Ok(None)
+            },
+        );
+        assert!(!complete);
+        assert_eq!(visited, [PathBuf::from("first.lnk")]);
+
+        // The next path still exists but shifted during the fresh enumeration.
+        visited.clear();
+        let (_, complete) = walk.scan(
+            paths(&["new.lnk", "first.lnk", "next.lnk", "last.lnk"]),
+            || true,
+            |_, path, _| {
+                visited.push(path);
+                Ok(None)
+            },
+        );
+        assert!(complete);
+        assert_eq!(
+            visited,
+            ["next.lnk", "last.lnk", "new.lnk", "first.lnk"].map(PathBuf::from),
+        );
+    }
 
     fn link(target: &str, arguments: &str) -> ShortcutFields {
         ShortcutFields {
