@@ -289,6 +289,11 @@ impl NativeObserver {
         self.lost.load(Acquire) || self.record.callback_slow.load(Acquire)
     }
 
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    pub(super) fn desk_lose_coverage(&self) {
+        self.lost.store(true, Release);
+    }
+
     pub(super) fn track_route(&self, hwnd: u32) {
         self.record.watching_route.store(false, Release);
         self.record.route_changed.store(false, Relaxed);

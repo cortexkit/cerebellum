@@ -422,6 +422,16 @@ pub(in crate::platform::windows) enum NativeWork<'a> {
     Dispatch(&'a crate::platform::synthetic::SyntheticAction),
 }
 
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+thread_local! {
+    static DESK_LOSE_COVERAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub fn desk_lose_coverage_on_next_read() {
+    DESK_LOSE_COVERAGE.set(true);
+}
+
 pub(in crate::platform::windows) fn run_native(
     target: &ProcessGrant,
     bound: u64,
@@ -430,6 +440,8 @@ pub(in crate::platform::windows) fn run_native(
     cancelled: &dyn Fn() -> bool,
     work: NativeWork<'_>,
 ) -> Result<BracketReport, DriverError> {
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let desk_lose_coverage = DESK_LOSE_COVERAGE.take();
     let refuse = |hooks: &mut dyn FrontedDispatchHooks, stop| {
         let report = refusal(stop);
         report_finished(hooks, &report, false);
@@ -521,6 +533,12 @@ pub(in crate::platform::windows) fn run_native(
             Work::Read(&mut |binding| {
                 if observer.may_front() {
                     super::super::picture::with_fronted_window(binding, read);
+                    // Fail closed only after the actual view bracket reaches
+                    // its fronted callback, using the native observer's loss path.
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    if desk_lose_coverage {
+                        observer.desk_lose_coverage();
+                    }
                 }
             }),
         );

@@ -23,6 +23,11 @@ mod browser_image;
 mod browser_session_facts;
 #[cfg(windows)]
 mod capture_facts;
+#[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use capture_facts::{take_desk_capture_closes, DeskCaptureClose};
 #[cfg(windows)]
 mod devtools_pipe;
 #[cfg(windows)]

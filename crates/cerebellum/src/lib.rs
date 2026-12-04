@@ -110,7 +110,12 @@ pub mod coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
 pub mod custody;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "desk-probe"))]
+#[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "desk-probe"
+))]
 #[doc(hidden)]
 pub mod desk_probe;
 #[cfg(test)]
@@ -637,6 +642,10 @@ fn declaration_gate_passes(
         return false;
     }
     let id = declaration.capability_id.as_str();
+    #[cfg(windows)]
+    if windows_desktop::is_row(id) {
+        return gate_passes(outcomes, "release_signing_topology_revision");
+    }
     #[cfg(target_os = "linux")]
     {
         use computer::audit::ComputerCapability;
@@ -764,9 +773,9 @@ fn advertised_computer_declarations<'a>(
     gate_admitted_computer_declarations(declarations, outcomes)
         .into_iter()
         .filter(|declaration| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             return computer_capability::servable(&declaration.capability_id).is_some();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             return dispatchable_tool(&declaration.capability_id).is_some();
         })
         .collect()
@@ -805,6 +814,8 @@ fn canonical_computer_declarations(
         computer::platform::capability_declarations(context, cfg!(target_os = "macos"));
     #[cfg(not(target_os = "linux"))]
     let mut declarations = declarations;
+    #[cfg(windows)]
+    windows_desktop::declare(context, &mut declarations);
     // Driver declarations describe reviewed platform operations, not whether
     // this module can authorize them. A computer plane needs app grants for its
     // scoped actions; the production resolver cannot mint those without an
@@ -812,8 +823,15 @@ fn canonical_computer_declarations(
     // Withhold at the module assembly boundary so both HELLO and release
     // evidence agree, without changing driver-level review declarations. This
     // is a compile-time fact, not a probe of the person's grants or permissions.
-    #[cfg(not(target_os = "linux"))]
-    if !management::PlatformResolver::HAS_APP_IDENTITY_READER {
+    #[cfg(target_os = "macos")]
+    let has_app_reader = management::PlatformResolver::HAS_APP_IDENTITY_READER;
+    #[cfg(windows)]
+    let has_app_reader = context
+        .inputs
+        .windows_app_identity_review_revision
+        .is_some();
+    #[cfg(any(target_os = "macos", windows))]
+    if !has_app_reader {
         for declaration in &mut declarations {
             declaration.advertised = false;
             declaration.suppression_reason =
@@ -981,7 +999,7 @@ pub fn serialize_manifest_with_browser_configuration(
 /// No permission preflight, launch-nonce read, store, journal, runtime, or daemon
 /// is needed. `provenance.launch_nonce_source` is omitted because launch delivery
 /// is a runtime fact. Permission/startup readings do not affect advertisement or
-/// `computer_plane_release`; that extension contains only compiled release facts.
+/// `computer_plane_release`, except for Windows' current process integrity floor.
 pub fn manifest_for_inspection() -> Value {
     let module_id = std::env::var(SUBC_MODULE_ID_ENV)
         .ok()
@@ -992,6 +1010,8 @@ pub fn manifest_for_inspection() -> Value {
         permissions: Default::default(),
         startup: StartupCapabilityProbe::default(),
     };
+    #[cfg(windows)]
+    let context = windows_desktop::with_current_integrity(context);
     compose_hello_manifest(
         &module_id,
         &context,
@@ -1113,6 +1133,8 @@ fn browser_build_admits() -> bool {
 const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
+#[cfg(windows)]
+mod windows_desktop;
 #[cfg(windows)]
 mod windows_withheld;
 
@@ -1293,6 +1315,12 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
             || browser_session::CONTROL_TOOLS.contains(&name)
             || (browser::BrowserCapability::parse(name).is_some()
                 && browser::has_wire_dispatch_route(name)));
+    #[cfg(windows)]
+    if windows_desktop::is_row(name) {
+        return windows_desktop::blocked(&default_computer_context(), name)
+            .is_none()
+            .then_some(name);
+    }
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
     let computer = cfg!(any(target_os = "macos", target_os = "windows"))

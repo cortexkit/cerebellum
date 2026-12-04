@@ -11,6 +11,7 @@ name = "cerebellum_windows"
 path = "src/lib.rs"
 
 [features]
+desk-probe = []
 bridge-test-identities = []
 spawn-test-fixtures = [
     "windows-sys/Win32_System_ProcessStatus",

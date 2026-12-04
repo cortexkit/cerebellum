@@ -4,6 +4,12 @@
 mod inventory;
 mod windows;
 
+#[cfg(all(feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub mod desk_probe;
+
 pub use inventory::InstalledWindowsEntry;
 pub(super) use inventory::LaunchInventory;
 pub(super) use windows::{observe_running, open};

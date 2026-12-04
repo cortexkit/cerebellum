@@ -296,6 +296,34 @@ fn windows_identity_withholds_unproven_catalog_context() {
 }
 
 #[test]
+#[ignore = "requires native Windows explorer.exe and WinTrust; can run in session 0"]
+fn windows_native_explorer_embedded_signer_without_catalog() {
+    let path = Path::new(r"C:\Windows\explorer.exe");
+    let catalog_proven = std::hint::black_box(super::super::HELD_CATALOG_PROVEN);
+    assert!(
+        !catalog_proven,
+        "the embedded-only control needs catalog trust off"
+    );
+    let image = lock_image_file(Path::new(&global_path(path))).expect("lock the system image");
+    let namespace = image
+        .device_namespace()
+        .expect("read the held image namespace");
+    let mut saw_chain = false;
+    let decision = explorer_signer(
+        &namespace,
+        Instant::now() + super::super::IDENTITY_BOUND,
+        catalog_proven,
+        |facts| {
+            println!("path={path:?} HELD_CATALOG_PROVEN={catalog_proven} embedded={facts:?}");
+            saw_chain = matches!(facts, MicrosoftRootFacts::Chain { .. });
+        },
+    );
+    println!("console shell signer decision: {decision:?}");
+    assert!(saw_chain, "WinTrust did not return an embedded chain");
+    decision.expect("the production console shell signer accepts the embedded chain");
+}
+
+#[test]
 fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
     let live = include_str!("../../live.rs");
     let shell = include_str!("../console_logon.rs");

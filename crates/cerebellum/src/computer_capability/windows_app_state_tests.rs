@@ -93,36 +93,9 @@ fn exact_inputs() -> CapabilityAdvertisementContext {
     }
 }
 
-#[test]
-fn only_the_test_route_admits_app_state_rows_with_the_exact_keys() {
+#[tokio::test]
+async fn production_windows_app_state_rows_are_withheld_without_review_keys() {
     let inputs = exact_inputs();
-    let legacy = BTreeSet::from(["computer.wait".to_owned()]);
-    assert_eq!(
-        rows(&inputs),
-        BTreeSet::from([
-            "computer.wait".to_owned(),
-            "computer.read_state".into(),
-            "computer.list_apps".into()
-        ])
-    );
-    let mut no_wait = inputs.clone();
-    no_wait.inputs.windows_actuation_review_revision = None;
-    assert_eq!(
-        rows(&no_wait),
-        BTreeSet::from([
-            "computer.read_state".to_owned(),
-            "computer.list_apps".into()
-        ])
-    );
-    let advertised = WindowsPlatformDriver::default()
-        .declarations(&inputs)
-        .into_iter()
-        .filter(|row| row.advertised)
-        .map(|row| row.capability_id)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(advertised, legacy);
-    assert!(crate::dispatchable_tool(crate::flat_tools::COMPUTER_USE).is_none());
-
     let mut no_identity = inputs.clone();
     no_identity.inputs.windows_app_identity_review_revision = None;
     let mut no_state = inputs.clone();
@@ -143,14 +116,136 @@ fn only_the_test_route_admits_app_state_rows_with_the_exact_keys() {
         (elevated, "cerebellum is running elevated"),
         (unreadable, "integrity unreadable"),
     ] {
-        assert_eq!(app_state_block(&context), Some(reason));
-        assert!(!rows(&context).contains("computer.read_state"));
-        assert!(!rows(&context).contains("computer.list_apps"));
+        assert_eq!(
+            crate::windows_desktop::blocked(&context, "computer.read_state"),
+            Some(reason)
+        );
+        let advertised = crate::computer_release_evidence(&context).advertised_capabilities;
+        assert!(!advertised
+            .iter()
+            .any(|name| crate::windows_desktop::STATE_ROWS.contains(&name.as_str())));
         assert_eq!(
             rows(&context).contains("computer.wait"),
             vocabulary_ready(&context)
         );
     }
+    let context = CapabilityAdvertisementContext {
+        inputs: ImmutableReleaseInputs::default(),
+        startup: StartupCapabilityProbe::default(),
+        permissions: PermissionLivenessReport::default(),
+    };
+    let planes = production_planes(&context);
+    assert!(planes.computer_admitted.is_empty());
+    for (name, args) in [
+        ("computer.list_apps", json!({})),
+        ("computer.read_state", json!({"target":"fixture"})),
+    ] {
+        assert!(!crate::windows_desktop::dispatchable(
+            name,
+            &planes.computer_admitted
+        ));
+        let (kind, reply) = production_wire(&planes, name, args).await;
+        assert_eq!(kind, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "capability_not_admitted", "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn production_windows_app_state_rows_use_native_source_with_review_keys() {
+    let mut context = exact_inputs();
+    context.inputs.windows_app_identity_review_revision =
+        Some("desk-check-only/app-identity".into());
+    context.inputs.windows_app_state_review_revision = Some("desk-check-only/s".into());
+    context.inputs.windows_app_launch_review_revision = Some("desk-check-only/l".into());
+    context.inputs.windows_element_addressed_review_revision = Some("desk-check-only/e".into());
+    // Supply startup permission evidence for a session-0 test; do not replace
+    // the real source, which can still refuse a noninteractive desktop.
+    context.permissions = permissions::live_for_test();
+    let planes = production_planes(&context);
+    let advertised = crate::computer_release_evidence(&context).advertised_capabilities;
+    for name in crate::windows_desktop::STATE_ROWS
+        .into_iter()
+        .chain(crate::windows_desktop::ELEMENT_ROWS)
+        .chain([crate::windows_desktop::LAUNCH_ROW])
+    {
+        assert!(advertised.iter().any(|row| row == name));
+        assert!(crate::windows_desktop::dispatchable(
+            name,
+            &planes.computer_admitted
+        ));
+    }
+    for name in ["computer.type", "computer.keys", "computer.takeover_move"] {
+        assert!(!crate::windows_desktop::dispatchable(
+            name,
+            &planes.computer_admitted
+        ));
+    }
+    let (kind, listed) = production_wire(
+        &planes,
+        "computer.list_apps",
+        json!({"text_filter":"ck-no-such-fixture-8fd3ff61"}),
+    )
+    .await;
+    assert_eq!(kind, FrameType::Response, "{listed}");
+    assert!(
+        matches!(
+            listed["outcome"].as_str(),
+            Some("completed" | "targets_unreadable")
+        ),
+        "{listed}"
+    );
+    // A native read validates the process generation; the unsupported source
+    // never attempts to bind it and returns UnsupportedOnPlatform instead.
+    let plane = planes.computer.as_ref().unwrap();
+    let invalid = ProcessGrant {
+        pid: 0,
+        bundle_identity: "fixture".into(),
+        process_generation_evidence: "not-a-generation".into(),
+    };
+    assert!(matches!(
+        plane
+            .app_state_source
+            .read_app_state(&invalid, ReadBounds::default()),
+        Err(AppStateReadError::Unreadable)
+    ));
+}
+
+fn production_planes(context: &CapabilityAdvertisementContext) -> crate::Planes {
+    crate::Planes::with_browser_config_journaling(
+        Arc::new(crate::HealthState::new()),
+        None,
+        crate::JournalPersistence::Isolated,
+    )
+    .with_windows_desktop(context)
+}
+
+async fn production_wire(
+    planes: &crate::Planes,
+    name: &str,
+    arguments: Value,
+) -> (FrameType, Value) {
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        12,
+        1,
+        123,
+        serde_json::to_vec(&json!({"name":name,"arguments":arguments})).unwrap(),
+    )
+    .unwrap();
+    crate::install_test_bind(&planes.routes, &frame);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    crate::handle_frame_for_test(frame, &tx, planes)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        reply.header.ty,
+        serde_json::from_slice(&reply.body).unwrap(),
+    )
 }
 
 #[derive(Default)]

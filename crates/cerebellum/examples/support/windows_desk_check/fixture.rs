@@ -1,0 +1,415 @@
+//! Owned Win32 windows. No desktop messages are sent to arbitrary windows.
+
+use super::{io, window_identity_facts, window_owner, Duration, Instant, Path, Result, Run};
+use cerebellum_windows::{foreground_window_number, post_input, RawInputPost};
+use std::{
+    ffi::{c_void, OsStr},
+    os::windows::ffi::OsStrExt,
+    process::{Child, Command},
+    ptr::{null, null_mut},
+};
+
+pub(super) const FIRST: &str = "CK Desk Fixture A";
+pub(super) const SECOND: &str = "CK Desk Fixture B";
+pub(super) const CHANGE: u32 = 0x8001;
+pub(super) const STALL: u32 = 0x8002;
+const WM_CLOSE: u32 = 0x0010;
+const EDIT: i32 = 101;
+const LABEL: i32 = 102;
+const INVOKE: i32 = 103;
+const BLOCK: i32 = 104;
+const PASSWORD: i32 = 105;
+
+pub(super) struct Process(Child);
+
+impl Process {
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
+        cerebellum_windows::spawn::spawn_command(command).map(Self)
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    pub(super) fn wait_for(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) fn windows(&mut self) -> Result<Vec<cerebellum_windows::WindowIdentityFacts>> {
+        if self.0.try_wait()?.is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(cerebellum_windows::desktop_window_numbers()?
+            .into_iter()
+            .filter_map(|number| window_identity_facts(number).ok())
+            .filter(|window| window.pid == self.pid() && window.visible_style)
+            .collect())
+    }
+
+    pub(super) fn send(&mut self, number: u32, message: u32) -> io::Result<()> {
+        if self.0.try_wait()?.is_some()
+            || !window_owner(number).is_ok_and(|(pid, _)| pid == self.pid())
+        {
+            return Err(io::Error::other(
+                "window is no longer owned by the probe fixture",
+            ));
+        }
+        // SAFETY: HWND ownership was just checked on our retained child. These
+        // fixture messages have integer arguments and never transfer pointers.
+        if unsafe { PostMessageW(number as Hwnd, message, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn minimize(&mut self, number: u32) -> io::Result<()> {
+        if self.0.try_wait()?.is_some()
+            || !window_owner(number).is_ok_and(|(pid, _)| pid == self.pid())
+        {
+            return Err(io::Error::other(
+                "window is no longer owned by the probe fixture",
+            ));
+        }
+        // SAFETY: the retained fixture process owns this HWND; SW_SHOWMINNOACTIVE.
+        unsafe { ShowWindow(number as Hwnd, 7) };
+        Ok(())
+    }
+
+    pub(super) fn close(&mut self, number: u32) -> io::Result<()> {
+        self.send(number, WM_CLOSE)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Child retains its kernel handle; a reused PID is never signalled.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(super) fn helper(mode: &str) -> i32 {
+    if Run::scratch().is_err() {
+        return 2;
+    }
+    match mode {
+        "--fixture" | "--fixture-cover" => {
+            i32::from(make_windows(mode == "--fixture-cover").is_err())
+        }
+        "--independent-input" => {
+            let mut args = std::env::args().skip(2);
+            let Some(number) = args.next().and_then(|arg| arg.parse::<u32>().ok()) else {
+                return 2;
+            };
+            let Some(pid) = args.next().and_then(|arg| arg.parse::<u32>().ok()) else {
+                return 2;
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while foreground_window_number() != Some(number) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !window_identity_facts(number)
+                .is_ok_and(|window| window.pid == pid && window.class == "CerebellumDeskFixture")
+                || foreground_window_number() != Some(number)
+            {
+                return 2;
+            }
+            let posts = [false, true].map(|up| RawInputPost::VirtualKey {
+                key: 0x87,
+                up,
+                extended: false,
+            });
+            // F24 is non-printing. The extra-info value is zero, not the tag
+            // that lets the native input observer recognize its own SendInput.
+            i32::from(post_input(0, &posts) != posts.len())
+        }
+        _ => 2,
+    }
+}
+
+type Hwnd = *mut c_void;
+type Handle = *mut c_void;
+type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct WindowClass {
+    style: u32,
+    proc: WndProc,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    background: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+
+#[repr(C)]
+struct Message {
+    window: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    point: [i32; 2],
+    private: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const WindowClass) -> u16;
+    fn CreateWindowExW(
+        ex: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: Hwnd,
+        menu: Handle,
+        instance: Handle,
+        params: Handle,
+    ) -> Hwnd;
+    fn DefWindowProcW(window: Hwnd, msg: u32, w: usize, l: isize) -> isize;
+    fn ShowWindow(window: Hwnd, how: i32) -> i32;
+    fn GetMessageW(message: *mut Message, window: Hwnd, min: u32, max: u32) -> i32;
+    fn TranslateMessage(message: *const Message) -> i32;
+    fn DispatchMessageW(message: *const Message) -> isize;
+    fn GetDlgItem(window: Hwnd, id: i32) -> Hwnd;
+    fn SetWindowTextW(window: Hwnd, text: *const u16) -> i32;
+    fn PostMessageW(window: Hwnd, msg: u32, w: usize, l: isize) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn LocalFree(handle: Handle) -> Handle;
+}
+
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: isize) -> isize {
+    let text = match (message, (w & 0xffff) as i32) {
+        (0x0111, INVOKE) => "CK DESK INVOKED",
+        (0x0111, BLOCK) | (STALL, _) => {
+            std::thread::sleep(Duration::from_secs(5));
+            "CK DESK RESUMED"
+        }
+        (CHANGE, _) => "CK DESK CHANGED CONTENT 88888888888888",
+        _ => {
+            // SAFETY: forward the untouched message delivered by user32.
+            return unsafe { DefWindowProcW(window, message, w, l) };
+        }
+    };
+    // SAFETY: the synchronous call borrows a terminated buffer and the HWND
+    // passed here is the child control of this procedure's own window.
+    unsafe { SetWindowTextW(GetDlgItem(window, LABEL), wide(text).as_ptr()) };
+    0
+}
+
+fn make_windows(cover: bool) -> io::Result<()> {
+    let class = wide("CerebellumDeskFixture");
+    // SAFETY: all string pointers are terminated and live for the calls; the
+    // null module name selects this executable, and the window proc is static.
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let descriptor = WindowClass {
+            style: 0,
+            proc: window_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: null_mut(),
+            cursor: null_mut(),
+            background: 6 as Handle,
+            menu: null(),
+            name: class.as_ptr(),
+        };
+        if RegisterClassW(&descriptor) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let titles: &[_] = if cover {
+            &["CK Desk Fixture Cover"]
+        } else {
+            &[FIRST, SECOND]
+        };
+        for &title in titles {
+            let frame = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide(title).as_ptr(),
+                0x00cf0000,
+                80,
+                80,
+                510,
+                325,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            if frame.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            for (index, (kind, text, id, flags)) in [
+                ("Static", "CK DESK CONTENT BEFORE", LABEL, 0),
+                ("Edit", "CK DESK ORDINARY", EDIT, 0x0080_0000),
+                ("Edit", "", PASSWORD, 0x0080_0020),
+                ("Button", "CK DESK INVOKE", INVOKE, 0),
+                ("Button", "CK DESK BLOCK", BLOCK, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let control = CreateWindowExW(
+                    0,
+                    wide(kind).as_ptr(),
+                    wide(text).as_ptr(),
+                    0x5000_0000 | flags,
+                    15,
+                    15 + index as i32 * 46,
+                    455,
+                    36,
+                    frame,
+                    id as Handle,
+                    instance,
+                    null_mut(),
+                );
+                if control.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            ShowWindow(frame, if cover { 5 } else { 4 }); // SW_SHOW / SW_SHOWNOACTIVATE
+        }
+        let mut message = std::mem::zeroed();
+        loop {
+            match GetMessageW(&mut message, null_mut(), 0, 0) {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => return Ok(()),
+                _ => {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct AclHeader {
+    revision: u8,
+    spare: u8,
+    size: u16,
+    count: u16,
+    spare2: u16,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetNamedSecurityInfoW(
+        name: *const u16,
+        object: u32,
+        information: u32,
+        owner: *mut Handle,
+        group: *mut Handle,
+        dacl: *mut *mut AclHeader,
+        sacl: *mut Handle,
+        sd: *mut Handle,
+    ) -> u32;
+    fn GetSecurityDescriptorControl(sd: Handle, control: *mut u16, revision: *mut u32) -> i32;
+    fn ConvertSidToStringSidW(sid: Handle, text: *mut *mut u16) -> i32;
+    fn GetAce(acl: *const AclHeader, index: u32, ace: *mut Handle) -> i32;
+}
+
+struct Local(Handle);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: returned by an API that transfers a LocalFree allocation.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn sid_string(sid: Handle) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: the SID is borrowed from a live descriptor/ACE. The output is
+    // an allocated, NUL-terminated UUID string owned until Local is dropped.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _owned = Local(text.cast());
+        let len = (0..).take_while(|&n| *text.add(n) != 0).count();
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+            text, len,
+        )))
+    }
+}
+
+pub(super) fn require_private_directory(path: &Path) -> io::Result<()> {
+    let refuse = || {
+        io::Error::other("scratch must have a protected ACL owned by the console user, with only the user and SYSTEM allowed")
+    };
+    let user = cerebellum_windows::current_process_token_user_sid()?;
+    let (mut owner, mut acl, mut sd) = (null_mut(), null_mut::<AclHeader>(), null_mut());
+    // SAFETY: the filesystem API returns a single owned descriptor and borrowed
+    // pointers into it. GetAce walks only that descriptor's validated ACL.
+    unsafe {
+        let status = GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            1,
+            0x01 | 0x04,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut sd,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _owned = Local(sd);
+        let (mut control, mut revision) = (0, 0);
+        if owner.is_null()
+            || acl.is_null()
+            || sid_string(owner)? != user
+            || GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+            || control & 0x1000 == 0
+        {
+            return Err(refuse());
+        }
+        for index in 0..u32::from((*acl).count) {
+            let mut ace = null_mut();
+            if GetAce(acl, index, &mut ace) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let bytes = ace.cast::<u8>();
+            // ACCESS_ALLOWED_ACE: 4-byte header, 4-byte access mask, then SID.
+            if *bytes != 0 {
+                return Err(refuse());
+            }
+            let allowed = sid_string(bytes.add(8).cast())?;
+            if allowed != user && allowed != "S-1-5-18" {
+                return Err(refuse());
+            }
+        }
+    }
+    Ok(())
+}
