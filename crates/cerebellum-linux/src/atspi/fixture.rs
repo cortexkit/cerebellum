@@ -295,6 +295,7 @@ pub struct Effects {
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
+    pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_in_second_window: AtomicBool,
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub keyboard_entry_password_role: AtomicBool,
@@ -307,6 +308,13 @@ pub struct Effects {
 }
 
 impl Effects {
+    async fn finish_keyboard_pending_work(&self) {
+        let pending = self.keyboard_pending_work.lock().unwrap().take();
+        if let Some(work) = pending {
+            tokio::task::spawn_blocking(work).await.unwrap();
+        }
+    }
+
     fn focus(&self) -> KeyboardFocus {
         self.keyboard_focus
             .lock()
@@ -370,8 +378,9 @@ struct Component(&'static str, Arc<Effects>);
 
 #[zbus::interface(name = "org.a11y.atspi.Component")]
 impl Component {
-    fn get_extents(&self, coordinates: u32) -> fdo::Result<(i32, i32, i32, i32)> {
+    async fn get_extents(&self, coordinates: u32) -> fdo::Result<(i32, i32, i32, i32)> {
         if self.0 == ENTRY && coordinates == 0 {
+            self.1.finish_keyboard_pending_work().await;
             return self
                 .1
                 .keyboard_entry_extents
@@ -389,7 +398,7 @@ impl Component {
             .ok_or_else(|| fdo::Error::Failed("fixture window has no pointer geometry".into()))
     }
 
-    fn get_accessible_at_point(
+    async fn get_accessible_at_point(
         &self,
         x: i32,
         _y: i32,
@@ -401,7 +410,7 @@ impl Component {
             ));
         }
         let child = match self.0 {
-            WINDOW => match x - self.get_extents(coordinates)?.0 {
+            WINDOW => match x - self.get_extents(coordinates).await?.0 {
                 80..=94 => PASSWORD,
                 95..=110 => PAYMENT,
                 _ => BUTTON,
@@ -574,6 +583,9 @@ impl Accessible {
         &self,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<Vec<u32>> {
+        if self.node.path == ENTRY {
+            self.effects.finish_keyboard_pending_work().await;
+        }
         if self.node.path == ENTRY
             && self
                 .effects

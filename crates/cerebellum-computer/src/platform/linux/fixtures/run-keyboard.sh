@@ -37,6 +37,7 @@ tests=(
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_overlong_text_refuses_before_fronting_or_posting
     native_x11_confirmed_history_classifies_before_the_first_grab
+    native_x11_app_finishes_x_work_between_typing_grabs
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
     native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus

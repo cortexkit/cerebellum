@@ -54,6 +54,21 @@ pub struct ClassifiedFocus<'a> {
 }
 
 impl ClassifiedFocus<'_> {
+    pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
+        // A toolkit can block on X while processing the preceding key or an
+        // activation. Let it service a request before grabbing X. The reply
+        // is not a focus proof; the under-grab checks still read fresh state.
+        desk_step!(
+            "keyboard",
+            "pre-grab app GetState round trip",
+            atspi::bounded(deadline, self.open.live.bus.state(&self.object))
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        (Instant::now() < deadline)
+            .then_some(())
+            .ok_or(FOCUS_UNREADABLE)
+    }
+
     pub(super) fn verify_under_grab(
         &self,
         deadline: Instant,
@@ -78,14 +93,18 @@ impl ClassifiedFocus<'_> {
         &self,
         deadline: Instant,
     ) -> Result<Option<tree::ScreenExtents>, &'static str> {
-        atspi::bounded(deadline, async {
-            Ok(tree::focus_extents(
-                &self.open.live.bus,
-                &self.object,
-                self.window_ancestor.as_ref(),
-            )
-            .await)
-        })
+        desk_step!(
+            "keyboard",
+            "under-grab AT-SPI extents deadline",
+            atspi::bounded(deadline, async {
+                Ok(tree::focus_extents(
+                    &self.open.live.bus,
+                    &self.object,
+                    self.window_ancestor.as_ref(),
+                )
+                .await)
+            })
+        )
         .map_err(|_| FOCUS_UNREADABLE)?
     }
 

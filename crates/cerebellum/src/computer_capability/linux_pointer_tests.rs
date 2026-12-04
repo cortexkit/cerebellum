@@ -364,6 +364,7 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                     _ => {}
                 }
                 let reply = wire(&planes, "takeover_click", click(40)).await;
+                x.reopen_proven().unwrap().check().unwrap();
                 let trace = button::finish_recording(&seat.connection);
                 let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
                 let app = desk.button_events();

@@ -5,9 +5,12 @@ use crate::dispatch::UnitPostCosts;
 // With a confirmed history, reserve the once-per-bracket classification
 // separately from the identical checks on each posting unit.
 const CLASSIFICATION: u64 = 27;
-const UNIT_WITH_HISTORY: u64 = 8;
-const FIRST_WITH_WALK: u64 = 55;
-const LATER_WITH_WALK: u64 = 30;
+// Measured units already include the pre-grab app round trip. Reserve for it
+// in the floors as well, so cold estimates count it on every unit.
+const APP_ROUND_TRIP: u64 = 2;
+const UNIT_WITH_HISTORY: u64 = 8 + APP_ROUND_TRIP;
+const FIRST_WITH_WALK: u64 = 55 + APP_ROUND_TRIP;
+const LATER_WITH_WALK: u64 = 30 + APP_ROUND_TRIP;
 const FRONT_AND_RESTORE: u64 = 40;
 
 struct WorkCosts {
@@ -125,10 +128,11 @@ mod tests {
         let now = Instant::now();
         let interval = Duration::from_millis(20);
         let mut costs = TypingCosts::default();
-        // 40 ms to front and restore, 27 to classify, 8 per unit and 20 per gap.
-        assert_eq!(costs.capacity(158, interval, true, now), 3);
-        assert_eq!(costs.capacity(159, interval, true, now), 4);
-        assert_eq!(costs.capacity(159, interval, false, now), 2);
+        // 40 ms to front and restore, 27 to classify, 10 per unit (including
+        // the app round trip) and 20 per gap.
+        assert_eq!(costs.capacity(166, interval, true, now), 3);
+        assert_eq!(costs.capacity(167, interval, true, now), 4);
+        assert_eq!(costs.capacity(167, interval, false, now), 2);
         costs.history_unit.record(55, now);
         assert_eq!(costs.capacity(200, interval, true, now), 2);
         let aged = now + crate::dispatch::UNIT_POST_COST_MAX_AGE;

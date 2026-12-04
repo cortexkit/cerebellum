@@ -790,6 +790,64 @@ async fn native_x11_confirmed_history_classifies_before_the_first_grab() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_app_finishes_x_work_between_typing_grabs() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let app_x = rig.listener.reopen_proven().unwrap();
+    let effects = rig.app.effects.clone();
+    let round_trip = Arc::new(std::sync::OnceLock::new());
+    let app_round_trip = round_trip.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            *effects.keyboard_pending_work.lock().unwrap() = Some(Box::new(move || {
+                // Model a toolkit's main loop: it finishes a synchronous X request
+                // for the previous key before it can answer GetState or GetExtents.
+                // Xvfb blocks the app's separate connection during a server grab.
+                let began = std::time::Instant::now();
+                let _io = x11::operation_scope();
+                let result = app_x.check();
+                app_round_trip.set((began.elapsed(), result)).unwrap();
+            }));
+        },
+    );
+
+    let reply = rig.type_text("ab").await;
+    let app_x_result = round_trip.get();
+    // The X window receives the keys; the AT-SPI fixture does not edit text.
+    assert_eq!(
+        reply["outcome"], "delivery_unconfirmed",
+        "X round trip {app_x_result:?}: {reply}"
+    );
+    let (app_x_time, result) = app_x_result.expect("app made its X round trip");
+    assert_eq!(*result, Ok(()));
+    assert!(
+        *app_x_time < Duration::from_millis(75),
+        "X round trip {app_x_time:?}"
+    );
+    let a = rig.code(b'a'.into());
+    let b = rig.code(b'b'.into());
+    assert_eq!(
+        rig.desk.key_events(),
+        [
+            (rig.desk.target, a, true, 0),
+            (rig.desk.target, a, false, 0),
+            (rig.desk.target, b, true, 0),
+            (rig.desk.target, b, false, 0),
+        ]
+    );
+    assert_eq!(
+        rig.xtest_keys(),
+        [(a, true), (a, false), (b, true), (b, false)].map(|(code, down)| (u32::from(code), down))
+    );
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -1092,6 +1150,7 @@ async fn native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts()
         grabbed.set(std::time::Instant::now()).unwrap();
     });
     let dispatch = rig.dispatch_active().await;
+    rig.listener.reopen_proven().unwrap().check().unwrap();
     rig.listener.check().unwrap();
     let elapsed = acquired
         .get()
@@ -1126,6 +1185,7 @@ async fn native_x11_grab_panic_disconnects_and_releases_the_server() {
     }));
     assert!(unwound.is_err());
     assert!(!seat.is_live());
+    rig.listener.reopen_proven().unwrap().check().unwrap();
     rig.listener.check().unwrap();
     assert!(rig.xtest_keys().is_empty());
 }
@@ -1153,6 +1213,7 @@ async fn native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects() {
     cerebellum_linux::x11::fixture::keyboard::fail_next_ungrab_sync(&seat.connection);
     assert_active_keyboard_refusal(&rig, "observer_unavailable").await;
     assert!(!seat.is_live());
+    rig.listener.reopen_proven().unwrap().check().unwrap();
     rig.listener.check().unwrap();
 }
 
@@ -1190,6 +1251,7 @@ async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
         }
 
         let reply = rig.type_text("a").await;
+        rig.listener.reopen_proven().unwrap().check().unwrap();
         assert_eq!(reply["posts_returned"], 0, "{reply}");
         assert!(rig.xtest_keys().is_empty());
         assert!(rig.desk.key_events().is_empty());
@@ -1224,6 +1286,7 @@ async fn native_x11_cancel_after_down_still_releases_on_the_retained_wire() {
     let dispatch = rig
         .dispatch_active_text("ab", move || cancelled.load(AtomicOrdering::Acquire))
         .await;
+    rig.listener.reopen_proven().unwrap().check().unwrap();
     assert!(
         matches!(dispatch, Err(DriverError::SyntheticDispatchFailed(ref failed))
         if failed.posts_returned == 2 && matches!(failed.refusal, ProcessEventRefusal::Cancelled)),

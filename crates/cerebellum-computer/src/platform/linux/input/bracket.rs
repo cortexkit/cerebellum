@@ -274,6 +274,10 @@ fn run_posts(
             let grab = {
                 let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
                 check()?;
+                let ready_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                let ready = classified.await_app_reply(ready_deadline);
+                check()?;
+                ready?;
                 target.check()?;
                 target.require_active()?;
                 target.seat.require_unchanged_focus(history)?;

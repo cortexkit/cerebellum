@@ -1688,6 +1688,56 @@ mod linux {
         }
 
         #[tokio::test]
+        #[ignore = "requires a private Xvfb display"]
+        async fn repeat_observation_reopen_leaves_new_x_clients_unblocked() {
+            let display = env::var("DISPLAY").unwrap();
+            let authority = env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
+            let server = x11::ProvenX11Server::for_fixture(&display, authority.as_deref()).unwrap();
+            let stalls = Cell::new(0);
+            let observer = X11Observer {
+                server: &server,
+                connection: Reconnect::new(&stalls),
+            };
+            observer
+                .read(Instant::now() + TIMEOUT, x11::Connection::check)
+                .await
+                .unwrap();
+
+            // Prove the fresh-connection witness detects a retained grab.
+            let blocker = x11::Connection::open_proven(&server).unwrap();
+            let trace = Trace::default();
+            let blocked = trace
+                .scope("held grab fixture", async {
+                    let _grab = blocker.grab_server().unwrap();
+                    let _bound = x11::bracket_scope(Instant::now() + Duration::from_millis(40));
+                    x11::Connection::open_proven(&server)
+                })
+                .await;
+            assert!(matches!(blocked, Err(x11::Error::Connection)));
+            assert_eq!(
+                trace.drain().1.back().unwrap().request(),
+                "X11 setup/authentication"
+            );
+
+            let mut first = true;
+            observer
+                .read(Instant::now() + TIMEOUT, |wire| {
+                    if std::mem::take(&mut first) {
+                        Err(x11::Error::Connection)
+                    } else {
+                        wire.check()
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(stalls.get(), 1);
+            x11::Connection::open_proven(&server)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        #[tokio::test]
         async fn repeat_counts_completed_using_returned_posts_from_the_trace() {
             let trace = Trace::default();
             trace
