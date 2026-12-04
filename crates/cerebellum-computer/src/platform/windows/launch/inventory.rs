@@ -2,11 +2,13 @@ use super::super::identity::{installed_file_principal, shell_image, IdentityErro
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
     desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
-    FileIdentity, LockedImageFile,
+    system_windows_directory, FileIdentity, LockedImageFile, ShortcutFields,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{mpsc, Arc, Mutex};
@@ -32,6 +34,7 @@ impl FileStamp {
 struct Candidate {
     title: String,
     entry: PathBuf,
+    raw_target: PathBuf,
     target: PathBuf,
     stamp: FileStamp,
     shortcut_stamp: FileStamp,
@@ -342,7 +345,9 @@ impl LaunchInventory {
             return None;
         }
         let raw = read_shortcut(&entry.entry).ok()?;
-        if !raw.arguments.is_empty() || raw.target != entry.target {
+        if raw.target.as_os_str() != entry.raw_target.as_os_str()
+            || shortcut_target(&raw).ok().flatten().as_ref() != Some(&entry.target)
+        {
             return None;
         }
         let (file, final_path, facts) = inspect(entry, end).ok()?;
@@ -422,7 +427,43 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
+fn shortcut_target(link: &ShortcutFields) -> io::Result<Option<PathBuf>> {
+    if !link.arguments.is_empty() {
+        return Ok(None);
+    }
+    let raw = &link.target;
+    if !raw.as_os_str().as_encoded_bytes().contains(&b'%') {
+        return Ok(local_executable(raw).then(|| raw.clone()));
+    }
+
+    // Check the raw components before Path can fold dots or repeated separators.
+    let units: Vec<_> = raw.as_os_str().encode_wide().collect();
+    let Some(first_separator) = units.iter().position(|&unit| unit == u16::from(b'\\')) else {
+        return Ok(None);
+    };
+    let variable = OsString::from_wide(&units[..first_separator]);
+    if !variable.eq_ignore_ascii_case("%SystemRoot%") && !variable.eq_ignore_ascii_case("%windir%")
+    {
+        return Ok(None);
+    }
+    let suffix = OsString::from_wide(&units[first_separator + 1..]);
+    if suffix
+        .as_encoded_bytes()
+        .split(|&byte| matches!(byte, b'\\' | b'/'))
+        .any(|part| {
+            part.is_empty()
+                || matches!(part, b"." | b"..")
+                || part.contains(&b'%')
+                || part.contains(&b':')
+        })
+    {
+        return Ok(None);
+    }
+    let target = system_windows_directory()?.join(suffix);
+    Ok(local_executable(&target).then_some(target))
+}
+
+fn shortcut(path: PathBuf, common_programs: bool) -> io::Result<Option<(Candidate, PathBuf)>> {
     let title = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -430,7 +471,8 @@ fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
         .to_owned();
     let lock = desk_step!("installed.shortcut.lock", lock_shortcut(&path))?;
     let link = desk_step!("installed.shortcut.read", read_shortcut(&path))?;
-    if !link.arguments.is_empty() || title.is_empty() || !local_executable(&link.target) {
+    let target = shortcut_target(&link)?;
+    let Some(target) = target.filter(|_| !title.is_empty()) else {
         desk_note!(
             "installed.shortcut",
             "skipped: arguments_present={} title_empty={} local_executable={} title={title:?} target_filename={:?} target_absolute={} target_exe_extension={}",
@@ -442,27 +484,35 @@ fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
             extension_is(&link.target, "exe")
         );
         return Ok(None);
-    }
+    };
     let shortcut_stamp = desk_step!("installed.shortcut.file_stamp", FileStamp::read(&lock))?;
     let file = desk_step!(
         "installed.candidate.lock_image_file",
-        lock_image_file(&link.target)
+        lock_image_file(&target)
     )?;
     let final_path = desk_step!("installed.candidate.final_path", file.final_path())?;
     let stamp = desk_step!(
         "installed.candidate.file_stamp",
         FileStamp::read(file.read_only_handle())
     )?;
+    if common_programs && link.target != target {
+        desk_note!(
+            "installed.shortcut",
+            "system-directory shortcut: raw_target={:?}",
+            link.target
+        );
+    }
     desk_note!(
         "installed.shortcut",
         "candidate: title={title:?} target_filename={:?}",
-        link.target.file_name()
+        target.file_name()
     );
     Ok(Some((
         Candidate {
             title,
             entry: path,
-            target: link.target,
+            raw_target: link.target,
+            target,
             stamp,
             shortcut_stamp,
         },
@@ -485,15 +535,15 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
         Err(_) => complete = false,
     };
     let mut directories = Vec::new();
-    for path in start_menu_directories() {
+    for (path, common_programs) in start_menu_directories().into_iter().zip([false, true]) {
         match path {
-            Ok(path) => directories.push(path),
+            Ok(path) => directories.push((path, common_programs)),
             Err(err) => record(Err(err)),
         }
     }
     let mut visited = HashSet::new();
     directories.reverse();
-    'shortcuts: while let Some(directory) = directories.pop() {
+    'shortcuts: while let Some((directory, common_programs)) = directories.pop() {
         if Instant::now() >= end || remaining == 0 {
             desk_note!(
                 "installed.candidates",
@@ -519,13 +569,18 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
                     ) {
                         // Never follow a reparse point found in the Start menu tree.
                         Ok((_, metadata)) if metadata.file_attributes() & 0x400 != 0 => (),
-                        Ok((path, metadata)) if metadata.is_dir() => directories.push(path),
+                        Ok((path, metadata)) if metadata.is_dir() => {
+                            directories.push((path, common_programs));
+                        }
                         Ok((path, metadata))
                             if metadata.is_file() && extension_is(&path, "lnk") =>
                         {
                             #[cfg(all(feature = "desk-probe", debug_assertions))]
                             let title = path.file_stem().map(|name| name.to_os_string());
-                            let result = desk_step!("installed.shortcut.candidate", shortcut(path));
+                            let result = desk_step!(
+                                "installed.shortcut.candidate",
+                                shortcut(path, common_programs)
+                            );
                             #[cfg(all(feature = "desk-probe", debug_assertions))]
                             if result.is_err() {
                                 desk_note!("installed.shortcut", "unreadable: title={title:?}");
@@ -555,6 +610,54 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link(target: &str, arguments: &str) -> ShortcutFields {
+        ShortcutFields {
+            target: target.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn system_directory_shortcut_accepts_only_reviewed_variables() {
+        let windows = system_windows_directory().unwrap();
+        for (raw, suffix) in [
+            (r"%windir%\system32\charmap.exe", r"system32\charmap.exe"),
+            (
+                r"%SYSTEMROOT%\System32\charmap.exe",
+                r"System32\charmap.exe",
+            ),
+        ] {
+            assert_eq!(
+                shortcut_target(&link(raw, "")).unwrap(),
+                Some(windows.join(suffix)),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_directory_shortcut_refuses_unsafe_targets_and_arguments() {
+        for (raw, arguments) in [
+            (r"%TEMP%\x.exe", ""),
+            (r"%USERPROFILE%\x.exe", ""),
+            (r"%windir%x\y.exe", ""),
+            (r"%windir%\%TEMP%\x.exe", ""),
+            (r"%windir%/x.exe", ""),
+            (r"%windir%\..\x.exe", ""),
+            (r"%windir%\system32\.\x.exe", ""),
+            (r"%windir%\\x.exe", ""),
+            (r"%windir%\system32\\x.exe", ""),
+            (r"\\server\share\x.exe", ""),
+            (r"%windir%\system32\charmap.exe", "/?"),
+        ] {
+            assert_eq!(
+                shortcut_target(&link(raw, arguments)).unwrap(),
+                None,
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn launch_unbound_source_returns_default_partial_inventory() {
