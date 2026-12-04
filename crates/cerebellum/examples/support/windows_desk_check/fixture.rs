@@ -1,7 +1,9 @@
 //! Owned Win32 windows. No desktop messages are sent to arbitrary windows.
 
 use super::{io, window_identity_facts, window_owner, Duration, Instant, Path, Result, Run};
-use cerebellum_windows::{foreground_window_number, post_input, RawInputPost};
+use cerebellum_windows::{
+    foreground_window_number, post_input, set_foreground_window, RawInputPost,
+};
 use std::{
     ffi::{c_void, OsStr},
     os::windows::ffi::OsStrExt,
@@ -11,8 +13,11 @@ use std::{
 
 pub(super) const FIRST: &str = "CK Desk Fixture A";
 pub(super) const SECOND: &str = "CK Desk Fixture B";
+const COVER: &str = "CK Desk Fixture Cover";
+const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
 pub(super) const STALL: u32 = 0x8002;
+const ACTIVATE_COVER: u32 = 0x8003;
 const WM_CLOSE: u32 = 0x0010;
 const EDIT: i32 = 101;
 const LABEL: i32 = 102;
@@ -59,6 +64,29 @@ impl Process {
     }
 
     pub(super) fn send(&mut self, number: u32, message: u32) -> io::Result<()> {
+        self.post(number, message, 0, 0)
+    }
+
+    pub(super) fn request_cover_activation(
+        &mut self,
+        number: u32,
+        cover: &mut Self,
+        covering: u32,
+    ) -> io::Result<()> {
+        if cover.0.try_wait()?.is_some() || fixture_owner(covering, COVER) != Some(cover.pid()) {
+            return Err(io::Error::other(
+                "cover HWND is no longer owned by the fixture",
+            ));
+        }
+        self.post(
+            number,
+            ACTIVATE_COVER,
+            covering as usize,
+            cover.pid() as isize,
+        )
+    }
+
+    fn post(&mut self, number: u32, message: u32, w: usize, l: isize) -> io::Result<()> {
         if self.0.try_wait()?.is_some()
             || !window_owner(number).is_ok_and(|(pid, _)| pid == self.pid())
         {
@@ -68,7 +96,7 @@ impl Process {
         }
         // SAFETY: HWND ownership was just checked on our retained child. These
         // fixture messages have integer arguments and never transfer pointers.
-        if unsafe { PostMessageW(number as Hwnd, message, 0, 0) } == 0 {
+        if unsafe { PostMessageW(number as Hwnd, message, w, l) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -121,7 +149,7 @@ pub(super) fn helper(mode: &str) -> i32 {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if !window_identity_facts(number)
-                .is_ok_and(|window| window.pid == pid && window.class == "CerebellumDeskFixture")
+                .is_ok_and(|window| window.pid == pid && window.class == CLASS)
                 || foreground_window_number() != Some(number)
             {
                 return 2;
@@ -205,7 +233,27 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
+fn fixture_owner(hwnd: u32, title: &str) -> Option<u32> {
+    let window = window_identity_facts(hwnd).ok()?;
+    (window.class == CLASS && window.title == title && window.visible_style).then_some(window.pid)
+}
+
 unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: isize) -> isize {
+    if message == ACTIVATE_COVER {
+        let source = window as usize as u32;
+        let cover = w as u32;
+        // The foreground fixture thread can ask Win32 to activate the cover.
+        // A queued request must not act if focus or either owner has changed.
+        if crate::setup::may_transfer_foreground(
+            foreground_window_number,
+            (source, std::process::id()),
+            (cover, l as u32),
+            |hwnd| fixture_owner(hwnd, if hwnd == source { FIRST } else { COVER }),
+        ) {
+            set_foreground_window(cover);
+        }
+        return 0;
+    }
     let text = match (message, (w & 0xffff) as i32) {
         (0x0111, INVOKE) => "CK DESK INVOKED",
         (0x0111, BLOCK) | (STALL, _) => {
@@ -225,7 +273,7 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
 }
 
 fn make_windows(cover: bool) -> io::Result<()> {
-    let class = wide("CerebellumDeskFixture");
+    let class = wide(CLASS);
     // SAFETY: all string pointers are terminated and live for the calls; the
     // null module name selects this executable, and the window proc is static.
     unsafe {
@@ -245,11 +293,7 @@ fn make_windows(cover: bool) -> io::Result<()> {
         if RegisterClassW(&descriptor) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let titles: &[_] = if cover {
-            &["CK Desk Fixture Cover"]
-        } else {
-            &[FIRST, SECOND]
-        };
+        let titles: &[_] = if cover { &[COVER] } else { &[FIRST, SECOND] };
         for &title in titles {
             let frame = CreateWindowExW(
                 0,
@@ -296,7 +340,7 @@ fn make_windows(cover: bool) -> io::Result<()> {
                     return Err(io::Error::last_os_error());
                 }
             }
-            ShowWindow(frame, if cover { 5 } else { 4 }); // SW_SHOW / SW_SHOWNOACTIVATE
+            ShowWindow(frame, 4); // SW_SHOWNOACTIVATE
         }
         let mut message = std::mem::zeroed();
         loop {

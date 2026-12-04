@@ -58,13 +58,25 @@ fn numbered_line(line: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn element_id<'a>(reply: &'a Value, needle: &str) -> Option<&'a str> {
+    unique_element_id(reply, |description| description.contains(needle))
+}
+
+fn unique_element_id(reply: &Value, matches: impl Fn(&str) -> bool) -> Option<&str> {
     let mut ids = text(reply)
         .lines()
         .skip(1)
         .filter_map(|line| numbered_line(line.trim_start()))
-        .filter_map(|(id, description)| description.contains(needle).then_some(id));
+        .filter_map(|(id, description)| matches(description).then_some(id));
     let first = ids.next()?;
     ids.next().is_none().then_some(first)
+}
+
+pub(super) fn password_element_id(reply: &Value) -> Option<&str> {
+    unique_element_id(reply, |description| {
+        description
+            .strip_prefix("secure text field")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ',']))
+    })
 }
 
 fn window_line(line: &str) -> Option<(&str, &str)> {
@@ -81,6 +93,12 @@ fn window_line(line: &str) -> Option<(&str, &str)> {
         title
     };
     Some((id, title))
+}
+
+pub(super) fn fixture_zoom_matches(reply: &Value, id: &str, title: &str) -> bool {
+    // The header can still name the first window of the full app state.
+    let mut roots = text(reply).lines().skip(1).filter_map(window_line);
+    reply["outcome"] == "completed" && roots.next() == Some((id, title)) && roots.next().is_none()
 }
 
 pub(super) fn fixture_root_element_ids<'a>(
@@ -168,6 +186,38 @@ mod tests {
 
     const FIRST: &str = "CK Desk Fixture A";
     const SECOND: &str = "CK Desk Fixture B";
+
+    #[test]
+    fn windows_desk_fixture_zoom_uses_the_outline_not_the_app_header() {
+        let zoom = |outline: &str| {
+            json!({
+                "outcome": "completed",
+                "state_text": format!("Fixture · window \"{SECOND}\"\n{outline}"),
+            })
+        };
+        let root = format!("rc91 window {FIRST}\n  rc92 button CK DESK INVOKE\n");
+        assert!(fixture_zoom_matches(&zoom(&root), "rc91", FIRST));
+        assert!(!fixture_zoom_matches(&zoom(&root), "rc90", FIRST));
+        let both = zoom(&format!("{root}rc90 window {SECOND}\n"));
+        assert!(!fixture_zoom_matches(&both, "rc91", FIRST));
+        let child = zoom(&format!("  rc91 window {FIRST}\n"));
+        assert!(!fixture_zoom_matches(&child, "rc91", FIRST));
+    }
+
+    #[test]
+    fn windows_desk_fixture_password_requires_one_rendered_secure_role() {
+        let read = |outline: &str| json!({"state_text": format!("Fixture\n{outline}")});
+        let outline = "  rc93 text field, Value: CK DESK ORDINARY\n  rc94 secure text field, Value: [value withheld]\n  rc95 text secure text field\n";
+        assert_eq!(password_element_id(&read(outline)), Some("rc94"));
+        let two = read(&format!(
+            "{outline}  rc96 secure text field (focused), Value: [value withheld]\n"
+        ));
+        assert_eq!(password_element_id(&two), None);
+        assert_eq!(
+            password_element_id(&read("  rc93 text AXSecureTextField\n")),
+            None
+        );
+    }
 
     #[test]
     fn windows_desk_fixture_reports_state_refusal_before_parsing_windows() {

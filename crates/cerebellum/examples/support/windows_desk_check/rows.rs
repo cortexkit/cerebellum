@@ -3,7 +3,8 @@ use super::{
     *,
 };
 use crate::readback::{
-    app_state_readback, element_id, fixture_root_element_ids, text, FocusWitness, EDGE_FOCUS_MARKER,
+    app_state_readback, element_id, fixture_root_element_ids, fixture_zoom_matches,
+    password_element_id, text, FocusWitness, EDGE_FOCUS_MARKER,
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{desktop_window_numbers, desktop_z_order, window_state_facts};
@@ -491,12 +492,10 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     run.row(
         "S.two",
         FIXTURE,
-        zoom["outcome"] == "completed"
-            && observed_a == Some(a)
+        observed_a == Some(a)
             && observed_b == Some(b)
-            && text(&zoom).contains(fixture::FIRST)
-            && !text(&zoom).contains(fixture::SECOND),
-        format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az}"),
+            && fixture_zoom_matches(&zoom, az, fixture::FIRST),
+        format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
     let second = probe
         .call(
@@ -541,15 +540,9 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         .ok_or("cover fixture produced no owned HWND")?
         .number;
     let _ = record_identity(run, "Win32 cover fixture", cover.pid())?;
-    if cover
-        .windows()?
-        .iter()
-        .any(|window| window.number == covering)
-    {
-        cerebellum_windows::set_foreground_window(covering);
-    }
+    establish_cover_foreground(&mut child, a, &mut cover, covering).await?;
     capture(run, probe, &mut child, target, a, covering).await?;
-    fronting(run, probe, &grant, a, (covering, cover.pid())).await?;
+    fronting(run, probe, &grant, &mut child, a, &mut cover, covering).await?;
     child.minimize(a)?;
     let minimized = probe
         .call(
@@ -608,7 +601,7 @@ async fn actions(
         ),
         (
             "E.password",
-            "AXSecureTextField",
+            "secure text field",
             "computer.write_text",
             "secure_field_refused",
             None,
@@ -621,7 +614,13 @@ async fn actions(
             None,
         ),
     ] {
-        let Some(id) = element_id(&read, label) else {
+        let id = if row == "E.password" {
+            password_element_id(&read)
+                .filter(|id| probe.calls.windows_element_window(id) == Some(a))
+        } else {
+            element_id(&read, label)
+        };
+        let Some(id) = id else {
             run.row(
                 row,
                 FIXTURE,
@@ -717,7 +716,8 @@ async fn capture(
     let front = foreground_window_number();
     let stack = desktop_z_order()?;
     let bounds = |hwnd| window_state_facts(hwnd).ok().map(|facts| facts.bounds);
-    let covered = bounds(a).is_some_and(|target| bounds(cover) == Some(target))
+    let covered = front == Some(cover)
+        && bounds(a).is_some_and(|target| bounds(cover) == Some(target))
         && stack
             .iter()
             .position(|&n| n == cover)
@@ -764,12 +764,46 @@ async fn capture(
     Ok(())
 }
 
+async fn establish_cover_foreground(
+    child: &mut Process,
+    target: u32,
+    cover: &mut Process,
+    covering: u32,
+) -> Result<bool> {
+    let cover_is_foreground = || {
+        window_owner(covering).is_ok_and(|(pid, _)| pid == cover.pid())
+            && foreground_window_number() == Some(covering)
+    };
+    if cover_is_foreground() {
+        return Ok(true);
+    }
+    if foreground_window_number() != Some(target) {
+        return Ok(false);
+    }
+    child.request_cover_activation(target, cover, covering)?;
+    let cover_pid = cover.pid();
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        match foreground_window_number() {
+            Some(hwnd) if hwnd == covering => {
+                return Ok(window_owner(covering).is_ok_and(|(pid, _)| pid == cover_pid));
+            }
+            Some(hwnd) if hwnd == target && Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
 async fn fronting(
     run: &mut Run,
     probe: &Probe,
     grant: &ProcessGrant,
+    child: &mut Process,
     target: u32,
-    (previous, previous_pid): (u32, u32),
+    cover: &mut Process,
+    previous: u32,
 ) -> Result<()> {
     for (row, duration) in [
         ("F.route_close", 0),
@@ -777,26 +811,12 @@ async fn fronting(
         ("F.person", 120),
         ("F.coverage", 0),
     ] {
-        if !window_owner(previous).is_ok_and(|(pid, _)| pid == previous_pid) {
+        if !establish_cover_foreground(child, target, cover, previous).await? {
             run.row(
                 row,
                 FIXTURE,
                 false,
-                format_args!("previous={previous} is no longer owned by the cover fixture"),
-            )?;
-            continue;
-        }
-        if foreground_window_number() == Some(target) {
-            // Both HWNDs are ours; reestablish the control between arms that
-            // intentionally leave the fixture in front.
-            cerebellum_windows::set_foreground_window(previous);
-        }
-        if foreground_window_number() != Some(previous) {
-            run.row(
-                row,
-                FIXTURE,
-                false,
-                format_args!("previous={previous} not foreground; would affect an unowned window"),
+                format_args!("owned cover {previous} not established as foreground; observed={:?}; native bracket not run", foreground_window_number()),
             )?;
             continue;
         }
@@ -810,6 +830,17 @@ async fn fronting(
         } else {
             None
         };
+        if !window_owner(previous).is_ok_and(|(pid, _)| pid == cover.pid())
+            || foreground_window_number() != Some(previous)
+        {
+            run.row(
+                row,
+                FIXTURE,
+                false,
+                format_args!("owned cover {previous} lost foreground before the native bracket"),
+            )?;
+            continue;
+        }
         let front = Arc::new(AtomicU32::new(0));
         let during = Arc::clone(&front);
         let bound_ms = 500;

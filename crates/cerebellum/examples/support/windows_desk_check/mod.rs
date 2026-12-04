@@ -336,9 +336,14 @@ fn run_check(run: &mut Run, stack_bytes: usize) -> Result<()> {
 }
 
 pub(super) fn main() -> i32 {
-    if env::var("CK_DESK_PROBE_APPROVED").as_deref() != Ok("1") {
-        return 2;
-    }
+    crate::setup::run_approved(
+        env::var("CK_DESK_PROBE_APPROVED").as_deref() == Ok("1"),
+        cerebellum_windows::set_process_per_monitor_v2,
+        run_approved,
+    )
+}
+
+fn run_approved() -> i32 {
     if let Some(mode) = env::args().nth(1) {
         return fixture::helper(&mode);
     }
