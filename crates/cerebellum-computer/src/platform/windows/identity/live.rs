@@ -745,7 +745,7 @@ fn window_root(
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     if pid != target_pid {
-        return Ok(None);
+        return facts().map(Some);
     }
     let root = facts()?;
     if (root.pid, root.tid) != (pid, tid) {
