@@ -270,6 +270,7 @@ start_parallel_phase "scripts/module-wiring-gate.sh" ./scripts/module-wiring-gat
 start_parallel_phase "scripts/lib/format-floor-gate.test.sh" scripts/lib/format-floor-gate.test.sh
 start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh
+start_parallel_phase "Linux release glibc floor" bash scripts/release/check-glibc.test.sh
 wait_parallel_phases
 
 # Workers run only the source and script checks above before delivering: they

@@ -910,7 +910,8 @@ impl Wm {
     }
 
     fn focus(&self, id: Option<u32>) {
-        self.set_active_property(id);
+        // The driver reads _NET_ACTIVE_WINDOW before checking X input focus.
+        // Do not announce the new active client before it actually has focus.
         self.x
             .set_input_focus(
                 x::InputFocus::PARENT,
@@ -920,6 +921,7 @@ impl Wm {
             .unwrap()
             .check()
             .unwrap();
+        self.set_active_property(id);
     }
 
     fn publish_stack(&self) {

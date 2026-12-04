@@ -383,7 +383,10 @@ fn require_app_grant(
         return Ok(());
     }
     let need = management.app_need(&grant.bundle_identity, grant, grant.bundle_identity.clone());
-    if management.computer_grants().holds(caller, &need) {
+    if management
+        .computer_grants()
+        .holds_for_pointer_dispatch(caller, &need)
+    {
         return Ok(());
     }
     Err(app_grant_required(grant))
@@ -910,6 +913,9 @@ where
                 axis,
                 lines,
             } => {
+                // Named scroll is authorized by the separate takeover grant.
+                // Unlike an image point, it names its recipient in the request
+                // and does not use or inherit an app grant.
                 let grant = management.resolve_process(target)?;
                 #[cfg(windows)]
                 if Self::windows_pointer_for_takeover() {
@@ -1623,6 +1629,58 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn process_approval_selected_for_takeover_is_checked_at_dispatch() {
+        use crate::computer_grants::tests::cards::{
+            approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for generation in [Some(0), Some(2), None] {
+            let code = writable_code();
+            let planes = writable_app_planes(&code);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            approve_writable_app(&planes, &tx, &mut rx).await;
+            let facts = planes.routes.get(1, 1).unwrap();
+            let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
+            let target = planes.management.resolve_process(PROCESS_BUNDLE).unwrap();
+            let executable: super::super::ExecutableReader = Arc::new(|_| Err(Default::default()));
+            let terminal = Arc::new(crate::TerminalArbiter::new(
+                crate::computer_grants::tests::app_request(99),
+            ));
+            let cancel = crate::CancelHandle::pending();
+            crate::CALL_TERMINAL
+                .scope(
+                    terminal.clone(),
+                    crate::grant_enforcement::scope(cancel, async {
+                        require_app_grant(
+                            &planes.management,
+                            &executable,
+                            &consent.caller,
+                            &target,
+                        )
+                        .unwrap();
+                        assert!(terminal.gate.begin_mutation());
+                        if let Some(generation) = generation {
+                            code.generation.store(generation, Relaxed);
+                        } else {
+                            planes
+                                .management
+                                .computer_grants()
+                                .revoke_process_scopes(|scope| {
+                                    Some(scope) == consent.caller.scope.as_ref()
+                                });
+                        }
+                        assert!(
+                            !terminal.gate.begin_mutation(),
+                            "no post after exit, PID reuse or revocation"
+                        );
+                    }),
+                )
+                .await;
+        }
+    }
 
     fn scroll(axis: Value, lines: Value) -> Result<TakeoverRequest, Value> {
         parse_request(

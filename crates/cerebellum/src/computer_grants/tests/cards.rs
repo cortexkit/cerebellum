@@ -8,6 +8,582 @@ fn grants() -> Arc<ComputerGrants> {
     ))
 }
 
+#[derive(Clone)]
+pub(crate) struct AppProcessFixture {
+    pid: u32,
+    pub(crate) generation: Arc<std::sync::atomic::AtomicU32>,
+    writable: bool,
+}
+
+impl crate::management::TargetResolver for AppProcessFixture {
+    fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
+        cerebellum_computer::platform::TargetResolution::Resolved(
+            cerebellum_computer::platform::ProcessGrant {
+                pid: self.pid,
+                bundle_identity: bundle.into(),
+                process_generation_evidence: self
+                    .generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .to_string(),
+            },
+        )
+    }
+
+    fn app_code(&self, _: &cerebellum_computer::platform::ProcessGrant) -> Arc<dyn AppCode> {
+        Arc::new(self.clone())
+    }
+}
+
+struct SignerFixture(AppIdentity);
+
+impl AppCode for SignerFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Ok(self.0.clone())
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(self.0.designated_requirement == requirement)
+    }
+}
+
+#[tokio::test]
+async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
+    let golden =
+        include_str!("../../../tests/fixtures/cingulate-consent-cards-v1/app-control.json");
+    for (case, display, team_id, requirement, ad_hoc, expect_always) in [
+        (
+            "macOS signed",
+            "Editor",
+            Some("ABCDE12345"),
+            "certificate leaf[subject.OU] = \"ABCDE12345\"",
+            false,
+            true,
+        ),
+        (
+            "Linux unpackaged",
+            "Editor",
+            None,
+            "unpackaged fixture digest",
+            true,
+            false,
+        ),
+        (
+            "Windows signed with protected executable path",
+            "Editor (any program this publisher, Example, signs as editor.exe)",
+            None,
+            "Windows fixture signer",
+            false,
+            false,
+        ),
+    ] {
+        let service = CardService::new();
+        let grants = grants();
+        let consent = context(TestCarrier::new(&service));
+        let need = GrantNeed::App {
+            bundle_identity: "com.example.Editor".into(),
+            display_name: display.into(),
+            code: Arc::new(SignerFixture(AppIdentity {
+                team_id: team_id.map(str::to_owned),
+                designated_requirement: requirement.into(),
+                ad_hoc,
+                apple_anchored: false,
+            })),
+        };
+        let task = tokio::spawn(async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        });
+        let card = service.card(1, 1).await;
+        let mut expected: Value = serde_json::from_str(golden).unwrap();
+        expected.as_object_mut().unwrap().remove("requester_ref");
+        if !expect_always {
+            expected["scope"] = json!({"app": "com.example.Editor"});
+            assert_eq!(
+                expected["options"].as_array_mut().unwrap().remove(1)["id"],
+                "allow_always"
+            );
+        }
+        if case == "Windows signed with protected executable path" {
+            expected["options"][0]["label"] = json!(format!("Use {display} for 30 minutes"));
+            expected["prompt"] = json!(format!("Allow access to {display}?"));
+            expected["target"]["label"] = json!(display);
+        }
+        let actual = &service.calls()[0].1;
+        assert_eq!(
+            serde_json::to_string(actual).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "{case}"
+        );
+        assert!(service.answer(card.header.corr, ScriptedAnswer::NoAnswer));
+        assert!(task.await.unwrap().is_err());
+    }
+}
+
+impl AppCode for AppProcessFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        SignedByFixtureTeam.identity()
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        SignedByFixtureTeam.satisfies(requirement)
+    }
+
+    fn process_approval(
+        &self,
+    ) -> Result<Option<cerebellum_computer::platform::ProcessGrant>, AppIdentityUnreadable> {
+        let generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+        if generation == 0 {
+            return Err(AppIdentityUnreadable::Failed {
+                detail: "app exited".into(),
+            });
+        }
+        Ok(self
+            .writable
+            .then(|| cerebellum_computer::platform::ProcessGrant {
+                pid: self.pid,
+                bundle_identity: "com.example.Editor".into(),
+                process_generation_evidence: generation.to_string(),
+            }))
+    }
+}
+
+#[tokio::test]
+async fn writable_app_approval_only_covers_the_exact_running_process() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let service = CardService::new();
+    let grants = grants();
+    let consent = Arc::new(context(TestCarrier::new(&service)));
+    let code = Arc::new(AppProcessFixture {
+        pid: 23,
+        generation: Arc::new(1.into()),
+        writable: true,
+    });
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.Editor".into(),
+        display_name: "Editor".into(),
+        code: code.clone(),
+    };
+    let require = || {
+        let (grants, need, consent) = (grants.clone(), need.clone(), consent.clone());
+        tokio::spawn(async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        })
+    };
+    let task = require();
+    let card = service.card(1, 1).await;
+    let request = &service.calls()[0].1;
+    let choices: Vec<_> = request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["allow_running_app", "deny"]);
+    assert_eq!(request["options"][0]["label"], "Allow until the app closes");
+    assert_eq!(
+        request["options"][0]["detail"],
+        "Other programs can change this app's files"
+    );
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_always"}))
+    ));
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ConsentRefusal::Unavailable {
+            reason: "unrecognized_answer",
+            ..
+        })
+    ));
+    assert!(!grants.holds(&consent.caller, &need));
+
+    let task = require();
+    let card = service.card(1, 1).await;
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    let admission = task.await.unwrap().unwrap();
+    assert!(admission.commit());
+    assert!(grants.holds(&consent.caller, &need));
+    assert!(grants
+        .agent_grants()
+        .live_rows(None, grants.agent_grants().now_ms())
+        .unwrap()
+        .is_empty());
+    let other_conversation = GrantCaller {
+        conversation_key: "another".into(),
+        ..consent.caller.clone()
+    };
+    assert!(!grants.holds(&other_conversation, &need));
+    let other_holder = GrantCaller {
+        holder: Some(GrantHolder::Head {
+            agent_id: "another-head".into(),
+        }),
+        ..consent.caller.clone()
+    };
+    assert!(!grants.holds(&other_holder, &need));
+    code.generation.store(0, Relaxed);
+    assert!(!admission.commit());
+    code.generation.store(2, Relaxed);
+    assert!(!admission.commit());
+    assert!(!grants.holds(&consent.caller, &need));
+
+    let task = require();
+    let relaunched = service.card(1, 1).await;
+    assert_ne!(relaunched.header.corr, card.header.corr);
+    assert!(service.answer(
+        relaunched.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    let new_admission = task.await.unwrap().unwrap();
+    assert!(new_admission.commit());
+    grants.revoke_process_scopes(|scope| Some(scope) == consent.caller.scope.as_ref());
+    assert!(!new_admission.commit());
+    assert!(!grants.holds(&consent.caller, &need));
+}
+
+pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";
+
+pub(crate) fn writable_app_planes(code: &Arc<AppProcessFixture>) -> Planes {
+    let mut planes = crate::tests::management_bound_planes_with_admission_facts(
+        1,
+        1,
+        Some(&json!({"agentProjectId": "test-project", "sessionKind": "primary"})),
+    );
+    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
+        code.clone(),
+        grants(),
+    ));
+    CardService::install(planes, 1, 1)
+}
+
+pub(crate) fn writable_code() -> Arc<AppProcessFixture> {
+    Arc::new(AppProcessFixture {
+        pid: 23,
+        generation: Arc::new(1.into()),
+        writable: true,
+    })
+}
+
+pub(crate) async fn approve_writable_app(
+    planes: &Planes,
+    tx: &tokio::sync::mpsc::Sender<Frame>,
+    rx: &mut tokio::sync::mpsc::Receiver<Frame>,
+) {
+    crate::handle_frame(app_request(1), tx, planes)
+        .await
+        .unwrap();
+    let service = planes.consent_test.as_ref().unwrap();
+    let card = service.card(1, 1).await;
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"})),
+    ));
+    let reply = wire_reply(rx).await;
+    assert_eq!(reply["outcome"], "granted", "{reply}");
+}
+
+#[tokio::test]
+async fn process_approval_does_not_cross_scope_ref_or_epoch() {
+    let code = writable_code();
+    let planes = writable_app_planes(&code);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    approve_writable_app(&planes, &tx, &mut rx).await;
+    let facts = planes.routes.get(1, 1).unwrap();
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let holds = |facts| {
+        let consent = crate::consent_context(&planes, facts, &tx, 1, 1);
+        planes
+            .management
+            .computer_grants()
+            .holds(&consent.caller, &need)
+    };
+    assert!(holds(&facts));
+    let mut another_scope = facts.clone();
+    another_scope.scope.as_mut().unwrap().scope_ref = "another-scope".into();
+    assert!(
+        !holds(&another_scope),
+        "same holder and conversation in another scope"
+    );
+    let mut another_epoch = facts.clone();
+    another_epoch.scope.as_mut().unwrap().scope_epoch += 1;
+    assert!(
+        !holds(&another_epoch),
+        "same holder, conversation and scope in a newer epoch"
+    );
+}
+
+#[tokio::test]
+async fn process_approval_keeps_watching_after_the_last_route_closes() {
+    let code = writable_code();
+    let mut planes = writable_app_planes(&code);
+    planes.scopes = Arc::new(crate::scope_watch::ScopeRevocation::with_intervals(
+        Duration::from_millis(5),
+        HANG_GUARD,
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    approve_writable_app(&planes, &tx, &mut rx).await;
+    assert!(planes.consent.awaiting_execution_sessions().is_empty());
+
+    let facts = planes.routes.get(1, 1).unwrap();
+    let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let grants = planes.management.computer_grants();
+    let terminal = Arc::new(crate::TerminalArbiter::new(app_request(99)));
+    let cancel = CancelHandle::pending();
+    crate::CALL_TERMINAL.scope(terminal.clone(), crate::grant_enforcement::scope(cancel.clone(), async {
+    let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
+    assert!(admitted.commit());
+    assert!(terminal.gate.begin_mutation());
+
+    let flags = Flags::new(false, Priority::Interactive, false);
+    let goodbye = Frame::build_with_version(
+        PROTOCOL_VERSION, FrameType::Goodbye, flags, 1, 1, 0, Vec::new(),
+    ).unwrap();
+    crate::handle_frame(goodbye, &tx, &planes).await.unwrap();
+    assert!(planes.routes.get(1, 1).is_none());
+    for status in ["live", "ended"] {
+        let query = tokio::time::timeout(HANG_GUARD, rx.recv())
+            .await.expect("the scope watcher stayed alive for the process approval").unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&query.body).unwrap()["op"], "scope.describe");
+        assert!(admitted.commit(), "disconnect and an unresolved verdict do not revoke approval");
+        let response = Frame::build_with_version(
+            PROTOCOL_VERSION, FrameType::Response, flags, 0, 0, query.header.corr,
+            serde_json::to_vec(&json!({"op":"scope.describe","status":status,
+                "scope_epoch":facts.scope.as_ref().unwrap().scope_epoch,
+                "daemon_incarnation":"process-approval-test","owner_synced":true,"owner_configured":true})).unwrap(),
+        ).unwrap();
+        crate::handle_frame(response, &tx, &planes).await.unwrap();
+    }
+    until(|| !admitted.commit()).await;
+    assert!(!terminal.gate.begin_mutation(), "scope end stops further effects of the admitted action");
+    assert!(!grants.holds(&consent.caller, &need));
+    })).await;
+}
+
+#[tokio::test]
+async fn process_approval_cards_ask_again_after_restart() {
+    for applied in [true, false] {
+        let service = CardService::new();
+        let path = service.root.join("agent-grants.json");
+        let open_grants = || {
+            use crate::agent_grants::{
+                AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores,
+            };
+            Arc::new(
+                ComputerGrants::in_memory().with_agent_grants(Arc::new(AgentGrants::open(
+                    Arc::new(FilesystemAgentGrantStorage::new(path.clone())),
+                    &LegacyGrantStores::beside(&path),
+                    Some("machine-card".into()),
+                ))),
+            )
+        };
+        let previous = open_grants();
+        let need = GrantNeed::App {
+            bundle_identity: PROCESS_BUNDLE.into(),
+            display_name: "Editor".into(),
+            code: writable_code(),
+        };
+        let first = tokio::spawn({
+            let (grants, need) = (previous.clone(), need.clone());
+            let mut consent = context(TestCarrier::new(&service));
+            if !applied {
+                consent = consent.with_park_limit(Duration::from_millis(5));
+            }
+            async move {
+                grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await
+            }
+        });
+        let old = service.card(1, 1).await.header.corr;
+        if applied {
+            assert!(service.answer(
+                old,
+                ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+            ));
+            assert!(first.await.unwrap().unwrap().commit());
+        } else {
+            assert!(matches!(
+                first.await.unwrap(),
+                Err(ConsentRefusal::Pending { .. })
+            ));
+        }
+        drop(previous);
+
+        let carrier = TestCarrier::new(&service);
+        let old_id = format!("el_test_{old}");
+        assert_eq!(carrier.desk.raised(&old_id).unwrap().applied, applied);
+        assert!(
+            !path.exists(),
+            "process cards must not create a durable grant store"
+        );
+        let rebuilt = open_grants();
+        assert!(!rebuilt.holds(&context(carrier.clone()).caller, &need));
+        // Ask before a successful drain, as on a routed call after a transient
+        // drain failure. The old desk registry must not recreate grant memory.
+        let next = tokio::spawn({
+            let (grants, need) = (rebuilt.clone(), need.clone());
+            let consent = context(carrier.clone());
+            async move {
+                grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await
+            }
+        });
+        let fresh = service.card(1, 1).await.header.corr;
+        assert_ne!(fresh, old);
+        // A replay of an applied answer, or a late answer to the abandoned
+        // pending card, may reach the next-call drain before the new answer.
+        assert!(service.answer(
+            old,
+            ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+        ));
+        let drain = crate::consent_drain::ConsentDrain::default();
+        rebuilt.register_drain(&drain);
+        drain
+            .run(&carrier.desk, &carrier.live().unwrap())
+            .await
+            .unwrap();
+        assert!(!rebuilt.holds(&context(carrier.clone()).caller, &need));
+        assert!(service.answer(
+            fresh,
+            ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+        ));
+        assert!(next.await.unwrap().unwrap().commit());
+        assert!(rebuilt
+            .agent_grants()
+            .live_rows(None, rebuilt.agent_grants().now_ms())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn process_approval_cannot_register_a_receipt_after_scope_end() {
+    let service = CardService::new();
+    service.hold_receipt.send_replace(true);
+    let grants = grants();
+    let carrier = TestCarrier::new(&service);
+    let consent = Arc::new(context(carrier.clone()));
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code: writable_code(),
+    };
+    let task = tokio::spawn({
+        let (grants, need, consent) = (grants.clone(), need.clone(), consent.clone());
+        async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        }
+    });
+    let raised = service.card(1, 1).await.header.corr;
+    grants.revoke_process_scopes(|scope| Some(scope) == consent.caller.scope.as_ref());
+    assert!(service.answer(
+        raised,
+        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+    ));
+    service.hold_receipt.send_replace(false);
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ConsentRefusal::Unavailable {
+            reason: "scope_ended",
+            ..
+        })
+    ));
+    assert!(carrier.desk.raised(&format!("el_test_{raised}")).is_none());
+    assert!(!grants.holds(&consent.caller, &need));
+}
+
+#[tokio::test]
+async fn writable_app_refuses_standing_whole_computer_and_forged_computer_always() {
+    let service = CardService::new();
+    let grants = grants();
+    let consent = context(TestCarrier::new(&service));
+    let open = AnsweredQuestion {
+        process_code: None,
+        holder: consent.caller.holder.clone(),
+        card_ref: "ordinary-app-card".into(),
+        subject: Subject::App {
+            conversation_key: consent.caller.conversation_key.clone(),
+            bundle_identity: PROCESS_BUNDLE.into(),
+        },
+        offered: vec![COMPUTER_ALWAYS],
+        identity: Some(SignedByFixtureTeam.identity().unwrap()),
+    };
+    let answer = CardEnding::Granted {
+        choice_id: COMPUTER_ALWAYS.into(),
+    };
+    assert!(matches!(
+        grants.apply_answer(&open, &answer),
+        Settlement::Allowed { .. }
+    ));
+    let rows = || {
+        grants
+            .agent_grants()
+            .live_rows(None, grants.agent_grants().now_ms())
+            .unwrap()
+    };
+    let before = rows();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].subject, GrantSubject::WholeComputer);
+    let mut need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code: Arc::new(SignedByFixtureTeam),
+    };
+    assert!(
+        grants.holds(&consent.caller, &need),
+        "the standing row is usable for protected code"
+    );
+    let GrantNeed::App { code, .. } = &mut need else {
+        unreachable!()
+    };
+    *code = writable_code();
+    assert!(!grants.holds(&consent.caller, &need));
+    let task = tokio::spawn({
+        let (grants, need, consent) = (
+            grants.clone(),
+            need.clone(),
+            context(TestCarrier::new(&service)),
+        );
+        async move {
+            grants
+                .require(&need, &consent, &CancelHandle::pending())
+                .await
+        }
+    });
+    let card = service.card(1, 1).await;
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"computer_always"}))
+    ));
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ConsentRefusal::Unavailable {
+            reason: "unrecognized_answer",
+            ..
+        })
+    ));
+    assert!(!grants.holds(&consent.caller, &need));
+    assert_eq!(rows(), before);
+}
+
 #[tokio::test]
 async fn takeover_once_never_writes_a_row_and_the_next_call_asks_again() {
     let service = CardService::new();
@@ -126,6 +702,7 @@ fn filtered_computer_card_without_a_grant_choice_has_a_typed_refusal() {
 fn app_and_takeover_card_answers_replace_in_place_and_worker_always_is_refused() {
     let grants = grants();
     let mut open = AnsweredQuestion {
+        process_code: None,
         holder: Some(GrantHolder::Head {
             agent_id: "head".into(),
         }),
@@ -255,6 +832,7 @@ fn computer_offers_follow_holder_storage_and_signer_without_making_danger_the_on
 fn a_stripped_computer_danger_answer_never_mints_a_row() {
     let grants = grants();
     let open = AnsweredQuestion {
+        process_code: None,
         holder: Some(GrantHolder::Head {
             agent_id: "head".into(),
         }),

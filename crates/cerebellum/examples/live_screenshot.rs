@@ -78,6 +78,7 @@ fn main() {
                 holder: None,
                 conversation_key: "live-probe".to_string(),
                 agent_project_id: grantee.to_string(),
+                scope: None,
                 durable_identity_attested: false,
             },
         );

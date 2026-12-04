@@ -432,9 +432,37 @@ for name in "${ATTESTATIONS[@]}"; do
   printf '    %-48s %s\n' "$name" "$value"
 done
 
-cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
-if $build_host; then
-  cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
+if [[ "$target" == *-linux-* ]]; then
+  source scripts/release/linux-zigbuild.sh
+  zig_tools=$(mktemp -d)
+  source scripts/lib/fail-closed-exit.sh
+  trap 'fail_closed_exit rm -rf -- "$zig_tools"' EXIT
+  install_release_zigbuild "$zig_tools" "$target"
+
+  cargo_target_dir=${CARGO_TARGET_DIR:-target}
+  packages=(cerebellum)
+  if $build_host; then
+    packages+=(cerebellum-native-host)
+  fi
+  images=()
+  for package in "${packages[@]}"; do
+    # Use Zig's glibc 2.28 sysroot, not the runner's glibc.
+    cargo zigbuild --release --locked --target "$target.2.28" --target-dir "$cargo_target_dir" \
+      -p "$package" --bin "ck-$package" "$@"
+    images+=("$cargo_target_dir/$target/release/ck-$package")
+  done
+  python3 scripts/release/check-glibc.py "${images[@]}"
+
+  # Stage only checked images at the paths used by signing and packaging.
+  mkdir -p "$cargo_target_dir/release"
+  for image in "${images[@]}"; do
+    install -m 755 -- "$image" "$cargo_target_dir/release/"
+  done
+else
+  cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
+  if $build_host; then
+    cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
+  fi
 fi
 
 echo
@@ -442,3 +470,4 @@ echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
 cargo run --release --locked -q -p cerebellum --example what_ships
+finished=1

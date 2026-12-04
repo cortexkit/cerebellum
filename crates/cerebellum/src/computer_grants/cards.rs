@@ -54,6 +54,11 @@ pub(super) fn render_options(need: &GrantNeed, offered: &[&str]) -> Vec<ConsentO
         .iter()
         .filter_map(|id| {
             Some(match *id {
+                #[cfg(any(windows, test))]
+                super::process_approval::ALLOW_RUNNING_APP => {
+                    ConsentOption::grant(*id, super::process_approval::LABEL)
+                        .with_detail(super::process_approval::WARNING)
+                }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),
                 ALLOW_ONCE => ConsentOption::grant(
@@ -87,6 +92,10 @@ pub(super) fn subject(
         Subject::App {
             bundle_identity, ..
         } => Ok(GrantSubject::App(bundle_identity.clone())),
+        #[cfg(any(windows, test))]
+        Subject::AppProcess { .. } => {
+            Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity)
+        }
         Subject::Takeover { .. } => Ok(GrantSubject::WholeComputer),
         Subject::Login { .. } => Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity),
     }

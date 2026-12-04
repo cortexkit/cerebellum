@@ -1090,7 +1090,7 @@ impl ConsentDesk {
         });
     }
 
-    fn forget(&self, ids: &[String]) {
+    pub(crate) fn forget(&self, ids: &[String]) {
         {
             let mut registry = lock(&self.registry);
             for id in ids {

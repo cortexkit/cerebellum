@@ -301,8 +301,12 @@ impl PlatformResolver {
     /// Whether the production resolver supplies an app-code identity reader.
     /// Keep this aligned with its `TargetResolver::app_code` implementation:
     /// the default reader refuses every identity, so it cannot mint app grants.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub(crate) const HAS_APP_IDENTITY_READER: bool = cfg!(target_os = "macos");
+
+    #[cfg(target_os = "windows")]
+    pub(crate) const HAS_APP_IDENTITY_READER: bool =
+        cerebellum_computer::platform::windows::identity::APP_IDENTITY_REVIEW.is_some();
 
     #[cfg(target_os = "linux")]
     pub(crate) const HAS_APP_IDENTITY_READER: bool =
@@ -1056,10 +1060,17 @@ impl ManagementPlane {
             // satisfy the signature the person approved does not act under
             // the answer; its retry asks again.
             if current != grant
-                && !self.computer_grants.holds(
-                    &consent.caller,
-                    &self.app_need(bundle_identity, &current, String::new()),
-                )
+                && ({
+                    #[cfg(windows)]
+                    let process_bound = admission.is_process_bound();
+                    #[cfg(not(windows))]
+                    let process_bound = false;
+                    process_bound
+                        || !self.computer_grants.holds(
+                            &consent.caller,
+                            &self.app_need(bundle_identity, &current, String::new()),
+                        )
+                })
             {
                 return Err(AppRefusal::Consent(
                     crate::computer_grants::ConsentRefusal::Unavailable {

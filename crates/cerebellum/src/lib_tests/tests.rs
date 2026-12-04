@@ -3882,6 +3882,11 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             manifest.as_object_mut().unwrap().remove("display_name"),
             Some(json!("Browser and Computer Use"))
         );
+        // So does the project's own name, added later still.
+        assert_eq!(
+            manifest.as_object_mut().unwrap().remove("module_name"),
+            Some(json!("Cerebellum"))
+        );
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();

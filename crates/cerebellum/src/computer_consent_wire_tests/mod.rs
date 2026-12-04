@@ -250,6 +250,7 @@ async fn an_unbind_releases_a_parked_call_and_a_late_allow_grants_nothing() {
         holder: permission_scope::authorizing_holder(&facts),
         conversation_key: facts.identity.conversation_key.clone(),
         agent_project_id: facts.identity.agent_project_id.clone(),
+        scope: None,
         durable_identity_attested: false,
     };
     let need = computer_grants::GrantNeed::App {

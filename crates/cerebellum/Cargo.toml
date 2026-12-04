@@ -95,7 +95,7 @@ tokio = { workspace = true, features = ["signal"] }
 async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 cerebellum-macos = { path = "../cerebellum-macos" }
-avatar = { package = "cortexkit-avatar", version = "=0.2.0" }
+avatar = { package = "cortexkit-avatar", version = "=0.3.0" }
 resvg = "0.44"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -119,7 +119,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # publishable daemon package was split off; the harness follows the code.
 subc-daemon = { workspace = true, features = ["test-support"] }
 # The settings docs test compares the schema with the module page headings.
-subc-config = "=0.1.14"
+subc-config = "=0.1.18"
 # The in-process daemon the live tests boot emits tracing events and installs
 # no subscriber of its own; without one here, every daemon-side line is
 # discarded before it exists. Both crates are already in the graph via subc-daemon.

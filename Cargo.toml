@@ -22,7 +22,7 @@ members = [
 # Fleet crates are exact registry releases; unpublished crates use a full git
 # revision. Cargo.lock records their checksums or commits, with no sibling layout.
 [workspace.dependencies]
-subc-protocol = "=0.39.0"
+subc-protocol = "=0.39.3"
 subc-transport = "=0.19.0"
 subc-os = { version = "=0.1.61", features = ["tokio"] }
 # Test-only in-process daemon and client control types.
