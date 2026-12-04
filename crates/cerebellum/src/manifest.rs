@@ -444,6 +444,9 @@ fn build_with_browser_config_and_provenance(
         // control characters), so a rejection here is a bug, not input.
         .display_name(Some("Browser and Computer Use".to_string()))
         .expect("the hardcoded module display name is valid display text")
+        // The project's own name, shown under the plain name in Settings.
+        .module_name(Some("Cerebellum".to_string()))
+        .expect("the hardcoded module name is valid display text")
         .registration_channel(true)
         .provenance(provenance)
         .self_signals(Some(self_signals()))
@@ -858,6 +861,7 @@ mod tests {
             manifest.display_name.as_deref(),
             Some("Browser and Computer Use")
         );
+        assert_eq!(manifest.module_name.as_deref(), Some("Cerebellum"));
     }
 
     /// A dirty tree names no commit.
