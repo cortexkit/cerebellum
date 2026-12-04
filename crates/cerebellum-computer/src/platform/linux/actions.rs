@@ -55,9 +55,9 @@ pub struct ClassifiedFocus<'a> {
 
 impl ClassifiedFocus<'_> {
     pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
-        // A toolkit can block on X while processing the preceding key or an
-        // activation. Let it service a request before grabbing X. The reply
-        // is not a focus proof; the under-grab checks still read fresh state.
+        // A toolkit can block on X while processing the preceding key. Let
+        // it service a request before grabbing X again. The reply is not a
+        // focus proof; the under-grab checks still read fresh state.
         desk_step!(
             "keyboard",
             "pre-grab app GetState round trip",

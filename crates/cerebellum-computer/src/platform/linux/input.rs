@@ -122,7 +122,11 @@ impl Seat {
         if !self.is_live() {
             return Err(ObservationFailure::Unavailable);
         }
-        let drained = self.connection.drain_input_with_deadline();
+        let drained = desk_step!(
+            "keyboard/pointer observer",
+            "drain X input and focus events",
+            self.connection.drain_input_with_deadline()
+        );
         let result = drained.and_then(|readings| {
             let button_time = echo.and_then(|echo| match echo.raw {
                 RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {

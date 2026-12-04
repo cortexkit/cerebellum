@@ -58,6 +58,7 @@ tests=(
     native_x11_history_refuses_active_property_changes_without_core_focus_change
     native_x11_grab_refuses_focus_move_after_last_pre_grab_check
     native_x11_grab_refuses_window_geometry_changed_since_extents
+    native_x11_second_grab_requires_the_original_window_geometry
     native_x11_grab_refuses_same_window_password_switch_and_restores
     native_x11_stalled_atspi_revalidation_releases_the_grab_without_posts
     native_x11_grab_panic_disconnects_and_releases_the_server
@@ -65,6 +66,7 @@ tests=(
     native_x11_stalled_read_restores_only_if_ungrab_is_confirmed
     native_x11_cancel_after_down_still_releases_on_the_retained_wire
     native_x11_cutoff_after_down_still_releases_on_the_retained_wire
+    native_x11_later_unit_past_cutoff_releases_then_restores
     native_x11_session_switch_after_down_does_not_redirect_releases
     native_x11_grab_finishes_a_balanced_chord_before_the_next_unit
     native_x11_two_conversations_and_two_processes_serialize_the_seat

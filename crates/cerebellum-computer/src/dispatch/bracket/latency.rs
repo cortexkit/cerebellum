@@ -93,12 +93,34 @@ impl UnitPostCosts {
     /// The largest cost measured less than [`UNIT_POST_COST_MAX_AGE`] before
     /// `now`, or `None` when no sample is that recent.
     pub(crate) fn maximum(&self, now: Instant) -> Option<u64> {
+        self.recent(now).max()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn upper_quartile_without_max(&self, now: Instant) -> Option<u64> {
+        let mut sorted = [0; UNIT_POST_SAMPLES];
+        let mut count = 0;
+        for sample in self.recent(now) {
+            sorted[count] = sample;
+            count += 1;
+        }
+        sorted[..count].sort_unstable();
+        // The estimate reserves the worst sample separately. With just one
+        // reading, use it until there is another to estimate the usual cost.
+        let usual_count = count - usize::from(count > 1);
+        // Nearest rank: ceil(0.75 * usual_count), indexed from one.
+        (usual_count * 3)
+            .div_ceil(4)
+            .checked_sub(1)
+            .map(|i| sorted[i])
+    }
+
+    fn recent(&self, now: Instant) -> impl Iterator<Item = u64> + '_ {
         self.samples
             .iter()
             .flatten()
-            .filter(|(_, at)| now.saturating_duration_since(*at) < UNIT_POST_COST_MAX_AGE)
+            .filter(move |(_, at)| now.saturating_duration_since(*at) < UNIT_POST_COST_MAX_AGE)
             .map(|(milliseconds, _)| *milliseconds)
-            .max()
     }
 }
 

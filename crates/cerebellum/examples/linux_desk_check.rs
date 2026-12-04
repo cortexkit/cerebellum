@@ -745,21 +745,37 @@ mod linux {
             title: String,
             startup_timeout: Duration,
         ) -> Result<Self> {
-            let child = Child::start(command)?;
+            let mut child = Child::start(command)?;
             let pid = child.0.id();
+            let check_running = |child: &mut Child| -> Result<()> {
+                if let Some(status) = child.0.try_wait()? {
+                    return Err(format!(
+                        "PID {pid} exited before owning the scratch window ({title}): {status}"
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            check_running(&mut child)?;
             let process = generation(pid)?;
             let until = Instant::now() + startup_timeout;
-            let no_window = || {
-                format!("PID {pid} did not create exactly one owned X11 window ({title}) within {startup_timeout:?}")
+            let no_window = |last_seen: Option<usize>| {
+                format!("PID {pid} did not create exactly one owned X11 window ({title}) within {startup_timeout:?}; last viewable windows owned by PID: {last_seen:?}")
             };
+            let mut last_seen = None;
             loop {
+                check_running(&mut child)?;
                 if Instant::now() >= until {
-                    return Err(no_window().into());
+                    return Err(no_window(last_seen).into());
                 }
                 let windows = match x.read(until, |wire| owned_xids(wire, pid)).await {
-                    Err(_) if Instant::now() >= until => return Err(no_window().into()),
+                    Err(_) if Instant::now() >= until => {
+                        check_running(&mut child)?;
+                        return Err(no_window(last_seen).into());
+                    }
                     result => result?,
                 };
+                last_seen = Some(windows.len());
                 if let [xid] = windows.as_slice() {
                     let window = Self {
                         _child: child,
@@ -1190,6 +1206,11 @@ mod linux {
                     command.args(["--entry", "--title", &title, "--text", "Cerebellum scratch input only"]);
                 }
                 command.env("GTK_A11Y", "atspi").env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+                if program == "kate" {
+                    // This sweep proves window ownership on X11. Do not let an
+                    // inherited Qt setting put the scratch window on Wayland.
+                    command.env("QT_QPA_PLATFORM", "xcb");
+                }
                 for (variable, name) in [("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
                     let scratch = run.scratch.join(format!("{program}-{name}"));
                     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
@@ -1211,8 +1232,9 @@ mod linux {
                 previous.activate(&x).await?;
                 let probe = Probe::new();
                 let mismatch = probe.calls.require_linux_target(target.xid, target.generation)?;
-                refresh_target_read(run, &probe, &app.subject, toolkit).await?;
+                let refreshed = refresh_target_read(run, &probe, &app.subject, toolkit).await;
                 run.trace_details()?;
+                refreshed?;
                 for attempt in 1..=count {
                     for (length, stats) in &mut sweep {
                         idle().await;

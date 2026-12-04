@@ -2,14 +2,14 @@ use std::time::{Duration, Instant};
 
 use crate::dispatch::UnitPostCosts;
 
-// With a confirmed history, reserve the once-per-bracket classification
+// With a confirmed history, classification and the window snapshot run once,
 // separately from the identical checks on each posting unit.
-const CLASSIFICATION: u64 = 27;
-// Measured units already include the pre-grab app round trip. Reserve for it
-// in the floors as well, so cold estimates count it on every unit.
+const CLASSIFICATION: u64 = 27 + 2;
+const FIRST_WITH_HISTORY: u64 = 8;
+// Every later unit still waits for the toolkit to handle the preceding key.
 const APP_ROUND_TRIP: u64 = 2;
-const UNIT_WITH_HISTORY: u64 = 8 + APP_ROUND_TRIP;
-const FIRST_WITH_WALK: u64 = 55 + APP_ROUND_TRIP;
+const LATER_WITH_HISTORY: u64 = FIRST_WITH_HISTORY + APP_ROUND_TRIP;
+const FIRST_WITH_WALK: u64 = 55;
 const LATER_WITH_WALK: u64 = 30 + APP_ROUND_TRIP;
 const FRONT_AND_RESTORE: u64 = 40;
 
@@ -29,7 +29,7 @@ impl WorkCosts {
 
 pub(in crate::platform::linux::input) struct TypingCosts {
     classification: UnitPostCosts,
-    history_unit: UnitPostCosts,
+    history: WorkCosts,
     walk: WorkCosts,
     transition: UnitPostCosts,
 }
@@ -38,7 +38,7 @@ impl Default for TypingCosts {
     fn default() -> Self {
         Self {
             classification: UnitPostCosts::new(),
-            history_unit: UnitPostCosts::new(),
+            history: WorkCosts::new(),
             walk: WorkCosts::new(),
             transition: UnitPostCosts::new(),
         }
@@ -54,43 +54,50 @@ impl TypingCosts {
         now: Instant,
     ) -> u64 {
         let transition = reserve(&self.transition, FRONT_AND_RESTORE, now);
-        let (classification, first, later) = if history {
-            let unit = reserve(&self.history_unit, UNIT_WITH_HISTORY, now);
+        let (classification, costs, first_floor, later_floor) = if history {
             (
                 reserve(&self.classification, CLASSIFICATION, now),
-                unit,
-                unit,
+                &self.history,
+                FIRST_WITH_HISTORY,
+                LATER_WITH_HISTORY,
             )
         } else {
-            (
-                0,
-                reserve(&self.walk.first, FIRST_WITH_WALK, now),
-                reserve(&self.walk.later, LATER_WITH_WALK, now),
-            )
+            (0, &self.walk, FIRST_WITH_WALK, LATER_WITH_WALK)
         };
+        let first = typical(&costs.first, first_floor, now);
+        let later = typical(&costs.later, later_floor, now);
+        let first_worst = reserve(&costs.first, first_floor, now);
+        let later_worst = reserve(&costs.later, later_floor, now);
+        // Budget one toolkit stall, not one on every unit. Use the larger
+        // excess over usual work, since the stall can occur on either kind
+        // of unit. The cutoff still applies to every post.
+        let outlier = (first_worst - first).max(later_worst - later);
         let pacing = round_up_ms(interval);
         #[cfg(feature = "desk-probe")]
         cerebellum_linux::desk_trace::note(
             "bracket",
             "typing reserves",
-            format_args!("front_and_restore={transition} ms; pre_grab_classification={classification} ms; first_unit={first} ms; later_unit={later} ms; pacing={pacing} ms per gap"),
+            format_args!("front_and_restore={transition} ms; pre_grab_classification_and_snapshot={classification} ms; first_unit={first} ms (worst {first_worst} ms); later_unit={later} ms (worst {later_worst} ms); outlier={outlier} ms once; pacing={pacing} ms per gap"),
         );
-        let base = transition
-            .saturating_add(classification)
-            .saturating_add(first);
+        let base = transition.saturating_add(classification);
+        if bound < base.saturating_add(first_worst) {
+            return 0;
+        }
         let additional = pacing.saturating_add(later);
-        bound
-            .checked_sub(base)
-            .map_or(0, |left| 1 + left / additional)
+        let remaining = bound.saturating_sub(base.saturating_add(first).saturating_add(outlier));
+        1 + remaining / additional
     }
 
     pub(super) fn record_unit(&mut self, began: Instant, now: Instant, history: bool, first: bool) {
-        let costs = if history {
-            &mut self.history_unit
-        } else if first {
-            &mut self.walk.first
+        let work = if history {
+            &mut self.history
         } else {
-            &mut self.walk.later
+            &mut self.walk
+        };
+        let costs = if first {
+            &mut work.first
+        } else {
+            &mut work.later
         };
         costs.record(round_up_ms(now.duration_since(began)), now);
     }
@@ -115,6 +122,13 @@ fn reserve(costs: &UnitPostCosts, floor: u64, now: Instant) -> u64 {
     costs.maximum(now).unwrap_or_default().max(floor)
 }
 
+fn typical(costs: &UnitPostCosts, floor: u64, now: Instant) -> u64 {
+    costs
+        .upper_quartile_without_max(now)
+        .unwrap_or_default()
+        .max(floor)
+}
+
 fn round_up_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
@@ -128,23 +142,72 @@ mod tests {
         let now = Instant::now();
         let interval = Duration::from_millis(20);
         let mut costs = TypingCosts::default();
-        // 40 ms to front and restore, 27 to classify, 10 per unit (including
-        // the app round trip) and 20 per gap.
+        // 40 ms to front and restore, 29 to classify and take the window
+        // snapshot, 8 for the first unit, and 10 + 20 per repeat.
         assert_eq!(costs.capacity(166, interval, true, now), 3);
         assert_eq!(costs.capacity(167, interval, true, now), 4);
         assert_eq!(costs.capacity(167, interval, false, now), 2);
-        costs.history_unit.record(55, now);
-        assert_eq!(costs.capacity(200, interval, true, now), 2);
+        costs.history.first.record(55, now);
+        assert_eq!(costs.capacity(123, interval, true, now), 0);
+        assert_eq!(costs.capacity(124, interval, true, now), 1);
+        assert_eq!(costs.capacity(200, interval, true, now), 3);
         let aged = now + crate::dispatch::UNIT_POST_COST_MAX_AGE;
         assert_eq!(costs.capacity(200, interval, true, aged), 5);
     }
 
     #[test]
-    fn later_history_units_evict_a_slow_first_unit_without_waiting_for_its_age() {
+    fn history_reserves_one_slow_unit_then_the_recent_upper_quartile() {
         let now = Instant::now();
         let interval = Duration::from_millis(20);
         let mut costs = TypingCosts::default();
-        costs.record_unit(now - Duration::from_millis(55), now, true, true);
+        for sample in [5, 8, 9, 13, 16, 19, 21, 53] {
+            costs.history.later.record(sample, now);
+        }
+        // 40 + 29 + 8 for the first unit, 53 + 20 for the second, and
+        // 19 + 20 for the third. The later spike cannot block a single unit.
+        assert_eq!(costs.capacity(77, interval, true, now), 1);
+        assert_eq!(costs.capacity(188, interval, true, now), 2);
+        assert_eq!(costs.capacity(189, interval, true, now), 3);
+    }
+
+    #[test]
+    fn history_sets_aside_the_spike_even_with_only_three_later_samples() {
+        let now = Instant::now();
+        let mut costs = TypingCosts::default();
+        costs.history.first.record(13, now);
+        costs.history.later.record(50, now);
+        assert_eq!(costs.capacity(200, Duration::ZERO, true, now), 3);
+        costs.history.later.record(11, now);
+        costs.history.later.record(8, now);
+        // 40 + 29 + 13, then 50 once and 11 per repeat. In a short sample
+        // window, including 50 in the upper quartile would count it on every repeat.
+        assert_eq!(costs.capacity(200, Duration::ZERO, true, now), 8);
+        assert_eq!(costs.capacity(200, Duration::from_millis(20), true, now), 3);
+    }
+
+    #[test]
+    fn fallback_reserves_the_later_outlier_only_if_a_later_unit_fits() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(20);
+        let mut costs = TypingCosts::default();
+        for sample in [32, 32, 60, 32] {
+            costs.walk.later.record(sample, now);
+        }
+        // First walk costs 40 + 55, first repeat costs 60 + 20, and a
+        // second repeat costs 32 + 20, not another 60 + 20.
+        assert_eq!(costs.capacity(95, interval, false, now), 1);
+        assert_eq!(costs.capacity(174, interval, false, now), 1);
+        assert_eq!(costs.capacity(175, interval, false, now), 2);
+        assert_eq!(costs.capacity(226, interval, false, now), 2);
+        assert_eq!(costs.capacity(227, interval, false, now), 3);
+    }
+
+    #[test]
+    fn new_history_samples_evict_a_slow_sample_of_the_same_kind() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(20);
+        let mut costs = TypingCosts::default();
+        costs.record_unit(now - Duration::from_millis(55), now, true, false);
         assert_eq!(costs.capacity(200, interval, true, now), 2);
         for _ in 0..8 {
             costs.record_unit(now - Duration::from_millis(5), now, true, false);

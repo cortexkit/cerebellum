@@ -410,6 +410,16 @@ impl KeyboardRig {
         text: &str,
         cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<DispatchResult, DriverError> {
+        self.dispatch_active_text_paced(text, Duration::ZERO, cancelled)
+            .await
+    }
+
+    async fn dispatch_active_text_paced(
+        &self,
+        text: &str,
+        interval: Duration,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<DispatchResult, DriverError> {
         let mut driver = self.session().driver();
         let action = SyntheticAction::type_text(text);
         let dispatch = move || {
@@ -420,7 +430,11 @@ impl KeyboardRig {
                 .into_iter()
                 .find_map(|app| app.grant.filter(|grant| grant.pid == std::process::id()))
                 .expect("the fixture application is bound to this process");
-            driver.dispatch_per_pid(SyntheticDispatchRequest { target, action }, &cancelled)
+            driver.dispatch_per_pid_paced(
+                SyntheticDispatchRequest { target, action },
+                interval,
+                &cancelled,
+            )
         };
         #[cfg(feature = "desk-probe")]
         let dispatch = cerebellum_linux::desk_trace::carry(dispatch);
@@ -610,6 +624,51 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
         );
         assert_eq!(rendered.contains("Accessible.GetChildren"), !collection);
     }
+
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    let trace = cerebellum_linux::desk_trace::Trace::default();
+    let reply = trace
+        .scope(
+            "computer.type",
+            rig.dispatch_active_text_paced("ab", Duration::from_millis(20), || false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.delivery_posts_returned, 4);
+    let (omitted, events) = trace.drain();
+    assert_eq!(omitted, 0);
+    let requests: Vec<_> = events.iter().map(|event| event.request()).collect();
+    for (phase, count) in [
+        ("pre-grab app GetState round trip", 1),
+        ("pre-grab window snapshot", 1),
+        ("under-grab field GetState", 2),
+        ("under-grab classify AT-SPI field and ancestry", 2),
+        ("under-grab X geometry re-read", 2),
+        ("inter-key pacing", 1),
+    ] {
+        assert_eq!(
+            requests.iter().filter(|&&request| request == phase).count(),
+            count,
+            "{phase}"
+        );
+    }
+    assert_eq!(
+        requests
+            .into_iter()
+            .filter(|phase| matches!(
+                *phase,
+                "pre-grab window snapshot"
+                    | "hold X11 server grab"
+                    | "pre-grab app GetState round trip"
+            ))
+            .collect::<Vec<_>>(),
+        [
+            "pre-grab window snapshot",
+            "hold X11 server grab",
+            "pre-grab app GetState round trip",
+            "hold X11 server grab",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1201,6 +1260,30 @@ async fn native_x11_grab_refuses_window_geometry_changed_since_extents() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_second_grab_requires_the_original_window_geometry() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    let target = desk.target;
+    let local = rig.listener.facts(target).unwrap().rect;
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            // The second unit must reject the new geometry, even though its
+            // position still contains the original extents with rounding slop.
+            desk.place_window(target, local.x + 1, local.y);
+        },
+    );
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_grab_refuses_same_window_password_switch_and_restores() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -1431,6 +1514,37 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         .unwrap()
         .duration_since(*grabbed.get().unwrap());
     assert!(hold < Duration::from_millis(600), "grab held for {hold:?}");
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let next = seat.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+        &seat.connection,
+        move || {
+            cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&next.connection, || {
+                // The second down was already admitted. Only its paired release
+                // may still post once the bracket's input deadline passes.
+                std::thread::sleep(Duration::from_millis(210));
+            });
+        },
+    );
+    let reply = rig.type_text("abc").await;
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["posts_returned"], 4, "{reply}");
+    let a = u32::from(rig.code(b'a'.into()));
+    let b = u32::from(rig.code(b'b'.into()));
+    assert_eq!(
+        rig.xtest_keys(),
+        [(a, true), (a, false), (b, true), (b, false)]
+    );
     assert_keyboard_restore(&rig, &stack, &reply);
 }
 

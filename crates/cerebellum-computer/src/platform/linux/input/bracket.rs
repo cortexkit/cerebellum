@@ -244,17 +244,28 @@ fn run_posts(
             // Report the cutoff or a focus change before an incomplete read.
             check()?;
             target.seat.require_unchanged_focus(history)?;
-            let classified = classified?;
-            if cutoff.is_some() && events.is_some() {
-                target
-                    .seat
-                    .typing_costs
-                    .lock()
-                    .map_err(|_| UNAVAILABLE)?
-                    .record_classification(first_began);
-            }
-            (history, classified)
+            (history, classified?)
         };
+        let window = {
+            let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
+            check()?;
+            // Screen extents can ask X for coordinates. Read them outside the
+            // grab, then check the same X geometry under every unit's grab.
+            desk_step!("keyboard", "pre-grab window snapshot", {
+                let extents_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                let extents = classified.extents_before_grab(extents_deadline);
+                check()?;
+                focus::WindowSnapshot::read(target, extents?)
+            })?
+        };
+        if cutoff.is_some() && events.is_some() {
+            target
+                .seat
+                .typing_costs
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .record_classification(first_began);
+        }
         for (index, unit) in typing.plan.units().enumerate() {
             let began = Instant::now();
             if index != 0 {
@@ -274,22 +285,22 @@ fn run_posts(
                 Instant::now()
             };
             let x = &target.seat.connection;
-            let (window, grab) = {
+            let grab = {
                 let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
                 check()?;
-                let ready_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
-                let ready = classified.await_app_reply(ready_deadline);
-                check()?;
-                ready?;
-                let extents_deadline = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
-                let extents = classified.extents_before_grab(extents_deadline);
-                check()?;
-                let window = focus::WindowSnapshot::read(target, extents?)?;
+                if index != 0 {
+                    // The initial snapshot already talked to the toolkit.
+                    // Later units need a separate round trip after each key.
+                    let ready_by = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                    let ready = classified.await_app_reply(ready_by);
+                    check()?;
+                    ready?;
+                }
                 target.check()?;
                 target.require_active()?;
                 target.seat.require_unchanged_focus(history)?;
                 check()?;
-                (window, x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?)
+                x.grab_keyboard_server().map_err(|_| UNAVAILABLE)?
             };
             #[cfg(feature = "desk-probe")]
             let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
@@ -403,12 +414,19 @@ fn run_posts(
             drop(hold);
             unit_result?;
             if cutoff.is_some() {
+                let work_ended = Instant::now();
+                #[cfg(feature = "desk-probe")]
+                cerebellum_linux::desk_trace::note(
+                    "keyboard",
+                    "typing unit work sample",
+                    format_args!("{:?}; index={index}", work_ended.duration_since(work_began)),
+                );
                 target
                     .seat
                     .typing_costs
                     .lock()
                     .map_err(|_| UNAVAILABLE)?
-                    .record_unit(work_began, Instant::now(), events.is_some(), index == 0);
+                    .record_unit(work_began, work_ended, events.is_some(), index == 0);
             }
             report.units_posted += 1;
             report.slowest_unit_ms = report
