@@ -708,7 +708,8 @@ impl Connection {
         })
     }
 
-    /// Whether this connection has been retired after fatal I/O or unconfirmed cleanup.
+    /// Whether this connection has been retired after fatal I/O, or after an
+    /// `UngrabServer` whose confirmation never arrived.
     pub fn is_disconnected(&self) -> bool {
         self.wire.stream().2.load(Ordering::Acquire)
     }
