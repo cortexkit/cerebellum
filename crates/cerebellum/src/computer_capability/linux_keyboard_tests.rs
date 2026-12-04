@@ -3073,6 +3073,7 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     use std::{future::Future, task::Poll};
 
     let first_down = Arc::new(tokio::sync::Notify::new());
+    let first_unit_finished = Arc::new(tokio::sync::Notify::new());
     let second_at_seat = Arc::new(tokio::sync::Notify::new());
     let second_pid = Arc::new(AtomicU32::new(0));
     let (resume_chord, held_chord) = std::sync::mpsc::channel();
@@ -3113,17 +3114,27 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     );
     let (_, seat) = rig.live_seat().await;
     let pressed = first_down.clone();
+    let finished = first_unit_finished.clone();
     let next = seat.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_key_post_on_wire(
         &seat.connection,
         move |wire| {
-            // The wire that owns the grab can sample the held modifier; X
-            // requests from the peer cannot run until the chord is released.
+            // Only the wire that owns this grab can sample the held modifier.
             assert!(keyboard::is_down(&wire.keymap_pressed().unwrap(), shift));
-            cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+            let after_a = next.clone();
+            cerebellum_linux::x11::fixture::keyboard::after_next_key_post_on_wire(
                 &next.connection,
-                move || {
-                    between_units.recv_timeout(Duration::from_secs(4)).unwrap();
+                move |wire| {
+                    // Shift and A use separate grabs. A-up and Shift-up share
+                    // A's grab; wait only after that grab has been released.
+                    assert!(keyboard::is_down(&wire.keymap_pressed().unwrap(), a));
+                    cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
+                        &after_a.connection,
+                        move || {
+                            finished.notify_one();
+                            between_units.recv_timeout(Duration::from_secs(4)).unwrap();
+                        },
+                    );
                 },
             );
             pressed.notify_one();
@@ -3148,6 +3159,9 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     };
     let coordinate = async {
         tokio::time::timeout(Duration::from_secs(4), second_at_seat.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), first_unit_finished.notified())
             .await
             .unwrap();
         assert!(
