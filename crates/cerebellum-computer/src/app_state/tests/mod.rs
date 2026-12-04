@@ -1041,6 +1041,33 @@ fn the_focused_element_is_the_applications_own() {
     assert_eq!(read(&sessions, &raw).focused_element_id, None);
 }
 
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[test]
+fn windows_focus_trace_reports_if_the_handle_got_a_number_in_this_read() {
+    let trace = cerebellum_windows::desk_trace::Trace::default();
+    let sessions = AppStateSessions::new();
+    let mut raw = state(vec![window()]);
+    raw.focused = Some(Arc::new(FixtureElementToken(3)));
+    let observed = trace.observe("computer.read_state", || read(&sessions, &raw));
+    let id = id_of(&observed, "IceTea");
+    raw.roots.clear();
+    let missing = trace.observe("computer.read_state", || read(&sessions, &raw));
+    assert_eq!(missing.focused_element_id, None);
+    let (omitted, events) = trace.drain();
+    assert_eq!(omitted, 0);
+    assert_eq!(events.len(), 2);
+    for (event, expected) in events.iter().zip([
+        format!("handle_present=true numbered_in_observed_tree=true focused_id=Some({id:?})"),
+        "handle_present=true numbered_in_observed_tree=false focused_id=None".to_owned(),
+    ]) {
+        let line = event.to_string();
+        assert!(
+            line.contains(": uia.focus.session ") && line.contains(&expected),
+            "{line}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Diffs
 // ---------------------------------------------------------------------------

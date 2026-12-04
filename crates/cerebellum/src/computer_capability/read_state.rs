@@ -1,5 +1,58 @@
 use super::*;
 
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+fn trace_windows_focus_reply(reply: &Value) {
+    let focused = reply["focused_element_id"].as_str();
+    // The header can name a focused ID whose numbered row was not rendered.
+    let numbered_row = focused.is_some_and(|id| {
+        reply[STATE_TEXT_FIELD].as_str().is_some_and(|text| {
+            text.lines().skip(1).any(|line| {
+                line.trim_start()
+                    .split_once(' ')
+                    .is_some_and(|(first, _)| first == id)
+            })
+        })
+    });
+    cerebellum_windows::desk_note!(
+        "uia.focus.reply",
+        "focused_id={focused:?} numbered_row_in_state_text={numbered_row}"
+    );
+}
+
+#[cfg(all(test, windows, feature = "desk-probe", debug_assertions))]
+mod windows_focus_trace_tests {
+    use super::*;
+
+    #[test]
+    fn windows_focus_trace_distinguishes_a_numbered_row_from_a_header_only_id() {
+        let trace = cerebellum_windows::desk_trace::Trace::default();
+        for (reply, expected) in [
+            (
+                json!({"focused_element_id": "fs28", "state_text": "Edge · focused fs28\n  fs28 text area\n"}),
+                "focused_id=Some(\"fs28\") numbered_row_in_state_text=true",
+            ),
+            (
+                json!({"focused_element_id": "fs28", "state_text": "Edge · focused fs28\n  fs280 text area\n"}),
+                "focused_id=Some(\"fs28\") numbered_row_in_state_text=false",
+            ),
+            (
+                json!({"state_text": "Edge\n  fs28 text area\n"}),
+                "focused_id=None numbered_row_in_state_text=false",
+            ),
+        ] {
+            trace.observe("computer.read_state", || trace_windows_focus_reply(&reply));
+            let (omitted, events) = trace.drain();
+            assert_eq!(omitted, 0);
+            assert_eq!(events.len(), 1);
+            let line = events[0].to_string();
+            assert!(
+                line.contains(": uia.focus.reply ") && line.ends_with(expected),
+                "{line}"
+            );
+        }
+    }
+}
+
 enum ReadBackend<B> {
     Legacy(B),
     #[cfg(target_os = "linux")]
@@ -499,6 +552,10 @@ where
         }
         if let Some(focused) = observed.focused_element_id {
             reply["focused_element_id"] = json!(focused);
+        }
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        if cerebellum_windows::desk_trace::Context::capture().is_some() {
+            trace_windows_focus_reply(&reply);
         }
         if let Some(truncation) = rendered.truncation {
             reply["truncation"] = json!({

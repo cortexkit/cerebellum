@@ -179,14 +179,24 @@ fn operation<T: Send + 'static>(
     work: impl FnOnce(&ScopedUia, &RetainedProcessHandle) -> ReadResult<T> + Send + 'static,
 ) -> ReadResult<T> {
     require_default_desktop()?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let trace = cerebellum_windows::desk_trace::Context::capture();
     with_scoped_uia(pid, generation, end, move |uia| {
-        let process = retain(pid, generation)?;
-        let result = work(uia, &process)?;
-        current(&process, generation)?;
-        if !is_default_desktop() {
-            return Err(ReadError::NotInspectable);
+        let run = || {
+            let process = retain(pid, generation)?;
+            let result = work(uia, &process)?;
+            current(&process, generation)?;
+            if !is_default_desktop() {
+                return Err(ReadError::NotInspectable);
+            }
+            Ok(result)
+        };
+        // Carry the diagnostic scope across the thread boundary to the UIA worker.
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if let Some(trace) = trace {
+            return trace.run(run);
         }
-        Ok(result)
+        run()
     })
 }
 
@@ -395,8 +405,21 @@ impl WindowsAppStateSource {
         let raw = operation(pid, generation, end, move |uia, process| {
             let windows = windows(process, pid, end)?;
             let active = values
-                .then(|| active_window(&windows).ok().flatten())
+                .then(|| {
+                    cerebellum_windows::desk_step!(
+                        "uia.focus.active_window",
+                        active_window(&windows)
+                    )
+                    .ok()
+                    .flatten()
+                })
                 .flatten();
+            cerebellum_windows::desk_note!(
+                "uia.focus.active_selection",
+                "values={values} active_in_scope={} hwndFocus={:?}",
+                active.is_some(),
+                active.and_then(|(_, info)| info.focus)
+            );
             let mut focused = None;
             let mut count = bounds.max_elements;
             let mut raw = collect_forest(

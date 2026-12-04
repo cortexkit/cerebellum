@@ -26,21 +26,25 @@ const OUTSIDE: FakeElement = FakeElement {
 };
 
 struct Provider {
-    focus: Cell<FakeElement>,
-    next_focus: FakeElement,
+    focus: Cell<Option<FakeElement>>,
+    next_focus: Option<FakeElement>,
     descendant: FakeElement,
     binding_reads: Cell<usize>,
-    native_binding_lost: bool,
+    binding_lost_at: Option<usize>,
 }
 
 impl Provider {
-    fn new(focus: FakeElement, next_focus: FakeElement, descendant: FakeElement) -> Self {
+    fn new(
+        focus: impl Into<Option<FakeElement>>,
+        next_focus: impl Into<Option<FakeElement>>,
+        descendant: FakeElement,
+    ) -> Self {
         Self {
-            focus: Cell::new(focus),
-            next_focus,
+            focus: Cell::new(focus.into()),
+            next_focus: next_focus.into(),
             descendant,
             binding_reads: Cell::new(0),
-            native_binding_lost: false,
+            binding_lost_at: None,
         }
     }
 }
@@ -50,7 +54,7 @@ impl FocusScope for Provider {
     type Node = ElementKey;
 
     fn focused_element(&self) -> ReadResult<Option<Self::Ref>> {
-        Ok(Some(self.focus.replace(self.next_focus)))
+        Ok(self.focus.replace(self.next_focus))
     }
 
     fn native_window(&self, element: &Self::Ref) -> ReadResult<Option<u32>> {
@@ -103,7 +107,7 @@ impl FocusScope for Provider {
         assert_eq!(hwnd, HWND);
         let reads = self.binding_reads.get();
         self.binding_reads.set(reads + 1);
-        if self.native_binding_lost && reads != 0 {
+        if self.binding_lost_at.is_some_and(|lost_at| reads >= lost_at) {
             return Err(ReadError::Unreadable);
         }
         Ok(())
@@ -141,10 +145,177 @@ fn virtual_focus_that_changes_under_the_same_hwnd_falls_back_to_native_focus() {
 #[test]
 fn virtual_focus_reports_no_element_when_the_native_binding_is_lost() {
     let provider = Provider {
-        native_binding_lost: true,
+        binding_lost_at: Some(1),
         ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
     };
     assert_eq!(focused_node(&provider, HWND), Err(ReadError::Unreadable));
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn assert_focus_trace(
+    provider: Provider,
+    selected: ReadResult<FakeElement>,
+    expected: &[(&str, &str)],
+) {
+    let trace = cerebellum_windows::desk_trace::Trace::default();
+    assert_eq!(
+        trace.observe("computer.read_state", || focused_node(&provider, HWND)),
+        selected.and_then(|element| provider.node(&element))
+    );
+    let (omitted, events) = trace.drain();
+    assert_eq!(omitted, 0);
+    let lines: Vec<_> = events.iter().map(ToString::to_string).collect();
+    let mut remaining = lines.iter();
+    for (step, detail) in expected {
+        assert!(
+            remaining.any(|line| line
+                .starts_with(&format!("trace computer.read_state#0: uia.focus.{step} "))
+                && line.ends_with(&format!(": {detail}"))),
+            "missing or out of order: {step}: {detail}; trace: {lines:?}"
+        );
+    }
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[test]
+fn virtual_focus_trace_records_acceptance_and_each_scope_check() {
+    assert_focus_trace(
+        Provider::new(VIRTUAL, VIRTUAL, VIRTUAL),
+        Ok(VIRTUAL),
+        &[
+            (
+                "binding",
+                "phase=initial hwndFocus=10 in_scope=true result=Ok(())",
+            ),
+            ("candidate", "virtual_candidate=true"),
+            ("virtual.runtime_id", "runtime_id=[2]"),
+            ("virtual.content_root_lookup", "ok"),
+            ("virtual.not_root", "ok"),
+            ("virtual.no_native_hwnd", "ok"),
+            ("virtual.same_resolved_element", "ok"),
+            ("virtual.node", "ok"),
+            ("virtual.current_focus", "ok"),
+            ("virtual.same_node_key", "ok"),
+            ("virtual.current_has_no_hwnd", "ok"),
+            ("virtual.same_current_element", "ok"),
+            ("virtual.same_current_key", "ok"),
+            (
+                "binding",
+                "phase=virtual_recheck hwndFocus=10 in_scope=true result=Ok(())",
+            ),
+            ("route", "fallback=false reason=virtual_accepted"),
+        ],
+    );
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[test]
+fn virtual_focus_trace_names_lookup_and_scope_refusals_before_fallback() {
+    let apparent_virtual_root = FakeElement {
+        native: None,
+        ..NATIVE
+    };
+    for (provider, id, refused, error) in [
+        (
+            Provider::new(OUTSIDE, OUTSIDE, VIRTUAL),
+            "runtime_id=[3]",
+            "virtual.content_root_lookup",
+            "Gone",
+        ),
+        (
+            Provider::new(apparent_virtual_root, apparent_virtual_root, VIRTUAL),
+            "runtime_id=[1]",
+            "virtual.not_root",
+            "Unreadable",
+        ),
+        (
+            Provider::new(VIRTUAL, OUTSIDE, VIRTUAL),
+            "runtime_id=[2]",
+            "virtual.same_current_element",
+            "Unreadable",
+        ),
+        (
+            Provider::new(VIRTUAL, None, VIRTUAL),
+            "runtime_id=[2]",
+            "virtual.current_focus",
+            "Gone",
+        ),
+    ] {
+        assert_focus_trace(
+            provider,
+            Ok(NATIVE),
+            &[
+                ("virtual.runtime_id", id),
+                (refused, error),
+                (
+                    "route",
+                    &format!("fallback=true reason=virtual_refused error={error}"),
+                ),
+                ("native.content_root_lookup", "ok"),
+                (
+                    "binding",
+                    "phase=native_recheck hwndFocus=10 in_scope=true result=Ok(())",
+                ),
+            ],
+        );
+    }
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[test]
+fn virtual_focus_trace_distinguishes_native_routes_and_lost_bindings() {
+    let other = FakeElement {
+        native: Some(HWND + 1),
+        ..NATIVE
+    };
+    for (provider, detail) in [
+        (
+            Provider::new(NATIVE, NATIVE, VIRTUAL),
+            "virtual_candidate=false fallback=false reason=native_focused_element",
+        ),
+        (
+            Provider::new(other, other, VIRTUAL),
+            "virtual_candidate=false fallback=true reason=other_native_hwnd",
+        ),
+        (
+            Provider::new(None, None, VIRTUAL),
+            "virtual_candidate=false fallback=true reason=no_focused_element",
+        ),
+    ] {
+        assert_focus_trace(provider, Ok(NATIVE), &[("route", detail)]);
+    }
+    for (lost_at, expected) in [
+        (
+            0,
+            &[(
+                "binding",
+                "phase=initial hwndFocus=10 in_scope=false result=Err(Unreadable)",
+            )][..],
+        ),
+        (
+            1,
+            &[
+                (
+                    "binding",
+                    "phase=virtual_recheck hwndFocus=10 in_scope=false result=Err(Unreadable)",
+                ),
+                (
+                    "route",
+                    "fallback=true reason=virtual_refused error=Unreadable",
+                ),
+                (
+                    "binding",
+                    "phase=native_recheck hwndFocus=10 in_scope=false result=Err(Unreadable)",
+                ),
+            ][..],
+        ),
+    ] {
+        let provider = Provider {
+            binding_lost_at: Some(lost_at),
+            ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
+        };
+        assert_focus_trace(provider, Err(ReadError::Unreadable), expected);
+    }
 }
 
 #[test]

@@ -14,6 +14,8 @@ use windows_sys::Win32::UI::Accessibility::{
 };
 
 mod actuators;
+#[cfg(test)]
+mod tests;
 
 type Failure = AccessibilityReadFailure;
 

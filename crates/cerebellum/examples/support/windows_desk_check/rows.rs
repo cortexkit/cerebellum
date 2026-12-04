@@ -607,7 +607,7 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     let handoff_permitted = !run.operator_handoff || handoff::operator(run, &mut child, a).await?;
     let front = Foreground::observe();
     if handoff_permitted && front.matches(a, child.pid()) {
-        blocking_action(run, probe, &child, target, az, a, true).await?;
+        blocking_foreground_refusal(run, probe, &child, target, az, a).await?;
     } else {
         run.row(
             "E.blocking_foreground_refusal",
@@ -629,7 +629,11 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     if handoff_permitted {
         establish_cover_foreground(&mut child, a, &mut cover, covering).await?;
     }
-    blocking_action(run, probe, &child, target, az, a, false).await?;
+    run.line(format_args!(concat!(
+        "E.blocking SKIP commit={} app={} stock Win32 UIA Invoke returns before the held WM_COMMAND handler finishes, so this row cannot exercise the 4 s scoped dispatch deadline; unit tests: ",
+        "accessibility::platform::scoped::tests::scoped_uia_deadline_returns_while_the_worker_is_still_blocked; ",
+        "computer_capability::element_actions::tests::a_menu_dispatch_timeout_names_show_menu_and_is_not_safe_to_retry"
+    ), COMMIT, FIXTURE))?;
     stale_actions(run, probe, &mut child, target, bz, a, b).await?;
     stall_recovery(run, probe, &mut child, target, a).await?;
     let cover_owner = (covering, cover.pid());
@@ -753,20 +757,15 @@ async fn actions(run: &mut Run, probe: &Probe, target: &str, az: &str, a: u32) -
     Ok(())
 }
 
-async fn blocking_action(
+async fn blocking_foreground_refusal(
     run: &mut Run,
     probe: &Probe,
     child: &Process,
     target: &str,
     az: &str,
     a: u32,
-    foreground: bool,
 ) -> Result<()> {
-    let row = if foreground {
-        "E.blocking_foreground_refusal"
-    } else {
-        "E.blocking"
-    };
+    let row = "E.blocking_foreground_refusal";
     let read = probe
         .call(
             run,
@@ -785,13 +784,7 @@ async fn blocking_action(
     let front_before = foreground_owner();
     let exact_fixture = || window_owner(a).is_ok_and(|(pid, _)| pid == child.pid());
     let verified = exact_fixture()
-        && front_before.is_some_and(|(hwnd, (pid, _))| {
-            if foreground {
-                hwnd == a && pid == child.pid()
-            } else {
-                pid != child.pid()
-            }
-        });
+        && front_before.is_some_and(|(hwnd, (pid, _))| hwnd == a && pid == child.pid());
     let counts = child
         .count(a, fixture::BLOCK_POSTS)
         .zip(child.count(a, fixture::BLOCK_COMPLETED));
@@ -801,51 +794,28 @@ async fn blocking_action(
             row,
             FIXTURE,
             false,
-            format_args!("hwnd={a} requires_foreground={foreground} observed={front_before:?} element_id={id:?} fixture_counts={counts:?}; no action attempted"),
+            format_args!("hwnd={a} requires_foreground=true observed={front_before:?} element_id={id:?} fixture_counts={counts:?}; no action attempted"),
         ).map_err(Into::into);
     };
     let began = Instant::now();
-    let mut counts_at_reply = None;
     let reply = probe
-        .call_at_reply(
+        .call(
             run,
             row,
             "computer.press_element",
             json!({"element_id":id}),
             false,
-            || {
-                counts_at_reply = child
-                    .count(a, fixture::BLOCK_POSTS)
-                    .zip(child.count(a, fixture::BLOCK_COMPLETED));
-            },
         )
         .await?;
     let elapsed_ms = began.elapsed().as_millis();
     let front_after = foreground_owner();
     let same_placement = exact_fixture() && front_after == front_before;
-    // Let the owned UI thread finish an observed blocking dispatch before the
-    // following rows ask its provider to read anything else.
-    let completed = !foreground
-        && wait_for_fixture(crate::setup::BLOCK_HOLD, || {
-            child
-                .count(a, fixture::BLOCK_COMPLETED)
-                .is_some_and(|count| count.checked_sub(completed_before) == Some(1))
-        })
-        .await;
     let posts = child
         .count(a, fixture::BLOCK_POSTS)
         .and_then(|after| after.checked_sub(posts_before));
     let effect = posts.is_some_and(|posts| posts != 0);
-    let pass = same_placement
-        && if foreground {
-            foreground_block_refused(&reply, posts)
-        } else {
-            reply["outcome"] == "dispatch_outcome_unknown"
-                && posts == Some(1)
-                && counts_at_reply == Some((posts_before + 1, completed_before))
-                && completed
-        };
-    run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} counts_before=({posts_before},{completed_before}) counts_at_reply={counts_at_reply:?} block_completed={completed} elapsed_ms={elapsed_ms}", reply["outcome"]))?;
+    let pass = same_placement && foreground_block_refused(&reply, posts);
+    run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} counts_before=({posts_before},{completed_before}) elapsed_ms={elapsed_ms}", reply["outcome"]))?;
     Ok(())
 }
 

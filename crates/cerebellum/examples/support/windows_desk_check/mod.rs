@@ -256,19 +256,6 @@ impl Probe {
         args: Value,
         stop: bool,
     ) -> Result<Value> {
-        self.call_at_reply(run, label, name, args, stop, || {})
-            .await
-    }
-
-    async fn call_at_reply(
-        &self,
-        run: &mut Run,
-        label: &str,
-        name: &'static str,
-        args: Value,
-        stop: bool,
-        observe_reply: impl FnOnce(),
-    ) -> Result<Value> {
         let identity = JournalIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
             principal: CALLER.into(),
@@ -309,7 +296,6 @@ impl Probe {
                 }
             })
             .await;
-        observe_reply();
         run.image_phase = image_phase;
         let mut summary = reply.clone();
         if let Some(fields) = summary.as_object_mut() {
