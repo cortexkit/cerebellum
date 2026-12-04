@@ -21,7 +21,17 @@ const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
+#[cfg(test)]
+mod package_tests;
 use console_logon::ConsoleLogon;
+
+#[cfg(test)]
+fn classic_owner<T>(
+    _package: std::io::Result<bool>,
+    read: impl FnOnce() -> Result<T, IdentityError>,
+) -> Result<Option<T>, IdentityError> {
+    read().map(Some)
+}
 
 // Verify the signature on the held catalog bytes and require the held image's
 // member hash in that catalog. WinTrust's primary-signer leaf certificate bytes
@@ -986,7 +996,7 @@ mod tests {
         ));
     }
 
-    fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
+    pub(super) fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
         let identity = LiveIdentity {
             principal: Principal::Unsigned {
                 sha256: [0; 32],
