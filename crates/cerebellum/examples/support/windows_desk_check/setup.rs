@@ -1,3 +1,4 @@
+use cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS;
 use std::time::Duration;
 
 type WindowOwner = (u32, u32);
@@ -5,6 +6,24 @@ pub(super) const BLOCK_HOLD: Duration = Duration::from_secs(12);
 
 pub(super) fn may_test_foreground(expected: WindowOwner, observed: Option<WindowOwner>) -> bool {
     observed == Some(expected)
+}
+
+pub(super) fn bracket_idle_delay(
+    cover_is_foreground: bool,
+    idle_ms: Option<u64>,
+) -> Option<Duration> {
+    let idle_ms = idle_ms.filter(|_| cover_is_foreground)?;
+    Some(Duration::from_millis(
+        OBSERVED_DISPATCH_IDLE_MS.saturating_sub(idle_ms),
+    ))
+}
+
+pub(super) fn bracket_foreground_detail(observed: Option<Option<u32>>) -> String {
+    match observed {
+        None => "not_sampled".into(),
+        Some(None) => "no_foreground".into(),
+        Some(Some(hwnd)) => hwnd.to_string(),
+    }
 }
 
 pub(super) fn handoff_confirmed(
@@ -57,6 +76,31 @@ pub(super) fn may_transfer_foreground(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_desk_bracket_waits_for_idle_before_dispatch() {
+        assert_eq!(
+            bracket_idle_delay(true, Some(OBSERVED_DISPATCH_IDLE_MS - 32)),
+            Some(Duration::from_millis(32)),
+            "recent console input is a setup condition, not a fronting result"
+        );
+        assert_eq!(
+            bracket_idle_delay(true, Some(OBSERVED_DISPATCH_IDLE_MS)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(bracket_idle_delay(true, None), None);
+        assert_eq!(
+            bracket_idle_delay(false, Some(OBSERVED_DISPATCH_IDLE_MS)),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_desk_bracket_distinguishes_no_callback_from_no_foreground() {
+        assert_eq!(bracket_foreground_detail(None), "not_sampled");
+        assert_eq!(bracket_foreground_detail(Some(None)), "no_foreground");
+        assert_eq!(bracket_foreground_detail(Some(Some(8))), "8");
+    }
 
     #[test]
     fn windows_desk_skips_the_foreground_arm_before_reading_without_exact_ownership() {

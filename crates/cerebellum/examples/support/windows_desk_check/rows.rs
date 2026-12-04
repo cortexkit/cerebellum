@@ -10,17 +10,15 @@ use crate::readback::{
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{
-    desktop_window_numbers, desktop_z_order, retain_process_handle_for_image, window_state_facts,
-    ProcessStartTime,
+    desktop_window_numbers, desktop_z_order, input_tick, last_input_tick,
+    retain_process_handle_for_image, window_state_facts, ProcessStartTime,
 };
-use std::{
-    process::Command,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use std::{process::Command, sync::OnceLock};
 
 const CLASSIC: &str = "Character Map";
 const FIXTURE: &str = "Win32 fixture";
 const EDGE_FOCUS_BOUND: Duration = Duration::from_secs(2);
+const BRACKET_SETUP_BOUND: Duration = Duration::from_secs(5);
 
 pub(super) async fn check(run: &mut Run) -> Result<()> {
     let probe = run.trace.observe("configure", Probe::new)?;
@@ -1115,6 +1113,21 @@ async fn establish_cover_foreground(
     }
 }
 
+async fn wait_for_bracket_setup(cover: u32, cover_pid: u32) -> Option<u64> {
+    let deadline = Instant::now() + BRACKET_SETUP_BOUND;
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let in_front = window_owner(cover).is_ok_and(|(pid, _)| pid == cover_pid)
+            && foreground_window_number() == Some(cover);
+        let idle_ms = last_input_tick().map(|last| u64::from(input_tick().wrapping_sub(last)));
+        let delay = crate::setup::bracket_idle_delay(in_front, idle_ms)?;
+        if delay.is_zero() {
+            return idle_ms;
+        }
+        tokio::time::sleep(delay.min(remaining).min(Duration::from_millis(50))).await;
+    }
+}
+
 async fn fronting(
     run: &mut Run,
     probe: &Probe,
@@ -1139,6 +1152,17 @@ async fn fronting(
             )?;
             continue;
         }
+        // Wait out recent input from the handoff while the cover is foreground.
+        // The bracket still checks idle and input coverage for itself.
+        let Some(idle_ms) = wait_for_bracket_setup(previous, cover.pid()).await else {
+            run.row(
+                row,
+                FIXTURE,
+                false,
+                format_args!("bracket setup required console idle and owned cover={previous} pid={} within {BRACKET_SETUP_BOUND:?}; {}; native bracket not attempted", cover.pid(), Foreground::observe().describe()),
+            )?;
+            continue;
+        };
         let mut input = if row == "F.person" {
             Some(Process::spawn(
                 Command::new(env::current_exe()?)
@@ -1162,17 +1186,17 @@ async fn fronting(
             )?;
             continue;
         }
-        let front = Arc::new(AtomicU32::new(0));
-        let during = Arc::clone(&front);
+        let during = Arc::new(OnceLock::new());
+        let callback_sample = Arc::clone(&during);
         let bound_ms = 500;
         let report = probe
             .calls
             .windows_native_front(grant.clone(), bound_ms, row == "F.coverage", move || {
-                during.store(foreground_window_number().unwrap_or(0), Ordering::Release);
+                let _ = callback_sample.set(foreground_window_number());
                 std::thread::sleep(Duration::from_millis(duration));
             })
             .await;
-        let observed = front.load(Ordering::Acquire);
+        let observed = during.get().copied();
         let after = foreground_window_number();
         let independent = match input.as_mut() {
             Some(child) => child
@@ -1180,7 +1204,7 @@ async fn fronting(
                 .map(|status| status.success()),
             None => None,
         };
-        let pass = observed == target
+        let pass = observed == Some(Some(target))
             && match row {
                 "F.person" => {
                     independent == Some(true)
@@ -1211,7 +1235,8 @@ async fn fronting(
             (true, _) => "restored",
             _ => "not proven",
         };
-        run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={observed} after={after:?} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
+        let during_detail = crate::setup::bracket_foreground_detail(observed);
+        run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
     }
     Ok(())
 }
