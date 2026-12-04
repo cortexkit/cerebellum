@@ -93,6 +93,7 @@ jobs:
           cargo test --locked -p cerebellum-computer --lib windows_stream_image -- --nocapture || rc=1
           cargo test --locked -p cerebellum-computer --lib windows_open_app_pending_first_verification || rc=1
           cargo test --locked -p cerebellum-computer --lib windows_full_package || rc=1
+          cargo test --locked -p cerebellum-computer --lib platform::windows::launch::inventory::shortcut_cache::tests:: || rc=1
           exit $rc
       - name: Windows identity and desk-trace filters
         if: always()
