@@ -23,7 +23,7 @@ fn print_version() {
 /// that cannot start: the person reading the usage may have no connection file.
 fn print_usage() {
     let usage = concat!(
-        "ck-cerebellum: the browser module. It is started by the CortexKit daemon, not by hand.\n",
+        "ck-cerebellum: browser and desktop control for agents. The CortexKit daemon starts it, not people.\n",
         "Usage: ck-cerebellum --subc <connection-file> [options]\n",
         "  --subc <connection-file>  Use the daemon connection file (required to run).\n",
         "  --version                 Print the version and exit.\n",
@@ -38,7 +38,7 @@ fn print_usage() {
 /// Refuse an unknown command-line option by name and point at `--help`.
 ///
 /// Usage errors go to stderr and exit non-zero; stdout stays reserved for the
-/// one-shot answers above, so the daemon's stream-size check stays quiet.
+/// one-shot answers above.
 fn refuse_unknown(option: &std::ffi::OsStr) -> std::process::ExitCode {
     let option = option.to_string_lossy();
     eprintln!("unknown option \"{option}\"");

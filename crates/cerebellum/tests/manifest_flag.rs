@@ -223,7 +223,7 @@ fn help_prints_usage_without_a_daemon_or_homes() {
         "--version",
         "--manifest",
         "--help, -h",
-        "started by the CortexKit daemon",
+        "The CortexKit daemon starts it",
     ] {
         assert!(
             stdout.contains(expected),
