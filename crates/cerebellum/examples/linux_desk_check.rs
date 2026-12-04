@@ -1308,8 +1308,124 @@ mod linux {
         Ok(())
     }
 
-    async fn require_dolphin_file_focus(
+    async fn dolphin_file_cell(
+        bus: &Bus,
+        target: &OwnedWindow,
+        filename: &str,
+    ) -> Result<Option<(Object, Object)>> {
+        let mut queue = Vec::new();
+        for root in observed(bus.applications().await)? {
+            if bus.pid(&root).await == Ok(target.generation.pid) {
+                if observed(bus.toolkit_name(&root).await)? != "Qt" {
+                    return Err("Dolphin did not report the Qt toolkit".into());
+                }
+                queue.push(root);
+            }
+        }
+        for _ in 0..256 {
+            let Some(node) = queue.pop() else { break };
+            let view = if bus.name(&node).await.is_ok_and(|name| name == filename)
+                && bus.role(&node).await.is_ok_and(|(_, name)| name == "cell")
+            {
+                observed(bus.parent(&node).await)?.filter(|view| view.peer == node.peer)
+            } else {
+                None
+            };
+            if let Some(view) = view {
+                if bus.role(&view).await.is_ok_and(|(_, name)| name == "table") {
+                    return Ok(Some((node, view)));
+                }
+            }
+            queue.extend(
+                observed(bus.children(&node).await)?
+                    .into_iter()
+                    .flatten()
+                    .filter(|child| child.peer == node.peer),
+            );
+        }
+        Ok(None)
+    }
+
+    type ScreenRect = (i32, i32, i32, i32);
+
+    fn dolphin_blank_point(view: ScreenRect, cell: ScreenRect) -> Option<(i16, i16)> {
+        let (x, y, width, height) = view;
+        let (cell_x, cell_y, cell_width, cell_height) = cell;
+        if width < 24 || height < 24 || cell_width <= 0 || cell_height <= 0 {
+            return None;
+        }
+        // The private directory has one item. Click below its rectangle so
+        // Dolphin's single-click setting cannot open the file.
+        let point = (x.checked_add(width / 2)?, y.checked_add(height - 12)?);
+        if point.1 < cell_y.checked_add(cell_height)?
+            || cell_x < x
+            || cell_y < y
+            || cell_x.checked_add(cell_width)? > x.checked_add(width)?
+        {
+            return None;
+        }
+        Some((point.0.try_into().ok()?, point.1.try_into().ok()?))
+    }
+
+    fn dolphin_selection_state(state: u32, selected: bool) -> bool {
+        const EDITABLE: u32 = 1 << 7;
+        const FOCUSED: u32 = 1 << 12;
+        const SELECTED: u32 = 1 << 23;
+        if selected {
+            state & (EDITABLE | FOCUSED | SELECTED) == FOCUSED | SELECTED
+        } else {
+            state & (EDITABLE | SELECTED) == 0
+        }
+    }
+
+    async fn dolphin_selection(bus: &Bus, cell: &Object, selected: bool) -> Result<u32> {
+        let deadline = Instant::now() + TIMEOUT;
+        let read = async {
+            loop {
+                let bits = observed(bus.state(cell).await)?;
+                if let Some(&state) = bits
+                    .first()
+                    .filter(|&&state| dolphin_selection_state(state, selected))
+                {
+                    return Ok(state);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout_at(deadline.into(), read)
+            .await
+            .map_err(|_| {
+                if selected {
+                    "Dolphin did not select and focus the file after Home"
+                } else {
+                    "Dolphin did not clear the selection after clicking its file view"
+                }
+            })?
+    }
+
+    async fn dolphin_input(
+        x: &X11Observer<'_>,
+        target: &OwnedWindow,
+        input: impl FnOnce(&x11::Connection) -> std::result::Result<(), x11::Error>,
+    ) -> Result<()> {
+        target.check(x).await?;
+        observed(x.connection.send_once(|sub| {
+            let wire = &sub.wire;
+            let _scope = x11::bracket_scope(Instant::now() + Duration::from_secs(1));
+            let _grab = wire.grab_server()?;
+            if wire.active_window()? != Some(target.xid)
+                || wire.owner_pid(target.xid)? != Some(target.generation.pid)
+            {
+                return Err(x11::Error::Unreadable);
+            }
+            input(wire)
+        }))
+    }
+
+    async fn arrange_dolphin_file_focus(
+        run: &mut Run,
         desktop: &session::DesktopSession,
+        x: &X11Observer<'_>,
         target: &OwnedWindow,
         filename: &str,
     ) -> Result<()> {
@@ -1317,46 +1433,99 @@ mod linux {
             .accessibility
             .as_ref()
             .ok_or("AT-SPI is unavailable")?;
-        let bus = observed(Bus::connect(a11y).await)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let scan = async {
-            let mut queue = Vec::new();
-            for root in observed(bus.applications().await)? {
-                if bus
-                    .pid(&root)
-                    .await
-                    .is_ok_and(|pid| pid == target.generation.pid)
-                {
-                    if observed(bus.toolkit_name(&root).await)? != "Qt" {
-                        return Err("Dolphin did not report the Qt toolkit".into());
-                    }
-                    queue.push(root);
-                }
-            }
-            for _ in 0..256 {
-                let Some(node) = queue.pop() else { break };
-                if bus.name(&node).await.is_ok_and(|name| name == filename) {
-                    let bits = observed(bus.state(&node).await)?;
-                    // Confirm the scratch file selected by --select is the list's
-                    // current item, not an editable filename or location field.
-                    let flags = (1 << 12) | (1 << 23); // FOCUSED and SELECTED
-                    if bits
-                        .first()
-                        .is_some_and(|bits| bits & (flags | (1 << 7)) == flags)
-                    {
-                        return Ok(());
+        let (bus, cell, point) = tokio::time::timeout(TIMEOUT, async {
+            let bus = observed(Bus::connect(a11y).await)?;
+            loop {
+                if let Some((cell, view)) = dolphin_file_cell(&bus, target, filename).await? {
+                    let view = observed(bus.screen_extents(&view).await)?;
+                    let bounds = observed(bus.screen_extents(&cell).await)?;
+                    if let Some(point) = dolphin_blank_point(view, bounds) {
+                        return Ok::<_, Box<dyn std::error::Error>>((bus, cell, point));
                     }
                 }
-                queue.extend(
-                    observed(bus.children(&node).await)?
-                        .into_iter()
-                        .flatten()
-                        .filter(|child| child.peer == node.peer),
-                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err("the scratch file is not selected and focused in Dolphin's file list".into())
-        };
-        tokio::time::timeout_at(deadline.into(), scan).await?
+        })
+        .await
+        .map_err(|_| {
+            "Dolphin did not expose a scratch file cell and a blank area in its table"
+        })??;
+
+        dolphin_input(x, target, |wire| {
+            let path = wire.window_path_at(point)?;
+            let leaf = *path.last().ok_or(x11::Error::Unreadable)?;
+            let keyboard = wire.keyboard_state()?;
+            if !path.contains(&target.xid)
+                || wire.owner_pid(leaf)? != Some(target.generation.pid)
+                || keyboard.base != 0
+                || keyboard.latched != 0
+                || wire
+                    .all_master_pointer_buttons()?
+                    .iter()
+                    .any(|(_, words)| words.iter().any(|&word| word != 0))
+            {
+                return Err(x11::Error::Unreadable);
+            }
+            wire.probe_active_pointer()?;
+            wire.post_pointer_motion(point)?;
+            if wire.pointer_position()? != point {
+                return Err(x11::Error::Unreadable);
+            }
+            let down = wire.post_pointer_button(1, true);
+            let up = wire.post_pointer_button(1, false);
+            down.and(up)
+        })
+        .await?;
+        let cleared = dolphin_selection(&bus, &cell, false).await?;
+
+        dolphin_input(x, target, |wire| {
+            const XK_HOME: u32 = 0xff50;
+            let focus = wire.input_focus()?.ok_or(x11::Error::Unreadable)?;
+            if wire.owner_pid(focus)? != Some(target.generation.pid)
+                || wire.keymap_pressed()?.iter().any(|&byte| byte != 0)
+            {
+                return Err(x11::Error::Unreadable);
+            }
+            wire.probe_active_keyboard()?;
+            let state = wire.keyboard_state()?;
+            if state.latched != 0 || state.latched_group != 0 {
+                return Err(x11::Error::Unreadable);
+            }
+            let map = wire.keyboard_map()?;
+            let code = (8..=u8::MAX)
+                .find(|&code| {
+                    map.level(code, state.group, state.effective)
+                        .is_some_and(|level| {
+                            level.keysym == XK_HOME && level.sets_modifiers == Some(0)
+                        })
+                })
+                .ok_or(x11::Error::Unreadable)?;
+            // A passive grab on an ancestor can take Home before Dolphin sees it.
+            let mut in_target = false;
+            let mut window = focus;
+            for _ in 0..64 {
+                in_target |= window == target.xid;
+                wire.probe_passive_key(window, code, state.effective)?;
+                if window == wire.root() && in_target {
+                    let down = wire.post_key(code, true);
+                    let up = wire.post_key(code, false);
+                    return down.and(up).map(|_| ());
+                }
+                window = wire.tree(window)?.parent;
+                if window == 0 {
+                    break;
+                }
+            }
+            Err(x11::Error::Unreadable)
+        })
+        .await?;
+        // A cell can report FOCUSED just because it is current. The selection
+        // change from the Home key proves that the file list got keyboard input.
+        let selected = dolphin_selection(&bus, &cell, true).await?;
+        run.detail(format_args!(
+            "Qt (dolphin) file list setup: table/cell; scratch cell state after blank click={cleared:#x}; after Home={selected:#x} (focused, selected, not editable)"
+        ))?;
+        Ok(())
     }
 
     async fn repeat_keyboard(
@@ -1411,7 +1580,7 @@ mod linux {
                 let program = Path::new(executable).file_name().and_then(|name| name.to_str()).ok_or("invalid scratch program")?;
                 let title = format!("scratch-{program}-{title}");
                 let mut command = process::Command::new(executable);
-                let list_file = (program == "dolphin").then(|| format!("{title}.txt"));
+                let list_file = (program == "dolphin").then(|| format!("{title}-item"));
                 if let Some(args) = file_args {
                     let document = if let Some(filename) = &list_file {
                         let directory = run.scratch.join(&title);
@@ -1463,7 +1632,7 @@ mod linux {
                 startup?;
                 if let Some(filename) = &list_file {
                     target.activate(&x).await?;
-                    require_dolphin_file_focus(desktop, &target, filename).await?;
+                    arrange_dolphin_file_focus(run, desktop, &x, &target, filename).await?;
                 }
                 let previous_title = format!("Cerebellum previous {}", target.generation.pid);
                 let previous = OwnedWindow::start(
@@ -1985,6 +2154,29 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn dolphin_setup_requires_selection_to_clear_before_home() {
+            let current = 1 << 12;
+            let selected = 1 << 23;
+            let editable = 1 << 7;
+            assert!(!dolphin_selection_state(current | selected, false));
+            assert!(dolphin_selection_state(current, false));
+            assert!(!dolphin_selection_state(selected, true));
+            assert!(!dolphin_selection_state(
+                current | selected | editable,
+                true
+            ));
+            assert!(dolphin_selection_state(current | selected, true));
+        }
+
+        #[test]
+        fn dolphin_setup_clicks_below_the_only_file_or_refuses() {
+            let view = (20, 40, 100, 200);
+            assert_eq!(dolphin_blank_point(view, (25, 45, 80, 50)), Some((70, 228)));
+            assert_eq!(dolphin_blank_point(view, (25, 45, 80, 190)), None);
+            assert_eq!(dolphin_blank_point(view, (0, 0, 0, 0)), None);
+        }
         use cerebellum::cingulate_client::route::CingulateOpener;
 
         #[test]
