@@ -17,6 +17,35 @@ fn print_version() {
     println!("{version}");
 }
 
+/// Print the top-level usage to stdout and exit 0.
+///
+/// Runs before anything else (no daemon connection), so it works on a binary
+/// that cannot start: the person reading the usage may have no connection file.
+fn print_usage() {
+    let usage = concat!(
+        "ck-cerebellum: the browser module. It is started by the CortexKit daemon, not by hand.\n",
+        "Usage: ck-cerebellum --subc <connection-file> [options]\n",
+        "  --subc <connection-file>  Use the daemon connection file (required to run).\n",
+        "  --version                 Print the version and exit.\n",
+        "  --manifest                Print the module manifest as JSON and exit.\n",
+        "  doctor ...                Check the browser setup without starting the module; see 'ck-cerebellum doctor --help'.\n",
+        "  --agent-cursor            Run the agent cursor helper (started by the module itself).\n",
+        "  --help, -h                Print this usage and exit."
+    );
+    println!("{usage}");
+}
+
+/// Refuse an unknown command-line option by name and point at `--help`.
+///
+/// Usage errors go to stderr and exit non-zero; stdout stays reserved for the
+/// one-shot answers above, so the daemon's stream-size check stays quiet.
+fn refuse_unknown(option: &std::ffi::OsStr) -> std::process::ExitCode {
+    let option = option.to_string_lossy();
+    eprintln!("unknown option \"{option}\"");
+    eprintln!("See 'ck-cerebellum --help' for usage.");
+    std::process::ExitCode::from(2)
+}
+
 fn print_manifest() {
     let manifest = cerebellum::manifest_for_inspection();
     println!("{manifest}");
@@ -31,6 +60,42 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     subc_os::protect_current_thread().map_err(|error| {
         cerebellum::ModuleError::Message(format!("protect current thread: {error}"))
     })?;
+    {
+        // One-shot top-level `--help`/`-h` runs before the subcommand
+        // dispatch. A `doctor` invocation is left alone, so the doctor runner
+        // owns `doctor --help`. `--subc` consumes the next argument as its
+        // connection file, whatever it looks like. Any other unknown flag is
+        // refused by name instead of falling through to the misleading
+        // "--subc is required" error.
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let routed_to_doctor = args.first().is_some_and(|arg| arg == "doctor");
+        if !routed_to_doctor {
+            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+                print_usage();
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            let mut skip_value = false;
+            for arg in &args {
+                if skip_value {
+                    skip_value = false;
+                    continue;
+                }
+                if arg == "--subc" {
+                    skip_value = true;
+                    continue;
+                }
+                if arg.to_str().is_some_and(|text| text.starts_with("--subc=")) {
+                    continue;
+                }
+                if arg == "--version" || arg == "--manifest" || arg == "--agent-cursor" {
+                    continue;
+                }
+                if arg.to_str().is_some_and(|text| text.starts_with('-')) {
+                    return Ok(refuse_unknown(arg));
+                }
+            }
+        }
+    }
     #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     {
         let mut args = std::env::args_os().skip(1);

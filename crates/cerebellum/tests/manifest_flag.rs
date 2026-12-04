@@ -201,3 +201,83 @@ fn browser_advertisement_depends_on_the_build_not_configuration() {
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);
 }
+
+fn help_output(flag: &str) -> std::process::Output {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
+    )]
+    let output = Command::new(binary()).arg(flag).output().unwrap();
+    assert!(output.status.success(), "{flag} failed: {output:?}");
+    assert!(output.stderr.is_empty(), "{flag} wrote stderr: {output:?}");
+    output
+}
+
+#[test]
+fn help_prints_usage_without_a_daemon_or_homes() {
+    // Bare `--help` carries no `--subc` file; it must answer before startup
+    // instead of falling through to the missing-connection error.
+    let stdout = String::from_utf8(help_output("--help").stdout).unwrap();
+    for expected in [
+        "--subc <connection-file>",
+        "--version",
+        "--manifest",
+        "--help, -h",
+        "started by the CortexKit daemon",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "--help hid {expected}: {stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn short_help_flag_matches_long_help() {
+    let long = help_output("--help").stdout;
+    let short = help_output("-h").stdout;
+    assert_eq!(short, long, "-h printed different usage than --help");
+}
+
+#[test]
+fn unknown_option_is_refused_by_name() {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
+    )]
+    let output = Command::new(binary())
+        .arg("--no-such-option")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown option \"--no-such-option\""),
+        "refusal did not name the option: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("--help"),
+        "refusal did not point at --help: {stderr:?}"
+    );
+}
+
+#[test]
+fn doctor_help_is_not_swallowed_by_top_level_help() {
+    // `doctor --help` belongs to the doctor runner (it owns that parsing), so
+    // the top-level usage must not answer it. Compare against the top-level
+    // text rather than pinning the runner's answer, which lives elsewhere.
+    let top = help_output("--help").stdout;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
+    )]
+    let output = Command::new(binary())
+        .args(["doctor", "--help"])
+        .output()
+        .unwrap();
+    assert_ne!(
+        output.stdout, top,
+        "top-level --help swallowed `doctor --help`"
+    );
+}
