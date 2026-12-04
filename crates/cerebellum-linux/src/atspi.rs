@@ -495,6 +495,16 @@ impl Bus {
             .ok_or(Error::Unreadable)
     }
 
+    /// Read the daemon's Unix PID using GetConnectionUnixProcessID rather than GetConnectionCredentials.
+    #[cfg(feature = "desk-probe")]
+    pub async fn desk_probe_unix_pid(&self, object: &Object) -> Result<u32, Error> {
+        if !object.is_unique() {
+            return Err(Error::Unreadable);
+        }
+        self.daemon("GetConnectionUnixProcessID", &(&object.peer,))
+            .await
+    }
+
     pub async fn children(&self, object: &Object) -> Result<Vec<Option<Object>>, Error> {
         let children: Vec<WireObject> = desk_step!(
             "AT-SPI",

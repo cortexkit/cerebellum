@@ -1228,6 +1228,86 @@ mod linux {
         (Some(median), samples.last().copied())
     }
 
+    fn log_qt_launch_environment(
+        run: &mut Run,
+        program: &str,
+        command: &process::Command,
+    ) -> Result<()> {
+        let value = |key| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+                .map_or_else(
+                    || env::var_os(key),
+                    |(_, value)| value.map(ToOwned::to_owned),
+                )
+        };
+        run.detail(format_args!(
+            "Qt ({program}) launch environment: AT_SPI_BUS_ADDRESS={:?} QT_LINUX_ACCESSIBILITY_ALWAYS_ON present={} QT_ACCESSIBILITY present={} DBUS_SESSION_BUS_ADDRESS present={}",
+            value("AT_SPI_BUS_ADDRESS"),
+            value("QT_LINUX_ACCESSIBILITY_ALWAYS_ON").is_some(),
+            value("QT_ACCESSIBILITY").is_some(),
+            value("DBUS_SESSION_BUS_ADDRESS").is_some(),
+        ))?;
+        Ok(())
+    }
+
+    async fn log_qt_registry(
+        run: &mut Run,
+        desktop: &session::DesktopSession,
+        toolkit: &str,
+        x: &X11Observer<'_>,
+        target: &OwnedWindow,
+    ) -> Result<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        let xres = target
+            .check_and_read(x, deadline, |wire| wire.owner_pid(target.xid))
+            .await;
+        let x_address = x
+            .read(deadline, x11::Connection::desk_probe_atspi_bus_address)
+            .await;
+        let selected = desktop.accessibility.as_ref();
+        run.detail(format_args!(
+            "{toolkit} startup AT-SPI: child pid={} xid={:#x} XRes pid={xres:?}; cerebellum address={:?} (AT_SPI_BUS_ADDRESS override={} else org.a11y.Bus.GetAddress); X root AT_SPI_BUS={x_address:?}",
+            target.generation.pid,
+            target.xid,
+            selected.map(|bus| &bus.address),
+            desktop.environment.contains_key("AT_SPI_BUS_ADDRESS"),
+        ))?;
+        let read = async {
+            let bus = observed(Bus::connect(selected.ok_or("no selected AT-SPI bus")?).await)?;
+            let apps = observed(bus.applications().await)?;
+            run.detail(format_args!(
+                "{toolkit} startup AT-SPI registry children={}",
+                apps.len()
+            ))?;
+            for root in apps {
+                let (pid, credentials_pid, name, toolkit_name) = tokio::join!(
+                    bus.desk_probe_unix_pid(&root),
+                    bus.pid(&root),
+                    bus.name(&root),
+                    bus.toolkit_name(&root),
+                );
+                run.detail(format_args!(
+                    "{toolkit} startup AT-SPI app peer={:?} ToolkitName={toolkit_name:?} Name={name:?} GetConnectionUnixProcessID={pid:?} credentials pid={credentials_pid:?} matches XRes={}",
+                    root.peer,
+                    pid.as_ref().is_ok_and(|pid| xres.as_ref().is_ok_and(|xres| xres.as_ref() == Some(pid))),
+                ))?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        match tokio::time::timeout_at(deadline.into(), read).await {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => run.detail(format_args!(
+                "{toolkit} startup AT-SPI registry unreadable: {error}"
+            ))?,
+            Err(_) => run.detail(format_args!(
+                "{toolkit} startup AT-SPI registry diagnostic timed out"
+            ))?,
+        }
+        Ok(())
+    }
+
     async fn require_dolphin_file_focus(
         desktop: &session::DesktopSession,
         target: &OwnedWindow,
@@ -1362,6 +1442,10 @@ mod linux {
                     command.env(variable, scratch);
                 }
                 command.env("GSETTINGS_BACKEND", "memory");
+                let qt = matches!(program, "kate" | "kwrite" | "dolphin");
+                if qt {
+                    log_qt_launch_environment(run, program, &command)?;
+                }
                 let target = OwnedWindow::start(&x, &mut command, title, startup_timeout).await?;
                 let app = observed(reader.prove(target.generation.pid))?;
                 if app.generation != target.generation {
@@ -1372,7 +1456,11 @@ mod linux {
                 // Finish starting the editor and warming its accessibility
                 // tree before choosing the previous window for the sweep. The
                 // warm-up read is not the baseline for typing.
-                wait_for_repeat_target_read(run, &probe, &app.subject, toolkit, &x, &target, startup_timeout).await?;
+                let startup = wait_for_repeat_target_read(run, &probe, &app.subject, toolkit, &x, &target, startup_timeout).await;
+                if qt {
+                    log_qt_registry(run, desktop, toolkit, &x, &target).await?;
+                }
+                startup?;
                 if let Some(filename) = &list_file {
                     target.activate(&x).await?;
                     require_dolphin_file_focus(desktop, &target, filename).await?;
