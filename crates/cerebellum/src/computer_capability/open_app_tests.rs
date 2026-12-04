@@ -763,6 +763,38 @@ async fn windows_open_app_refuses_one_visible_match_in_a_partial_installed_inven
 
 #[cfg(windows)]
 #[tokio::test]
+async fn windows_open_app_resolves_character_map_only_once_the_catalog_is_complete() {
+    use cerebellum_computer::platform::windows::identity::Principal;
+
+    let (planes, desk, _) = rig();
+    let exact = Principal::Signed {
+        root: [7; 32],
+        cn: "Fixture signer".into(),
+        organization: "Fixture organization".into(),
+        program: "charmap.exe".into(),
+    }
+    .to_string();
+    let charmap = installed("Character Map", &exact);
+    desk.state().installed.apps = vec![charmap.clone()];
+    desk.state().installed.complete = false;
+    let (reply, questions) = wire(&planes, "open_app", json!({"target":exact})).await;
+    assert_eq!(reply["outcome"], "no_installed_app_named", "{reply}");
+    assert_eq!(questions, 0);
+    assert!(desk.state().opens.is_empty());
+
+    desk.state()
+        .installed
+        .apps
+        .push(installed("Large Image", "fixture.large"));
+    desk.state().installed.complete = true;
+    let (reply, questions) = wire(&planes, "open_app", json!({"target":exact})).await;
+    assert_eq!(reply["outcome"], "launched", "{reply}");
+    assert_eq!(questions, 1);
+    assert_eq!(desk.state().opened_paths, [charmap.path]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn windows_open_app_withholds_package_only_target_even_with_whole_computer() {
     use crate::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
     use crate::computer_grants::{GrantCaller, GrantNeed, NoIdentityReader};

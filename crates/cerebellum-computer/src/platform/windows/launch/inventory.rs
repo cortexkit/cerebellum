@@ -1,4 +1,6 @@
-use super::super::identity::{installed_file_principal, shell_image, IdentityError, Principal};
+use super::super::identity::{
+    installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp, Principal,
+};
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
     desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
@@ -39,7 +41,7 @@ struct Candidate {
     entry: PathBuf,
     raw_target: PathBuf,
     target: PathBuf,
-    stamp: FileStamp,
+    stamp: ImageStamp,
     shortcut_stamp: FileStamp,
 }
 
@@ -78,6 +80,28 @@ enum State {
 
 type ReadWork = Box<dyn FnOnce(&mut ShortcutWalk) + Send>;
 
+#[derive(Default)]
+struct VerificationCache {
+    slots: HashMap<ImageStamp, State>,
+    paused: HashMap<FileIdentity, (ImageStamp, ImageHash)>,
+}
+
+impl VerificationCache {
+    fn take_hash(&mut self, stamp: ImageStamp) -> ImageHash {
+        // A newly observed stamp for the same file supersedes its saved prefix.
+        self.paused
+            .remove(&stamp.id)
+            .filter(|(saved, _)| *saved == stamp)
+            .map_or_else(ImageHash::default, |(_, hash)| hash)
+    }
+
+    fn save_hash(&mut self, stamp: ImageStamp, hash: ImageHash, bound: usize) {
+        if hash.offset() != 0 && self.paused.len() < bound {
+            self.paused.insert(stamp.id, (stamp, hash));
+        }
+    }
+}
+
 fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
     match result {
         Ok(facts) => State::Read(facts),
@@ -89,17 +113,43 @@ fn verification_state(result: Result<ImageFacts, IdentityError>) -> State {
 }
 
 fn record_verification(
-    cache: &Mutex<HashMap<FileStamp, State>>,
+    cache: &Mutex<VerificationCache>,
     changed: &Condvar,
-    stamp: FileStamp,
+    stamp: ImageStamp,
     state: State,
+    hash: ImageHash,
 ) {
     if let Ok(mut cache) = cache.lock() {
-        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.get_mut(&stamp) {
+        if let Some(slot @ (State::Pending | State::RetryPending)) = cache.slots.get_mut(&stamp) {
+            let paused = matches!(state, State::PendingIdle);
             *slot = state;
+            if paused && hash.offset() != 0 {
+                cache.save_hash(stamp, ImageHash::default(), MAX_ENTRIES);
+            }
             changed.notify_all();
         }
     }
+}
+
+fn verify_candidate(
+    cache: &Mutex<VerificationCache>,
+    changed: &Condvar,
+    stamp: ImageStamp,
+    inspect: impl FnOnce(&mut ImageHash) -> Result<ImageFacts, IdentityError>,
+) {
+    let Ok(mut held) = cache.lock() else { return };
+    let mut hash = held.take_hash(stamp);
+    drop(held);
+    let start = hash.offset();
+    let result = inspect(&mut hash);
+    let state = if matches!(result, Err(IdentityError::Deadline)) && hash.offset() > start {
+        // If hashing consumed part of the slice, give signature verification a
+        // fresh slice before applying the ordinary unreadable backoff.
+        State::PendingIdle
+    } else {
+        verification_state(result)
+    };
+    record_verification(cache, changed, stamp, state, hash);
 }
 
 struct VerifyWork {
@@ -110,7 +160,7 @@ struct VerifyWork {
 
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
-    cache: Arc<Mutex<HashMap<FileStamp, State>>>,
+    cache: Arc<Mutex<VerificationCache>>,
     changed: Arc<Condvar>,
     verifier: mpsc::SyncSender<VerifyWork>,
     reader: mpsc::SyncSender<ReadWork>,
@@ -119,7 +169,7 @@ pub(crate) struct LaunchInventory {
 
 impl LaunchInventory {
     pub(crate) fn start(name_blocked: fn(&str) -> bool) -> io::Result<Self> {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let cache = Arc::new(Mutex::new(VerificationCache::default()));
         let changed = Arc::new(Condvar::new());
         let (verifier, receive) = mpsc::sync_channel::<VerifyWork>(MAX_ENTRIES);
         let verifier_cache = cache.clone();
@@ -137,17 +187,26 @@ impl LaunchInventory {
                             job.entry.title,
                             job.entry.target.file_name()
                         );
-                        desk_step!("installed.verifier.inspect", inspect(&job.entry, end))
+                        verify_candidate(
+                            &verifier_cache,
+                            &verifier_changed,
+                            job.entry.stamp,
+                            |hash| {
+                                desk_step!(
+                                    "installed.verifier.inspect",
+                                    inspect(&job.entry, end, hash)
+                                )
+                                .map(|(_, _, facts)| facts)
+                            },
+                        );
                     };
                     #[cfg(all(feature = "desk-probe", debug_assertions))]
-                    let result = match job.trace {
+                    match job.trace {
                         Some(trace) => trace.run(verify),
                         None => verify(),
-                    };
+                    }
                     #[cfg(not(all(feature = "desk-probe", debug_assertions)))]
-                    let result = verify();
-                    let state = verification_state(result.map(|(_, _, facts)| facts));
-                    record_verification(&verifier_cache, &verifier_changed, job.entry.stamp, state);
+                    verify();
                 }
             })?;
         let (reader, receive) = mpsc::sync_channel::<ReadWork>(1);
@@ -257,6 +316,13 @@ impl LaunchInventory {
         complete: bool,
         wait_for_first: bool,
     ) -> InstalledApps {
+        if complete {
+            // Partial shortcut scans do not establish which candidates disappeared.
+            let present: HashSet<_> = entries.iter().map(|(entry, _)| entry.stamp).collect();
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.paused.retain(|_, (stamp, _)| present.contains(stamp));
+            }
+        }
         let mut response = InstalledApps {
             apps: Vec::new(),
             complete,
@@ -361,14 +427,14 @@ impl LaunchInventory {
         response
     }
 
-    fn wait_for_first_verification(&self, stamps: &HashSet<FileStamp>, end: Instant) -> bool {
+    fn wait_for_first_verification(&self, stamps: &HashSet<ImageStamp>, end: Instant) -> bool {
         let Ok(cache) = self.cache.lock() else {
             return false;
         };
-        let readiness = |cache: &HashMap<FileStamp, State>| {
+        let readiness = |cache: &VerificationCache| {
             let mut pending = false;
             for stamp in stamps {
-                match cache.get(stamp) {
+                match cache.slots.get(stamp) {
                     Some(State::Read(_) | State::Blocked) => (),
                     Some(State::Pending) => pending = true,
                     _ => return None,
@@ -389,7 +455,7 @@ impl LaunchInventory {
             self.cache.lock().map_err(|_| "poisoned")
         )
         .ok()?;
-        let current = cache.get(&entry.stamp);
+        let current = cache.slots.get(&entry.stamp);
         match current {
             Some(State::Read(_) | State::Blocked) => return current.cloned(),
             Some(State::Pending | State::RetryPending) => {
@@ -414,8 +480,10 @@ impl LaunchInventory {
         } else {
             State::Pending
         };
-        if cache.len() >= MAX_ENTRIES * 2 {
-            cache.retain(|_, slot| matches!(slot, State::Pending | State::RetryPending));
+        if cache.slots.len() >= MAX_ENTRIES * 2 {
+            cache
+                .slots
+                .retain(|_, slot| matches!(slot, State::Pending | State::RetryPending));
         }
         if desk_step!(
             "installed.verifier.enqueue",
@@ -427,7 +495,7 @@ impl LaunchInventory {
         )
         .is_ok()
         {
-            cache.insert(entry.stamp, queued.clone());
+            cache.slots.insert(entry.stamp, queued.clone());
             return Some(queued);
         }
         None
@@ -474,7 +542,7 @@ impl LaunchInventory {
         {
             return None;
         }
-        let (file, final_path, facts) = inspect(entry, end).ok()?;
+        let (file, final_path, facts) = inspect(entry, end, &mut ImageHash::default()).ok()?;
         if facts.principal != evidence.principal
             || final_path != evidence.final_path
             || self.blocked(entry, &final_path, Some(&facts))
@@ -507,14 +575,16 @@ fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable()
 #[cfg(test)]
 mod wait_tests {
     use super::*;
+    use crate::platform::windows::identity::{read_image_hash_for_test, ImageFixture};
 
     fn fixture() -> (LaunchInventory, mpsc::Receiver<VerifyWork>, Candidate) {
         let exe = std::env::current_exe().unwrap();
-        let stamp = FileStamp::read(&File::open(&exe).unwrap()).unwrap();
+        let file = File::open(&exe).unwrap();
+        let stamp = ImageStamp::read(&file).unwrap();
         let (verifier, jobs) = mpsc::sync_channel(2);
         (
             LaunchInventory {
-                cache: Arc::new(Mutex::new(HashMap::new())),
+                cache: Arc::new(Mutex::new(VerificationCache::default())),
                 changed: Arc::new(Condvar::new()),
                 verifier,
                 reader: mpsc::sync_channel(1).0,
@@ -527,13 +597,132 @@ mod wait_tests {
                 raw_target: exe.clone(),
                 target: exe,
                 stamp,
-                shortcut_stamp: stamp,
+                shortcut_stamp: FileStamp::read(&file).unwrap(),
             },
         )
     }
 
     fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
         inventory.list_candidates(end, end, vec![(entry.clone(), entry.target)], true, true)
+    }
+
+    fn candidate(template: Candidate, image: &ImageFixture) -> Candidate {
+        Candidate {
+            title: "Large Image".into(),
+            entry: r"C:\fixtures\Large Image.lnk".into(),
+            target: image.0.clone(),
+            raw_target: image.0.clone(),
+            stamp: ImageStamp::read(&File::open(&image.0).unwrap()).unwrap(),
+            ..template
+        }
+    }
+
+    #[test]
+    fn windows_resume_hash_completes_the_catalog_with_character_map() {
+        use sha2::{Digest, Sha256};
+
+        let (inventory, jobs, mut ready) = fixture();
+        ready.title = "Character Map".into();
+        let charmap = Principal::Signed {
+            root: [7; 32],
+            cn: "Fixture signer".into(),
+            organization: "Fixture organization".into(),
+            program: "charmap.exe".into(),
+        };
+        let (image, writer) = ImageFixture::new();
+        writer.set_len(3 * 64 * 1024).unwrap();
+        drop(writer);
+        let slow = candidate(ready.clone(), &image);
+        inventory.cache.lock().unwrap().slots.insert(
+            ready.stamp,
+            State::Read(ImageFacts {
+                principal: charmap.clone(),
+                original: None,
+            }),
+        );
+        let listed = |wait| {
+            let end = Instant::now() + VERIFY_TIME;
+            inventory.list_candidates(
+                end,
+                end,
+                vec![
+                    (slow.clone(), slow.target.clone()),
+                    (ready.clone(), ready.target.clone()),
+                ],
+                true,
+                wait,
+            )
+        };
+        for _ in 0..3 {
+            let partial = listed(false);
+            assert!(!partial.complete);
+            assert_eq!(partial.apps.len(), 1);
+            assert_eq!(partial.apps[0].bundle_identity, charmap.to_string());
+            let job = jobs
+                .try_recv()
+                .expect("only the slow candidate should be queued");
+            assert_eq!(job.entry.stamp, slow.stamp);
+            verify_candidate(
+                &inventory.cache,
+                &inventory.changed,
+                job.entry.stamp,
+                |hash| {
+                    let end = Instant::now() + VERIFY_TIME;
+                    inspect_with(&job.entry, end, |file, _| {
+                        // Permit one chunk, then expire before the next. The final
+                        // slice also has time for stamp validation and the verdict.
+                        let final_chunk = hash.offset() == 2 * 64 * 1024;
+                        let mut checks = 0;
+                        let sha256 = read_image_hash_for_test(file, hash, || {
+                            checks += 1;
+                            final_chunk || checks <= 3
+                        })?;
+                        Ok((
+                            Principal::Unsigned {
+                                sha256,
+                                image_name: "fixture.exe".into(),
+                            },
+                            None,
+                        ))
+                    })
+                    .map(|(_, _, facts)| facts)
+                },
+            );
+            assert!(jobs.try_recv().is_err(), "paused hash scheduled itself");
+        }
+
+        let complete = listed(true);
+        assert!(
+            complete.complete,
+            "the large image should finish within three slices"
+        );
+        assert_eq!(complete.apps.len(), 2);
+        assert_eq!(complete.apps[1].bundle_identity, charmap.to_string());
+        let expected = Principal::Unsigned {
+            sha256: Sha256::digest(std::fs::read(&image.0).unwrap()).into(),
+            image_name: image.0.file_name().unwrap().to_str().unwrap().to_owned(),
+        };
+        assert_eq!(complete.apps[0].bundle_identity, expected.to_string());
+    }
+
+    #[test]
+    fn windows_resume_hash_cache_caps_saved_prefixes() {
+        let mut cache = VerificationCache::default();
+        let mut stamps = Vec::new();
+        for _ in 0..2 {
+            let (image, writer) = ImageFixture::new();
+            drop(writer);
+            let file = lock_image_file(&image.0).unwrap();
+            let stamp = ImageStamp::read(file.read_only_handle()).unwrap();
+            let mut hash = ImageHash::default();
+            read_image_hash_for_test(&file, &mut hash, || true).unwrap();
+            cache.save_hash(stamp, hash, 1);
+            stamps.push((stamp, image));
+        }
+        assert_eq!(cache.paused.len(), 1);
+        assert_eq!(cache.take_hash(stamps[1].0).offset(), 0);
+        assert_eq!(cache.take_hash(stamps[0].0).offset(), 512);
+        assert!(cache.paused.is_empty());
     }
 
     #[test]
@@ -555,6 +744,7 @@ mod wait_tests {
                     &verifier.changed,
                     job.entry.stamp,
                     State::Read(facts),
+                    ImageHash::default(),
                 );
             });
             let listed = list(&inventory, entry, Instant::now() + Duration::from_secs(2));
@@ -587,6 +777,7 @@ mod wait_tests {
             .cache
             .lock()
             .unwrap()
+            .slots
             .insert(entry.stamp, State::Unreadable(Instant::now()));
         let end = Instant::now() + Duration::from_secs(2);
         let listed = list(&inventory, entry, end);
@@ -600,6 +791,20 @@ mod wait_tests {
 fn inspect(
     candidate: &Candidate,
     end: Instant,
+    hash: &mut ImageHash,
+) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
+    inspect_with(candidate, end, |file, path| {
+        installed_file_principal(file, path, end, hash)
+    })
+}
+
+fn inspect_with(
+    candidate: &Candidate,
+    end: Instant,
+    principal: impl FnOnce(
+        &LockedImageFile,
+        &Path,
+    ) -> Result<(Principal, Option<String>), IdentityError>,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     let unreadable = |_| IdentityError::ReadingUnavailable;
     let lock = desk_step!(
@@ -612,7 +817,7 @@ fn inspect(
     if !local_executable(&final_path)
         || desk_step!(
             "installed.inspect.file_stamp",
-            FileStamp::read(lock.read_only_handle())
+            ImageStamp::read(lock.read_only_handle())
         )
         .map_err(unreadable)?
             != candidate.stamp
@@ -623,7 +828,16 @@ fn inspect(
         );
         return Err(IdentityError::ReadingUnavailable);
     }
-    let (principal, original) = installed_file_principal(&lock, &final_path, end)?;
+    let (principal, original) = principal(&lock, &final_path)?;
+    if desk_step!(
+        "installed.inspect.recheck_file_stamp",
+        ImageStamp::read(lock.read_only_handle())
+    )
+    .map_err(unreadable)?
+        != candidate.stamp
+    {
+        return Err(IdentityError::ProcessChanged);
+    }
     if Instant::now() >= end {
         desk_note!("installed.inspect", "deadline after principal read");
         return Err(IdentityError::Deadline);
@@ -729,7 +943,7 @@ fn shortcut(
     let final_path = desk_step!("installed.candidate.final_path", file.final_path())?;
     let stamp = desk_step!(
         "installed.candidate.file_stamp",
-        FileStamp::read(file.read_only_handle())
+        ImageStamp::read(file.read_only_handle())
     )?;
     if common_programs && link.target != target {
         desk_note!(

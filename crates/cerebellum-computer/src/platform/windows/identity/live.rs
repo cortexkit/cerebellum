@@ -2,7 +2,7 @@ use super::{shell_image, version::read_image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
-    desk_note, desk_step, desktop_window_numbers, file_identity, lock_image_file,
+    desk_note, desk_step, desktop_window_numbers, file_change_time, file_identity, lock_image_file,
     retain_image_process, retain_process_handle_for_image, window_identity_facts, window_owner,
     AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
     RetainedProcessHandle, SignerFields, WindowIdentityFacts,
@@ -302,40 +302,49 @@ struct ReadImage {
     version: super::version::VersionFacts,
 }
 
-#[derive(PartialEq, Eq)]
-struct ImageStamp {
-    id: FileIdentity,
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::platform::windows) struct ImageStamp {
+    pub id: FileIdentity,
     len: u64,
     last_write_time: u64,
+    change_time: i64,
 }
 
 impl ImageStamp {
-    fn read(file: &File) -> Result<Self, IdentityError> {
-        let metadata = read_fact(file.metadata())?;
+    pub(in crate::platform::windows) fn read(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
         Ok(Self {
-            id: read_fact(file_identity(file))?,
+            id: file_identity(file)?,
             len: metadata.len(),
             last_write_time: metadata.last_write_time(),
+            change_time: file_change_time(file)?,
         })
     }
 }
 
 fn read_image(file: &LockedImageFile, deadline: Instant) -> Result<ReadImage, IdentityError> {
-    read_image_with(file, deadline, ImageStamp::read)
+    read_image_with(
+        file,
+        &mut ImageHash::default(),
+        || Instant::now() < deadline,
+        ImageStamp::read,
+    )
 }
 
 fn read_image_with(
     file: &LockedImageFile,
-    deadline: Instant,
-    mut stamp: impl FnMut(&File) -> Result<ImageStamp, IdentityError>,
+    hash: &mut ImageHash,
+    mut has_time: impl FnMut() -> bool,
+    mut stamp: impl FnMut(&File) -> std::io::Result<ImageStamp>,
 ) -> Result<ReadImage, IdentityError> {
     let mut reader = file.read_only_handle();
-    let metadata = desk_step!("image.metadata", stamp(reader))?;
+    let metadata = read_fact(desk_step!("image.metadata", stamp(reader)))?;
+    hash.retain_stamp(metadata);
     if metadata.len > MAX_IMAGE_BYTES {
         desk_note!("image.metadata", "image exceeds byte bound");
         return Err(IdentityError::ReadingUnavailable);
     }
-    check_hash_deadline(deadline)?;
+    check_hash_deadline(&mut has_time)?;
     let version = desk_step!(
         "image.parse_version",
         read_image_version(&mut reader, metadata.len as usize)
@@ -350,39 +359,73 @@ fn read_image_with(
     }
     let sha256 = desk_step!(
         "image.hash",
-        hash_image(&mut reader, metadata.len, deadline)
+        hash.advance(reader, metadata.len, &mut has_time)
     )?;
-    if desk_step!("image.recheck_metadata", stamp(reader))? != metadata {
+    if read_fact(desk_step!("image.recheck_metadata", stamp(reader)))? != metadata {
+        *hash = ImageHash::default();
         desk_note!(
             "image.recheck_metadata",
-            "held image id, size or write time changed"
+            "held image id, size, write time or change time changed"
         );
         return Err(IdentityError::ProcessChanged);
     }
-    remaining(deadline)?;
+    check_hash_deadline(&mut has_time)?;
     Ok(ReadImage { sha256, version })
 }
 
-fn hash_image(reader: &mut &File, len: u64, deadline: Instant) -> Result<[u8; 32], IdentityError> {
-    check_hash_deadline(deadline)?;
-    read_fact(reader.seek(SeekFrom::Start(0)))?;
-    let mut digest = Sha256::new();
-    let mut buf = [0; 64 * 1024];
-    let mut left = len;
-    while left > 0 {
-        check_hash_deadline(deadline)?;
-        let count = left.min(buf.len() as u64) as usize;
-        read_fact(reader.read_exact(&mut buf[..count]))?;
-        digest.update(&buf[..count]);
-        left -= count as u64;
-    }
-    let sha256 = digest.finalize().into();
-    check_hash_deadline(deadline)?;
-    Ok(sha256)
+#[cfg(test)]
+pub(in crate::platform::windows) fn read_image_hash_for_test(
+    file: &LockedImageFile,
+    hash: &mut ImageHash,
+    has_time: impl FnMut() -> bool,
+) -> Result<[u8; 32], IdentityError> {
+    read_image_with(file, hash, has_time, ImageStamp::read).map(|image| image.sha256)
 }
 
-fn check_hash_deadline(deadline: Instant) -> Result<(), IdentityError> {
-    if Instant::now() >= deadline {
+#[derive(Default)]
+pub(in crate::platform::windows) struct ImageHash {
+    stamp: Option<ImageStamp>,
+    digest: Sha256,
+    offset: u64,
+}
+
+impl ImageHash {
+    fn retain_stamp(&mut self, stamp: ImageStamp) {
+        if self.stamp != Some(stamp) {
+            *self = Self {
+                stamp: Some(stamp),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    fn advance(
+        &mut self,
+        mut reader: impl Read + Seek,
+        len: u64,
+        mut has_time: impl FnMut() -> bool,
+    ) -> Result<[u8; 32], IdentityError> {
+        check_hash_deadline(&mut has_time)?;
+        read_fact(reader.seek(SeekFrom::Start(self.offset)))?;
+        let mut buf = [0; 64 * 1024];
+        while self.offset < len {
+            check_hash_deadline(&mut has_time)?;
+            let count = (len - self.offset).min(buf.len() as u64) as usize;
+            read_fact(reader.read_exact(&mut buf[..count]))?;
+            self.digest.update(&buf[..count]);
+            self.offset += count as u64;
+        }
+        check_hash_deadline(&mut has_time)?;
+        Ok(self.digest.clone().finalize().into())
+    }
+}
+
+fn check_hash_deadline(has_time: &mut impl FnMut() -> bool) -> Result<(), IdentityError> {
+    if !has_time() {
         return Err(IdentityError::ImageHashDeadline);
     }
     Ok(())
@@ -570,13 +613,14 @@ pub(in crate::platform::windows) fn installed_file_principal(
     file: &LockedImageFile,
     final_path: &Path,
     deadline: Instant,
+    hash: &mut ImageHash,
 ) -> Result<(Principal, Option<String>), IdentityError> {
     remaining(deadline)?;
     let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
         return Err(IdentityError::Shell);
     }
-    let image = read_image(file, deadline)?;
+    let image = read_image_with(file, hash, || Instant::now() < deadline, ImageStamp::read)?;
     // Starting an installed executable does not have a running process that
     // can bound a writable app's approval.
     let (principal, _) = file_principal(file, &name, &image, deadline, false)?;
@@ -963,14 +1007,17 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 mod package_tests;
 
 #[cfg(test)]
+pub(in crate::platform::windows) use tests::ImageFixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
 
-    struct ImageFixture(PathBuf);
+    pub(in crate::platform::windows) struct ImageFixture(pub PathBuf);
 
     impl ImageFixture {
-        fn new() -> (Self, File) {
+        pub(in crate::platform::windows) fn new() -> (Self, File) {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "cerebellum-stream-image-{}-{}.exe",
@@ -1030,26 +1077,69 @@ mod tests {
         let other_id = ImageStamp::read(other.lock().read_only_handle())
             .unwrap()
             .id;
-        for field in 0..3 {
+        for field in 0..4 {
             let mut reads = 0;
-            let result = read_image_with(&locked, Instant::now() + IDENTITY_BOUND, |held| {
-                let mut stamp = ImageStamp::read(held)?;
-                reads += 1;
-                if reads > 1 {
-                    match field {
-                        0 => stamp.id = other_id,
-                        1 => stamp.len += 1,
-                        _ => stamp.last_write_time += 1,
+            let mut hash = ImageHash::default();
+            let result = read_image_with(
+                &locked,
+                &mut hash,
+                || true,
+                |held| {
+                    let mut stamp = ImageStamp::read(held)?;
+                    reads += 1;
+                    if reads > 1 {
+                        match field {
+                            0 => stamp.id = other_id,
+                            1 => stamp.len += 1,
+                            2 => stamp.last_write_time += 1,
+                            _ => stamp.change_time += 1,
+                        }
                     }
-                }
-                Ok(stamp)
-            });
+                    Ok(stamp)
+                },
+            );
             assert!(
                 matches!(result, Err(IdentityError::ProcessChanged)),
                 "changed field {field} was accepted"
             );
             assert_eq!(reads, 2);
+            assert_eq!(hash.offset(), 0, "changed image retained its hash");
         }
+    }
+
+    #[test]
+    fn windows_resume_hash_restarts_after_an_on_disk_rewrite() {
+        let (fixture, mut writer) = ImageFixture::new();
+        let first = vec![0x5a; 128 * 1024];
+        writer.write_all(&first).unwrap();
+        drop(writer);
+
+        let mut hash = ImageHash::default();
+        let mut checks = 0;
+        assert!(matches!(
+            read_image_hash_for_test(&fixture.lock(), &mut hash, || {
+                checks += 1;
+                checks <= 3
+            }),
+            Err(IdentityError::ImageHashDeadline)
+        ));
+        assert_eq!(hash.offset(), 64 * 1024);
+
+        // Opening a writer between slices must work. Change the already-read
+        // prefix as well as the size so a mixed digest cannot match the new file.
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.0)
+            .unwrap();
+        writer.seek(SeekFrom::Start(512)).unwrap();
+        writer.write_all(&vec![0x65; first.len() + 1]).unwrap();
+        drop(writer);
+
+        let expected: [u8; 32] = Sha256::digest(std::fs::read(&fixture.0).unwrap()).into();
+        assert_eq!(
+            read_image_hash_for_test(&fixture.lock(), &mut hash, || true).unwrap(),
+            expected
+        );
     }
 
     #[test]
