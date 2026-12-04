@@ -724,6 +724,16 @@ mod tests {
         let display = std::env::var("DISPLAY").unwrap();
         let state = std::env::var("CK_GTK_POINTER_STATE").unwrap();
         let events = || std::fs::read_to_string(&state).unwrap();
+        let wait_for_events = |expected: &str| {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let received = events();
+                if received == expected || Instant::now() >= until {
+                    return received;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         assert_eq!(events(), "0 0\n");
         let seat = Arc::new(Seat::open(&display, None).unwrap());
         let x = &seat.connection;
@@ -763,6 +773,15 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
+            // Openbox freezes the pointer on its passive button grab until
+            // it replays the press. Wait for GTK to confirm that handoff
+            // before testing drag or release delivery.
+            let pressed = format!("{expected_count} {}\n", expected_count - 1);
+            assert_eq!(
+                wait_for_events(&pressed),
+                pressed,
+                "GTK 4 {gesture} press delivery"
+            );
             if let Some(end) = end {
                 assert!(buttons_match(&seat, Some(LEFT)).unwrap());
                 seat.post_pointer(
@@ -833,11 +852,7 @@ mod tests {
                 ("dispatch_outcome_unknown", reason)
             };
             let expected_events = format!("{expected_count} {expected_count}\n");
-            let until = Instant::now() + Duration::from_secs(2);
-            while events() != expected_events && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let received = events();
+            let received = wait_for_events(&expected_events);
             let core_routes = deliveries.map(|deliveries| {
                 deliveries
                     .iter()
