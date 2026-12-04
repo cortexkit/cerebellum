@@ -44,11 +44,13 @@ fn press_index(actions: &[String]) -> Option<i32> {
 pub struct KeyboardFocus {
     open: Open,
     grant: ProcessGrant,
+    qt: bool,
 }
 
 pub struct ClassifiedFocus<'a> {
     open: &'a Open,
-    focus: tree::FocusSelection,
+    object: Object,
+    qt_anchor_sequence: Option<u64>,
     role: (u32, String),
     window_ancestor: Option<Object>,
 }
@@ -72,16 +74,12 @@ impl ClassifiedFocus<'_> {
         desk_step!(
             "keyboard",
             "pre-grab app GetState round trip",
-            atspi::bounded(deadline, self.open.live.bus.state(&self.focus.object))
+            atspi::bounded(deadline, self.open.live.bus.state(&self.object))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         (Instant::now() < deadline)
             .then_some(())
             .ok_or(FOCUS_UNREADABLE)
-    }
-
-    pub(super) fn has_focus_proxy(&self) -> bool {
-        self.focus.proxy.is_some()
     }
 
     pub(super) fn verify_under_grab(&self, deadline: Instant) -> Result<(), &'static str> {
@@ -93,7 +91,7 @@ impl ClassifiedFocus<'_> {
             atspi::bounded(deadline, async {
                 Ok(tree::verify_keyboard_focus(
                     self.open,
-                    &self.focus,
+                    &self.object,
                     &self.role,
                     self.window_ancestor.as_ref(),
                 )
@@ -117,7 +115,7 @@ impl ClassifiedFocus<'_> {
             atspi::bounded(deadline, async {
                 Ok(tree::focus_extents(
                     &self.open.live.bus,
-                    &self.focus.object,
+                    &self.object,
                     self.window_ancestor.as_ref(),
                 )
                 .await)
@@ -136,7 +134,7 @@ impl ClassifiedFocus<'_> {
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
             atspi::bounded(deadline, async {
-                Ok(history.read(&self.focus.object, reply_deadline).await)
+                Ok(history.read(&self.object, reply_deadline).await)
             })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
@@ -144,14 +142,31 @@ impl ClassifiedFocus<'_> {
             Err(atspi::Error::Timeout) => return Err(FocusProofError::AppBusy),
             result => result.map_err(|_| FOCUS_UNREADABLE)?,
         };
-        if reading.event_seen {
+        let changed = if let Some(anchor) = self.qt_anchor_sequence {
+            history.last_focus_change() != anchor
+                || self.window_ancestor.as_ref().is_some_and(|window| {
+                    history
+                        .last_window_activation(window)
+                        .is_some_and(|activation| activation >= anchor)
+                })
+        } else {
+            reading.event_seen
+        };
+        if changed {
             Err(input::FOCUS.into())
-        } else if reading.role == tree::PASSWORD_ROLE {
+        } else if reading.role == tree::PASSWORD_ROLE
+            || matches!(
+                reading.role_name.as_deref(),
+                Some("password text" | "AXSecureTextField")
+            )
+        {
             Err("secure_field_focused".into())
         } else if Instant::now() >= deadline
             || reading.role != self.role.0
             || !tree::focused_and_live(&reading.state)
-            || (self.has_focus_proxy() && !tree::has_editable_state(&reading.state))
+            || (self.qt_anchor_sequence.is_some()
+                && (!tree::has_editable_state(&reading.state)
+                    || reading.role_name.as_deref() != Some(self.role.1.as_str())))
         {
             Err(FOCUS_UNREADABLE.into())
         } else {
@@ -161,6 +176,10 @@ impl ClassifiedFocus<'_> {
 }
 
 impl KeyboardFocus {
+    pub fn requires_focus_anchor(&self) -> bool {
+        self.qt
+    }
+
     /// Subscribe only if the selected bus has the daemon already checked for this focus.
     pub fn subscribe(
         &self,
@@ -172,7 +191,7 @@ impl KeyboardFocus {
         }
         atspi::bounded(
             deadline,
-            atspi::FocusHistory::subscribe(selected, &self.open.root),
+            atspi::FocusHistory::subscribe(selected, &self.open.root, self.qt),
         )
         .ok()
     }
@@ -183,6 +202,7 @@ impl KeyboardFocus {
         target: &input::bracket::Target<'_>,
         cutoff: Option<Instant>,
         read_before: bool,
+        history: Option<&atspi::FocusHistory>,
     ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
         // The bracket records X focus events before these samples. Passing
         // both samples is not enough: posting revalidates the object path
@@ -199,7 +219,7 @@ impl KeyboardFocus {
             target.check()?;
             target.require_active()?;
         }
-        let focus = self.read_accessibility(cutoff, read_before);
+        let focus = self.read_accessibility(cutoff, read_before, history);
         if cutoff.is_some_and(|end| Instant::now() >= end) {
             // An expired X request can break the connection needed to restore
             // the prior window. The caller refuses the press at its cutoff.
@@ -225,17 +245,34 @@ impl KeyboardFocus {
         &self,
         cutoff: Option<Instant>,
         read_before: bool,
+        history: Option<&atspi::FocusHistory>,
     ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
         let open = &self.open;
-        let focus = desk_step!(
+        let qt_anchor = if self.qt {
+            let history = history.ok_or(FOCUS_UNREADABLE)?;
+            let anchor = history.latest_focus_gain();
+            #[cfg(feature = "desk-probe")]
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "Qt focus anchor",
+                format_args!(
+                    "focus_gain={:?}; last_focus_change={}",
+                    anchor.map(|(_, n)| n),
+                    history.last_focus_change()
+                ),
+            );
+            Some(anchor.ok_or(FOCUS_UNREADABLE)?)
+        } else {
+            None
+        };
+        let object = desk_step!(
             "keyboard",
             "select AT-SPI focus",
-            tree::focused_before_grab(open, deadline)
+            tree::focused_before_grab(open, deadline, qt_anchor.map(|(object, _)| object))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
-        let object = focus.object.clone();
         #[cfg(feature = "desk-probe")]
         let _classify = cerebellum_linux::desk_trace::phase(
             "keyboard",
@@ -245,11 +282,31 @@ impl KeyboardFocus {
             "keyboard",
             "classify AT-SPI field and ancestry",
             atspi::bounded(deadline, async {
-                Ok(tree::keyboard_floor(open, &focus).await)
+                Ok(tree::keyboard_floor(open, &object).await)
             })
             .map_err(|_| FOCUS_UNREADABLE)
             .flatten()
         )?;
+        if let (Some((_, anchor)), Some(history)) = (qt_anchor, history) {
+            let window = floor.window_ancestor.as_ref().ok_or(FOCUS_UNREADABLE)?;
+            let activation = history.last_window_activation(window);
+            #[cfg(feature = "desk-probe")]
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "Qt window activation",
+                format_args!(
+                    "activation={activation:?}; focus_gain={anchor}; fronted={}",
+                    cutoff.is_some()
+                ),
+            );
+            // Fronting requires a confirmed activation for the same toplevel
+            // as the recipient, not merely a fresh event from a window sibling.
+            if activation.is_some_and(|activation| activation >= anchor)
+                || (cutoff.is_some() && activation.is_none())
+            {
+                return Err(FOCUS_UNREADABLE);
+            }
+        }
         let before = read_before
             .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
             .flatten();
@@ -266,7 +323,8 @@ impl KeyboardFocus {
         Ok((
             ClassifiedFocus {
                 open,
-                focus,
+                object: object.clone(),
+                qt_anchor_sequence: qt_anchor.map(|(_, sequence)| sequence),
                 role: floor.role,
                 window_ancestor: floor.window_ancestor,
             },
@@ -290,9 +348,15 @@ impl Source {
     ) -> Result<KeyboardFocus, &'static str> {
         let binding = Binding::decode(&grant.process_generation_evidence)?;
         let open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
+        let qt = atspi::bounded(
+            Instant::now() + QUERY_LIMIT,
+            open.live.bus.toolkit_name(&open.root),
+        )
+        .is_ok_and(|name| name == "Qt");
         Ok(KeyboardFocus {
             open,
             grant: grant.clone(),
+            qt,
         })
     }
 

@@ -10,6 +10,8 @@
 //! Pass `--repeat N` to measure background typing of 20 characters in Zenity
 //! (GTK 3), GNOME Text Editor (GTK 4), Kate and KWrite (Qt) rather than the numbered rows.
 //! Install the `kwrite` package on Plasma to include KWrite in the sweep.
+//! Install the `dolphin` package for the Qt file-list refusal. Close any existing
+//! Dolphin windows first so the scratch launch cannot reuse their process.
 
 #[cfg(not(all(target_os = "linux", feature = "desk-probe")))]
 fn main() {
@@ -1226,6 +1228,57 @@ mod linux {
         (Some(median), samples.last().copied())
     }
 
+    async fn require_dolphin_file_focus(
+        desktop: &session::DesktopSession,
+        target: &OwnedWindow,
+        filename: &str,
+    ) -> Result<()> {
+        let a11y = desktop
+            .accessibility
+            .as_ref()
+            .ok_or("AT-SPI is unavailable")?;
+        let bus = observed(Bus::connect(a11y).await)?;
+        let deadline = Instant::now() + TIMEOUT;
+        let scan = async {
+            let mut queue = Vec::new();
+            for root in observed(bus.applications().await)? {
+                if bus
+                    .pid(&root)
+                    .await
+                    .is_ok_and(|pid| pid == target.generation.pid)
+                {
+                    if observed(bus.toolkit_name(&root).await)? != "Qt" {
+                        return Err("Dolphin did not report the Qt toolkit".into());
+                    }
+                    queue.push(root);
+                }
+            }
+            for _ in 0..256 {
+                let Some(node) = queue.pop() else { break };
+                if bus.name(&node).await.is_ok_and(|name| name == filename) {
+                    let bits = observed(bus.state(&node).await)?;
+                    // Confirm the scratch file selected by --select is the list's
+                    // current item, not an editable filename or location field.
+                    let flags = (1 << 12) | (1 << 23); // FOCUSED and SELECTED
+                    if bits
+                        .first()
+                        .is_some_and(|bits| bits & (flags | (1 << 7)) == flags)
+                    {
+                        return Ok(());
+                    }
+                }
+                queue.extend(
+                    observed(bus.children(&node).await)?
+                        .into_iter()
+                        .flatten()
+                        .filter(|child| child.peer == node.peer),
+                );
+            }
+            Err("the scratch file is not selected and focused in Dolphin's file list".into())
+        };
+        tokio::time::timeout_at(deadline.into(), scan).await?
+    }
+
     async fn repeat_keyboard(
         run: &mut Run,
         desktop: &session::DesktopSession,
@@ -1265,6 +1318,12 @@ mod linux {
                 Some(&[][..]),
                 QT_EDITOR_STARTUP_TIMEOUT,
             ),
+            (
+                "Qt (dolphin)",
+                "/usr/bin/dolphin",
+                Some(&["--new-window", "--select"][..]),
+                QT_EDITOR_STARTUP_TIMEOUT,
+            ),
         ] {
             let mut sweep = REPEAT_LENGTHS.map(|length| (length, RepeatStats::default()));
             let result = async {
@@ -1272,8 +1331,15 @@ mod linux {
                 let program = Path::new(executable).file_name().and_then(|name| name.to_str()).ok_or("invalid scratch program")?;
                 let title = format!("scratch-{program}-{title}");
                 let mut command = process::Command::new(executable);
+                let list_file = (program == "dolphin").then(|| format!("{title}.txt"));
                 if let Some(args) = file_args {
-                    let document = run.scratch.join(format!("{title}.txt"));
+                    let document = if let Some(filename) = &list_file {
+                        let directory = run.scratch.join(&title);
+                        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+                        directory.join(filename)
+                    } else {
+                        run.scratch.join(format!("{title}.txt"))
+                    };
                     fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&document)?;
                     command.args(args).arg(document);
                 } else {
@@ -1285,7 +1351,7 @@ mod linux {
                     // the child we launched unable to prove window ownership.
                     command.arg("--block");
                 }
-                if matches!(program, "kate" | "kwrite") {
+                if matches!(program, "kate" | "kwrite" | "dolphin") {
                     // This sweep proves window ownership on X11. Do not let an
                     // inherited Qt setting put the scratch window on Wayland.
                     command.env("QT_QPA_PLATFORM", "xcb");
@@ -1307,6 +1373,10 @@ mod linux {
                 // tree before choosing the previous window for the sweep. The
                 // warm-up read is not the baseline for typing.
                 wait_for_repeat_target_read(run, &probe, &app.subject, toolkit, &x, &target, startup_timeout).await?;
+                if let Some(filename) = &list_file {
+                    target.activate(&x).await?;
+                    require_dolphin_file_focus(desktop, &target, filename).await?;
+                }
                 let previous_title = format!("Cerebellum previous {}", target.generation.pid);
                 let previous = OwnedWindow::start(
                     &x,
@@ -1314,6 +1384,26 @@ mod linux {
                     previous_title,
                     TIMEOUT,
                 ).await?;
+                if list_file.is_some() {
+                    previous.activate(&x).await?;
+                    idle().await;
+                    refresh_target_read(run, &probe, &app.subject, toolkit).await?;
+                    run.trace_details()?;
+                    target.check(&x).await?;
+                    if previous.check_and_read(&x, Instant::now() + TIMEOUT, x11::Connection::active_window).await? != Some(previous.xid) {
+                        return Err("Dolphin's owned previous window is not active".into());
+                    }
+                    let reply = probe.call("computer.type", json!({"target":&app.subject,"text":"a"})).await;
+                    let posts = run.typing_trace()?.posts(&reply);
+                    let reason = reply["reason"].as_str().unwrap_or("no_reason");
+                    let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
+                    run.detail(format_args!("{toolkit} file list: reason={reason} posts={posts:?} restore={restore}"))?;
+                    if mismatch.load(Ordering::Acquire)
+                        || reason != "focus_unreadable" || posts != Some(0) || restore != "restored" {
+                        return Err("Dolphin file-list check did not refuse typing and restore the owned window".into());
+                    }
+                    return Ok(());
+                }
                 for attempt in 1..=count {
                     for (length, stats) in &mut sweep {
                         let phase = format!("{toolkit} attempt {attempt}, {length} characters");
@@ -1374,6 +1464,9 @@ mod linux {
             if let Err(error) = result {
                 run.detail(format_args!("{toolkit} repeat stopped: {error}"))?;
                 run.failures += 1;
+            }
+            if executable == "/usr/bin/dolphin" {
+                continue;
             }
             for (length, mut stats) in sweep {
                 let (grab_median, grab_max) = median_and_max(&mut stats.grabs);

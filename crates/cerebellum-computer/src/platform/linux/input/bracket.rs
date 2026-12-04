@@ -6,6 +6,7 @@
 //! Under the grab we recheck the classified AT-SPI object and X geometry before
 //! posting the key. The remaining limitation is that
 //! a re-layout inside an unchanged window between the pre-grab extents and the post isn't caught; focus history plus the under-grab state/role bound which widget receives the keys.
+//! Qt applications must announce real focus changes; a focus change Qt does not announce between the anchoring event and the post is bounded only by the X-side window checks.
 //! A server grab does not stop app-side widget changes caused by events that
 //! the app queued before the grab. Matching ups are best-effort on the retained
 //! wire, not bound to the recipient of the down.
@@ -165,14 +166,19 @@ fn require_held(keys: &[u8], code: u8) -> Result<(), &'static str> {
     keys.contains(&code).then_some(()).ok_or(keyboard::MAP)
 }
 
-type KeyboardFloor<'a> =
-    dyn Fn(&Target<'_>, Option<Instant>) -> Result<ClassifiedFocus<'a>, &'static str> + 'a;
+type KeyboardFloor<'a> = dyn Fn(
+        &Target<'_>,
+        Option<Instant>,
+        Option<&FocusHistory>,
+    ) -> Result<ClassifiedFocus<'a>, &'static str>
+    + 'a;
 
 pub struct Typing<'a> {
     pub plan: &'a keyboard::Plan,
     pub interval: Duration,
     pub floor: &'a KeyboardFloor<'a>,
     pub subscribe: &'a dyn Fn(Instant) -> Option<FocusHistory>,
+    pub requires_focus_anchor: bool,
 }
 
 pub fn type_active(
@@ -234,15 +240,23 @@ fn run_posts(
             check()?;
             let history = target.seat.watch_keyboard_focus(target.window.id)?;
             let classification_began = Instant::now();
+            if typing.requires_focus_anchor && events.is_none() && cutoff.is_none() {
+                events = (typing.subscribe)(classification_began + SUBSCRIBE_LIMIT);
+            }
             if let Some(events) = &mut events {
-                // Registration is confirmed before classification. Discard
-                // focus events from bringing the target window forward before
-                // the walk, so a change during or after classification is
-                // still visible to the ordered history check before each down.
-                let fence = classification_began + SUBSCRIBE_LIMIT;
+                let fence = Instant::now() + SUBSCRIBE_LIMIT;
                 cerebellum_linux::atspi::bounded(
                     deadline.map_or(fence, |limit| fence.min(limit)),
-                    events.begin_classification(),
+                    async {
+                        if typing.requires_focus_anchor {
+                            // Qt uses the latest event as the recipient anchor.
+                            events.fence().await
+                        } else {
+                            // Discard fronting events before taking the snapshot
+                            // used by toolkits that report exactly one focused object.
+                            events.begin_classification().await
+                        }
+                    },
                 )
                 .map_err(|_| focus::UNREADABLE)?;
             }
@@ -251,7 +265,7 @@ fn run_posts(
                 "keyboard",
                 "AT-SPI focus with both X input-focus checks",
             );
-            let classified = (typing.floor)(target, deadline);
+            let classified = (typing.floor)(target, deadline, events.as_ref());
             // Report the cutoff or a focus change before an incomplete read.
             check()?;
             target.seat.require_unchanged_focus(history)?;
@@ -382,15 +396,6 @@ fn run_posts(
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
                             if let Some(events) = &mut events {
-                                // The ordered field read alone cannot prove that
-                                // the Qt proxy is still focused and no third
-                                // object silently gained focus. Fence the whole
-                                // snapshot with the ordered history check below.
-                                if classified.has_focus_proxy() {
-                                    let verified = classified.verify_under_grab(grab_deadline);
-                                    check()?;
-                                    verified?;
-                                }
                                 // Fence again before each down in a chord. Ups only
                                 // release already-held keys on the retained wire.
                                 // Only the first down can retry without replaying
@@ -616,7 +621,15 @@ pub fn run(
             if units == 0 {
                 return Ok(());
             }
-            let events = (typing.subscribe)(Instant::now() + SUBSCRIBE_LIMIT);
+            let mut events = (typing.subscribe)(Instant::now() + SUBSCRIBE_LIMIT);
+            if typing.requires_focus_anchor {
+                let history = events.as_mut().ok_or(focus::UNREADABLE)?;
+                cerebellum_linux::atspi::bounded(
+                    Instant::now() + SUBSCRIBE_LIMIT,
+                    history.begin_fronting(),
+                )
+                .map_err(|_| focus::UNREADABLE)?;
+            }
             let capacity = target
                 .seat
                 .typing_costs

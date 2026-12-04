@@ -12,6 +12,7 @@ use super::*;
 const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 const REGISTRY_PATH: &str = "/org/a11y/atspi/registry";
 const FOCUS_EVENT: &str = "object:state-changed:focused";
+const ACTIVATE_EVENT: &str = "window:activate";
 const MAX_MESSAGES_PER_REPLY: usize = 64;
 
 pub struct FocusHistory {
@@ -20,19 +21,29 @@ pub struct FocusHistory {
     connection: Connection,
     stream: MessageStream,
     focus_rule: OwnedMatchRule,
+    activation_rule: Option<OwnedMatchRule>,
     registry_rule: OwnedMatchRule,
     root: Object,
     events: bool,
+    sequence: u64,
+    last_focus_change: u64,
+    latest_focus_gain: Option<(Object, u64)>,
+    activations: HashMap<String, u64>,
 }
 
 pub struct FocusReading {
     pub event_seen: bool,
     pub state: Vec<u32>,
     pub role: u32,
+    pub role_name: Option<String>,
 }
 
 impl FocusHistory {
-    pub async fn subscribe(selected: &AccessibilityBus, root: &Object) -> Result<Self, Error> {
+    pub async fn subscribe(
+        selected: &AccessibilityBus,
+        root: &Object,
+        watch_activation: bool,
+    ) -> Result<Self, Error> {
         if !root.is_unique() {
             return Err(Error::Unreadable);
         }
@@ -46,6 +57,18 @@ impl FocusHistory {
                 .add_arg("focused")
                 .build()?,
         );
+        let activation_rule = if watch_activation {
+            Some(OwnedMatchRule::from(
+                MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .sender(root.peer.as_str())
+                    .interface("org.a11y.atspi.Event.Window")
+                    .member("Activate")
+                    .build()?,
+            ))
+        } else {
+            None
+        };
         let registry_rule = OwnedMatchRule::from(
             MatchRule::builder()
                 .msg_type(Type::Signal)
@@ -59,15 +82,25 @@ impl FocusHistory {
             stream: MessageStream::from(&connection),
             connection,
             focus_rule,
+            activation_rule,
             registry_rule,
             root: root.clone(),
             events: false,
+            sequence: 0,
+            last_focus_change: 0,
+            latest_focus_gain: None,
+            activations: HashMap::new(),
         };
         // Subscribe the receive queue before installing either bus match.
-        for rule in [
+        let rules = [
             history.registry_rule.to_string(),
             history.focus_rule.to_string(),
-        ] {
+        ];
+        let activation_rule = history
+            .activation_rule
+            .as_ref()
+            .map(|rule| rule.to_string());
+        for rule in rules.into_iter().chain(activation_rule) {
             history
                 .call::<_, ()>(DBUS, DAEMON_PATH, DBUS, "AddMatch", &(rule,), None)
                 .await?;
@@ -81,25 +114,65 @@ impl FocusHistory {
         // The registry appends the listener and sends EventListenerRegistered
         // before replying. GetRegisteredEvents is not a readback for targeted
         // registrations: the registry only lists those to the target app.
-        history
-            .call::<_, ()>(
-                &owner,
-                REGISTRY_PATH,
-                REGISTRY,
-                "RegisterEvent",
-                &(FOCUS_EVENT, Vec::<String>::new(), root.peer.as_str()),
-                None,
-            )
-            .await?;
+        for event in [FOCUS_EVENT]
+            .into_iter()
+            .chain(watch_activation.then_some(ACTIVATE_EVENT))
+        {
+            history
+                .call::<_, ()>(
+                    &owner,
+                    REGISTRY_PATH,
+                    REGISTRY,
+                    "RegisterEvent",
+                    &(event, Vec::<String>::new(), root.peer.as_str()),
+                    None,
+                )
+                .await?;
+        }
+        // Other listeners can cause the app to emit signals before our
+        // registration is confirmed. Those signals cannot supply an anchor.
+        history.clear_anchors();
         Ok(history)
     }
 
-    /// Discard events ordered before the app's reply, before classifying it.
-    pub async fn begin_classification(&mut self) -> Result<(), Error> {
+    /// Drain events ordered before a reply from the target app.
+    pub async fn fence(&mut self) -> Result<(), Error> {
         let root = self.root.clone();
         let _: Vec<u32> = self.object(&root, "GetState", None).await?;
+        Ok(())
+    }
+
+    /// Discard events ordered before the app's reply.
+    pub async fn begin_classification(&mut self) -> Result<(), Error> {
+        self.fence().await?;
         self.events = false;
         Ok(())
+    }
+
+    /// Record the start of a new front attempt after draining the old events.
+    pub async fn begin_fronting(&mut self) -> Result<(), Error> {
+        self.fence().await?;
+        self.clear_anchors();
+        Ok(())
+    }
+
+    fn clear_anchors(&mut self) {
+        self.latest_focus_gain = None;
+        self.activations.clear();
+    }
+
+    pub fn latest_focus_gain(&self) -> Option<(&Object, u64)> {
+        self.latest_focus_gain
+            .as_ref()
+            .map(|(object, sequence)| (object, *sequence))
+    }
+
+    pub fn last_focus_change(&self) -> u64 {
+        self.last_focus_change
+    }
+
+    pub fn last_window_activation(&self, window: &Object) -> Option<u64> {
+        self.activations.get(&window.path).copied()
     }
 
     /// Read on the ordered queue. A reply deadline abandons only the wait,
@@ -122,10 +195,16 @@ impl FocusHistory {
             "under-grab Accessible.GetRole (ordered focus history)",
             self.object(field, "GetRole", reply_deadline).await
         )?;
+        let role_name = if self.activation_rule.is_some() {
+            Some(self.object(field, "GetRoleName", reply_deadline).await?)
+        } else {
+            None
+        };
         Ok(FocusReading {
             event_seen: self.events,
             state,
             role,
+            role_name,
         })
     }
 
@@ -191,8 +270,8 @@ impl FocusHistory {
                 // A new registry has not inherited this connection's listener.
                 return Err(Error::Unreadable);
             }
-            if self.focus_rule.matches(&message)? {
-                self.events = true;
+            if sender == Some(self.root.peer.as_str()) {
+                self.observe_signal(&message)?;
             }
             // An abandoned request may still reply on this queue. Only the
             // current serial and its original destination can answer it.
@@ -209,6 +288,48 @@ impl FocusHistory {
         }
         Err(Error::Unreadable)
     }
+
+    fn observe_signal(&mut self, message: &Message) -> Result<(), Error> {
+        if self.focus_rule.matches(message)? {
+            self.events = true;
+            if self.activation_rule.is_some() {
+                let path = signal_path(message)?;
+                self.sequence += 1;
+                self.last_focus_change = self.sequence;
+                if focus_detail(message)? == 1 {
+                    self.latest_focus_gain = Some((
+                        Object {
+                            peer: self.root.peer.clone(),
+                            path,
+                        },
+                        self.sequence,
+                    ));
+                }
+            }
+        } else if let Some(rule) = &self.activation_rule {
+            if rule.matches(message)? {
+                self.sequence += 1;
+                self.activations
+                    .insert(signal_path(message)?, self.sequence);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn signal_path(message: &Message) -> Result<String, Error> {
+    message
+        .header()
+        .path()
+        .map(ToString::to_string)
+        .ok_or(Error::Unreadable)
+}
+
+fn focus_detail(message: &Message) -> Result<i32, Error> {
+    // The details follow the event kind in both the Qt and modern AT-SPI
+    // signal layouts, which differ in the body fields after the details.
+    let (_kind, detail): (String, i32) = message.body().deserialize_ignore_signature()?;
+    Ok(detail)
 }
 
 impl From<zbus::Error> for Error {
@@ -234,6 +355,7 @@ mod tests {
             focus_rule: OwnedMatchRule::from(
                 MatchRule::builder().member("StateChanged").build().unwrap(),
             ),
+            activation_rule: None,
             registry_rule: OwnedMatchRule::from(
                 MatchRule::builder()
                     .member("NameOwnerChanged")
@@ -242,6 +364,10 @@ mod tests {
             ),
             root: field.clone(),
             events: false,
+            sequence: 0,
+            last_focus_change: 0,
+            latest_focus_gain: None,
+            activations: HashMap::new(),
         };
         let (timed_out, abandoned) = tokio::join!(
             history.read(
@@ -293,6 +419,45 @@ mod tests {
 
     #[cfg(feature = "atspi-test-support")]
     #[tokio::test]
+    async fn qt_focus_history_ignores_foreign_focus_gains() {
+        use fixture::KeyboardEvent::{
+            EditorFocused, EditorUnfocused, TreeFocused, WindowActivated,
+        };
+
+        let bus = fixture::TestAtspiBus::start().await;
+        bus.enable_keyboard_focus_events();
+        let app = bus.app("Focused app").await;
+        let foreign = bus.app("Other app").await;
+        let root = Object {
+            peer: app.peer().into(),
+            path: ROOT.into(),
+        };
+        let mut history = FocusHistory::subscribe(&bus.selected, &root, true)
+            .await
+            .unwrap();
+
+        foreign.emit_keyboard_event(EditorFocused).await;
+        history.fence().await.unwrap();
+        assert!(history.latest_focus_gain().is_none());
+
+        app.emit_keyboard_event(EditorUnfocused).await;
+        history.fence().await.unwrap();
+        assert!(history.latest_focus_gain().is_none());
+        assert_eq!(history.last_focus_change(), 1);
+
+        app.emit_keyboard_event(WindowActivated).await;
+        app.emit_keyboard_event(EditorFocused).await;
+        foreign.emit_keyboard_event(TreeFocused).await;
+        history.fence().await.unwrap();
+        let (field, sequence) = history.latest_focus_gain().unwrap();
+        assert_eq!(field.peer, root.peer);
+        assert_eq!(field.path, "/fixture/entry");
+        assert_eq!(sequence, 3);
+        assert_eq!(history.last_focus_change(), sequence);
+    }
+
+    #[cfg(feature = "atspi-test-support")]
+    #[tokio::test]
     async fn a_disconnected_focus_history_cannot_report_unchanged_focus() {
         let bus = fixture::TestAtspiBus::start().await;
         bus.enable_keyboard_focus_events();
@@ -305,7 +470,9 @@ mod tests {
             peer: root.peer.clone(),
             path: "/fixture/entry".into(),
         };
-        let mut history = FocusHistory::subscribe(&bus.selected, &root).await.unwrap();
+        let mut history = FocusHistory::subscribe(&bus.selected, &root, false)
+            .await
+            .unwrap();
         history.begin_classification().await.unwrap();
         assert!(!history.read(&field, None).await.unwrap().event_seen);
         history.connection.clone().close().await.unwrap();

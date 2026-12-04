@@ -2142,12 +2142,13 @@ impl LinuxDriver {
         focus: &'a semantic::KeyboardFocus,
         target: &bracket::Target<'_>,
         deadline: Option<std::time::Instant>,
+        history: Option<&atspi::FocusHistory>,
     ) -> Result<semantic::ClassifiedFocus<'a>, &'static str> {
         let read_before = KEYBOARD_READBACK.with_borrow(|slot| {
             slot.as_ref()
                 .is_some_and(|readback| readback.focus.is_none())
         });
-        let (classified, handle, before) = focus.read(target, deadline, read_before)?;
+        let (classified, handle, before) = focus.read(target, deadline, read_before, history)?;
         if read_before {
             KEYBOARD_READBACK.with_borrow_mut(|slot| {
                 if let Some(readback) = slot {
@@ -2250,13 +2251,14 @@ impl LinuxDriver {
         let epoch = self
             .keyboard_epoch_check(seat.clone(), session_epoch, runtime)
             .map_err(input_preflight)?;
-        let floor = |target: &bracket::Target<'_>, deadline| {
-            #[cfg(test)]
-            if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
-                checkpoint(request.target.pid, KeyboardCheckpoint::BeforeKey);
-            }
-            Self::keyboard_floor(&focused, target, deadline)
-        };
+        let floor =
+            |target: &bracket::Target<'_>, deadline, history: Option<&atspi::FocusHistory>| {
+                #[cfg(test)]
+                if let Some(checkpoint) = &self.session.keyboard_checkpoint_for_test {
+                    checkpoint(request.target.pid, KeyboardCheckpoint::BeforeKey);
+                }
+                Self::keyboard_floor(&focused, target, deadline, history)
+            };
         let shortcuts = keyboard::read_shortcuts(&environment, self.session.identity.as_deref());
         let plan =
             keyboard::Plan::preflight(&seat, &request.action, &shortcuts).map_err(|error| {
@@ -2291,6 +2293,7 @@ impl LinuxDriver {
             interval: character_interval,
             floor: &floor,
             subscribe: &|deadline| focused.subscribe(selected_bus.as_ref()?, deadline),
+            requires_focus_anchor: focused.requires_focus_anchor(),
         };
         if let (Some(bound), Some(hooks)) = (max_front_ms, hooks.as_mut()) {
             Ok(KeyboardDispatch::Fronted(bracket::run(

@@ -56,11 +56,15 @@ struct EventRegistry(Arc<FocusEvents>);
 #[zbus::interface(name = "org.a11y.atspi.Registry")]
 impl EventRegistry {
     fn register_event(&self, event: &str, properties: Vec<&str>, app: &str) -> fdo::Result<()> {
-        self.0.attempts.fetch_add(1, Ordering::SeqCst);
+        if event == "object:state-changed:focused" {
+            self.0.attempts.fetch_add(1, Ordering::SeqCst);
+        }
         if !self.0.enabled.load(Ordering::SeqCst) {
             return Err(fdo::Error::Failed("fixture listener not confirmed".into()));
         }
-        if event != "object:state-changed:focused" || !properties.is_empty() || !is_unique_name(app)
+        if !matches!(event, "object:state-changed:focused" | "window:activate")
+            || !properties.is_empty()
+            || !is_unique_name(app)
         {
             return Err(fdo::Error::InvalidArgs(
                 "expected a targeted focus listener".into(),
@@ -215,7 +219,7 @@ async fn connect_with_collection(
         ),
         Node::new(SECOND_WINDOW, ROOT, "Second editor", 23, "frame", &[]),
         Node::new(
-            PROXY_VIEW,
+            EDITOR_VIEW,
             WINDOW,
             "Editor view",
             39,
@@ -230,7 +234,13 @@ async fn connect_with_collection(
         Node::new(UNREADABLE, WINDOW, "Unknown field", 79, "entry", &[]),
         Node::new(UNREADABLE_ROLE, WINDOW, "Unknown role", 79, "entry", &[]),
         Node::new(LABEL, WINDOW, "Awaiting", 29, "label", &[]),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        KATE_CHROME
+            .into_iter()
+            .map(|(path, role, name)| Node::new(path, WINDOW, name, role, name, &[])),
+    ) {
         let path = node.path;
         let object = Accessible {
             node,
@@ -264,7 +274,7 @@ async fn connect_with_collection(
 const WINDOW: &str = "/fixture/window";
 const SECOND_WINDOW: &str = "/fixture/second_window";
 const ENTRY: &str = "/fixture/entry";
-const PROXY_VIEW: &str = "/fixture/proxy_view";
+const EDITOR_VIEW: &str = "/fixture/editor_view";
 const BUTTON: &str = "/fixture/button";
 const PASSWORD: &str = "/fixture/password";
 const PAYMENT: &str = "/fixture/payment";
@@ -272,6 +282,22 @@ const PAYMENT_CHILD: &str = "/fixture/card_child";
 const UNREADABLE: &str = "/fixture/unreadable";
 const UNREADABLE_ROLE: &str = "/fixture/unreadable_role";
 const LABEL: &str = "/fixture/label";
+const TREE_ITEM: &str = "/fixture/tree_item";
+
+const KATE_CHROME: [(&str, u32, &str); 12] = [
+    ("/fixture/file_menu", 34, "menu"),
+    ("/fixture/edit_menu", 34, "menu"),
+    ("/fixture/view_menu", 34, "menu"),
+    ("/fixture/tab_1", 37, "page tab"),
+    ("/fixture/tab_2", 37, "page tab"),
+    ("/fixture/tab_3", 37, "page tab"),
+    (TREE_ITEM, 91, "tree item"),
+    ("/fixture/tree_item_2", 91, "tree item"),
+    ("/fixture/tree_item_3", 91, "tree item"),
+    ("/fixture/filler_1", 20, "filler"),
+    ("/fixture/filler_2", 20, "filler"),
+    ("/fixture/filler_3", 20, "filler"),
+];
 
 fn path(path: &str) -> OwnedObjectPath {
     OwnedObjectPath::try_from(path).unwrap()
@@ -283,27 +309,60 @@ pub enum KeyboardFocus {
     Entry,
     Both,
     Password,
-    ProxyPair,
-    ProxySiblings,
-    ProxyTriple,
+    EditorAndContainer,
+    Kate,
+    KateWithEditableSibling,
+    KateWithPasswordSibling,
     Unreadable,
     Slow,
 }
 
 type FocusReading = Box<dyn Fn() -> KeyboardFocus + Send + Sync>;
 
-pub struct KeyboardProxyView {
+pub struct KeyboardEditorView {
     pub toolkit: &'static str,
-    pub ancestor: ProxyAncestor,
-    pub editor_editable: bool,
+    pub container: EditorContainer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ProxyAncestor {
+pub enum EditorContainer {
     Panel,
-    Editable,
     Password,
     Payment,
+}
+
+#[derive(Clone, Copy)]
+pub enum KeyboardEvent {
+    EditorFocused,
+    EditorUnfocused,
+    TreeFocused,
+    WindowActivated,
+}
+
+impl KeyboardEvent {
+    async fn emit(self, connection: &Connection) -> Result<(), zbus::Error> {
+        let (object, interface, member, kind, detail) = match self {
+            Self::EditorFocused => (ENTRY, "Object", "StateChanged", "focused", 1_i32),
+            Self::EditorUnfocused => (ENTRY, "Object", "StateChanged", "focused", 0),
+            Self::TreeFocused => (TREE_ITEM, "Object", "StateChanged", "focused", 1),
+            Self::WindowActivated => (WINDOW, "Window", "Activate", "", 0),
+        };
+        connection
+            .emit_signal(
+                None::<&str>,
+                object,
+                format!("org.a11y.atspi.Event.{interface}"),
+                member,
+                &(
+                    kind,
+                    detail,
+                    0_i32,
+                    zbus::Variant::from(0_i32),
+                    (String::new(), path("/org/a11y/atspi/null")),
+                ),
+            )
+            .await
+    }
 }
 
 #[derive(Default)]
@@ -327,7 +386,8 @@ pub struct Effects {
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub keyboard_entry_before_extents_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub keyboard_entry_password_role: AtomicBool,
-    pub keyboard_proxy_view: std::sync::OnceLock<KeyboardProxyView>,
+    pub keyboard_editor_view: std::sync::OnceLock<KeyboardEditorView>,
+    pub keyboard_events_before_classification: Mutex<Vec<KeyboardEvent>>,
     pub keyboard_qt_walk: std::sync::OnceLock<tokio::sync::Notify>,
     pub keyboard_focus_events_on_next_state: AtomicBool,
     pub keyboard_focus_events_sent: AtomicUsize,
@@ -361,7 +421,7 @@ impl Application {
     #[zbus(property)]
     fn toolkit_name(&self) -> &str {
         self.0
-            .keyboard_proxy_view
+            .keyboard_editor_view
             .get()
             .map_or("gtk", |view| view.toolkit)
     }
@@ -406,8 +466,10 @@ impl Collection {
             KeyboardFocus::Entry | KeyboardFocus::Slow => &[ENTRY],
             KeyboardFocus::Password => &[PASSWORD],
             KeyboardFocus::Both => &[ENTRY, PASSWORD],
-            KeyboardFocus::ProxySiblings => &[ENTRY, BUTTON],
-            KeyboardFocus::ProxyPair | KeyboardFocus::ProxyTriple => &[PROXY_VIEW, ENTRY],
+            KeyboardFocus::EditorAndContainer
+            | KeyboardFocus::Kate
+            | KeyboardFocus::KateWithEditableSibling
+            | KeyboardFocus::KateWithPasswordSibling => &[EDITOR_VIEW, ENTRY],
             KeyboardFocus::Unreadable => {
                 return Err(fdo::Error::Failed("fixture focus is unreadable".into()))
             }
@@ -488,6 +550,10 @@ impl TestAtspiApp {
         &self.own
     }
 
+    pub async fn emit_keyboard_event(&self, event: KeyboardEvent) {
+        event.emit(&self.connection).await.unwrap();
+    }
+
     pub async fn close(self) {
         self.registry
             .lock()
@@ -564,9 +630,9 @@ impl Accessible {
         } else if self.node.parent.is_empty() {
             "/org/a11y/atspi/null"
         } else if matches!(self.node.path, ENTRY | BUTTON)
-            && self.effects.keyboard_proxy_view.get().is_some()
+            && self.effects.keyboard_editor_view.get().is_some()
         {
-            PROXY_VIEW
+            EDITOR_VIEW
         } else {
             self.node.parent
         };
@@ -600,9 +666,14 @@ impl Accessible {
         if self.node.path == ROOT && self.effects.ambiguous_pointer_window.load(Ordering::SeqCst) {
             children.push((String::new(), path(WINDOW)));
         }
-        if self.node.path == WINDOW && self.effects.keyboard_proxy_view.get().is_some() {
+        if self.node.path == WINDOW && self.effects.keyboard_editor_view.get().is_some() {
             children.retain(|(_, child)| !matches!(child.as_str(), ENTRY | BUTTON));
-            children.push((String::new(), path(PROXY_VIEW)));
+            children.push((String::new(), path(EDITOR_VIEW)));
+            children.extend(
+                KATE_CHROME
+                    .iter()
+                    .map(|(child, _, _)| (String::new(), path(child))),
+            );
         }
         children
     }
@@ -611,27 +682,29 @@ impl Accessible {
         if self.node.path == UNREADABLE_ROLE && self.effects.unreadable_role.load(Ordering::SeqCst)
         {
             0
-        } else if self.node.path == ENTRY
+        } else if (self.node.path == ENTRY
             && self
                 .effects
                 .keyboard_entry_password_role
-                .load(Ordering::SeqCst)
+                .load(Ordering::SeqCst))
+            || (self.node.path == BUTTON
+                && self.effects.keyboard_editor_view.get().is_some()
+                && self.effects.focus() == KeyboardFocus::KateWithPasswordSibling)
         {
             40
-        } else if self.node.path == PROXY_VIEW {
+        } else if self.node.path == EDITOR_VIEW {
             match self
                 .effects
-                .keyboard_proxy_view
+                .keyboard_editor_view
                 .get()
-                .map(|view| view.ancestor)
+                .map(|view| view.container)
             {
-                Some(ProxyAncestor::Password) => 40,
-                Some(ProxyAncestor::Editable) => 61,
+                Some(EditorContainer::Password) => 40,
                 _ => self.node.role,
             }
         } else if self.node.path == ENTRY
             && (self.effects.keyboard_qt_walk.get().is_some()
-                || self.effects.keyboard_proxy_view.get().is_some())
+                || self.effects.keyboard_editor_view.get().is_some())
         {
             61
         } else {
@@ -641,7 +714,7 @@ impl Accessible {
     fn get_role_name(&self) -> &str {
         if self.node.path == ENTRY
             && (self.effects.keyboard_qt_walk.get().is_some()
-                || self.effects.keyboard_proxy_view.get().is_some())
+                || self.effects.keyboard_editor_view.get().is_some())
         {
             "text"
         } else {
@@ -659,12 +732,12 @@ impl Accessible {
             ENTRY if self.effects.entry_payment.load(Ordering::SeqCst) => {
                 Ok(Attributes::from([("autocomplete".into(), "cc-csc".into())]))
             }
-            PROXY_VIEW
+            EDITOR_VIEW
                 if self
                     .effects
-                    .keyboard_proxy_view
+                    .keyboard_editor_view
                     .get()
-                    .is_some_and(|view| view.ancestor == ProxyAncestor::Payment) =>
+                    .is_some_and(|view| view.container == EditorContainer::Payment) =>
             {
                 Ok(Attributes::from([(
                     "autocomplete".into(),
@@ -685,6 +758,33 @@ impl Accessible {
         &self,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<Vec<u32>> {
+        let registered = self
+            .effects
+            .focus_events
+            .registered_app
+            .lock()
+            .unwrap()
+            .as_deref()
+            == connection.unique_name().map(|name| name.as_str());
+        if self.node.path == ROOT
+            && registered
+            && self.effects.keyboard_editor_view.get().is_some()
+            && self.effects.focus() != KeyboardFocus::None
+        {
+            let events = std::mem::take(
+                &mut *self
+                    .effects
+                    .keyboard_events_before_classification
+                    .lock()
+                    .unwrap(),
+            );
+            for event in events {
+                event
+                    .emit(connection)
+                    .await
+                    .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+            }
+        }
         if self.node.path == LABEL {
             if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
                 read_started.notified().await;
@@ -705,27 +805,14 @@ impl Accessible {
                 .effects
                 .keyboard_focus_events_on_next_state
                 .swap(false, Ordering::SeqCst)
-            && self
-                .effects
-                .focus_events
-                .registered_app
-                .lock()
-                .unwrap()
-                .as_deref()
-                == connection.unique_name().map(|name| name.as_str())
+            && registered
         {
             // The state reply looks unchanged, but focus left and came back.
-            // In the proxy view, only the sibling reports the transient focus.
-            let changes = if self.effects.keyboard_proxy_view.get().is_some() {
-                [(BUTTON, 1), (BUTTON, 0)]
-            } else {
-                [(ENTRY, 0), (ENTRY, 1)]
-            };
-            for (object, enabled) in changes {
+            for enabled in [0_i32, 1] {
                 connection
                     .emit_signal(
                         None::<&str>,
-                        object,
+                        ENTRY,
                         "org.a11y.atspi.Event.Object",
                         "StateChanged",
                         &(
@@ -750,15 +837,16 @@ impl Accessible {
         ) {
             state |= 1 << 7;
         }
-        if let Some(view) = self.effects.keyboard_proxy_view.get() {
-            if self.node.path == PROXY_VIEW && view.ancestor == ProxyAncestor::Editable {
-                state |= 1 << 7;
-            }
-            if self.node.path == ENTRY && !view.editor_editable {
-                state &= !(1 << 7);
-            }
-        }
         let reading = self.effects.focus();
+        let kate = matches!(
+            reading,
+            KeyboardFocus::Kate
+                | KeyboardFocus::KateWithEditableSibling
+                | KeyboardFocus::KateWithPasswordSibling
+        );
+        if self.node.path == BUTTON && reading == KeyboardFocus::KateWithEditableSibling {
+            state |= 1 << 7;
+        }
         if self.node.path == WINDOW
             && reading != KeyboardFocus::None
             && !self.effects.window_inactive.load(Ordering::SeqCst)
@@ -778,19 +866,18 @@ impl Accessible {
                 KeyboardFocus::Entry
                     | KeyboardFocus::Slow
                     | KeyboardFocus::Both
-                    | KeyboardFocus::ProxyPair
-                    | KeyboardFocus::ProxyTriple
-                    | KeyboardFocus::ProxySiblings
+                    | KeyboardFocus::EditorAndContainer
+                    | KeyboardFocus::Kate
+                    | KeyboardFocus::KateWithEditableSibling
+                    | KeyboardFocus::KateWithPasswordSibling
             ) | (PASSWORD, KeyboardFocus::Password | KeyboardFocus::Both)
-                | (
-                    PROXY_VIEW,
-                    KeyboardFocus::ProxyPair | KeyboardFocus::ProxyTriple
-                )
-                | (
-                    BUTTON,
-                    KeyboardFocus::ProxyTriple | KeyboardFocus::ProxySiblings
-                )
-        ) {
+                | (EDITOR_VIEW, KeyboardFocus::EditorAndContainer)
+        ) || (kate
+            && (matches!(self.node.path, EDITOR_VIEW | BUTTON)
+                || KATE_CHROME
+                    .iter()
+                    .any(|(path, _, _)| *path == self.node.path)))
+        {
             state |= 1 << 12;
         }
         Ok(vec![state, 0])
@@ -799,7 +886,7 @@ impl Accessible {
     fn get_interfaces(&self) -> Vec<&str> {
         match self.node.path {
             BUTTON => vec![ACTION],
-            ENTRY if self.effects.keyboard_proxy_view.get().is_some() => vec![TEXT],
+            ENTRY if self.effects.keyboard_editor_view.get().is_some() => vec![TEXT],
             ENTRY => vec![TEXT, EDITABLE],
             PASSWORD | PAYMENT | PAYMENT_CHILD | UNREADABLE | UNREADABLE_ROLE => {
                 vec![ACTION, TEXT, EDITABLE]
