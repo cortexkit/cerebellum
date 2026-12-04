@@ -2,13 +2,11 @@ use super::super::identity::{installed_file_principal, shell_image, IdentityErro
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
     desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
-    system_windows_directory, FileIdentity, LockedImageFile, ShortcutFields,
+    FileIdentity, LockedImageFile, ShortcutFields,
 };
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{mpsc, Arc, Mutex};
@@ -432,35 +430,7 @@ fn shortcut_target(link: &ShortcutFields) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let raw = &link.target;
-    if !raw.as_os_str().as_encoded_bytes().contains(&b'%') {
-        return Ok(local_executable(raw).then(|| raw.clone()));
-    }
-
-    // Check the raw components before Path can fold dots or repeated separators.
-    let units: Vec<_> = raw.as_os_str().encode_wide().collect();
-    let Some(first_separator) = units.iter().position(|&unit| unit == u16::from(b'\\')) else {
-        return Ok(None);
-    };
-    let variable = OsString::from_wide(&units[..first_separator]);
-    if !variable.eq_ignore_ascii_case("%SystemRoot%") && !variable.eq_ignore_ascii_case("%windir%")
-    {
-        return Ok(None);
-    }
-    let suffix = OsString::from_wide(&units[first_separator + 1..]);
-    if suffix
-        .as_encoded_bytes()
-        .split(|&byte| matches!(byte, b'\\' | b'/'))
-        .any(|part| {
-            part.is_empty()
-                || matches!(part, b"." | b"..")
-                || part.contains(&b'%')
-                || part.contains(&b':')
-        })
-    {
-        return Ok(None);
-    }
-    let target = system_windows_directory()?.join(suffix);
-    Ok(local_executable(&target).then_some(target))
+    Ok(local_executable(raw).then(|| raw.clone()))
 }
 
 fn shortcut(path: PathBuf, common_programs: bool) -> io::Result<Option<(Candidate, PathBuf)>> {
@@ -610,6 +580,7 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerebellum_windows::system_windows_directory;
 
     fn link(target: &str, arguments: &str) -> ShortcutFields {
         ShortcutFields {
