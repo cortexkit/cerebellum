@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::x11;
+use cerebellum_linux::{atspi::FocusHistory, x11};
 
 use crate::dispatch::{
     idle_gate, BracketOutcome, BracketReport, BracketStop, CutoffGate, HardwareInputSnapshot,
@@ -26,13 +26,16 @@ use crate::platform::{
 use super::super::ClassifiedFocus;
 use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON, UNAVAILABLE};
 
+mod estimate;
 mod focus;
+pub(super) use estimate::TypingCosts;
 
 const FRONT_WAIT: Duration = Duration::from_millis(200);
 const SETTLE: Duration = Duration::from_millis(200);
 const RESTORE_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(2);
 const GRAB_LIMIT: Duration = Duration::from_millis(75);
+const SUBSCRIBE_LIMIT: Duration = Duration::from_millis(50);
 
 pub type EpochCheck = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
@@ -161,6 +164,7 @@ pub struct Typing<'a> {
     pub plan: &'a keyboard::Plan,
     pub interval: Duration,
     pub floor: &'a KeyboardFloor<'a>,
+    pub subscribe: &'a dyn Fn(Instant) -> Option<FocusHistory>,
 }
 
 pub fn type_active(
@@ -169,7 +173,7 @@ pub fn type_active(
     stopped: &dyn Fn() -> bool,
 ) -> Result<DispatchResult, SequencePostFailure> {
     let mut report = report(None);
-    run_posts(target, typing, stopped, None, &mut report)?;
+    run_posts(target, typing, stopped, None, None, &mut report)?;
     Ok(DispatchResult {
         accepted_by_platform: report.posts_returned != 0,
         effect_status: EffectStatus::EffectIndeterminate,
@@ -184,6 +188,7 @@ fn run_posts(
     typing: &Typing<'_>,
     stopped: &dyn Fn() -> bool,
     cutoff: Option<&CutoffGate>,
+    mut events: Option<FocusHistory>,
     report: &mut BracketReport,
 ) -> Result<(), SequencePostFailure> {
     let mut held = Held {
@@ -205,24 +210,29 @@ fn run_posts(
     let mut cleaned = None;
     let mut pivot = super::KeyboardPivot::default();
     let deadline = cutoff.and_then(CutoffGate::reserve_start);
+    let first_began = Instant::now();
     let result = (|| {
         if typing.plan.units().next().is_none() {
             return Ok(());
         }
-        let (history, classified) = {
+        let (history, mut classified) = {
             let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
             check()?;
             let history = target.seat.watch_keyboard_focus(target.window.id)?;
             #[cfg(feature = "desk-probe")]
-            let _reading = cerebellum_linux::desk_trace::phase(
-                "keyboard",
-                "AT-SPI focus with both X input-focus checks",
-            );
-            let classified = (typing.floor)(target, deadline);
+            let _reading = events.is_none().then(|| {
+                cerebellum_linux::desk_trace::phase(
+                    "keyboard",
+                    "AT-SPI focus with both X input-focus checks",
+                )
+            });
+            // Without a confirmed listener retain both the original initial
+            // read and the complete revalidation on every unit.
+            let classified = events.is_none().then(|| (typing.floor)(target, deadline));
             // Report the cutoff or a focus change before an incomplete read.
             check()?;
             target.seat.require_unchanged_focus(history)?;
-            (history, classified?)
+            (history, classified.transpose()?)
         };
         for (index, unit) in typing.plan.units().enumerate() {
             let began = Instant::now();
@@ -237,6 +247,11 @@ fn run_posts(
                     std::thread::sleep(POLL.min(typing.interval.saturating_sub(since.elapsed())));
                 }
             }
+            let work_began = if index == 0 {
+                first_began
+            } else {
+                Instant::now()
+            };
             let x = &target.seat.connection;
             let grab = {
                 let _scope = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
@@ -260,7 +275,29 @@ fn run_posts(
                     "under-grab receiving X client proof",
                     focus::require_client(target)
                 )?;
-                let extents = classified.verify_under_grab(grab_deadline);
+                if let Some(events) = &mut events {
+                    if classified.is_none() {
+                        // The activation can itself cause focus signals. Fence
+                        // those out before the first full walk, not after it.
+                        cerebellum_linux::atspi::bounded(
+                            grab_deadline,
+                            events.begin_classification(),
+                        )
+                        .map_err(|_| focus::UNREADABLE)?;
+                        #[cfg(feature = "desk-probe")]
+                        let _reading = cerebellum_linux::desk_trace::phase(
+                            "keyboard",
+                            "AT-SPI focus with both X input-focus checks",
+                        );
+                        classified = Some((typing.floor)(target, Some(grab_deadline))?);
+                    }
+                }
+                let classified = classified.as_ref().ok_or(focus::UNREADABLE)?;
+                let extents = if events.is_some() {
+                    classified.extents_under_grab(grab_deadline)
+                } else {
+                    classified.verify_under_grab(grab_deadline)
+                };
                 check()?;
                 let extents = extents?;
                 desk_step!(
@@ -285,6 +322,11 @@ fn run_posts(
                             .plan
                             .check(target.seat, step, report.posts_returned != 0)?;
                         target.seat.require_unchanged_focus(history)?;
+                        if let Some(events) = &mut events {
+                            // Fence again before each down in a chord. Ups only
+                            // release already-held keys on the retained wire.
+                            classified.verify_focus_history(events, grab_deadline)?;
+                        }
                         check()?;
                         if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
                             return Err("fronting_bound_exceeded");
@@ -355,6 +397,14 @@ fn run_posts(
             #[cfg(feature = "desk-probe")]
             drop(hold);
             unit_result?;
+            if cutoff.is_some() {
+                target
+                    .seat
+                    .typing_costs
+                    .lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .record_unit(work_began, events.is_some(), index == 0);
+            }
             report.units_posted += 1;
             report.slowest_unit_ms = report
                 .slowest_unit_ms
@@ -397,7 +447,6 @@ pub fn run(
     let x = &target.seat.connection;
     let mut output = report(None);
     let mut person = false;
-    #[cfg(feature = "desk-probe")]
     let keyboard = matches!(&work, Work::Type(_));
     let outcome = (|| -> Result<(), &'static str> {
         let precheck = x11::operation_scope();
@@ -425,7 +474,7 @@ pub fn run(
                     ),
                 );
             }
-            perform(&target, work, stopped, None, &mut output);
+            perform(&target, work, stopped, None, None, &mut output);
             return Ok(());
         }
         let old = x.active_window().map_err(|_| FOCUS)?;
@@ -454,6 +503,37 @@ pub fn run(
         drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);
+        let events = if let Work::Type(typing) = &work {
+            let units = typing.plan.units().len();
+            if units == 0 {
+                return Ok(());
+            }
+            let events = (typing.subscribe)(Instant::now() + SUBSCRIBE_LIMIT);
+            let capacity = target
+                .seat
+                .typing_costs
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .capacity(
+                    maximum_interval_ms,
+                    typing.interval,
+                    events.is_some(),
+                    Instant::now(),
+                );
+            #[cfg(feature = "desk-probe")]
+            cerebellum_linux::desk_trace::note(
+                "bracket",
+                "typing capacity estimate",
+                format_args!("{capacity} units in {maximum_interval_ms} ms; requested={units}; confirmed_focus_history={}", events.is_some()),
+            );
+            if units as u64 > capacity {
+                output.stop = Some(BracketStop::BoundExceeded);
+                return Ok(());
+            }
+            events
+        } else {
+            None
+        };
         let cutoff = Arc::new(CutoffGate::new());
         let origin = Instant::now();
         let input_end = origin + Duration::from_millis(maximum_interval_ms);
@@ -564,6 +644,7 @@ pub fn run(
             std::thread::sleep(POLL);
         });
         drop(front_io);
+        let front_latency = origin.elapsed();
         #[cfg(feature = "desk-probe")]
         drop(waiting);
         #[cfg(feature = "desk-probe")]
@@ -579,13 +660,13 @@ pub fn run(
                 #[cfg(feature = "desk-probe")]
                 if let Some(trace) = &trace {
                     trace.with_phases(|| {
-                        perform(&target, work, stopped, Some(&cutoff), &mut output)
+                        perform(&target, work, stopped, Some(&cutoff), events, &mut output)
                     });
                 } else {
-                    perform(&target, work, stopped, Some(&cutoff), &mut output);
+                    perform(&target, work, stopped, Some(&cutoff), events, &mut output);
                 }
                 #[cfg(not(feature = "desk-probe"))]
-                perform(&target, work, stopped, Some(&cutoff), &mut output);
+                perform(&target, work, stopped, Some(&cutoff), events, &mut output);
             }
             Ok(false) => {
                 #[cfg(feature = "desk-probe")]
@@ -609,6 +690,11 @@ pub fn run(
             output.restore = restore.restore;
             output.slowest_restore_ms = restore.restore_ms.unwrap_or(0);
             person = restore.person_input_during_fronting;
+            if keyboard && matches!(output.restore, RestoreStatus::Restored) {
+                if let Ok(mut costs) = target.seat.typing_costs.lock() {
+                    costs.record_transition(front_latency, output.slowest_restore_ms);
+                }
+            }
         }
         attempt.pending = false;
         output.longest_fronted_interval_ms = origin.elapsed().as_millis() as u64;
@@ -653,11 +739,12 @@ fn perform(
     work: Work<'_>,
     stopped: &dyn Fn() -> bool,
     cutoff: Option<&CutoffGate>,
+    events: Option<FocusHistory>,
     report: &mut BracketReport,
 ) {
     match work {
         Work::Type(typing) => {
-            if let Err(failure) = run_posts(target, &typing, stopped, cutoff, report) {
+            if let Err(failure) = run_posts(target, &typing, stopped, cutoff, events, report) {
                 report.stop = Some(BracketStop::PostFailed(failure));
             }
         }

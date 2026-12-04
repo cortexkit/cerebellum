@@ -66,7 +66,7 @@ impl From<&'static str> for Refusal {
 }
 
 impl Plan {
-    pub(super) fn units(&self) -> impl Iterator<Item = &[Step]> {
+    pub(super) fn units(&self) -> impl ExactSizeIterator<Item = &[Step]> {
         self.units.iter().map(Vec::as_slice)
     }
 

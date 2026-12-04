@@ -4,6 +4,7 @@ use crate::app_state::source::{
 };
 
 use super::*;
+use cerebellum_linux::session::AccessibilityBus;
 
 const FOCUS_UNREADABLE: &str = "focus_unreadable";
 
@@ -49,6 +50,7 @@ pub struct ClassifiedFocus<'a> {
     open: &'a Open,
     object: Object,
     role: (u32, String),
+    window_ancestor: Option<Object>,
 }
 
 impl ClassifiedFocus<'_> {
@@ -71,9 +73,65 @@ impl ClassifiedFocus<'_> {
         }
         result
     }
+
+    pub(super) fn extents_under_grab(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<tree::ScreenExtents>, &'static str> {
+        atspi::bounded(deadline, async {
+            Ok(tree::focus_extents(
+                &self.open.live.bus,
+                &self.object,
+                self.window_ancestor.as_ref(),
+            )
+            .await)
+        })
+        .map_err(|_| FOCUS_UNREADABLE)?
+    }
+
+    pub(super) fn verify_focus_history(
+        &self,
+        history: &mut atspi::FocusHistory,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let reading = desk_step!(
+            "keyboard",
+            "ordered AT-SPI focus events, GetState and GetRole",
+            atspi::bounded(deadline, history.read(&self.object))
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        if reading.event_seen {
+            Err(input::FOCUS)
+        } else if reading.role == tree::PASSWORD_ROLE {
+            Err("secure_field_focused")
+        } else if Instant::now() >= deadline
+            || reading.role != self.role.0
+            || !tree::focused_and_live(&reading.state)
+        {
+            Err(FOCUS_UNREADABLE)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl KeyboardFocus {
+    /// Subscribe only if the selected bus has the daemon already checked for this focus.
+    pub fn subscribe(
+        &self,
+        selected: &AccessibilityBus,
+        deadline: Instant,
+    ) -> Option<atspi::FocusHistory> {
+        if self.open.live.bus.daemon_peer() != &selected.daemon {
+            return None;
+        }
+        atspi::bounded(
+            deadline,
+            atspi::FocusHistory::subscribe(selected, &self.open.root),
+        )
+        .ok()
+    }
+
     /// Read and classify the granted application's sole AT-SPI focus.
     pub fn read(
         &self,
@@ -107,7 +165,7 @@ impl KeyboardFocus {
             let title = target.seat.connection.net_wm_name(target.window.id);
             cerebellum_linux::desk_trace::note(
                 "keyboard",
-                "pre-grab X window name",
+                "classified X window name",
                 format_args!("_NET_WM_NAME={title:?}"),
             );
         }
@@ -128,7 +186,7 @@ impl KeyboardFocus {
         let open = &self.open;
         let object = desk_step!(
             "keyboard",
-            "pre-grab select sole focused AT-SPI object",
+            "select sole focused AT-SPI object",
             atspi::bounded(deadline, tree::focused(open))
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
@@ -139,7 +197,7 @@ impl KeyboardFocus {
         );
         let floor = desk_step!(
             "keyboard",
-            "pre-grab classify AT-SPI field and ancestry",
+            "classify AT-SPI field and ancestry",
             atspi::bounded(deadline, async {
                 Ok(tree::keyboard_floor(open, &object).await)
             })
@@ -164,6 +222,7 @@ impl KeyboardFocus {
                 open,
                 object: object.clone(),
                 role: floor.role,
+                window_ancestor: floor.window_ancestor,
             },
             Arc::new(Token {
                 object,

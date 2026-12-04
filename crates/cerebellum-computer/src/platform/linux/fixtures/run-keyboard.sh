@@ -35,6 +35,10 @@ tests=(
     native_x11_background_password_is_refused_and_restored
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
+    native_x11_overlong_text_refuses_before_fronting_or_posting
+    native_x11_ordered_atspi_focus_event_stops_the_next_tap
+    native_x11_atspi_role_change_without_event_stops_the_next_tap
+    native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus
     native_x11_active_typing_still_confirms_a_text_change
     native_x11_active_typing_accepts_unset_atspi_window_active
     native_x11_refuses_extents_in_sibling_toplevel

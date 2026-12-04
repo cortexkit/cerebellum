@@ -1064,6 +1064,7 @@ mod linux {
     }
 
     const REPEAT_TEXT: &str = "abcdefghijklmnopqrst";
+    const REPEAT_LENGTHS: [usize; 3] = [4, 8, REPEAT_TEXT.len()];
 
     fn repeat_count(mut arguments: impl Iterator<Item = String>) -> Result<Option<usize>> {
         match (
@@ -1130,7 +1131,7 @@ mod linux {
             ),
             ("Qt (kate)", "/usr/bin/kate", Some("--startanon")),
         ] {
-            let mut stats = RepeatStats::default();
+            let mut sweep = REPEAT_LENGTHS.map(|length| (length, RepeatStats::default()));
             let result = async {
                 let title = run.scratch.file_name().and_then(|name| name.to_str()).ok_or("invalid scratch name")?;
                 let program = Path::new(executable).file_name().and_then(|name| name.to_str()).ok_or("invalid scratch program")?;
@@ -1167,29 +1168,33 @@ mod linux {
                 refresh_target_read(run, &probe, &app.subject, toolkit).await?;
                 run.trace_details()?;
                 for attempt in 1..=count {
-                    idle().await;
-                    target.check(&x).await?;
-                    previous.check(&x).await?;
-                    if x.active_window().await? != Some(previous.xid) {
-                        return Err("refusing to repeat: the owned previous window is not active".into());
-                    }
-                    let began = Instant::now();
-                    let reply = probe.call("computer.type", json!({"target":&app.subject,"text":REPEAT_TEXT})).await;
-                    let elapsed = began.elapsed();
-                    stats.calls.push(elapsed);
-                    stats.grabs.extend(run.trace_grab_times()?);
-                    if mismatch.load(Ordering::Acquire) {
-                        return Err("the served typing target was not the owned scratch window".into());
-                    }
-                    let outcome = reply["outcome"].as_str().unwrap_or("missing_outcome");
-                    let reason = reply["reason"].as_str().unwrap_or("no_reason");
-                    let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
-                    let posts = reply["posts_returned"].as_u64().unwrap_or_default();
-                    run.detail(format_args!("{toolkit} attempt {attempt}: 20 characters in {elapsed:?}; outcome={outcome} reason={reason} posts={posts} restore={restore}"))?;
-                    if posts == 40 && matches!(outcome, "delivery_unconfirmed" | "completed") && restore == "restored" {
-                        stats.succeeded += 1;
-                    } else {
-                        *stats.refusals.entry(format!("{outcome}/{reason} (restore={restore})")).or_default() += 1;
+                    for (length, stats) in &mut sweep {
+                        idle().await;
+                        target.check(&x).await?;
+                        previous.check(&x).await?;
+                        if x.active_window().await? != Some(previous.xid) {
+                            return Err("refusing to repeat: the owned previous window is not active".into());
+                        }
+                        let began = Instant::now();
+                        let reply = probe.call("computer.type", json!({"target":&app.subject,"text":&REPEAT_TEXT[..*length]})).await;
+                        let elapsed = began.elapsed();
+                        stats.calls.push(elapsed);
+                        let grabs = run.trace_grab_times()?;
+                        stats.grabs.extend(&grabs);
+                        if mismatch.load(Ordering::Acquire) {
+                            return Err("the served typing target was not the owned scratch window".into());
+                        }
+                        let outcome = reply["outcome"].as_str().unwrap_or("missing_outcome");
+                        let reason = reply["reason"].as_str().unwrap_or("no_reason");
+                        let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
+                        let posts = reply["posts_returned"].as_u64().unwrap_or_default();
+                        let balanced = posts / 2;
+                        run.detail(format_args!("{toolkit} attempt {attempt}: {balanced}/{length} balanced lowercase taps in {elapsed:?}; per-unit grab holds={grabs:?}; outcome={outcome} reason={reason} posts={posts} restore={restore}"))?;
+                        if posts == 2 * *length as u64 && matches!(outcome, "delivery_unconfirmed" | "completed") && restore == "restored" {
+                            stats.succeeded += 1;
+                        } else {
+                            *stats.refusals.entry(format!("{outcome}/{reason} (restore={restore})")).or_default() += 1;
+                        }
                     }
                 }
                 Ok::<_, Box<dyn std::error::Error>>(())
@@ -1198,13 +1203,15 @@ mod linux {
                 run.detail(format_args!("{toolkit} repeat stopped: {error}"))?;
                 run.failures += 1;
             }
-            let (grab_median, grab_max) = median_and_max(&mut stats.grabs);
-            let (call_median, call_max) = median_and_max(&mut stats.calls);
-            run.detail(format_args!(
-                "{toolkit}: attempted {}/{count}; succeeded={} (40 posts and restored, not proof of receipt); refused={} reasons={:?}; grab samples={} median={grab_median:?} max={grab_max:?}; 20-character end-to-end median={call_median:?} max={call_max:?}",
-                stats.calls.len(), stats.succeeded, stats.refusals.values().sum::<usize>(), stats.refusals,
-                stats.grabs.len(),
-            ))?;
+            for (length, mut stats) in sweep {
+                let (grab_median, grab_max) = median_and_max(&mut stats.grabs);
+                let (call_median, call_max) = median_and_max(&mut stats.calls);
+                run.detail(format_args!(
+                    "{toolkit}, {length} characters: attempted {}/{count}; succeeded={} (all posts and restored, not proof of receipt); refused={} reasons={:?}; grab samples={} median={grab_median:?} max={grab_max:?}; end-to-end median={call_median:?} max={call_max:?}",
+                    stats.calls.len(), stats.succeeded, stats.refusals.values().sum::<usize>(), stats.refusals,
+                    stats.grabs.len(),
+                ))?;
+            }
         }
         Ok(())
     }

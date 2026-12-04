@@ -2246,6 +2246,7 @@ impl LinuxDriver {
             self.source().prepare_keyboard_focus(&request.target, live)
         )
         .map_err(input_preflight)?;
+        let selected_bus = session_epoch.key.accessibility.clone();
         let epoch = self
             .keyboard_epoch_check(seat.clone(), session_epoch, runtime)
             .map_err(input_preflight)?;
@@ -2289,6 +2290,7 @@ impl LinuxDriver {
             plan: &plan,
             interval: character_interval,
             floor: &floor,
+            subscribe: &|deadline| focused.subscribe(selected_bus.as_ref()?, deadline),
         };
         if let (Some(bound), Some(hooks)) = (max_front_ms, hooks.as_mut()) {
             Ok(KeyboardDispatch::Fronted(bracket::run(

@@ -20,6 +20,7 @@ pub struct TestAtspiBus {
     pub selected: AccessibilityBus,
     registry: Arc<Mutex<Vec<WireObject>>>,
     registry_reads: Arc<AtomicUsize>,
+    focus_events: Arc<FocusEvents>,
     _connection: Connection,
 }
 
@@ -40,6 +41,33 @@ impl Registry {
     fn get_children(&self) -> Vec<WireObject> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.children.lock().unwrap().clone()
+    }
+}
+
+#[derive(Default)]
+struct FocusEvents {
+    enabled: AtomicBool,
+    attempts: AtomicUsize,
+    registered_app: Mutex<Option<String>>,
+}
+
+struct EventRegistry(Arc<FocusEvents>);
+
+#[zbus::interface(name = "org.a11y.atspi.Registry")]
+impl EventRegistry {
+    fn register_event(&self, event: &str, properties: Vec<&str>, app: &str) -> fdo::Result<()> {
+        self.0.attempts.fetch_add(1, Ordering::SeqCst);
+        if !self.0.enabled.load(Ordering::SeqCst) {
+            return Err(fdo::Error::Failed("fixture listener not confirmed".into()));
+        }
+        if event != "object:state-changed:focused" || !properties.is_empty() || !is_unique_name(app)
+        {
+            return Err(fdo::Error::InvalidArgs(
+                "expected a targeted focus listener".into(),
+            ));
+        }
+        *self.0.registered_app.lock().unwrap() = Some(app.into());
+        Ok(())
     }
 }
 
@@ -80,6 +108,7 @@ impl TestAtspiBus {
         let address = socket.unwrap_or_else(|| address.trim());
         let registry = Arc::default();
         let registry_reads = Arc::default();
+        let focus_events = Arc::default();
         let connection = Builder::address(address)
             .name(REGISTRY)
             .serve_at(
@@ -88,6 +117,10 @@ impl TestAtspiBus {
                     children: Arc::clone(&registry),
                     reads: Arc::clone(&registry_reads),
                 },
+            )
+            .serve_at(
+                "/org/a11y/atspi/registry",
+                EventRegistry(Arc::clone(&focus_events)),
             )
             .build()
             .await
@@ -98,6 +131,7 @@ impl TestAtspiBus {
             selected,
             registry,
             registry_reads,
+            focus_events,
             _connection: connection,
         }
     }
@@ -106,13 +140,26 @@ impl TestAtspiBus {
         self.registry_reads.load(Ordering::SeqCst)
     }
 
+    pub fn enable_keyboard_focus_events(&self) {
+        self.focus_events.enabled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn focus_registration_attempts(&self) -> usize {
+        self.focus_events.attempts.load(Ordering::SeqCst)
+    }
+
     pub async fn app(&self, name: &str) -> TestAtspiApp {
         self.app_with_focus_collection(name, false).await
     }
 
     pub async fn app_with_focus_collection(&self, name: &str, collection: bool) -> TestAtspiApp {
-        let (connection, effects) =
-            connect_with_collection(&self.selected.address, name, collection).await;
+        let (connection, effects) = connect_with_collection(
+            &self.selected.address,
+            name,
+            collection,
+            Arc::clone(&self.focus_events),
+        )
+        .await;
         let own = connection.unique_name().unwrap().as_str().to_owned();
         self.register_peer(&own);
         TestAtspiApp {
@@ -134,15 +181,19 @@ impl TestAtspiBus {
 /// Builds the same application tree in a second fixture process; its real
 /// D-Bus UID/PID still comes from the private bus daemon.
 pub async fn connect_application(address: &str, name: &str) -> (Connection, Arc<Effects>) {
-    connect_with_collection(address, name, false).await
+    connect_with_collection(address, name, false, Arc::default()).await
 }
 
 async fn connect_with_collection(
     address: &str,
     name: &str,
     collection: bool,
+    focus_events: Arc<FocusEvents>,
 ) -> (Connection, Arc<Effects>) {
-    let effects = Arc::new(Effects::default());
+    let effects = Arc::new(Effects {
+        focus_events,
+        ..Effects::default()
+    });
     let mut builder = Builder::address(address);
     for node in [
         Node::new(ROOT, "", name, 75, "application", &[WINDOW]),
@@ -246,6 +297,10 @@ pub struct Effects {
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     pub keyboard_entry_in_second_window: AtomicBool,
     pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
+    pub keyboard_entry_password_role: AtomicBool,
+    pub keyboard_focus_events_on_next_state: AtomicBool,
+    pub keyboard_focus_events_sent: AtomicUsize,
+    focus_events: Arc<FocusEvents>,
     pub collection_calls: AtomicUsize,
     pub collection_fails: AtomicBool,
 }
@@ -476,6 +531,13 @@ impl Accessible {
         if self.node.path == UNREADABLE_ROLE && self.effects.unreadable_role.load(Ordering::SeqCst)
         {
             0
+        } else if self.node.path == ENTRY
+            && self
+                .effects
+                .keyboard_entry_password_role
+                .load(Ordering::SeqCst)
+        {
+            40
         } else {
             self.node.role
         }
@@ -504,7 +566,48 @@ impl Accessible {
         }
     }
 
-    async fn get_state(&self) -> fdo::Result<Vec<u32>> {
+    async fn get_state(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<Vec<u32>> {
+        if self.node.path == ENTRY
+            && self
+                .effects
+                .keyboard_focus_events_on_next_state
+                .swap(false, Ordering::SeqCst)
+            && self
+                .effects
+                .focus_events
+                .registered_app
+                .lock()
+                .unwrap()
+                .as_deref()
+                == connection.unique_name().map(|name| name.as_str())
+        {
+            // The object looks unchanged at the reply but its focus went away
+            // and back. The two signals are sent before the GetState reply.
+            for enabled in [0_i32, 1] {
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        ENTRY,
+                        "org.a11y.atspi.Event.Object",
+                        "StateChanged",
+                        &(
+                            "focused",
+                            enabled,
+                            0_i32,
+                            zbus::Variant::from(0_i32),
+                            Attributes::new(),
+                        ),
+                    )
+                    .await
+                    .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+                self.effects
+                    .keyboard_focus_events_sent
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
         let mut state = (1 << 8) | (1 << 24) | (1 << 25);
         if matches!(
             self.node.path,

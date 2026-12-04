@@ -16,6 +16,7 @@ pub(super) const FOCUSED: usize = atspi::STATE_FOCUSED;
 const SENSITIVE: usize = 24;
 const SELECTED: usize = 23;
 const SHOWING: usize = 25;
+pub(super) const PASSWORD_ROLE: u32 = 40;
 
 pub(super) fn state(bits: &[u32], index: usize) -> Option<bool> {
     bits.get(index / 32)
@@ -66,7 +67,7 @@ pub(super) fn role(raw: &(u32, String)) -> &str {
 
 pub(super) fn password(raw: &(u32, String)) -> bool {
     // ATSPI_ROLE_PASSWORD_TEXT is independent of the toolkit's role string.
-    raw.0 == 40 || raw.1 == "password text"
+    raw.0 == PASSWORD_ROLE || raw.1 == "password text"
 }
 
 pub(super) fn payment(attributes: &Attributes) -> bool {
@@ -201,7 +202,7 @@ pub(super) fn trace_keyboard_classification(
     let field_state = atspi::bounded(deadline, bus.state(object));
     note(
         "keyboard",
-        "pre-grab classified AT-SPI field",
+        "classified AT-SPI field",
         format_args!("object={object:?} role={role:?} state={field_state:#x?}"),
     );
     if let Some(frame) = frame {
@@ -210,7 +211,7 @@ pub(super) fn trace_keyboard_classification(
         let name = atspi::bounded(deadline, bus.name(frame));
         note(
             "keyboard",
-            "pre-grab AT-SPI window ancestor",
+            "classified AT-SPI window ancestor",
             format_args!(
                 "object={frame:?} role={frame_role:?} state={bits:#x?} ACTIVE={:?} name={name:?}",
                 bits.as_ref().ok().and_then(|bits| state(bits, ACTIVE)),
@@ -219,13 +220,17 @@ pub(super) fn trace_keyboard_classification(
     } else {
         note(
             "keyboard",
-            "pre-grab AT-SPI window ancestor",
+            "classified AT-SPI window ancestor",
             format_args!("no window ancestor"),
         );
     }
 }
 
 pub(super) type ScreenExtents = (i32, i32, i32, i32);
+
+pub(super) fn focused_and_live(bits: &[u32]) -> bool {
+    state(bits, DEFUNCT) == Some(false) && state(bits, FOCUSED) == Some(true)
+}
 
 pub(super) async fn verify_keyboard_focus(
     open: &Open,
@@ -243,7 +248,7 @@ pub(super) async fn verify_keyboard_focus(
         bus.state(object).await
     )
     .map_err(floor_error)?;
-    if state(&bits, DEFUNCT) != Some(false) || state(&bits, FOCUSED) != Some(true) {
+    if !focused_and_live(&bits) {
         #[cfg(feature = "desk-probe")]
         note(
             "keyboard",
@@ -282,10 +287,18 @@ pub(super) async fn verify_keyboard_focus(
         );
         return Err("focus_unreadable");
     }
+    focus_extents(bus, object, floor.window_ancestor.as_ref()).await
+}
+
+pub(super) async fn focus_extents(
+    bus: &Bus,
+    object: &Object,
+    window_ancestor: Option<&Object>,
+) -> Result<Option<ScreenExtents>, &'static str> {
     if let Some(extents) = keyboard_extents(bus, object).await? {
         return Ok(Some(extents));
     }
-    if let Some(window) = floor.window_ancestor.as_ref() {
+    if let Some(window) = window_ancestor {
         return keyboard_extents(bus, window).await;
     }
     Ok(None)

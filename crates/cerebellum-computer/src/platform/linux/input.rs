@@ -33,6 +33,7 @@ pub struct Seat {
     lane: Arc<AtomicBool>,
     pub idle: Arc<Mutex<UserIdleEstimator>>,
     observer: Mutex<Observer>,
+    typing_costs: Mutex<bracket::TypingCosts>,
     live: AtomicBool,
     pub connection: Connection,
 }
@@ -60,6 +61,7 @@ impl Seat {
         let seat = Self {
             connection,
             observer: Mutex::new(observer),
+            typing_costs: Mutex::default(),
             lane: Arc::new(AtomicBool::new(false)),
             idle: Arc::new(Mutex::new(UserIdleEstimator::default())),
             live: AtomicBool::new(true),

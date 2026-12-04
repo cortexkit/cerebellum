@@ -111,6 +111,8 @@ mod restore_predictor;
 pub use cutoff::*;
 pub use latency::UNIT_POST_COST_MAX_AGE;
 // Only the macOS keystroke host keeps unit post costs process-wide.
+#[cfg(target_os = "linux")]
+pub(crate) use latency::UnitPostCosts;
 #[cfg(target_os = "macos")]
 pub(crate) use latency::{measured_unit_post_cost_ms, record_unit_post_cost_ms};
 pub use press::*;

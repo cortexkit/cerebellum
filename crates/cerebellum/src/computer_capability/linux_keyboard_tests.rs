@@ -555,9 +555,9 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "trace computer.type",
             "preflight through keymap",
             "AT-SPI focus with both X input-focus checks",
-            "pre-grab classified AT-SPI field",
-            "pre-grab AT-SPI window ancestor",
-            "pre-grab X window name",
+            "classified AT-SPI field",
+            "classified AT-SPI window ancestor",
+            "classified X window name",
             "under-grab field GetState",
             "AT-SPI Collection.GetMatches",
             "hold X11 server grab",
@@ -741,6 +741,132 @@ async fn native_x11_background_focus_read_spends_the_fronting_bound() {
     assert!(rig.xtest_keys().is_empty());
     assert!(rig.desk.key_events().is_empty());
     assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_overlong_text_refuses_before_fronting_or_posting() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let reply = rig.type_text("abcdefghijklmnopqrst").await;
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert!(rig.desk.requests().is_empty());
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.stack(), stack);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let effects = rig.app.effects.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        effects
+            .keyboard_focus_events_on_next_state
+            .store(true, AtomicOrdering::SeqCst);
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(
+        rig.app
+            .effects
+            .keyboard_focus_events_sent
+            .load(AtomicOrdering::SeqCst),
+        2
+    );
+    assert_eq!(
+        rig.app
+            .effects
+            .collection_calls
+            .load(AtomicOrdering::SeqCst),
+        1
+    );
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_atspi_role_change_without_event_stops_the_next_tap() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let effects = rig.app.effects.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        effects
+            .keyboard_entry_password_role
+            .store(true, AtomicOrdering::SeqCst);
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
+    assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
+    assert_eq!(
+        rig.app
+            .effects
+            .keyboard_focus_events_sent
+            .load(AtomicOrdering::SeqCst),
+        0
+    );
+    assert_eq!(
+        rig.app
+            .effects
+            .collection_calls
+            .load(AtomicOrdering::SeqCst),
+        1
+    );
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let ambiguous = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&ambiguous);
+    let desk = Arc::clone(&rig.desk);
+    rig.focus_reading(move || {
+        if desk.active_without_x() != Some(desk.target) {
+            KeyboardFocus::None
+        } else if read.load(AtomicOrdering::SeqCst) {
+            KeyboardFocus::Both
+        } else {
+            KeyboardFocus::Entry
+        }
+    });
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
+        ambiguous.store(true, AtomicOrdering::SeqCst);
+    });
+    let reply = rig.type_text("ab").await;
+    assert_eq!(reply["reason"], "focus_unreadable", "{reply}");
+    assert_eq!(rig.bus.focus_registration_attempts(), 1);
+    assert_eq!(
+        rig.app
+            .effects
+            .collection_calls
+            .load(AtomicOrdering::SeqCst),
+        3
+    );
+    assert_first_tap_only(&rig, &stack, &reply);
+}
+
+fn assert_first_tap_only(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
+    assert_eq!(reply["posts_returned"], 2, "{reply}");
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+    assert_eq!(rig.desk.key_events().len(), 2);
+    assert_keyboard_restore(rig, stack, reply);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
