@@ -44,7 +44,7 @@ mod linux_desk_observation;
 mod linux {
     use std::{
         cell::Cell,
-        collections::BTreeMap,
+        collections::{BTreeMap, HashSet, VecDeque},
         env, fs,
         future::Future,
         io::{self, Write},
@@ -1414,34 +1414,64 @@ mod linux {
         Ok(Some(frame))
     }
 
+    enum DolphinNode {
+        Branch(Vec<Option<Object>>),
+        FileCell(Object),
+    }
+
+    async fn find_dolphin_file_cell(
+        frame: Object,
+        mut inspect: impl AsyncFnMut(&Object) -> Result<DolphinNode>,
+    ) -> Result<Option<(Object, Object)>> {
+        let mut seen = HashSet::from([frame.clone()]);
+        let mut queue = VecDeque::from([frame]);
+        // Check the window's shallow branches before descending through toolbars and menus.
+        while let Some(node) = queue.pop_front() {
+            match inspect(&node).await? {
+                DolphinNode::FileCell(cell) if cell.peer == node.peer => {
+                    return Ok(Some((cell, node)));
+                }
+                DolphinNode::FileCell(_) => (),
+                DolphinNode::Branch(children) => {
+                    for child in children.into_iter().flatten() {
+                        if seen.len() == 256 {
+                            break;
+                        }
+                        if child.peer == node.peer && seen.insert(child.clone()) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn dolphin_file_cell(
         bus: &Bus,
         frame: Object,
         filename: &str,
     ) -> Result<Option<(Object, Object)>> {
-        let mut queue = vec![frame];
-        for _ in 0..256 {
-            let Some(node) = queue.pop() else { break };
-            let view = if bus.name(&node).await.is_ok_and(|name| name == filename)
-                && bus.role(&node).await.is_ok_and(|(_, name)| name == "cell")
-            {
-                observed(bus.parent(&node).await)?.filter(|view| view.peer == node.peer)
-            } else {
-                None
-            };
-            if let Some(view) = view {
-                if bus.role(&view).await.is_ok_and(|(_, name)| name == "table") {
-                    return Ok(Some((node, view)));
+        find_dolphin_file_cell(frame, async |node| {
+            let (role, children) = tokio::try_join!(bus.role(node), bus.children(node))
+                .map_err(|error| format!("Dolphin's AT-SPI view was unreadable: {error:?}"))?;
+            if role.1 == "table" {
+                // Before choosing a blank click, require the table to show exactly one file.
+                if let [Some(child)] = children.as_slice() {
+                    if child.peer == node.peer {
+                        let (role, name) = tokio::join!(bus.role(child), bus.name(child));
+                        if role.is_ok_and(|(_, role)| role == "cell")
+                            && name.is_ok_and(|name| name == filename)
+                        {
+                            return Ok(DolphinNode::FileCell(child.clone()));
+                        }
+                    }
                 }
+                return Ok(DolphinNode::Branch(Vec::new()));
             }
-            queue.extend(
-                observed(bus.children(&node).await)?
-                    .into_iter()
-                    .flatten()
-                    .filter(|child| child.peer == node.peer),
-            );
-        }
-        Ok(None)
+            Ok(DolphinNode::Branch(children))
+        })
+        .await
     }
 
     fn dolphin_blank_point(view: ScreenRect, cell: ScreenRect) -> Option<(i16, i16)> {
@@ -1529,7 +1559,8 @@ mod linux {
             .accessibility
             .as_ref()
             .ok_or("AT-SPI is unavailable")?;
-        let (bus, cell, point) = tokio::time::timeout(TIMEOUT, async {
+        let mut waiting_for = "a shown AT-SPI frame matching its owned X11 window";
+        let lookup = tokio::time::timeout(TIMEOUT, async {
             let bus = observed(Bus::connect(a11y).await)?;
             loop {
                 let pid = target.generation.pid;
@@ -1543,10 +1574,14 @@ mod linux {
                 })
                 .await?;
                 let cell = match frame {
-                    Some(frame) => dolphin_file_cell(&bus, frame, filename).await?,
+                    Some(frame) => {
+                        waiting_for = "a table containing only the scratch file cell";
+                        dolphin_file_cell(&bus, frame, filename).await?
+                    }
                     None => None,
                 };
                 if let Some((cell, view)) = cell {
+                    waiting_for = "a safe blank point below the scratch file cell inside its table";
                     let view = observed(bus.screen_extents(&view).await)?;
                     let bounds = observed(bus.screen_extents(&cell).await)?;
                     if let Some(point) = dolphin_blank_point(view, bounds) {
@@ -1556,10 +1591,9 @@ mod linux {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .map_err(|_| {
-            "Dolphin did not expose a scratch file cell and a blank area in its table"
-        })??;
+        .await;
+        let (bus, cell, point) =
+            lookup.map_err(|_| format!("Dolphin did not expose {waiting_for}"))??;
 
         dolphin_input(x, target, |wire| {
             let path = wire.window_path_at(point)?;
@@ -2293,6 +2327,39 @@ mod linux {
             .unwrap()
             .unwrap();
             assert_eq!(matched.peer, qt.peer());
+        }
+
+        #[tokio::test]
+        async fn dolphin_setup_reads_the_shallow_file_table_before_toolbar_descendants() {
+            let object = |path: &str| Object {
+                peer: ":1.5".into(),
+                path: path.into(),
+            };
+            let frame = object("/frame");
+            let view = object("/file_view");
+            let cell = object("/scratch_file");
+            let mut visits = Vec::new();
+            let matched = find_dolphin_file_cell(frame, async |node| {
+                visits.push(node.path.clone());
+                Ok(match node.path.as_str() {
+                    "/frame" => DolphinNode::Branch(vec![
+                        Some(Object {
+                            peer: ":1.6".into(),
+                            path: "/foreign".into(),
+                        }),
+                        Some(view.clone()),
+                        Some(object("/toolbar")),
+                    ]),
+                    "/file_view" => DolphinNode::FileCell(cell.clone()),
+                    "/toolbar" => DolphinNode::Branch(vec![Some(object("/toolbar/menu"))]),
+                    "/toolbar/menu" => DolphinNode::Branch(Vec::new()),
+                    _ => panic!("visited a foreign peer"),
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(matched, Some((cell, view)));
+            assert_eq!(visits, ["/frame", "/file_view"]);
         }
 
         #[test]

@@ -988,20 +988,23 @@ impl LinuxSession {
             "wait for epoch lock",
             timeout_at(deadline, self.epoch.lock()).await
         )
-        .map_err(|_| LinuxRefusal::NoSupportedSession)?;
+        .map_err(|_| LinuxRefusal::BackendUnavailable)?;
         let reading = match desk_step!(
             "LinuxSession::discover",
             "wait for session reading",
             timeout_at(deadline, (self.read)()).await
-        ) {
-            Ok(Ok(reading)) => reading,
-            Ok(Err(_)) | Err(_) => {
+        )
+        .map_err(|_| LinuxRefusal::BackendUnavailable)
+        .and_then(|reading| reading.map_err(|_| LinuxRefusal::NoSupportedSession))
+        {
+            Ok(reading) => reading,
+            Err(reason) => {
                 *latch = None;
                 self.keyboard_epoch.store(0, AtomicOrdering::Release);
                 return desk_step!(
                     "LinuxSession::discover",
                     "refuse failed session reading",
-                    Err(LinuxRefusal::NoSupportedSession)
+                    Err(reason)
                 );
             }
         };
@@ -1937,6 +1940,14 @@ impl LinuxRefusal {
     fn session_reason(self) -> &'static str {
         match self {
             Self::SessionRestartRequired => RESTART_SESSION_REASON,
+            Self::BackendUnavailable => "backend_unavailable",
+            _ => "no_supported_session",
+        }
+    }
+
+    fn x11_seat_reason(self) -> &'static str {
+        match self {
+            Self::BackendUnavailable => self.session_reason(),
             _ => "no_supported_session",
         }
     }
@@ -2105,7 +2116,7 @@ impl LinuxDriver {
         let check: bracket::EpochCheck = Arc::new(move || {
             let (current, locked) = runtime
                 .block_on(session.refresh())
-                .map_err(|_| "no_supported_session")?;
+                .map_err(LinuxRefusal::x11_seat_reason)?;
             if locked {
                 return Err("screen_locked");
             }
@@ -2123,7 +2134,7 @@ impl LinuxDriver {
     ) -> Result<(Arc<Seat>, Arc<Epoch>, Environment), &'static str> {
         let (epoch, locked, environment) = runtime
             .block_on(self.session.refresh_with_environment())
-            .map_err(|_| "no_supported_session")?;
+            .map_err(LinuxRefusal::x11_seat_reason)?;
         if locked {
             return Err("screen_locked");
         }
@@ -3002,6 +3013,41 @@ mod tests {
             logind: None,
             permissions,
         }
+    }
+
+    #[tokio::test]
+    async fn linux_session_read_timeout_reports_backend_unavailable() {
+        let mut session = LinuxSession::new(false, Arc::default());
+        let reads = AtomicUsize::new(0);
+        session.read = Box::new(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::pin(std::future::ready(Ok(read_with(
+                    SessionKind::Wayland,
+                    "1",
+                    "bus",
+                    Default::default(),
+                ))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        });
+        session.refresh().await.unwrap();
+        assert_ne!(session.keyboard_epoch.load(Ordering::Acquire), 0);
+
+        let refused = session
+            .refusal(ComputerCapability::ReadState)
+            .await
+            .unwrap();
+        assert_eq!(refused["outcome"], "targets_unreadable", "{refused}");
+        assert_eq!(refused["reason"], "backend_unavailable", "{refused}");
+        assert!(session.epoch.lock().await.is_none());
+        assert_eq!(session.keyboard_epoch.load(Ordering::Acquire), 0);
+
+        let reason = tokio::task::spawn_blocking(move || semantic::Session::current(&session))
+            .await
+            .unwrap()
+            .err();
+        assert_eq!(reason, Some("backend_unavailable"));
     }
 
     #[tokio::test]
