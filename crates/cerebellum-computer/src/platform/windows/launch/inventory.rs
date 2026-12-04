@@ -92,8 +92,15 @@ impl LaunchInventory {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
                 while let Ok(job) = receive.recv() {
                     let end = Instant::now() + VERIFY_TIME;
-                    let verify =
-                        || desk_step!("installed.verifier.inspect", inspect(&job.entry, end));
+                    let verify = || {
+                        desk_note!(
+                            "installed.verifier.inspect",
+                            "checking: title={:?} target_filename={:?}",
+                            job.entry.title,
+                            job.entry.target.file_name()
+                        );
+                        desk_step!("installed.verifier.inspect", inspect(&job.entry, end))
+                    };
                     #[cfg(all(feature = "desk-probe", debug_assertions))]
                     let result = match job.trace {
                         Some(trace) => trace.run(verify),
@@ -194,7 +201,12 @@ impl LaunchInventory {
                 break;
             }
             if self.blocked(&entry, &final_path, None) {
-                desk_note!("installed.read_list", "blocked before verifier lookup");
+                desk_note!(
+                    "installed.read_list",
+                    "blocked before verifier lookup: title={:?} target_filename={:?}",
+                    entry.title,
+                    entry.target.file_name()
+                );
                 continue;
             }
             match self.cached(&entry) {
@@ -206,7 +218,9 @@ impl LaunchInventory {
                         else {
                             desk_note!(
                                 "installed.read_list",
-                                "unsigned candidate final name unavailable"
+                                "unsigned candidate final name unavailable: title={:?} target_filename={:?}",
+                                entry.title,
+                                entry.target.file_name()
                             );
                             response.complete = false;
                             continue;
@@ -214,7 +228,12 @@ impl LaunchInventory {
                         *image_name = name.to_owned();
                     }
                     if self.blocked(&entry, &final_path, Some(&facts)) {
-                        desk_note!("installed.read_list", "blocked after verifier lookup");
+                        desk_note!(
+                            "installed.read_list",
+                            "blocked after verifier lookup: title={:?} target_filename={:?}",
+                            entry.title,
+                            entry.target.file_name()
+                        );
                         continue;
                     }
                     let app = InstalledApp {
@@ -232,7 +251,12 @@ impl LaunchInventory {
                     response.apps.push(app);
                 }
                 Some(State::Blocked) => {
-                    desk_note!("installed.read_list", "verifier blocked shell image")
+                    desk_note!(
+                        "installed.read_list",
+                        "verifier blocked shell image: title={:?} target_filename={:?}",
+                        entry.title,
+                        entry.target.file_name()
+                    )
                 }
                 _ => response.complete = false,
             }
@@ -409,10 +433,13 @@ fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
     if !link.arguments.is_empty() || title.is_empty() || !local_executable(&link.target) {
         desk_note!(
             "installed.shortcut",
-            "skipped: arguments_present={} title_empty={} local_executable={}",
+            "skipped: arguments_present={} title_empty={} local_executable={} title={title:?} target_filename={:?} target_absolute={} target_exe_extension={}",
             !link.arguments.is_empty(),
             title.is_empty(),
-            local_executable(&link.target)
+            local_executable(&link.target),
+            link.target.file_name(),
+            link.target.is_absolute(),
+            extension_is(&link.target, "exe")
         );
         return Ok(None);
     }
@@ -422,15 +449,21 @@ fn shortcut(path: PathBuf) -> io::Result<Option<(Candidate, PathBuf)>> {
         lock_image_file(&link.target)
     )?;
     let final_path = desk_step!("installed.candidate.final_path", file.final_path())?;
+    let stamp = desk_step!(
+        "installed.candidate.file_stamp",
+        FileStamp::read(file.read_only_handle())
+    )?;
+    desk_note!(
+        "installed.shortcut",
+        "candidate: title={title:?} target_filename={:?}",
+        link.target.file_name()
+    );
     Ok(Some((
         Candidate {
             title,
             entry: path,
             target: link.target,
-            stamp: desk_step!(
-                "installed.candidate.file_stamp",
-                FileStamp::read(file.read_only_handle())
-            )?,
+            stamp,
             shortcut_stamp,
         },
         final_path,
@@ -490,7 +523,14 @@ fn candidates(end: Instant) -> (Vec<(Candidate, PathBuf)>, bool) {
                         Ok((path, metadata))
                             if metadata.is_file() && extension_is(&path, "lnk") =>
                         {
-                            record(desk_step!("installed.shortcut.candidate", shortcut(path)))
+                            #[cfg(all(feature = "desk-probe", debug_assertions))]
+                            let title = path.file_stem().map(|name| name.to_os_string());
+                            let result = desk_step!("installed.shortcut.candidate", shortcut(path));
+                            #[cfg(all(feature = "desk-probe", debug_assertions))]
+                            if result.is_err() {
+                                desk_note!("installed.shortcut", "unreadable: title={title:?}");
+                            }
+                            record(result);
                         }
                         Ok(_) => (),
                         Err(err) => record(Err(err)),
