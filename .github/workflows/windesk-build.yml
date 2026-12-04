@@ -1,0 +1,53 @@
+name: Windows desk check build
+
+# Temporary check-branch workflow: builds the desk-only Windows harness on a
+# native ARM64 runner for the live desk VM, and runs the x64 production
+# admission tests. Never merged to main.
+on:
+  push:
+    branches: [train/windesk]
+
+permissions:
+  contents: read
+
+jobs:
+  desk-binary:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build windows_desk_check (check-only review values)
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            case "$line" in export\ CEREBELLUM_*) eval "$line" ;; esac
+          done < scripts/release-build.sh
+          export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION=desk-check-only/app-identity
+          export CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION=desk-check-only/l
+          export CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION=desk-check-only/s
+          export CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION=desk-check-only/c
+          export CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION=desk-check-only/e
+          export CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION=desk-check-only/f
+          export CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION=desk-check-only/i
+          export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION=desk-check-only/t
+          unset CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
+          export CK_WINDOWS_DESK_COMMIT="$(git rev-parse HEAD)"
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true
+          cargo build --locked -p cerebellum --target aarch64-pc-windows-msvc --features desk-probe --example windows_desk_check
+          sha256sum target/aarch64-pc-windows-msvc/debug/examples/windows_desk_check.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-desk-check-arm64
+          path: target/aarch64-pc-windows-msvc/debug/examples/windows_desk_check.exe
+          retention-days: 2
+  production-admission-x64:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Windows production admission tests
+        shell: bash
+        run: cargo test --locked -p cerebellum --lib windows_app_state_tests
