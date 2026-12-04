@@ -356,15 +356,41 @@ fn windows_console_logon_refuses_a_changed_generation_after_access_check() {
 
 #[test]
 fn windows_identity_withholds_unproven_catalog_context() {
+    let matches = [1, 2];
+    let mut checked = Vec::new();
+    let bound_read = |&member: &i32| {
+        checked.push(member);
+        match member {
+            1 => Ok(MicrosoftRootFacts::Chain {
+                errors: 0,
+                microsoft_root: 0,
+            }),
+            2 => Err(IdentityError::ReadingUnavailable),
+            _ => panic!("unexpected catalog member: {member}"),
+        }
+    };
     assert!(
-        require_catalog_context(true, super::super::HELD_CATALOG_PROVEN).is_err(),
-        "catalog context was enabled before native evidence"
+        matches!(
+            require_bound_catalog_roots(&matches, true, bound_read),
+            Err(IdentityError::ReadingUnavailable)
+        ),
+        "a candidate whose held bytes and WinTrust leaf could not be bound is not shell proof"
     );
-    assert!(
-        require_catalog_context(false, false).is_ok(),
-        "absence of catalog matches is not a trust reading"
+    assert_eq!(
+        checked, matches,
+        "every observed catalog must supply bound proof"
     );
-    assert!(require_catalog_context(true, true).is_ok());
+    assert!(require_bound_catalog_roots(&matches[..1], true, |_| {
+        Ok(MicrosoftRootFacts::Chain {
+            errors: 0,
+            microsoft_root: 0,
+        })
+    })
+    .is_ok());
+    assert!(require_bound_catalog_roots::<()>(&[], true, |_| {
+        panic!("there is no catalog to verify")
+    })
+    .is_err());
 }
 
 #[test]

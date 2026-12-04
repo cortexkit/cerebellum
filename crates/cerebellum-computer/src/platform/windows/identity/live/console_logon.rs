@@ -303,6 +303,24 @@ fn explorer_signer(
         "console.explorer.catalog_matches",
         namespace.catalog_matches()
     ))?;
+    require_bound_catalog_roots(&matches, catalog_proven, |member| {
+        remaining(deadline)?;
+        let catalog = read_fact(desk_step!(
+            "console.explorer.catalog_namespace",
+            member.catalog_namespace()
+        ))?;
+        read_fact(desk_step!(
+            "console.explorer.catalog_microsoft_root",
+            namespace.catalog_microsoft_root(member, &catalog)
+        ))
+    })
+}
+
+fn require_bound_catalog_roots<T>(
+    matches: &[T],
+    catalog_proven: bool,
+    mut read_bound_root: impl FnMut(&T) -> Result<MicrosoftRootFacts, IdentityError>,
+) -> Result<(), IdentityError> {
     require_catalog_context(!matches.is_empty(), catalog_proven)?;
     if matches.is_empty() {
         desk_note!(
@@ -312,15 +330,7 @@ fn explorer_signer(
         return Err(IdentityError::ReadingUnavailable);
     }
     for member in matches {
-        remaining(deadline)?;
-        let catalog = read_fact(desk_step!(
-            "console.explorer.catalog_namespace",
-            member.catalog_namespace()
-        ))?;
-        let root = read_fact(desk_step!(
-            "console.explorer.catalog_microsoft_root",
-            namespace.catalog_microsoft_root(&member, &catalog)
-        ))?;
+        let root = read_bound_root(member)?;
         desk_step!(
             "console.explorer.require_microsoft_root",
             require_microsoft_root(root)
