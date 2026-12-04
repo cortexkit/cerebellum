@@ -250,6 +250,7 @@ pub(super) async fn verify_keyboard_focus(
     object: &Object,
     expected_role: &(u32, String),
     expected_window: Option<&Object>,
+    qt_anchored: bool,
 ) -> Result<(), &'static str> {
     // GTK 3 under Mutter can leave the AT-SPI toplevel's ACTIVE bit clear
     // while it has X focus, and accessible names are independent of
@@ -295,8 +296,7 @@ pub(super) async fn verify_keyboard_focus(
         "under-grab select AT-SPI focus",
         focused(
             open,
-            FocusWalk::Serial,
-            None,
+            qt_anchored.then_some(object),
             #[cfg(feature = "desk-probe")]
             None,
         )
@@ -349,11 +349,6 @@ async fn keyboard_extents(
     }
 }
 
-enum FocusWalk {
-    Pipelined,
-    Serial,
-}
-
 const MULTIPLE_FOCUS: &str = "multiple focused objects";
 
 pub(super) fn focused_before_grab(
@@ -367,7 +362,6 @@ pub(super) fn focused_before_grab(
         deadline,
         focused(
             open,
-            FocusWalk::Pipelined,
             anchor,
             #[cfg(feature = "desk-probe")]
             Some(&mut refused),
@@ -382,7 +376,6 @@ pub(super) fn focused_before_grab(
 
 async fn focused(
     open: &Open,
-    walk: FocusWalk,
     anchor: Option<&Object>,
     #[cfg(feature = "desk-probe")] refused: Option<&mut bool>,
 ) -> Result<Object, Error> {
@@ -456,42 +449,20 @@ async fn focused(
         }
         Ok((object, depth))
     };
-    match walk {
-        FocusWalk::Serial => {
-            // The under-grab fallback keeps reading one state at a time;
-            // a refused state must not start another call under the grab.
-            while let Some(candidate) = pending.pop() {
-                let (object, depth) = claim(candidate)?;
-                record_focus(bus, &mut found, &object, &bus.state(&object).await?, anchor)
-                    .await
-                    .map_err(walk_failure)?;
-                pending.extend(
-                    bus.children(&object)
-                        .await?
-                        .into_iter()
-                        .map(|child| (child, depth + 1)),
-                );
+    while !pending.is_empty() {
+        let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
+        let batch = pending
+            .drain(start..)
+            .rev()
+            .map(&mut claim)
+            .collect::<Result<Vec<_>, _>>()?;
+        let objects: Vec<_> = batch.iter().map(|(object, _)| object).collect();
+        let readings = bus.read_tree_batch(&objects).await?;
+        for ((object, depth), reading) in batch.iter().zip(readings) {
+            if let Err(reason) = record_focus(bus, &mut found, object, &reading.state, anchor).await {
+                return Err(refuse(reason));
             }
-        }
-        FocusWalk::Pipelined => {
-            while !pending.is_empty() {
-                let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
-                let batch = pending
-                    .drain(start..)
-                    .rev()
-                    .map(&mut claim)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let objects: Vec<_> = batch.iter().map(|(object, _)| object).collect();
-                let readings = bus.read_tree_batch(&objects).await?;
-                for ((object, depth), reading) in batch.iter().zip(readings) {
-                    if let Err(reason) =
-                        record_focus(bus, &mut found, object, &reading.state, anchor).await
-                    {
-                        return Err(refuse(reason));
-                    }
-                    pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));
-                }
-            }
+            pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));
         }
     }
     found.ok_or_else(|| refuse("no supported focus selection"))

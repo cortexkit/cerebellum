@@ -369,12 +369,8 @@ fn run_posts(
                             "under-grab receiving X client proof",
                             focus::require_client(target)
                         ))?;
-                        if events.is_none() {
-                            let verified = classified.verify_under_grab(grab_deadline);
-                            check()?;
-                            verified?;
-                        }
                         after_x_read(window.require_unchanged(target))?;
+                        classified.verify_peer_set(grab_deadline)?;
                     }
                     for (step_index, &step) in unit.iter().enumerate() {
                         let down = step.down();
@@ -408,7 +404,9 @@ fn run_posts(
                                     reply_deadline,
                                 )?;
                             }
+                            let verified = classified.verify_floor(grab_deadline, events.as_mut());
                             check()?;
+                            verified?;
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }

@@ -84,21 +84,38 @@ impl ClassifiedFocus<'_> {
             .ok_or(FOCUS_UNREADABLE)
     }
 
-    pub(super) fn verify_under_grab(&self, deadline: Instant) -> Result<(), &'static str> {
-        // Share the X11 chain deadline; no AT-SPI call may wait out a D-Bus
-        // default timeout while the X server is grabbed.
+    pub(super) fn verify_peer_set(&self, deadline: Instant) -> Result<(), &'static str> {
+        atspi::bounded(deadline, self.open.match_process_peers(self.pid))
+            .map_err(|_| FOCUS_UNREADABLE)
+    }
+
+    pub(super) fn verify_floor(
+        &self,
+        deadline: Instant,
+        history: Option<&mut atspi::FocusHistory>,
+    ) -> Result<(), &'static str> {
+        // Focus signals say nothing about attributes or ancestry. Classify the
+        // same object and check uniqueness again, even when focus changes are tracked.
         let result = desk_step!(
             "keyboard",
-            "under-grab AT-SPI verification deadline",
+            "complete under-grab sensitive-field proof",
             atspi::bounded(deadline, async {
-                self.open.match_process_peers(self.pid).await?;
-                Ok(tree::verify_keyboard_focus(
+                let before = history.as_ref().map(|events| events.last_focus_change());
+                let floor = tree::verify_keyboard_focus(
                     self.open,
                     &self.object,
                     &self.role,
                     self.window_ancestor.as_ref(),
+                    self.qt_anchor_sequence.is_some(),
                 )
-                .await)
+                .await;
+                if let Some(history) = history.filter(|_| floor.is_ok()) {
+                    history.fence().await?;
+                    if Some(history.last_focus_change()) != before || self.anchor_changed(history) {
+                        return Ok(Err(input::FOCUS));
+                    }
+                }
+                Ok(floor)
             })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
@@ -136,23 +153,15 @@ impl ClassifiedFocus<'_> {
         let reading = desk_step!(
             "keyboard",
             "ordered AT-SPI focus events, GetState and GetRole",
-            atspi::bounded(deadline, async {
-                self.open.match_process_peers(self.pid).await?;
-                Ok(history.read(&self.object, reply_deadline).await)
-            })
+            atspi::bounded(deadline, async { Ok(history.read(&self.object, reply_deadline).await) })
         )
         .map_err(|_| FOCUS_UNREADABLE)?;
         let reading = match reading {
             Err(atspi::Error::Timeout) => return Err(FocusProofError::AppBusy),
             result => result.map_err(|_| FOCUS_UNREADABLE)?,
         };
-        let changed = if let Some(anchor) = self.qt_anchor_sequence {
-            history.last_focus_change() != anchor
-                || self.window_ancestor.as_ref().is_some_and(|window| {
-                    history
-                        .last_window_activation(window)
-                        .is_some_and(|activation| activation >= anchor)
-                })
+        let changed = if self.qt_anchor_sequence.is_some() {
+            self.anchor_changed(history)
         } else {
             reading.event_seen
         };
@@ -176,6 +185,17 @@ impl ClassifiedFocus<'_> {
         } else {
             Ok(())
         }
+    }
+
+    fn anchor_changed(&self, history: &atspi::FocusHistory) -> bool {
+        self.qt_anchor_sequence.is_some_and(|anchor| {
+            history.last_focus_change() != anchor
+                || self.window_ancestor.as_ref().is_some_and(|window| {
+                    history
+                        .last_window_activation(window)
+                        .is_some_and(|activation| activation >= anchor)
+                })
+        })
     }
 }
 

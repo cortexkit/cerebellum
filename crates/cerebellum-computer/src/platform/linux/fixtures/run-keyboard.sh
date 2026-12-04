@@ -37,7 +37,7 @@ tests=(
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_overlong_text_refuses_before_fronting_or_posting
-    native_x11_confirmed_history_classifies_before_the_first_grab
+    native_x11_confirmed_history_classifies_before_grab_but_refuses_a_stalled_recheck
     native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_grab
     native_x11_get_extents_can_make_an_app_x_round_trip
     native_x11_app_finishes_x_work_between_typing_grabs
@@ -46,6 +46,8 @@ tests=(
     native_x11_typing_refuses_focus_change_during_retry_gap
     native_x11_ordered_atspi_focus_event_stops_the_next_tap
     native_x11_atspi_role_change_without_event_stops_the_next_tap
+    native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
+    native_x11_new_payment_attribute_refuses_next_chord_down
     native_x11_unconfirmed_atspi_listener_keeps_walking_for_focus
     native_x11_late_peer_stops_typing_on_both_history_paths
     native_x11_keyboard_refuses_an_unattributed_registry_peer
