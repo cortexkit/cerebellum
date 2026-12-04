@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use crate::app_state::source::ElementValue;
 
 use super::*;
+#[cfg(feature = "desk-probe")]
+use cerebellum_linux::desk_trace::note;
 
 const ACTIVE: usize = 1;
 const CHECKED: usize = 4;
@@ -82,21 +84,30 @@ pub(super) async fn floor(open: &Open, object: &Object, writing: bool) -> Result
     walk_floor(open, object, writing, None, |_, _| {}).await
 }
 
+pub(super) struct KeyboardFloor {
+    pub role: (u32, String),
+    pub window_ancestor: Option<Object>,
+}
+
 pub(super) async fn keyboard_floor(
     open: &Open,
     object: &Object,
-) -> Result<((u32, String), Option<Object>), &'static str> {
+) -> Result<KeyboardFloor, &'static str> {
     let mut field = None;
-    let mut frame = None;
+    let mut window_ancestor = None;
     walk_floor(open, object, true, None, |current, raw| {
         if current == object {
             field = Some(raw.clone());
-        } else if frame.is_none() && current != &open.root && role(raw) == "AXWindow" {
-            frame = Some(current.clone());
+        } else if current != &open.root && role(raw) == "AXWindow" {
+            // The walk visits the toplevel after any nested dialog or frame.
+            window_ancestor = Some(current.clone());
         }
     })
     .await?;
-    Ok((field.ok_or("focus_unreadable")?, frame))
+    Ok(KeyboardFloor {
+        role: field.ok_or("focus_unreadable")?,
+        window_ancestor,
+    })
 }
 
 const MAX_FLOOR_NODES: usize = 64;
@@ -177,32 +188,127 @@ fn floor_error(error: Error) -> &'static str {
     }
 }
 
+#[cfg(feature = "desk-probe")]
+pub(super) fn trace_keyboard_classification(
+    open: &Open,
+    object: &Object,
+    role: &(u32, String),
+    frame: Option<&Object>,
+    deadline: Instant,
+) {
+    let bus = &open.live.bus;
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(10));
+    let field_state = atspi::bounded(deadline, bus.state(object));
+    note(
+        "keyboard",
+        "pre-grab classified AT-SPI field",
+        format_args!("object={object:?} role={role:?} state={field_state:#x?}"),
+    );
+    if let Some(frame) = frame {
+        let frame_role = atspi::bounded(deadline, bus.role(frame));
+        let bits = atspi::bounded(deadline, bus.state(frame));
+        let name = atspi::bounded(deadline, bus.name(frame));
+        note(
+            "keyboard",
+            "pre-grab AT-SPI window ancestor",
+            format_args!(
+                "object={frame:?} role={frame_role:?} state={bits:#x?} ACTIVE={:?} name={name:?}",
+                bits.as_ref().ok().and_then(|bits| state(bits, ACTIVE)),
+            ),
+        );
+    } else {
+        note(
+            "keyboard",
+            "pre-grab AT-SPI window ancestor",
+            format_args!("no window ancestor"),
+        );
+    }
+}
+
+pub(super) type ScreenExtents = (i32, i32, i32, i32);
+
 pub(super) async fn verify_keyboard_focus(
     open: &Open,
     object: &Object,
     expected_role: &(u32, String),
-    window_name: &str,
-) -> Result<(), &'static str> {
+) -> Result<Option<ScreenExtents>, &'static str> {
+    // GTK 3 under Mutter can leave the AT-SPI toplevel's ACTIVE bit clear
+    // while it has X focus, and accessible names are independent of
+    // _NET_WM_NAME. The caller verifies exact XID focus and its uninterrupted
+    // history under the grab; here we revalidate the classified object path.
     let bus = &open.live.bus;
-    let bits = bus.state(object).await.map_err(floor_error)?;
+    let bits = desk_step!(
+        "keyboard",
+        "under-grab field GetState",
+        bus.state(object).await
+    )
+    .map_err(floor_error)?;
     if state(&bits, DEFUNCT) != Some(false) || state(&bits, FOCUSED) != Some(true) {
+        #[cfg(feature = "desk-probe")]
+        note(
+            "keyboard",
+            "under-grab field state refused",
+            format_args!("object={object:?} expected_role={expected_role:?} bits={bits:#x?} DEFUNCT={:?} FOCUSED={:?}", state(&bits, DEFUNCT), state(&bits, FOCUSED)),
+        );
         return Err("focus_unreadable");
     }
-    let (observed_role, frame) = keyboard_floor(open, object).await?;
-    if &observed_role != expected_role || focused(open).await.map_err(floor_error)? != *object {
+    let floor = desk_step!(
+        "keyboard",
+        "under-grab classify AT-SPI field and ancestry",
+        keyboard_floor(open, object).await
+    )?;
+    let observed_role = &floor.role;
+    if observed_role != expected_role {
+        #[cfg(feature = "desk-probe")]
+        note(
+            "keyboard",
+            "under-grab field role changed",
+            format_args!("expected={expected_role:?} observed={observed_role:?}"),
+        );
         return Err("focus_unreadable");
     }
-    let frame = frame.ok_or("focus_unreadable")?;
-    let bits = bus.state(&frame).await.map_err(floor_error)?;
-    // Titles are not unique. The name is a sanity check; exact XID focus,
-    // uninterrupted X focus history and the object-path re-read bind typing.
-    if state(&bits, ACTIVE) != Some(true)
-        || state(&bits, DEFUNCT) != Some(false)
-        || bus.name(&frame).await.map_err(floor_error)? != window_name
-    {
+    let observed = desk_step!(
+        "keyboard",
+        "under-grab select sole focused AT-SPI object",
+        focused(open).await
+    )
+    .map_err(floor_error)?;
+    if observed != *object {
+        #[cfg(feature = "desk-probe")]
+        note(
+            "keyboard",
+            "under-grab focused object changed",
+            format_args!("expected={object:?} observed={observed:?}"),
+        );
         return Err("focus_unreadable");
     }
-    Ok(())
+    if let Some(extents) = keyboard_extents(bus, object).await? {
+        return Ok(Some(extents));
+    }
+    if let Some(window) = floor.window_ancestor.as_ref() {
+        return keyboard_extents(bus, window).await;
+    }
+    Ok(None)
+}
+
+async fn keyboard_extents(
+    bus: &Bus,
+    object: &Object,
+) -> Result<Option<ScreenExtents>, &'static str> {
+    let reading = bus.screen_extents(object).await;
+    #[cfg(feature = "desk-probe")]
+    note(
+        "keyboard",
+        "under-grab AT-SPI GetExtents",
+        format_args!("object={object:?} extents={reading:?}"),
+    );
+    match reading {
+        // GTK 4 reports (0, 0) as the screen origin even when it knows the
+        // widget size. Without a position, require the single-window proof.
+        Ok(rect @ (x, y, w, h)) if (x != 0 || y != 0) && w > 0 && h > 0 => Ok(Some(rect)),
+        Err(Error::Stale) => Err(STALE),
+        _ => Ok(None),
+    }
 }
 
 pub(super) async fn focused(open: &Open) -> Result<Object, Error> {

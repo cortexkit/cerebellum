@@ -162,6 +162,7 @@ async fn connect_with_collection(
                 LABEL,
             ],
         ),
+        Node::new(SECOND_WINDOW, ROOT, "Second editor", 23, "frame", &[]),
         Node::new(ENTRY, WINDOW, "Message", 79, "entry", &[]),
         Node::new(BUTTON, WINDOW, "Apply", 43, "push button", &[]),
         Node::new(PASSWORD, WINDOW, "Password", 40, "password text", &[]),
@@ -202,6 +203,7 @@ async fn connect_with_collection(
 }
 
 const WINDOW: &str = "/fixture/window";
+const SECOND_WINDOW: &str = "/fixture/second_window";
 const ENTRY: &str = "/fixture/entry";
 const BUTTON: &str = "/fixture/button";
 const PASSWORD: &str = "/fixture/password";
@@ -236,11 +238,14 @@ pub struct Effects {
     pub text: Mutex<String>,
     pub entry_payment: AtomicBool,
     pub window_payment: AtomicBool,
+    pub window_inactive: AtomicBool,
     pub window_parent_reads: AtomicUsize,
     pub unreadable_role: AtomicBool,
     pub pointer_window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub ambiguous_pointer_window: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
+    pub keyboard_entry_in_second_window: AtomicBool,
+    pub keyboard_entry_extents: Mutex<Option<(i32, i32, i32, i32)>>,
     pub collection_calls: AtomicUsize,
     pub collection_fails: AtomicBool,
 }
@@ -307,6 +312,14 @@ struct Component(&'static str, Arc<Effects>);
 #[zbus::interface(name = "org.a11y.atspi.Component")]
 impl Component {
     fn get_extents(&self, coordinates: u32) -> fdo::Result<(i32, i32, i32, i32)> {
+        if self.0 == ENTRY && coordinates == 0 {
+            return self
+                .1
+                .keyboard_entry_extents
+                .lock()
+                .unwrap()
+                .ok_or_else(|| fdo::Error::Failed("fixture entry has no screen extents".into()));
+        }
         if self.0 != WINDOW || coordinates != 0 {
             return Err(fdo::Error::Failed("no fixture screen extents".into()));
         }
@@ -419,7 +432,14 @@ impl Accessible {
                 .window_parent_reads
                 .fetch_add(1, Ordering::SeqCst);
         }
-        let parent = if self.node.parent.is_empty() {
+        let parent = if self.node.path == ENTRY
+            && self
+                .effects
+                .keyboard_entry_in_second_window
+                .load(Ordering::SeqCst)
+        {
+            SECOND_WINDOW
+        } else if self.node.parent.is_empty() {
             "/org/a11y/atspi/null"
         } else {
             self.node.parent
@@ -434,6 +454,18 @@ impl Accessible {
             .iter()
             .map(|child| (String::new(), path(child)))
             .collect();
+        if self
+            .effects
+            .keyboard_entry_in_second_window
+            .load(Ordering::SeqCst)
+        {
+            match self.node.path {
+                ROOT => children.push((String::new(), path(SECOND_WINDOW))),
+                WINDOW => children.retain(|(_, child)| child.as_str() != ENTRY),
+                SECOND_WINDOW => children.push((String::new(), path(ENTRY))),
+                _ => {}
+            }
+        }
         if self.node.path == ROOT && self.effects.ambiguous_pointer_window.load(Ordering::SeqCst) {
             children.push((String::new(), path(WINDOW)));
         }
@@ -481,7 +513,10 @@ impl Accessible {
             state |= 1 << 7;
         }
         let reading = self.effects.focus();
-        if self.node.path == WINDOW && reading != KeyboardFocus::None {
+        if self.node.path == WINDOW
+            && reading != KeyboardFocus::None
+            && !self.effects.window_inactive.load(Ordering::SeqCst)
+        {
             state |= 1 << 1;
         }
         if self.node.path == ENTRY && reading == KeyboardFocus::Unreadable {

@@ -441,6 +441,7 @@ pub struct Facilities {
 
 struct Atoms {
     clients: u32,
+    client_list: u32,
     active: u32,
     restack: u32,
     compositor: u32,
@@ -530,6 +531,7 @@ impl Connection {
                 "InternAtom _NET_CLIENT_LIST_STACKING",
                 atom(b"_NET_CLIENT_LIST_STACKING")
             )?,
+            client_list: atom(b"_NET_CLIENT_LIST")?,
             active: desk_step!(
                 "Connection::open",
                 "InternAtom _NET_ACTIVE_WINDOW",
@@ -1464,6 +1466,14 @@ impl Connection {
         )
     }
 
+    pub fn client_windows(&self) -> Result<Vec<u32>, Error> {
+        desk_step!(
+            "Connection::client_windows",
+            "GetProperty _NET_CLIENT_LIST",
+            self.window_property(self.atoms.client_list, MAX_PROPERTY_WINDOWS)
+        )
+    }
+
     pub fn active_window(&self) -> Result<Option<u32>, Error> {
         Ok(desk_step!(
             "Connection::active_window",
@@ -1523,6 +1533,7 @@ impl Connection {
         if !self.facilities.resource || window == 0 || window == self.root() {
             return Err(Error::Unreadable);
         }
+        check_request_deadline()?;
         let ids = self
             .wire
             .res_query_client_ids(&[res::ClientIdSpec {
@@ -1542,6 +1553,12 @@ impl Connection {
     pub fn window_attributes(&self, window: u32) -> Result<(), Error> {
         self.wire.get_window_attributes(window)?.reply()?;
         Ok(())
+    }
+
+    pub fn window_mapped(&self, window: u32) -> Result<bool, Error> {
+        check_request_deadline()?;
+        let attributes = self.wire.get_window_attributes(window)?.reply()?;
+        Ok(attributes.map_state != xproto::MapState::UNMAPPED)
     }
 
     pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {

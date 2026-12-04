@@ -54,6 +54,7 @@ fn control(wire: Wire) -> Connection {
         screen: 0,
         atoms: Atoms {
             clients: 0,
+            client_list: 0,
             active: 0,
             restack: 0,
             compositor: 0,

@@ -3,7 +3,13 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use cerebellum_computer::platform::process_event::ProcessEventRefusal;
 use cerebellum_linux::atspi::fixture::KeyboardFocus;
-use cerebellum_linux::x11::fixture::keyboard::Desk;
+use cerebellum_linux::x11::fixture::keyboard::{Desk, PeerWindow};
+
+fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
+    let (left, top) = x.translate(xid, x.root()).unwrap();
+    let rect = x.facts(xid).unwrap().rect;
+    (left, top, rect.width.into(), rect.height.into())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
@@ -55,6 +61,7 @@ async fn native_x11_keyboard_matrix() {
         x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
             .unwrap();
     let x = x11::Connection::open_proven(&server).unwrap();
+    *app.effects.keyboard_entry_extents.lock().unwrap() = Some(client_extents(&x, desk.target));
     let devices = x.begin_input_observation().unwrap();
     let xtest_map = x.keyboard_map_for(devices.keyboard).unwrap();
     let code_for = |symbol| {
@@ -290,6 +297,8 @@ impl KeyboardRig {
         let app = bus
             .app_with_focus_collection("Keyboard Fixture", collection)
             .await;
+        *app.effects.keyboard_entry_extents.lock().unwrap() =
+            Some(client_extents(&listener, desk.target));
         let environment = Environment::from([
             ("DISPLAY".into(), display),
             ("XAUTHORITY".into(), authority),
@@ -546,6 +555,10 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "trace computer.type",
             "preflight through keymap",
             "AT-SPI focus with both X input-focus checks",
+            "pre-grab classified AT-SPI field",
+            "pre-grab AT-SPI window ancestor",
+            "pre-grab X window name",
+            "under-grab field GetState",
             "AT-SPI Collection.GetMatches",
             "hold X11 server grab",
             "XTEST key press request",
@@ -560,6 +573,80 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             !collection
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_active_typing_accepts_unset_atspi_window_active() {
+    let rig = KeyboardRig::start().await;
+    // GTK 3 can leave the AT-SPI frame inactive even with a focused entry
+    // and both X focus readings on that frame's XID.
+    rig.app
+        .effects
+        .window_inactive
+        .store(true, AtomicOrdering::SeqCst);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.target));
+
+    let dispatch = rig.dispatch_active().await.unwrap();
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(dispatch.delivery_posts_returned, 2);
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_refuses_extents_in_sibling_toplevel() {
+    let rig = KeyboardRig::start().await;
+    rig.desk.expand_frame();
+    rig.desk.place_window(rig.desk.previous, 220, 10);
+    *rig.app.effects.keyboard_entry_extents.lock().unwrap() =
+        Some(client_extents(&rig.listener, rig.desk.previous));
+    rig.app
+        .effects
+        .keyboard_entry_in_second_window
+        .store(true, AtomicOrdering::SeqCst);
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_refuses_ambiguous_toplevels_without_screen_position() {
+    let rig = KeyboardRig::start().await;
+    *rig.app.effects.keyboard_entry_extents.lock().unwrap() = Some((0, 0, 120, 24));
+    rig.app
+        .effects
+        .keyboard_entry_in_second_window
+        .store(true, AtomicOrdering::SeqCst);
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_types_in_only_mapped_toplevel_without_screen_position() {
+    let rig = KeyboardRig::start().await;
+    rig.desk.hide_siblings();
+    *rig.app.effects.keyboard_entry_extents.lock().unwrap() = Some((0, 0, 120, 24));
+    let dispatch = rig.dispatch_active().await.unwrap();
+    let code = u32::from(rig.code(b'a'.into()));
+    assert_eq!(dispatch.delivery_posts_returned, 2);
+    assert_eq!(rig.xtest_keys(), [(code, true), (code, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_refuses_embedded_child_on_a_second_x_client() {
+    let rig = KeyboardRig::start().await;
+    let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
+    let plug = PeerWindow::open(&display, Some(rig.desk.target));
+    rig.desk.focus_child(plug.window);
+    assert_eq!(
+        rig.listener.owner_pid(plug.window).unwrap(),
+        Some(std::process::id())
+    );
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(plug.window));
+    assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+    assert!(plug.key_events().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

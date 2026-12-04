@@ -297,6 +297,7 @@ struct Wm {
     root: u32,
     active: u32,
     last_active: AtomicU32,
+    clients: u32,
     stack: u32,
     restack: u32,
     delay_ms: AtomicU64,
@@ -341,6 +342,7 @@ impl Desk {
         let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
         let active = atom(b"_NET_ACTIVE_WINDOW");
         set_fixture_title(&app, target);
+        let clients = atom(b"_NET_CLIENT_LIST");
         let stack = atom(b"_NET_CLIENT_LIST_STACKING");
         let restack = atom(b"_NET_RESTACK_WINDOW");
         let wm = Arc::new(Wm {
@@ -348,6 +350,7 @@ impl Desk {
             root,
             active,
             last_active: AtomicU32::new(0),
+            clients,
             stack,
             restack,
             delay_ms: AtomicU64::new(0),
@@ -525,6 +528,12 @@ impl Desk {
 
     pub fn hide_target_child(&self, child: u32) {
         self.app.unmap_window(child).unwrap().check().unwrap();
+    }
+
+    pub fn hide_siblings(&self) {
+        for sibling in [self.previous, self.third] {
+            self.app.unmap_window(sibling).unwrap().check().unwrap();
+        }
     }
 
     pub fn withdraw_target(&self) {
@@ -781,17 +790,20 @@ impl Wm {
     }
 
     fn publish_stack(&self) {
-        self.x
-            .change_property32(
-                x::PropMode::REPLACE,
-                self.root,
-                self.stack,
-                x::AtomEnum::WINDOW,
-                &self.windows.lock().unwrap(),
-            )
-            .unwrap()
-            .check()
-            .unwrap();
+        let windows = self.windows.lock().unwrap();
+        for property in [self.clients, self.stack] {
+            self.x
+                .change_property32(
+                    x::PropMode::REPLACE,
+                    self.root,
+                    property,
+                    x::AtomEnum::WINDOW,
+                    &windows,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
     }
 
     fn activate(&self, id: u32) {

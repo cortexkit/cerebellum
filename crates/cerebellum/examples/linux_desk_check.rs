@@ -18,7 +18,15 @@ fn main() {
 
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 fn main() {
-    linux::main();
+    // Debug builds put several copies of the desk harness's composed future on
+    // the stack before polling it. Keep that overhead off the initial thread.
+    std::thread::Builder::new()
+        .name("linux-desk-check".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(linux::main)
+        .expect("start Linux desk check thread")
+        .join()
+        .expect("Linux desk check thread panicked");
 }
 
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]

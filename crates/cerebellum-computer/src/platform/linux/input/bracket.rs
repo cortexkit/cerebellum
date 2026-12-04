@@ -1,8 +1,8 @@
 //! X11 keyboard actuation under the caller's front and restore obligation.
 //!
 //! Each balanced unit holds one server grab. The XID focus and event history
-//! bind the target; the classified AT-SPI object path is checked again before
-//! posting. Frame-name equality is only a sanity check: titles are not unique.
+//! bind the target. Before posting, the classified AT-SPI object path is
+//! checked again and its window is matched to the receiving X client.
 //! A server grab does not stop app-side widget changes caused by events that
 //! the app queued before the grab. Matching ups are best-effort on the retained
 //! wire, not bound to the recipient of the down.
@@ -26,10 +26,13 @@ use crate::platform::{
 use super::super::ClassifiedFocus;
 use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON, UNAVAILABLE};
 
+mod focus;
+
 const FRONT_WAIT: Duration = Duration::from_millis(200);
 const SETTLE: Duration = Duration::from_millis(200);
 const RESTORE_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(2);
+const GRAB_LIMIT: Duration = Duration::from_millis(75);
 
 pub type EpochCheck = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
@@ -247,27 +250,35 @@ fn run_posts(
             #[cfg(feature = "desk-probe")]
             let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
             let unit_result = (|| {
-                {
-                    let _verify = deadline.map_or_else(x11::operation_scope, x11::bracket_scope);
-                    target.require_active()?;
-                    target.seat.require_unchanged_focus(history)?;
-                    let title = x
-                        .net_wm_name(target.window.id)
-                        .map_err(|error| match error {
-                            x11::Error::Connection => UNAVAILABLE,
-                            _ => "focus_unreadable",
-                        })?;
-                    let allowed = classified.verify_under_grab(&title, x11::operation_deadline());
-                    check()?;
-                    allowed?;
+                let end = Instant::now() + GRAB_LIMIT;
+                let grab_deadline = deadline.map_or(end, |limit| end.min(limit));
+                let _unit = x11::bracket_scope(grab_deadline);
+                target.require_active()?;
+                target.seat.require_unchanged_focus(history)?;
+                desk_step!(
+                    "keyboard",
+                    "under-grab receiving X client proof",
+                    focus::require_client(target)
+                )?;
+                let extents = classified.verify_under_grab(grab_deadline);
+                check()?;
+                let extents = extents?;
+                desk_step!(
+                    "keyboard",
+                    if extents.is_some() {
+                        "under-grab window proof by screen extents"
+                    } else {
+                        "under-grab window proof by single mapped client"
+                    },
+                    focus::require_window(target, extents)
+                )?;
+                if Instant::now() >= grab_deadline {
+                    return Err(focus::UNREADABLE);
                 }
                 for &step in unit {
                     let down = step.down();
                     let code = step.code();
                     if down {
-                        let end = Instant::now() + Duration::from_millis(75);
-                        let _admit =
-                            x11::bracket_scope(deadline.map_or(end, |limit| end.min(limit)));
                         check()?;
                         target.check()?;
                         typing

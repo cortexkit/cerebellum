@@ -54,15 +54,17 @@ pub struct ClassifiedFocus<'a> {
 impl ClassifiedFocus<'_> {
     pub(super) fn verify_under_grab(
         &self,
-        window_name: &str,
         deadline: Instant,
-    ) -> Result<(), &'static str> {
-        // Bound the entire chain on our side: no individual AT-SPI call can
-        // wait out a D-Bus default timeout while the X server is grabbed.
-        let deadline = deadline.min(Instant::now() + Duration::from_millis(75));
-        let result = atspi::bounded(deadline, async {
-            Ok(tree::verify_keyboard_focus(self.open, &self.object, &self.role, window_name).await)
-        })
+    ) -> Result<Option<tree::ScreenExtents>, &'static str> {
+        // Share the X11 chain deadline; no AT-SPI call may wait out a D-Bus
+        // default timeout while the X server is grabbed.
+        let result = desk_step!(
+            "keyboard",
+            "under-grab AT-SPI verification deadline",
+            atspi::bounded(deadline, async {
+                Ok(tree::verify_keyboard_focus(self.open, &self.object, &self.role).await)
+            })
+        )
         .map_err(|_| FOCUS_UNREADABLE)?;
         if Instant::now() >= deadline {
             return Err(FOCUS_UNREADABLE);
@@ -101,6 +103,15 @@ impl KeyboardFocus {
             return Err(FOCUS_UNREADABLE);
         }
         #[cfg(feature = "desk-probe")]
+        if cerebellum_linux::desk_trace::is_recording() {
+            let title = target.seat.connection.net_wm_name(target.window.id);
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "pre-grab X window name",
+                format_args!("_NET_WM_NAME={title:?}"),
+            );
+        }
+        #[cfg(feature = "desk-probe")]
         let _guard =
             cerebellum_linux::desk_trace::phase("keyboard", "recheck X input focus after AT-SPI");
         target.require_active()?;
@@ -115,24 +126,44 @@ impl KeyboardFocus {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
         let open = &self.open;
-        let object = atspi::bounded(deadline, tree::focused(open)).map_err(|_| FOCUS_UNREADABLE)?;
+        let object = desk_step!(
+            "keyboard",
+            "pre-grab select sole focused AT-SPI object",
+            atspi::bounded(deadline, tree::focused(open))
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
         #[cfg(feature = "desk-probe")]
         let _classify = cerebellum_linux::desk_trace::phase(
             "keyboard",
             "classify focused field and capture optional readback",
         );
-        let (role, _) = atspi::bounded(deadline, async {
-            Ok(tree::keyboard_floor(open, &object).await)
-        })
-        .map_err(|_| FOCUS_UNREADABLE)??;
+        let floor = desk_step!(
+            "keyboard",
+            "pre-grab classify AT-SPI field and ancestry",
+            atspi::bounded(deadline, async {
+                Ok(tree::keyboard_floor(open, &object).await)
+            })
+            .map_err(|_| FOCUS_UNREADABLE)
+            .flatten()
+        )?;
         let before = read_before
             .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
             .flatten();
+        #[cfg(feature = "desk-probe")]
+        if cerebellum_linux::desk_trace::is_recording() {
+            tree::trace_keyboard_classification(
+                open,
+                &object,
+                &floor.role,
+                floor.window_ancestor.as_ref(),
+                deadline,
+            );
+        }
         Ok((
             ClassifiedFocus {
                 open,
                 object: object.clone(),
-                role,
+                role: floor.role,
             },
             Arc::new(Token {
                 object,

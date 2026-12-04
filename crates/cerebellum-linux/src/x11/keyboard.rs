@@ -29,6 +29,7 @@ impl Connection {
     }
 
     /// Read only the EWMH UTF-8 name; do not substitute a legacy title.
+    #[cfg(feature = "desk-probe")]
     pub fn net_wm_name(&self, window: u32) -> Result<String, Error> {
         const MAX_TITLE_WORDS: u32 = 1024;
         check_request_deadline()?;

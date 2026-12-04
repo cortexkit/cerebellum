@@ -36,6 +36,11 @@ tests=(
     native_x11_background_unreadable_focus_is_refused_and_restored
     native_x11_background_focus_read_spends_the_fronting_bound
     native_x11_active_typing_still_confirms_a_text_change
+    native_x11_active_typing_accepts_unset_atspi_window_active
+    native_x11_refuses_extents_in_sibling_toplevel
+    native_x11_refuses_ambiguous_toplevels_without_screen_position
+    native_x11_types_in_only_mapped_toplevel_without_screen_position
+    native_x11_refuses_embedded_child_on_a_second_x_client
     native_x11_releases_the_key_without_rereading_accessibility
     native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_on_error
     native_x11_exact_focus_refuses_two_focused_accessibles

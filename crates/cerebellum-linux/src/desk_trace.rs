@@ -226,6 +226,10 @@ pub fn phase(function: &'static str, request: &'static str) -> Phase {
     )
 }
 
+pub fn is_recording() -> bool {
+    CONTEXT.try_with(|_| ()).is_ok()
+}
+
 pub fn note(function: &'static str, request: &'static str, detail: fmt::Arguments<'_>) {
     let _ = CONTEXT.try_with(|context| {
         append(

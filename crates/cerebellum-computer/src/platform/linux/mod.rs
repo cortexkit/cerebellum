@@ -14,6 +14,16 @@ use serde::{Deserialize, Serialize};
 use super::{DriverError, ProcessGrant};
 use crate::app_state::source::{ElementHandle, ElementToken, RawAppState, RawElement, ReadBounds};
 
+macro_rules! desk_step {
+    ($function:expr, $request:expr, $result:expr) => {{
+        #[cfg(feature = "desk-probe")]
+        let result = cerebellum_linux::desk_step!($function, $request, $result);
+        #[cfg(not(feature = "desk-probe"))]
+        let result = $result;
+        result
+    }};
+}
+
 mod actions;
 pub use actions::{ClassifiedFocus, KeyboardFocus};
 pub mod input;
