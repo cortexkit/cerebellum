@@ -13,7 +13,7 @@ use cerebellum_windows::writability::{
 use cerebellum_windows::{
     desk_note, desk_step, lock_image_file, retain_image_process, shell_window_facts,
     system_windows_directory, ImageMappingReading, ImageNamespace, ImageVolume, MicrosoftRootFacts,
-    RetainedProcessHandle, ShellWindowFacts,
+    RetainedProcessHandle, ShellWindowFacts, TokenElevationType,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -436,11 +436,11 @@ fn require_logon(
     }
     let evaluated = desk_step!(
         "console.evaluated_effective_groups",
-        effective_groups(&evaluated.groups, admins)
+        effective_groups(evaluated, admins)
     )?;
     let witness = desk_step!(
         "console.shell_effective_groups",
-        effective_groups(&witness.groups, admins)
+        effective_groups(witness, admins)
     )?;
     if !groups_match(&evaluated, &witness, admins) {
         desk_note!("console.require_logon", "effective group mismatch");
@@ -460,16 +460,51 @@ fn logon_group(groups: &[(Vec<u8>, u32)]) -> Result<(&[u8], u32), IdentityError>
     Ok((sid, *attrs))
 }
 
+// Well-known S-1-5-114: Local account and member of Administrators group.
+const LOCAL_ACCOUNT_ADMINISTRATOR_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 114, 0, 0, 0];
+
 fn effective_groups<'a>(
-    groups: &'a [(Vec<u8>, u32)],
+    token: &'a DesktopTokenFacts,
     admins: &[u8],
 ) -> Result<BTreeMap<&'a [u8], u32>, IdentityError> {
     let mut set = BTreeMap::new();
-    for (sid, &attrs) in groups.iter().map(|(sid, attrs)| (sid.as_slice(), attrs)) {
-        if sid != admins && attrs & SE_GROUP_USE_FOR_DENY_ONLY != 0 {
+    for (sid, attrs) in &token.groups {
+        let sid = sid.as_slice();
+        if sid != admins
+            && sid != LOCAL_ACCOUNT_ADMINISTRATOR_SID
+            && attrs & SE_GROUP_USE_FOR_DENY_ONLY != 0
+        {
+            desk_note!("console.effective_groups", "unexpected deny-only group");
             return Err(IdentityError::ReadingUnavailable);
         }
-        if set.insert(sid, attrs).is_some() {
+        if set.insert(sid, *attrs).is_some() {
+            desk_note!("console.effective_groups", "duplicate group SID");
+            return Err(IdentityError::ReadingUnavailable);
+        }
+    }
+    if let Some(&attrs) = set.get(LOCAL_ACCOUNT_ADMINISTRATOR_SID) {
+        let deny_only = |flags| {
+            flags
+                & (SE_GROUP_USE_FOR_DENY_ONLY
+                    | SE_GROUP_ENABLED
+                    | SE_GROUP_ENABLED_BY_DEFAULT
+                    | SE_GROUP_LOGON_ID)
+                == SE_GROUP_USE_FOR_DENY_ONLY
+        };
+        // A limited UAC token can carry both local-admin groups as deny-only.
+        // Other filtered SIDs (for example Backup Operators and Power Users)
+        // stay refused unless observed as deny-only on a limited token from
+        // a real Windows console logon and reviewed separately.
+        let admin_attrs = set.get(admins).copied();
+        if token.elevation_type != Some(TokenElevationType::Limited)
+            || !deny_only(attrs)
+            || !admin_attrs.is_some_and(deny_only)
+        {
+            desk_note!(
+                "console.effective_groups",
+                "local-admin pair not deny-only on a limited token: S-1-5-114={attrs:#010x} BA={admin_attrs:08x?} elevation_type={:?}",
+                token.elevation_type
+            );
             return Err(IdentityError::ReadingUnavailable);
         }
     }

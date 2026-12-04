@@ -1,6 +1,8 @@
 //! Account, group and privilege readings for the desktop ACL subject.
 
 use super::*;
+use crate::token_facts::token_elevation_type;
+use crate::TokenElevationType;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{ERROR_BAD_LENGTH, HANDLE, LUID};
 #[cfg(test)]
@@ -143,6 +145,7 @@ pub struct DesktopTokenFacts {
     pub user_sid: Vec<u8>,
     pub groups: Vec<(Vec<u8>, u32)>,
     pub elevated: bool,
+    pub elevation_type: Option<TokenElevationType>,
     pub restricted: bool,
     pub ownership_privilege: Option<bool>,
     pub token_id: (u32, i32),
@@ -234,6 +237,12 @@ fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
     )?
     .TokenIsElevated
         != 0;
+    let elevation_type = crate::desk_step!(
+        "GetTokenInformation(TokenElevationType)",
+        token_elevation_type(token)
+    )
+    .ok();
+    crate::desk_note!("token.elevation_type", "{elevation_type:?}");
     let restricted = unsafe { IsTokenRestricted(token) } != 0;
     let ownership_privilege =
         crate::desk_step!("token.ownership_privilege", ownership_privilege(token)).ok();
@@ -251,6 +260,7 @@ fn read_token(token: HANDLE) -> io::Result<DesktopTokenFacts> {
         user_sid,
         groups,
         elevated,
+        elevation_type,
         restricted,
         ownership_privilege,
         token_id: build_id(stats.TokenId),

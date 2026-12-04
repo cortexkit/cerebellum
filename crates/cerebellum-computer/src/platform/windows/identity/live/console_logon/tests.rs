@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_windows::TokenElevationType;
 use std::time::Duration;
 
 fn token_facts() -> DesktopTokenFacts {
@@ -12,6 +13,7 @@ fn token_facts() -> DesktopTokenFacts {
             (vec![4], SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT),
         ],
         elevated: false,
+        elevation_type: Some(TokenElevationType::Default),
         restricted: false,
         ownership_privilege: Some(false),
         token_id: (12, 0),
@@ -110,6 +112,76 @@ fn windows_console_logon_only_accepts_administrators_filter_toward_witness() {
         require_logon(&[1], 4, &disabled, &deny_only, &[4]).is_err(),
         "console proof accepted: disabled evaluated Administrators against deny-only witness"
     );
+}
+
+fn limited_local_admin_facts() -> DesktopTokenFacts {
+    let local_admin = vec![1, 1, 0, 0, 0, 0, 0, 5, 114, 0, 0, 0];
+    let mut token = token_facts();
+    token.elevation_type = Some(TokenElevationType::Limited);
+    token.groups[2].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+    token.groups.push((local_admin, SE_GROUP_USE_FOR_DENY_ONLY));
+    token
+}
+
+#[test]
+fn windows_console_logon_local_admin_sid_accepts_the_deny_only_pair_on_limited_tokens() {
+    let limited = limited_local_admin_facts();
+    require_logon(&[1], 4, &limited, &limited, &[4])
+        .expect("matching medium tokens with both local admin groups deny-only must agree");
+}
+
+#[test]
+fn windows_console_logon_local_admin_sid_refuses_mismatches_and_other_deny_only_sids() {
+    let limited = limited_local_admin_facts();
+    for (name, changed) in [
+        ("Administrators not deny-only", {
+            let mut token = limited.clone();
+            token.groups[2].1 = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+            token
+        }),
+        ("Administrators missing", {
+            let mut token = limited.clone();
+            token.groups.remove(2);
+            token
+        }),
+        ("S-1-5-114 enabled", {
+            let mut token = limited.clone();
+            token.groups[3].1 = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+            token
+        }),
+        ("extra deny-only S-1-5-113", {
+            let mut token = limited.clone();
+            let another_sid = vec![1, 1, 0, 0, 0, 0, 0, 5, 113, 0, 0, 0];
+            token.groups.push((another_sid, SE_GROUP_USE_FOR_DENY_ONLY));
+            token
+        }),
+    ] {
+        for (evaluated, witness) in [
+            (&changed, &limited),
+            (&limited, &changed),
+            (&changed, &changed),
+        ] {
+            assert!(
+                require_logon(&[1], 4, evaluated, witness, &[4]).is_err(),
+                "accepted: {name}"
+            );
+        }
+    }
+    for elevation_type in [
+        Some(TokenElevationType::Default),
+        Some(TokenElevationType::Full),
+        None,
+    ] {
+        let changed = DesktopTokenFacts {
+            elevation_type,
+            ..limited.clone()
+        };
+        assert!(
+            require_logon(&[1], 4, &changed, &limited, &[4]).is_err()
+                && require_logon(&[1], 4, &limited, &changed, &[4]).is_err(),
+            "accepted a token with {elevation_type:?} elevation type"
+        );
+    }
 }
 
 #[test]
