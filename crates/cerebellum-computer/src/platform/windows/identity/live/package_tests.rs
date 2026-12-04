@@ -1,4 +1,4 @@
-use super::package::full_package;
+use super::package::{full_package, package_on_machine_volume};
 use super::tests::exact_fixture;
 use super::*;
 use cerebellum_windows::identity::DosPathReading;
@@ -181,4 +181,118 @@ fn windows_full_package_reparse_point_in_either_path_refuses() {
         );
         assert!(result.is_err());
     }
+}
+
+const PACKAGE_ROOT: &str = r"C:\Program Files\WindowsApps";
+const TERMINAL_NAME: &str = "Microsoft.WindowsTerminal_1.25.3131.0_arm64__8wekyb3d8bbwe";
+const TERMINAL_INSTALL: &str =
+    r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_arm64__8wekyb3d8bbwe";
+const TERMINAL_IMAGE: &str = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_arm64__8wekyb3d8bbwe\WindowsTerminal.exe";
+
+fn denied_walk(_: &str) -> std::io::Result<DosPathReading> {
+    Err(std::io::Error::from_raw_os_error(5))
+}
+
+fn machine_package(install: &str, image: &str) -> std::io::Result<bool> {
+    package_on_machine_volume(
+        TERMINAL_NAME,
+        Path::new(install),
+        Path::new(image),
+        Ok(PACKAGE_ROOT.into()),
+        || Ok(Vec::new()),
+        denied_walk,
+    )
+}
+
+#[test]
+fn windows_full_package_machine_root_accepts_terminal_run_8_paths_without_object_access() {
+    assert!(machine_package(TERMINAL_INSTALL, TERMINAL_IMAGE).unwrap());
+    let install = format!("\\\\?\\{}\\", TERMINAL_INSTALL.to_ascii_uppercase());
+    assert!(machine_package(&install, TERMINAL_IMAGE).unwrap());
+}
+
+#[test]
+fn windows_full_package_machine_root_accepts_a_system_listed_secondary_volume() {
+    let install = format!(r"D:\WindowsApps\{TERMINAL_NAME}");
+    let image = format!(r"{install}\WindowsTerminal.exe");
+    assert!(package_on_machine_volume(
+        TERMINAL_NAME,
+        Path::new(&install),
+        Path::new(&image),
+        Ok(PACKAGE_ROOT.into()),
+        || Ok(vec![r"D:\WindowsApps".into()]),
+        denied_walk,
+    )
+    .unwrap());
+}
+
+#[test]
+fn windows_full_package_machine_root_outside_install_still_uses_the_object_walk() {
+    let image = r"C:\Install\WindowsTerminal.exe";
+    let mut opened = Vec::new();
+    assert!(package_on_machine_volume(
+        TERMINAL_NAME,
+        Path::new(r"C:\Install"),
+        Path::new(image),
+        Ok(PACKAGE_ROOT.into()),
+        || Ok(Vec::new()),
+        |path| {
+            opened.push(path.to_owned());
+            Ok(reading(Some(path.into()), path == r"C:\Install"))
+        },
+    )
+    .unwrap());
+    assert_eq!(opened, [r"C:\Install", image]);
+}
+
+#[test]
+fn windows_full_package_machine_root_refuses_other_package_names_and_non_descendant_images() {
+    let other = format!(r"{PACKAGE_ROOT}\Other.Package_1.0.0.0_arm64__8wekyb3d8bbwe");
+    let other_image = format!(r"{other}\WindowsTerminal.exe");
+    for (install, image) in [
+        (other.as_str(), other_image.as_str()),
+        (TERMINAL_INSTALL, other_image.as_str()),
+        (TERMINAL_INSTALL, TERMINAL_INSTALL),
+    ] {
+        let result = machine_package(install, image);
+        assert!(result.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
+    }
+}
+
+#[test]
+fn windows_full_package_machine_root_refuses_short_names_and_parent_traversal() {
+    for suffix in [
+        r"WINDOW~1.EXE",
+        r"SHORTDIR\WindowsTerminal.exe",
+        r"..\WindowsTerminal.exe",
+    ] {
+        let image = format!(r"{TERMINAL_INSTALL}\{suffix}");
+        let result = machine_package(TERMINAL_INSTALL, &image);
+        assert!(result.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
+    }
+}
+
+#[test]
+fn windows_full_package_machine_root_prefix_sibling_does_not_get_a_textual_verdict() {
+    let sibling = format!(r"{PACKAGE_ROOT}X\{TERMINAL_NAME}");
+    let image = format!(r"{sibling}\WindowsTerminal.exe");
+    assert_eq!(
+        machine_package(&sibling, &image)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(5)
+    );
+}
+
+#[test]
+fn windows_full_package_machine_root_unreadable_default_keeps_the_blocking_walk() {
+    let result = package_on_machine_volume(
+        TERMINAL_NAME,
+        Path::new(TERMINAL_INSTALL),
+        Path::new(TERMINAL_IMAGE),
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+        || panic!("the default machine root was unreadable"),
+        denied_walk,
+    );
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
 }

@@ -148,3 +148,15 @@ pub(super) fn full_package(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+pub(super) fn package_on_machine_volume(
+    _name: &str,
+    install: &Path,
+    image: &Path,
+    _default_root: io::Result<std::path::PathBuf>,
+    _other_roots: impl FnOnce() -> io::Result<Vec<std::path::PathBuf>>,
+    read_path: impl FnMut(&str) -> io::Result<DosPathReading>,
+) -> io::Result<bool> {
+    full_package(install, image, read_path)
+}
