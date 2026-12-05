@@ -191,6 +191,14 @@ impl Seat {
     fn require_unchanged_focus(&self, since: u64) -> Result<(), &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
+        #[cfg(feature = "desk-probe")]
+        if observer.focus_changes != since {
+            cerebellum_linux::desk_trace::note(
+                "X11 focus watch",
+                "focus generation mismatch",
+                format_args!("expected={since} observed={}", observer.focus_changes),
+            );
+        }
         (observer.focus_changes == since).then_some(()).ok_or(FOCUS)
     }
 
@@ -526,9 +534,21 @@ impl Observer {
                 }
                 InputReading::Focus(id) if self.focus_watch == Some(id) => {
                     self.focus_changes = self.focus_changes.wrapping_add(1);
+                    #[cfg(feature = "desk-probe")]
+                    cerebellum_linux::desk_trace::note(
+                        "X11 focus watch",
+                        "advance generation for watched focus event",
+                        format_args!("xid={id:#x} generation={}", self.focus_changes),
+                    );
                 }
                 InputReading::ActiveWindowChanged => {
                     self.focus_changes = self.focus_changes.wrapping_add(1);
+                    #[cfg(feature = "desk-probe")]
+                    cerebellum_linux::desk_trace::note(
+                        "X11 focus watch",
+                        "advance generation for active-window property event",
+                        format_args!("generation={}", self.focus_changes),
+                    );
                 }
                 InputReading::Focus(_) => {}
                 InputReading::ButtonReleased { .. } => {}
@@ -772,19 +792,43 @@ pub fn ancestors(x: &Connection, window: u32) -> Result<Vec<u32>, &'static str> 
 
 pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool, &'static str> {
     let _operation = x11::operation_scope();
-    if x.active_window().map_err(|_| FOCUS)? != Some(window) {
+    let active = desk_step!(
+        "X11 active target",
+        "read active-window XID",
+        x.active_window().map_err(|_| FOCUS)
+    )?;
+    if active != Some(window) {
+        #[cfg(feature = "desk-probe")]
+        cerebellum_linux::desk_trace::note(
+            "X11 active target",
+            "active-window XID mismatch",
+            format_args!("expected={window:#x} observed={active:#x?}"),
+        );
         return Ok(false);
     }
-    let focused = x.input_focus().ok().flatten().ok_or(FOCUS)?;
-    if !ancestors(x, focused)?.contains(&window)
-        || generation_of(x, focused).map_err(|_| FOCUS)?
-            != (
-                grant.pid,
-                kernel_generation(&grant.process_generation_evidence),
-            )
-    {
-        return Err(FOCUS);
-    }
+    let focused = desk_step!(
+        "X11 active target",
+        "read usable input-focus XID",
+        x.input_focus().ok().flatten().ok_or(FOCUS)
+    )?;
+    desk_step!(
+        "X11 active target",
+        "verify input focus is inside target",
+        ancestors(x, focused).and_then(|chain| chain.contains(&window).then_some(()).ok_or(FOCUS))
+    )?;
+    desk_step!(
+        "X11 active target",
+        "verify input-focus owner generation",
+        generation_of(x, focused)
+            .map_err(|_| FOCUS)
+            .and_then(|owner| {
+                let expected = (
+                    grant.pid,
+                    kernel_generation(&grant.process_generation_evidence),
+                );
+                (owner == expected).then_some(()).ok_or(FOCUS)
+            })
+    )?;
     Ok(true)
 }
 

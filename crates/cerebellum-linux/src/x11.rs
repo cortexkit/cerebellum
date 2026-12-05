@@ -1154,11 +1154,29 @@ impl Connection {
                 Event::FocusIn(e)
                     if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
                 {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "FocusIn",
+                        format_args!(
+                            "event={:#x} mode={:?} detail={:?} sequence={sequence}",
+                            e.event, e.mode, e.detail
+                        ),
+                    );
                     InputReading::Focus(e.event)
                 }
                 Event::FocusOut(e)
                     if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
                 {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "FocusOut",
+                        format_args!(
+                            "event={:#x} mode={:?} detail={:?} sequence={sequence}",
+                            e.event, e.mode, e.detail
+                        ),
+                    );
                     InputReading::Focus(e.event)
                 }
                 Event::PropertyNotify(e)
@@ -1166,6 +1184,15 @@ impl Connection {
                         && e.window == self.root()
                         && e.atom == self.atoms.active =>
                 {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "PropertyNotify _NET_ACTIVE_WINDOW",
+                        format_args!(
+                            "root={:#x} state={:?} server_time={} sequence={sequence}",
+                            e.window, e.state, e.time
+                        ),
+                    );
                     InputReading::ActiveWindowChanged
                 }
                 Event::XkbNewKeyboardNotify(event) if event.response_type & 0x80 == 0 => {
@@ -1416,6 +1443,15 @@ impl Connection {
             .send_read(|| self.wire.get_input_focus())?
             .reply()?
             .focus;
+        #[cfg(feature = "desk-probe")]
+        crate::desk_trace::note(
+            "Connection::input_focus",
+            "GetInputFocus reply",
+            format_args!(
+                "xid={focus:#x} client_base={:#x?}",
+                (focus > 1).then(|| focus & !self.resource_id_mask())
+            ),
+        );
         Ok((focus > 1).then_some(focus))
     }
 
@@ -1633,14 +1669,21 @@ impl Connection {
     }
 
     pub fn active_window(&self) -> Result<Option<u32>, Error> {
-        Ok(desk_step!(
+        let active = desk_step!(
             "Connection::active_window",
             "GetProperty _NET_ACTIVE_WINDOW",
             self.window_property(self.atoms.active, 1)
         )?
         .first()
         .copied()
-        .filter(|window| *window != 0))
+        .filter(|window| *window != 0);
+        #[cfg(feature = "desk-probe")]
+        crate::desk_trace::note(
+            "Connection::active_window",
+            "_NET_ACTIVE_WINDOW value",
+            format_args!("xid={active:#x?}"),
+        );
+        Ok(active)
     }
 
     pub fn compositor(&self) -> Result<Option<u32>, Error> {
