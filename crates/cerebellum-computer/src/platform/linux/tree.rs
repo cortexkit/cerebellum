@@ -285,12 +285,30 @@ pub(super) async fn reclassify_keyboard_focus(
     Ok(floor.lineage)
 }
 
+/// What a focus-uniqueness proof read. A children change on any of it can
+/// change which object is the only focused one.
+pub(super) enum UniquenessReads {
+    /// Collection.GetMatches searched this application's whole tree.
+    Application(String),
+    /// The tree walk read exactly these nodes.
+    Nodes(HashSet<Object>),
+}
+
+impl UniquenessReads {
+    pub(super) fn includes(&self, object: &Object) -> bool {
+        match self {
+            Self::Application(peer) => object.peer == *peer,
+            Self::Nodes(nodes) => nodes.contains(object),
+        }
+    }
+}
+
 pub(super) async fn verify_keyboard_focus_uniqueness(
     open: &Open,
     object: &Object,
     qt_anchored: bool,
-) -> Result<(), FocusProofError> {
-    let observed = desk_step!(
+) -> Result<UniquenessReads, FocusProofError> {
+    let (observed, reads) = desk_step!(
         "keyboard",
         "pre-grab select AT-SPI focus",
         focused(
@@ -311,7 +329,7 @@ pub(super) async fn verify_keyboard_focus_uniqueness(
         );
         return Err("focus_unreadable".into());
     }
-    Ok(())
+    Ok(reads)
 }
 
 pub(super) async fn focus_extents(
@@ -366,7 +384,8 @@ pub(super) fn focused_before_grab(
             #[cfg(feature = "desk-probe")]
             Some(&mut refused),
         ),
-    );
+    )
+    .map(|(object, _)| object);
     #[cfg(feature = "desk-probe")]
     if refused && cerebellum_linux::desk_trace::is_recording() {
         trace_refused_focus(open, deadline);
@@ -378,7 +397,7 @@ async fn focused(
     open: &Open,
     anchor: Option<&Object>,
     #[cfg(feature = "desk-probe")] mut refused: Option<&mut bool>,
-) -> Result<Object, Error> {
+) -> Result<(Object, UniquenessReads), Error> {
     let mut refuse = |reason| {
         #[cfg(feature = "desk-probe")]
         if let Some(refused) = refused.as_deref_mut() {
@@ -399,7 +418,10 @@ async fn focused(
             Ok(matches) => {
                 return match matches.as_slice() {
                     [Some(object)] if object.peer == open.root.peer && *object != open.root => {
-                        Ok(object.clone())
+                        Ok((
+                            object.clone(),
+                            UniquenessReads::Application(open.root.peer.clone()),
+                        ))
                     }
                     [_, _, ..] => Err(refuse(MULTIPLE_FOCUS)),
                     _ => Err(Error::Unreadable),
@@ -475,7 +497,8 @@ async fn focused(
             pending.extend(reading.children.into_iter().map(|child| (child, depth + 1)));
         }
     }
-    found.ok_or_else(|| refuse("no supported focus selection"))
+    let found = found.ok_or_else(|| refuse("no supported focus selection"))?;
+    Ok((found, UniquenessReads::Nodes(seen)))
 }
 
 async fn record_focus(

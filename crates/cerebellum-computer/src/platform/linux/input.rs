@@ -188,6 +188,10 @@ impl Seat {
         Ok(observer.focus_changes)
     }
 
+    /// A changed count refuses the step, but it is not evidence of person
+    /// input or of a real focus move: it counts every FocusIn/FocusOut and
+    /// `_NET_ACTIVE_WINDOW` notification, including rewrites of the same
+    /// value, and cannot tell who caused them.
     fn require_unchanged_focus(&self, since: u64) -> Result<(), &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
@@ -246,15 +250,18 @@ impl Seat {
     }
 
     /// Keep the post receipt separate from its evidence so an unverified
-    /// down post still gets a paired release.
+    /// down post still gets a paired release. `last_check` runs while the
+    /// observer is held, immediately before the XTEST request; when it
+    /// refuses, nothing is sent.
     pub(super) fn post_planned_key(
         &self,
         code: u8,
         down: bool,
         map: &KeyboardMap,
         pivot: &mut KeyboardPivot,
+        last_check: impl FnOnce() -> Result<(), &'static str>,
         after_post: impl FnOnce(),
-    ) -> Result<Result<(), &'static str>, Error> {
+    ) -> Result<KeyPost, Error> {
         #[cfg(feature = "desk-probe")]
         let queue = cerebellum_linux::desk_trace::phase("keyboard", "lock observer for next post");
         let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
@@ -270,7 +277,10 @@ impl Seat {
                 "XTEST key release request"
             },
         );
-        let sequence = self.connection.post_key(code, down)?;
+        let sequence = match self.connection.post_key_after(code, down, last_check)? {
+            Ok(sequence) => sequence,
+            Err(reason) => return Ok(KeyPost::Withheld(reason)),
+        };
         #[cfg(feature = "desk-probe")]
         drop(sending);
         after_post();
@@ -278,20 +288,21 @@ impl Seat {
         let _confirmation =
             cerebellum_linux::desk_trace::phase("keyboard", "confirm XTEST echo and keyboard map");
         let echo = pivot.echo(sequence, RawInput::Key(u32::from(code), down));
-        Ok(self
-            .consume(&mut observer, Some(echo), Some(map))
-            .and_then(|pivoted| {
-                pivot.confirm(before, observer.sample(), pivoted)?;
-                if !pivoted
-                    && self
-                        .connection
-                        .keyboard_device_map_matches(observer.devices.keyboard_master, map)
-                        != Ok(true)
-                {
-                    return Err(keyboard::MAP);
-                }
-                Ok(())
-            }))
+        Ok(KeyPost::Sent(
+            self.consume(&mut observer, Some(echo), Some(map))
+                .and_then(|pivoted| {
+                    pivot.confirm(before, observer.sample(), pivoted)?;
+                    if !pivoted
+                        && self
+                            .connection
+                            .keyboard_device_map_matches(observer.devices.keyboard_master, map)
+                            != Ok(true)
+                    {
+                        return Err(keyboard::MAP);
+                    }
+                    Ok(())
+                }),
+        ))
     }
 
     /// Cleanup may still post a release after observation has failed, but
@@ -770,6 +781,14 @@ pub fn target_window(
         return Ok((id, stack));
     }
     Err("window_not_mapped")
+}
+
+/// The outcome of one planned key post.
+pub(super) enum KeyPost {
+    /// The last check before the request refused it: nothing was sent.
+    Withheld(&'static str),
+    /// XTEST accepted the request; the result is its echo and map evidence.
+    Sent(Result<(), &'static str>),
 }
 
 /// Includes the window itself and the root; rejects an unreadable ancestry.

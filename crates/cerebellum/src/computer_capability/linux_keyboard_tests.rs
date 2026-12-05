@@ -1528,7 +1528,11 @@ fn assert_first_tap_only(rig: &KeyboardRig, stack: &[u32], reply: &Value) {
 }
 
 async fn type_after_floor_event(event: Option<KeyboardEvent>) {
-    let rig = KeyboardRig::start_fixture(None, true).await;
+    type_after_floor_event_on(event, true).await;
+}
+
+async fn type_after_floor_event_on(event: Option<KeyboardEvent>, collection: bool) {
+    let rig = KeyboardRig::start_fixture(None, collection).await;
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
@@ -1574,6 +1578,15 @@ async fn type_after_floor_event(event: Option<KeyboardEvent>) {
                         .effects
                         .keyboard_entry_in_second_window
                         .store(true, AtomicOrdering::SeqCst),
+                    // The field now carries a payment hint the attribute
+                    // read before this point did not see.
+                    KeyboardEvent::EditorAttributesChanged => app
+                        .effects
+                        .entry_payment
+                        .store(true, AtomicOrdering::SeqCst),
+                    // A branch the uniqueness proof read, outside the
+                    // field's ancestry, announces new children.
+                    KeyboardEvent::PaymentChildAdded => {}
                     _ => unreachable!("not a pre-grab floor fixture event"),
                 }
                 runtime.block_on(app.emit_keyboard_event(event));
@@ -1611,6 +1624,44 @@ async fn native_x11_pre_grab_floor_refuses_announced_reparent() {
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_pre_grab_floor_posts_for_unchanged_field() {
     type_after_floor_event(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_attribute_change_after_the_attribute_read_refuses_the_down() {
+    type_after_floor_event(Some(KeyboardEvent::EditorAttributesChanged)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_children_change_on_a_walked_branch_refuses_the_down() {
+    for collection in [true, false] {
+        type_after_floor_event_on(Some(KeyboardEvent::PaymentChildAdded), collection).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_floor_change_after_the_under_grab_drain_withholds_the_down() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let app = rig.app.clone();
+    let runtime = tokio::runtime::Handle::current();
+    cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, move || {
+        // The under-grab drain has already run for this down.
+        app.effects
+            .entry_payment
+            .store(true, AtomicOrdering::SeqCst);
+        runtime.block_on(app.emit_keyboard_event(KeyboardEvent::EditorAttributesChanged));
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2405,6 +2456,26 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_cutoff_reached_after_admission_withholds_the_down() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, || {
+        // The down was admitted before the input cutoff; a delay while it
+        // waits for the observer carries it past the cutoff before sending.
+        wait_into_typing_restore_reserve();
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_does_not_grab_when_next_tap_cannot_fit() {
     let cutoff = Arc::new(std::sync::OnceLock::new());
     let deadline = cutoff.clone();
@@ -2811,10 +2882,13 @@ async fn native_x11_late_xi2_grab_on_intermediate_delivery_window_refuses() {
     let device = rig.devices.keyboard_master;
     let middle = desk.target_child();
     let leaf = desk.nested_child(middle);
+    // Focus the innermost window: a route through child windows under the
+    // pointer is refused outright, but `middle` is still an intermediate
+    // window between the root and the focus.
+    desk.focus_child(leaf);
     cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
         &seat.connection,
         move || {
-            desk.warp_pointer(leaf);
             desk.xi_grab_for(middle, device, code, 0, true);
         },
     );
@@ -2886,13 +2960,26 @@ async fn native_x11_pointer_over_foreign_child_refuses_before_posts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_focus_with_a_mapped_child_refuses_whatever_the_pointer() {
+    let rig = KeyboardRig::start().await;
+    // A child of the focused window from the same client: the person can
+    // move the pointer into or out of it after the last route check.
+    let child = rig.desk.target_child();
+    for pointer in [child, rig.desk.frame] {
+        rig.desk.warp_pointer(pointer);
+        assert_active_keyboard_refusal(&rig, "focus_unreadable").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_route_change_after_post_reports_unknown_and_releases() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
-    let child = rig.desk.target_child();
+    let elsewhere = rig.desk.previous;
     cerebellum_linux::x11::fixture::keyboard::after_next_key_post_on_wire(
         &seat.connection,
-        move |wire| cerebellum_linux::x11::fixture::keyboard::warp_pointer_on_wire(wire, child),
+        move |wire| cerebellum_linux::x11::fixture::keyboard::focus_on_wire(wire, elsewhere),
     );
     let reply = rig.type_text("ab").await;
     assert_eq!(reply["reason"], "focus_changed", "{reply}");

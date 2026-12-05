@@ -3,7 +3,7 @@
 use cerebellum_linux::x11::{Connection, KeyboardGrab, Rect};
 
 use super::Target;
-use crate::platform::linux::input::{ancestors, keyboard::Step, FOCUS, MAX_ANCESTORS};
+use crate::platform::linux::input::{ancestors, keyboard::Step, FOCUS};
 use crate::platform::linux::{kernel_generation, pointer::client_geometry};
 
 pub(in crate::platform::linux) const UNREADABLE: &str = "focus_unreadable";
@@ -26,7 +26,7 @@ impl DeliveryPath {
         if !windows.contains(&xid) {
             return Err(FOCUS);
         }
-        windows.extend(pointer_descendants(x, &windows)?);
+        require_pointer_independent_route(x, focus)?;
         let mask = x.resource_id_mask();
         let base = xid & !mask;
         if mask == 0 || x.resource_client(xid) != Ok(base) {
@@ -81,39 +81,32 @@ impl DeliveryPath {
         Ok(())
     }
 
-    // The ancestry is stable while we hold GrabServer, but hardware input can
-    // still move the pointer. Re-read the route without repeating XRes calls.
+    // The ancestry is stable while we hold GrabServer, and the route does not
+    // depend on the pointer. Re-read the focus without repeating XRes calls.
     pub(super) fn check(&self, x: &Connection) -> Result<(), &'static str> {
-        let (prefix, descendants) = self.windows.split_at(self.focus_index + 1);
-        if x.input_focus().map_err(|_| FOCUS)? != prefix.last().copied()
-            || pointer_descendants(x, prefix).map_err(|_| FOCUS)? != descendants
-        {
+        if x.input_focus().map_err(|_| FOCUS)? != self.windows.get(self.focus_index).copied() {
             return Err(FOCUS);
         }
         Ok(())
     }
 }
 
-fn pointer_descendants(x: &Connection, root_to_focus: &[u32]) -> Result<Vec<u32>, &'static str> {
-    for pair in root_to_focus.windows(2) {
-        if x.pointer_child(pair[0]).map_err(|_| UNREADABLE)? != Some(pair[1]) {
-            // The pointer is outside the focus subtree; delivery starts at focus.
-            return Ok(Vec::new());
-        }
-    }
-    let mut window = *root_to_focus.last().ok_or(UNREADABLE)?;
-    let mut tail = Vec::new();
-    while let Some(child) = x.pointer_child(window).map_err(|_| UNREADABLE)? {
-        if root_to_focus.len() + tail.len() >= MAX_ANCESTORS
-            || root_to_focus.contains(&child)
-            || tail.contains(&child)
-        {
+/// X starts keyboard delivery at the window under the pointer when that
+/// window is inside the focus window, and at the focus window otherwise.
+/// GrabServer holds back other clients' requests, so nothing can create or
+/// map a child of the focus window until the grab ends, but it does not stop
+/// the person moving the pointer. Without a mapped child, every pointer
+/// position starts delivery at the focus window, so the route checked under
+/// the grab is the route the key takes. With one, a pointer move between the
+/// last check and the send could change the starting window unseen, so the
+/// route is refused rather than sampled.
+fn require_pointer_independent_route(x: &Connection, focus: u32) -> Result<(), &'static str> {
+    for child in x.tree(focus).map_err(|_| UNREADABLE)?.children {
+        if x.window_mapped(child).map_err(|_| UNREADABLE)? {
             return Err(UNREADABLE);
         }
-        tail.push(child);
-        window = child;
     }
-    Ok(tail)
+    Ok(())
 }
 
 pub(super) struct WindowSnapshot {

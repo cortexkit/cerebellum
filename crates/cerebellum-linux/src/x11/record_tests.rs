@@ -70,6 +70,8 @@ fn control(wire: Wire) -> Connection {
         #[cfg(feature = "x11-test-support")]
         before_image_read: Default::default(),
         #[cfg(feature = "x11-test-support")]
+        before_key_post: Default::default(),
+        #[cfg(feature = "x11-test-support")]
         after_key_post: Default::default(),
         #[cfg(feature = "x11-test-support")]
         after_button_press: Default::default(),

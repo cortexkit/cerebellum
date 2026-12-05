@@ -539,6 +539,8 @@ pub struct Connection {
     #[cfg(feature = "x11-test-support")]
     before_image_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
+    before_key_post: std::sync::Mutex<Option<fixture::keyboard::KeyPostHook>>,
+    #[cfg(feature = "x11-test-support")]
     after_key_post: std::sync::Mutex<Option<fixture::keyboard::KeyPostHook>>,
     #[cfg(feature = "x11-test-support")]
     after_button_press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -699,6 +701,8 @@ impl Connection {
             read_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "x11-test-support")]
             before_image_read: std::sync::Mutex::new(None),
+            #[cfg(feature = "x11-test-support")]
+            before_key_post: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
             after_key_post: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
@@ -1214,6 +1218,30 @@ impl Connection {
     }
 
     pub fn post_key(&self, code: u8, down: bool) -> Result<u64, Error> {
+        self.post_key_after(code, down, || Ok::<(), std::convert::Infallible>(()))?
+            .map_err(|never| match never {})
+    }
+
+    /// Post a key once `last_check` passes, running it right before the
+    /// request is written. When it fails nothing is sent and its error is
+    /// returned inside `Ok`.
+    pub fn post_key_after<E>(
+        &self,
+        code: u8,
+        down: bool,
+        last_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<u64, E>, Error> {
+        check_request_deadline()?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let before = self.before_key_post.lock().unwrap().take();
+            if let Some(before) = before {
+                before(self);
+            }
+        }
+        if let Err(error) = last_check() {
+            return Ok(Err(error));
+        }
         check_request_deadline()?;
         let kind = if down {
             xproto::KEY_PRESS_EVENT
@@ -1232,7 +1260,7 @@ impl Connection {
                 after(self);
             }
         }
-        Ok(sequence)
+        Ok(Ok(sequence))
     }
 
     pub fn keymap_pressed(&self) -> Result<[u8; 32], Error> {

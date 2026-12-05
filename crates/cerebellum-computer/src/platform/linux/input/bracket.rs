@@ -1,4 +1,5 @@
-//! X11 keyboard actuation under the caller's front and restore obligation.
+//! X11 keyboard actuation under the caller's front, with a conditional
+//! restore of the previous window.
 //!
 //! Each new down takes a server grab; consecutive matching ups need no new
 //! accessibility proof and stay on that grab. The XID focus and event history
@@ -6,12 +7,37 @@
 //! geometry before the grab because the app may need its own X round trip.
 //! The sensitive-field floor runs immediately before the grab; under the grab
 //! we check X geometry and drain accessibility events without querying the app.
-//! A re-layout inside an unchanged window between the pre-grab extents and
-//! the post may go unnoticed if the app does not announce a watched event.
+//! The drain refuses a state, role, name, parent or attributes change, new
+//! attributes on the field or its ancestry, and new children on any node the
+//! floor read. Right before each down is written, with the input observer
+//! held, the bus is fenced once more and any watched signal since the drain
+//! withholds the key; a signal the bus routes after that last reply is unseen.
+//! The extents are read once, before the first grab, and the per-down event
+//! window opens later, so a re-layout inside an unchanged window between the
+//! pre-grab extents and the post may go unnoticed even when the app announces
+//! it, as long as the X geometry stays the same.
 //! Qt applications must announce real focus changes; a focus change Qt does not announce between the anchoring event and the post is bounded only by the X-side window checks.
 //! A server grab does not stop app-side widget changes caused by events that
-//! the app queued before the grab. Matching ups are best-effort on the retained
-//! wire, not bound to the recipient of the down.
+//! the app queued before the grab, nor the person's pointer. A focus window
+//! with a mapped child is refused, because the pointer then picks which
+//! window receives the key.
+//! Matching ups are best-effort on the retained wire, not bound to the
+//! recipient of the down.
+//!
+//! Timing on a fronted route: new downs stop at the input cutoff, which is
+//! checked at admission and again right before each down is written; an
+//! admitted down's matching up may still post after it. `GRAB_LIMIT` bounds
+//! only the checks before a down. Once a down is admitted, the grab can last
+//! until its paired ups and their release checks finish, bounded by the
+//! held-input deadline, and the ungrab is then confirmed in its own I/O
+//! scope; nothing paces or sleeps under the grab. A chord can post and
+//! release a modifier before a later down in it is refused, so a refusal can
+//! leave a released modifier prefix rather than zero posts or a whole unit.
+//! The restore request deadline bounds when a restore may be requested, not
+//! whether one happens: the restore declines on person input, on input this
+//! front may still hold, when the active window is no longer the target, or
+//! when the observer cannot read the route, and a broken observer can only
+//! report what is in front.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -342,7 +368,7 @@ fn run_posts(
                             _ => reason,
                         })
                 };
-                let (grab, grab_deadline, lineage) = {
+                let (grab, grab_deadline, reads) = {
                     let _scope = admission.map_or_else(x11::operation_scope, x11::bracket_scope);
                     check_before_grab()?;
                     {
@@ -383,7 +409,7 @@ fn run_posts(
                         classified.verify_floor(events, proof_end, APP_REPLY_LIMIT)
                     })();
                     check_before_grab()?;
-                    let (lineage, last_reply) = verified?;
+                    let (reads, last_reply) = verified?;
                     let end = Instant::now() + GRAB_LIMIT;
                     let grab_deadline = admission.map_or(end, |limit| end.min(limit));
                     let _grab_io = x11::bracket_scope(grab_deadline);
@@ -399,7 +425,7 @@ fn run_posts(
                     #[cfg(not(feature = "desk-probe"))]
                     let _ = last_reply;
                     let grab = grab.map_err(|_| UNAVAILABLE)?;
-                    (grab, grab_deadline, lineage)
+                    (grab, grab_deadline, reads)
                 };
                 #[cfg(feature = "desk-probe")]
                 let hold = cerebellum_linux::desk_trace::phase("keyboard", "hold X11 server grab");
@@ -460,7 +486,7 @@ fn run_posts(
                             // An app that silently changes its own focused field into a password or payment field in the few milliseconds between the pre-grab check and the key, without announcing the change over accessibility, receives the key. Only the app itself, or a same-user program driving it, can do this; the person's own input is watched throughout.
                             let verified = classified.verify_announced_floor(
                                 events.as_mut().ok_or(focus::UNREADABLE)?,
-                                &lineage,
+                                &reads,
                                 grab_deadline,
                             );
                             check()?;
@@ -468,7 +494,9 @@ fn run_posts(
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }
-                            if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
+                            // Admission only. The input cutoff is checked and
+                            // the post committed again right before the send.
+                            if cutoff.is_some_and(CutoffGate::closed) {
                                 return Err("fronting_bound_exceeded".into());
                             }
                             report.generation_verifications += 1;
@@ -486,10 +514,33 @@ fn run_posts(
                         // is not proved to be the same as the down's.
                         let _posted =
                             x11::bracket_scope(front_held_deadline.unwrap_or(grab_deadline));
+                        // Runs with the input observer held, immediately
+                        // before the XTEST request, so a scheduling or lock
+                        // delay after admission cannot carry a new down past
+                        // the input cutoff or past an announced change.
+                        // Matching ups need neither check.
+                        let last_check = || -> Result<(), &'static str> {
+                            if !down {
+                                return Ok(());
+                            }
+                            let events = events.as_mut().ok_or(focus::UNREADABLE)?;
+                            let fenced =
+                                classified.require_no_late_floor_change(events, grab_deadline);
+                            check()?;
+                            fenced?;
+                            if Instant::now() >= grab_deadline {
+                                return Err(focus::UNREADABLE);
+                            }
+                            // Last, because this commits the post on the gate.
+                            if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
+                                return Err("fronting_bound_exceeded");
+                            }
+                            Ok(())
+                        };
                         let mut routed = Ok(());
-                        let observed = typing
+                        let posted = typing
                             .plan
-                            .post(target.seat, step, &mut pivot, || {
+                            .post(target.seat, step, &mut pivot, last_check, || {
                                 routed = desk_step!(
                                     "keyboard",
                                     "re-read X keyboard delivery path after post",
@@ -500,6 +551,14 @@ fn run_posts(
                                 uncertain_post = true;
                                 UNAVAILABLE
                             })?;
+                        let observed = match posted {
+                            super::KeyPost::Withheld(reason) => {
+                                // Nothing was sent, so this down holds no key.
+                                held.keys.pop();
+                                return Err(reason.into());
+                            }
+                            super::KeyPost::Sent(observed) => observed,
+                        };
                         report.posts_returned += 1;
                         if routed.is_err() {
                             uncertain_post = true;
@@ -1072,6 +1131,9 @@ impl Restore {
             let input = self.seat.sample()?.inputs != self.sample.inputs;
             Ok((now, input))
         };
+        // Restore declined. `person` is true only when the hardware sample
+        // changed; an active-window change, including one made by another
+        // program, also declines without proving the person acted.
         let skipped = |window: Option<u32>, person| {
             (
                 RestoreStatus::SkippedPerson {

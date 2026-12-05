@@ -55,6 +55,9 @@ tests=(
     native_x11_pre_grab_floor_refuses_announced_state_change
     native_x11_pre_grab_floor_refuses_announced_reparent
     native_x11_pre_grab_floor_posts_for_unchanged_field
+    native_x11_attribute_change_after_the_attribute_read_refuses_the_down
+    native_x11_children_change_on_a_walked_branch_refuses_the_down
+    native_x11_floor_change_after_the_under_grab_drain_withholds_the_down
     native_x11_unconfirmed_atspi_listener_refuses_before_fronting
     native_x11_late_peer_stops_typing_on_both_focus_walks
     native_x11_keyboard_refuses_an_unattributed_registry_peer
@@ -94,6 +97,7 @@ tests=(
     native_x11_fatal_observer_read_after_ungrab_is_observation_only
     native_x11_cancel_after_down_still_releases_on_the_retained_wire
     native_x11_cutoff_after_down_still_releases_on_the_retained_wire
+    native_x11_cutoff_reached_after_admission_withholds_the_down
     native_x11_does_not_grab_when_next_tap_cannot_fit
     native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores
     native_x11_later_unit_past_cutoff_releases_then_restores
@@ -112,6 +116,7 @@ tests=(
     native_x11_late_xi2_active_grab_refuses_before_posts
     native_x11_late_legacy_active_grab_refuses_before_posts
     native_x11_pointer_over_foreign_child_refuses_before_posts
+    native_x11_focus_with_a_mapped_child_refuses_whatever_the_pointer
     native_x11_route_change_after_post_reports_unknown_and_releases
     native_x11_later_chord_probe_refusal_releases_the_modifier
     native_x11_numlock_grab_modifier_subset_refuses_before_posts

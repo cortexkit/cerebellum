@@ -57,6 +57,13 @@ pub struct ClassifiedFocus<'a> {
     pid: u32,
 }
 
+/// What one per-down floor read: the field's ancestry, where roles and
+/// attributes were checked, and the nodes the uniqueness proof depended on.
+pub(super) struct FloorReads {
+    lineage: Vec<Object>,
+    uniqueness: tree::UniquenessReads,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FocusProofError {
     AppBusy,
@@ -118,7 +125,7 @@ impl ClassifiedFocus<'_> {
         history: &mut atspi::FocusHistory,
         deadline: Instant,
         budget: Duration,
-    ) -> Result<(Vec<Object>, Instant), FocusProofError> {
+    ) -> Result<(FloorReads, Instant), FocusProofError> {
         // Check uniqueness first: the Qt scan can take many round trips. Read
         // the field's current classification and state after the scan so that
         // a silent change to a sensitive field has less time to go unseen.
@@ -129,7 +136,7 @@ impl ClassifiedFocus<'_> {
                 deadline,
                 atspi::with_reply_budget(budget, async {
                     Ok(async {
-                        tree::verify_keyboard_focus_uniqueness(
+                        let uniqueness = tree::verify_keyboard_focus_uniqueness(
                             self.open,
                             &self.object,
                             self.qt_anchor_sequence.is_some(),
@@ -143,7 +150,13 @@ impl ClassifiedFocus<'_> {
                         )
                         .await?;
                         let last_reply = self.verify_focus_history(history).await?;
-                        Ok((lineage, last_reply))
+                        Ok((
+                            FloorReads {
+                                lineage,
+                                uniqueness,
+                            },
+                            last_reply,
+                        ))
                     }
                     .await)
                 })
@@ -156,10 +169,16 @@ impl ClassifiedFocus<'_> {
         result
     }
 
+    /// Refuse a down when the bus routed a change to what the floor read
+    /// after the floor began: a state change from any watched peer, a role,
+    /// name, parent or attributes property change, new attributes on the
+    /// field or its ancestry (where the payment and secure hints were read),
+    /// or new children on any node the uniqueness proof or the ancestry
+    /// read.
     pub(super) fn verify_announced_floor(
         &self,
         history: &mut atspi::FocusHistory,
-        lineage: &[Object],
+        reads: &FloorReads,
         deadline: Instant,
     ) -> Result<(), &'static str> {
         let changes = desk_step!(
@@ -171,14 +190,42 @@ impl ClassifiedFocus<'_> {
         let property_changed = changes.properties.iter().any(|kind| {
             matches!(
                 kind.strip_prefix("accessible-").unwrap_or(kind),
-                "role" | "name" | "parent"
+                "role" | "name" | "parent" | "attributes"
             )
         });
         if changes.state_changed
             || property_changed
-            || changes.children.iter().any(|node| lineage.contains(node))
+            || changes
+                .attributes
+                .iter()
+                .any(|node| reads.lineage.contains(node))
+            || changes
+                .children
+                .iter()
+                .any(|node| reads.lineage.contains(node) || reads.uniqueness.includes(node))
             || self.anchor_changed(history)
         {
+            return Err(input::FOCUS);
+        }
+        Ok(())
+    }
+
+    /// The last check before a down is sent: fence the bus once more and
+    /// withhold the key on any watched signal routed since the drain above,
+    /// whatever object it names. A signal routed after this fence's reply
+    /// is still unseen; the range notes describe that residual.
+    pub(super) fn require_no_late_floor_change(
+        &self,
+        history: &mut atspi::FocusHistory,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let changes = desk_step!(
+            "keyboard",
+            "fence AT-SPI changes before XTEST down",
+            atspi::bounded(deadline, history.fence_keyboard_send())
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        if !changes.is_empty() || self.anchor_changed(history) {
             return Err(input::FOCUS);
         }
         Ok(())

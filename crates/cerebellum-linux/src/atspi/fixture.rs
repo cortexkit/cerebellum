@@ -71,6 +71,7 @@ struct FocusEvents {
     enabled: AtomicBool,
     attempts: AtomicUsize,
     registered_apps: Mutex<HashSet<String>>,
+    registered_events: Mutex<HashSet<(String, String)>>,
 }
 
 struct EventRegistry(Arc<FocusEvents>);
@@ -89,6 +90,7 @@ impl EventRegistry {
             "object:state-changed"
                 | "object:property-change"
                 | "object:children-changed"
+                | "object:attributes-changed"
                 | "window:activate"
         ) || !properties.is_empty()
             || !is_unique_name(app)
@@ -98,6 +100,11 @@ impl EventRegistry {
             ));
         }
         self.0.registered_apps.lock().unwrap().insert(app.into());
+        self.0
+            .registered_events
+            .lock()
+            .unwrap()
+            .insert((app.into(), event.into()));
         Ok(())
     }
 }
@@ -186,6 +193,15 @@ impl TestAtspiBus {
 
     pub fn focus_registration_attempts(&self) -> usize {
         self.focus_events.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Whether the registry accepted a targeted listener for `event` on `app`.
+    pub fn has_listener(&self, app: &str, event: &str) -> bool {
+        self.focus_events
+            .registered_events
+            .lock()
+            .unwrap()
+            .contains(&(app.to_owned(), event.to_owned()))
     }
 
     pub async fn app(&self, name: &str) -> TestAtspiApp {
@@ -376,6 +392,9 @@ pub enum KeyboardEvent {
     EditorDefunct,
     WindowChildRemoved,
     EditorNameChanged,
+    EditorAttributesChanged,
+    /// A children change on a branch outside the entry's ancestry.
+    PaymentChildAdded,
 }
 
 pub enum KeyboardWalkChange {
@@ -393,6 +412,8 @@ impl KeyboardEvent {
             Self::EditorDefunct => (ENTRY, "Object", "StateChanged", "defunct", 1),
             Self::WindowChildRemoved => (WINDOW, "Object", "ChildrenChanged", "remove", 0),
             Self::EditorNameChanged => (ENTRY, "Object", "PropertyChange", "accessible-name", 0),
+            Self::EditorAttributesChanged => (ENTRY, "Object", "AttributesChanged", "", 0),
+            Self::PaymentChildAdded => (PAYMENT, "Object", "ChildrenChanged", "add", 0),
         };
         connection
             .emit_signal(

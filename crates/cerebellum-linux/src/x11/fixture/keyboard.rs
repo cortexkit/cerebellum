@@ -22,6 +22,17 @@ pub fn after_next_key_post(connection: &Connection, action: impl FnOnce() + Send
 
 pub(in crate::x11) type KeyPostHook = Box<dyn FnOnce(&Connection) + Send>;
 
+/// Run `action` inside the next key post, after the poster holds its input
+/// observer and before the final pre-send check runs.
+pub fn before_next_key_post(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .before_key_post
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |_: &Connection| action()))
+        .is_none());
+}
+
 pub fn after_next_key_post_on_wire(
     connection: &Connection,
     action: impl FnOnce(&Connection) + Send + 'static,
@@ -106,6 +117,16 @@ pub fn device_key_on_wire(connection: &Connection, keyboard: u16, key: u8, down:
 
 pub fn warp_pointer_on_wire(connection: &Connection, window: u32) {
     warp_pointer(&connection.wire, window);
+}
+
+/// Move X input focus on the posting wire while it holds the server.
+pub fn focus_on_wire(connection: &Connection, window: u32) {
+    connection
+        .wire
+        .set_input_focus(x::InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
 }
 
 pub fn fail_next_passive_keyboard_probe(connection: &Connection) {

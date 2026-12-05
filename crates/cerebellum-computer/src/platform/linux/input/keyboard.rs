@@ -137,9 +137,12 @@ impl Plan {
         seat: &Seat,
         step: Step,
         pivot: &mut KeyboardPivot,
+        last_check: impl FnOnce() -> Result<(), &'static str>,
         after_post: impl FnOnce(),
-    ) -> Result<Result<(), &'static str>, cerebellum_linux::x11::Error> {
-        seat.post_planned_key(step.code, step.down, &self.map, pivot, after_post)
+    ) -> Result<super::KeyPost, cerebellum_linux::x11::Error> {
+        seat.post_planned_key(
+            step.code, step.down, &self.map, pivot, last_check, after_post,
+        )
     }
 }
 

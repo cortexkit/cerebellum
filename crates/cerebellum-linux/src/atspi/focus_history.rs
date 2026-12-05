@@ -11,10 +11,12 @@ use super::*;
 
 const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 const REGISTRY_PATH: &str = "/org/a11y/atspi/registry";
-const FLOOR_EVENTS: [(&str, &str); 3] = [
+const FLOOR_EVENTS: [(&str, &str); 4] = [
     ("StateChanged", "object:state-changed"),
     ("PropertyChange", "object:property-change"),
     ("ChildrenChanged", "object:children-changed"),
+    // Attributes carry the payment and secure-field hints the floor reads.
+    ("AttributesChanged", "object:attributes-changed"),
 ];
 const ACTIVATE_EVENT: &str = "window:activate";
 const MAX_MESSAGES_PER_REPLY: usize = 64;
@@ -42,6 +44,17 @@ pub struct FloorChanges {
     pub state_changed: bool,
     pub properties: Vec<String>,
     pub children: Vec<Object>,
+    pub attributes: Vec<Object>,
+}
+
+impl FloorChanges {
+    /// No watched signal arrived from any subscribed peer.
+    pub fn is_empty(&self) -> bool {
+        !self.state_changed
+            && self.properties.is_empty()
+            && self.children.is_empty()
+            && self.attributes.is_empty()
+    }
 }
 
 pub struct FocusReading {
@@ -179,7 +192,20 @@ impl FocusHistory {
         Ok(())
     }
 
+    /// Return the signals routed since the floor began, and keep watching:
+    /// [`Self::fence_keyboard_send`] reports what arrives after this reply.
     pub async fn drain_keyboard_floor(&mut self) -> Result<FloorChanges, Error> {
+        self.fence_daemon().await?;
+        let changes = self.floor_changes.take().ok_or(Error::Unreadable)?;
+        self.floor_changes = Some(FloorChanges::default());
+        Ok(changes)
+    }
+
+    /// Fence the bus again just before a key is sent and return every
+    /// watched signal routed since the previous drain, so the caller can
+    /// withhold the key on any of them. A signal the bus routes after this
+    /// reply still goes unseen.
+    pub async fn fence_keyboard_send(&mut self) -> Result<FloorChanges, Error> {
         self.fence_daemon().await?;
         self.floor_changes.take().ok_or(Error::Unreadable)
     }
@@ -366,12 +392,17 @@ impl FocusHistory {
                             changes.properties.push(signal_kind(message)?);
                         }
                     }
-                    Some("ChildrenChanged") => {
+                    Some(member @ ("ChildrenChanged" | "AttributesChanged")) => {
                         if let Some(changes) = &mut self.floor_changes {
-                            if changes.children.len() == MAX_MESSAGES_PER_REPLY {
+                            let objects = if member == "ChildrenChanged" {
+                                &mut changes.children
+                            } else {
+                                &mut changes.attributes
+                            };
+                            if objects.len() == MAX_MESSAGES_PER_REPLY {
                                 return Err(Error::Unreadable);
                             }
-                            changes.children.push(Object {
+                            objects.push(Object {
                                 peer: peer.to_owned(),
                                 path: signal_path(message)?,
                             });
@@ -577,6 +608,51 @@ mod tests {
         assert_eq!(field.path, "/fixture/entry");
         assert_eq!(sequence, 3);
         assert_eq!(history.last_focus_change(), sequence);
+    }
+
+    #[cfg(feature = "atspi-test-support")]
+    #[tokio::test]
+    async fn keyboard_floor_listens_for_attribute_changes_and_late_signals() {
+        use fixture::KeyboardEvent::{EditorAttributesChanged, EditorNameChanged};
+
+        let bus = fixture::TestAtspiBus::start().await;
+        bus.enable_keyboard_focus_events();
+        let app = bus.app("Floor listener").await;
+        let root = Object {
+            peer: app.peer().into(),
+            path: ROOT.into(),
+        };
+        let mut history = FocusHistory::subscribe(&bus.selected, &root, false)
+            .await
+            .unwrap();
+        // Each floor event is registered with the registry for this app,
+        // so a bridge that only emits listened-for events still sends it.
+        for (_, event) in FLOOR_EVENTS {
+            assert!(bus.has_listener(app.peer(), event), "{event}");
+        }
+        assert!(bus.has_listener(app.peer(), "object:attributes-changed"));
+
+        history.begin_keyboard_floor().await.unwrap();
+        app.emit_keyboard_event(EditorAttributesChanged).await;
+        let changes = history.drain_keyboard_floor().await.unwrap();
+        let entry = Object {
+            peer: root.peer.clone(),
+            path: "/fixture/entry".into(),
+        };
+        assert_eq!(changes.attributes, [entry]);
+        assert!(!changes.is_empty());
+
+        // A signal routed after the drain is reported by the send fence.
+        assert!(history.fence_keyboard_send().await.unwrap().is_empty());
+        history.begin_keyboard_floor().await.unwrap();
+        history.drain_keyboard_floor().await.unwrap();
+        app.emit_keyboard_event(EditorNameChanged).await;
+        let late = history.fence_keyboard_send().await.unwrap();
+        assert_eq!(late.properties, ["accessible-name"]);
+        assert!(matches!(
+            history.fence_keyboard_send().await,
+            Err(Error::Unreadable)
+        ));
     }
 
     #[cfg(feature = "atspi-test-support")]

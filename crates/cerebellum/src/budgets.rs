@@ -47,7 +47,12 @@ pub const FRONTING_READ_MS: u64 = 300;
 pub const FRONTING_BRACKET_MS: u64 = 200;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
-/// Linux X11 app-grant typing, from the front request to the restore request.
+/// Linux X11 app-grant typing, from the front request to the deadline for
+/// requesting the restore. New key downs stop
+/// `RESTORE_PREPARATION_RESERVE_MS` earlier. The restore is conditional: it
+/// is declined on person input, on input the front may still hold, or when
+/// the target is no longer the proven active window, and its confirmation is
+/// reported rather than promised within this bound.
 #[cfg(target_os = "linux")]
 pub(crate) const X11_TYPING_FRONTING_BRACKET_MS: u64 = 1_000;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
