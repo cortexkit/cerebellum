@@ -349,6 +349,7 @@ async fn keyboard_extents(
 }
 
 const MULTIPLE_FOCUS: &str = "multiple focused objects";
+const FALLBACK_TREE_BATCH_NODES: usize = 8;
 
 pub(super) fn focused_before_grab(
     open: &Open,
@@ -406,8 +407,9 @@ async fn focused(
             }
         }
     }
-    // GTK 4 can lack Collection. Qt needs the full walk: its Collection
-    // matches for FOCUSED can include many widgets that cannot receive typing.
+    // GTK 4 can lack Collection. For a Qt focus anchor, a short list of
+    // FOCUSED matches could be filled by non-editable focus proxies and hide
+    // a competing editable or secure object. Walk the full tree instead.
     #[cfg(feature = "desk-probe")]
     let _fallback =
         cerebellum_linux::desk_trace::phase("keyboard", "AT-SPI focus tree walk fallback");
@@ -452,8 +454,15 @@ async fn focused(
         }
         Ok((object, depth))
     };
+    // On broad Qt trees, issue more pending sibling reads before waiting
+    // for the whole batch. Keep the smaller batch for the generic fallback.
+    let batch_nodes = if anchor.is_some() {
+        atspi::MAX_TREE_BATCH_NODES
+    } else {
+        FALLBACK_TREE_BATCH_NODES
+    };
     while !pending.is_empty() {
-        let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
+        let start = pending.len().saturating_sub(batch_nodes);
         let batch = pending
             .drain(start..)
             .rev()
@@ -565,7 +574,7 @@ async fn read_refused_focus_tree(
     let mut seen = HashSet::new();
     let mut pending = vec![(Some(open.root.clone()), 0, None::<usize>)];
     while !pending.is_empty() {
-        let start = pending.len().saturating_sub(atspi::TREE_BATCH_NODES);
+        let start = pending.len().saturating_sub(FALLBACK_TREE_BATCH_NODES);
         let batch = pending
             .drain(start..)
             .rev()

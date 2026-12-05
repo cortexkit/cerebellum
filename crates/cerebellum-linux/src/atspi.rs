@@ -53,8 +53,8 @@ type CollectionRule = (
     bool,
 );
 pub const STATE_FOCUSED: usize = 12;
-/// Each node needs two calls; one batch can have at most 16 calls in flight.
-pub const TREE_BATCH_NODES: usize = 8;
+/// Each node needs two calls; one batch can have at most 64 calls in flight.
+pub const MAX_TREE_BATCH_NODES: usize = 32;
 
 #[cfg(feature = "atspi-test-support")]
 pub mod fixture;
@@ -590,13 +590,13 @@ impl Bus {
         )
     }
 
-    /// Read raw state and child references in request order. Keep the calls in
+    /// Return raw state and child references in input order. Keep the calls in
     /// this future so dropping it at the caller's deadline stops the batch.
     pub async fn read_tree_batch(
         &self,
         objects: &[&Object],
     ) -> Result<Vec<TreeNodeReading>, Error> {
-        if objects.len() > TREE_BATCH_NODES {
+        if objects.len() > MAX_TREE_BATCH_NODES {
             return Err(Error::Unreadable);
         }
         let mut batch: Vec<_> = objects
