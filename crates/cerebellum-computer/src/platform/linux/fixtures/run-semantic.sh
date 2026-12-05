@@ -66,6 +66,7 @@ owns_focus() {
 
 wm_ready() {
     local reply
+    [[ -f $1 ]] || return 1
     reply=$(timeout 1s xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null) || return 1
     [[ $reply == *'window id # 0x'* ]]
 }
@@ -118,8 +119,11 @@ for kind in x11 wayland; do
     IFS= read -r display < "$dir/display"
     [[ $display =~ ^[0-9]+$ ]]
     export DISPLAY=:$display
-    start "$dir/wm.log" openbox --sm-disable
-    await wm_ready
+    # Openbox publishes _NET_SUPPORTING_WM_CHECK before it is ready to handle
+    # map requests. Its startup command runs after the X event handler is ready.
+    # The marker path is in the script's mktemp directory and has no spaces.
+    start "$dir/wm.log" openbox --sm-disable --startup "touch -- $dir/wm-ready"
+    await wm_ready "$dir/wm-ready"
     # The packaged registry opens an X display at startup. Use this
     # iteration's live display, not one torn down by the preceding test.
     start "$dir/registry.log" /usr/libexec/at-spi2-registryd
