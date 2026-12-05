@@ -242,7 +242,7 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 Browser and Computer Use adds no `ck` subcommand. Its programs have a few options of their own:
 
-- `ck-cerebellum --version` prints the program's name and the source revision it was built from.
+- `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
 - `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.

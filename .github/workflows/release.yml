@@ -454,7 +454,7 @@ jobs:
             else
               binary=${archive%"-$PLATFORM.zip"}
               case "$binary" in
-                ck-cerebellum) role=cerebellum; expected="ck-cerebellum ($RELEASE_COMMIT) tree=clean" ;;
+                ck-cerebellum) role=cerebellum; expected="ck-cerebellum $RELEASE_VERSION ($RELEASE_COMMIT) tree=clean" ;;
                 ck-cerebellum-native-host) role=host; expected="ck-cerebellum-native-host $HOST_VERSION ($RELEASE_COMMIT)" ;;
                 *) echo "::error::Unexpected archive: $archive"; exit 1 ;;
               esac

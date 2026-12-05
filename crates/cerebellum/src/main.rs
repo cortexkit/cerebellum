@@ -10,7 +10,8 @@
 /// that must first connect to a daemon could not answer during staging.
 fn print_version() {
     let version = format!(
-        "ck-cerebellum ({}) tree={}",
+        "ck-cerebellum {} ({}) tree={}",
+        env!("CARGO_PKG_VERSION"),
         env!("CEREBELLUM_BUILD_REV"),
         env!("CEREBELLUM_BUILD_TREE")
     );
