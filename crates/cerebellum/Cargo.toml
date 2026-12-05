@@ -86,7 +86,7 @@ tokio-util = { workspace = true }
 # SIGTERM runs the same bounded teardown EOF does and then re-raises itself.
 # Unix only: Windows has no SIGTERM, and keeps ending on EOF alone.
 [target.'cfg(unix)'.dependencies]
-cortexkit-doctor = "=0.4.0"
+cortexkit-doctor = "=0.4.1"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 signal-hook = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
@@ -95,7 +95,7 @@ tokio = { workspace = true, features = ["signal"] }
 async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 cerebellum-macos = { path = "../cerebellum-macos" }
-avatar = { package = "cortexkit-avatar", version = "=0.3.0" }
+avatar = { package = "cortexkit-avatar", version = "=0.3.1" }
 resvg = "0.44"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -103,7 +103,7 @@ cerebellum-linux = { path = "../cerebellum-linux" }
 
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
-cortexkit-doctor = "=0.4.0"
+cortexkit-doctor = "=0.4.1"
 
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }
@@ -128,7 +128,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 cortexkit-test-support = "=0.1.16"
 
 [target.'cfg(unix)'.dev-dependencies]
-cortexkit-doctor-conformance = "=0.4.0"
+cortexkit-doctor-conformance = "=0.4.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-support", "x11-test-support"] }
