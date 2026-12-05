@@ -947,30 +947,41 @@ mod linux {
                 }
                 let sample = x
                     .read(until, |wire| {
-                        let windows = owned_xids(wire, pid)?;
+                        let Some(windows) = startup_owned_xids(wire.client_stack()?, pid, |id| {
+                            owned_viewable(wire, pid, id)
+                        })?
+                        else {
+                            return Ok(None);
+                        };
                         let ready = if let [xid] = windows.as_slice() {
                             // An editor can map a window before publishing the scratch title.
                             match wire.desk_probe_window_title(*xid) {
                                 Ok(current) if current.contains(&title) => Some(*xid),
-                                Ok(_) | Err(x11::Error::Unreadable | x11::Error::WindowGone) => {
-                                    None
+                                Err(x11::Error::WindowGone) => {
+                                    note_gone_startup_window(pid, *xid);
+                                    return Ok(None);
                                 }
+                                Ok(_) | Err(x11::Error::Unreadable) => None,
                                 Err(error) => return Err(error),
                             }
                         } else {
                             None
                         };
-                        Ok((windows.len(), ready))
+                        Ok(Some((windows.len(), ready)))
                     })
                     .await;
-                let (window_count, ready) = match sample {
+                let ready = match sample {
                     Err(_) if Instant::now() >= until => {
                         check_running(&mut child)?;
                         return Err(no_window(last_seen).into());
                     }
-                    result => result?,
+                    Ok(Some((window_count, ready))) => {
+                        last_seen = Some(window_count);
+                        ready
+                    }
+                    Ok(None) => None,
+                    Err(error) => return Err(error),
                 };
-                last_seen = Some(window_count);
                 if generation(pid)? != process {
                     return Err(
                         format!("PID {pid} changed generation before mapping ({title})").into(),
@@ -1044,13 +1055,53 @@ mod linux {
     }
 
     fn owned_xids(x: &x11::Connection, pid: u32) -> std::result::Result<Vec<u32>, x11::Error> {
+        scan_owned_xids(x.client_stack()?, |id| owned_viewable(x, pid, id))
+            .map_err(|(_, error)| error)
+    }
+
+    fn owned_viewable(
+        x: &x11::Connection,
+        pid: u32,
+        id: u32,
+    ) -> std::result::Result<bool, x11::Error> {
+        Ok(x.owner_pid(id)? == Some(pid) && x.facts(id)?.viewable)
+    }
+
+    fn scan_owned_xids(
+        stack: Vec<u32>,
+        mut owned_viewable: impl FnMut(u32) -> std::result::Result<bool, x11::Error>,
+    ) -> std::result::Result<Vec<u32>, (u32, x11::Error)> {
         let mut owned = Vec::new();
-        for id in x.client_stack()? {
-            if x.owner_pid(id)? == Some(pid) && x.facts(id)?.viewable {
+        for id in stack {
+            if owned_viewable(id).map_err(|error| (id, error))? {
                 owned.push(id);
             }
         }
         Ok(owned)
+    }
+
+    fn startup_owned_xids(
+        stack: Vec<u32>,
+        pid: u32,
+        owned_viewable: impl FnMut(u32) -> std::result::Result<bool, x11::Error>,
+    ) -> std::result::Result<Option<Vec<u32>>, x11::Error> {
+        match scan_owned_xids(stack, owned_viewable) {
+            // Before selecting a target, a stale stack entry invalidates this
+            // sample, not the launch. Re-read the stack before trusting any XID.
+            Err((id, x11::Error::WindowGone)) => {
+                note_gone_startup_window(pid, id);
+                Ok(None)
+            }
+            result => result.map(Some).map_err(|(_, error)| error),
+        }
+    }
+
+    fn note_gone_startup_window(pid: u32, id: u32) {
+        cerebellum_linux::desk_trace::note(
+            "OwnedWindow::start",
+            "retry startup X11 stack scan",
+            format_args!("XID {id:#x} vanished while looking for child PID {pid}"),
+        );
     }
 
     async fn wait_active(x: &X11Observer<'_>, target: u32) -> Result<()> {
@@ -2092,7 +2143,8 @@ mod linux {
                 if qt {
                     log_qt_launch_environment(run, program, &command)?;
                 }
-                let target = OwnedWindow::start(&x, &mut command, title, startup_timeout).await?;
+                let target = OwnedWindow::start(&x, &mut command, title, startup_timeout)
+                    .await.map_err(|error| format!("start owned target window: {error}"))?;
                 let app = observed(reader.prove(target.generation.pid))?;
                 if app.generation != target.generation {
                     return Err("the scratch editor changed process generation".into());
@@ -2117,7 +2169,7 @@ mod linux {
                     process::Command::new("/usr/bin/xmessage").args(["-title", &previous_title, "Cerebellum desk check: previous window"]),
                     previous_title,
                     TIMEOUT,
-                ).await?;
+                ).await.map_err(|error| format!("start owned previous window: {error}"))?;
                 if list_file.is_some() {
                     previous.activate(&x).await?;
                     idle().await;
@@ -2182,10 +2234,11 @@ mod linux {
                         let outcome = reply["outcome"].as_str().unwrap_or("missing_outcome");
                         let reason = reply["reason"].as_str().unwrap_or("no_reason");
                         let restore = reply["fronting"]["restore"].as_str().unwrap_or("not_reported");
+                        let person_input_reported = reply["fronting"]["person_input_during_fronting"] == true;
                         let posts = trace.posts(&reply);
                         let balanced = posts.map_or_else(|| "unknown".to_owned(), |n| (n / 2).to_string());
                         let post_count = posts.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-                        run.detail(format_args!("{toolkit} attempt {attempt}: {balanced}/{length} balanced lowercase taps in {elapsed:?}; per-unit grab holds={:?}; outcome={outcome} reason={reason} posts={post_count} restore={restore}", trace.grabs))?;
+                        run.detail(format_args!("{toolkit} attempt {attempt}: {balanced}/{length} balanced lowercase taps in {elapsed:?}; per-unit grab holds={:?}; outcome={outcome} reason={reason} posts={post_count} restore={restore} person_input_reported={person_input_reported}", trace.grabs))?;
                         if repeat_succeeded(&reply, posts, *length) {
                             stats.succeeded += 1;
                         } else {
@@ -2196,6 +2249,7 @@ mod linux {
                 Ok::<_, Box<dyn std::error::Error>>(())
             }.await;
             if let Err(error) = result {
+                run.trace_details()?;
                 run.detail(format_args!("{toolkit} repeat stopped: {error}"))?;
                 run.failures += 1;
             }
@@ -2913,6 +2967,33 @@ mod linux {
                 .unwrap()
                 .check()
                 .unwrap();
+        }
+
+        #[tokio::test]
+        async fn startup_retries_the_stack_if_a_window_vanishes() {
+            let trace = Trace::default();
+            trace
+                .scope("startup fixture", async {
+                    let stale = startup_owned_xids(vec![0x10, 0x20], 42, |id| match id {
+                        0x10 => Ok(true),
+                        0x20 => Err(x11::Error::WindowGone),
+                        _ => unreachable!(),
+                    });
+                    assert_eq!(stale, Ok(None), "cannot use a partial stack scan");
+                    let fresh = startup_owned_xids(vec![0x30, 0x40], 42, |id| Ok(id == 0x40));
+                    assert_eq!(fresh, Ok(Some(vec![0x40])));
+                    let unreadable =
+                        startup_owned_xids(vec![0x40], 42, |_| Err(x11::Error::Unreadable));
+                    assert_eq!(unreadable, Err(x11::Error::Unreadable));
+                })
+                .await;
+            let (omitted, events) = trace.drain();
+            assert_eq!(omitted, 0);
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].detail(),
+                Some("XID 0x20 vanished while looking for child PID 42")
+            );
         }
 
         #[tokio::test]
