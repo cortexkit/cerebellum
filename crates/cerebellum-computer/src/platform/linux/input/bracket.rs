@@ -7,32 +7,33 @@
 //! geometry before the grab because the app may need its own X round trip.
 //! The sensitive-field floor runs immediately before the grab; under the grab
 //! we check X geometry and drain accessibility events without querying the app.
-//! The drain refuses a state, role, name, parent or attributes change, new
-//! attributes on the field or its ancestry, and new children on any node the
-//! floor read. Right before each down is written, with the input observer
-//! held, the bus is fenced once more and any watched signal since the drain
-//! withholds the key; a signal the bus routes after that last reply is unseen.
+//! The drain refuses a state change, legacy Focus, Qt activation, a role, name,
+//! parent or attributes property change, new attributes on the field or its
+//! ancestry, and new children on any node read by the pre-grab focus checks.
+//! Before a down is written, with the input observer held, the bus is fenced
+//! once more and any watched signal since the drain withholds the key. A
+//! signal the bus routes after that last reply is unseen.
 //! The extents are read once, before the first grab, and the per-down event
 //! window opens later, so a re-layout inside an unchanged window between the
 //! pre-grab extents and the post may go unnoticed even when the app announces
 //! it, as long as the X geometry stays the same.
 //! Qt applications must announce real focus changes; a focus change Qt does not announce between the anchoring event and the post is bounded only by the X-side window checks.
 //! A server grab does not stop app-side widget changes caused by events that
-//! the app queued before the grab, nor the person's pointer. A focus window
-//! with a mapped child is refused, because the pointer then picks which
-//! window receives the key.
+//! the app queued before the grab, nor X input processing. A focus window with
+//! a mapped child withholds the current down, because the pointer could select
+//! where normal delivery starts. Person input can also activate a passive grab
+//! after the last grab probe, changing routing before the write.
 //! Matching ups are best-effort on the retained wire, not bound to the
 //! recipient of the down.
 //!
-//! Timing on a fronted route: new downs stop at the input cutoff, which is
-//! checked at admission and again right before each down is written; an
-//! admitted down's matching up may still post after it. `GRAB_LIMIT` bounds
-//! only the checks before a down. Once a down is admitted, the grab can last
-//! until its paired ups and their release checks finish, bounded by the
-//! held-input deadline, and the ungrab is then confirmed in its own I/O
-//! scope; nothing paces or sleeps under the grab. A chord can post and
-//! release a modifier before a later down in it is refused, so a refusal can
-//! leave a released modifier prefix rather than zero posts or a whole unit.
+//! On the fronted route no new down is committed after +950 ms; its write
+//! completes within the 1 s I/O bound or can time out. A matching up may
+//! still post after the cutoff. The pre-down and held-input deadlines bound
+//! checks and I/O, not wall-clock grab time if the worker is stalled. Cleanup
+//! attempts releases and a checked ungrab, closing the armed wire if ungrab
+//! cannot be confirmed. Nothing paces or sleeps under the grab. A later
+//! refusal withholds the current down, not earlier taps or a modifier prefix;
+//! release of earlier held keys may be unconfirmed.
 //! The restore request deadline bounds when a restore may be requested, not
 //! whether one happens: the restore declines on person input, on input this
 //! front may still hold, when the active window is no longer the target, or
@@ -345,7 +346,7 @@ fn run_posts(
                 Instant::now()
             };
             let x = &target.seat.connection;
-            // The grab budget limits the display freeze before each down.
+            // The grab budget sets the I/O deadline for pre-down checks.
             // The held-input budget spans every grab and retry in the chord.
             held.deadline = front_held_deadline.or_else(|| Some(Instant::now() + HELD_INPUT_LIMIT));
             let admission = deadline.or(held.deadline);
@@ -473,7 +474,19 @@ fn run_posts(
                                 after_x_read(desk_step!(
                                     "keyboard",
                                     "under-grab passive keyboard routing probes",
-                                    route.probe_passive_down(&grab, devices, step, suffix)
+                                    {
+                                        let result =
+                                            route.probe_passive_down(&grab, devices, step, suffix);
+                                        #[cfg(feature = "desk-probe")]
+                                        if result.is_ok() {
+                                            cerebellum_linux::desk_trace::point_at(
+                                                "keyboard",
+                                                "last grab probe complete",
+                                                Instant::now(),
+                                            );
+                                        }
+                                        result
+                                    }
                                 ))?;
                                 after_x_read(target.seat.require_unchanged_focus(history))?;
                             }
@@ -494,8 +507,8 @@ fn run_posts(
                             if Instant::now() >= grab_deadline {
                                 return Err(focus::UNREADABLE.into());
                             }
-                            // Admission only. The input cutoff is checked and
-                            // the post committed again right before the send.
+                            // Admission only. The final callback checks the
+                            // input cutoff again and commits the down there.
                             if cutoff.is_some_and(CutoffGate::closed) {
                                 return Err("fronting_bound_exceeded".into());
                             }
@@ -508,17 +521,17 @@ fn run_posts(
                             // Cleanup can still attempt the up, but cannot confirm it.
                             return Err("fronting_bound_exceeded".into());
                         }
-                        // The grab may outlive the 75 ms pre-down bound only to
-                        // finish an admitted unit, within the held-input deadline.
-                        // A paired up stays on the retained wire; its recipient
-                        // is not proved to be the same as the down's.
+                        // The write and paired ups use the held-input I/O
+                        // deadline, not the pre-down deadline. A paired up
+                        // stays on the retained wire; its recipient is not
+                        // proved to be the same as the down's.
                         let _posted =
                             x11::bracket_scope(front_held_deadline.unwrap_or(grab_deadline));
-                        // Runs with the input observer held, immediately
-                        // before the XTEST request, so a scheduling or lock
-                        // delay after admission cannot carry a new down past
-                        // the input cutoff or past an announced change.
-                        // Matching ups need neither check.
+                        // With the observer held, resample announced changes
+                        // and check the cutoff at commit, not at socket write.
+                        // Signals after the reply can still go unseen, and a
+                        // committed write can run after the cutoff. Matching
+                        // ups need neither check.
                         let last_check = || -> Result<(), &'static str> {
                             if !down {
                                 return Ok(());

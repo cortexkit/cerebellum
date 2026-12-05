@@ -91,6 +91,7 @@ impl EventRegistry {
                 | "object:property-change"
                 | "object:children-changed"
                 | "object:attributes-changed"
+                | "focus:"
                 | "window:activate"
         ) || !properties.is_empty()
             || !is_unique_name(app)
@@ -386,9 +387,11 @@ pub enum EditorContainer {
 #[derive(Clone, Copy)]
 pub enum KeyboardEvent {
     EditorFocused,
+    LegacyFocus,
     EditorUnfocused,
     TreeFocused,
     WindowActivated,
+    SecondWindowActivated,
     EditorDefunct,
     WindowChildRemoved,
     EditorNameChanged,
@@ -406,9 +409,11 @@ impl KeyboardEvent {
     async fn emit(self, connection: &Connection) -> Result<(), zbus::Error> {
         let (object, interface, member, kind, detail) = match self {
             Self::EditorFocused => (ENTRY, "Object", "StateChanged", "focused", 1_i32),
+            Self::LegacyFocus => (ENTRY, "Focus", "Focus", "", 1),
             Self::EditorUnfocused => (ENTRY, "Object", "StateChanged", "focused", 0),
             Self::TreeFocused => (TREE_ITEM, "Object", "StateChanged", "focused", 1),
             Self::WindowActivated => (WINDOW, "Window", "Activate", "", 0),
+            Self::SecondWindowActivated => (SECOND_WINDOW, "Window", "Activate", "", 0),
             Self::EditorDefunct => (ENTRY, "Object", "StateChanged", "defunct", 1),
             Self::WindowChildRemoved => (WINDOW, "Object", "ChildrenChanged", "remove", 0),
             Self::EditorNameChanged => (ENTRY, "Object", "PropertyChange", "accessible-name", 0),

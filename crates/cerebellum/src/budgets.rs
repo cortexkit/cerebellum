@@ -48,8 +48,8 @@ pub const FRONTING_BRACKET_MS: u64 = 200;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
 /// Linux X11 app-grant typing, from the front request to the deadline for
-/// requesting the restore. New key downs stop
-/// `RESTORE_PREPARATION_RESERVE_MS` earlier. The restore is conditional: it
+/// requesting the restore. No new down is committed after +950 ms; its write
+/// uses the 1 s held-input I/O bound. The restore is conditional: it
 /// is declined on person input, on input the front may still hold, or when
 /// the target is no longer the proven active window, and its confirmation is
 /// reported rather than promised within this bound.

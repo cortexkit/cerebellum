@@ -44,6 +44,8 @@ mod button;
 mod keyboard;
 mod record;
 pub(crate) mod server;
+#[cfg(feature = "desk-probe")]
+mod write_trace;
 pub use button::{ReleaseWindow, ServerGrab};
 pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
@@ -387,9 +389,15 @@ impl Stream for BoundedStream {
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         self.check_write_deadline()?;
-        self.0
+        #[cfg(feature = "desk-probe")]
+        let started = write_trace::start(self);
+        let result = self
+            .0
             .write(buf, fds)
-            .inspect_err(|error| self.shut_down_on_io_failure(error))
+            .inspect_err(|error| self.shut_down_on_io_failure(error));
+        #[cfg(feature = "desk-probe")]
+        write_trace::finish(started, &result);
+        result
     }
 
     fn write_vectored(
@@ -398,9 +406,15 @@ impl Stream for BoundedStream {
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
         self.check_write_deadline()?;
-        self.0
+        #[cfg(feature = "desk-probe")]
+        let started = write_trace::start(self);
+        let result = self
+            .0
             .write_vectored(buf, fds)
-            .inspect_err(|error| self.shut_down_on_io_failure(error))
+            .inspect_err(|error| self.shut_down_on_io_failure(error));
+        #[cfg(feature = "desk-probe")]
+        write_trace::finish(started, &result);
+        result
     }
 }
 
@@ -1248,6 +1262,9 @@ impl Connection {
         } else {
             xproto::KEY_RELEASE_EVENT
         };
+        #[cfg(feature = "desk-probe")]
+        let _write_probe = (down && crate::desk_trace::is_recording())
+            .then(|| write_trace::Down::on(self.wire.stream()));
         let request = self
             .wire
             .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?;

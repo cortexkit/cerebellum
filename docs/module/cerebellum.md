@@ -112,7 +112,7 @@ Where the platforms differ:
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Desktop apps on Linux (X11)** can read, press, write into fields, type and send shortcuts, and take over the mouse. Typing and shortcuts bring the app forward briefly. Pressing at a screen position isn't supported.
+- **Desktop apps on Linux (X11)** can read, press, write into fields, type and send shortcuts, and take over the mouse. Typing and shortcuts can bring a background app forward; returning to the previous window is conditional. Pressing at a screen position isn't supported.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The agent's cursor and preview**, which show where an agent is working, are shown on macOS only.
 - **Locked screen.** On macOS and Linux, desktop actions are refused while the screen is locked. The agent's own browser keeps working.
@@ -128,6 +128,8 @@ Where the platforms differ:
 On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.
 
 If logind leaves `Display` empty, the user manager may supply a display only if the socket peer is the distribution's package-owned Xorg (`/usr/lib/xorg/Xorg` or `/usr/libexec/Xorg`). This rules out nested servers such as Xephyr and Xvfb, but doesn't distinguish a second real Xorg with a dummy driver if the same user runs it in the same logind session. On kernels before Linux 6.5 that lack `SO_PEERPIDFD`, the peer's process start time is checked instead; a PID could still be reused between the initial socket credential read and opening its process directory.
+
+When X11 typing brings an app forward, no new key down is committed after +950 ms from the front request. A committed down's write uses the 1 s I/O bound and can complete after the commit cutoff. These deadlines do not guarantee delivery or a maximum time holding the X server grab. If a later down is refused, earlier taps or modifiers may already have posted. Cleanup attempts matching releases and a checked ungrab; release or restore can remain unconfirmed, and the previous window may not be restored.
 
 ### What it stores, and where
 

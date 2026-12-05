@@ -8,8 +8,14 @@ use std::time::{Duration, Instant};
 
 const MAX_EVENTS: usize = 16_384;
 
-#[derive(Clone, Default)]
-pub struct Trace(Arc<Mutex<Buffer>>);
+#[derive(Clone)]
+pub struct Trace(Arc<Mutex<Buffer>>, Instant);
+
+impl Default for Trace {
+    fn default() -> Self {
+        Self(Arc::default(), Instant::now())
+    }
+}
 
 #[derive(Default)]
 struct Buffer {
@@ -232,6 +238,20 @@ pub fn phase(function: &'static str, request: &'static str) -> Phase {
 
 pub fn is_recording() -> bool {
     CONTEXT.try_with(|_| ()).is_ok()
+}
+
+/// A point on the trace's shared monotonic clock, even without a fronting deadline.
+pub fn point_at(function: &'static str, request: &'static str, at: Instant) {
+    let _ = CONTEXT.try_with(|context| {
+        note(
+            function,
+            request,
+            format_args!(
+                "trace_time=+{:?}",
+                at.saturating_duration_since(context.trace.1)
+            ),
+        );
+    });
 }
 
 pub fn note(function: &'static str, request: &'static str, detail: fmt::Arguments<'_>) {

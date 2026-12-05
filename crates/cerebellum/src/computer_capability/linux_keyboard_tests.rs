@@ -684,6 +684,20 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
     let (omitted, events) = trace.drain();
     assert_eq!(omitted, 0);
     let requests: Vec<_> = events.iter().map(|event| event.request()).collect();
+    let timing_points = [
+        "last grab probe complete",
+        "send fence GetNameOwner reply",
+        "XTEST down socket write",
+    ];
+    let points: Vec<_> = events
+        .iter()
+        .filter(|event| timing_points.contains(&event.request()))
+        .map(|event| {
+            assert!(event.detail().unwrap().starts_with("trace_time=+"));
+            event.request()
+        })
+        .collect();
+    assert_eq!(points, timing_points.repeat(2));
     for (phase, count) in [
         ("pre-grab app GetState round trip", 0),
         ("pre-grab window snapshot", 1),
@@ -1662,6 +1676,43 @@ async fn native_x11_floor_change_after_the_under_grab_drain_withholds_the_down()
     assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
     assert!(rig.desk.key_events().is_empty());
     assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+async fn assert_late_floor_signal_withholds_down(rig: &KeyboardRig, event: KeyboardEvent) {
+    let stack = rig.desk.stack();
+    let (_, seat) = rig.live_seat().await;
+    let app = rig.app.clone();
+    let runtime = tokio::runtime::Handle::current();
+    cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, move || {
+        // Emit after the first drain so only the send fence can see the signal.
+        runtime.block_on(app.emit_keyboard_event(event));
+    });
+    let reply = rig.type_text("a").await;
+    assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["reason"], "focus_changed", "{reply}");
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_legacy_focus_after_the_drain_withholds_the_down() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    assert_late_floor_signal_withholds_down(&rig, KeyboardEvent::LegacyFocus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_other_window_activation_after_the_drain_withholds_the_down() {
+    let rig = KeyboardRig::start_fixture(None, true).await;
+    background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
+    queue_keyboard_events(
+        &rig,
+        &[KeyboardEvent::WindowActivated, KeyboardEvent::EditorFocused],
+    );
+    assert_late_floor_signal_withholds_down(&rig, KeyboardEvent::SecondWindowActivated).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

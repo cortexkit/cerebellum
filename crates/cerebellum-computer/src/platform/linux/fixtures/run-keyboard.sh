@@ -58,6 +58,8 @@ tests=(
     native_x11_attribute_change_after_the_attribute_read_refuses_the_down
     native_x11_children_change_on_a_walked_branch_refuses_the_down
     native_x11_floor_change_after_the_under_grab_drain_withholds_the_down
+    native_x11_legacy_focus_after_the_drain_withholds_the_down
+    native_x11_qt_other_window_activation_after_the_drain_withholds_the_down
     native_x11_unconfirmed_atspi_listener_refuses_before_fronting
     native_x11_late_peer_stops_typing_on_both_focus_walks
     native_x11_keyboard_refuses_an_unattributed_registry_peer

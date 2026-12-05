@@ -11,12 +11,19 @@ use super::*;
 
 const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 const REGISTRY_PATH: &str = "/org/a11y/atspi/registry";
-const FLOOR_EVENTS: [(&str, &str); 4] = [
-    ("StateChanged", "object:state-changed"),
-    ("PropertyChange", "object:property-change"),
-    ("ChildrenChanged", "object:children-changed"),
+const OBJECT_EVENT: &str = "org.a11y.atspi.Event.Object";
+const FOCUS_EVENT: &str = "org.a11y.atspi.Event.Focus";
+const FLOOR_EVENTS: [(&str, &str, &str); 5] = [
+    (OBJECT_EVENT, "StateChanged", "object:state-changed"),
+    (OBJECT_EVENT, "PropertyChange", "object:property-change"),
+    (OBJECT_EVENT, "ChildrenChanged", "object:children-changed"),
     // Attributes carry the payment and secure-field hints the floor reads.
-    ("AttributesChanged", "object:attributes-changed"),
+    (
+        OBJECT_EVENT,
+        "AttributesChanged",
+        "object:attributes-changed",
+    ),
+    (FOCUS_EVENT, "Focus", "focus:"),
 ];
 const ACTIVATE_EVENT: &str = "window:activate";
 const MAX_MESSAGES_PER_REPLY: usize = 64;
@@ -37,11 +44,14 @@ pub struct FocusHistory {
     latest_focus_gain: Option<(Object, u64)>,
     activations: HashMap<String, u64>,
     floor_changes: Option<FloorChanges>,
+    #[cfg(feature = "desk-probe")]
+    last_owner_reply: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct FloorChanges {
     pub state_changed: bool,
+    pub focus_or_activation_changed: bool,
     pub properties: Vec<String>,
     pub children: Vec<Object>,
     pub attributes: Vec<Object>,
@@ -51,6 +61,7 @@ impl FloorChanges {
     /// No watched signal arrived from any subscribed peer.
     pub fn is_empty(&self) -> bool {
         !self.state_changed
+            && !self.focus_or_activation_changed
             && self.properties.is_empty()
             && self.children.is_empty()
             && self.attributes.is_empty()
@@ -85,12 +96,12 @@ impl FocusHistory {
         let Bus(connection, _, _) = Bus::connect(selected).await?;
         let mut rules = Vec::new();
         for peer in roots {
-            for (member, _) in FLOOR_EVENTS {
+            for (interface, member, _) in FLOOR_EVENTS {
                 rules.push(
                     MatchRule::builder()
                         .msg_type(Type::Signal)
                         .sender(peer.peer.as_str())
-                        .interface("org.a11y.atspi.Event.Object")
+                        .interface(interface)
                         .member(member)
                         .build()?
                         .to_string(),
@@ -132,6 +143,8 @@ impl FocusHistory {
             latest_focus_gain: None,
             activations: HashMap::new(),
             floor_changes: None,
+            #[cfg(feature = "desk-probe")]
+            last_owner_reply: None,
         };
         // Subscribe the receive queue before installing the bus matches.
         rules.push(history.registry_rule.to_string());
@@ -152,7 +165,7 @@ impl FocusHistory {
         // registrations: the registry only lists those to the target app.
         for (event, peer) in roots
             .iter()
-            .flat_map(|peer| FLOOR_EVENTS.map(|(_, event)| (event, peer)))
+            .flat_map(|peer| FLOOR_EVENTS.map(|(_, _, event)| (event, peer)))
             .chain(watch_activation.then_some((ACTIVATE_EVENT, root)))
         {
             history
@@ -207,6 +220,10 @@ impl FocusHistory {
     /// reply still goes unseen.
     pub async fn fence_keyboard_send(&mut self) -> Result<FloorChanges, Error> {
         self.fence_daemon().await?;
+        #[cfg(feature = "desk-probe")]
+        if let Some(at) = self.last_owner_reply.take() {
+            crate::desk_trace::point_at("keyboard", "send fence GetNameOwner reply", at);
+        }
         self.floor_changes.take().ok_or(Error::Unreadable)
     }
 
@@ -358,6 +375,10 @@ impl FocusHistory {
             // An abandoned request may still reply on this queue. Only the
             // current serial and its original destination can answer it.
             if header.reply_serial() == Some(serial) {
+                #[cfg(feature = "desk-probe")]
+                if destination == DBUS && member == "GetNameOwner" {
+                    self.last_owner_reply = Some(Instant::now());
+                }
                 reply_sender(destination, sender)?;
                 if message.message_type() != Type::MethodReturn || self.connection.is_closed() {
                     return Err(Error::Unreadable);
@@ -376,8 +397,10 @@ impl FocusHistory {
         let sender = header.sender().map(|sender| sender.as_str());
         let mut focus_event = false;
         if let Some(peer) = sender.filter(|sender| self.peers.iter().any(|peer| peer == sender)) {
-            if header.interface().map(|name| name.as_str()) == Some("org.a11y.atspi.Event.Object") {
-                match header.member().map(|name| name.as_str()) {
+            let member = header.member().map(|name| name.as_str());
+            let interface = header.interface().map(|name| name.as_str());
+            if interface == Some(OBJECT_EVENT) {
+                match member {
                     Some("StateChanged") => {
                         focus_event = signal_kind(message)?.eq_ignore_ascii_case("focused");
                         if let Some(changes) = &mut self.floor_changes {
@@ -410,6 +433,12 @@ impl FocusHistory {
                     }
                     _ => {}
                 }
+            } else if interface == Some(FOCUS_EVENT) && member == Some("Focus") {
+                // Legacy Focus can invalidate the pending key's field proof,
+                // but a Qt editor still needs a focused state-change signal.
+                if let Some(changes) = &mut self.floor_changes {
+                    changes.focus_or_activation_changed = true;
+                }
             }
         }
         if focus_event {
@@ -432,6 +461,10 @@ impl FocusHistory {
                 self.sequence += 1;
                 self.activations
                     .insert(signal_path(message)?, self.sequence);
+                // Even a different window's activation can invalidate the pending key.
+                if let Some(changes) = &mut self.floor_changes {
+                    changes.focus_or_activation_changed = true;
+                }
             }
         }
         Ok(())
@@ -493,6 +526,8 @@ mod tests {
             latest_focus_gain: None,
             activations: HashMap::new(),
             floor_changes: None,
+            #[cfg(feature = "desk-probe")]
+            last_owner_reply: None,
         };
         let (timed_out, abandoned) = tokio::join!(
             history.read(
@@ -627,7 +662,7 @@ mod tests {
             .unwrap();
         // Each floor event is registered with the registry for this app,
         // so a bridge that only emits listened-for events still sends it.
-        for (_, event) in FLOOR_EVENTS {
+        for (_, _, event) in FLOOR_EVENTS {
             assert!(bus.has_listener(app.peer(), event), "{event}");
         }
         assert!(bus.has_listener(app.peer(), "object:attributes-changed"));
@@ -653,6 +688,52 @@ mod tests {
             history.fence_keyboard_send().await,
             Err(Error::Unreadable)
         ));
+    }
+
+    #[cfg(feature = "atspi-test-support")]
+    #[tokio::test]
+    async fn keyboard_floor_fences_legacy_focus_and_qt_window_activation() {
+        use fixture::KeyboardEvent::{LegacyFocus, SecondWindowActivated};
+
+        let bus = fixture::TestAtspiBus::start().await;
+        bus.enable_keyboard_focus_events();
+        let qt = bus.app("Qt editor").await;
+        let sibling = bus.app("Sibling peer").await;
+        let roots = [&qt, &sibling].map(|app| Object {
+            peer: app.peer().to_owned(),
+            path: ROOT.to_owned(),
+        });
+        let mut history = FocusHistory::subscribe_process(&bus.selected, &roots[0], &roots, true)
+            .await
+            .unwrap();
+        assert!(bus.has_listener(qt.peer(), "focus:"));
+        assert!(bus.has_listener(sibling.peer(), "focus:"));
+        assert!(bus.has_listener(qt.peer(), "window:activate"));
+
+        for (app, event) in [(&sibling, LegacyFocus), (&qt, SecondWindowActivated)] {
+            history.begin_keyboard_floor().await.unwrap();
+            app.emit_keyboard_event(event).await;
+            assert!(
+                history
+                    .drain_keyboard_floor()
+                    .await
+                    .unwrap()
+                    .focus_or_activation_changed
+            );
+            assert!(history.fence_keyboard_send().await.unwrap().is_empty());
+
+            history.begin_keyboard_floor().await.unwrap();
+            assert!(history.drain_keyboard_floor().await.unwrap().is_empty());
+            app.emit_keyboard_event(event).await;
+            assert!(
+                history
+                    .fence_keyboard_send()
+                    .await
+                    .unwrap()
+                    .focus_or_activation_changed
+            );
+            assert!(history.latest_focus_gain().is_none());
+        }
     }
 
     #[cfg(feature = "atspi-test-support")]

@@ -170,12 +170,12 @@ impl ClassifiedFocus<'_> {
         result
     }
 
-    /// Refuse a down when the bus routed a change to what the floor read
-    /// after the floor began: a state change from any watched peer, a role,
-    /// name, parent or attributes property change, new attributes on the
-    /// field or its ancestry (where the payment and secure hints were read),
-    /// or new children on any node the uniqueness proof or the ancestry
-    /// read.
+    /// Withhold the down if the bus routed an invalidating event after the
+    /// pre-grab field checks began: a state change or legacy Focus from any
+    /// watched peer, a Qt activation, a role, name, parent or attributes
+    /// property change, new attributes on the field or its ancestry (where
+    /// the payment and secure hints were read), or new children on a node
+    /// read by the uniqueness or ancestry checks.
     pub(super) fn verify_announced_floor(
         &self,
         history: &mut atspi::FocusHistory,
@@ -195,6 +195,7 @@ impl ClassifiedFocus<'_> {
             )
         });
         if changes.state_changed
+            || changes.focus_or_activation_changed
             || property_changed
             || changes
                 .attributes
