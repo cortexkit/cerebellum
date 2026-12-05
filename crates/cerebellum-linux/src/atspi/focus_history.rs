@@ -216,8 +216,10 @@ impl FocusHistory {
 
     /// Fence the bus again just before a key is sent and return every
     /// watched signal routed since the previous drain, so the caller can
-    /// withhold the key on any of them. A signal the bus routes after this
-    /// reply still goes unseen.
+    /// withhold the key on any of them. An accessibility change the app
+    /// announces after this reply and before the XTEST write is not seen,
+    /// so the key still goes in. This is an accepted limit; the gap measured
+    /// well under a millisecond on test desks.
     pub async fn fence_keyboard_send(&mut self) -> Result<FloorChanges, Error> {
         self.fence_daemon().await?;
         #[cfg(feature = "desk-probe")]

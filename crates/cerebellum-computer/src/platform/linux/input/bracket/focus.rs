@@ -46,6 +46,12 @@ impl DeliveryPath {
         })
     }
 
+    /// Probe for passive keyboard grabs that would take this down. Ordinary hardware
+    /// input between this probe and the XTEST write can switch on a passive grab that
+    /// another program running as the same user installed, and that program then takes
+    /// the key with no focus or child-window change to detect. This is an accepted limit;
+    /// the person-input observer stops the call afterwards but cannot prevent this one key,
+    /// and the window is usually under 2 ms.
     pub(super) fn probe_passive_down(
         &self,
         grab: &KeyboardGrab<'_>,

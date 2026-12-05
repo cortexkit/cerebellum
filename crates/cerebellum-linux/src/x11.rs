@@ -1256,6 +1256,10 @@ impl Connection {
         if let Err(error) = last_check() {
             return Ok(Err(error));
         }
+        // When `last_check` fenced the bus, an accessibility change announced
+        // after that reply and before the XTEST write below is not seen, so the
+        // key still goes in. This is an accepted limit; the gap measured well
+        // under a millisecond on test desks.
         check_request_deadline()?;
         let kind = if down {
             xproto::KEY_PRESS_EVENT
