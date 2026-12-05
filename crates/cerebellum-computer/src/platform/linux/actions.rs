@@ -57,8 +57,9 @@ pub struct ClassifiedFocus<'a> {
     pid: u32,
 }
 
-/// What one per-down floor read: the field's ancestry, where roles and
-/// attributes were checked, and the nodes the uniqueness proof depended on.
+/// What one per-down sensitive-field check (the floor) read: the field's
+/// ancestry, where roles and attributes were checked, and the nodes the
+/// uniqueness proof depended on.
 pub(super) struct FloorReads {
     lineage: Vec<Object>,
     uniqueness: tree::UniquenessReads,
