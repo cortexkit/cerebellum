@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use cerebellum_computer::platform::process_event::ProcessEventRefusal;
 use cerebellum_linux::atspi::fixture::{
-    EditorContainer, KeyboardEditorView, KeyboardEvent, KeyboardFocus,
+    EditorContainer, KeyboardEditorView, KeyboardEvent, KeyboardFocus, KeyboardWalkChange,
 };
 use cerebellum_linux::x11::fixture::keyboard::{Desk, PeerWindow};
 
@@ -646,7 +646,8 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             "classified AT-SPI window ancestor",
             "classified X window name",
             "pre-grab AT-SPI GetExtents",
-            "pre-grab field GetState",
+            "pre-grab Accessible.GetState (ordered focus history)",
+            "last AT-SPI state reply to X11 server grab",
             "Accessible.GetState",
             "Accessible.GetRole",
             "Accessible.GetRoleName",
@@ -684,11 +685,12 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
     assert_eq!(omitted, 0);
     let requests: Vec<_> = events.iter().map(|event| event.request()).collect();
     for (phase, count) in [
-        ("pre-grab app GetState round trip", 1),
+        ("pre-grab app GetState round trip", 0),
         ("pre-grab window snapshot", 1),
         ("take X11 server grab", 2),
         ("release X11 server grab", 2),
-        ("pre-grab field GetState", 2),
+        ("pre-grab Accessible.GetState (ordered focus history)", 2),
+        ("last AT-SPI state reply to X11 server grab", 2),
         ("pre-grab classify AT-SPI field and ancestry", 2),
         ("under-grab X geometry re-read", 2),
         ("complete pre-grab sensitive-field proof", 2),
@@ -712,18 +714,25 @@ async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
             .filter(|phase| matches!(
                 *phase,
                 "pre-grab window snapshot"
-                    | "hold X11 server grab"
-                    | "pre-grab app GetState round trip"
-                    | "complete pre-grab sensitive-field proof"
+                    | "pre-grab select AT-SPI focus"
+                    | "pre-grab classify AT-SPI field and ancestry"
+                    | "pre-grab Accessible.GetState (ordered focus history)"
+                    | "last AT-SPI state reply to X11 server grab"
+                    | "release X11 server grab"
             ))
             .collect::<Vec<_>>(),
         [
             "pre-grab window snapshot",
-            "complete pre-grab sensitive-field proof",
-            "hold X11 server grab",
-            "pre-grab app GetState round trip",
-            "complete pre-grab sensitive-field proof",
-            "hold X11 server grab",
+            "pre-grab select AT-SPI focus",
+            "pre-grab classify AT-SPI field and ancestry",
+            "pre-grab Accessible.GetState (ordered focus history)",
+            "last AT-SPI state reply to X11 server grab",
+            "release X11 server grab",
+            "pre-grab select AT-SPI focus",
+            "pre-grab classify AT-SPI field and ancestry",
+            "pre-grab Accessible.GetState (ordered focus history)",
+            "last AT-SPI state reply to X11 server grab",
+            "release X11 server grab",
         ],
     );
 
@@ -776,6 +785,7 @@ fn report_routing_ms(
 ) {
     for phase in [
         "take X11 server grab",
+        "last AT-SPI state reply to X11 server grab",
         "release X11 server grab",
         "under-grab X keyboard delivery path",
         "under-grab active keyboard routing probes",
@@ -1390,7 +1400,7 @@ async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {
             .effects
             .collection_calls
             .load(AtomicOrdering::SeqCst),
-        2
+        3 // Initial selection, first down, and the next down before its state check.
     );
     assert_first_tap_only(&rig, &stack, &reply);
 }
@@ -1424,7 +1434,7 @@ async fn native_x11_atspi_role_change_without_event_stops_the_next_tap() {
             .effects
             .collection_calls
             .load(AtomicOrdering::SeqCst),
-        2
+        3 // Initial selection, first down, and the next down before reclassification.
     );
     assert_first_tap_only(&rig, &stack, &reply);
 }
@@ -1883,6 +1893,50 @@ async fn native_x11_qt_anchor_rechecks_the_editor_before_grab() {
     assert!(rig.xtest_keys().is_empty());
     assert_eq!(rig.bus.focus_registration_attempts(), 1);
     assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+async fn assert_qt_walk_refusal(change: KeyboardWalkChange, reason: &str) {
+    let rig = KeyboardRig::start().await;
+    background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
+    queue_keyboard_events(
+        &rig,
+        &[KeyboardEvent::WindowActivated, KeyboardEvent::EditorFocused],
+    );
+    let stack = rig.desk.stack();
+    let effects = rig.app.effects.clone();
+    rig.before_extents_reply(move || {
+        // The initial snapshot is complete. Change the field when the fresh
+        // uniqueness scan asks for the editor's children.
+        *effects.keyboard_entry_during_walk.lock().unwrap() = Some(change);
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["reason"], reason, "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert!(rig.xtest_keys().is_empty());
+    assert!(rig.desk.key_events().is_empty());
+    assert_keyboard_restore(&rig, &stack, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_walk_classifies_a_silent_payment_change_after_uniqueness() {
+    assert_qt_walk_refusal(
+        KeyboardWalkChange::AddPaymentAttribute,
+        "secure_field_focused",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_qt_walk_drains_an_announced_state_change_before_classification() {
+    // The accessible's state reply stays unchanged. Only the deliberately
+    // early announcement can stop this otherwise admissible key.
+    assert_qt_walk_refusal(
+        KeyboardWalkChange::Announce(KeyboardEvent::EditorDefunct),
+        "focus_changed",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2359,8 +2413,6 @@ async fn native_x11_does_not_grab_when_next_tap_cannot_fit() {
             if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
                 let end = x11::current_deadline().unwrap();
                 deadline.set(end).unwrap();
-                // Keep the later app wait inside its own 75 ms read bound.
-                wait_to(end - Duration::from_millis(70));
             }
         })),
         true,
@@ -2373,15 +2425,12 @@ async fn native_x11_does_not_grab_when_next_tap_cannot_fit() {
     let grabbed = Arc::new(AtomicBool::new(false));
     let second = grabbed.clone();
     let next_seat = seat.clone();
-    let effects = rig.app.effects.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
         &seat.connection,
         move || {
-            // The app is ready with less than the normal later-tap estimate left
-            // but the absolute input cutoff hasn't fired yet.
-            *effects.keyboard_pending_work.lock().unwrap() = Some(Box::new(move || {
-                wait_to(*cutoff.get().unwrap() - Duration::from_millis(9));
-            }));
+            // Come back from the confirmed ungrab with less than the normal
+            // later-tap estimate left, before the next admission check.
+            wait_to(*cutoff.get().unwrap() - Duration::from_millis(9));
             cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
                 &next_seat.connection,
                 move || {

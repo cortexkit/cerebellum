@@ -234,11 +234,6 @@ impl FocusHistory {
         if field.peer != self.root.peer {
             return Err(Error::Unreadable);
         }
-        let state = desk_step!(
-            "keyboard",
-            "pre-grab Accessible.GetState (ordered focus history)",
-            self.object(field, "GetState", reply_deadline).await
-        )?;
         let role = desk_step!(
             "keyboard",
             "pre-grab Accessible.GetRole (ordered focus history)",
@@ -249,6 +244,11 @@ impl FocusHistory {
         } else {
             None
         };
+        let state = desk_step!(
+            "keyboard",
+            "pre-grab Accessible.GetState (ordered focus history)",
+            self.object(field, "GetState", reply_deadline).await
+        )?;
         Ok(FocusReading {
             event_seen: self.events,
             state,
@@ -468,33 +468,33 @@ mod tests {
                 &field,
                 Some(Instant::now() + std::time::Duration::from_millis(8))
             ),
-            fixture.request(&field.peer, "GetState"),
+            fixture.request(&field.peer, "GetRole"),
         );
         assert!(matches!(timed_out, Err(Error::Timeout)));
 
         for sender in [":1.42", ":1.43"] {
             let answer = async {
-                let retry = fixture.request(&field.peer, "GetState").await;
+                let retry = fixture.request(&field.peer, "GetRole").await;
                 // The old reply is from the right app but has the wrong
-                // serial. It also has a different state from the fresh reply.
+                // serial. It also has a different role from the fresh reply.
                 fixture.reply(
                     Message::method_return(&abandoned.header())
                         .sender(field.peer.as_str())
-                        .build(&vec![0_u32, 0])
+                        .build(&40_u32)
                         .unwrap(),
                 );
                 fixture.reply(
                     Message::method_return(&retry.header())
                         .sender(sender)
-                        .build(&vec![1_u32 << STATE_FOCUSED, 0])
+                        .build(&61_u32)
                         .unwrap(),
                 );
                 if sender == field.peer {
-                    let role = fixture.request(&field.peer, "GetRole").await;
+                    let state = fixture.request(&field.peer, "GetState").await;
                     fixture.reply(
-                        Message::method_return(&role.header())
+                        Message::method_return(&state.header())
                             .sender(sender)
-                            .build(&61_u32)
+                            .build(&vec![1_u32 << STATE_FOCUSED, 0])
                             .unwrap(),
                     );
                 }

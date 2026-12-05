@@ -41,6 +41,9 @@ const SETTLE: Duration = Duration::from_millis(200);
 const RESTORE_WAIT: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(2);
 const GRAB_LIMIT: Duration = Duration::from_millis(75);
+// Qt needs a full focus tree scan with X still free. Bound the total scan and
+// field proof separately so the scan does not spend the server-grab budget.
+const PRE_GRAB_PROOF_LIMIT: Duration = Duration::from_millis(200);
 const HELD_INPUT_LIMIT: Duration = Duration::from_millis(600);
 const SUBSCRIBE_LIMIT: Duration = Duration::from_millis(50);
 // Cap each app reply separately from the entire pre-grab floor so a busy
@@ -342,14 +345,6 @@ fn run_posts(
                 let (grab, grab_deadline, lineage) = {
                     let _scope = admission.map_or_else(x11::operation_scope, x11::bracket_scope);
                     check_before_grab()?;
-                    if !retry && (index != 0 || !first_in_unit) {
-                        // The initial snapshot already talked to the toolkit.
-                        // Later downs need a separate round trip after each key.
-                        let ready_by = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
-                        let ready = classified.await_app_reply(ready_by);
-                        check_before_grab()?;
-                        ready?;
-                    }
                     {
                         let _read = held.deadline.map(x11::read_cleanup_scope);
                         after_x_read(target.check())?;
@@ -374,23 +369,36 @@ fn run_posts(
                             return Err(reason.into());
                         }
                     }
-                    let proof_end = (Instant::now() + GRAB_LIMIT).min(x11::operation_deadline());
+                    let proof_end =
+                        (Instant::now() + PRE_GRAB_PROOF_LIMIT).min(x11::operation_deadline());
                     let events = events.as_mut().ok_or(focus::UNREADABLE)?;
                     let verified = (|| {
+                        // Watch across the entire proof, including the slow uniqueness walk.
                         cerebellum_linux::atspi::bounded(proof_end, events.begin_keyboard_floor())
                             .map_err(|_| focus::UNREADABLE)?;
                         classified.verify_peer_set(proof_end, APP_REPLY_LIMIT)?;
-                        classified.verify_focus_history(events, proof_end, APP_REPLY_LIMIT)?;
-                        classified.verify_floor(proof_end, APP_REPLY_LIMIT)
+                        // Each attempt follows confirmation of the previous grab's release.
+                        // The final GetState reply from the same app is also the toolkit
+                        // round trip after the preceding XTEST posts, if there were any.
+                        classified.verify_floor(events, proof_end, APP_REPLY_LIMIT)
                     })();
                     check_before_grab()?;
-                    let lineage = verified?;
+                    let (lineage, last_reply) = verified?;
                     let end = Instant::now() + GRAB_LIMIT;
                     let grab_deadline = admission.map_or(end, |limit| end.min(limit));
                     let _grab_io = x11::bracket_scope(grab_deadline);
                     let grab =
-                        desk_step!("keyboard", "take X11 server grab", x.grab_keyboard_server())
-                            .map_err(|_| UNAVAILABLE)?;
+                        desk_step!("keyboard", "take X11 server grab", x.grab_keyboard_server());
+                    #[cfg(feature = "desk-probe")]
+                    let grab = cerebellum_linux::desk_trace::Step::at(
+                        "keyboard",
+                        "last AT-SPI state reply to X11 server grab",
+                        last_reply,
+                    )
+                    .result(grab);
+                    #[cfg(not(feature = "desk-probe"))]
+                    let _ = last_reply;
+                    let grab = grab.map_err(|_| UNAVAILABLE)?;
                     (grab, grab_deadline, lineage)
                 };
                 #[cfg(feature = "desk-probe")]

@@ -75,6 +75,8 @@ tests=(
     native_x11_qt_anchor_refuses_stale_or_ambiguous_focus
     native_x11_qt_anchor_refuses_secure_ancestors_and_editors
     native_x11_qt_anchor_rechecks_the_editor_before_grab
+    native_x11_qt_walk_classifies_a_silent_payment_change_after_uniqueness
+    native_x11_qt_walk_drains_an_announced_state_change_before_classification
     native_x11_qt_anchor_refuses_a_new_focus_event_under_grab
     native_x11_gtk_still_requires_exactly_one_focused_accessible
     native_x11_exact_focus_refuses_sibling_before_accessibility_read

@@ -378,6 +378,11 @@ pub enum KeyboardEvent {
     EditorNameChanged,
 }
 
+pub enum KeyboardWalkChange {
+    Announce(KeyboardEvent),
+    AddPaymentAttribute,
+}
+
 impl KeyboardEvent {
     async fn emit(self, connection: &Connection) -> Result<(), zbus::Error> {
         let (object, interface, member, kind, detail) = match self {
@@ -436,6 +441,7 @@ pub struct Effects {
     pub keyboard_editor_view: std::sync::OnceLock<KeyboardEditorView>,
     pub keyboard_events_before_classification: Mutex<Vec<KeyboardEvent>>,
     pub keyboard_qt_walk: std::sync::OnceLock<tokio::sync::Notify>,
+    pub keyboard_entry_during_walk: Mutex<Option<KeyboardWalkChange>>,
     pub keyboard_focus_events_on_next_state: AtomicBool,
     pub keyboard_focus_events_sent: AtomicUsize,
     focus_events: Arc<FocusEvents>,
@@ -708,11 +714,24 @@ impl Accessible {
         (String::new(), path(parent))
     }
 
-    fn get_children(&self) -> Vec<WireObject> {
+    async fn get_children(&self, #[zbus(connection)] connection: &Connection) -> Vec<WireObject> {
         if self.node.path == ROOT && self.effects.empty_root.load(Ordering::SeqCst) {
             return Vec::new();
         }
         if self.node.path == ENTRY {
+            let change = self
+                .effects
+                .keyboard_entry_during_walk
+                .lock()
+                .unwrap()
+                .take();
+            match change {
+                Some(KeyboardWalkChange::Announce(event)) => event.emit(connection).await.unwrap(),
+                Some(KeyboardWalkChange::AddPaymentAttribute) => {
+                    self.effects.entry_payment.store(true, Ordering::SeqCst);
+                }
+                None => {}
+            }
             if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
                 read_started.notify_one();
             }

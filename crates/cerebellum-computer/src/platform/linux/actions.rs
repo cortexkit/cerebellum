@@ -88,9 +88,8 @@ impl From<&'static str> for FocusProofError {
 
 impl ClassifiedFocus<'_> {
     pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
-        // A toolkit can block on X while processing the preceding key. Let
-        // it service a request before grabbing X again. The reply is not a
-        // focus proof; the pre-grab floor still reads fresh state.
+        // After a short proof reply times out, give the toolkit time to finish
+        // its X work before spending another attempt on a fresh floor.
         desk_step!(
             "keyboard",
             "pre-grab app GetState round trip",
@@ -116,24 +115,36 @@ impl ClassifiedFocus<'_> {
 
     pub(super) fn verify_floor(
         &self,
+        history: &mut atspi::FocusHistory,
         deadline: Instant,
         budget: Duration,
-    ) -> Result<Vec<Object>, FocusProofError> {
-        // Focus signals say nothing about attributes or ancestry. Classify the
-        // same object and check uniqueness again, even when focus changes are tracked.
+    ) -> Result<(Vec<Object>, Instant), FocusProofError> {
+        // Check uniqueness first: the Qt scan can take many round trips. Read
+        // the field's current classification and state after the scan so that
+        // a silent change to a sensitive field has less time to go unseen.
         let result = desk_step!(
             "keyboard",
             "complete pre-grab sensitive-field proof",
             atspi::bounded(
                 deadline,
                 atspi::with_reply_budget(budget, async {
-                    Ok(tree::verify_keyboard_focus(
-                        self.open,
-                        &self.object,
-                        &self.role,
-                        self.window_ancestor.as_ref(),
-                        self.qt_anchor_sequence.is_some(),
-                    )
+                    Ok(async {
+                        tree::verify_keyboard_focus_uniqueness(
+                            self.open,
+                            &self.object,
+                            self.qt_anchor_sequence.is_some(),
+                        )
+                        .await?;
+                        let lineage = tree::reclassify_keyboard_focus(
+                            self.open,
+                            &self.object,
+                            &self.role,
+                            self.window_ancestor.as_ref(),
+                        )
+                        .await?;
+                        let last_reply = self.verify_focus_history(history).await?;
+                        Ok((lineage, last_reply))
+                    }
                     .await)
                 })
             )
@@ -192,21 +203,17 @@ impl ClassifiedFocus<'_> {
         .map_err(|_| FOCUS_UNREADABLE)?
     }
 
-    pub(super) fn verify_focus_history(
+    async fn verify_focus_history(
         &self,
         history: &mut atspi::FocusHistory,
-        deadline: Instant,
-        budget: Duration,
-    ) -> Result<(), FocusProofError> {
+    ) -> Result<Instant, FocusProofError> {
         let reading = desk_step!(
             "keyboard",
-            "ordered AT-SPI focus events, GetState and GetRole",
-            atspi::bounded(
-                deadline,
-                atspi::with_reply_budget(budget, history.read(&self.object, None))
-            )
+            "ordered AT-SPI focus events, GetRole and GetState",
+            history.read(&self.object, None).await
         )
         .map_err(FocusProofError::app_reply)?;
+        let last_reply = Instant::now();
         let changed = if self.qt_anchor_sequence.is_some() {
             self.anchor_changed(history)
         } else {
@@ -221,8 +228,7 @@ impl ClassifiedFocus<'_> {
             )
         {
             Err("secure_field_focused".into())
-        } else if Instant::now() >= deadline
-            || reading.role != self.role.0
+        } else if reading.role != self.role.0
             || !tree::focused_and_live(&reading.state)
             || (self.qt_anchor_sequence.is_some()
                 && (!tree::has_editable_state(&reading.state)
@@ -230,7 +236,7 @@ impl ClassifiedFocus<'_> {
         {
             Err(FOCUS_UNREADABLE.into())
         } else {
-            Ok(())
+            Ok(last_reply)
         }
     }
 

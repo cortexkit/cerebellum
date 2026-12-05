@@ -253,33 +253,16 @@ pub(super) fn focused_and_live(bits: &[u32]) -> bool {
     state(bits, DEFUNCT) == Some(false) && state(bits, FOCUSED) == Some(true)
 }
 
-pub(super) async fn verify_keyboard_focus(
+pub(super) async fn reclassify_keyboard_focus(
     open: &Open,
     object: &Object,
     expected_role: &(u32, String),
     expected_window: Option<&Object>,
-    qt_anchored: bool,
 ) -> Result<Vec<Object>, FocusProofError> {
     // GTK 3 under Mutter can leave the AT-SPI toplevel's ACTIVE bit clear
     // while it has X focus, and accessible names are independent of
     // _NET_WM_NAME. The caller verifies exact XID focus and its uninterrupted
     // history under the grab; here we revalidate the classified object path.
-    let bus = &open.live.bus;
-    let bits = desk_step!(
-        "keyboard",
-        "pre-grab field GetState",
-        bus.state(object).await
-    )
-    .map_err(floor_error)?;
-    if !focused_and_live(&bits) {
-        #[cfg(feature = "desk-probe")]
-        note(
-            "keyboard",
-            "under-grab field state refused",
-            format_args!("object={object:?} expected_role={expected_role:?} bits={bits:#x?} DEFUNCT={:?} FOCUSED={:?}", state(&bits, DEFUNCT), state(&bits, FOCUSED)),
-        );
-        return Err("focus_unreadable".into());
-    }
     let floor = desk_step!(
         "keyboard",
         "pre-grab classify AT-SPI field and ancestry",
@@ -299,6 +282,14 @@ pub(super) async fn verify_keyboard_focus(
     if floor.window_ancestor.as_ref() != expected_window {
         return Err("focus_unreadable".into());
     }
+    Ok(floor.lineage)
+}
+
+pub(super) async fn verify_keyboard_focus_uniqueness(
+    open: &Open,
+    object: &Object,
+    qt_anchored: bool,
+) -> Result<(), FocusProofError> {
     let observed = desk_step!(
         "keyboard",
         "pre-grab select AT-SPI focus",
@@ -320,7 +311,7 @@ pub(super) async fn verify_keyboard_focus(
         );
         return Err("focus_unreadable".into());
     }
-    Ok(floor.lineage)
+    Ok(())
 }
 
 pub(super) async fn focus_extents(
