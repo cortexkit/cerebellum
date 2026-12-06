@@ -21,8 +21,8 @@ use cortexkit_role_tool_provider_conformance::{
     harness::{
         Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
     },
-    run_suite, CallSpec, Capability, Exchange, ObservedFrame, RouteFailure, ScopedPrincipals,
-    SuiteVerdict, ToolProviderSubject, ToolRoute,
+    run_suite, CallSpec, Capability, CaseOutcome, Exchange, ObservedFrame, RouteFailure,
+    ScopedPrincipals, SuiteVerdict, ToolProviderSubject, ToolRoute,
 };
 use std::collections::BTreeSet;
 use std::sync::{
@@ -249,6 +249,8 @@ impl ToolProviderSubject for Subject {
     fn capabilities(&self) -> BTreeSet<Capability> {
         [
             Capability::CallKey,
+            Capability::CatalogTools,
+            Capability::CatalogDirect,
             Capability::SchemaPin,
             Capability::DisableTool,
             Capability::ScopeStamp,
@@ -331,6 +333,14 @@ async fn tool_provider_role_conforms_on_production_handler() {
     assert!(report_text.contains("PASS tool_result_v1_valid"));
     assert!(report_text.contains("PASS catalog_schemas_portable"));
     assert!(report_text.contains("PASS late_results_incarnation_change_refused"));
+    for case in [
+        "catalog_tools_narrowed",
+        "catalog_tools_refused",
+        "catalog_direct_narrowed",
+        "catalog_direct_refused",
+    ] {
+        assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
+    }
     // The catalog serves no system-prompt text. This fixture has no installed
     // browser for an approval-gated or slow cancellable action and
     // no durable Prepared/Authorized approval states with real process kills.

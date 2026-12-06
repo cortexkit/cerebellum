@@ -261,10 +261,14 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
     bind(&planes, 9, "prefrontal").await;
     let description = exchange(&planes, 9, json!({"name":"role.describe","arguments":{}})).await;
     let description: RoleDescribe = serde_json::from_value(body(&description)).unwrap();
-    assert!(description
-        .capabilities
-        .iter()
-        .any(|capability| capability == TOOL_VIEWS_CAPABILITY));
+    assert_eq!(
+        description.capabilities,
+        [
+            TOOL_VIEWS_CAPABILITY,
+            "tool-catalog-tools/v1",
+            "tool-catalog-direct/v1"
+        ]
+    );
     assert!(description
         .major(cortexkit_role_tool_provider::PROVIDES)
         .unwrap()
@@ -336,6 +340,19 @@ async fn catalog_matches_hello_and_digest_is_stable() {
     let repeated = catalog(&planes, json!({"params":{}})).await;
     assert_eq!(first.body, repeated.body);
     let full: CatalogAnswer = serde_json::from_slice(&first.body).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // The browser-only catalog's wire bytes and digest before selectors.
+        assert_eq!(
+            cerebellum::manifest::sha256_hex(&first.body),
+            "078e53e0bf1cb6544e2272ac1fc2f177f23b12ad08c2cfc5dfa160181ad8a51f"
+        );
+        assert_eq!(
+            full.catalog_digest,
+            "475ecf331aa83ae555a4e4f2b9c494d35ced756ebbc150de27f9e2fbe3a31675"
+        );
+        assert_eq!(catalog(&planes, json!({})).await.body, first.body);
+    }
     let digest = catalog(&planes, json!({"params":{},"digest_only":true})).await;
     assert_eq!(
         body(&digest),
@@ -393,6 +410,81 @@ async fn catalog_matches_hello_and_digest_is_stable() {
             .unwrap()
     );
     assert_ne!(body(&composed)["catalog_digest"], full.catalog_digest);
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
+    let planes = planes(true);
+    #[cfg(any(target_os = "macos", windows))]
+    let planes = {
+        let mut planes = planes;
+        planes.computer_admitted = Arc::new(["computer.wait".into()].into());
+        planes
+    };
+    bind(&planes, 9, "prefrontal").await;
+    let full_reply = catalog(&planes, json!({})).await;
+    assert_eq!(full_reply.header.ty, FrameType::Response);
+    let full = body(&full_reply);
+    let entries = full["tools"].as_array().unwrap();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(names, ["computer_use", "browser_use"]);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert_eq!(names, ["browser_use"]);
+    let reversed: Vec<_> = names.iter().rev().collect();
+    let all_direct = catalog(
+        &planes,
+        json!({"params":{"tools":reversed,"direct":reversed}}),
+    )
+    .await;
+    assert_eq!(
+        all_direct.header.ty,
+        FrameType::Response,
+        "{}",
+        body(&all_direct)
+    );
+    assert_eq!(all_direct.body, full_reply.body);
+
+    let browser = entries.last().unwrap();
+    let tools_only = catalog(&planes, json!({"params":{"tools":["browser_use"]}})).await;
+    assert_eq!(
+        tools_only.header.ty,
+        FrameType::Response,
+        "{}",
+        body(&tools_only)
+    );
+    let tools_only_body = body(&tools_only);
+    assert_eq!(tools_only_body["tools"], json!([browser]));
+    if names.len() > 1 {
+        assert_ne!(tools_only_body["catalog_digest"], full["catalog_digest"]);
+    }
+    let arguments = json!({"params":{"tools":reversed,"direct":["browser_use"]}});
+    let direct = catalog(&planes, arguments).await;
+    assert_eq!(direct.header.ty, FrameType::Response, "{}", body(&direct));
+    assert_eq!(direct.body, tools_only.body);
+
+    let mut arguments = json!({"params":{"tools":reversed,"direct":[]}});
+    let empty = catalog(&planes, arguments.clone()).await;
+    assert_eq!(empty.header.ty, FrameType::Response, "{}", body(&empty));
+    // The empty-catalog fixture pins the response and digest. Entries excluded
+    // by an empty direct selection must not contribute to either.
+    let expected_empty: Value = serde_json::from_str(include_str!(
+        "../fixtures/windows-browser-unbound-catalog.json"
+    ))
+    .unwrap();
+    assert_eq!(empty.body, serde_json::to_vec(&expected_empty).unwrap());
+    let empty = body(&empty);
+    arguments["digest_only"] = json!(true);
+    let digest_only = catalog(&planes, arguments).await;
+    assert_eq!(digest_only.header.ty, FrameType::Response);
+    assert_eq!(
+        body(&digest_only),
+        json!({"generation":empty["generation"],"catalog_digest":empty["catalog_digest"]})
+    );
 }
 
 #[tokio::test]
@@ -514,6 +606,15 @@ async fn catalog_refuses_unknown_inputs_and_omits_disabled_browser() {
         .unwrap()
         .iter()
         .any(|tool| tool["name"] == "browser_use"));
+    for params in [
+        json!({"tools":["browser_use"]}),
+        json!({"tools":["browser_use",false],"direct":[]}),
+    ] {
+        let refusal = catalog(&disabled, json!({"params":params})).await;
+        assert_eq!(refusal.header.ty, FrameType::Error);
+        assert_eq!(body(&refusal)["code"], "invalid_request");
+        assert_eq!(body(&refusal)["detail"]["field"], "params.tools[0]");
+    }
     let refused = exchange(
         &disabled,
         9,
@@ -887,6 +988,27 @@ async fn served_modes_reach_status_on_the_production_handler() {
         let result: cortexkit_role_tool_provider::result::ToolResult =
             serde_json::from_slice(&response.body).unwrap();
         cortexkit_role_tool_provider::result::validate(&result).unwrap();
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn model_call_step_does_not_change_dispatch() {
+    let planes = planes(true);
+    bind(&planes, 9, "prefrontal").await;
+    let mut request = json!({"name":"browser_use","arguments":{"action":"status"}});
+    let plain = exchange(&planes, 9, request.clone()).await;
+    assert_eq!(plain.header.ty, FrameType::Response);
+    assert_eq!(body(&plain)["structuredContent"]["outcome"], "no_session");
+
+    for step in [
+        json!({"message_id":"message","index":1,"earlier":[0],"done":[]}),
+        Value::Null,
+    ] {
+        request["step"] = step;
+        let with_step = exchange(&planes, 9, request.clone()).await;
+        assert_eq!(with_step.header.ty, plain.header.ty);
+        assert_eq!(with_step.body, plain.body, "{}", body(&with_step));
     }
 }
 

@@ -77,7 +77,7 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.25"
+cortexkit-role-tool-provider = "=0.15.27"
 cortexkit-role-tool-display = "=0.1.16"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
@@ -111,8 +111,8 @@ cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.29"
-cortexkit-role-tool-provider = { version = "=0.15.25", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.31"
+cortexkit-role-tool-provider = { version = "=0.15.27", features = ["test-vectors"] }
 cortexkit-role-tool-display = { version = "=0.1.16", features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The in-process daemon the live tests boot moved out of subc-core when the

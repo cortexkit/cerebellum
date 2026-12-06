@@ -4,14 +4,16 @@
 use crate::*;
 use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::catalog::{
-    composition_digest, schema_digest, session_capabilities, CatalogAnswer, CatalogRequest,
-    CatalogTool, Reply,
+    composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
+    CatalogAnswer, CatalogRequest, CatalogTool, Reply,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
 use cortexkit_role_tool_provider::ops;
 use cortexkit_role_tool_provider::result::ResultFormat;
-use cortexkit_role_tool_provider::{check_capability_tag, errors, PROVIDES};
+use cortexkit_role_tool_provider::{
+    check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES,
+};
 use serde_json::Map;
 use subc_protocol::call_mode::CallMode;
 
@@ -129,7 +131,10 @@ pub(crate) fn check_call_mode(
     Ok(())
 }
 
-fn catalog(arguments: &Map<String, Value>, planes: &Planes) -> Result<Value, ErrorBody> {
+fn catalog(
+    arguments: &Map<String, Value>,
+    admitted_tools: impl FnOnce() -> Vec<CatalogTool>,
+) -> Result<Value, ErrorBody> {
     for field in arguments.keys() {
         if !matches!(
             field.as_str(),
@@ -160,14 +165,30 @@ fn catalog(arguments: &Map<String, Value>, planes: &Planes) -> Result<Value, Err
     }
     let request: CatalogRequest = serde_json::from_value(Value::Object(arguments.clone()))
         .map_err(|error| errors::invalid_request("arguments", error.to_string()))?;
-    if !request.params.is_empty() {
+    if request
+        .params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "tools" | "direct"))
+    {
         return Err(errors::invalid_request(
             "params",
-            "no catalog params are defined",
+            "only tools and direct are supported catalog params",
         ));
     }
+    let tools = admitted_tools();
+    let tools = if request.params.is_empty() {
+        tools
+    } else {
+        // Check shape and admission together so the first unserved name is
+        // refused even if a later entry is malformed.
+        let selected = select_tools(&request.params, &tools)?;
+        select_direct(&request.params, &selected)?
+            .into_iter()
+            .cloned()
+            .collect()
+    };
     let mut answer = CatalogAnswer::new("", "")
-        .with_tools(catalog_tools(planes))
+        .with_tools(tools)
         .with_capabilities(Map::from_iter([(
             session_capabilities::LATE_RESULTS.into(),
             json!(true),
@@ -220,12 +241,11 @@ fn windows_browser_unbound_catalog_pin() {
     );
     assert!(planes.runtime_browser.is_none());
     assert!(planes.launch_service.is_none());
-    let actual = catalog(&Map::new(), &planes).unwrap();
+    let actual = catalog(&Map::new(), || catalog_tools(&planes)).unwrap();
     assert_eq!(
-        catalog(
-            &Map::new(),
+        catalog(&Map::new(), || catalog_tools(
             &planes.clone().with_synthetic_browser_dispatch()
-        )
+        ))
         .unwrap(),
         actual
     );
@@ -450,12 +470,14 @@ pub(crate) async fn serve(
                     )
                     .with_capabilities(vec![
                         cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.into(),
+                        CATALOG_TOOLS.into(),
+                        CATALOG_DIRECT.into(),
                     ]),
                 )
                 .expect("role description serializes"))
             }
         }
-        ops::TOOL_CATALOG => catalog(arguments, planes),
+        ops::TOOL_CATALOG => catalog(arguments, || catalog_tools(planes)),
         ops::TOOL_VIEWS => views::answer(arguments),
         ops::LATE_RESULTS | ops::LATE_RESULTS_ACK => {
             let allowed = if name == ops::LATE_RESULTS {
@@ -564,6 +586,62 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_tools_and_direct_match_shared_vectors() {
+        use cortexkit_role_tool_provider::vectors::{CATALOG_DIRECT_JSON, CATALOG_TOOLS_JSON};
+
+        for vectors in [CATALOG_TOOLS_JSON, CATALOG_DIRECT_JSON] {
+            let vectors: Value = serde_json::from_str(vectors).unwrap();
+            let schema = json!({"type":"object"});
+            let tools: Vec<_> = vectors["served"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| {
+                    let name = name.as_str().unwrap();
+                    let mut tool =
+                        CatalogTool::new(name, schema_digest(&schema).unwrap(), 1, schema.clone());
+                    tool.description = Some(format!("Description for {name}"));
+                    tool
+                })
+                .collect();
+
+            for case in vectors["accept"].as_array().unwrap() {
+                let arguments = json!({"params":case["params"]});
+                let answer = catalog(arguments.as_object().unwrap(), || tools.clone())
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+                let expected: Vec<_> = case["selected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| {
+                        tools
+                            .iter()
+                            .find(|tool| name.as_str() == Some(tool.name.as_str()))
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(answer["tools"], json!(expected), "{}", case["name"]);
+            }
+            for case in vectors["refuse"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(vectors.get("unserved"))
+            {
+                let arguments = json!({"params":case["params"]});
+                let error = catalog(arguments.as_object().unwrap(), || tools.clone()).unwrap_err();
+                assert_eq!(json!(error.code), case["error"]["code"], "{}", case["name"]);
+                assert_eq!(
+                    json!(error.detail),
+                    case["error"]["detail"],
+                    "{}",
+                    case["name"]
+                );
+            }
+        }
+    }
 
     #[test]
     fn catalog_declares_each_tools_formula_derived_reply_bound() {

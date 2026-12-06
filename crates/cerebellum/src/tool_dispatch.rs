@@ -295,7 +295,7 @@ pub(super) async fn handle_keyed_tool_request(
 }
 
 pub(super) async fn handle_keyed_tool_request_inner(
-    frame: Frame,
+    mut frame: Frame,
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
@@ -367,6 +367,12 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .await;
         }
         return handle_tool_withdraw(&object, (ver, channel, epoch, corr), writer, planes).await;
+    }
+    // We don't use model step ordering. Drop the optional hint before the
+    // call body can reach dispatch or persistence, regardless of its shape.
+    // The keyed path already rebuilds the body from this object.
+    if object.remove("step").is_some() && call_key.is_none() {
+        frame.body = serde_json::to_vec(&object).map_err(ModuleError::Json)?;
     }
     // Read once, here, so the call record and every audit row the call writes
     // carry the same value. An origin that fails validation never refuses the
