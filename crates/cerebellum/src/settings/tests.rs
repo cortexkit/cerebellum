@@ -339,6 +339,110 @@ fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discov
     }
 }
 
+/// The desktop Settings switch (Simple · Advanced · Expert) reads `x-ck-level`:
+/// a setting inherits the nearest tagged group above it, and a child may repeat
+/// its group's level or declare a more technical one, never a simpler one. A
+/// tagged union or array is one setting: it carries the tag, never its branches
+/// or items.
+#[test]
+fn every_leaf_setting_resolves_to_its_intended_level() {
+    use std::collections::BTreeMap;
+
+    fn rank(level: &str) -> u8 {
+        match level {
+            "simple" => 0,
+            "advanced" => 1,
+            "expert" => 2,
+            unknown => panic!("unknown x-ck-level {unknown:?}"),
+        }
+    }
+
+    fn visit(
+        node: &Value,
+        path: &str,
+        setting: bool,
+        inherited: Option<(String, u8)>,
+        leaves: &mut BTreeMap<String, String>,
+    ) {
+        let mut current = inherited;
+        if let Some(level) = node.get("x-ck-level").and_then(Value::as_str) {
+            let declared = rank(level);
+            if let Some((parent, parent_rank)) = &current {
+                assert!(
+                    !setting || declared >= *parent_rank,
+                    "{path} declares x-ck-level {level:?}, simpler than its group {parent:?}"
+                );
+            }
+            current = Some((level.to_owned(), declared));
+        }
+        let union_or_list = node.get("oneOf").is_some()
+            || node.get("anyOf").is_some()
+            || node.get("type").and_then(Value::as_str) == Some("array");
+        if !union_or_list {
+            if let Some(properties) = node.get("properties").and_then(Value::as_object) {
+                for (key, child) in properties {
+                    visit(
+                        child,
+                        &format!("{path}/{key}"),
+                        true,
+                        current.clone(),
+                        leaves,
+                    );
+                }
+                return;
+            }
+        }
+        if setting {
+            let (level, _) = current.expect("every setting has a tagged group above it");
+            leaves.insert(path.to_owned(), level);
+        }
+    }
+
+    let mut leaves = BTreeMap::new();
+    visit(SCHEMA.1.normalized(), "", false, None, &mut leaves);
+    let mut expected = BTreeMap::from([
+        (
+            "/health/dispatch_heartbeat_stale_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        ("/health/queue_age_stale_ms".to_owned(), "expert".to_owned()),
+        ("/computer_use/agent_cursor".to_owned(), "simple".to_owned()),
+        ("/computer_use/app_use".to_owned(), "simple".to_owned()),
+        ("/browser/executable_path".to_owned(), "advanced".to_owned()),
+        (
+            "/browser/launch_handshake_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/termination_grace_period_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/browser_idle_timeout_ms".to_owned(),
+            "advanced".to_owned(),
+        ),
+        (
+            "/browser/browser_exit_observation_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/navigation_settle_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+    ]);
+    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+    expected.insert(
+        "/browser/expected_identity".to_owned(),
+        "advanced".to_owned(),
+    );
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    expected.insert(
+        "/browser/expected_identity/windows_publisher".to_owned(),
+        "advanced".to_owned(),
+    );
+    assert_eq!(leaves, expected);
+}
+
 /// The public module page documents every setting under its own heading, so a
 /// setting added to the schema can't ship without one. A heading is the key
 /// path in a code span, `### `/group/key``, inside the `## Settings` section;

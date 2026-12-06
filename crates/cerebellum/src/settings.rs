@@ -61,6 +61,13 @@ fn schema_declaration() -> Value {
     fn group(title: &str, properties: Value) -> Value {
         json!({"type": "object", "title": title, "unevaluatedProperties": false, "properties": properties})
     }
+    // The desktop Settings switch (Simple · Advanced · Expert) reads this tag.
+    // A setting inherits the nearest tagged group above it, so only groups
+    // and settings more technical than their group carry it.
+    fn level(mut value: Value, level: &str) -> Value {
+        value["x-ck-level"] = json!(level);
+        value
+    }
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field(
         "string",
@@ -108,23 +115,23 @@ fn schema_declaration() -> Value {
         "title": "Browser and desktop control",
         "type": "object", "unevaluatedProperties": false,
         "properties": {
-            "health": group("Health checks", json!({
+            "health": level(group("Health checks", json!({
                 "dispatch_heartbeat_stale_ms": integer("Report a stuck action after", "Milliseconds an action may go without progress before health reports it stuck.", config::DEFAULT_DISPATCH_HEARTBEAT_STALE_MS, 1, MAX_STALE_OR_IDLE_MS),
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
-            })),
-            "computer_use": group("Desktop control", json!({
+            })), "expert"),
+            "computer_use": level(group("Desktop control", json!({
                 "agent_cursor": field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart),
                 "app_use": app_use
-            })),
-            "browser": group("Agent browser", json!({
+            })), "simple"),
+            "browser": level(group("Agent browser", json!({
                 "executable_path": executable_path,
                 "expected_identity": expected_identity,
-                "launch_handshake_deadline_ms": integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS),
-                "termination_grace_period_ms": integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
+                "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
+                "termination_grace_period_ms": level(integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
                 "browser_idle_timeout_ms": integer("Close an unused browser after", "Milliseconds without agent activity before the agent browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS),
-                "browser_exit_observation_deadline_ms": integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
-                "navigation_settle_deadline_ms": integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS)
-            }))
+                "browser_exit_observation_deadline_ms": level(integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
+                "navigation_settle_deadline_ms": level(integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
+            })), "advanced")
         }
     })
 }

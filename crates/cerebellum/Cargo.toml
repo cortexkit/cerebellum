@@ -119,7 +119,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # publishable daemon package was split off; the harness follows the code.
 subc-daemon = { workspace = true, features = ["test-support"] }
 # The settings docs test compares the schema with the module page headings.
-subc-config = "=0.1.18"
+subc-config = "=0.1.21"
 # The in-process daemon the live tests boot emits tracing events and installs
 # no subscriber of its own; without one here, every daemon-side line is
 # discarded before it exists. Both crates are already in the graph via subc-daemon.
