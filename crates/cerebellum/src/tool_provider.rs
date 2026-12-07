@@ -194,7 +194,9 @@ fn catalog(
             session_capabilities::LATE_RESULTS.into(),
             json!(true),
         )]));
-    // Older callers omit params.tools and rely on the same catalog bytes and digest.
+    // Guides go only to callers that send params.tools. A request without it gets
+    // exactly the catalog bytes and digest it got before guides existed, so heads
+    // already pinned to that digest keep their plan.
     if request.params.contains_key("tools") {
         let guides = capability_guides::for_tools(&answer.tools);
         answer = answer.with_capability_guides(guides);
