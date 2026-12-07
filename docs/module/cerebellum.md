@@ -208,7 +208,7 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended agent can use an app signed by a developer team or the system without asking. The permission is listed for that agent and you can withdraw it. Unsigned and ad-hoc-signed apps still ask; protected operator apps remain blocked. Applies to the next call.
+**App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended agent can use an app signed by a developer team or the system without asking. The permission is listed for that agent and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and agents still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
 
 ### `/browser/website_approval`
 

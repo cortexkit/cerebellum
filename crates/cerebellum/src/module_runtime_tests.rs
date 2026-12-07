@@ -230,7 +230,7 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
         let reply = sent.recv().await.unwrap();
         assert_eq!(reply.header.corr, review.header.corr);
         assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(body(&reply)["fields"].as_array().unwrap().len(), 11);
+        assert_eq!(body(&reply)["fields"].as_array().unwrap().len(), 15);
         let mut view = ConfigView::new(
             12,
             json!({"health":{"queue_age_stale_ms":1234},"computer_use":{"agent_cursor":false,"app_use":"foreground"}}),
