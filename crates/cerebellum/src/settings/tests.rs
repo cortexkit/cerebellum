@@ -443,6 +443,61 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
     assert_eq!(leaves, expected);
 }
 
+/// The cursor overlay exists only on macOS, so only that setting carries
+/// `x-ck-platforms`. Every other setting applies on every system.
+#[test]
+fn agent_cursor_is_macos_only() {
+    let declaration = schema_declaration();
+    // subc-config 0.1.23 accepts the platforms hint.
+    let schema = Schema::new(declaration.clone()).unwrap();
+    assert_eq!(
+        declaration["properties"]["computer_use"]["properties"]["agent_cursor"]["x-ck-platforms"],
+        json!(["macos"])
+    );
+    assert_eq!(
+        schema.normalized()["properties"]["computer_use"]["properties"]["agent_cursor"]
+            ["x-ck-platforms"],
+        json!(["macos"])
+    );
+    fn visit(node: &Value, path: &str) {
+        if let Some(object) = node.as_object() {
+            if path == "/computer_use/agent_cursor" {
+                assert_eq!(
+                    object.get("x-ck-platforms"),
+                    Some(&json!(["macos"])),
+                    "{path} must stay macOS-only"
+                );
+            } else {
+                assert!(
+                    !object.contains_key("x-ck-platforms"),
+                    "{path} must apply on every system"
+                );
+            }
+            for hint in ["x-ck-requires", "x-ck-shown-when", "x-ck-hidden"] {
+                assert!(!object.contains_key(hint), "{path} carries no {hint}");
+            }
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                for (key, child) in properties {
+                    visit(child, &format!("{path}/{key}"));
+                }
+            }
+            for (key, child) in object {
+                if key == "properties" {
+                    continue;
+                }
+                if child.is_object() || child.is_array() {
+                    visit(child, path);
+                }
+            }
+        } else if let Some(items) = node.as_array() {
+            for child in items {
+                visit(child, path);
+            }
+        }
+    }
+    visit(&declaration, "");
+}
+
 /// The public module page documents every setting under its own heading, so a
 /// setting added to the schema can't ship without one. A heading is the key
 /// path in a code span, `### `/group/key``, inside the `## Settings` section;

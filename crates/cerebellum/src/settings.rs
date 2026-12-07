@@ -68,6 +68,11 @@ fn schema_declaration() -> Value {
         value["x-ck-level"] = json!(level);
         value
     }
+    // The agent cursor overlay exists only on macOS.
+    fn platforms(mut value: Value, platforms: &[&str]) -> Value {
+        value["x-ck-platforms"] = json!(platforms);
+        value
+    }
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field(
         "string",
@@ -120,7 +125,7 @@ fn schema_declaration() -> Value {
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
             })), "expert"),
             "computer_use": level(group("Desktop control", json!({
-                "agent_cursor": field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart),
+                "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
                 "app_use": app_use
             })), "simple"),
             "browser": level(group("Agent browser", json!({
