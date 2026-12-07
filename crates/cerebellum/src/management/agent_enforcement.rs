@@ -9,9 +9,18 @@ use super::{
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 
 impl Question {
+    #[cfg(test)]
     pub(crate) fn bind_holder(
         &mut self,
         holder: Option<GrantHolder>,
+    ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
+        self.bind_holder_for_website_approval(holder, false)
+    }
+
+    pub(crate) fn bind_holder_for_website_approval(
+        &mut self,
+        holder: Option<GrantHolder>,
+        all_sites: bool,
     ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
         if let PreparedConsent::Browser(pending) = &mut self.prepared {
             pending.holder = holder;
@@ -22,6 +31,9 @@ impl Question {
                 pending.holder.as_ref(),
                 pending.can_record,
             );
+            if all_sites {
+                crate::permission_cards::prioritize_all_sites(&mut pending.choices);
+            }
             self.body = super::browser_grant_question(
                 &pending.authorized_origins,
                 &pending

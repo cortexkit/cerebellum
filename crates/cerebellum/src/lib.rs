@@ -1980,6 +1980,7 @@ fn consent_context(
     }
     context.unattended = facts.flow_id.is_some();
     context.agent_run = codemode::legacy_run(facts);
+    context.approvals = planes.approval_settings();
     if context.unattended {
         context.caller.conversation_key.clear();
     }
@@ -3241,6 +3242,7 @@ pub struct Planes {
     /// waiting on. Only the waiting call acts on such a card's answer, so the
     /// session drain must not withdraw these cards as abandoned.
     pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
+    approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
     #[cfg(test)]
     pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
     /// The computer plane or the single typed reason it was withheld.

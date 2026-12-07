@@ -261,6 +261,7 @@ struct SiteCingulate {
     decision: Mutex<String>,
     cards: Mutex<Vec<Value>>,
     answers: Mutex<Vec<Value>>,
+    features: Mutex<crate::cingulate_client::features::CingulateFeatures>,
 }
 
 struct SiteCingulateRoute(Arc<SiteCingulate>);
@@ -276,6 +277,10 @@ impl CingulateOpener for Arc<SiteCingulate> {
 }
 
 impl CingulateRoute for SiteCingulateRoute {
+    fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
+        Some(*self.0.features.lock().unwrap())
+    }
+
     fn call<'a>(
         &'a mut self,
         method: &'a str,
@@ -402,6 +407,7 @@ impl Fixture {
             decision: Mutex::new(String::new()),
             cards: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
+            features: Mutex::default(),
         });
         let opener = opener.unwrap_or_else(|| Arc::new(Arc::clone(&site)));
         let mut planes =

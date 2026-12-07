@@ -226,6 +226,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
             Some(&holder),
             true,
         ),
+        false,
     );
     vec![
         (
@@ -457,6 +458,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     single_use: true,
                     no_expiry: false,
                     secret_use_approval: true,
+                    card_picks: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -817,6 +819,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         single_use: true,
         no_expiry: false,
         secret_use_approval: true,
+        card_picks: false,
     });
 
     let cingulate = ScriptedCingulate::new();

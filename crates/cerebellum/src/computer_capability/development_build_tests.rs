@@ -953,6 +953,21 @@ async fn ckdesk_is_refused_iphone_mirroring() {
 }
 
 #[tokio::test]
+async fn safety_level_signed_apps_does_not_bypass_the_operator_app_block() {
+    let rig = rig();
+    let carrier = ScriptedCarrier::answering(&[]);
+    for target in [RELEASED_BY_SIGNATURE, MIRRORING] {
+        let mut consent = asking(head(CKDESK), &carrier);
+        consent.approvals.signed_apps = true;
+        let reply = rig
+            .serve("computer.read_state", json!({"target":target}), consent)
+            .await;
+        assert_refused(&reply, target);
+    }
+    assert!(carrier.questions().is_empty());
+}
+
+#[tokio::test]
 async fn ckdesk_is_refused_a_development_id_signed_by_the_release_team_or_unsigned() {
     let rig = rig();
     assert_target_refused(&rig, &head(CKDESK), DEV_RELEASE_SIGNED).await;

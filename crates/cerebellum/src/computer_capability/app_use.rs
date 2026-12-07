@@ -23,6 +23,7 @@ impl LiveAppUse {
         live.apply(LiveSettings {
             app_use,
             approved: true,
+            ..Default::default()
         });
         live
     }
@@ -33,6 +34,7 @@ impl LiveAppUse {
             settings: Mutex::new(LiveSettings {
                 app_use: AppUse::Foreground,
                 approved: false,
+                ..Default::default()
             }),
             approval: super::app_use_approval::Approval::foreground_fixture(),
         }
@@ -257,6 +259,7 @@ mod serve_tests {
         live.apply(LiveSettings {
             app_use: AppUse::Foreground,
             approved: false,
+            ..Default::default()
         });
         let plane = plane(live);
         let management = management();
@@ -288,6 +291,7 @@ mod serve_tests {
             plane.app_use.apply(LiveSettings {
                 app_use,
                 approved: true,
+                ..Default::default()
             });
             serve(&plane, &management, "computer.wait", wait_arguments()).await;
         }

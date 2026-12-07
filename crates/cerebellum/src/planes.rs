@@ -1,6 +1,13 @@
 use super::*;
 
 impl Planes {
+    pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
+        *self
+            .approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn browser_admitted(&self) -> bool {
         if self.runtime_browser.is_some() {
             browser_build_admits()
@@ -415,6 +422,7 @@ impl Planes {
             ))),
             consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
             user_browser_cards: Arc::default(),
+            approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             computer: computer_capability::computer_audit(journal).map(|audit| {
                 // One idle estimator for the plane's lifetime: it exists to
@@ -551,6 +559,7 @@ impl Clone for Planes {
             consent: Arc::clone(&self.consent),
             consent_drain: Arc::clone(&self.consent_drain),
             user_browser_cards: Arc::clone(&self.user_browser_cards),
+            approvals: Arc::clone(&self.approvals),
             #[cfg(test)]
             consent_test: self.consent_test.clone(),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

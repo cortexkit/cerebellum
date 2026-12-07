@@ -179,6 +179,7 @@ mod daemon {
         live.apply(LiveSettings {
             app_use: AppUse::Foreground,
             approved: false,
+            ..Default::default()
         });
         live
     }
@@ -461,6 +462,7 @@ mod daemon {
             live.apply(LiveSettings {
                 app_use,
                 approved: false,
+                ..Default::default()
             })
         };
         deliver(AppUse::Foreground);

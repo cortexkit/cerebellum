@@ -148,3 +148,10 @@ pub(crate) fn secret_use_request_id(subject: &str) -> Option<String> {
 pub fn user_browser_site(origin: &str) -> String {
     encode(json!(["user_browser_site", origin]))
 }
+/// A call requiring a device check cannot join a card raised without one.
+pub(crate) fn with_device_check(mut subject: String, required: bool) -> String {
+    if required {
+        subject.push_str(":require_presence=true");
+    }
+    subject
+}

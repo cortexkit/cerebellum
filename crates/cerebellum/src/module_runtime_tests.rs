@@ -514,7 +514,8 @@ async fn settings_declare_refusal_waits_for_a_complete_view() {
         startup.live,
         LiveSettings {
             app_use: cerebellum_core::config::AppUse::Foreground,
-            approved: true
+            approved: true,
+            ..Default::default()
         }
     );
     assert!(report.unwrap().request.result.is_ack());
@@ -555,7 +556,8 @@ async fn settings_live_hint_fetches_and_applies_a_new_view_without_restart() {
             *updates.borrow(),
             LiveSettings {
                 app_use: cerebellum_core::config::AppUse::Foreground,
-                approved: false
+                approved: false,
+                ..Default::default()
             }
         );
     };

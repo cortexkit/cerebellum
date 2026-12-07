@@ -46,6 +46,194 @@ impl AppCode for SignerFixture {
     }
 }
 
+fn approval_fixture_app(ad_hoc: bool) -> GrantNeed {
+    GrantNeed::App {
+        bundle_identity: if ad_hoc {
+            "fixture.ad-hoc"
+        } else {
+            "fixture.signed"
+        }
+        .into(),
+        display_name: "Fixture app".into(),
+        code: Arc::new(SignerFixture(AppIdentity {
+            team_id: (!ad_hoc).then(|| "FIXTURE123".into()),
+            designated_requirement: "fixture requirement".into(),
+            ad_hoc,
+            apple_anchored: false,
+        })),
+    }
+}
+
+async fn approve_settings_fixture_card(
+    service: &CardService,
+    grants: &Arc<ComputerGrants>,
+    need: &GrantNeed,
+    consent: &ConsentContext,
+    choice: &str,
+) -> Value {
+    let cancel = CancelHandle::pending();
+    let answer = async {
+        let card = service.card(1, 1).await;
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":choice}))
+        ));
+        let body: Value = serde_json::from_slice(&card.body).unwrap();
+        body["params"].clone()
+    };
+    let (result, params) = tokio::join!(grants.require(need, consent, &cancel), answer);
+    assert!(result.is_ok(), "{:?}", result.err());
+    params
+}
+
+#[tokio::test]
+async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
+    let service = CardService::new();
+    let mut consent = context(TestCarrier::new(&service));
+    consent.approvals.signed_apps = true;
+    let grants = grants();
+    let signed = approval_fixture_app(false);
+    let admitted = tokio::time::timeout(
+        HANG_GUARD,
+        grants.require(&signed, &consent, &CancelHandle::pending()),
+    )
+    .await
+    .expect("signed app should not wait for a card")
+    .unwrap();
+    assert!(admitted.row.unwrap().row().setting_issued());
+    assert!(service.calls().is_empty());
+
+    let mut flow = ConsentContext::without_carrier(consent.caller.clone());
+    flow.unattended = true;
+    flow.approvals.signed_apps = true;
+    assert!(matches!(
+        grants
+            .require(&signed, &flow, &CancelHandle::pending())
+            .await,
+        Err(ConsentRefusal::MissingFlowGrant { .. })
+    ));
+
+    let card = approve_settings_fixture_card(
+        &service,
+        &grants,
+        &approval_fixture_app(true),
+        &consent,
+        ALLOW_30M,
+    )
+    .await;
+    assert!(card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|option| option["id"] != ALLOW_ALWAYS));
+}
+
+fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants> {
+    let store = crate::agent_grants::AgentGrants::open_filesystem(
+        crate::agent_grants::FilesystemAgentGrantStorage::new(root.join("agent-grants.json")),
+        Some("machine-card".into()),
+    );
+    Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store)))
+}
+
+#[tokio::test]
+async fn safety_level_app_withdrawal_survives_restart_until_a_card_is_approved() {
+    let service = CardService::new();
+    let mut consent = context(TestCarrier::new(&service));
+    consent.approvals.signed_apps = true;
+    let need = approval_fixture_app(false);
+    let cancel = CancelHandle::pending();
+    let grants = reopen_settings_fixture_grants(&service.root);
+    let first = tokio::time::timeout(HANG_GUARD, grants.require(&need, &consent, &cancel))
+        .await
+        .unwrap()
+        .unwrap();
+    let row = first.row.unwrap().row().clone();
+    assert!(row.setting_issued());
+    assert!(grants
+        .agent_grants()
+        .revoke(&row.id, grants.agent_grants().now_ms())
+        .unwrap());
+    drop(grants);
+
+    let grants = reopen_settings_fixture_grants(&service.root);
+    approve_settings_fixture_card(&service, &grants, &need, &consent, ALLOW_ALWAYS).await;
+    let rows = grants
+        .agent_grants()
+        .live_rows(None, grants.agent_grants().now_ms())
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].setting_issued());
+    assert!(grants
+        .agent_grants()
+        .revoke(&rows[0].id, grants.agent_grants().now_ms())
+        .unwrap());
+    drop(grants);
+
+    let grants = reopen_settings_fixture_grants(&service.root);
+    let last = tokio::time::timeout(HANG_GUARD, grants.require(&need, &consent, &cancel))
+        .await
+        .expect("the manual approval should have cleared the exception")
+        .unwrap();
+    assert!(last.row.unwrap().row().setting_issued());
+}
+
+#[tokio::test]
+async fn safety_level_unreadable_or_newer_app_exceptions_disable_automatic_grants() {
+    for blob in ["not JSON", r#"{"version":2,"exceptions":[]}"#] {
+        let service = CardService::new();
+        fs::write(service.root.join("app-approval-exceptions.json"), blob).unwrap();
+        let grants = reopen_settings_fixture_grants(&service.root);
+        let mut consent = context(TestCarrier::new(&service));
+        consent.approvals.signed_apps = true;
+        approve_settings_fixture_card(
+            &service,
+            &grants,
+            &approval_fixture_app(false),
+            &consent,
+            ALLOW_ALWAYS,
+        )
+        .await;
+        let rows = grants
+            .agent_grants()
+            .live_rows(None, grants.agent_grants().now_ms())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].setting_issued());
+        assert_eq!(
+            fs::read_to_string(service.root.join("app-approval-exceptions.json")).unwrap(),
+            blob
+        );
+    }
+}
+
+#[tokio::test]
+async fn safety_level_device_check_is_sent_on_app_and_takeover_cards_and_never_downgraded() {
+    for (need, choice) in [
+        (approval_fixture_app(false), ALLOW_30M),
+        (GrantNeed::Takeover, COMPUTER_30M),
+    ] {
+        let service = CardService::new();
+        let mut consent = context(TestCarrier::new(&service));
+        consent.approvals.device_check = true;
+        let grants = grants();
+        let refused = grants
+            .require(&need, &consent, &CancelHandle::pending())
+            .await
+            .err()
+            .unwrap();
+        let reply = refused.reply(None);
+        assert_eq!(reply["outcome"], "consent_unavailable");
+        assert!(reply["remedy"].as_str().unwrap().contains("device check"));
+        assert!(service.calls().is_empty());
+
+        service.enable_card_picks();
+        let params =
+            approve_settings_fixture_card(&service, &grants, &need, &consent, choice).await;
+        assert_eq!(params["require_presence"], true);
+    }
+}
+
 #[tokio::test]
 async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
     let golden =

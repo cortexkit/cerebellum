@@ -378,12 +378,14 @@ pub(super) async fn offer_control(
 }
 
 fn apply_live(planes: &Planes, settings: LiveSettings) {
+    *planes
+        .approvals
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = settings.approvals;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(computer) = &planes.computer {
         computer.apply_live_settings(settings);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = (planes, settings);
 }
 
 #[cfg(test)]

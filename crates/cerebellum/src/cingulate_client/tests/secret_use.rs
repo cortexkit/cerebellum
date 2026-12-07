@@ -103,6 +103,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     single_use,
                     no_expiry,
                     secret_use_approval: true,
+                    card_picks: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }

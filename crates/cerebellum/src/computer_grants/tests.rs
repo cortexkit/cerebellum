@@ -12,6 +12,7 @@ use subc_protocol::{Flags, Principal, Priority, PROTOCOL_VERSION};
 
 #[derive(Default)]
 struct ServiceState {
+    card_picks: bool,
     defer_awaits: bool,
     requests: Vec<Value>,
     consumed: usize,
@@ -30,6 +31,10 @@ pub(crate) struct CardService {
 }
 
 impl CardService {
+    fn enable_card_picks(&self) {
+        lock(&self.state).card_picks = true;
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         Self::new_in(std::env::temp_dir())
     }
@@ -200,6 +205,7 @@ impl CingulateRoute for ServiceRoute {
             single_use: false,
             no_expiry: false,
             secret_use_approval: false,
+            card_picks: lock(&self.0.state).card_picks,
         })
     }
     fn call<'a>(

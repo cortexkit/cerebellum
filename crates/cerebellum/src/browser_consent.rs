@@ -145,7 +145,9 @@ pub(crate) async fn raise(
     kind: CardKind,
     question: &Question,
     detached: bool,
+    device_check: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
+    session.check_device_presence(device_check)?;
     let serialization = desk.settlement_lock(live.session());
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
@@ -160,7 +162,8 @@ pub(crate) async fn raise(
         .unwrap()
         .open
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
-    let subject = question.subject();
+    let subject =
+        crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
     if let Some(card) = desk.open_card_for(live.session(), &subject) {
         let completion = management
             .browser_consent
@@ -196,7 +199,8 @@ pub(crate) async fn raise(
         None,
         None,
     )
-    .map_err(|_| Ending::DeliveryFailed)?;
+    .map_err(|_| Ending::DeliveryFailed)?
+    .with_device_check(device_check);
     let ask_id = if detached {
         session.raise_detached(card, &subject).await?
     } else {

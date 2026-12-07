@@ -214,7 +214,9 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
     if let Some(expires) = row.expires_at_ms {
         described["expires_at_ms"] = json!(expires);
     }
-    if let Some(card) = &row.card_ref {
+    if row.setting_issued() {
+        described["source"] = json!("setting");
+    } else if let Some(card) = row.elicitation_ref() {
         described["card_ref"] = json!(card);
     }
     if matches!(

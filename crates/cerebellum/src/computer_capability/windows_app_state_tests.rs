@@ -261,6 +261,7 @@ fn foreground_without_driver(planes: &mut crate::Planes) {
     plane.app_use.apply(crate::settings::LiveSettings {
         app_use: cerebellum_core::config::AppUse::Foreground,
         approved: true,
+        ..Default::default()
     });
     plane.make_synthetic_driver =
         Arc::new(|| panic!("foreground mode must not construct a driver"));
