@@ -68,7 +68,7 @@ fn schema_declaration() -> Value {
         value["x-ck-level"] = json!(level);
         value
     }
-    // The agent cursor overlay exists only on macOS.
+    // Limits a setting to the systems where it does anything; apps hide it elsewhere.
     fn platforms(mut value: Value, platforms: &[&str]) -> Value {
         value["x-ck-platforms"] = json!(platforms);
         value
@@ -125,6 +125,7 @@ fn schema_declaration() -> Value {
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
             })), "expert"),
             "computer_use": level(group("Desktop control", json!({
+                // The agent cursor overlay is drawn only on macOS.
                 "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
                 "app_use": app_use
             })), "simple"),
