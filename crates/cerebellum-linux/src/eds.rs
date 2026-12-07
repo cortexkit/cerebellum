@@ -24,6 +24,7 @@ pub enum Kind {
 pub struct Source {
     pub uid: String,
     pub label: String,
+    pub account: Option<String>,
     pub kind: Kind,
 }
 
@@ -144,7 +145,7 @@ impl Session {
                 &(),
             )
             .await?;
-        let mut sources = Vec::new();
+        let mut definitions = Vec::new();
         for interfaces in objects.into_values() {
             let Some(properties) = interfaces.get(SOURCE) else {
                 continue;
@@ -157,8 +158,29 @@ impl Session {
                 .get("Data")
                 .and_then(|v| <&str>::try_from(v).ok())
                 .ok_or(Error::Failed)?;
-            sources.extend(parse_source(uid, data)?);
+            definitions.push((uid.to_owned(), parse_source(data)?));
         }
+        // Account sources can have no calendar, task list or address-book
+        // extension of their own, so resolve parents before dropping them.
+        let labels: HashMap<_, _> = definitions
+            .iter()
+            .filter_map(|(uid, source)| Some((uid.as_str(), source.label.as_deref()?)))
+            .collect();
+        let mut sources: Vec<_> = definitions
+            .iter()
+            .flat_map(|(uid, source)| {
+                let account = source
+                    .parent
+                    .as_deref()
+                    .and_then(|parent| labels.get(parent));
+                source.kinds.iter().map(move |&kind| Source {
+                    uid: uid.clone(),
+                    label: source.label.as_ref().unwrap_or(uid).clone(),
+                    account: account.map(|label| (*label).to_owned()),
+                    kind,
+                })
+            })
+            .collect();
         sources.sort_by(|a, b| a.uid.cmp(&b.uid));
         Ok(sources)
     }
@@ -273,9 +295,16 @@ impl Client {
     }
 }
 
-fn parse_source(uid: &str, data: &str) -> Result<Vec<Source>, Error> {
+struct SourceDefinition {
+    label: Option<String>,
+    parent: Option<String>,
+    kinds: Vec<Kind>,
+}
+
+fn parse_source(data: &str) -> Result<SourceDefinition, Error> {
     let mut section = "";
     let mut label = None;
+    let mut parent = None;
     let mut enabled = true;
     let mut kinds = Vec::new();
     for line in data.lines().map(str::trim) {
@@ -291,6 +320,9 @@ fn parse_source(uid: &str, data: &str) -> Result<Vec<Source>, Error> {
         };
         match (section, key.trim()) {
             ("Data Source", "DisplayName") => label = Some(key_string(value)?),
+            ("Data Source", "Parent") => {
+                parent = key_string(value).ok().filter(|uid| !uid.is_empty())
+            }
             ("Data Source", "Enabled") => enabled = value.trim() == "true",
             ("Calendar", "BackendName") if !value.trim().is_empty() => kinds.push(Kind::Calendar),
             ("Task List", "BackendName") if !value.trim().is_empty() => kinds.push(Kind::TaskList),
@@ -301,17 +333,13 @@ fn parse_source(uid: &str, data: &str) -> Result<Vec<Source>, Error> {
         }
     }
     if !enabled {
-        return Ok(vec![]);
+        kinds.clear();
     }
-    let label = label.unwrap_or_else(|| uid.to_owned());
-    Ok(kinds
-        .into_iter()
-        .map(|kind| Source {
-            uid: uid.to_owned(),
-            label: label.clone(),
-            kind,
-        })
-        .collect())
+    Ok(SourceDefinition {
+        label,
+        parent,
+        kinds,
+    })
 }
 
 fn key_string(value: &str) -> Result<String, Error> {

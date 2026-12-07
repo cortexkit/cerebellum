@@ -49,6 +49,9 @@ calendar) and `outside` (Other calendar), deliberately returned out of order.
 `scope_choices.page1.json`, which uses limit 2 and returns the first two choices
 and a `next_cursor`. `scope_choices.page2.json` uses that cursor and the same
 limit to return the last choice without a `next_cursor`.
+`scope_choices.same_name.json` returns two calendars named Work with their
+account names in parentheses, plus the unique Family calendar with its label
+unchanged. The account is not a separate member of any wire choice.
 
 Reads return two events in `bound`, `event-a` at 10–15 ms and `event-b` at
 20–25 ms, and `outside-event` in `outside` at 1–6 ms, all epoch milliseconds.

@@ -13,6 +13,7 @@ use crate::{
     BoundScope, Token, ValidatedArgs, ValidationError,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Serialized `items` or `choices` array bound. The serving layer must prove at
 /// compile time that `page::MAX_PAGE_BYTES` plus its reply envelope fits within
@@ -31,6 +32,8 @@ pub struct ItemPage {
 pub struct ScopeChoice {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing)]
+    pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<GroupKind>,
 }
@@ -139,7 +142,7 @@ pub fn build_choices_page(
     }
     let last = context.seek(cursor)?;
     let mut choices = Vec::new();
-    for mut choice in source {
+    for choice in source {
         if validate_id("id", &choice.id).is_err() {
             continue;
         }
@@ -149,8 +152,11 @@ pub fn build_choices_page(
                 "choice kind must appear only for contacts",
             ));
         }
-        caps::cut_string(&mut choice.label, CHOICE_LABEL_BYTES);
         choices.push(choice);
+    }
+    qualify_choice_labels(&mut choices);
+    for choice in &mut choices {
+        caps::cut_string(&mut choice.label, CHOICE_LABEL_BYTES);
     }
     choices.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
     let (choices, next_cursor) =
@@ -162,6 +168,39 @@ pub fn build_choices_page(
         choices,
         next_cursor,
     })
+}
+
+fn qualify_choice_labels(choices: &mut [ScopeChoice]) {
+    fn account_name(choice: &ScopeChoice) -> Option<&str> {
+        choice
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    let mut groups = HashMap::new();
+    for choice in choices.iter() {
+        let account = account_name(choice);
+        let (first, differs) = groups
+            .entry(choice.label.trim())
+            .or_insert((account, false));
+        match (*first, account) {
+            (Some(first), Some(account)) => *differs |= first != account,
+            _ => *first = None,
+        }
+    }
+    // Missing accounts veto the entire group, even when other accounts differ.
+    let qualify: Vec<_> = choices
+        .iter()
+        .map(|choice| matches!(groups.get(choice.label.trim()), Some((Some(_), true))))
+        .collect();
+    for (choice, qualify) in choices.iter_mut().zip(qualify) {
+        if qualify {
+            let account = account_name(choice).expect("qualifying group has an account");
+            choice.label = format!("{} ({account})", choice.label.trim());
+        }
+    }
 }
 
 fn cut_page<T: Serialize>(
@@ -582,6 +621,72 @@ mod tests {
     }
 
     #[test]
+    fn choices_qualify_only_resolvable_names_across_page_boundaries() {
+        let source = [
+            ("01", " Work ", Some("iCloud")),
+            ("02", " Untouched ", Some("iCloud")),
+            ("03", "Home", Some("iCloud")),
+            ("04", " Home ", None),
+            ("05", "Studio", Some("Outlook")),
+            ("06", " Studio ", Some("Outlook")),
+            ("07", "Work", Some("iCloud")),
+            ("08", "Work", Some("Outlook")),
+            ("09", "work", Some("Outlook")),
+            ("10", "Home", Some("Outlook")),
+        ];
+        let choices = || {
+            source
+                .into_iter()
+                .rev()
+                .map(|(id, label, account)| ScopeChoice {
+                    id: id.into(),
+                    label: label.into(),
+                    kind: None,
+                    account: account.map(str::to_owned),
+                })
+        };
+        let mut actual = Vec::new();
+        let mut cursor = None;
+        for expected_count in [4, 4, 2] {
+            let page = build_choices_page(
+                Token::Calendar,
+                "calendar",
+                Some(4),
+                cursor.as_deref(),
+                choices(),
+            )
+            .unwrap();
+            assert_eq!(page.choices.len(), expected_count);
+            actual.extend(
+                page.choices
+                    .into_iter()
+                    .map(|choice| (choice.id, choice.label)),
+            );
+            cursor = page.next_cursor;
+            assert_eq!(cursor.is_some(), expected_count == 4);
+        }
+        let actual: Vec<_> = actual
+            .iter()
+            .map(|(id, label)| (id.as_str(), label.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("01", "Work (iCloud)"),
+                ("02", " Untouched "),
+                ("03", "Home"),
+                ("04", " Home "),
+                ("05", "Studio"),
+                ("06", " Studio "),
+                ("07", "Work (iCloud)"),
+                ("08", "Work (Outlook)"),
+                ("09", "work"),
+                ("10", "Home"),
+            ]
+        );
+    }
+
+    #[test]
     fn choices_obey_byte_bound_label_cap_and_skip_overlong_ids_before_paging() {
         let source = || {
             (0..205).map(|n| ScopeChoice {
@@ -591,6 +696,7 @@ mod tests {
                     format!("{n:03}{}", "\0".repeat(2045))
                 },
                 label: "\0".repeat(1000),
+                account: None,
                 kind: None,
             })
         };

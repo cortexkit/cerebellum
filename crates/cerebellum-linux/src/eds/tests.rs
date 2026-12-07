@@ -132,14 +132,28 @@ struct Registry;
 impl Registry {
     fn get_managed_objects(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Objects {
         no_activation(&header);
-        [("cal", "Calendar"), ("tasks", "Task List"), ("book", "Address Book")].into_iter().map(|(uid, extension)| {
-            let data = format!("[Data Source]\nDisplayName=Example probe scratch {uid}\nEnabled=true\n[{extension}]\nBackendName=local\n");
+        [
+            (
+                "cal",
+                "DisplayName=Work\nParent=provider\n[Calendar]\nBackendName=local\n",
+            ),
+            ("tasks", "Parent=missing\n[Task List]\nBackendName=local\n"),
+            ("book", "[Address Book]\nBackendName=local\n"),
+            ("provider", "DisplayName=Example\\sAccount\n"),
+        ]
+        .into_iter()
+        .map(|(uid, fields)| {
+            let data = format!("[Data Source]\nEnabled=true\n{fields}");
             let properties = HashMap::from([
                 ("UID".into(), OwnedVariant::from(zbus::Str::from(uid))),
                 ("Data".into(), OwnedVariant::from(zbus::Str::from(data))),
             ]);
-            (OwnedObjectPath::try_from(format!("{ROOT}/SourceManager/{uid}")).unwrap(), HashMap::from([(SOURCE.into(), properties)]))
-        }).collect()
+            (
+                OwnedObjectPath::try_from(format!("{ROOT}/SourceManager/{uid}")).unwrap(),
+                HashMap::from([(SOURCE.into(), properties)]),
+            )
+        })
+        .collect()
     }
 }
 
@@ -315,6 +329,17 @@ async fn eds_native_wire_reads_one_source_per_client_without_implicit_or_activat
     let sources = session.sources().await.unwrap();
     assert_eq!(sources.len(), 3);
     assert_eq!(
+        sources
+            .iter()
+            .map(|s| (s.uid.as_str(), s.label.as_str(), s.account.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("book", "book", None),
+            ("cal", "Work", Some("Example Account")),
+            ("tasks", "tasks", None)
+        ]
+    );
+    assert_eq!(
         opened.load(Ordering::Relaxed),
         0,
         "enumeration must open no clients"
@@ -345,20 +370,20 @@ async fn eds_native_wire_reads_one_source_per_client_without_implicit_or_activat
 #[test]
 fn eds_source_key_files_and_system_zone_names_are_not_guessed() {
     let source = parse_source(
-        "uid",
         "[Data Source]\nDisplayName=A\\sB\\nC\nEnabled=true\n[Task List]\nBackendName=local\n",
     )
     .unwrap();
-    assert_eq!(source[0].kind, Kind::TaskList);
-    assert_eq!(source[0].label, "A B\nC");
-    assert!(parse_source(
-        "uid",
-        "[Data Source]\nEnabled=false\n[Calendar]\nBackendName=local"
-    )
-    .unwrap()
-    .is_empty());
-    assert!(parse_source("uid", "[Memo List]\nBackendName=local")
+    assert_eq!(source.kinds, [Kind::TaskList]);
+    assert_eq!(source.label.as_deref(), Some("A B\nC"));
+    assert!(
+        parse_source("[Data Source]\nEnabled=false\n[Calendar]\nBackendName=local")
+            .unwrap()
+            .kinds
+            .is_empty()
+    );
+    assert!(parse_source("[Memo List]\nBackendName=local")
         .unwrap()
+        .kinds
         .is_empty());
     assert_eq!(
         zone_name(Some(Path::new("/usr/share/zoneinfo/America/New_York"))),

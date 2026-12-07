@@ -133,6 +133,7 @@ fn source(token: Token, uid: &str) -> EdsContainer {
     EdsContainer {
         uid: uid.into(),
         label: uid.into(),
+        account: None,
         kind: match token {
             Token::Calendar => Kind::Calendar,
             Token::Reminders => Kind::TaskList,
@@ -141,6 +142,29 @@ fn source(token: Token, uid: &str) -> EdsContainer {
         },
     }
 }
+
+#[tokio::test]
+async fn eds_choice_labels_use_parent_accounts() {
+    let token = Token::Calendar;
+    let (planes, _) = eds_fixture(FakeData {
+        sources: [("b", "Personal"), ("a", "Office")]
+            .into_iter()
+            .map(|(uid, account)| EdsContainer {
+                label: "Work".into(),
+                account: Some(account.into()),
+                ..source(token, uid)
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let request =
+        json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar"}});
+    assert_eq!(
+        body(&reserved(&planes, request).await),
+        json!({"choices":[{"id":"a","label":"Work (Office)"},{"id":"b","label":"Work (Personal)"}]})
+    );
+}
+
 fn call(token: Token, op: &str, args: Value) -> Value {
     json!({"method":CALL,"params":{"key":token.as_str(),"token":token.as_str(),"op":op,"args":args,"scope":{token.info().scope_key:["bound"]}}})
 }

@@ -90,6 +90,7 @@ pub enum Request {
     Setup {
         token: Token,
     },
+    /// Result choices may include an `account` string for label disambiguation.
     Choices {
         token: Token,
         key: String,

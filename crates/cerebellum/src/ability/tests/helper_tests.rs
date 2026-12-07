@@ -30,6 +30,7 @@ struct Config {
     hang: bool,
     fault: Fault,
     result: Value,
+    choice_replies: VecDeque<Option<Value>>,
     stop_at_prompt: Option<Arc<TerminalArbiter>>,
 }
 
@@ -43,6 +44,7 @@ impl Default for Config {
             hang: false,
             fault: Fault::None,
             result: json!({"items":[]}),
+            choice_replies: VecDeque::new(),
             stop_at_prompt: None,
         }
     }
@@ -191,7 +193,13 @@ impl FakeChannel {
                     });
                 }
             }
-            "call" | "choices" => self.reply(Reply::Result {
+            "choices" => {
+                let result = self.fake.config.lock().unwrap().choice_replies.pop_front();
+                if let Some(value) = result.unwrap_or(Some(config.result)) {
+                    self.reply(Reply::Result { value });
+                }
+            }
+            "call" => self.reply(Reply::Result {
                 value: config.result,
             }),
             _ => {}
@@ -665,6 +673,89 @@ async fn helper_older_os_describe_keeps_os_reason_over_missing_revision_and_hung
         }
         assert!(rows(&planes).await.is_empty());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() {
+    use cerebellum_ability::page::{build_choices_page, ScopeChoice};
+
+    let token = Token::Calendar;
+    let raw_cursor = build_choices_page(
+        token,
+        "calendar",
+        Some(1),
+        None,
+        ["a", "b"].map(|id| ScopeChoice {
+            id: id.into(),
+            label: "Work".into(),
+            kind: None,
+            account: None,
+        }),
+    )
+    .unwrap()
+    .next_cursor
+    .unwrap();
+    let first =
+        json!({"choices":[{"id":"a","label":"Work","account":"iCloud"}],"next_cursor":raw_cursor});
+    let second = json!({"choices":[{"id":"b","label":"Work","account":"Outlook"}]});
+    let (planes, fake) = fixture_helper(Config {
+        choice_replies: [
+            Some(first.clone()),
+            Some(second.clone()),
+            Some(first.clone()),
+            Some(second),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let request = json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar","limit":1}});
+    assert_eq!(
+        body(&reserved(&planes, request.clone()).await),
+        json!({
+            "choices":[{"id":"a","label":"Work (iCloud)"}],"next_cursor":raw_cursor
+        })
+    );
+    let mut continuation = request.clone();
+    continuation["params"]["cursor"] = json!(raw_cursor);
+    assert_eq!(
+        body(&reserved(&planes, continuation).await),
+        json!({
+            "choices":[{"id":"b","label":"Work (Outlook)"}]
+        })
+    );
+    let cursors: Vec<_> = fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "choices")
+        .map(|frame| frame["cursor"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        [
+            Value::Null,
+            json!(raw_cursor),
+            Value::Null,
+            json!(raw_cursor)
+        ]
+    );
+
+    for bad in [
+        json!({"choices":[{"id":"b","label":"Work","account":5}]}),
+        json!({"choices":[{"id":"b","label":"Work","provider":"Outlook"}]}),
+        first.clone(),
+    ] {
+        fake.config.lock().unwrap().choice_replies = [Some(first.clone()), Some(bad)].into();
+        let response = body(&reserved(&planes, request.clone()).await);
+        assert_eq!(response["code"], "ability_source_failed");
+        assert!(response.get("choices").is_none());
+    }
+
+    fake.config.lock().unwrap().choice_replies = [Some(first), None].into();
+    let response = body(&reserved(&planes, request).await);
+    assert_eq!(response["code"], "ability_source_timeout");
+    assert!(response.get("choices").is_none());
 }
 
 #[tokio::test]

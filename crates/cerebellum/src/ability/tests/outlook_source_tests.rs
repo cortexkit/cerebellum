@@ -236,6 +236,39 @@ impl Session for FakeSession {
 }
 
 #[tokio::test]
+async fn outlook_choice_labels_use_store_display_names() {
+    let token = Token::Calendar;
+    let first = Id {
+        store: b"a-store".to_vec(),
+        entry: b"work".to_vec(),
+    };
+    let second = Id {
+        store: b"b-store".to_vec(),
+        entry: b"work".to_vec(),
+    };
+    let (planes, _) = outlook_fixture(FakeFactory {
+        folders: [(second.clone(), "Outlook"), (first.clone(), "Exchange")]
+            .into_iter()
+            .map(|(id, name)| Folder {
+                id,
+                store_display_name: Some(name.into()),
+                ..folder(token, "Work")
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let request =
+        json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar"}});
+    assert_eq!(
+        body(&reserved(&planes, request).await),
+        json!({"choices":[
+            {"id":first.encode().unwrap(),"label":"Work (Exchange)"},
+            {"id":second.encode().unwrap(),"label":"Work (Outlook)"}
+        ]})
+    );
+}
+
+#[tokio::test]
 async fn outlook_source_contact_folders_are_accounts_and_mailbox_uses_store_display_name() {
     let (planes, _) = outlook_fixture(FakeFactory {
         folders: vec![

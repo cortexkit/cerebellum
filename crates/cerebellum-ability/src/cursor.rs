@@ -105,6 +105,14 @@ impl CursorContext {
         self.decode(cursor).map(|_| ())
     }
 
+    /// A source's choice continuation must point to the last choice it returned.
+    pub fn validate_choice_position(&self, cursor: &str, id: &str) -> Result<(), ValidationError> {
+        if self.decode(cursor)?.id != id {
+            return Err(ValidationError::new("cursor", "not the last choice id"));
+        }
+        Ok(())
+    }
+
     fn decode(&self, cursor: &str) -> Result<SortKey, ValidationError> {
         let invalid = || ValidationError::new("cursor", "invalid or mismatched cursor");
         if cursor.len() > MAX_CURSOR_BYTES {

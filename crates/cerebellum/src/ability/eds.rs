@@ -62,6 +62,7 @@ pub(super) struct Source {
     pub uid: String,
     pub kind: Kind,
     pub label: String,
+    pub account: Option<String>,
 }
 
 /// No activation operation is exposed. The native implementation must set
@@ -218,6 +219,7 @@ impl ReadAccess for Access {
             .map(|s| serving::ScopeChoice {
                 id: s.uid,
                 label: s.label,
+                account: s.account,
                 kind: (token == Token::Contacts).then_some(GroupKind::Account),
             })
             .collect())

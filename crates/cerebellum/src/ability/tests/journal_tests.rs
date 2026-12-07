@@ -40,6 +40,7 @@ async fn entries_pin_the_fixed_policy_shape_identity_binding_and_counts() {
             choices: vec![ScopeChoice {
                 id: "choice-secret".into(),
                 label: "label-secret".into(),
+                account: None,
                 kind: None,
             }],
             ..Default::default()
@@ -172,6 +173,7 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
                     choices: vec![ScopeChoice {
                         id: MARKER.into(),
                         label: MARKER.into(),
+                        account: None,
                         kind: (token == Token::Contacts).then_some(GroupKind::Group),
                     }],
                     ..Default::default()

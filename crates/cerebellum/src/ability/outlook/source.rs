@@ -263,6 +263,7 @@ impl ReadAccess for Access {
                 folder.id.encode().ok().map(|id| serving::ScopeChoice {
                     id,
                     label: folder.title.unwrap_or_default(),
+                    account: folder.store_display_name,
                     kind: (token == Token::Contacts).then_some(GroupKind::Account),
                 })
             })

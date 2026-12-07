@@ -3,12 +3,19 @@
 
 use std::{io, path::Path, sync::Arc};
 
-use cerebellum_ability::{cursor::CursorContext, filter::check_page_scope, Item, Token};
+use cerebellum_ability::{
+    cursor::CursorContext,
+    filter::check_page_scope,
+    ids::validate_id,
+    page::{build_choices_page, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
+    schema::MAX_LIMIT,
+    Item, Token,
+};
 use serde_json::{json, Value};
 
 use super::{
     journal::Summary,
-    serving::{ReadOperation, ReadRequest},
+    serving::{ReadOperation, ReadRequest, ScopeChoice},
     Availability, Refusal,
 };
 use crate::{
@@ -205,12 +212,22 @@ async fn serve_inner(
                 return Err(Refusal::Unavailable(reason));
             }
             match operation {
-                ReadOperation::Choices { key, limit, cursor } => Request::Choices {
-                    token,
-                    key: key.clone(),
-                    limit: *limit,
-                    cursor: cursor.clone(),
-                },
+                ReadOperation::Choices { key, limit, cursor } => {
+                    let result = Box::pin(serve_choices(
+                        &helper,
+                        lease,
+                        gate,
+                        token,
+                        key,
+                        *limit,
+                        cursor.as_deref(),
+                    ))
+                    .await;
+                    if matches!(result, Err(Refusal::SourceFailed)) {
+                        helper.invalidate().await;
+                    }
+                    return result;
+                }
                 ReadOperation::Call { op, args, scope } => Request::Call {
                     token,
                     op: op.clone(),
@@ -237,6 +254,71 @@ async fn serve_inner(
         helper.invalidate().await;
     }
     result.map(Some)
+}
+
+// Bound one enumeration even if the helper keeps returning advancing cursors.
+const MAX_HELPER_CHOICE_PAGES: usize = 64;
+
+async fn serve_choices(
+    helper: &Manager,
+    lease: &SourceLease,
+    gate: &TerminalArbiter,
+    token: Token,
+    key: &str,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Option<Value>, Refusal> {
+    let context = CursorContext::for_choices(token, key).map_err(|_| Refusal::SourceFailed)?;
+    let deadline = lease.source_deadline();
+    let mut helper_cursor = None;
+    let mut choices: Vec<ScopeChoice> = Vec::new();
+    for _ in 0..MAX_HELPER_CHOICE_PAGES {
+        let result = helper
+            .request(
+                Request::Choices {
+                    token,
+                    key: key.into(),
+                    limit: Some(MAX_LIMIT),
+                    cursor: helper_cursor,
+                },
+                deadline,
+                gate,
+            )
+            .await;
+        let completion = match result {
+            Err(Failure::Stopped) => return Ok(None),
+            result => result.map_err(failure)?,
+        };
+        let Reply::Result { value } = reply(completion)? else {
+            return Err(Refusal::SourceFailed);
+        };
+        let (page, next) = validate_choices(token, &value)?;
+        if choices
+            .last()
+            .is_some_and(|last| page.iter().any(|choice| choice.id <= last.id))
+        {
+            return Err(Refusal::SourceFailed);
+        }
+        if let Some(next) = &next {
+            let last = page.last().ok_or(Refusal::SourceFailed)?;
+            context
+                .validate_choice_position(next, &last.id)
+                .map_err(|_| Refusal::SourceFailed)?;
+        }
+        choices.extend(page);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Refusal::SourceTimeout);
+        }
+        if next.is_none() {
+            let page = build_choices_page(token, key, limit, cursor, choices)
+                .map_err(|_| Refusal::SourceFailed)?;
+            return serde_json::to_value(page)
+                .map(Some)
+                .map_err(|_| Refusal::SourceFailed);
+        }
+        helper_cursor = next;
+    }
+    Err(Refusal::SourceFailed)
 }
 
 fn setup_reply(helper: &Manager, token: Token, status: PermissionStatus) -> Result<Value, Refusal> {
@@ -322,7 +404,7 @@ fn validate_result(
             if serde_json::to_vec(&items)
                 .map_err(|_| Refusal::SourceFailed)?
                 .len()
-                > cerebellum_ability::page::MAX_PAGE_BYTES
+                > MAX_PAGE_BYTES
             {
                 return Err(Refusal::SourceFailed);
             }
@@ -335,47 +417,87 @@ fn validate_result(
                 value["item"] = json!(items[0]);
             }
         }
-        ReadOperation::Choices { key, limit, .. } => {
-            if object
-                .keys()
-                .any(|key| key != "choices" && key != "next_cursor")
-            {
-                return Err(Refusal::SourceFailed);
-            }
-            let choices = object
-                .get("choices")
-                .and_then(Value::as_array)
-                .ok_or(Refusal::SourceFailed)?;
-            if choices.len() > limit.unwrap_or(100)
-                || serde_json::to_vec(choices)
-                    .map_err(|_| Refusal::SourceFailed)?
-                    .len()
-                    > cerebellum_ability::page::MAX_PAGE_BYTES
-            {
-                return Err(Refusal::SourceFailed);
-            }
-            for choice in choices {
-                let id = choice["id"].as_str().ok_or(Refusal::SourceFailed)?;
-                if id.is_empty()
-                    || id.len() > 2048
-                    || choice["label"]
-                        .as_str()
-                        .is_none_or(|label| label.len() > 1024)
-                {
-                    return Err(Refusal::SourceFailed);
-                }
-            }
-            if let Some(cursor) = object.get("next_cursor") {
-                if choices.is_empty() {
-                    return Err(Refusal::SourceFailed);
-                }
-                let cursor = cursor.as_str().ok_or(Refusal::SourceFailed)?;
-                CursorContext::for_choices(token, &key)
-                    .and_then(|ctx| ctx.validate(cursor))
-                    .map_err(|_| Refusal::SourceFailed)?;
-            }
-        }
-        ReadOperation::Setup => return Err(Refusal::SourceFailed),
+        ReadOperation::Setup | ReadOperation::Choices { .. } => return Err(Refusal::SourceFailed),
     }
     Ok(value)
+}
+
+fn validate_choices(
+    token: Token,
+    value: &Value,
+) -> Result<(Vec<ScopeChoice>, Option<String>), Refusal> {
+    let object = value.as_object().ok_or(Refusal::SourceFailed)?;
+    if object
+        .keys()
+        .any(|key| key != "choices" && key != "next_cursor")
+    {
+        return Err(Refusal::SourceFailed);
+    }
+    let choices = object
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or(Refusal::SourceFailed)?;
+    if choices.len() > MAX_LIMIT
+        || serde_json::to_vec(choices)
+            .map_err(|_| Refusal::SourceFailed)?
+            .len()
+            > MAX_PAGE_BYTES
+    {
+        return Err(Refusal::SourceFailed);
+    }
+    let choices = choices
+        .iter()
+        .map(|choice| {
+            let choice = choice.as_object().ok_or(Refusal::SourceFailed)?;
+            if choice
+                .keys()
+                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account"))
+            {
+                return Err(Refusal::SourceFailed);
+            }
+            let id = choice
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(Refusal::SourceFailed)?;
+            validate_id("id", id).map_err(|_| Refusal::SourceFailed)?;
+            let label = choice
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|label| label.len() <= CHOICE_LABEL_BYTES)
+                .ok_or(Refusal::SourceFailed)?;
+            let kind = choice
+                .get("kind")
+                .map(|kind| serde_json::from_value(kind.clone()))
+                .transpose()
+                .map_err(|_| Refusal::SourceFailed)?;
+            if (token == Token::Contacts) != kind.is_some() {
+                return Err(Refusal::SourceFailed);
+            }
+            let account = choice
+                .get("account")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(Refusal::SourceFailed)
+                })
+                .transpose()?;
+            Ok(ScopeChoice {
+                id: id.into(),
+                label: label.into(),
+                kind,
+                account,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let cursor = object
+        .get("next_cursor")
+        .map(|cursor| {
+            cursor
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(Refusal::SourceFailed)
+        })
+        .transpose()?;
+    Ok((choices, cursor))
 }

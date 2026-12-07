@@ -17,6 +17,7 @@ struct VectorSource {
     calls: AtomicUsize,
     data_calls: AtomicUsize,
     setup_state: Option<&'static str>,
+    choices: Option<Vec<ScopeChoice>>,
     read_error: Option<Refusal>,
     stale: bool,
 }
@@ -60,6 +61,9 @@ impl StatusSource for VectorSource {
     fn choices(&self, _: Token) -> Result<Vec<ScopeChoice>, Refusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.data_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(choices) = &self.choices {
+            return Ok(choices.clone());
+        }
         Ok([
             ("outside", "Other calendar"),
             ("bound", "Family calendar"),
@@ -68,6 +72,7 @@ impl StatusSource for VectorSource {
         .map(|(id, label)| ScopeChoice {
             id: id.into(),
             label: label.into(),
+            account: None,
             kind: None,
         })
         .into())
@@ -414,6 +419,32 @@ fn cases() -> Vec<Case> {
     cases.push(partial);
 
     cases.push(Case::new("scope_choices.page", Platform::Linux, json!({"method":SCOPE_CHOICES,"params":{"token":Token::Calendar.as_str(),"key":"calendar","limit":1}})));
+    let mut same_name = Case::new(
+        "scope_choices.same_name",
+        Platform::MacOs,
+        json!({"method":SCOPE_CHOICES,"params":{"token":Token::Calendar.as_str(),"key":"calendar"}}),
+    );
+    same_name.source.choices = Some(vec![
+        ScopeChoice {
+            id: "work-outlook".into(),
+            label: "Work".into(),
+            account: Some("Outlook".into()),
+            kind: None,
+        },
+        ScopeChoice {
+            id: "work-icloud".into(),
+            label: "Work".into(),
+            account: Some("iCloud".into()),
+            kind: None,
+        },
+        ScopeChoice {
+            id: "family".into(),
+            label: "Family".into(),
+            account: Some("iCloud".into()),
+            kind: None,
+        },
+    ]);
+    cases.push(same_name);
     for state in [
         "granted",
         "denied",
