@@ -2137,7 +2137,11 @@ pub(super) async fn serve_browser_with_consent(
     else {
         return Ok(reply);
     };
-    if let Err(error) = question.bind_holder(permission_scope::minting_holder(facts)) {
+    let approvals = planes.approval_settings();
+    if let Err(error) = question.bind_holder_for_website_approval(
+        permission_scope::minting_holder(facts),
+        approvals.browser_all_sites,
+    ) {
         error.apply_to_reply(&mut reply);
         return planes.browser.finish_reply(capability.name(), reply);
     }
@@ -2177,6 +2181,7 @@ pub(super) async fn serve_browser_with_consent(
         cingulate_client::card::CardKind::WebsiteAccessInCall,
         &question,
         codemode::active(),
+        approvals.device_check,
     )
     .await
     {

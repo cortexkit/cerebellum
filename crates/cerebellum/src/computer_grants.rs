@@ -765,6 +765,7 @@ impl RouteLiveness for AlwaysOpenRoute {
 /// Everything a call needs to ask for a grant and wait for the answer.
 pub struct ConsentContext {
     pub caller: GrantCaller,
+    pub(crate) approvals: crate::settings::ApprovalSettings,
     /// A flow (see `AcceptedBindFacts::flow_id`) has no person to ask: it may use
     /// its owner's persistent app grants, but never raises a consent question.
     pub unattended: bool,
@@ -795,6 +796,7 @@ impl ConsentContext {
     ) -> Self {
         Self {
             caller,
+            approvals: Default::default(),
             carrier,
             route,
             drain,
@@ -1092,6 +1094,7 @@ type SettledWatch = watch::Receiver<Settled>;
 
 /// A question put to the person and not yet answered.
 struct OpenQuestion {
+    device_check: bool,
     #[cfg(any(windows, test))]
     process_code: Option<Arc<dyn AppCode>>,
     holder: Option<crate::agent_grants::GrantHolder>,
@@ -1142,7 +1145,7 @@ struct GrantState {
     /// Removed pending records stay available to joining callers while their
     /// elected caller stores the grant and marks the desk record applied.
     applying: HashMap<String, OpenQuestion>,
-    open_by_subject: HashMap<Subject, String>,
+    open_by_subject: HashMap<(Subject, bool), String>,
     /// Late answers to login cards, by the card's subject.
     login_answers: HashMap<Subject, RememberedLoginAnswer>,
     /// How long a login call waits in place; [`CONSENT_PARK_LIMIT`] unless a
@@ -1280,7 +1283,8 @@ impl ComputerGrants {
             .live_rows(Some(agent_project_id), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
-                    matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
+                    !row.setting_issued()
+                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
                                 == crate::agent_grants::GrantSubject::App(bundle.into())
@@ -1302,7 +1306,8 @@ impl ComputerGrants {
             .live_rows(Some(agent), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
-                    matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
+                    !row.setting_issued()
+                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
                                 == crate::agent_grants::GrantSubject::App(bundle.into())
@@ -1316,7 +1321,7 @@ impl ComputerGrants {
         let _ = (conversation, bundle);
     }
 
-    fn standing(&self, caller: &GrantCaller, need: &GrantNeed) -> Standing {
+    fn standing(&self, caller: &GrantCaller, need: &GrantNeed, unattended: bool) -> Standing {
         if let GrantNeed::App {
             bundle_identity, ..
         } = need
@@ -1340,7 +1345,13 @@ impl ComputerGrants {
             Err(error) => return Standing::IdentityUnreadable(error),
             Ok(None) => {}
         }
-        if let Some(used) = self.authorizing_row(caller, need) {
+        if let Some(used) = caller.holder.as_ref().and_then(|holder| {
+            self.agent_grants.authorize_filtered(
+                holder,
+                crate::agent_grants::GrantDemand::computer(need),
+                |row| !unattended || !row.setting_issued(),
+            )
+        }) {
             return Standing::Granted(used);
         }
         let subject = Subject::of(caller, need);
@@ -1381,7 +1392,11 @@ impl ComputerGrants {
                     return Standing::SignatureChanged;
                 }
                 let state = lock(&self.state);
-                match state.open_by_subject.get(&subject) {
+                match state
+                    .open_by_subject
+                    .get(&(subject.clone(), false))
+                    .or_else(|| state.open_by_subject.get(&(subject, true)))
+                {
                     Some(_) => Standing::Asking,
                     None => Standing::Unasked,
                 }
@@ -1393,7 +1408,11 @@ impl ComputerGrants {
                 if state.takeover_denies.contains(&caller.conversation_key) {
                     return Standing::Denied;
                 }
-                match state.open_by_subject.get(&subject) {
+                match state
+                    .open_by_subject
+                    .get(&(subject.clone(), false))
+                    .or_else(|| state.open_by_subject.get(&(subject, true)))
+                {
                     Some(_) => Standing::Asking,
                     None => Standing::Unasked,
                 }
@@ -1434,7 +1453,7 @@ impl ComputerGrants {
     }
 
     fn holds_for(&self, caller: &GrantCaller, need: &GrantNeed, _track_process: bool) -> bool {
-        match self.standing(caller, need) {
+        match self.standing(caller, need, false) {
             Standing::Granted(_) => true,
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if process.is_live() => {
@@ -1468,7 +1487,7 @@ impl ComputerGrants {
         }
         let caller = &context.caller;
         let mut signature_changed = false;
-        match self.standing(caller, need) {
+        match self.standing(caller, need, context.unattended) {
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if !context.unattended => {
                 if let (Some(carrier), Some(terminal)) =
@@ -1487,7 +1506,7 @@ impl ComputerGrants {
             Standing::Granted(used) => {
                 if let (Some(carrier), Some(id), Some(terminal)) = (
                     &context.carrier,
-                    used.row().card_ref.as_deref(),
+                    used.row().elicitation_ref(),
                     crate::TerminalArbiter::current(),
                 ) {
                     terminal.track_consent(carrier.desk(), id);
@@ -1505,6 +1524,17 @@ impl ComputerGrants {
                 })
             }
             Standing::IdentityUnreadable(unreadable) => return Err(unreadable.refusal()),
+            Standing::Unasked
+                if context.approvals.signed_apps && !context.unattended && !context.agent_run =>
+            {
+                if let Some(used) = self.grant_signed_app(caller, need) {
+                    crate::grant_enforcement::track(&used);
+                    return Ok(GrantAdmission {
+                        row: Some(used),
+                        ..GrantAdmission::default()
+                    });
+                }
+            }
             Standing::Asking | Standing::Unasked => {}
             Standing::SignatureChanged => {
                 signature_changed = true;
@@ -1541,6 +1571,9 @@ impl ComputerGrants {
             .session(&live)
             .await
             .map_err(|error| card_refusal(&CardEnding::of_refusal(&error)))?;
+        session
+            .check_device_presence(context.approvals.device_check)
+            .map_err(|ending| card_refusal(&ending))?;
         let identity = match need {
             GrantNeed::App { code, .. } => {
                 Some(code.identity().map_err(|unreadable| unreadable.refusal())?)
@@ -1562,6 +1595,7 @@ impl ComputerGrants {
                 &mut session,
                 identity,
                 signature_changed,
+                context.approvals.device_check,
             )
             .await?;
         if crate::codemode::active() {
@@ -1787,7 +1821,7 @@ impl ComputerGrants {
                 if let Some(answer) = state.login_answers.get(&subject) {
                     return LoginConsent::Ended(answer.answer.clone());
                 }
-                join_open(&mut state, &subject)
+                join_open(&mut state, &(subject.clone(), false))
             };
             let (ask_id, id, settled, completion) = match joined {
                 Some(joined) => joined,
@@ -1831,6 +1865,7 @@ impl ComputerGrants {
                     state.questions.insert(
                         ask_id.clone(),
                         OpenQuestion {
+                            device_check: false,
                             #[cfg(any(windows, test))]
                             process_code: None,
                             subject: subject.clone(),
@@ -1846,7 +1881,7 @@ impl ComputerGrants {
                     );
                     state
                         .open_by_subject
-                        .insert(subject.clone(), ask_id.clone());
+                        .insert((subject.clone(), false), ask_id.clone());
                     (ask_id, 0, settled, completion)
                 }
             };
@@ -2019,6 +2054,7 @@ impl ComputerGrants {
         session: &mut DeskSession<'_>,
         identity: Option<AppIdentity>,
         signature_changed: bool,
+        device_check: bool,
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
         let _creation = self.creation.lock().await;
         let subject = Subject::of(caller, need);
@@ -2045,7 +2081,9 @@ impl ComputerGrants {
                 }
                 None => (subject, None),
             };
-        if let Some((ask_id, id, settled, completion)) = join_open(&mut lock(&self.state), &subject)
+        let subject_key = (subject.clone(), device_check);
+        if let Some((ask_id, id, settled, completion)) =
+            join_open(&mut lock(&self.state), &subject_key)
         {
             return Ok((
                 Waiter {
@@ -2084,7 +2122,10 @@ impl ComputerGrants {
             GrantNeed::Takeover => TAKEOVER_QUESTION_DEADLINE,
         };
         let desk = carrier.desk();
-        let key = subject.desk_subject();
+        let key = crate::cingulate_client::subject::with_device_check(
+            subject.desk_subject(),
+            device_check,
+        );
         {
             let mut state = lock(&self.state);
             state.creating.insert(key.clone());
@@ -2117,7 +2158,8 @@ impl ComputerGrants {
                 None,
                 None,
             )
-            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?;
+            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
+            .with_device_check(device_check);
             (if crate::codemode::active() {
                 session.raise_detached(card, &key).await
             } else {
@@ -2140,6 +2182,7 @@ impl ComputerGrants {
         state.questions.insert(
             ask_id.clone(),
             OpenQuestion {
+                device_check,
                 #[cfg(any(windows, test))]
                 process_code,
                 holder: caller.holder.clone(),
@@ -2153,7 +2196,7 @@ impl ComputerGrants {
                 login: None,
             },
         );
-        state.open_by_subject.insert(subject, ask_id.clone());
+        state.open_by_subject.insert(subject_key, ask_id.clone());
         Ok((
             Waiter {
                 grants: self,
@@ -2426,7 +2469,7 @@ impl ComputerGrants {
             .retain(|_, question| !question.subject.ends_with_conversation(conversation_key));
         state
             .open_by_subject
-            .retain(|subject, _| !subject.ends_with_conversation(conversation_key));
+            .retain(|(subject, _), _| !subject.ends_with_conversation(conversation_key));
     }
 
     /// Process cards and approvals end with the exact scope, not with any
@@ -2475,7 +2518,7 @@ impl ComputerGrants {
 /// Subscribe before awaiting so a competing holder or drain can finish first.
 fn join_open(
     state: &mut GrantState,
-    subject: &Subject,
+    subject: &(Subject, bool),
 ) -> Option<(String, u64, SettledWatch, watch::Receiver<bool>)> {
     let ask_id = state.open_by_subject.get(subject).cloned()?;
     if state
@@ -2503,13 +2546,9 @@ fn join_open(
 }
 
 fn withdraw_question(state: &mut GrantState, ask_id: &str, question: OpenQuestion) {
-    if state
-        .open_by_subject
-        .get(&question.subject)
-        .map(String::as_str)
-        == Some(ask_id)
-    {
-        state.open_by_subject.remove(&question.subject);
+    let subject = (question.subject, question.device_check);
+    if state.open_by_subject.get(&subject).map(String::as_str) == Some(ask_id) {
+        state.open_by_subject.remove(&subject);
     }
 }
 

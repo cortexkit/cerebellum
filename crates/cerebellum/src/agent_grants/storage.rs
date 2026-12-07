@@ -111,27 +111,31 @@ impl AgentGrantStorage for FilesystemAgentGrantStorage {
             .map_err(|error| AgentGrantStoreError::WriteFailed {
                 detail: error.to_string(),
             })?;
-        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
-        cerebellum_core::private_fs::create_dir_all(directory).map_err(failed)?;
-        let temporary = directory.join(format!(
-            ".agent-grants.{}.{}.tmp",
-            std::process::id(),
-            TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| {
-            let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &self.path)?;
-            if let Ok(directory) = File::open(directory) {
-                let _ = directory.sync_all();
-            }
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        written.map_err(failed)
+        save_private_atomic(&self.path, &bytes).map_err(failed)
     }
+}
+
+pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    cerebellum_core::private_fs::create_dir_all(directory)?;
+    let temporary = directory.join(format!(
+        ".agent-grants.{}.{}.tmp",
+        std::process::id(),
+        TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        if let Ok(directory) = File::open(directory) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }

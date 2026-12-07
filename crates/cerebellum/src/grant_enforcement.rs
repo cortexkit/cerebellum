@@ -96,7 +96,7 @@ pub(crate) fn track_process(process: &ProcessApprovalUse) {
 pub(crate) fn track(row: &GrantUse) {
     if let (Some(terminal), Some(id)) = (
         crate::TerminalArbiter::current(),
-        row.row().card_ref.as_deref(),
+        row.row().elicitation_ref(),
     ) {
         terminal.track_grant_consent(id);
     }

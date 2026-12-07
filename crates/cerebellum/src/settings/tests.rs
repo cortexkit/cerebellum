@@ -33,6 +33,86 @@ fn managed_settings_schema_passes_canonical_validation() {
 }
 
 #[test]
+fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
+    let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
+    let schema = Schema::new(declaration.schema).unwrap();
+    for (group, name, order, default) in [
+        (
+            "browser",
+            "website_approval",
+            json!(["all_sites", "each_site"]),
+            json!("each_site"),
+        ),
+        (
+            "user_browser",
+            "website_approval",
+            json!(["all_sites", "each_site"]),
+            json!("each_site"),
+        ),
+        (
+            "computer_use",
+            "app_approval",
+            json!(["signed_apps", "each_app"]),
+            json!("each_app"),
+        ),
+        (
+            "approvals",
+            "device_check",
+            json!([false, true]),
+            json!(false),
+        ),
+    ] {
+        let leaf = &schema.normalized()["properties"][group]["properties"][name];
+        assert_eq!(leaf["x-ck-bound"], "raise_only", "{group}.{name}");
+        assert_eq!(leaf["x-ck-ordering"], order);
+        assert_eq!(leaf["x-ck-level"], "simple");
+        assert_eq!(leaf["x-ck-apply"], "live");
+        assert_eq!(leaf["default"], default);
+        assert!(leaf.get("x-ck-safety").is_none());
+
+        for value in order.as_array().unwrap() {
+            let text = json!({group: {name: value}}).to_string();
+            let reply = review_text(&text, Some(defaults(ConfigStatus::Active)));
+            assert!(reply.refusals.is_empty(), "{text}: {:?}", reply.refusals);
+            assert_eq!(reply.fields.len(), 1, "{text}");
+            assert_eq!(reply.fields[0].path, format!("/{group}/{name}"));
+            assert_eq!(reply.fields[0].apply, ApplyKind::Live);
+        }
+    }
+
+    let layers = [LayerValue::new(
+        Layer::User,
+        json!({
+            "browser": {"website_approval":"all_sites"},
+            "user_browser": {"website_approval":"all_sites"},
+            "computer_use": {"app_approval":"signed_apps"},
+            "approvals": {"device_check":true}
+        }),
+    )];
+    let tuple = schema
+        .review_tuple(&layers, &ValidationContext::default())
+        .unwrap();
+    let view = ConfigView::new(
+        0,
+        tuple.effective,
+        tuple.sources,
+        vec![],
+        ConfigStatus::Active,
+    );
+    let startup = StartupSettings::from_view(&view).unwrap();
+    assert!(matches!(startup.browser, BrowserSurface::NotConfigured));
+    assert_eq!(
+        startup.live.approvals,
+        ApprovalSettings {
+            browser_all_sites: true,
+            user_browser_all_sites: true,
+            signed_apps: true,
+            device_check: true,
+        }
+    );
+}
+
+#[test]
 fn schema_and_defaults_are_accepted() {
     let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
     Schema::new(declaration.schema).unwrap();
@@ -79,7 +159,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     let legacy = include_str!("../../tests/fixtures/legacy-macos-settings.jsonc");
     let reply = review_text(legacy, None);
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
-    assert_eq!(reply.fields.len(), 11);
+    assert_eq!(reply.fields.len(), 15);
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
         .unwrap();
@@ -156,7 +236,7 @@ fn review_reports_every_changed_field_and_source() {
         same_value_new_source.fields[0].new
     );
     let new_install = review_text("{}", None);
-    assert_eq!(new_install.fields.len(), 11);
+    assert_eq!(new_install.fields.len(), 15);
     assert!(new_install
         .fields
         .iter()
@@ -269,6 +349,7 @@ fn effective_app_use_tracks_delivery_status() {
         assert_eq!(
             config_apply(&view).unwrap(),
             LiveSettings {
+                approvals: ApprovalSettings::default(),
                 app_use: AppUse::Foreground,
                 approved: status != ConfigStatus::Unstamped,
             }
@@ -408,6 +489,13 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
         ("/health/queue_age_stale_ms".to_owned(), "expert".to_owned()),
         ("/computer_use/agent_cursor".to_owned(), "simple".to_owned()),
         ("/computer_use/app_use".to_owned(), "simple".to_owned()),
+        ("/computer_use/app_approval".to_owned(), "simple".to_owned()),
+        ("/browser/website_approval".to_owned(), "simple".to_owned()),
+        (
+            "/user_browser/website_approval".to_owned(),
+            "simple".to_owned(),
+        ),
+        ("/approvals/device_check".to_owned(), "simple".to_owned()),
         ("/browser/executable_path".to_owned(), "advanced".to_owned()),
         (
             "/browser/launch_handshake_deadline_ms".to_owned(),

@@ -20,6 +20,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         single_use: false,
         no_expiry: enabled,
         secret_use_approval: false,
+        card_picks: false,
     }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {

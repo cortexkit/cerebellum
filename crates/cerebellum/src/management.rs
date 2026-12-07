@@ -583,6 +583,10 @@ pub enum BrowserGrantChoice {
 }
 
 impl BrowserGrantChoice {
+    pub(crate) const fn all_sites(self) -> bool {
+        matches!(self, Self::AllSitesThirtyMinutes | Self::AllSitesAlways)
+    }
+
     /// The option id on the card. The phone app renders these ids and
     /// Cingulate returns these exact ids when the person answers.
     pub const fn option_id(self) -> &'static str {

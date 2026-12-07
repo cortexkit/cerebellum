@@ -97,6 +97,8 @@ pub enum NoCard {
     CallEnded,
     /// The dedicated vault-approval filing was refused or not negotiated.
     SecretUseRefused(SecretUseRefusal),
+    /// The approval service cannot require verification on the person's device.
+    DeviceCheckUnsupported,
 }
 
 impl NoCard {
@@ -119,6 +121,7 @@ impl NoCard {
             Self::ScopeEnded => Some("scope_ended"),
             Self::RegistryUnreadable => Some("consent_registry_unreadable"),
             Self::CallEnded => None,
+            Self::DeviceCheckUnsupported => Some("consent_unavailable"),
             Self::SecretUseRefused(SecretUseRefusal::MissingCapability) => {
                 Some("secret_use_approval_unsupported")
             }
@@ -148,6 +151,7 @@ impl NoCard {
                 Some("the consent registry file is newer or damaged; update cerebellum")
             }
             Self::CallEnded => None,
+            Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
             Self::SecretUseRefused(_) => Some("Cingulate must advertise secret-use-approval/v1 and admit the dedicated vault approval; update Cingulate or report the refusal"),
         }
     }
@@ -1151,6 +1155,13 @@ enum Woke<C> {
 }
 
 impl DeskSession<'_> {
+    pub(crate) fn check_device_presence(&self, required: bool) -> Result<(), Ending> {
+        if required && !super::features::negotiated(self.route.features()).card_picks {
+            return Err(Ending::NoCard(NoCard::DeviceCheckUnsupported));
+        }
+        Ok(())
+    }
+
     async fn record(&mut self, method: &str, params: Value) -> Result<Record, CallError> {
         let result = self.route.call(method, params).await?;
         let record = Record::parse(result).ok_or(CallError::Transport { code: None })?;
@@ -1178,6 +1189,7 @@ impl DeskSession<'_> {
         }
         let features = super::features::negotiated(self.route.features());
         let secret_use = card.kind == CardKind::SecretUse;
+        self.check_device_presence(card.requires_device_check())?;
         if secret_use && !features.secret_use_approval {
             return Err(Ending::NoCard(NoCard::SecretUseRefused(
                 SecretUseRefusal::MissingCapability,

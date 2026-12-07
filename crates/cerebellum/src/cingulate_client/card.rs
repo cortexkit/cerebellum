@@ -94,6 +94,19 @@ pub struct CardRequest {
     pub next_steps: BTreeMap<String, String>,
 }
 
+impl CardRequest {
+    pub(crate) fn with_device_check(mut self, required: bool) -> Self {
+        if required && self.kind != CardKind::SecretUse {
+            self.params["require_presence"] = Value::Bool(true);
+        }
+        self
+    }
+
+    pub(crate) fn requires_device_check(&self) -> bool {
+        self.params["require_presence"] == Value::Bool(true)
+    }
+}
+
 /// Why a rendered body could not become a request. Only a bug in a card
 /// builder causes it. The card is then never raised, and the caller should
 /// end the call as `Ending::DeliveryFailed`: a defect on this side, not a

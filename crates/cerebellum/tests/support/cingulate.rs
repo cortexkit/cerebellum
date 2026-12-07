@@ -331,6 +331,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
             single_use: false,
             no_expiry: false,
 secret_use_approval: !self.0.lock().unwrap().secret_use_unsupported,
+card_picks: false,
         })
     }
     fn call<'a>(

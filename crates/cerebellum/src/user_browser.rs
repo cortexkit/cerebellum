@@ -977,7 +977,7 @@ pub(crate) fn site_question(
                 | crate::management::BrowserGrantChoice::OriginAlways
         )
     });
-    site_question_with_choices(origin, tier, hazards, &choices)
+    site_question_with_choices(origin, tier, hazards, &choices, false)
 }
 
 pub(crate) fn site_question_with_choices(
@@ -985,6 +985,7 @@ pub(crate) fn site_question_with_choices(
     tier: u8,
     hazards: &BTreeSet<HazardClass>,
     choices: &[crate::management::BrowserGrantChoice],
+    all_sites: bool,
 ) -> Value {
     use crate::consent_card::*;
     let tier = site_grant_tier(tier);
@@ -1015,13 +1016,7 @@ pub(crate) fn site_question_with_choices(
     );
     let options = choices
         .iter()
-        .filter(|choice| {
-            matches!(
-                choice,
-                crate::management::BrowserGrantChoice::SiteThirtyMinutes
-                    | crate::management::BrowserGrantChoice::OriginAlways
-            )
-        })
+        .filter(|choice| all_sites || !choice.all_sites())
         .map(|choice| {
             let option = crate::management::browser_grant_option(
                 *choice,
@@ -1212,6 +1207,12 @@ impl ConsentEffects for SiteCardEffects {
             let choice = match choice_id.as_str() {
                 "allow_30m" => Some(crate::management::BrowserGrantChoice::SiteThirtyMinutes),
                 "allow_origin_always" => Some(crate::management::BrowserGrantChoice::OriginAlways),
+                "allow_all_sites_30m" => {
+                    Some(crate::management::BrowserGrantChoice::AllSitesThirtyMinutes)
+                }
+                "allow_all_sites_always" => {
+                    Some(crate::management::BrowserGrantChoice::AllSitesAlways)
+                }
                 _ => None,
             };
             if let Some(choice) = choice {
@@ -1224,6 +1225,7 @@ impl ConsentEffects for SiteCardEffects {
                     intent,
                     &card.elicitation_id,
                     choice,
+                    card.grant_ids.iter().any(|id| id == choice_id),
                 )
                 .map_err(|_| ApplyFailed("site grant could not be recorded".into()))?;
             }
@@ -2135,14 +2137,22 @@ impl Context<'_> {
             |store| store.can_record(),
         );
         let holder = crate::permission_scope::minting_holder(self.facts);
+        let approvals = self.planes.approval_settings();
         let choices = crate::permission_cards::user_browser_choices(
             &[origin.into()],
             &grant.hazards,
             severity,
             holder.as_ref(),
             can_record,
+            approvals.user_browser_all_sites,
         );
-        let body = site_question_with_choices(origin, severity.tier, &grant.hazards, &choices);
+        let body = site_question_with_choices(
+            origin,
+            severity.tier,
+            &grant.hazards,
+            &choices,
+            approvals.user_browser_all_sites,
+        );
         crate::permission_cards::require_grant_choice(&body, holder.as_ref())
             .map_err(|error| refusal(error.reason()))?;
         register(self.planes);
@@ -2154,7 +2164,8 @@ impl Context<'_> {
             None,
             None,
         )
-        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?;
+        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
+        .with_device_check(approvals.device_check);
         let live = crate::browser_consent::live(
             self.facts,
             self.planes,
@@ -2168,11 +2179,18 @@ impl Context<'_> {
             .session(&live)
             .await
             .map_err(|error| consent_unavailable(&Ending::of_refusal(&error)))?;
-        let subject = format!(
+        session
+            .check_device_presence(approvals.device_check)
+            .map_err(|ending| consent_unavailable(&ending))?;
+        let mut subject = format!(
             "{}:demand={}",
             subject::user_browser_site(origin),
             json!([severity.tier, grant.hazards])
         );
+        if choices.first().is_some_and(|choice| choice.all_sites()) {
+            subject.push_str(":all_sites=true");
+        }
+        let subject = subject::with_device_check(subject, approvals.device_check);
         if self
             .planes
             .consent

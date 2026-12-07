@@ -1170,6 +1170,7 @@ mod every_card_kind {
                         single_use,
                         no_expiry: false,
                         secret_use_approval: true,
+                        card_picks: false,
                     });
             let params = &negotiated.params;
             assert_eq!(params["expires_in_ms"], 1_800_000, "{kind}: expires_in_ms");

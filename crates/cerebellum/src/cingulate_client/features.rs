@@ -10,6 +10,8 @@ pub struct CingulateFeatures {
     pub no_expiry: bool,
     /// Dedicated vault-backed approvals; a generic consent answer is not a grant.
     pub secret_use_approval: bool,
+    /// The requester can require the person's device check on a consent card.
+    pub card_picks: bool,
 }
 
 pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatures {
@@ -57,6 +59,15 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
                         .provides
                         .iter()
                         .any(|capability| capability == "secret-use-approval/v1")
+                })
+        }),
+        card_picks: modules.iter().any(|module| {
+            module.module_id == "cingulate"
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities
+                        .provides
+                        .iter()
+                        .any(|capability| capability == "consent-card-picks/v1")
                 })
         }),
     })

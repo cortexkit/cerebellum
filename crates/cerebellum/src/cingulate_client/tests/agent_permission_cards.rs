@@ -72,7 +72,9 @@ fn exported() -> Vec<(String, CardRequest)> {
                     Severity::new(tier, false, false),
                     Some(&holder(head)),
                     true,
+                    false,
                 ),
+                false,
             );
             result.push((
                 format!("{prefix}-{name}.json"),
@@ -90,6 +92,7 @@ fn exported() -> Vec<(String, CardRequest)> {
                         single_use: true,
                         no_expiry: false,
                         secret_use_approval: false,
+                        card_picks: false,
                     },
                 );
                 result.push((
@@ -455,7 +458,7 @@ fn site_choices_limit_worker_lifetimes_and_withhold_all_sites_for_hazards_privat
 }
 
 #[test]
-fn user_browser_cards_never_offer_all_sites_or_danger() {
+fn user_browser_each_site_cards_never_offer_all_sites_or_danger() {
     for head in [true, false] {
         let origins = vec!["https://example.com".into()];
         let identity = holder(head);
@@ -465,6 +468,7 @@ fn user_browser_cards_never_offer_all_sites_or_danger() {
             Severity::new(3, false, false),
             Some(&identity),
             true,
+            false,
         );
         assert_eq!(
             choices,
@@ -488,6 +492,7 @@ fn user_browser_cards_never_offer_all_sites_or_danger() {
             3,
             &Default::default(),
             &broad,
+            false,
         );
         assert!(body["params"]["options"]
             .as_array()

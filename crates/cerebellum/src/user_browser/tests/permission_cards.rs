@@ -11,6 +11,66 @@ fn ask(tier: u8, hazards: Value, origin: &str) -> Value {
     json!({"browser":"user","action":"open_grant","origins":[origin],"hazards":hazards,"severity_tier":tier})
 }
 
+#[tokio::test]
+async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclusions() {
+    let fixture = Fixture::new();
+    {
+        let mut settings = fixture.planes.approvals.write().unwrap();
+        settings.user_browser_all_sites = true;
+        settings.device_check = true;
+    }
+    {
+        let mut features = fixture.site.features.lock().unwrap();
+        features.option_group = true;
+        features.card_picks = true;
+    }
+    let (approved, cards) = fixture
+        .call(
+            1,
+            ask(1, json!([]), "https://example.com"),
+            "allow_all_sites_30m",
+        )
+        .await;
+    assert_eq!(approved["outcome"], "ok", "{approved}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["require_presence"], true);
+    assert_eq!(cards[0]["options"][0]["id"], "allow_all_sites_30m");
+    assert_eq!(cards[0]["options"][0]["group"], "danger");
+    assert_eq!(cards[0]["options"][2]["id"], "allow_30m");
+    let row = rows(&fixture).pop().unwrap();
+    assert_eq!(row.subject, GrantSubject::AllSites);
+    assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
+
+    let (second, cards) = fixture
+        .call(1, ask(1, json!([]), "https://example.org"), "deny")
+        .await;
+    assert_eq!(second["outcome"], "ok", "{second}");
+    assert!(
+        cards.is_empty(),
+        "the second public site uses the same grant"
+    );
+
+    for (tier, hazards, origin) in [
+        (3, json!(["credential_form_submit"]), "https://example.org"),
+        (3, json!(["financial_form_submit"]), "https://example.org"),
+        (
+            authorization::MUTATE_DURABLE,
+            json!([]),
+            "https://example.org",
+        ),
+        (1, json!([]), "http://10.0.0.5"),
+    ] {
+        let (reply, cards) = fixture.call(1, ask(tier, hazards, origin), "deny").await;
+        assert_eq!(reply["reason"], "consent_declined", "{origin}: {reply}");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|option| option["group"] != "danger"));
+    }
+}
+
 #[test]
 fn site_card_uses_plain_capability_and_hazard_words() {
     const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
@@ -673,6 +733,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         single_use: false,
         no_expiry: true,
         secret_use_approval: true,
+        card_picks: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")

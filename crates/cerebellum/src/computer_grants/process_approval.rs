@@ -93,7 +93,9 @@ pub(super) fn revoke_scopes(state: &mut super::GrantState, matches: impl Fn(&Sco
         .questions
         .retain(|_, question| keep(&question.subject));
     state.applying.retain(|_, question| keep(&question.subject));
-    state.open_by_subject.retain(|subject, _| keep(subject));
+    state
+        .open_by_subject
+        .retain(|(subject, _), _| keep(subject));
 }
 
 pub(super) struct ProcessApproval {

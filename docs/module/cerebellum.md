@@ -188,7 +188,7 @@ After an unknown result, the agent reads the screen again before it retries.
 
 ## Settings
 
-You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. Changes to `/computer_use/app_use` apply right away; every other change applies when the module restarts.
+You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 
@@ -205,6 +205,22 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 ### `/computer_use/app_use`
 
 **How the agent uses apps.** `background` (the default) lets agents work in apps without bringing them to the front. `foreground` lets agents bring apps to the front and type into them, and asks you to confirm on your computer before it takes effect unless you already approved the settings change. Applies right away, at the agent's next app action. Setting it to `foreground` widens what agents can do.
+
+### `/computer_use/app_approval`
+
+**App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended agent can use an app signed by a developer team or the system without asking. The permission is listed for that agent and you can withdraw it. Unsigned and ad-hoc-signed apps still ask; protected operator apps remain blocked. Applies to the next call.
+
+### `/browser/website_approval`
+
+**Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.
+
+### `/user_browser/website_approval`
+
+**Website approval in your Chrome tabs.** With `each_site` (the default), the card asks per site. With `all_sites`, it offers permission for all eligible public sites in Chrome tabs you hand over. The same exclusions apply as for the agent browser. Applies to the next call.
+
+### `/approvals/device_check`
+
+**Device check for approvals.** When `true`, approving website access, app access, or mouse and keyboard control requires verifying it's you on your device. If the approval service cannot require that check, the card is not sent. Default `false`. Saved sign-in approvals still require a check. Applies to the next call.
 
 ### `/browser/executable_path`
 

@@ -1,9 +1,62 @@
 //! Card effects publish to the same machine-bound store used by dispatch.
 
-use super::{AnsweredQuestion, ComputerGrants};
-use crate::agent_grants::{AgentGrant, AgentGrantStoreError, GrantHolder, GrantSubject};
+use super::{AnsweredQuestion, ComputerGrants, GrantCaller, GrantNeed};
+use crate::agent_grants::{
+    AgentGrant, AgentGrantStoreError, GrantHolder, GrantSubject, GrantUse, SETTING_APP_APPROVAL,
+};
 
 impl ComputerGrants {
+    pub(super) fn grant_signed_app(
+        &self,
+        caller: &GrantCaller,
+        need: &GrantNeed,
+    ) -> Option<GrantUse> {
+        let GrantNeed::App {
+            bundle_identity,
+            code,
+            ..
+        } = need
+        else {
+            return None;
+        };
+        let holder = caller.holder.as_ref()?;
+        let identity = code.identity().ok()?;
+        if !self.offers_always(caller, Some(&identity))
+            || !(identity
+                .team_id
+                .as_ref()
+                .is_some_and(|team| !team.is_empty())
+                || identity.apple_anchored)
+            || identity.designated_requirement.trim().is_empty()
+            || !code
+                .satisfies(&identity.designated_requirement)
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        let now = self.agent_grants.now_ms();
+        self.agent_grants
+            .issue_from_app_setting(
+                AgentGrant {
+                    id: String::new(),
+                    holder: holder.clone(),
+                    subject: GrantSubject::App(bundle_identity.clone()),
+                    browser_target: None,
+                    machine_uuid: self.agent_grants.machine_uuid()?.into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some(SETTING_APP_APPROVAL.into()),
+                    max_level: 4,
+                    hazards: vec![],
+                    team_id: identity.team_id,
+                    designated_requirement: Some(identity.designated_requirement),
+                },
+                now,
+            )
+            .ok()?;
+        self.authorizing_row(caller, need)
+    }
+
     pub(crate) fn note_durable_store_health(store: &crate::agent_grants::AgentGrants) {
         super::DURABLE_STORE_STATE.store(
             if store.store_error().is_none() {
@@ -47,7 +100,7 @@ impl ComputerGrants {
                 None => return Ok(()),
             }
         };
-        self.agent_grants.upsert(
+        self.agent_grants.upsert_app_answer(
             AgentGrant {
                 id: String::new(),
                 holder,

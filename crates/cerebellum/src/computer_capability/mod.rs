@@ -538,6 +538,7 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
                 drain: self.consent.drain.clone(),
                 park_guard: self.consent.park_guard.clone(),
                 park_limit: self.consent.park_limit,
+                approvals: self.consent.approvals,
             },
             clock: self.clock,
             now_ms: self.now_ms,

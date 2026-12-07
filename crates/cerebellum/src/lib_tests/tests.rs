@@ -1521,6 +1521,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         ))),
         consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
         user_browser_cards: Arc::default(),
+        approvals: Arc::default(),
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -3512,6 +3513,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
         ))),
         consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
         user_browser_cards: Arc::default(),
+        approvals: Arc::default(),
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -3616,6 +3618,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
         ))),
         consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
         user_browser_cards: Arc::default(),
+        approvals: Arc::default(),
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]

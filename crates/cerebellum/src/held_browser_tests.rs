@@ -994,6 +994,86 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
 }
 
 #[tokio::test]
+async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check() {
+    use cingulate_client::features::CingulateFeatures;
+    use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
+    let (planes, consent, page, _) =
+        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+    {
+        let mut settings = planes.approvals.write().unwrap();
+        settings.browser_all_sites = true;
+        settings.device_check = true;
+    }
+    let mut request = navigate_request();
+    request.as_object_mut().unwrap().remove("call_key");
+
+    consent.script.report_features(None);
+    let refused = decode(exchange(&planes, 8, 2, request.clone()).await);
+    assert_eq!(refused["outcome"], "consent_unavailable", "{refused}");
+    assert!(refused["remedy"].as_str().unwrap().contains("device check"));
+    assert!(!consent
+        .script
+        .methods()
+        .iter()
+        .any(|method| method == CONSENT_REQUEST));
+
+    consent.script.report_features(Some(CingulateFeatures {
+        option_group: true,
+        card_picks: true,
+        ..Default::default()
+    }));
+    consent.script.then(
+        CONSENT_AWAIT,
+        cingulate_client::Reply::Result(answered("browser-card", "allow_all_sites_30m")),
+    );
+    let reply = decode(exchange(&planes, 8, 3, request.clone()).await);
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let calls = consent.script.calls();
+    let params = &calls
+        .iter()
+        .find(|(method, _)| method == CONSENT_REQUEST)
+        .unwrap()
+        .1;
+    assert_eq!(params["require_presence"], true);
+    assert_eq!(params["options"][0]["id"], "allow_all_sites_30m");
+    assert_eq!(params["options"][0]["group"], "danger");
+
+    request["arguments"]["url"] = json!("https://example.org/second");
+    let second = decode(exchange(&planes, 8, 4, request).await);
+    assert_eq!(second["outcome"], "ok", "{second}");
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 2);
+    let store = planes.management.agent_grants();
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.subject, agent_grants::GrantSubject::AllSites);
+    let second_site = |hazards| agent_grants::GrantDemand::Browser {
+        target: agent_grants::BrowserTarget::AgentProfile,
+        origin: "https://example.org".into(),
+        severity: authorization::Severity::new(1, false, false),
+        hazards,
+    };
+    assert!(store
+        .authorize(&row.holder, second_site(Default::default()))
+        .is_some());
+    assert!(store
+        .authorize(
+            &row.holder,
+            second_site([authorization::HazardClass::CredentialFormSubmit].into())
+        )
+        .is_none());
+    assert_eq!(
+        consent
+            .script
+            .methods()
+            .iter()
+            .filter(|method| method.as_str() == CONSENT_REQUEST)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn direct_coordinate_click_does_not_run_after_waiting_for_approval() {
     let (planes, consent, page, _) =
         fixture_with_consent(false, Planes::short_test_browser_config()).await;
