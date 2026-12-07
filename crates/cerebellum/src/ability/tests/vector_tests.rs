@@ -638,7 +638,7 @@ async fn run(case: Case) -> (String, Value) {
                 json!([{"id":"also-bound","label":"Work calendar"}])
             );
             assert!(reply["next_cursor"].is_string());
-        } else {
+        } else if case.request["method"] == CALL {
             let item = if case.name == "call.list_page" {
                 assert_eq!(reply["items"].as_array().unwrap().len(), 1);
                 assert!(reply["next_cursor"].is_string());
@@ -664,11 +664,41 @@ async fn run(case: Case) -> (String, Value) {
     (case.name, vector)
 }
 
+async fn scope_choice_pages() -> [(String, Value); 2] {
+    let mut request = json!({
+        "method": SCOPE_CHOICES,
+        "params": {"token": Token::Calendar.as_str(), "key": "calendar", "limit": 2}
+    });
+    let first = run(Case::new(
+        "scope_choices.page1",
+        Platform::Linux,
+        request.clone(),
+    ))
+    .await;
+    assert_eq!(
+        first.1["reply"]["choices"],
+        json!([
+            {"id": "also-bound", "label": "Work calendar"},
+            {"id": "bound", "label": "Family calendar"}
+        ])
+    );
+    let cursor = first.1["reply"]["next_cursor"]
+        .as_str()
+        .expect("first scope choices page must return a continuation cursor");
+    request["params"]["cursor"] = json!(cursor);
+    let second = run(Case::new("scope_choices.page2", Platform::Linux, request)).await;
+    assert_eq!(
+        second.1["reply"]["choices"],
+        json!([{"id": "outside", "label": "Other calendar"}])
+    );
+    assert!(second.1["reply"].get("next_cursor").is_none());
+    [first, second]
+}
+
 #[tokio::test]
 async fn committed_vectors_match_handler_bytes_on_every_host() {
     let mut expected = BTreeSet::new();
-    for case in cases() {
-        let (name, vector) = run(case).await;
+    let mut check_or_write = |(name, vector): (String, Value)| {
         let filename = format!("{name}.json");
         assert!(expected.insert(filename.clone()), "duplicate vector name");
         let bytes = format!("{}\n", serde_json::to_string_pretty(&vector).unwrap());
@@ -684,6 +714,12 @@ async fn committed_vectors_match_handler_bytes_on_every_host() {
                 "{filename}"
             );
         }
+    };
+    for case in cases() {
+        check_or_write(run(case).await);
+    }
+    for page in scope_choice_pages().await {
+        check_or_write(page);
     }
     let actual: BTreeSet<_> = std::fs::read_dir(DIRECTORY)
         .unwrap()

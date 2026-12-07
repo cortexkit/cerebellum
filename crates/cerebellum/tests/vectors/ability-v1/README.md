@@ -45,9 +45,14 @@ states:
 
 The fake contains the calendars `also-bound` (Work calendar), `bound` (Family
 calendar) and `outside` (Other calendar), deliberately returned out of order.
-The choices page uses limit 1. Reads return two events in `bound`, `event-a`
-at 10–15 ms and `event-b` at 20–25 ms, and `outside-event` in `outside` at
-1–6 ms, all epoch milliseconds. Each title is `Fixture ` followed by its id;
+`scope_choices.page.json` uses limit 1. The two-page sequence starts with
+`scope_choices.page1.json`, which uses limit 2 and returns the first two choices
+and a `next_cursor`. `scope_choices.page2.json` uses that cursor and the same
+limit to return the last choice without a `next_cursor`.
+
+Reads return two events in `bound`, `event-a` at 10–15 ms and `event-b` at
+20–25 ms, and `outside-event` in `outside` at 1–6 ms, all epoch milliseconds.
+Each title is `Fixture ` followed by its id;
 other optional event fields use the item defaults. The source's time zone is
 `America/New_York`. The list window is [0, 100) with limit 1: the earlier
 out-of-scope event must not shape the page or cursor. The get case names
