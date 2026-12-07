@@ -4,8 +4,8 @@
 use crate::*;
 use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::catalog::{
-    composition_digest, schema_digest, select_direct, select_tools, session_capabilities,
-    CatalogAnswer, CatalogRequest, CatalogTool, Reply,
+    check_capability_guides, composition_digest, schema_digest, select_direct, select_tools,
+    session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
@@ -17,6 +17,7 @@ use cortexkit_role_tool_provider::{
 use serde_json::Map;
 use subc_protocol::call_mode::CallMode;
 
+mod capability_guides;
 mod views;
 
 pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
@@ -67,12 +68,12 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
     [
         (
             flat_tools::computer_tool(computer_names),
-            "computer.use/v1",
+            capability_guides::COMPUTER_TAG,
             budgets::COMPUTER_REPLY_MAX_MS,
         ),
         (
             flat_tools::browser_tool(browser_names),
-            "browser.use/v1",
+            capability_guides::BROWSER_TAG,
             budgets::BROWSER_REPLY_MAX_MS,
         ),
     ]
@@ -193,6 +194,12 @@ fn catalog(
             session_capabilities::LATE_RESULTS.into(),
             json!(true),
         )]));
+    // Older callers omit params.tools and rely on the same catalog bytes and digest.
+    if request.params.contains_key("tools") {
+        let guides = capability_guides::for_tools(&answer.tools);
+        answer = answer.with_capability_guides(guides);
+        check_capability_guides(&answer).expect("shipped capability guides match the catalog");
+    }
     if let Some(composition) = request.composition {
         answer.composition_digest = Some(
             composition_digest(&Value::Object(composition))
@@ -586,6 +593,59 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SHA-256 of each approved Markdown part: main, codemode, then classify.
+    const APPROVED_GUIDE_HASHES: [(&str, [&str; 3]); 2] = [
+        (
+            "browser.use/v1",
+            [
+                "ed7da8b3685d01fad1afafb87677b8402676f332723b52ee61e0e4b8bf05760b",
+                "9103703319a0a57f36629f31a939b62b695eb3663676e4e93aaf0a25fff2ddc2",
+                "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
+            ],
+        ),
+        (
+            "computer.use/v1",
+            [
+                "9b27e8d0885d0ffe4b5af781fcabd0935cdf5a21bc75f6d78c979613a4574c6f",
+                "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
+                "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
+            ],
+        ),
+    ];
+
+    #[test]
+    fn catalog_ships_approved_capability_guide_parts() {
+        let arguments = json!({"params":{"tools":["browser_use","computer_use"]}});
+        let answer = catalog(arguments.as_object().unwrap(), || {
+            definitions(
+                &[crate::browser::NAVIGATE.to_owned()],
+                &["computer.wait".to_owned()],
+            )
+        })
+        .unwrap();
+        let answer: CatalogAnswer = serde_json::from_value(answer).unwrap();
+        check_capability_guides(&answer).unwrap();
+        assert_eq!(answer.capability_guides.len(), APPROVED_GUIDE_HASHES.len());
+        for (tag, hashes) in APPROVED_GUIDE_HASHES {
+            let entry = &answer.capability_guides[tag];
+            let [codemode, classify] = entry.sections.as_slice() else {
+                panic!("{tag}: expected exactly two sections");
+            };
+            assert_eq!(codemode.requires, ["basal:codemode/v1"]);
+            assert_eq!(classify.requires, ["basal:codemode/v1", "llm.classify/v1"]);
+            let parts = [&entry.guide, &codemode.text, &classify.text];
+            let bytes: usize = parts.iter().map(|part| part.len()).sum();
+            assert!(bytes <= 16_384, "{tag}: {bytes} bytes exceeds 16 KiB");
+            for ((part, hash), name) in parts
+                .into_iter()
+                .zip(hashes)
+                .zip(["main", "codemode", "classify"])
+            {
+                assert_eq!(manifest::sha256_hex(part.as_bytes()), hash, "{tag}/{name}");
+            }
+        }
+    }
 
     #[test]
     fn catalog_tools_and_direct_match_shared_vectors() {

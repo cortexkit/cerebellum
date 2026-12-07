@@ -426,6 +426,7 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
     let full_reply = catalog(&planes, json!({})).await;
     assert_eq!(full_reply.header.ty, FrameType::Response);
     let full = body(&full_reply);
+    assert!(full.get("capability_guides").is_none());
     let entries = full["tools"].as_array().unwrap();
     let names: Vec<_> = entries
         .iter()
@@ -447,7 +448,24 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
         "{}",
         body(&all_direct)
     );
-    assert_eq!(all_direct.body, full_reply.body);
+    let all_selected = catalog(&planes, json!({"params":{"tools":reversed}})).await;
+    assert_eq!(all_selected.header.ty, FrameType::Response);
+    assert_eq!(all_direct.body, all_selected.body);
+    let all_direct_body = body(&all_direct);
+    assert_eq!(all_direct_body["tools"], full["tools"]);
+    assert_eq!(all_direct_body["capabilities"], full["capabilities"]);
+    assert_ne!(all_direct_body["catalog_digest"], full["catalog_digest"]);
+    let guides = all_direct_body["capability_guides"].as_object().unwrap();
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(
+        guides.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["browser.use/v1", "computer.use/v1"]
+    );
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert_eq!(
+        guides.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["browser.use/v1"]
+    );
 
     let browser = entries.last().unwrap();
     let tools_only = catalog(&planes, json!({"params":{"tools":["browser_use"]}})).await;
@@ -459,13 +477,23 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
     );
     let tools_only_body = body(&tools_only);
     assert_eq!(tools_only_body["tools"], json!([browser]));
-    if names.len() > 1 {
-        assert_ne!(tools_only_body["catalog_digest"], full["catalog_digest"]);
-    }
+    assert_eq!(
+        tools_only_body["capability_guides"],
+        json!({"browser.use/v1": guides["browser.use/v1"]})
+    );
+    assert_ne!(tools_only_body["catalog_digest"], full["catalog_digest"]);
     let arguments = json!({"params":{"tools":reversed,"direct":["browser_use"]}});
-    let direct = catalog(&planes, arguments).await;
+    let direct = catalog(&planes, arguments.clone()).await;
     assert_eq!(direct.header.ty, FrameType::Response, "{}", body(&direct));
     assert_eq!(direct.body, tools_only.body);
+    let mut digest_arguments = arguments;
+    digest_arguments["digest_only"] = json!(true);
+    let digest_only = catalog(&planes, digest_arguments).await;
+    assert_eq!(digest_only.header.ty, FrameType::Response);
+    assert_eq!(
+        body(&digest_only),
+        json!({"generation":tools_only_body["generation"],"catalog_digest":tools_only_body["catalog_digest"]})
+    );
 
     let mut arguments = json!({"params":{"tools":reversed,"direct":[]}});
     let empty = catalog(&planes, arguments.clone()).await;
