@@ -210,6 +210,10 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 **App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended agent can use an app signed by a developer team or the system without asking. The permission is listed for that agent and you can withdraw it. Unsigned and ad-hoc-signed apps still ask; protected operator apps remain blocked. Applies to the next call.
 
+### `/computer_use/takeover_approval`
+
+**Takeover approval.** Available only when the build includes support for timed approvals; other builds use `each_action`. With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the agent's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+
 ### `/browser/website_approval`
 
 **Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.

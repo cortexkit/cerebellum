@@ -1,19 +1,18 @@
-//! The token that lets the real pointer be driven is minted in one place.
+//! The token that lets the real pointer be driven is minted only by takeover checks.
 //!
 //! `OnceDispatchToken` is what the global dispatch path demands before it
 //! posts to the one pointer every application shares: it stands for a person
 //! having agreed to hand that pointer over. The agreement is the takeover
-//! grant, checked in `computer_grants.rs`, and the token must come from that
-//! check and nowhere else.
+//! grant, and the token must come from `ComputerGrants` and nowhere else.
 //!
 //! The compiler cannot hold that line. The token's type lives in
 //! `cerebellum-core`, below both the dispatch crate that demands it and this
 //! crate that checks the grant, so its constructor has to be public, and a
-//! public constructor can be called from anywhere in the process. A second
+//! public constructor can be called from anywhere in the process. A stray
 //! call site would compile, pass every behavioural test, and post to the
 //! pointer with no one having been asked. So the fence is structural: every
-//! production source of the workspace is scanned, and exactly one
-//! construction site is allowed, inside the takeover grant check.
+//! production source of the workspace is scanned, and only the ordinary and
+//! timed takeover checks may construct tokens.
 
 use std::path::{Path, PathBuf};
 
@@ -21,10 +20,16 @@ use crate::support::source_scan;
 
 /// Construction sites allowed outside test code, with the reason each exists,
 /// as paths under the workspace's `crates` directory.
-const ALLOWED_CALLS: &[(&str, &str)] = &[(
-    "cerebellum/src/computer_grants.rs",
-    "ComputerGrants::require_takeover_dispatch, after the takeover grant is held",
-)];
+const ALLOWED_CALLS: &[(&str, &str)] = &[
+    (
+        "cerebellum/src/computer_grants.rs",
+        "ComputerGrants::require_takeover_dispatch_inner, after ordinary takeover admission",
+    ),
+    (
+        "cerebellum/src/computer_grants/timed_takeover.rs",
+        "ComputerGrants::require_takeover_dispatch_for_process, after finding live timed approval",
+    ),
+];
 
 /// The one place the token's fields are filled in: the constructor itself.
 const ALLOWED_LITERALS: &[(&str, &str)] = &[(
@@ -90,11 +95,11 @@ fn the_pointer_dispatch_token_is_minted_only_by_the_takeover_grant_check() {
 }
 
 fn assert_sites(what: &str, allowed: &[(&str, &str)], found: &[(String, usize, String)]) {
-    let stray = found
+    let one_per_site = allowed
         .iter()
-        .any(|(path, _, _)| !allowed.iter().any(|(allowed, _)| allowed == path));
+        .all(|(allowed, _)| found.iter().filter(|(path, _, _)| path == allowed).count() == 1);
     assert!(
-        !stray && found.len() == allowed.len(),
+        one_per_site && found.len() == allowed.len(),
         "{what} outside the takeover grant check. The token is the proof that a person \
          agreed to hand over the pointer; take it from \
          ComputerGrants::require_takeover_dispatch instead of minting one.\nallowed:\n{}\nfound:\n{}",

@@ -696,11 +696,24 @@ where
             Ok(placed) => placed,
             Err(refusal) => return self.placement_refused(grantee, &request, refusal).await,
         };
-        let takeover = match management
+        #[cfg(not(takeover_session_approval_reviewed))]
+        let admission = management
             .computer_grants()
             .require_takeover_dispatch(request.action_scope(), &consent, &cancel)
-            .await
-        {
+            .await;
+        #[cfg(takeover_session_approval_reviewed)]
+        let admission = management
+            .computer_grants()
+            .require_takeover_dispatch_for_process(
+                request.action_scope(),
+                &target,
+                management.application_name(&target),
+                &consent,
+                &cancel,
+                clock,
+            )
+            .await;
+        let takeover = match admission {
             Ok(takeover) => takeover,
             Err(ConsentRefusal::Cancelled) => return cancelled_before_posting(),
             Err(refusal) => return refusal.reply(None),
@@ -726,6 +739,12 @@ where
                 .await
             {
                 Ok((placed_target, placed_action, placed_window)) => {
+                    #[cfg(takeover_session_approval_reviewed)]
+                    if takeover.timed() && placed_target != target {
+                        return refusal_reply(&DispatchError::TargetNoLongerCurrent {
+                            disposition: cerebellum_computer::platform::TargetDisposition::Replaced,
+                        });
+                    }
                     target = placed_target;
                     action = placed_action;
                     scroll_window = placed_window;

@@ -60,6 +60,12 @@ pub fn takeover(conversation_key: &str) -> String {
     encode(json!(["takeover", conversation_key]))
 }
 
+/// A timed takeover card uses the id of its in-memory approval entry.
+#[cfg(takeover_session_approval_reviewed)]
+pub(crate) fn timed_takeover(id: &str) -> String {
+    encode(json!(["timed_takeover", id]))
+}
+
 fn capability_name(capability: LoginCapability) -> &'static str {
     match capability {
         LoginCapability::ImportLogin => "import_login",

@@ -55,6 +55,13 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["signed_apps", "each_app"]),
             json!("each_app"),
         ),
+        #[cfg(takeover_session_approval_reviewed)]
+        (
+            "computer_use",
+            "takeover_approval",
+            json!(["timed", "each_action"]),
+            json!("each_action"),
+        ),
         (
             "approvals",
             "device_check",
@@ -107,9 +114,33 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             browser_all_sites: true,
             user_browser_all_sites: true,
             signed_apps: true,
+            #[cfg(takeover_session_approval_reviewed)]
+            takeover_timed: false,
             device_check: true,
         }
     );
+}
+
+#[test]
+fn takeover_setting_only_offers_timed_in_reviewed_builds() {
+    let properties = &SCHEMA.1.normalized()["properties"]["computer_use"]["properties"];
+    let mut view = defaults(ConfigStatus::Active);
+    view.effective["computer_use"]["takeover_approval"] = json!("timed");
+    #[cfg(not(takeover_session_approval_reviewed))]
+    {
+        assert!(properties.get("takeover_approval").is_none());
+        assert!(config_apply(&view).unwrap_err().contains(TAKEOVER_APPROVAL));
+        let reply = review_text(r#"{"computer_use":{"takeover_approval":"timed"}}"#, None);
+        assert!(!reply.refusals.is_empty());
+    }
+    #[cfg(takeover_session_approval_reviewed)]
+    {
+        assert_eq!(
+            properties["takeover_approval"]["enum"],
+            json!(["timed", "each_action"])
+        );
+        assert!(config_apply(&view).unwrap().approvals.takeover_timed);
+    }
 }
 
 #[test]
@@ -159,7 +190,10 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     let legacy = include_str!("../../tests/fixtures/legacy-macos-settings.jsonc");
     let reply = review_text(legacy, None);
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
-    assert_eq!(reply.fields.len(), 15);
+    assert_eq!(
+        reply.fields.len(),
+        15 + usize::from(cfg!(takeover_session_approval_reviewed))
+    );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
         .unwrap();
@@ -236,7 +270,10 @@ fn review_reports_every_changed_field_and_source() {
         same_value_new_source.fields[0].new
     );
     let new_install = review_text("{}", None);
-    assert_eq!(new_install.fields.len(), 15);
+    assert_eq!(
+        new_install.fields.len(),
+        15 + usize::from(cfg!(takeover_session_approval_reviewed))
+    );
     assert!(new_install
         .fields
         .iter()
@@ -490,6 +527,8 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
         ("/computer_use/agent_cursor".to_owned(), "simple".to_owned()),
         ("/computer_use/app_use".to_owned(), "simple".to_owned()),
         ("/computer_use/app_approval".to_owned(), "simple".to_owned()),
+        #[cfg(takeover_session_approval_reviewed)]
+        (TAKEOVER_APPROVAL.to_owned(), "simple".to_owned()),
         ("/browser/website_approval".to_owned(), "simple".to_owned()),
         (
             "/user_browser/website_approval".to_owned(),
@@ -613,7 +652,10 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
     let unknown: Vec<String> = coverage
         .unknown
         .into_iter()
-        .filter(|heading| heading != WINDOWS_ONLY_KEY)
+        .filter(|heading| {
+            heading != WINDOWS_ONLY_KEY
+                && (cfg!(takeover_session_approval_reviewed) || heading != TAKEOVER_APPROVAL)
+        })
         .collect();
     assert!(
         unknown.is_empty(),

@@ -27,6 +27,7 @@ const APP_USE: &str = "/computer_use/app_use";
 const BROWSER_WEBSITE_APPROVAL: &str = "/browser/website_approval";
 const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
 const APP_APPROVAL: &str = "/computer_use/app_approval";
+const TAKEOVER_APPROVAL: &str = "/computer_use/takeover_approval";
 const DEVICE_CHECK: &str = "/approvals/device_check";
 // After a day, a stale queue or idle browser should already have expired.
 const MAX_STALE_OR_IDLE_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -100,6 +101,23 @@ fn schema_declaration() -> Value {
         Live,
     );
     app_use["enum"] = json!(AppUse::ALLOWED);
+    let computer_use = json!({
+        // The agent cursor overlay is drawn only on macOS.
+        "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
+        "app_use": app_use,
+        "app_approval": bounded_approval("App approval", "Choose whether each app asks or signed apps are allowed without asking.", json!(["signed_apps", "each_app"]), json!("each_app")),
+    });
+    #[cfg(takeover_session_approval_reviewed)]
+    let computer_use = {
+        let mut properties = computer_use;
+        properties["takeover_approval"] = bounded_approval(
+            "Takeover approval",
+            "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
+            json!(["timed", "each_action"]),
+            json!("each_action"),
+        );
+        properties
+    };
     #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let (executable_path, expected_identity) = (
         field(
@@ -142,12 +160,7 @@ fn schema_declaration() -> Value {
                 "dispatch_heartbeat_stale_ms": integer("Report a stuck action after", "Milliseconds an action may go without progress before health reports it stuck.", config::DEFAULT_DISPATCH_HEARTBEAT_STALE_MS, 1, MAX_STALE_OR_IDLE_MS),
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
             })), "expert"),
-            "computer_use": level(group("Desktop control", json!({
-                // The agent cursor overlay is drawn only on macOS.
-                "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
-                "app_use": app_use,
-                "app_approval": bounded_approval("App approval", "Choose whether each app asks or signed apps are allowed without asking.", json!(["signed_apps", "each_app"]), json!("each_app"))
-            })), "simple"),
+            "computer_use": level(group("Desktop control", computer_use), "simple"),
             "browser": level(group("Agent browser", json!({
                 "website_approval": bounded_approval("Website approval", "Choose whether one approval covers public websites or each website asks separately.", json!(["all_sites", "each_site"]), json!("each_site")),
                 "executable_path": level(executable_path, "advanced"),
@@ -312,6 +325,7 @@ fn review(
                 | BROWSER_WEBSITE_APPROVAL
                 | USER_BROWSER_WEBSITE_APPROVAL
                 | APP_APPROVAL
+                | TAKEOVER_APPROVAL
                 | DEVICE_CHECK
         ) {
             ApplyKind::Live
@@ -344,6 +358,8 @@ pub(crate) struct ApprovalSettings {
     pub(crate) browser_all_sites: bool,
     pub(crate) user_browser_all_sites: bool,
     pub(crate) signed_apps: bool,
+    #[cfg(takeover_session_approval_reviewed)]
+    pub(crate) takeover_timed: bool,
     pub(crate) device_check: bool,
 }
 
@@ -355,6 +371,12 @@ impl ApprovalSettings {
             None => Ok(false),
             _ => Err(format!("settings delivery has an invalid value for {path}")),
         };
+        #[cfg(not(takeover_session_approval_reviewed))]
+        if effective.pointer(TAKEOVER_APPROVAL).is_some() {
+            return Err(format!(
+                "settings delivery has an invalid value for {TAKEOVER_APPROVAL}"
+            ));
+        }
         Ok(Self {
             browser_all_sites: choice(BROWSER_WEBSITE_APPROVAL, "all_sites", "each_site")?,
             user_browser_all_sites: choice(
@@ -363,6 +385,8 @@ impl ApprovalSettings {
                 "each_site",
             )?,
             signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
+            #[cfg(takeover_session_approval_reviewed)]
+            takeover_timed: choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
             device_check: match effective.pointer(DEVICE_CHECK) {
                 Some(Value::Bool(required)) => *required,
                 None => false,
@@ -383,6 +407,7 @@ fn without_approval_leaves(effective: &Value) -> Value {
     for (group, leaf) in [
         ("browser", "website_approval"),
         ("computer_use", "app_approval"),
+        ("computer_use", "takeover_approval"),
     ] {
         if let Some(object) = value.get_mut(group).and_then(Value::as_object_mut) {
             object.remove(leaf);

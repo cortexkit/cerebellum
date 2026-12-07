@@ -17,6 +17,8 @@ mod durable;
 mod labels;
 mod retained;
 mod routes;
+#[cfg(takeover_session_approval_reviewed)]
+mod timed_takeover;
 
 const MACHINE: &str = "fixture-machine";
 const NOW: u64 = 1_060_000;
@@ -52,6 +54,15 @@ impl management::TargetResolver for Apps {
             }
             .into(),
         )
+    }
+
+    #[cfg(takeover_session_approval_reviewed)]
+    fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
+        (pid == 42).then(|| ProcessGrant {
+            pid,
+            bundle_identity: "com.apple.TextEdit".into(),
+            process_generation_evidence: "fixture".into(),
+        })
     }
 }
 fn head(agent: &str) -> GrantHolder {
