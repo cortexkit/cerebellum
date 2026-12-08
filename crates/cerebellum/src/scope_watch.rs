@@ -322,7 +322,7 @@ impl std::hash::Hash for ScopeKey {
 
 impl ScopeKey {
     /// An older epoch of the same scope names an ended session.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, takeover_timed_approval_reviewed))]
     pub(crate) fn precedes(&self, current: &Self) -> bool {
         self.scope_epoch < current.scope_epoch
             && self.scope_ref == current.scope_ref

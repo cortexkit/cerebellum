@@ -214,6 +214,8 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 **Takeover approval.** Available only when the build includes support for timed approvals; other builds use `each_action`. With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the agent's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
 
+Withdrawing an approval stops every later action from using it, but an action already running can finish.
+
 ### `/browser/website_approval`
 
 **Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.

@@ -837,9 +837,14 @@ async fn revoked_login_cards_cannot_reappear_after_registry_restart() {
 pub(crate) struct TestCarrier {
     desk: Arc<ConsentDesk>,
     guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
+    scope: ScopeStamp,
 }
 impl TestCarrier {
     pub(crate) fn new(service: &Arc<CardService>) -> Arc<Self> {
+        Self::with_scope(service, stamp("test-project"))
+    }
+
+    pub(crate) fn with_scope(service: &Arc<CardService>, scope: ScopeStamp) -> Arc<Self> {
         let clock = cerebellum_core::clock::FakeClock::new();
         let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
         Arc::new(Self {
@@ -850,6 +855,7 @@ impl TestCarrier {
                 )),
             )),
             guard: Arc::new(timing.enter(&clock)),
+            scope,
         })
     }
 }
@@ -858,11 +864,7 @@ impl QuestionCarrier for TestCarrier {
         self.desk.clone()
     }
     fn live(&self) -> Result<LiveCall, NotLive> {
-        LiveCall::from_inbound(
-            Some(&stamp("test-project")),
-            &self.guard,
-            Arc::new(AlwaysOpenRoute),
-        )
+        LiveCall::from_inbound(Some(&self.scope), &self.guard, Arc::new(AlwaysOpenRoute))
     }
 }
 
