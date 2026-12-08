@@ -1,0 +1,468 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-contacts",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "groups.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "kind": {
+                  "enum": [
+                    "group",
+                    "account"
+                  ],
+                  "type": "string"
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "kind",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the person's contact groups.",
+      "title": "List contact groups"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 128
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "contacts.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "emails": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "anyOf": [
+                          {
+                            "maxLength": 256,
+                            "type": "string",
+                            "x-maxSerializedBytes": 256
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "value": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "family_name": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "given_name": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "groups": {
+                  "items": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string",
+                    "x-maxUtf8Bytes": 2048
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "organization": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "phones": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "anyOf": [
+                          {
+                            "maxLength": 256,
+                            "type": "string",
+                            "x-maxSerializedBytes": 256
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "value": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "given_name",
+                      "family_name",
+                      "organization",
+                      "emails",
+                      "phones"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 5,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "groups",
+                "given_name",
+                "family_name",
+                "organization",
+                "emails",
+                "phones",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists contacts.",
+      "title": "List contacts"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "contacts.get",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "additionalProperties": false,
+            "properties": {
+              "emails": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "label": {
+                      "anyOf": [
+                        {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "value": {
+                      "maxLength": 256,
+                      "type": "string",
+                      "x-maxSerializedBytes": 256
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "family_name": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "given_name": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "groups": {
+                "items": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "id": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "organization": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "phones": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "label": {
+                      "anyOf": [
+                        {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "value": {
+                      "maxLength": 256,
+                      "type": "string",
+                      "x-maxSerializedBytes": 256
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "truncated": {
+                "items": {
+                  "enum": [
+                    "given_name",
+                    "family_name",
+                    "organization",
+                    "emails",
+                    "phones"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "groups",
+              "given_name",
+              "family_name",
+              "organization",
+              "emails",
+              "phones",
+              "truncated"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "summary": "Returns one contact by id.",
+      "title": "Get contact"
+    }
+  ],
+  "platforms": [
+    "macos",
+    "windows",
+    "linux"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/contacts.read@1"
+    ]
+  },
+  "title": "Contacts",
+  "version": "1.0.0"
+}

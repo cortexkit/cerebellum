@@ -1,0 +1,237 @@
+use std::{collections::HashSet, fmt::Write};
+
+use super::{invalid, push_member, PackageError, PackageReason::*};
+
+/// Inspect decoded member names and original number spellings before parsing a JSON map.
+pub(super) fn check(bytes: &[u8]) -> Result<(), PackageError> {
+    Scanner {
+        bytes,
+        pos: 0,
+        path: Vec::new(),
+        frames: Vec::new(),
+    }
+    .scan()
+}
+
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    path: Vec<Segment>,
+    frames: Vec<Frame>,
+}
+
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+enum Frame {
+    Object(HashSet<String>),
+    Array(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Next {
+    Value,
+    FirstMember,
+    Member,
+    FirstElement,
+    Element,
+    AfterValue,
+}
+
+impl Scanner<'_> {
+    fn scan(&mut self) -> Result<(), PackageError> {
+        use Next::*;
+
+        // Keep container state off the call stack. Retain the path as segments
+        // so successful scans do not repeatedly copy enclosing member names.
+        let mut next = Value;
+        loop {
+            self.skip_while(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'));
+            next = match next {
+                Value => self.value()?,
+                FirstMember if self.consume(b'}') => {
+                    self.frames.pop();
+                    AfterValue
+                }
+                FirstElement if self.consume(b']') => {
+                    self.frames.pop();
+                    AfterValue
+                }
+                FirstMember | Member => {
+                    let name = self.string()?;
+                    let Some(Frame::Object(seen)) = self.frames.last_mut() else {
+                        unreachable!()
+                    };
+                    let fresh = seen.insert(name.clone());
+                    self.path.push(Segment::Key(name));
+                    self.skip_while(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'));
+                    self.require(b':')?;
+                    if !fresh {
+                        return Err(invalid(self.field(), DuplicateMember));
+                    }
+                    Value
+                }
+                FirstElement | Element => {
+                    let Some(Frame::Array(index)) = self.frames.last_mut() else {
+                        unreachable!()
+                    };
+                    self.path.push(Segment::Index(*index));
+                    *index += 1;
+                    Value
+                }
+                AfterValue => {
+                    let (close, sibling) = match self.frames.last() {
+                        Some(Frame::Object(_)) => (b'}', Member),
+                        Some(Frame::Array(_)) => (b']', Element),
+                        None if self.peek().is_none() => return Ok(()),
+                        None => return Err(syntax()),
+                    };
+                    self.path.pop();
+                    if self.consume(b',') {
+                        sibling
+                    } else {
+                        self.require(close)?;
+                        self.frames.pop();
+                        AfterValue
+                    }
+                }
+            };
+        }
+    }
+
+    fn value(&mut self) -> Result<Next, PackageError> {
+        match self.peek() {
+            Some(b'{') => {
+                self.pos += 1;
+                self.frames.push(Frame::Object(HashSet::new()));
+                return Ok(Next::FirstMember);
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.frames.push(Frame::Array(0));
+                return Ok(Next::FirstElement);
+            }
+            Some(b'"') => {
+                self.string()?;
+            }
+            Some(b'-' | b'0'..=b'9') => self.number()?,
+            Some(b't') => self.literal(b"true")?,
+            Some(b'f') => self.literal(b"false")?,
+            Some(b'n') => self.literal(b"null")?,
+            _ => return Err(syntax()),
+        }
+        Ok(Next::AfterValue)
+    }
+
+    fn string(&mut self) -> Result<String, PackageError> {
+        let start = self.pos;
+        self.require(b'"')?;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            if byte == b'"' {
+                // Decode exactly a string token, including Unicode escapes, not a map.
+                return serde_json::from_slice(&self.bytes[start..self.pos]).map_err(|_| syntax());
+            }
+            if byte == b'\\' {
+                self.peek().ok_or_else(syntax)?;
+                self.pos += 1;
+            }
+        }
+        Err(syntax())
+    }
+
+    fn number(&mut self) -> Result<(), PackageError> {
+        let negative = self.consume(b'-');
+        let start = self.pos;
+        if self.consume(b'0') {
+            if matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(syntax());
+            }
+        } else {
+            self.digits()?;
+        }
+        let magnitude = &self.bytes[start..self.pos];
+        let fraction = self.consume(b'.');
+        if fraction {
+            self.digits()?;
+        }
+        let exponent = self.consume(b'e') || self.consume(b'E');
+        if exponent {
+            if !self.consume(b'+') {
+                self.consume(b'-');
+            }
+            self.digits()?;
+        }
+        if fraction || exponent || (negative && magnitude == b"0") {
+            return Err(invalid(self.field(), NumberNotInteger));
+        }
+        const MAX: &[u8] = b"9007199254740991";
+        if magnitude.len() > MAX.len() || (magnitude.len() == MAX.len() && magnitude > MAX) {
+            return Err(invalid(self.field(), NumberOutOfRange));
+        }
+        Ok(())
+    }
+
+    fn field(&self) -> String {
+        let mut field = String::new();
+        for segment in &self.path {
+            match segment {
+                Segment::Key(key) => push_member(&mut field, key),
+                Segment::Index(index) => write!(field, "/{index}").expect("writing to String"),
+            }
+        }
+        field
+    }
+
+    fn digits(&mut self) -> Result<(), PackageError> {
+        let start = self.pos;
+        self.skip_while(|byte| byte.is_ascii_digit());
+        if self.pos == start {
+            Err(syntax())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn literal(&mut self, literal: &[u8]) -> Result<(), PackageError> {
+        if self.bytes[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(syntax())
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn consume(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn require(&mut self, byte: u8) -> Result<(), PackageError> {
+        if self.consume(byte) {
+            Ok(())
+        } else {
+            Err(syntax())
+        }
+    }
+
+    fn skip_while(&mut self, accept: impl Fn(u8) -> bool) {
+        while self.peek().is_some_and(&accept) {
+            self.pos += 1;
+        }
+    }
+}
+
+fn syntax() -> PackageError {
+    invalid("", ManifestNotJson)
+}

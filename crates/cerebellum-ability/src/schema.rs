@@ -4,6 +4,8 @@
 //! `x-maxSerializedBytes` annotations express the stricter wire byte limits;
 //! the validators here enforce them as well as the ordinary schema keywords.
 
+use std::time::Instant;
+
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -239,6 +241,104 @@ pub fn result_schema(op: &Operation) -> Value {
     }
 }
 
+/// A schema generated for a native operation, or one whose every node a package's
+/// manifest check accepted before it was wrapped.
+#[derive(Clone, Debug)]
+pub struct CheckedSchema {
+    schema: Value,
+    field: &'static str,
+}
+
+impl CheckedSchema {
+    pub fn args(op: &Operation) -> Self {
+        Self::from_checked(args_schema(op), "args")
+    }
+
+    pub fn result(op: &Operation) -> Self {
+        Self::from_checked(result_schema(op), "result")
+    }
+
+    /// Only wrap a generated schema or one whose nodes have all been checked.
+    pub(crate) fn from_checked(schema: Value, field: &'static str) -> Self {
+        Self { schema, field }
+    }
+
+    /// Check the value's shape without applying defaults or the native argument window rule.
+    /// When a deadline is set, check it before visiting each schema node.
+    pub fn validate(
+        &self,
+        value: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<(), SchemaValidationError> {
+        walk_shape(&self.schema, value, self.field, &mut Deadline::At(deadline))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validate_with_check_limit(
+        &self,
+        value: &Value,
+        checks: usize,
+    ) -> Result<(), SchemaValidationError> {
+        walk_shape(
+            &self.schema,
+            value,
+            self.field,
+            &mut Deadline::AfterChecks(checks),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SchemaValidationError {
+    Shape(ValidationError),
+    Deadline,
+}
+
+impl std::fmt::Display for SchemaValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shape(err) => std::fmt::Display::fmt(err, f),
+            Self::Deadline => f.write_str("ability_deadline"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaValidationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Shape(err) => Some(err),
+            Self::Deadline => None,
+        }
+    }
+}
+
+enum Deadline {
+    At(Option<Instant>),
+    #[cfg(test)]
+    AfterChecks(usize),
+}
+
+impl Deadline {
+    fn check(&mut self) -> Result<(), SchemaValidationError> {
+        let expired = match self {
+            Self::At(deadline) => deadline.is_some_and(|at| Instant::now() >= at),
+            #[cfg(test)]
+            Self::AfterChecks(remaining) => match remaining.checked_sub(1) {
+                Some(next) => {
+                    *remaining = next;
+                    false
+                }
+                None => true,
+            },
+        };
+        if expired {
+            Err(SchemaValidationError::Deadline)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ValidatedArgs(Value);
 
@@ -308,16 +408,30 @@ pub(crate) fn validate_shape(
     value: &Value,
     field: &str,
 ) -> Result<(), ValidationError> {
-    let bad = |problem| ValidationError::new(field, problem);
+    match walk_shape(schema, value, field, &mut Deadline::At(None)) {
+        Ok(()) => Ok(()),
+        Err(SchemaValidationError::Shape(err)) => Err(err),
+        Err(SchemaValidationError::Deadline) => unreachable!("no deadline was set"),
+    }
+}
+
+fn walk_shape(
+    schema: &Value,
+    value: &Value,
+    field: &str,
+    deadline: &mut Deadline,
+) -> Result<(), SchemaValidationError> {
+    deadline.check()?;
+    let bad = |problem| SchemaValidationError::Shape(ValidationError::new(field, problem));
     if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
-        return if variants
-            .iter()
-            .any(|variant| validate_shape(variant, value, field).is_ok())
-        {
-            Ok(())
-        } else {
-            Err(bad("no matching nullable shape"))
-        };
+        for variant in variants {
+            match walk_shape(variant, value, field, deadline) {
+                Ok(()) => return Ok(()),
+                Err(SchemaValidationError::Shape(_)) => continue,
+                Err(err @ SchemaValidationError::Deadline) => return Err(err),
+            }
+        }
+        return Err(bad("no matching nullable shape"));
     }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
         if !values.contains(value) {
@@ -349,7 +463,7 @@ pub(crate) fn validate_shape(
             }
         }
         for (key, value) in object {
-            validate_shape(&properties[key], value, key)?;
+            walk_shape(&properties[key], value, key, deadline)?;
         }
     }
     if let Some(array) = value.as_array() {
@@ -373,7 +487,7 @@ pub(crate) fn validate_shape(
             return Err(bad("repeated entry"));
         }
         for item in array {
-            validate_shape(&schema["items"], item, field)?;
+            walk_shape(&schema["items"], item, field, deadline)?;
         }
     }
     if let Some(string) = value.as_str() {
@@ -433,6 +547,47 @@ mod tests {
             ArgsKind::Conversation => json!({"conversation": "id"}),
             ArgsKind::Mailbox => json!({"mailbox": "id"}),
             _ => json!({}),
+        }
+    }
+
+    #[test]
+    fn checked_args_checks_deadline_before_the_root_and_a_member() {
+        let op = Token::Calendar.operation("events.get").unwrap();
+        let schema = CheckedSchema::args(op);
+        let args = json!({"id": "event"});
+
+        let expired = schema.validate(&args, Some(Instant::now())).unwrap_err();
+        assert_eq!(expired, SchemaValidationError::Deadline);
+        assert_eq!(expired.to_string(), "ability_deadline");
+        assert_eq!(
+            schema.validate_with_check_limit(&args, 1),
+            Err(SchemaValidationError::Deadline)
+        );
+        assert_eq!(schema.validate_with_check_limit(&args, 2), Ok(()));
+        assert_eq!(
+            schema.validate(&json!({"id": null}), None),
+            Err(SchemaValidationError::Shape(ValidationError::new(
+                "id",
+                "wrong JSON type"
+            )))
+        );
+    }
+
+    #[test]
+    fn checked_result_propagates_deadline_from_any_of_branch() {
+        let op = Token::Calendar.operation("calendars.list").unwrap();
+        let schema = CheckedSchema::result(op);
+        let result = json!({"items": [{"id": "calendar", "title": null, "truncated": []}]});
+        assert_eq!(schema.validate(&result, None), Ok(()));
+
+        // The root, items array, item object, id and title's anyOf take five checks.
+        // The string branch then fails on shape; the null branch would match.
+        for checks in [2, 5, 6] {
+            assert_eq!(
+                schema.validate_with_check_limit(&result, checks),
+                Err(SchemaValidationError::Deadline),
+                "expired after {checks} node checks"
+            );
         }
     }
 
