@@ -3,13 +3,14 @@
 mod directory;
 mod members;
 mod scan;
+mod schema;
 
-use std::{fmt, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::canonical::canonical_json_bytes;
+use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -25,15 +26,21 @@ const BUILTIN_NAMES: [&str; 5] = [
 #[derive(Debug)]
 pub struct Package {
     manifest: Value,
+    operation_schemas: BTreeMap<String, OperationSchemas>,
     module: Option<Vec<u8>>,
     package_digest: String,
     reach_digest: String,
 }
 
 impl Package {
-    /// The validated manifest. Only the roots of operation schemas are checked.
+    /// The validated manifest, including the original operation schemas.
     pub fn manifest(&self) -> &Value {
         &self.manifest
+    }
+
+    /// The checked input and output schemas for a named operation.
+    pub fn operation_schemas(&self, name: &str) -> Option<&OperationSchemas> {
+        self.operation_schemas.get(name)
     }
 
     /// The hashed module bytes for a directory package, or `None` for a built-in.
@@ -47,6 +54,23 @@ impl Package {
 
     pub fn reach_digest(&self) -> &str {
         &self.reach_digest
+    }
+}
+
+/// A package operation's recursively checked schemas.
+#[derive(Debug)]
+pub struct OperationSchemas {
+    input: CheckedSchema,
+    output: CheckedSchema,
+}
+
+impl OperationSchemas {
+    pub fn input(&self) -> &CheckedSchema {
+        &self.input
+    }
+
+    pub fn output(&self) -> &CheckedSchema {
+        &self.output
     }
 }
 
@@ -119,7 +143,17 @@ reasons! {
     OriginInvalid => "origin_invalid",
     OriginNotCanonical => "origin_not_canonical",
     ReachEmpty => "reach_empty",
+    SchemaKeyword => "schema_keyword",
     SchemaType => "schema_type",
+    SchemaItemsMissing => "schema_items_missing",
+    SchemaNotClosed => "schema_not_closed",
+    SchemaRequiredUndeclared => "schema_required_undeclared",
+    SchemaEnumType => "schema_enum_type",
+    SchemaDefaultInvalid => "schema_default_invalid",
+    SchemaDefaultPlacement => "schema_default_placement",
+    SchemaDepth => "schema_depth",
+    SchemaAnyOf => "schema_anyof",
+    SchemaUniqueItems => "schema_unique_items",
 }
 
 fn invalid(field: impl Into<String>, reason: PackageReason) -> PackageError {
@@ -171,8 +205,10 @@ fn parse(
         return Err(invalid("", TooLarge));
     }
     scan::check(bytes)?;
+    // Keep serde_json's 128-level limit on the whole JSON document. A document
+    // beyond it is refused at the root before we can check individual schema depths.
     let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;
-    let name = members::check(&manifest)?;
+    let (name, operation_schemas) = members::check(&manifest)?;
     if let Some(dir) = dir {
         if BUILTIN_NAMES.contains(&name) {
             return Err(invalid("/name", BuiltinName));
@@ -210,6 +246,7 @@ fn parse(
     let reach_digest = format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(&reach)));
     Ok(Package {
         manifest,
+        operation_schemas,
         module,
         package_digest,
         reach_digest,

@@ -1,12 +1,17 @@
-use std::{collections::HashSet, net::Ipv4Addr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::Ipv4Addr,
+};
 
 use serde_json::{Map, Value};
 
 use crate::{canonical::canonical_grant_origin, Token};
 
-use super::{invalid, pointer, PackageError, PackageReason::*};
+use super::{invalid, pointer, schema, OperationSchemas, PackageError, PackageReason::*};
 
-pub(super) fn check(manifest: &Value) -> Result<&str, PackageError> {
+pub(super) fn check(
+    manifest: &Value,
+) -> Result<(&str, BTreeMap<String, OperationSchemas>), PackageError> {
     let root = object(
         manifest,
         "",
@@ -32,7 +37,7 @@ pub(super) fn check(manifest: &Value) -> Result<&str, PackageError> {
         return Err(invalid("/version", VersionInvalid));
     }
     title(&root["title"], "/title")?;
-    operations(&root["operations"])?;
+    let operations = operations(&root["operations"])?;
     reach(&root["reach"])?;
     let platforms = unique_strings(&root["platforms"], "/platforms", |value, field| {
         if matches!(value, "macos" | "windows" | "linux") {
@@ -44,7 +49,7 @@ pub(super) fn check(manifest: &Value) -> Result<&str, PackageError> {
     if platforms.is_empty() {
         return Err(invalid("/platforms", CountOutOfRange));
     }
-    Ok(name)
+    Ok((name, operations))
 }
 
 fn package_name(value: &str) -> bool {
@@ -93,12 +98,14 @@ fn version(value: &str) -> bool {
         })
 }
 
-fn operations(value: &Value) -> Result<(), PackageError> {
+fn operations(value: &Value) -> Result<BTreeMap<String, OperationSchemas>, PackageError> {
     let list = array(value, "/operations")?;
     if !(1..=64).contains(&list.len()) {
         return Err(invalid("/operations", CountOutOfRange));
     }
     let mut names = HashSet::new();
+    let mut schemas = Vec::with_capacity(list.len());
+    let mut defaults = schema::Defaults::default();
     for (index, operation) in list.iter().enumerate() {
         let field = format!("/operations/{index}");
         let operation = object(
@@ -128,15 +135,16 @@ fn operations(value: &Value) -> Result<(), PackageError> {
         if !operation["acts"].is_boolean() {
             return Err(invalid(format!("{field}/acts"), WrongType));
         }
-        for key in ["input", "output"] {
-            if operation[key].get("type").and_then(Value::as_str) != Some("object")
-                || operation[key].get("anyOf").is_some()
-            {
-                return Err(invalid(format!("{field}/{key}"), SchemaType));
-            }
-        }
+        let input = defaults.check_root(&operation["input"], &format!("{field}/input"), true)?;
+        let output =
+            defaults.check_root(&operation["output"], &format!("{field}/output"), false)?;
+        schemas.push((name, input, output));
     }
-    Ok(())
+    defaults.validate()?;
+    Ok(schemas
+        .into_iter()
+        .map(|(name, input, output)| (name.to_owned(), OperationSchemas { input, output }))
+        .collect())
 }
 
 fn operation_name(value: &str) -> bool {
@@ -286,13 +294,17 @@ fn text<'a>(
     length: impl FnOnce(&str) -> usize,
 ) -> Result<&'a str, PackageError> {
     let text = string(value, field)?;
-    if text.chars().any(|c| c.is_control() || format_control(c)) {
+    if contains_control(text) {
         return Err(invalid(field, TextControl));
     }
     if !(1..=max).contains(&length(text)) {
         return Err(invalid(field, LengthOutOfRange));
     }
     Ok(text)
+}
+
+pub(super) fn contains_control(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || format_control(c))
 }
 
 // Every Unicode 15.1.0 General_Category=Cf scalar, grouped by adjacent code points.

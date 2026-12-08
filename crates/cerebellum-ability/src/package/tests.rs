@@ -8,13 +8,17 @@ use serde_json::{json, Value};
 
 use super::{load_dir, parse_builtin, Package, PackageError, PackageReason::*, MAX_MANIFEST_BYTES};
 
+mod schema;
+
 const MODULE: &[u8] = b"\x00opaque\xff";
 const MANIFEST: &str = r#"{
     "title":"Sample",
     "name":"@acme/ability-sample",
     "format":"ck-ability/1",
     "version":"1.0.0",
-    "operations":[{"name":"sample.read","title":"Read","summary":"Reads the sample.","acts":false,"input":{"type":"object"},"output":{"type":"object"}}],
+    "operations":[{"name":"sample.read","title":"Read","summary":"Reads the sample.","acts":false,
+        "input":{"type":"object","properties":{},"required":[],"additionalProperties":false},
+        "output":{"type":"object","properties":{},"required":[],"additionalProperties":false}}],
     "reach":{
         "apps":[{"title":"Z","linux":{"desktop_id":"z.desktop"}},{"title":"A","windows":{"publisher":"Acme","exe":"a.exe"}}],
         "sites":["https://localhost","https://example.com:8443"],
@@ -80,11 +84,11 @@ fn canonical_digests_pin_manifest_reach_and_opaque_module_bytes() {
     assert_eq!(builtin.manifest(), dir_package.manifest());
     assert_eq!(
         dir_package.package_digest(),
-        "sha256:7cc91125e25b5263095d03a4acb0ed566f52e7263add7c96687a2ddd6eeed61a"
+        "sha256:eb00bc4a300fa957fbdcdb172b51c3116f57d5bd1227956f918959a1dad96cdc"
     );
     assert_eq!(
         builtin.package_digest(),
-        "sha256:6f394db1482b08c08da7af4d664778d4749801abeb7eab2afa414776841dc9f0"
+        "sha256:4703f160198de39fcd33ebc8c0ed5108a54f04d247ecccd23e13a2f22687c4f9"
     );
     assert_eq!(
         builtin.reach_digest(),
@@ -211,8 +215,8 @@ fn byte_scan_decodes_duplicate_keys_and_preserves_number_spelling() {
         );
     }
     let allowed = MANIFEST.replace(
-        "\"input\":{\"type\":\"object\"}",
-        "\"input\":{\"type\":\"object\",\"unchecked\":[-9007199254740991,9007199254740991,{\"x\":0},{\"x\":1},\"\\\"1.0\\\"\"]}",
+        r#""input":{"type":"object","properties":{}"#,
+        r#""input":{"type":"object","properties":{"n":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991,"title":"\"1.0\""}}"#,
     );
     assert_ne!(allowed, MANIFEST);
     assert!(parse_builtin(allowed.as_bytes()).is_ok());
