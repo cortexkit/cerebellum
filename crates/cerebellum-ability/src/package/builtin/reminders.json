@@ -1,0 +1,364 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-reminders",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "lists.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the person's reminder lists.",
+      "title": "List reminder lists"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "include_completed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "reminders.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "completed": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "completed_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "due_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "list": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title",
+                      "notes"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "list",
+                "title",
+                "notes",
+                "due_ms",
+                "completed",
+                "completed_ms",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists reminders, optionally including completed ones.",
+      "title": "List reminders"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "reminders.get",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "additionalProperties": false,
+            "properties": {
+              "completed": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "completed_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "due_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "list": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "notes": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "truncated": {
+                "items": {
+                  "enum": [
+                    "title",
+                    "notes"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "list",
+              "title",
+              "notes",
+              "due_ms",
+              "completed",
+              "completed_ms",
+              "truncated"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "summary": "Returns one reminder by id.",
+      "title": "Get reminder"
+    }
+  ],
+  "platforms": [
+    "macos",
+    "windows",
+    "linux"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/reminders.read@1"
+    ]
+  },
+  "title": "Reminders",
+  "version": "1.0.0"
+}

@@ -1,0 +1,479 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-calendar",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "calendars.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the person's calendars.",
+      "title": "List calendars"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "from_ms": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to_ms": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_ms",
+          "to_ms"
+        ],
+        "type": "object"
+      },
+      "name": "events.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "all_day": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "calendar": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "end_date": {
+                  "anyOf": [
+                    {
+                      "format": "date",
+                      "maxLength": 10,
+                      "minLength": 10,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "end_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "location": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "recurring": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start_date": {
+                  "anyOf": [
+                    {
+                      "format": "date",
+                      "maxLength": 10,
+                      "minLength": 10,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title",
+                      "location",
+                      "notes"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "calendar",
+                "title",
+                "start_ms",
+                "end_ms",
+                "all_day",
+                "start_date",
+                "end_date",
+                "location",
+                "notes",
+                "recurring",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists events between two times at most 92 days apart.",
+      "title": "List events"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "events.get",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "additionalProperties": false,
+            "properties": {
+              "all_day": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "calendar": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "end_date": {
+                "anyOf": [
+                  {
+                    "format": "date",
+                    "maxLength": 10,
+                    "minLength": 10,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "end_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "location": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "notes": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recurring": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start_date": {
+                "anyOf": [
+                  {
+                    "format": "date",
+                    "maxLength": 10,
+                    "minLength": 10,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "truncated": {
+                "items": {
+                  "enum": [
+                    "title",
+                    "location",
+                    "notes"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 3,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "calendar",
+              "title",
+              "start_ms",
+              "end_ms",
+              "all_day",
+              "start_date",
+              "end_date",
+              "location",
+              "notes",
+              "recurring",
+              "truncated"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "summary": "Returns one event by id.",
+      "title": "Get event"
+    }
+  ],
+  "platforms": [
+    "macos",
+    "windows",
+    "linux"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/calendar.read@1"
+    ]
+  },
+  "title": "Calendar",
+  "version": "1.0.0"
+}
