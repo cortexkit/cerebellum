@@ -25,7 +25,7 @@ pub mod typedstream;
 pub mod vcard;
 
 pub use items::{Item, ItemKind};
-pub use schema::{validate_args, ValidatedArgs};
+pub use schema::{validate_args, CheckedSchema, SchemaValidationError, ValidatedArgs};
 pub use scope::{validate_scope, BoundScope};
 pub use tokens::{Operation, Platform, Token, TOKENS};
 
