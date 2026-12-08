@@ -43,17 +43,23 @@ impl Approval {
         scopes: Option<&crate::scope_watch::ScopeRevocation>,
         start: impl FnOnce() -> T,
     ) -> Option<T> {
-        let state = lock(&grants.state);
-        let timed = &state.timed_takeover;
+        let mut state = lock(&grants.state);
+        let timed = &mut state.timed_takeover;
         let entry = timed.entries.get(&self.key)?;
-        (timed.enabled
-            && entry.id == self.id
-            && entry.wall_window.is_some()
-            && !scopes
+        if !timed.enabled
+            || entry.id != self.id
+            || entry.wall_window.is_none()
+            || scopes
                 .zip(entry.worker_scope.as_ref())
                 .is_some_and(|(scopes, scope)| scopes.timed_scope_ended(scope))
-            && entry.is_live(clock.suspend_inclusive_now(), grants.agent_grants.now_ms()))
-        .then(start)
+        {
+            return None;
+        }
+        if !entry.is_live(clock.suspend_inclusive_now(), grants.agent_grants.now_ms()) {
+            timed.entries.remove(&self.key);
+            return None;
+        }
+        Some(start())
     }
 }
 

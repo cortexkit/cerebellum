@@ -1492,7 +1492,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         }
         #[cfg(takeover_timed_approval_reviewed)]
         if ended {
-            scope_watch::end_timed_takeover(&planes, &key);
+            scope_watch::end_timed_takeover(&planes, &key, answer.as_ref());
         }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);

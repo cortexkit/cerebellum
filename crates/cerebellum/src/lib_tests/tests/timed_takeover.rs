@@ -98,17 +98,26 @@ impl Fixture {
     }
 
     async fn answer_live(&mut self, epoch: u64) {
+        let corr = self.describe_request().await;
+        self.answer_describe(corr, "live", epoch).await;
+    }
+
+    async fn describe_request(&mut self) -> u64 {
         let question = next_frame(&mut self.rx).await;
         assert_eq!(question.header.ty, FrameType::Request);
         let body: Value = serde_json::from_slice(&question.body).unwrap();
         assert_eq!(body["op"], "scope.describe");
         assert_eq!(body["ref"], SCOPE_REF);
+        question.header.corr
+    }
+
+    async fn answer_describe(&self, corr: u64, status: &str, epoch: u64) {
         self.send(
             FrameType::Response,
             0,
             0,
-            question.header.corr,
-            json!({"op":"scope.describe", "status":"live", "scope_epoch":epoch,
+            corr,
+            json!({"op":"scope.describe", "status":status, "scope_epoch":epoch,
                 "daemon_incarnation":"test-incarnation", "owner_synced":true,
                 "owner_configured":true}),
         )
@@ -199,4 +208,25 @@ async fn bind_then_close_requires_a_new_workers_timed_takeover_approval() {
     fixture.close().await;
     fixture.answer_live(2).await;
     fixture.approve(6).await;
+}
+
+#[tokio::test]
+async fn older_watcher_retires_timed_takeover_approval_at_reported_ended_epoch() {
+    let mut fixture = Fixture::new().await;
+    let old = scope_watch::ScopeKey::from_stamp(&Fixture::stamp(1));
+    fixture.planes.routes.remove(5, 1).unwrap();
+    let watcher = tokio::spawn(watch_scope(fixture.planes.clone(), fixture.tx.clone(), old));
+    let corr = fixture.describe_request().await;
+
+    // The old watcher's request is still in flight when the next worker binds.
+    fixture.bind(6, 2).await;
+    fixture.approve(6).await;
+    assert_eq!(fixture.approvals(), 1);
+
+    fixture.answer_describe(corr, "ended", 2).await;
+    tokio::time::timeout(HANG_GUARD, watcher)
+        .await
+        .expect("watcher finished after the ended answer")
+        .unwrap();
+    assert_eq!(fixture.approvals(), 0);
 }

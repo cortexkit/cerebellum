@@ -203,6 +203,40 @@ async fn moving_the_wall_clock_before_approval_expires_it() {
 }
 
 #[tokio::test]
+async fn posting_wall_clock_refusal_requires_a_new_timed_approval() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let (grants, wall) = wall_clock_grants();
+    let clock = FakeClock::new();
+    let target = editor();
+    approve(&service, &grants, &context, &target, &clock).await;
+    let dispatch = tokio::time::timeout(
+        HANG_GUARD,
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "Example Editor".into(),
+            &context,
+            &CancelHandle::pending(),
+            &clock,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!dispatch.admission().waited);
+    let (_, approval) = dispatch.into_timed_parts();
+    let approval = approval.expect("cached timed approval");
+
+    wall.0.store(APPROVED_AT_MS - 1, Ordering::Relaxed);
+    assert_eq!(approval.begin_posting(&grants, &clock, None, || ()), None);
+
+    // Correct the wall clock before any other path can prune the approval.
+    wall.0.store(APPROVED_AT_MS, Ordering::Relaxed);
+    approve(&service, &grants, &context, &target, &clock).await;
+}
+
+#[tokio::test]
 async fn sleep_then_an_in_window_wall_clock_rollback_cannot_extend_takeover() {
     use cerebellum_core::clock::MonoInstant;
 
