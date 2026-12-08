@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/required",
+  "reason": "schema_required_undeclared"
+}

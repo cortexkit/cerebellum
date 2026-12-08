@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/properties/value/enum",
+  "reason": "schema_enum_type"
+}

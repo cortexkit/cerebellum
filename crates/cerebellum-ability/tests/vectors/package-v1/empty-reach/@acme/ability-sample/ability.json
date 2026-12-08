@@ -1,0 +1,35 @@
+{
+  "format": "ck-ability/1",
+  "name": "@acme/ability-sample",
+  "version": "1.0.0",
+  "title": "Package sample",
+  "operations": [
+    {
+      "name": "sample.read",
+      "title": "Read the sample",
+      "summary": "Returns an empty result.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": []
+  },
+  "platforms": [
+    "linux",
+    "windows"
+  ]
+}
