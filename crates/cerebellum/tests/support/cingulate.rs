@@ -21,6 +21,8 @@ pub struct ScriptedCarrier {
     state: Arc<Mutex<ScriptState>>,
     desk: Arc<cerebellum::cingulate_client::desk::ConsentDesk>,
     guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
+    #[cfg(takeover_timed_approval_reviewed)]
+    scope_epoch: u64,
 }
 
 impl Default for ScriptedCarrier {
@@ -35,6 +37,8 @@ impl Default for ScriptedCarrier {
             state,
             desk,
             guard: Arc::new(timing.enter(&clock)),
+            #[cfg(takeover_timed_approval_reviewed)]
+            scope_epoch: 1,
         }
     }
 }
@@ -55,6 +59,12 @@ struct ScriptState {
 }
 #[allow(dead_code)]
 impl ScriptedCarrier {
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub fn with_scope_epoch(mut self, epoch: u64) -> Self {
+        self.scope_epoch = epoch;
+        self
+    }
+
     /// Queue these option ids as the answers to successive permission questions.
     pub fn answering(decisions: &[&str]) -> Self {
         let carrier = Self::default();
@@ -168,6 +178,8 @@ impl ScriptedCarrier {
             state,
             desk: planes.consent.clone(),
             guard: Arc::new(timing.enter(&clock)),
+            #[cfg(takeover_timed_approval_reviewed)]
+            scope_epoch: 1,
         })
     }
 
@@ -237,10 +249,14 @@ impl QuestionCarrier for ScriptedCarrier {
         cerebellum::cingulate_client::live_call::NotLive,
     > {
         use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+        #[cfg(takeover_timed_approval_reviewed)]
+        let scope_epoch = self.scope_epoch;
+        #[cfg(not(takeover_timed_approval_reviewed))]
+        let scope_epoch = 1;
         let stamp = ScopeStamp::new(
             subc_protocol::Principal::Reserved { module_id: "prefrontal".into() },
             "computer-test",
-            1,
+            scope_epoch,
             ScopeKind::Head,
         )
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(GRANTEE.into())))

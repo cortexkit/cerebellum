@@ -834,12 +834,12 @@ async fn revoked_login_cards_cannot_reappear_after_registry_restart() {
     assert!(fixture.vault.request_params().is_empty());
 }
 
-struct TestCarrier {
+pub(crate) struct TestCarrier {
     desk: Arc<ConsentDesk>,
     guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
 }
 impl TestCarrier {
-    fn new(service: &Arc<CardService>) -> Arc<Self> {
+    pub(crate) fn new(service: &Arc<CardService>) -> Arc<Self> {
         let clock = cerebellum_core::clock::FakeClock::new();
         let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
         Arc::new(Self {
@@ -866,7 +866,7 @@ impl QuestionCarrier for TestCarrier {
     }
 }
 
-fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
+pub(crate) fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
     let (tx, drain) = watch::channel(false);
     std::mem::forget(tx);
     let mut caller = GrantCaller::new("conversation".into(), "test-project".into(), true);

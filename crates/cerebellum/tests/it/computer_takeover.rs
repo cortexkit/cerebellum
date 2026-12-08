@@ -196,6 +196,7 @@ impl PlatformDriver for PointerDriver {
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
+        assert!(request.action_is_admitted());
         let (idle_ms, seize_before_post, pause, heartbeat_missed) = {
             let mut pointer = self.pointer.lock().unwrap();
             pointer.dispatched.push(request.synthetic.clone());
@@ -1089,6 +1090,124 @@ async fn a_seize_mid_drag_stops_it_and_releases_the_button() {
     .await;
     assert_eq!(reply["outcome"], "user_seized_control", "{reply}");
     assert_eq!(rig.posts(), vec![(0, false), (2, true)]);
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+mod timed {
+    use super::*;
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+    fn consent(carrier: &ScriptedCarrier, scope_epoch: u64) -> ConsentContext {
+        let mut consent = relayed(&carrier.clone().with_scope_epoch(scope_epoch));
+        consent.caller.scope = Some(cerebellum::scope_watch::ScopeKey::from_stamp(
+            &ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "computer-test",
+                scope_epoch,
+                ScopeKind::Head,
+            ),
+        ));
+        consent
+    }
+
+    async fn fixture() -> (Rig, ScriptedCarrier) {
+        let rig = rig();
+        grant_app(&rig.management).await;
+        rig.management.computer_grants().set_takeover_timed(true);
+        (
+            rig,
+            ScriptedCarrier::answering(&["allow_once", "allow_once", "allow_once"]),
+        )
+    }
+
+    async fn move_pointer(rig: &Rig, consent: ConsentContext) -> Value {
+        serve_with(
+            rig,
+            "computer.takeover_move",
+            json!({"image_id": rig.image_id, "to": {"x": 10, "y": 20}}),
+            consent,
+            cerebellum::CancelHandle::pending(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn reuse_raises_no_second_card_and_dispatches_with_a_fresh_action_token() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        let second = serve_with(
+            &rig,
+            "computer.takeover_drag",
+            json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        ).await;
+        assert_eq!(second["outcome"], "completed", "{second}");
+        assert_eq!(carrier.questions().len(), 1);
+        assert_eq!(rig.dispatched().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_scope_can_reuse_a_timed_approval_for_the_same_agent_and_process() {
+        let (rig, carrier) = fixture().await;
+        let grants = rig.management.computer_grants();
+        for epoch in 1..=2 {
+            let reply = move_pointer(&rig, consent(&carrier, epoch)).await;
+            assert_eq!(reply["outcome"], "completed", "{reply}");
+            grants.end_conversation(&identity().conversation_key);
+            assert_eq!(carrier.questions().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tightening_asks_on_the_next_action_and_does_not_restore_old_approval() {
+        let (rig, carrier) = fixture().await;
+        let grants = rig.management.computer_grants();
+        for (index, enabled) in [true, false, true].into_iter().enumerate() {
+            grants.set_takeover_timed(enabled);
+            let reply = move_pointer(&rig, consent(&carrier, 1)).await;
+            assert_eq!(reply["outcome"], "completed", "{reply}");
+            assert_eq!(carrier.questions().len(), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_flow_cannot_use_an_existing_timed_approval() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        let mut flow = consent(&carrier, 1);
+        flow.unattended = true;
+        let refused = move_pointer(&rig, flow).await;
+        assert_eq!(refused["reason"], "takeover_not_for_flows", "{refused}");
+        assert_eq!(carrier.questions().len(), 1);
+        assert_eq!(rig.dispatched().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_still_seizes_a_drag_using_timed_approval() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        {
+            let mut pointer = rig.pointer.lock().unwrap();
+            pointer.posts.clear();
+            pointer.seize_before_post = Some(1);
+        }
+        let reply = serve_with(
+            &rig,
+            "computer.takeover_drag",
+            json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        ).await;
+        assert_eq!(reply["outcome"], "user_seized_control", "{reply}");
+        assert_eq!(rig.posts(), vec![(0, false), (2, true)]);
+        assert_eq!(carrier.questions().len(), 1);
+    }
 }
 
 /// A caller's cancel in the middle of a drag stops it at the next post and
