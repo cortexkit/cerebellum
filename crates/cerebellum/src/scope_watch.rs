@@ -368,6 +368,8 @@ struct Watched {
 struct EpochSeen {
     epoch: u64,
     conversations: BTreeSet<String>,
+    #[cfg(takeover_timed_approval_reviewed)]
+    timed_ended_through: Option<u64>,
 }
 
 /// What a stamped bind says about its session's epoch.
@@ -403,6 +405,32 @@ pub struct ScopeRevocation {
     /// How long one describe may wait. [`SCOPE_DESCRIBE_TIMEOUT`] in
     /// production; tests shorten it.
     pub describe_timeout: Duration,
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn end_timed_takeover(planes: &crate::Planes, key: &ScopeKey) {
+    planes.scopes.note_timed_scope_end(key);
+    planes
+        .management
+        .computer_grants()
+        .revoke_timed_takeover_scopes(|scope| scope == key || scope.precedes(key));
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn revoke_timed_before_bind(planes: &crate::Planes, stamp: &ScopeStamp) {
+    let current = ScopeKey::from_stamp(stamp);
+    planes
+        .management
+        .computer_grants()
+        .revoke_timed_takeover_scopes(|scope| scope.precedes(&current));
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn has_live_timed_takeover(planes: &crate::Planes, key: &ScopeKey) -> bool {
+    planes
+        .management
+        .computer_grants()
+        .has_live_timed_takeover_scope(key, planes.lease_clock.as_ref())
 }
 
 impl Default for ScopeRevocation {
@@ -445,7 +473,7 @@ impl ScopeRevocation {
             .entry((owner, stamp.scope_ref.clone()))
             .or_insert_with(|| EpochSeen {
                 epoch: stamp.scope_epoch,
-                conversations: BTreeSet::new(),
+                ..EpochSeen::default()
             });
         if stamp.scope_epoch < seen.epoch {
             return BindEpoch::Stale {
@@ -491,6 +519,26 @@ impl ScopeRevocation {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(owner, stamp.scope_ref.clone()))
             .is_some_and(|seen| seen.epoch > stamp.scope_epoch)
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn note_timed_scope_end(&self, key: &ScopeKey) {
+        let (owner, scope_ref, epoch) = key.projection();
+        let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = epochs.entry((owner, scope_ref.to_owned())).or_default();
+        seen.timed_ended_through = seen.timed_ended_through.max(Some(epoch));
+    }
+
+    /// A call that began before the bind or describe answer must not recreate
+    /// a timed approval after that answer has invalidated its worker session.
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn timed_scope_ended(&self, key: &ScopeKey) -> bool {
+        let (owner, scope_ref, epoch) = key.projection();
+        self.epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(owner, scope_ref.to_owned()))
+            .is_some_and(|seen| seen.epoch > epoch || seen.timed_ended_through >= Some(epoch))
     }
 
     /// Note that a route under `key`, carrying `conversation_key`, closed.

@@ -75,10 +75,13 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
         card["facts"][0],
         json!({
             "label": "Covers",
-            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes."
+            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. Example Editor may come to the front while the agent works."
         })
     );
-    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
+    assert_eq!(
+        card["options"][0]["label"],
+        "Allow in Example Editor for 30 minutes"
+    );
     assert!(!card
         .to_string()
         .contains(context.caller.agent_project_id.as_str()));
@@ -199,11 +202,47 @@ async fn moving_the_wall_clock_before_approval_expires_it() {
     approve(&service, &grants, &context, &target, &clock).await;
 }
 
+#[tokio::test]
+async fn sleep_then_an_in_window_wall_clock_rollback_cannot_extend_takeover() {
+    use cerebellum_core::clock::MonoInstant;
+
+    #[derive(Default)]
+    struct SuspendClock {
+        awake: FakeClock,
+        since_boot: FakeClock,
+    }
+
+    impl MonotonicClock for SuspendClock {
+        fn now(&self) -> MonoInstant {
+            self.awake.now()
+        }
+
+        fn suspend_inclusive_now(&self) -> MonoInstant {
+            self.since_boot.now()
+        }
+    }
+
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let (grants, wall) = wall_clock_grants();
+    let mut clock = SuspendClock::default();
+    let target = editor();
+    approve(&service, &grants, &context, &target, &clock).await;
+
+    // Five minutes awake and forty suspended, with no expiry read before the
+    // wall clock is set back to twenty minutes after the approval.
+    clock.awake.advance(Duration::from_secs(5 * 60));
+    clock.since_boot.advance(Duration::from_secs(45 * 60));
+    wall.0
+        .store(APPROVED_AT_MS + 20 * 60 * 1000, Ordering::Relaxed);
+    approve(&service, &grants, &context, &target, &clock).await;
+}
+
 pub(crate) fn holder_context(service: &Arc<CardService>, holder: GrantHolder) -> ConsentContext {
     holder_context_at_epoch(service, holder, 1)
 }
 
-fn holder_context_at_epoch(
+pub(crate) fn holder_context_at_epoch(
     service: &Arc<CardService>,
     holder: GrantHolder,
     epoch: u64,
@@ -274,7 +313,7 @@ async fn heads_workers_and_siblings_cannot_share_timed_takeover_approval() {
 }
 
 #[tokio::test]
-async fn worker_revival_keeps_approval_but_task_end_removes_only_its_timed_takeover() {
+async fn same_epoch_worker_reconnect_keeps_approval_but_task_end_removes_it() {
     let service = CardService::new();
     let grants = grants();
     grants.set_takeover_timed(true);
@@ -285,7 +324,7 @@ async fn worker_revival_keeps_approval_but_task_end_removes_only_its_timed_takeo
     for context in [&head_context, &worker_context] {
         approve(&service, &grants, context, &target, &clock).await;
     }
-    let revived = holder_context_at_epoch(&service, worker("worker-a"), 2);
+    let revived = holder_context(&service, worker("worker-a"));
     let dispatch = tokio::time::timeout(
         HANG_GUARD,
         grants.require_takeover_dispatch_for_process(
@@ -302,18 +341,13 @@ async fn worker_revival_keeps_approval_but_task_end_removes_only_its_timed_takeo
     .unwrap();
     assert!(dispatch.timed());
     assert!(!dispatch.admission().waited);
-    grants.revoke_timed_takeover_scope(worker_context.caller.scope.as_ref().unwrap());
-    assert_eq!(
-        grants
-            .timed_takeover_rows(None, clock.now(), |_| false)
-            .len(),
-        2
-    );
-    grants.revoke_timed_takeover_scope(revived.caller.scope.as_ref().unwrap());
+    grants
+        .revoke_timed_takeover_scopes(|scope| Some(scope) == worker_context.caller.scope.as_ref());
     let rows = grants.timed_takeover_rows(None, clock.now(), |_| false);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].holder, head("head"));
-    approve(&service, &grants, &revived, &target, &clock).await;
+    let successor = holder_context_at_epoch(&service, worker("worker-a"), 2);
+    approve(&service, &grants, &successor, &target, &clock).await;
 }
 
 #[tokio::test]

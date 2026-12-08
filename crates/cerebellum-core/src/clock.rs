@@ -56,6 +56,13 @@ pub trait MonotonicClock {
     /// Sample the clock's current instant.
     fn now(&self) -> MonoInstant;
 
+    /// Sample a clock that keeps running across system suspend. Its epoch may
+    /// differ from [`Self::now`]; use the same reading to set and check a deadline.
+    /// A fake clock with no distinct suspend state can reuse its normal reading.
+    fn suspend_inclusive_now(&self) -> MonoInstant {
+        self.now()
+    }
+
     /// Compute `now - instant`, saturating at zero if the clock has not
     /// advanced past `instant` (e.g. a fake clock driven backwards, or a
     /// platform monotonicity violation). A non-advancing or backwards clock
@@ -73,7 +80,24 @@ pub trait MonotonicClock {
 pub struct SystemClock {
     epoch: Instant,
     #[cfg(feature = "test-support")]
-    paused: std::sync::Arc<std::sync::OnceLock<std::sync::atomic::AtomicU64>>,
+    paused: std::sync::Arc<std::sync::OnceLock<PausedClock>>,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+struct PausedClock {
+    awake: MonoInstant,
+    including_suspend: MonoInstant,
+    advanced_ns: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "test-support")]
+impl PausedClock {
+    fn advance_from(&self, instant: MonoInstant) -> MonoInstant {
+        instant.saturating_add(Duration::from_nanos(
+            self.advanced_ns.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
 }
 
 impl Default for SystemClock {
@@ -95,16 +119,27 @@ impl SystemClock {
     /// Freeze this clock and its clones so a test can drive lease boundaries.
     #[cfg(feature = "test-support")]
     pub fn pause_for_test(&self) {
-        assert!(self.paused.set(self.now().as_nanos().into()).is_ok());
+        assert!(self
+            .paused
+            .set(PausedClock {
+                awake: self.now(),
+                including_suspend: self.suspend_inclusive_now(),
+                advanced_ns: Default::default(),
+            })
+            .is_ok());
     }
 
     /// Advance a paused clock without a wall-clock wait.
     #[cfg(feature = "test-support")]
     pub fn advance_for_test(&self, delta: Duration) {
-        self.paused.get().expect("clock is not paused").fetch_add(
-            MonoInstant::from_duration(delta).as_nanos(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.paused
+            .get()
+            .expect("clock is not paused")
+            .advanced_ns
+            .fetch_add(
+                MonoInstant::from_duration(delta).as_nanos(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
     }
 }
 
@@ -112,9 +147,17 @@ impl MonotonicClock for SystemClock {
     fn now(&self) -> MonoInstant {
         #[cfg(feature = "test-support")]
         if let Some(paused) = self.paused.get() {
-            return MonoInstant::from_nanos(paused.load(std::sync::atomic::Ordering::Relaxed));
+            return paused.advance_from(paused.awake);
         }
         MonoInstant(self.epoch.elapsed())
+    }
+
+    fn suspend_inclusive_now(&self) -> MonoInstant {
+        #[cfg(feature = "test-support")]
+        if let Some(paused) = self.paused.get() {
+            return paused.advance_from(paused.including_suspend);
+        }
+        MonoInstant::from_duration(subc_uptime::suspend_inclusive_now())
     }
 }
 

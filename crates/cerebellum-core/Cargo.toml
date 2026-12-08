@@ -20,6 +20,7 @@ path = "src/lib.rs"
 
 [dependencies]
 subc-protocol = { workspace = true }
+subc-uptime = "=0.1.1"
 subc-jsonc = { workspace = true }
 cortexkit-store-types = { workspace = true }
 serde = { workspace = true }

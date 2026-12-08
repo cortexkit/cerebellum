@@ -181,7 +181,7 @@ fn revoke(
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
-        if grants.revoke_timed_takeover(id, planes.lease_clock.now()) {
+        if grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now()) {
             return Ok((true, false));
         }
         let holder = store
@@ -205,9 +205,11 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
     let management = &planes.management;
     management
         .computer_grants()
-        .timed_takeover_rows(agent, planes.lease_clock.now(), |target| {
-            timed_target_ended(management, target)
-        })
+        .timed_takeover_rows(
+            agent,
+            planes.lease_clock.suspend_inclusive_now(),
+            |target| timed_target_ended(management, target),
+        )
         .into_iter()
         .map(|row| {
             let app = management.application_name(&row.target);

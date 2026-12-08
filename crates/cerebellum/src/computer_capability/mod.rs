@@ -531,6 +531,8 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             management: self.management,
             consent: ConsentContext {
                 caller: self.consent.caller.clone(),
+                #[cfg(takeover_timed_approval_reviewed)]
+                timed_worker_scopes: self.consent.timed_worker_scopes.clone(),
                 unattended: self.consent.unattended,
                 agent_run: self.consent.agent_run,
                 carrier: self.consent.carrier.clone(),
@@ -1044,7 +1046,7 @@ where
     /// withholding mode a violation is returned separately, so the wire can say
     /// that the operation may have happened without misreporting it as an action
     /// failure.
-    pub async fn serve<C: MonotonicClock>(
+    pub async fn serve<C: MonotonicClock + Clone + Send + 'static>(
         &self,
         capability: Servable,
         arguments: &Value,

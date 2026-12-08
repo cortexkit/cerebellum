@@ -424,6 +424,7 @@ dependencies = [
  "sha2",
  "subc-jsonc",
  "subc-protocol",
+ "subc-uptime",
 ]
 
 [[package]]

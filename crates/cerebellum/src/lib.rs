@@ -1468,12 +1468,9 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
 /// loop, and is the only watcher of its scope (see
 /// [`scope_watch::ScopeRevocation::note_closed`]).
 ///
-/// Only a definitive end ends anything (see [`scope_watch::classify`]). While
-/// the answer is unresolved everything stays, and the scope is asked about
-/// again when another route under it closes, or once per
-/// [`scope_watch::SCOPE_RECHECK_INTERVAL`], but only while a
-/// live process approval needs revocation, or while no route is bound and a
-/// browser or pending consent or held call still belongs to the scope.
+/// A definitive end revokes the scope (see [`scope_watch::classify`]). While
+/// unresolved, the watcher rechecks if an approval still needs revocation or
+/// no route is bound and a browser, consent or held call belongs to the scope.
 async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_watch::ScopeKey) {
     let mut drain = planes.drain_signal.subscribe();
     let closed_again = planes.scopes.closed_again(&key);
@@ -1492,6 +1489,10 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
                 .management
                 .computer_grants()
                 .revoke_process_scopes(|scope| scope == &key);
+        }
+        #[cfg(takeover_timed_approval_reviewed)]
+        if ended {
+            scope_watch::end_timed_takeover(&planes, &key);
         }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
@@ -1512,14 +1513,8 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             let newer_live_epoch = answer
                 .as_ref()
                 .is_some_and(|answer| answer.status == subc_protocol::scope::ScopeStatus::Live);
-            // A live higher epoch is the same agent session even when its
-            // replacement tools route has not reached this module yet.
+            // A higher live epoch may already own the shared bridge alias.
             if !newer_live_epoch && !planes.scopes.is_superseded(&stamp) {
-                #[cfg(takeover_timed_approval_reviewed)]
-                planes
-                    .management
-                    .computer_grants()
-                    .revoke_timed_takeover_scope(&key);
                 if let Some(route) = planes.user_browser.target().end_session(&key) {
                     planes.user_browser.goodbye(route);
                 }
@@ -1547,13 +1542,16 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .contains(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
         #[cfg(any(windows, test))]
-        let process_approved = planes
+        let approval_needs_cleanup = planes
             .management
             .computer_grants()
             .has_live_process_approvals(&key);
         #[cfg(not(any(windows, test)))]
-        let process_approved = false;
-        if !process_approved
+        let approval_needs_cleanup = false;
+        #[cfg(takeover_timed_approval_reviewed)]
+        let approval_needs_cleanup =
+            approval_needs_cleanup || scope_watch::has_live_timed_takeover(&planes, &key);
+        if !approval_needs_cleanup
             && ((!browser_open
                 && !consent_waiting
                 && !held_waiting
@@ -1714,6 +1712,8 @@ async fn scope_epoch_admits_bind(
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
+            #[cfg(takeover_timed_approval_reviewed)]
+            scope_watch::revoke_timed_before_bind(planes, &stamp);
             #[cfg(any(windows, test))]
             {
                 let current = scope_watch::ScopeKey::from_stamp(&stamp);
@@ -1986,6 +1986,10 @@ fn consent_context(
     context.unattended = facts.flow_id.is_some();
     context.agent_run = codemode::legacy_run(facts);
     context.approvals = planes.approval_settings();
+    #[cfg(takeover_timed_approval_reviewed)]
+    {
+        context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
+    }
     if context.unattended {
         context.caller.conversation_key.clear();
     }
