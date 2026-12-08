@@ -408,12 +408,24 @@ pub struct ScopeRevocation {
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
-pub(crate) fn end_timed_takeover(planes: &crate::Planes, key: &ScopeKey) {
-    planes.scopes.note_timed_scope_end(key);
+pub(crate) fn end_timed_takeover(
+    planes: &crate::Planes,
+    key: &ScopeKey,
+    answer: Option<&DescribeAnswer>,
+) {
+    // An Ended answer also retires the reported epoch, unlike a Live answer.
+    let ended = ScopeKey {
+        scope_epoch: answer
+            .filter(|answer| answer.status == ScopeStatus::Ended)
+            .and_then(|answer| answer.scope_epoch)
+            .unwrap_or(key.scope_epoch),
+        ..key.clone()
+    };
+    planes.scopes.note_timed_scope_end(&ended);
     planes
         .management
         .computer_grants()
-        .revoke_timed_takeover_scopes(|scope| scope == key || scope.precedes(key));
+        .revoke_timed_takeover_scopes(|scope| scope == &ended || scope.precedes(&ended));
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
