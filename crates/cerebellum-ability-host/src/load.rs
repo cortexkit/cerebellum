@@ -1,6 +1,7 @@
 use std::fmt;
 use wasmi::{
-    errors::LimiterError, Config, Engine, ExternType, Linker, ResourceLimiter, Store, ValType,
+    errors::LimiterError, CompilationMode, Config, Engine, ExternType, Linker, ResourceLimiter,
+    Store, ValType,
 };
 
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -10,7 +11,9 @@ const ABI_PARAMS: [ValType; 4] = [ValType::I32; 4];
 /// A compiled ability whose imports, exports and initial state passed sandbox checks.
 #[derive(Debug)]
 pub struct Module {
-    wasm: wasmi::Module,
+    pub(crate) wasm: wasmi::Module,
+    #[cfg(test)]
+    pub(crate) fuel: (u64, u64),
 }
 
 /// The module did not satisfy the sandbox's load rules.
@@ -37,9 +40,21 @@ impl Module {
         reject_start_section(bytes).ok_or(LoadError)?;
         let engine = Engine::new(&sandbox_config());
         let wasm = wasmi::Module::new(&engine, bytes).map_err(|_| LoadError)?;
-        let module = Self { wasm };
+        let module = Self {
+            wasm,
+            #[cfg(test)]
+            fuel: (crate::ABILITY_FUEL, crate::ABILITY_FUEL_SLICE),
+        };
         module.check_abi()?;
         module.check_initial_state()?;
+        Ok(module)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_with_fuel(bytes: &[u8], total: u64, slice: u64) -> Result<Self, LoadError> {
+        assert!(total > 0 && slice > 0);
+        let mut module = Self::load(bytes)?;
+        module.fuel = (total, slice);
         Ok(module)
     }
 
@@ -101,6 +116,9 @@ fn sandbox_config() -> Config {
     // The pinned Wasmi version enables several proposals by default. Memory64
     // and SIMD are disabled in Cargo, and the settings below constrain validation.
     config
+        // Eager translation keeps the first and later invocations on the same fuel budget.
+        .compilation_mode(CompilationMode::Eager)
+        .consume_fuel(true)
         .floats(true)
         .wasm_mutable_global(true)
         .wasm_sign_extension(true)
@@ -148,7 +166,7 @@ fn read_section_len(bytes: &mut &[u8]) -> Option<usize> {
     None
 }
 
-struct SandboxLimits;
+pub(crate) struct SandboxLimits;
 
 impl ResourceLimiter for SandboxLimits {
     fn memory_growing(
@@ -157,6 +175,8 @@ impl ResourceLimiter for SandboxLimits {
         desired: usize,
         _: Option<usize>,
     ) -> Result<bool, LimiterError> {
+        // Wasmi rejects impossible wasm32 sizes before consulting the limiter.
+        // Requests that reach it and exceed the host cap must trap, not return -1.
         if desired > MAX_MEMORY_BYTES {
             return Err(LimiterError::ResourceLimiterDeniedAllocation);
         }
