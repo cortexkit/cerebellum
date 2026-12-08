@@ -2697,6 +2697,12 @@ fn question_body_for_scope(
             TAKEOVER_QUESTION_DEADLINE,
         ),
     };
+    let scope = grant_scope(need, identity);
+    #[cfg(takeover_timed_approval_reviewed)]
+    let (title, prompt, target, scope) = match timed_takeover {
+        Some(question) => question.card_fields(),
+        None => (title, prompt, target, scope),
+    };
     let grants = cards::render_options(
         need,
         offered,
@@ -2744,7 +2750,7 @@ fn question_body_for_scope(
         // Both kinds hold the call that needs the grant open while the person
         // decides (up to CONSENT_PARK_LIMIT), so the agent is blocked on it.
         urgency: Urgency::High,
-        scope: grant_scope(need, identity),
+        scope,
     }
     .render()
 }
@@ -2833,6 +2839,19 @@ mod consent_card_tests {
         assert_eq!(body["params"]["expires_in_ms"], 300_000);
         assert_eq!(body["params"]["urgency"], "high");
         assert_eq!(body["params"]["scope"], json!({"takeover": "machine"}));
+        assert_eq!(
+            body.to_string(),
+            concat!(
+                r#"{"params":{"default":"deny","expires_in_ms":300000,"facts":["#,
+                r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
+                r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
+                r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
+                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Let the agent control your mouse and keyboard?","scope":{"takeover":"machine"},"#,
+                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
+            ),
+        );
     }
 }
 

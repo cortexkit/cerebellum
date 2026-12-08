@@ -1,7 +1,9 @@
 use super::*;
+use crate::browser_standing_grants::WallClock;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::{FakeClock, MonotonicClock};
 use cerebellum_core::consent::TakeoverAction;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn editor() -> ProcessGrant {
     ProcessGrant {
@@ -19,29 +21,31 @@ pub(crate) async fn approve(
     clock: &impl MonotonicClock,
 ) -> Value {
     let cancel = CancelHandle::pending();
-    let answer = async {
-        let card = service.card(1, 1).await;
-        assert!(service.answer(
-            card.header.corr,
-            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
-        ));
-        serde_json::from_slice::<Value>(&card.body).unwrap()["params"].clone()
-    };
-    let (result, params) = tokio::join!(
-        grants.require_takeover_dispatch_for_process(
-            TakeoverAction::Move,
-            target,
-            "Example Editor".into(),
-            context,
-            &cancel,
-            clock,
-        ),
-        answer,
+    let admission = grants.require_takeover_dispatch_for_process(
+        TakeoverAction::Move,
+        target,
+        "Example Editor".into(),
+        context,
+        &cancel,
+        clock,
     );
-    let dispatch = result.unwrap();
+    tokio::pin!(admission);
+    let card = tokio::select! {
+        result = &mut admission => panic!("expected a timed card, got {:?}", result.err()),
+        card = service.card(1, 1) => card,
+    };
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+    ));
+    let dispatch = tokio::time::timeout(HANG_GUARD, admission)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(dispatch.admission().waited);
+    assert!(dispatch.timed());
     assert!(dispatch.into_token().admits(TakeoverAction::Move));
-    params
+    serde_json::from_slice::<Value>(&card.body).unwrap()["params"].clone()
 }
 
 #[tokio::test]
@@ -51,6 +55,22 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
     let grants = grants();
     grants.set_takeover_timed(true);
     let card = approve(&service, &grants, &context, &editor(), &FakeClock::new()).await;
+    assert_eq!(
+        card["title"],
+        "Allow mouse control in Example Editor for 30 minutes"
+    );
+    assert_eq!(
+        card["prompt"],
+        "Let the agent use your mouse in Example Editor for 30 minutes?"
+    );
+    assert_eq!(
+        card["target"],
+        json!({"kind": "app", "label": "Example Editor"})
+    );
+    assert_eq!(
+        card["scope"],
+        json!({"app": "com.example.Editor", "takeover": "mouse", "duration_ms": 1_800_000})
+    );
     assert_eq!(
         card["facts"][0],
         json!({
@@ -124,6 +144,251 @@ async fn expiry_is_thirty_minutes_from_approval_and_use_does_not_extend_it() {
     assert!(dispatch.into_token().admits(TakeoverAction::Drag));
     clock.advance(Duration::from_secs(1));
     approve(&service, &grants, &context, &target, &clock).await;
+}
+
+const APPROVED_AT_MS: u64 = 10_000_000;
+
+struct TestWallClock(AtomicU64);
+
+impl WallClock for TestWallClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn wall_clock_grants() -> (Arc<ComputerGrants>, Arc<TestWallClock>) {
+    let wall = Arc::new(TestWallClock(AtomicU64::new(APPROVED_AT_MS)));
+    let store = crate::agent_grants::AgentGrants::in_memory(Some("fixture".into()))
+        .with_clock(wall.clone());
+    let grants = Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store)));
+    grants.set_takeover_timed(true);
+    (grants, wall)
+}
+
+#[tokio::test]
+async fn wall_deadline_expires_takeover_even_if_the_lease_clock_pauses() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let (grants, wall) = wall_clock_grants();
+    let clock = FakeClock::new();
+    let target = editor();
+    approve(&service, &grants, &context, &target, &clock).await;
+    let deadline = APPROVED_AT_MS + 1_800_000;
+    wall.0.store(deadline - 1, Ordering::Relaxed);
+    let rows = grants.timed_takeover_rows(None, clock.now(), |_| false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].granted_at_ms, APPROVED_AT_MS);
+    assert_eq!(rows[0].expires_at_ms, deadline);
+    wall.0.store(deadline, Ordering::Relaxed);
+    approve(&service, &grants, &context, &target, &clock).await;
+    wall.0.store(deadline + 1_800_001, Ordering::Relaxed);
+    assert!(grants
+        .timed_takeover_rows(None, clock.now(), |_| false)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn moving_the_wall_clock_before_approval_expires_it() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let (grants, wall) = wall_clock_grants();
+    let clock = FakeClock::new();
+    let target = editor();
+    approve(&service, &grants, &context, &target, &clock).await;
+    wall.0.store(APPROVED_AT_MS - 1, Ordering::Relaxed);
+    approve(&service, &grants, &context, &target, &clock).await;
+}
+
+pub(crate) fn holder_context(service: &Arc<CardService>, holder: GrantHolder) -> ConsentContext {
+    holder_context_at_epoch(service, holder, 1)
+}
+
+fn holder_context_at_epoch(
+    service: &Arc<CardService>,
+    holder: GrantHolder,
+    epoch: u64,
+) -> ConsentContext {
+    let agent = holder.agent_id();
+    let mut stamp = stamp(agent);
+    stamp.scope_epoch = epoch;
+    if let GrantHolder::Worker { scope_ref, .. } = &holder {
+        stamp.kind = ScopeKind::Worker;
+        stamp.scope_ref = scope_ref.clone();
+    }
+    let mut context = context(TestCarrier::with_scope(service, stamp.clone()));
+    context.caller.agent_project_id = agent.into();
+    context.caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&stamp));
+    context.caller.holder = Some(holder);
+    context
+}
+
+fn head(agent_id: &str) -> GrantHolder {
+    GrantHolder::Head {
+        agent_id: agent_id.into(),
+    }
+}
+
+fn worker(scope_ref: &str) -> GrantHolder {
+    GrantHolder::Worker {
+        agent_id: "head".into(),
+        scope_ref: scope_ref.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_different_agent_requires_its_own_timed_takeover_approval() {
+    let service = CardService::new();
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let target = editor();
+    let clock = FakeClock::new();
+    for holder in [head("head"), head("another-head")] {
+        let context = holder_context(&service, holder);
+        approve(&service, &grants, &context, &target, &clock).await;
+    }
+}
+
+#[tokio::test]
+async fn heads_workers_and_siblings_cannot_share_timed_takeover_approval() {
+    for (first, second) in [
+        (head("head"), worker("worker-a")),
+        (worker("worker-a"), head("head")),
+        (worker("worker-a"), worker("worker-b")),
+    ] {
+        let service = CardService::new();
+        let grants = grants();
+        grants.set_takeover_timed(true);
+        let target = editor();
+        let clock = FakeClock::new();
+        for holder in [first, second] {
+            let context = holder_context(&service, holder);
+            approve(&service, &grants, &context, &target, &clock).await;
+        }
+        assert_eq!(
+            grants
+                .timed_takeover_rows(None, clock.now(), |_| false)
+                .len(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_revival_keeps_approval_but_task_end_removes_only_its_timed_takeover() {
+    let service = CardService::new();
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let target = editor();
+    let clock = FakeClock::new();
+    let head_context = holder_context(&service, head("head"));
+    let worker_context = holder_context(&service, worker("worker-a"));
+    for context in [&head_context, &worker_context] {
+        approve(&service, &grants, context, &target, &clock).await;
+    }
+    let revived = holder_context_at_epoch(&service, worker("worker-a"), 2);
+    let dispatch = tokio::time::timeout(
+        HANG_GUARD,
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "Editor".into(),
+            &revived,
+            &CancelHandle::pending(),
+            &clock,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(dispatch.timed());
+    assert!(!dispatch.admission().waited);
+    grants.revoke_timed_takeover_scope(worker_context.caller.scope.as_ref().unwrap());
+    assert_eq!(
+        grants
+            .timed_takeover_rows(None, clock.now(), |_| false)
+            .len(),
+        2
+    );
+    grants.revoke_timed_takeover_scope(revived.caller.scope.as_ref().unwrap());
+    let rows = grants.timed_takeover_rows(None, clock.now(), |_| false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].holder, head("head"));
+    approve(&service, &grants, &revived, &target, &clock).await;
+}
+
+#[tokio::test]
+async fn turning_on_device_checks_requires_a_new_timed_approval() {
+    let service = CardService::new();
+    service.enable_card_picks();
+    let mut context = context(TestCarrier::new(&service));
+    context.approvals.device_check = false;
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let target = editor();
+    let clock = FakeClock::new();
+    approve(&service, &grants, &context, &target, &clock).await;
+    context.approvals.device_check = true;
+    let card = approve(&service, &grants, &context, &target, &clock).await;
+    assert_eq!(card["require_presence"], true);
+}
+
+#[tokio::test]
+async fn whole_computer_permission_keeps_its_own_enforcement_without_seeding_timed_takeover() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let clock = FakeClock::new();
+    let target = editor();
+    approve(&service, &grants, &context, &target, &clock).await;
+    let whole_card = AnsweredQuestion {
+        process_code: None,
+        holder: context.caller.holder.clone(),
+        card_ref: "whole-computer-card".into(),
+        subject: Subject::Takeover {
+            conversation_key: context.caller.conversation_key.clone(),
+        },
+        offered: vec![COMPUTER_30M],
+        identity: None,
+    };
+    assert!(matches!(
+        grants.apply_answer(
+            &whole_card,
+            &CardEnding::Granted {
+                choice_id: COMPUTER_30M.into()
+            }
+        ),
+        Settlement::Allowed { .. }
+    ));
+    let other = ProcessGrant {
+        pid: target.pid + 1,
+        bundle_identity: "com.example.Other".into(),
+        ..target.clone()
+    };
+    for process in [&target, &other] {
+        let dispatch = tokio::time::timeout(
+            HANG_GUARD,
+            grants.require_takeover_dispatch_for_process(
+                TakeoverAction::Move,
+                process,
+                "Editor".into(),
+                &context,
+                &CancelHandle::pending(),
+                &clock,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            dispatch.admission().row.is_some(),
+            "a held whole-computer permission must be enforced"
+        );
+        assert!(!dispatch.timed());
+    }
+    let rows = grants.timed_takeover_rows(None, clock.now(), |_| false);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target, target);
 }
 
 #[tokio::test]

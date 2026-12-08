@@ -28,6 +28,10 @@ fn retained_browser_inventory_and_revokes_preserve_holder_target_and_wire_shape(
             BrowserTarget::AgentProfile,
         ),
     ] {
+        // One reading of the clock per row: a worker grant may last at most
+        // thirty minutes from its grant time, so reading the clock again for
+        // the expiry can cross a millisecond and make the fixture invalid.
+        let now = store.now_ms();
         store
             .upsert(
                 AgentGrant {
@@ -36,15 +40,15 @@ fn retained_browser_inventory_and_revokes_preserve_holder_target_and_wire_shape(
                     subject: GrantSubject::Domain("example.com".into()),
                     browser_target: Some(target),
                     machine_uuid: "machine-test".into(),
-                    granted_at_ms: store.now_ms(),
-                    expires_at_ms: Some(store.now_ms() + 1_800_000),
+                    granted_at_ms: now,
+                    expires_at_ms: Some(now + 1_800_000),
                     card_ref: Some("card".into()),
                     max_level: 3,
                     hazards: vec![],
                     team_id: None,
                     designated_requirement: None,
                 },
-                store.now_ms(),
+                now,
             )
             .unwrap();
     }

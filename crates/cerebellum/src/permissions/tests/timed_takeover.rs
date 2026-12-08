@@ -14,7 +14,8 @@ fn linux_inventory_distinguishes_exit_evidence_from_an_unreadable_generation() {
     assert!(!linux_target_generation_changed("unknown", same_boot, 42));
 }
 use crate::computer_grants::tests::{
-    cards::timed_takeover::approve, context, CardService, TestCarrier,
+    cards::timed_takeover::{approve, holder_context},
+    context, CardService, TestCarrier,
 };
 
 #[tokio::test]
@@ -61,6 +62,35 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
         planes.lease_clock.as_ref(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
+    let (planes, _, _, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = holder_context(&service, worker("scope:worker-a"));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    approve(
+        &service,
+        grants,
+        &consent,
+        &target,
+        planes.lease_clock.as_ref(),
+    )
+    .await;
+
+    let (_, inventory) = call(&planes, aggregator(), LIST, json!({"agent_id":"agent-alf"})).await;
+    assert_eq!(
+        inventory["grants"][0]["holder"],
+        json!({
+            "kind":"worker", "agent_id":"agent-alf", "scope_ref":"scope:worker-a"
+        })
+    );
 }
 
 #[tokio::test]

@@ -212,8 +212,8 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
         .map(|row| {
             let app = management.application_name(&row.target);
             json!({
-                "id": row.id, "agent_id": row.agent,
-                "holder": {"kind":"agent", "agent_id": row.agent},
+                "id": row.id, "agent_id": row.holder.agent_id(),
+                "holder": describe_holder(&row.holder),
                 "module":"cerebellum", "subject_label": format!("Takeover in {app}"),
                 "scope": "app", "scope_label": format!("using your mouse in {app}"),
                 "granted_at_ms": row.granted_at_ms, "expires_at_ms": row.expires_at_ms,
@@ -285,14 +285,18 @@ fn linux_target_generation_changed(evidence: &str, boot_id: [u8; 16], start_tick
     matches!((boot, ticks), (Some(boot), Some(ticks)) if boot != u128::from_be_bytes(boot_id) || ticks != start_ticks)
 }
 
-fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value {
-    let holder = match &row.holder {
+fn describe_holder(holder: &GrantHolder) -> Value {
+    match holder {
         GrantHolder::Head { agent_id } => json!({"kind":"agent","agent_id":agent_id}),
         GrantHolder::Worker {
             agent_id,
             scope_ref,
         } => json!({"kind":"worker","agent_id":agent_id,"scope_ref":scope_ref}),
-    };
+    }
+}
+
+fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value {
+    let holder = describe_holder(&row.holder);
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
     } else {
