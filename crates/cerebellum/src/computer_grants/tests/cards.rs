@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
 
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 pub(crate) mod timed_takeover;
 
 fn grants() -> Arc<ComputerGrants> {

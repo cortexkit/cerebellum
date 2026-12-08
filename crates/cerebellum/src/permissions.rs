@@ -129,13 +129,13 @@ pub(crate) async fn handle(
     let store = planes.management.agent_grants();
     let result = if method == LIST {
         store.live_rows(value, store.now_ms()).map(|rows| {
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             let timed = timed_takeover_rows(planes, value);
             let mut grants: Vec<_> = rows
                 .iter()
                 .map(|row| describe(row, &planes.management))
                 .collect();
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             grants.extend(timed);
             grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
             json!({"grants":grants})
@@ -177,7 +177,7 @@ fn revoke(
 ) -> Result<(bool, bool), crate::agent_grants::AgentGrantStoreError> {
     let store = planes.management.agent_grants();
     let now = store.now_ms();
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
@@ -195,11 +195,11 @@ fn revoke(
         }
         Ok(result)
     }
-    #[cfg(not(takeover_session_approval_reviewed))]
+    #[cfg(not(takeover_timed_approval_reviewed))]
     store.revoke_with_stopping(id, now)
 }
 
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
     use cerebellum_core::clock::MonotonicClock;
     let management = &planes.management;
@@ -223,7 +223,7 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 fn timed_target_ended(
     management: &management::ManagementPlane,
     target: &cerebellum_computer::platform::ProcessGrant,
@@ -273,7 +273,7 @@ fn timed_target_ended(
     false
 }
 
-#[cfg(all(target_os = "linux", takeover_session_approval_reviewed))]
+#[cfg(all(target_os = "linux", takeover_timed_approval_reviewed))]
 fn linux_target_generation_changed(evidence: &str, boot_id: [u8; 16], start_ticks: u64) -> bool {
     let evidence = cerebellum_computer::platform::linux::kernel_generation(evidence);
     let mut fields = evidence.split(':');

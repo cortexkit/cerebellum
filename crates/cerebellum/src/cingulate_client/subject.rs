@@ -61,7 +61,7 @@ pub fn takeover(conversation_key: &str) -> String {
 }
 
 /// A timed takeover card uses the id of its in-memory approval entry.
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 pub(crate) fn timed_takeover(id: &str) -> String {
     encode(json!(["timed_takeover", id]))
 }

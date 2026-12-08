@@ -48,7 +48,7 @@ impl ComputerGrants {
 pub(super) fn render_options(
     need: &GrantNeed,
     offered: &[&str],
-    #[cfg(takeover_session_approval_reviewed)] timed_takeover: bool,
+    #[cfg(takeover_timed_approval_reviewed)] timed_takeover: bool,
 ) -> Vec<ConsentOption> {
     let app = match need {
         GrantNeed::App { display_name, .. } => display_name.as_str(),
@@ -65,7 +65,7 @@ pub(super) fn render_options(
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),
-                #[cfg(takeover_session_approval_reviewed)]
+                #[cfg(takeover_timed_approval_reviewed)]
                 ALLOW_ONCE if timed_takeover => ConsentOption::grant(*id, "Allow for 30 minutes"),
                 ALLOW_ONCE => ConsentOption::grant(
                     *id,
@@ -103,7 +103,7 @@ pub(super) fn subject(
             Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity)
         }
         Subject::Takeover { .. } => Ok(GrantSubject::WholeComputer),
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         Subject::TimedTakeover { .. } => Ok(GrantSubject::WholeComputer),
         Subject::Login { .. } => Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity),
     }

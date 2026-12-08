@@ -42,9 +42,10 @@ impl Question {
     }
 
     pub(super) fn disclosure(&self) -> String {
+        // Cingulate displays the requester separately from these card facts.
         format!(
-            "This covers {}'s use of your mouse in {} for the next 30 minutes.",
-            self.key.agent, self.app,
+            "This covers the use of your mouse in {} for the next 30 minutes.",
+            self.app,
         )
     }
 }

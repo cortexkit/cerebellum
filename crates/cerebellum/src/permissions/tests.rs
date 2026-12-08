@@ -17,7 +17,7 @@ mod durable;
 mod labels;
 mod retained;
 mod routes;
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 
 const MACHINE: &str = "fixture-machine";
@@ -56,7 +56,7 @@ impl management::TargetResolver for Apps {
         )
     }
 
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         (pid == 42).then(|| ProcessGrant {
             pid,

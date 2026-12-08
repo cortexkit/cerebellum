@@ -645,7 +645,7 @@ enum Subject {
     Takeover {
         conversation_key: String,
     },
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     TimedTakeover {
         id: String,
         scope: crate::cingulate_client::live_call::SessionKey,
@@ -691,7 +691,7 @@ impl Subject {
                 ..
             } => subject::app_control(conversation_key, &process.card_target()),
             Self::Takeover { conversation_key } => subject::takeover(conversation_key),
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             Self::TimedTakeover { id, .. } => subject::timed_takeover(id),
             Self::Login {
                 conversation_key,
@@ -725,7 +725,7 @@ impl Subject {
             Self::AppProcess {
                 conversation_key, ..
             } => conversation_key,
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             Self::TimedTakeover {
                 conversation_key, ..
             } => conversation_key,
@@ -892,7 +892,7 @@ impl GrantAdmission {
 pub struct TakeoverDispatch {
     admission: GrantAdmission,
     token: OnceDispatchToken,
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     timed: bool,
 }
 
@@ -908,7 +908,7 @@ impl TakeoverDispatch {
         self.token
     }
 
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) fn timed(&self) -> bool {
         self.timed
     }
@@ -1147,7 +1147,7 @@ struct RememberedLoginAnswer {
 
 #[derive(Default)]
 struct GrantState {
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     timed_takeover: timed_takeover::Approvals,
     conversation_app_denies: HashSet<(String, String)>,
     #[cfg(any(windows, test))]
@@ -1193,7 +1193,7 @@ enum Standing {
 
 /// Every computer grant this module holds, and the questions it is waiting on.
 #[cfg_attr(
-    not(takeover_session_approval_reviewed),
+    not(takeover_timed_approval_reviewed),
     doc = r#"
 Without the takeover review key, the timed approval module does not
 compile into the build. Its settings entry point is not available:
@@ -1510,7 +1510,7 @@ impl ComputerGrants {
             need,
             context,
             cancel,
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             None,
         )
         .await
@@ -1521,9 +1521,7 @@ impl ComputerGrants {
         need: &GrantNeed,
         context: &ConsentContext,
         cancel: &CancelHandle,
-        #[cfg(takeover_session_approval_reviewed)] timed_takeover: Option<
-            &timed_takeover::Question,
-        >,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<GrantAdmission, ConsentRefusal> {
         if context.agent_run && matches!(need, GrantNeed::Takeover) {
             return Err(ConsentRefusal::Unavailable {
@@ -1648,7 +1646,7 @@ impl ComputerGrants {
                 identity,
                 signature_changed,
                 context.approvals.device_check,
-                #[cfg(takeover_session_approval_reviewed)]
+                #[cfg(takeover_timed_approval_reviewed)]
                 timed_takeover,
             )
             .await?;
@@ -1817,7 +1815,7 @@ impl ComputerGrants {
             action,
             context,
             cancel,
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             None,
         )
         .await
@@ -1828,21 +1826,19 @@ impl ComputerGrants {
         action: cerebellum_core::consent::TakeoverAction,
         context: &ConsentContext,
         cancel: &CancelHandle,
-        #[cfg(takeover_session_approval_reviewed)] timed_takeover: Option<
-            &timed_takeover::Question,
-        >,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<TakeoverDispatch, ConsentRefusal> {
         let admission = self
             .require_inner(
                 &GrantNeed::Takeover,
                 context,
                 cancel,
-                #[cfg(takeover_session_approval_reviewed)]
+                #[cfg(takeover_timed_approval_reviewed)]
                 timed_takeover,
             )
             .await?;
         Ok(TakeoverDispatch {
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             timed: timed_takeover.is_some() && admission.waited && admission.row.is_none(),
             admission,
             token: OnceDispatchToken::admitted_by_takeover_grant(action),
@@ -2137,13 +2133,11 @@ impl ComputerGrants {
         identity: Option<AppIdentity>,
         signature_changed: bool,
         device_check: bool,
-        #[cfg(takeover_session_approval_reviewed)] timed_takeover: Option<
-            &timed_takeover::Question,
-        >,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
         let _creation = self.creation.lock().await;
         let subject = Subject::of(caller, need);
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         let subject = timed_takeover.map_or(subject, |question| question.subject());
         #[cfg(any(windows, test))]
         let (subject, process_code) =
@@ -2198,7 +2192,7 @@ impl ComputerGrants {
             &offered,
             signature_changed,
             identity.as_ref(),
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             timed_takeover,
         );
         crate::permission_cards::require_grant_choice(&body, caller.holder.as_ref()).map_err(
@@ -2238,7 +2232,7 @@ impl ComputerGrants {
         let reusable = process_code.is_none();
         #[cfg(not(any(windows, test)))]
         let reusable = true;
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         let reusable = reusable && timed_takeover.is_none();
         let ask_id = if let Some(card) = reusable
             .then(|| desk.open_card_for(live.session(), &key))
@@ -2500,7 +2494,7 @@ impl ComputerGrants {
             Subject::Takeover { conversation_key } => {
                 state.takeover_denies.insert(conversation_key.clone());
             }
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             Subject::TimedTakeover {
                 conversation_key, ..
             } => {
@@ -2670,7 +2664,7 @@ pub(crate) fn question_body(
         offered,
         signature_changed,
         identity,
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         None,
     )
 }
@@ -2680,7 +2674,7 @@ fn question_body_for_scope(
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
-    #[cfg(takeover_session_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
+    #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
     let (title, prompt, target, deadline) = match need {
@@ -2706,7 +2700,7 @@ fn question_body_for_scope(
     let grants = cards::render_options(
         need,
         offered,
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         timed_takeover.is_some(),
     );
     let mut facts = if signature_changed {
@@ -2719,9 +2713,9 @@ fn question_body_for_scope(
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
-            #[cfg(not(takeover_session_approval_reviewed))]
+            #[cfg(not(takeover_timed_approval_reviewed))]
             let disclosure = None::<String>;
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             let disclosure = timed_takeover.map(timed_takeover::Question::disclosure);
             facts.push(Fact::new("Covers", disclosure.unwrap_or_else(||
                 "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.".into()
@@ -3022,7 +3016,7 @@ mod agent_enforcement;
 mod cards;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 
 /// While a newly raised card is being added to the in-memory pending map,

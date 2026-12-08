@@ -378,7 +378,7 @@ pub(super) async fn offer_control(
 }
 
 fn apply_live(planes: &Planes, settings: LiveSettings) {
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     planes
         .management
         .computer_grants()

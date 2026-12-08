@@ -14,23 +14,23 @@ mod build_provenance;
 
 fn main() {
     bind_windows_agent_browser_review();
-    bind_takeover_session_approval_review();
+    bind_takeover_timed_approval_review();
 
     build_provenance::bind();
 }
 
-fn bind_takeover_session_approval_review() {
-    const KEY: &str = "CEREBELLUM_TAKEOVER_SESSION_APPROVAL_REVIEW_REVISION";
+fn bind_takeover_timed_approval_review() {
+    const KEY: &str = "CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION";
     println!("cargo:rerun-if-env-changed={KEY}");
-    println!("cargo:rustc-check-cfg=cfg(takeover_session_approval_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(takeover_timed_approval_reviewed)");
     let revision = std::env::var(KEY).unwrap_or_default();
     if !revision.trim().is_empty() {
         assert!(
-            revision != "takeover-session-approval-ci"
+            revision != "takeover-timed-approval-ci"
                 || std::env::var("PROFILE").as_deref() != Ok("release"),
-            "{KEY}=takeover-session-approval-ci is for CI tests only and must not be used in a release build"
+            "{KEY}=takeover-timed-approval-ci is for CI tests only and must not be used in a release build"
         );
-        println!("cargo:rustc-cfg=takeover_session_approval_reviewed");
+        println!("cargo:rustc-cfg=takeover_timed_approval_reviewed");
     }
 }
 

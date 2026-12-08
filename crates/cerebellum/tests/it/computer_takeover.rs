@@ -1092,7 +1092,7 @@ async fn a_seize_mid_drag_stops_it_and_releases_the_button() {
     assert_eq!(rig.posts(), vec![(0, false), (2, true)]);
 }
 
-#[cfg(takeover_session_approval_reviewed)]
+#[cfg(takeover_timed_approval_reviewed)]
 mod timed {
     use super::*;
     use subc_protocol::scope::{ScopeKind, ScopeStamp};

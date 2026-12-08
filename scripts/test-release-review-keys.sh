@@ -26,7 +26,7 @@ later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed d
 
 key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
-takeover_key=CEREBELLUM_TAKEOVER_SESSION_APPROVAL_REVIEW_REVISION
+takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
 preflight() {
   env -i PATH="$PATH" "$@" bash scripts/release-build.sh --preflight
 }
@@ -61,12 +61,12 @@ accepts "preflight-reached (windows-agent-browser-review/v1@$review_commit)" \
   "$agent_key=windows-agent-browser-review/v1@$review_commit"
 refuses "$agent_key (windows-agent-browser-review/v1@$later_commit) does not name an ancestor" \
   "$agent_key=windows-agent-browser-review/v1@$later_commit"
-refuses "$takeover_key (takeover-session-approval-ci) must end in @<commit sha>" \
-  "$takeover_key=takeover-session-approval-ci"
+refuses "$takeover_key (takeover-timed-approval-ci) must end in @<commit sha>" \
+  "$takeover_key=takeover-timed-approval-ci"
 accepts 'preflight-reached (<unset>)' \
-  "$takeover_key=takeover-session-approval-review/v1@$review_commit"
-refuses "$takeover_key (takeover-session-approval-review/v1@$later_commit) does not name an ancestor" \
-  "$takeover_key=takeover-session-approval-review/v1@$later_commit"
+  "$takeover_key=takeover-timed-approval-review/v1@$review_commit"
+refuses "$takeover_key (takeover-timed-approval-review/v1@$later_commit) does not name an ancestor" \
+  "$takeover_key=takeover-timed-approval-review/v1@$later_commit"
 
 touch untracked
 refuses 'release builds require a clean Git worktree'

@@ -696,12 +696,12 @@ where
             Ok(placed) => placed,
             Err(refusal) => return self.placement_refused(grantee, &request, refusal).await,
         };
-        #[cfg(not(takeover_session_approval_reviewed))]
+        #[cfg(not(takeover_timed_approval_reviewed))]
         let admission = management
             .computer_grants()
             .require_takeover_dispatch(request.action_scope(), &consent, &cancel)
             .await;
-        #[cfg(takeover_session_approval_reviewed)]
+        #[cfg(takeover_timed_approval_reviewed)]
         let admission = management
             .computer_grants()
             .require_takeover_dispatch_for_process(
@@ -739,7 +739,7 @@ where
                 .await
             {
                 Ok((placed_target, placed_action, placed_window)) => {
-                    #[cfg(takeover_session_approval_reviewed)]
+                    #[cfg(takeover_timed_approval_reviewed)]
                     if takeover.timed() && placed_target != target {
                         return refusal_reply(&DispatchError::TargetNoLongerCurrent {
                             disposition: cerebellum_computer::platform::TargetDisposition::Replaced,

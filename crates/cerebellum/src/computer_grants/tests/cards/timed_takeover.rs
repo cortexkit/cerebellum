@@ -45,6 +45,26 @@ pub(crate) async fn approve(
 }
 
 #[tokio::test]
+async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let card = approve(&service, &grants, &context, &editor(), &FakeClock::new()).await;
+    assert_eq!(
+        card["facts"][0],
+        json!({
+            "label": "Covers",
+            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes."
+        })
+    );
+    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
+    assert!(!card
+        .to_string()
+        .contains(context.caller.agent_project_id.as_str()));
+}
+
+#[tokio::test]
 async fn a_different_app_requires_its_own_takeover_approval() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));
@@ -52,11 +72,7 @@ async fn a_different_app_requires_its_own_takeover_approval() {
     grants.set_takeover_timed(true);
     let clock = FakeClock::new();
     let mut target = editor();
-    let first = approve(&service, &grants, &context, &target, &clock).await;
-    assert!(first.to_string().contains(
-        "This covers test-project's use of your mouse in Example Editor for the next 30 minutes."
-    ));
-    assert!(first.to_string().contains("Allow for 30 minutes"));
+    approve(&service, &grants, &context, &target, &clock).await;
     target.bundle_identity = "com.example.Mail".into();
     approve(&service, &grants, &context, &target, &clock).await;
 }

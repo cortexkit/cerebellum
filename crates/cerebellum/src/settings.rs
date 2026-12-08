@@ -107,7 +107,7 @@ fn schema_declaration() -> Value {
         "app_use": app_use,
         "app_approval": bounded_approval("App approval", "Choose whether each app asks or signed apps are allowed without asking.", json!(["signed_apps", "each_app"]), json!("each_app")),
     });
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     let computer_use = {
         let mut properties = computer_use;
         properties["takeover_approval"] = bounded_approval(
@@ -358,7 +358,7 @@ pub(crate) struct ApprovalSettings {
     pub(crate) browser_all_sites: bool,
     pub(crate) user_browser_all_sites: bool,
     pub(crate) signed_apps: bool,
-    #[cfg(takeover_session_approval_reviewed)]
+    #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) takeover_timed: bool,
     pub(crate) device_check: bool,
 }
@@ -371,7 +371,7 @@ impl ApprovalSettings {
             None => Ok(false),
             _ => Err(format!("settings delivery has an invalid value for {path}")),
         };
-        #[cfg(not(takeover_session_approval_reviewed))]
+        #[cfg(not(takeover_timed_approval_reviewed))]
         if effective.pointer(TAKEOVER_APPROVAL).is_some() {
             return Err(format!(
                 "settings delivery has an invalid value for {TAKEOVER_APPROVAL}"
@@ -385,7 +385,7 @@ impl ApprovalSettings {
                 "each_site",
             )?,
             signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
-            #[cfg(takeover_session_approval_reviewed)]
+            #[cfg(takeover_timed_approval_reviewed)]
             takeover_timed: choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
             device_check: match effective.pointer(DEVICE_CHECK) {
                 Some(Value::Bool(required)) => *required,
