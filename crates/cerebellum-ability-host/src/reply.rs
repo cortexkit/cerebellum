@@ -13,7 +13,7 @@ pub enum CallKind {
     Store,
 }
 
-/// The embedder's dispatcher for guest building-block requests.
+/// Supplied by the program running the sandbox: answers the guest's building-block requests.
 pub trait CallHandler {
     /// Dispatches a request and returns without waiting for its answer.
     fn call(&self, kind: CallKind, request: Vec<u8>, reply: ReplySlot);

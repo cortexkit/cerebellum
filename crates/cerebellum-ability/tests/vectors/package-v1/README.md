@@ -21,8 +21,9 @@ padding, and tests a real symlink on Unix.
   `@cortexkit/ability-mail`. `parse_builtin` takes compiled-in manifest bytes
   without a directory or module.
 - `ability.json` is at most 64 KiB; the sum of the two regular file sizes is at
-  most 10 MiB. Both limits are inclusive. The 1,000-file limit belongs to the
-  future archive format; this directory format always has two files.
+  most 10 MiB. Both limits are inclusive. The 1,000-file limit applies to
+  the single-file package format that catalog installs will use; this
+  directory format always has exactly two files, so it never reaches it.
 - Keep the directory and its entries stable during loading. The parser reads
   each file once and treats WebAssembly as opaque. Hand the returned module
   bytes to the sandbox, not bytes from a second open of the path. There is no
@@ -42,7 +43,8 @@ padding, and tests a real symlink on Unix.
 | `reach` | An object containing exactly `apps`, `sites`, and `stores`; each is a list and at least one must be non-empty. |
 | `platforms` | A non-empty list of unique values from `macos`, `windows`, and `linux`. The parser does not resolve them against the current system. |
 
-Text excludes Unicode 15.1.0 categories Cc and Cf (including U+202E).
+Text excludes Unicode 15.1.0 control and format characters (general
+  categories Cc and Cf), including the right-to-left override U+202E.
 Character limits count Unicode scalar values, not bytes or UTF-16 code units.
 Unknown members are refused. Duplicate members at any depth are refused, even
 when a different JSON escape spelling is used for the same key. All number

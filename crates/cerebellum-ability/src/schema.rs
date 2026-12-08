@@ -241,7 +241,8 @@ pub fn result_schema(op: &Operation) -> Value {
     }
 }
 
-/// A schema generated for a native operation or recursively checked by the package parser.
+/// A schema generated for a native operation, or one whose every node a package's
+/// manifest check accepted before it was wrapped.
 #[derive(Clone, Debug)]
 pub struct CheckedSchema {
     schema: Value,

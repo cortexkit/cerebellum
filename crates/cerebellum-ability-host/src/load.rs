@@ -150,7 +150,8 @@ fn reject_start_section(bytes: &[u8]) -> Option<()> {
 }
 
 fn read_section_len(bytes: &mut &[u8]) -> Option<usize> {
-    // Section lengths are unsigned 32-bit LEB128, including non-minimal encodings.
+    // Section lengths are unsigned 32-bit LEB128 (7 bits per byte, low bits first,
+    // high bit set on every byte but the last), including non-minimal encodings.
     let mut len = 0u32;
     for shift in (0..32).step_by(7) {
         let (&byte, rest) = bytes.split_first()?;

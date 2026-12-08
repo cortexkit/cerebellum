@@ -47,7 +47,7 @@ pub enum TrapKind {
 }
 
 impl InvokeError {
-    /// Returns the outcome category, not an embedder's abort code.
+    /// Returns the outcome category. For `Aborted`, the call handler's own code is in the variant.
     pub const fn code(&self) -> &'static str {
         match self {
             Self::AbiViolation => "ability_abi_violation",
