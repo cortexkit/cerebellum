@@ -1515,6 +1515,11 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             // A live higher epoch is the same agent session even when its
             // replacement tools route has not reached this module yet.
             if !newer_live_epoch && !planes.scopes.is_superseded(&stamp) {
+                #[cfg(takeover_timed_approval_reviewed)]
+                planes
+                    .management
+                    .computer_grants()
+                    .revoke_timed_takeover_scope(&key);
                 if let Some(route) = planes.user_browser.target().end_session(&key) {
                     planes.user_browser.goodbye(route);
                 }

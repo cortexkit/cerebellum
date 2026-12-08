@@ -99,6 +99,13 @@ jobs:
       - name: Rust test gate
         run: ./scripts/rust-test-gate.sh
 
+      - name: Timed takeover approval tests (review key bound)
+        env:
+          CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION: takeover-timed-approval-ci
+        run: |
+          cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed
+          cargo test --locked -p cerebellum --test it computer_takeover::timed::
+
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1
       # would suppress the conformance answer entirely and the job would show a

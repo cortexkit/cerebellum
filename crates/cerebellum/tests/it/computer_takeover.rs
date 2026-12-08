@@ -78,12 +78,25 @@ fn operator() -> ProcessGrant {
 
 /// Running apps resolvable by name and pid: two ordinary apps and iPhone
 /// Mirroring, which agents are forbidden to control.
-struct TwoApplications;
+#[derive(Default)]
+struct TwoApplications {
+    restarted: std::sync::atomic::AtomicBool,
+}
+
+impl TwoApplications {
+    fn primary(&self) -> ProcessGrant {
+        let mut process = grant();
+        if self.restarted.load(std::sync::atomic::Ordering::Relaxed) {
+            process.process_generation_evidence = "1700000000000003".into();
+        }
+        process
+    }
+}
 
 impl TargetResolver for TwoApplications {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         match bundle_identity {
-            TARGET_BUNDLE_ID => TargetResolution::Resolved(grant()),
+            TARGET_BUNDLE_ID => TargetResolution::Resolved(self.primary()),
             OTHER_BUNDLE_ID => TargetResolution::Resolved(other()),
             OPERATOR_BUNDLE_ID => TargetResolution::Resolved(operator()),
             _ => TargetResolution::NotRunning,
@@ -91,7 +104,7 @@ impl TargetResolver for TwoApplications {
     }
 
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
-        [grant(), other(), operator()]
+        [self.primary(), other(), operator()]
             .into_iter()
             .find(|process| process.pid == pid)
     }
@@ -403,6 +416,8 @@ struct Rig {
     plane: Plane,
     management: Arc<ManagementPlane>,
     image_id: String,
+    #[cfg(takeover_timed_approval_reviewed)]
+    targets: Arc<TwoApplications>,
 }
 
 impl Rig {
@@ -451,7 +466,8 @@ fn rig() -> Rig {
     )
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source());
-    let management = Arc::new(ManagementPlane::new(Arc::new(TwoApplications)));
+    let targets = Arc::new(TwoApplications::default());
+    let management = Arc::new(ManagementPlane::new(targets.clone()));
     let image_id = management.app_state_sessions().register_window_image(
         &identity().conversation_key,
         RegisteredImage {
@@ -476,6 +492,8 @@ fn rig() -> Rig {
         plane,
         management,
         image_id,
+        #[cfg(takeover_timed_approval_reviewed)]
+        targets,
     }
 }
 
@@ -1148,6 +1166,42 @@ mod timed {
         assert_eq!(second["outcome"], "completed", "{second}");
         assert_eq!(carrier.questions().len(), 1);
         assert_eq!(rig.dispatched().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_target_restarted_while_waiting_does_not_get_the_timed_action() {
+        let rig = rig();
+        rig.management.computer_grants().set_takeover_timed(true);
+        let carrier = ScriptedCarrier::default();
+        let serving = serve_with(
+            &rig,
+            "computer.takeover_scroll",
+            json!({"target": TARGET_BUNDLE_ID, "axis": "vertical", "amount_lines": -3}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        );
+        let approve_restarted = async {
+            let card = carrier.card(1, 1).await;
+            let card: Value = serde_json::from_slice(&card.body).unwrap();
+            rig.targets
+                .restarted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(carrier.answer_id(
+                card["id"].as_str().unwrap(),
+                cerebellum::cingulate_client::ScriptedAnswer::Answered(
+                    json!({"decision":"allow_once"})
+                ),
+            ));
+        };
+        let (reply, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(serving, approve_restarted)
+        })
+        .await
+        .expect("takeover did not settle after the card was answered");
+        assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+        assert_eq!(reply["reason"], "target_no_longer_current", "{reply}");
+        assert!(rig.dispatched().is_empty());
+        assert!(rig.posts().is_empty());
     }
 
     #[tokio::test]
