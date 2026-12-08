@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/properties/value/minimum",
+  "reason": "number_out_of_range"
+}
