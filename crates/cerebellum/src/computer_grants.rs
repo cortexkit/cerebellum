@@ -2713,13 +2713,14 @@ fn question_body_for_scope(
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
+            const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
-            let disclosure = None::<String>;
+            let covers = WHOLE_SCREEN.to_owned();
             #[cfg(takeover_timed_approval_reviewed)]
-            let disclosure = timed_takeover.map(timed_takeover::Question::disclosure);
-            facts.push(Fact::new("Covers", disclosure.unwrap_or_else(||
-                "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.".into()
-            )));
+            let covers = timed_takeover
+                .map(timed_takeover::Question::disclosure)
+                .unwrap_or_else(|| WHOLE_SCREEN.to_owned());
+            facts.push(Fact::new("Covers", covers));
             facts.push(Fact::new("To stop", "Touch your mouse or keyboard."));
         }
     }
