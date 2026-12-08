@@ -44,7 +44,7 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticDispatchRequest, SyntheticPoint, SyntheticScrollAxis,
     TargetResolution,
 };
-use cerebellum_core::clock::FakeClock;
+use cerebellum_core::clock::{FakeClock, MonotonicClock};
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
@@ -537,7 +537,17 @@ async fn serve_with(
     consent: ConsentContext,
     cancel: cerebellum::CancelHandle,
 ) -> Value {
-    let clock = FakeClock::new();
+    serve_with_clock(rig, name, arguments, consent, cancel, &FakeClock::new()).await
+}
+
+async fn serve_with_clock(
+    rig: &Rig,
+    name: &str,
+    arguments: Value,
+    consent: ConsentContext,
+    cancel: cerebellum::CancelHandle,
+    clock: &(impl MonotonicClock + Clone + Send + 'static),
+) -> Value {
     let reply = rig
         .plane
         .serve(
@@ -549,7 +559,7 @@ async fn serve_with(
                 identity: identity(),
                 management: &rig.management,
                 consent,
-                clock: &clock,
+                clock,
                 now_ms: 10,
             },
             |_| InMemoryCaptureBackend::default(),
@@ -1113,7 +1123,9 @@ async fn a_seize_mid_drag_stops_it_and_releases_the_button() {
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed {
     use super::*;
+    use cerebellum_core::clock::{MonoInstant, SystemClock};
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
 
     fn consent(carrier: &ScriptedCarrier, scope_epoch: u64) -> ConsentContext {
         let mut consent = relayed(&carrier.clone().with_scope_epoch(scope_epoch));
@@ -1149,6 +1161,149 @@ mod timed {
             cerebellum::CancelHandle::pending(),
         )
         .await
+    }
+
+    async fn permissions_call(planes: &cerebellum::Planes, channel: u16, body: Value) -> Value {
+        let frame = Frame::build_with_version(
+            subc_protocol::PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            u32::from(channel != 0),
+            1,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        cerebellum::handle_frame_for_test(frame, &tx, planes)
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        body
+    }
+
+    #[derive(Clone)]
+    struct DispatchClock {
+        clock: Arc<SystemClock>,
+        dispatch_setup: Arc<tokio::sync::Notify>,
+    }
+
+    impl MonotonicClock for DispatchClock {
+        fn now(&self) -> MonoInstant {
+            self.dispatch_setup.notify_one();
+            self.clock.now()
+        }
+
+        fn suspend_inclusive_now(&self) -> MonoInstant {
+            self.clock.suspend_inclusive_now()
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawn_timed_takeover_waiting_on_the_input_lock_posts_nothing() {
+        let (rig, carrier) = fixture().await;
+        let mut planes = cerebellum::Planes::with_browser_config_journaling(
+            Arc::new(cerebellum_core::health::HealthState::default()),
+            None,
+            cerebellum::JournalPersistence::Isolated,
+        );
+        planes.management = Arc::clone(&rig.management);
+        let clock = DispatchClock {
+            clock: planes.lease_clock.clone(),
+            dispatch_setup: Arc::new(tokio::sync::Notify::new()),
+        };
+        let first = serve_with_clock(
+            &rig,
+            "computer.takeover_move",
+            json!({"image_id": rig.image_id, "to": {"x": 10, "y": 20}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+            &clock,
+        )
+        .await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        clock.dispatch_setup.notified().await;
+        rig.pointer.lock().unwrap().posts.clear();
+
+        use subc_protocol::session::ModuleControlRequest;
+        let binding = ModuleControlRequest::RouteBind {
+            route_channel: 7,
+            epoch: 1,
+            identity: subc_protocol::BindIdentity::new("test", "permissions"),
+            target: subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "cerebellum".into(),
+            },
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "cingulate".into(),
+            }),
+            role_versions: None,
+            call_mode: None,
+            consumer_capabilities: None,
+            admission_facts: None,
+            scope: None,
+        };
+        permissions_call(&planes, 0, json!(binding)).await;
+        let listed = permissions_call(&planes, 7, json!({"method":"permissions.list"})).await;
+        let approval = listed["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|row| row["id"].as_str().filter(|id| id.starts_with("takeover_")))
+            .expect("the timed approval is withdrawable");
+
+        let holder = granted_rig().await;
+        let posted = Arc::new(tokio::sync::Notify::new());
+        holder.pointer.lock().unwrap().pause_after_first_post = Some(Arc::clone(&posted));
+        let release = cerebellum::CancelHandle::pending();
+        let taking_turn = serve_with(
+            &holder,
+            "computer.takeover_drag",
+            json!({"image_id": holder.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            no_relay(),
+            release.clone(),
+        );
+        let queued_turn = async {
+            posted.notified().await;
+            let serving = serve_with_clock(
+                &rig,
+                "computer.takeover_drag",
+                json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+                consent(&carrier, 1),
+                cerebellum::CancelHandle::pending(),
+                &clock,
+            );
+            let withdraw = async {
+                // Dispatch samples this clock after consent, before it waits
+                // for the input lock held by the other rig's drag.
+                clock.dispatch_setup.notified().await;
+                assert!(rig.posts().is_empty());
+                let reply = permissions_call(
+                    &planes,
+                    7,
+                    json!({"method":"permissions.revoke",
+                    "params":{"id":approval}}),
+                )
+                .await;
+                assert_eq!(reply, json!({"outcome":"revoked"}));
+                release.cancel();
+            };
+            let (reply, ()) = tokio::join!(biased; serving, withdraw);
+            reply
+        };
+        let (holder_reply, reply) =
+            tokio::time::timeout(HANG_GUARD, async { tokio::join!(taking_turn, queued_turn) })
+                .await
+                .unwrap();
+        assert_eq!(holder_reply["outcome"], "cancelled", "{holder_reply}");
+        assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+        assert_eq!(reply["reason"], "attendance_unavailable", "{reply}");
+        assert!(rig.posts().is_empty());
+        assert_eq!(carrier.questions().len(), 1);
     }
 
     #[tokio::test]

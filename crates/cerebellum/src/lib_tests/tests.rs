@@ -2,6 +2,9 @@
 mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[cfg(takeover_timed_approval_reviewed)]
+#[path = "tests/timed_takeover.rs"]
+mod timed_takeover;
 use crate::test_support::HANG_GUARD;
 #[tokio::test]
 async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touching_data_home() {

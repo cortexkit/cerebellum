@@ -777,6 +777,8 @@ impl RouteLiveness for AlwaysOpenRoute {
 /// Everything a call needs to ask for a grant and wait for the answer.
 pub struct ConsentContext {
     pub caller: GrantCaller,
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
     /// A flow (see `AcceptedBindFacts::flow_id`) has no person to ask: it may use
     /// its owner's persistent app grants, but never raises a consent question.
@@ -808,6 +810,8 @@ impl ConsentContext {
     ) -> Self {
         Self {
             caller,
+            #[cfg(takeover_timed_approval_reviewed)]
+            timed_worker_scopes: None,
             approvals: Default::default(),
             carrier,
             route,
@@ -893,7 +897,7 @@ pub struct TakeoverDispatch {
     admission: GrantAdmission,
     token: OnceDispatchToken,
     #[cfg(takeover_timed_approval_reviewed)]
-    timed: bool,
+    timed: Option<Box<timed_takeover::Approval>>,
 }
 
 impl TakeoverDispatch {
@@ -910,7 +914,14 @@ impl TakeoverDispatch {
 
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) fn timed(&self) -> bool {
-        self.timed
+        self.timed.is_some()
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn into_timed_parts(
+        self,
+    ) -> (OnceDispatchToken, Option<Box<timed_takeover::Approval>>) {
+        (self.token, self.timed)
     }
 }
 
@@ -1839,7 +1850,9 @@ impl ComputerGrants {
             .await?;
         Ok(TakeoverDispatch {
             #[cfg(takeover_timed_approval_reviewed)]
-            timed: timed_takeover.is_some() && admission.waited && admission.row.is_none(),
+            timed: timed_takeover
+                .filter(|_| admission.waited && admission.row.is_none())
+                .map(timed_takeover::Question::approval),
             admission,
             token: OnceDispatchToken::admitted_by_takeover_grant(action),
         })
@@ -2707,7 +2720,7 @@ fn question_body_for_scope(
         need,
         offered,
         #[cfg(takeover_timed_approval_reviewed)]
-        timed_takeover.is_some(),
+        timed_takeover.map(timed_takeover::Question::app),
     );
     let mut facts = if signature_changed {
         vec![Fact::new("Application changed", "This application's code signature has changed since it was approved, so it may not be the application you approved")]

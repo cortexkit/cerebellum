@@ -20,6 +20,43 @@ struct ApprovalKey {
     generation: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct Approval {
+    key: ApprovalKey,
+    id: String,
+}
+
+impl Approval {
+    fn new(key: &ApprovalKey, id: &str) -> Box<Self> {
+        Box::new(Self {
+            key: key.clone(),
+            id: id.into(),
+        })
+    }
+
+    /// Begin posting under the same lock used to withdraw or tighten the
+    /// approval. Never hold that lock across the sequence of input events.
+    pub(crate) fn begin_posting<T>(
+        &self,
+        grants: &ComputerGrants,
+        clock: &impl MonotonicClock,
+        scopes: Option<&crate::scope_watch::ScopeRevocation>,
+        start: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = lock(&grants.state);
+        let timed = &state.timed_takeover;
+        let entry = timed.entries.get(&self.key)?;
+        (timed.enabled
+            && entry.id == self.id
+            && entry.wall_window.is_some()
+            && !scopes
+                .zip(entry.worker_scope.as_ref())
+                .is_some_and(|(scopes, scope)| scopes.timed_scope_ended(scope))
+            && entry.is_live(clock.suspend_inclusive_now(), grants.agent_grants.now_ms()))
+        .then(start)
+    }
+}
+
 impl ApprovalKey {
     fn target(&self) -> ProcessGrant {
         ProcessGrant {
@@ -39,6 +76,10 @@ pub(super) struct Question {
 }
 
 impl Question {
+    pub(super) fn approval(&self) -> Box<Approval> {
+        Approval::new(&self.key, &self.id)
+    }
+
     pub(super) fn subject(&self) -> Subject {
         Subject::TimedTakeover {
             id: self.id.clone(),
@@ -68,9 +109,13 @@ impl Question {
     pub(super) fn disclosure(&self) -> String {
         // Cingulate displays the requester separately from these card facts.
         format!(
-            "This covers the use of your mouse in {} for the next 30 minutes.",
-            self.app,
+            "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front while the agent works.",
+            app = self.app,
         )
+    }
+
+    pub(super) fn app(&self) -> &str {
+        &self.app
     }
 }
 
@@ -89,8 +134,8 @@ struct WallWindow {
 
 impl Entry {
     fn is_live(&self, now: MonoInstant, now_ms: u64) -> bool {
-        // The wall clock counts sleep; the monotonic deadline limits the
-        // window even if the wall clock is adjusted during the approval.
+        // The monotonic deadline counts sleep even if the wall clock moves
+        // back. The displayed wall window can also end the approval sooner.
         self.expires > now
             && self
                 .wall_window
@@ -99,14 +144,7 @@ impl Entry {
     }
 
     fn matches_worker_scope(&self, current: Option<&ScopeKey>) -> bool {
-        let recorded = self.worker_scope.as_ref();
-        // A worker reconnecting at a higher epoch with the same scope reference
-        // keeps its approval, but not a question still waiting for an answer.
-        recorded == current
-            || (self.wall_window.is_some()
-                && recorded
-                    .zip(current)
-                    .is_some_and(|(old, new)| old.precedes(new)))
+        self.worker_scope.as_ref() == current
     }
 }
 
@@ -133,13 +171,11 @@ impl Approvals {
         device_check: bool,
         worker_scope: Option<&ScopeKey>,
     ) -> Option<&Entry> {
-        // A call from an earlier epoch must not replace the entry for the
-        // same task after it reconnects at a higher epoch.
-        if worker_scope.is_some_and(|current| {
-            self.entries
-                .get(&key)
-                .and_then(|entry| entry.worker_scope.as_ref())
-                .is_some_and(|recorded| current.precedes(recorded))
+        if self.entries.iter().any(|(old, entry)| {
+            old.holder == key.holder
+                && worker_scope
+                    .zip(entry.worker_scope.as_ref())
+                    .is_some_and(|(current, recorded)| current.precedes(recorded))
         }) {
             return None;
         }
@@ -147,6 +183,12 @@ impl Approvals {
         // is gone. Nothing for that process can be carried across PID reuse.
         self.entries.retain(|old, entry| {
             entry.is_live(now, now_ms)
+                && !(old.holder == key.holder
+                    && entry
+                        .worker_scope
+                        .as_ref()
+                        .zip(worker_scope)
+                        .is_some_and(|(recorded, current)| recorded.precedes(current)))
                 && (old.pid != key.pid
                     || (old.bundle == key.bundle && old.generation == key.generation))
                 && (*old != key
@@ -154,11 +196,7 @@ impl Approvals {
                         && entry.matches_worker_scope(worker_scope)))
         });
         Some(match self.entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let entry = entry.into_mut();
-                entry.worker_scope = worker_scope.cloned();
-                entry
-            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut nonce = [0; 16];
                 getrandom::getrandom(&mut nonce).ok()?;
@@ -213,6 +251,9 @@ impl ComputerGrants {
                 GrantHolder::Head { .. } => None,
             };
             let mut state = lock(&self.state);
+            if worker_scope_ended(context, worker_scope) {
+                return Err(ConsentRefusal::RouteClosed);
+            }
             let eligible = state.timed_takeover.enabled
                 && !state
                     .takeover_denies
@@ -222,7 +263,7 @@ impl ComputerGrants {
                 .then(|| {
                     state.timed_takeover.entry(
                         key.clone(),
-                        clock.now(),
+                        clock.suspend_inclusive_now(),
                         self.agent_grants.now_ms(),
                         context.approvals.device_check,
                         worker_scope,
@@ -234,7 +275,7 @@ impl ComputerGrants {
                     return Ok(TakeoverDispatch {
                         admission: GrantAdmission::default(),
                         token: OnceDispatchToken::admitted_by_takeover_grant(action),
-                        timed: true,
+                        timed: Some(Approval::new(&key, &entry.id)),
                     });
                 }
                 question = Some(Question {
@@ -250,7 +291,7 @@ impl ComputerGrants {
             .require_takeover_dispatch_inner(action, context, cancel, question.as_ref())
             .await?;
         if let Some(question) = question.as_ref().filter(|_| dispatch.timed()) {
-            self.remember_timed_takeover(question, context, cancel, clock.now())?;
+            self.remember_timed_takeover(question, context, cancel, clock.suspend_inclusive_now())?;
         }
         Ok(dispatch)
     }
@@ -264,6 +305,11 @@ impl ComputerGrants {
     ) -> Result<(), ConsentRefusal> {
         let mut state = lock(&self.state);
         if !context.route.route_open() {
+            return Err(ConsentRefusal::RouteClosed);
+        }
+        if matches!(question.key.holder, GrantHolder::Worker { .. })
+            && worker_scope_ended(context, context.caller.scope.as_ref())
+        {
             return Err(ConsentRefusal::RouteClosed);
         }
         if cancel.is_cancelled() || *context.drain.borrow() {
@@ -370,14 +416,35 @@ impl ComputerGrants {
             .retain(|key, _| key.holder.agent_id() != agent);
     }
 
-    pub(crate) fn revoke_timed_takeover_scope(&self, ended: &ScopeKey) {
-        lock(&self.state).timed_takeover.entries.retain(|_, entry| {
-            !entry
-                .worker_scope
-                .as_ref()
-                .is_some_and(|scope| scope == ended || scope.precedes(ended))
-        });
+    pub(crate) fn revoke_timed_takeover_scopes(&self, ended: impl Fn(&ScopeKey) -> bool) {
+        lock(&self.state)
+            .timed_takeover
+            .entries
+            .retain(|_, entry| !entry.worker_scope.as_ref().is_some_and(&ended));
     }
+
+    pub(crate) fn has_live_timed_takeover_scope(
+        &self,
+        key: &ScopeKey,
+        clock: &impl MonotonicClock,
+    ) -> bool {
+        let mut state = lock(&self.state);
+        let now = clock.suspend_inclusive_now();
+        let now_ms = self.agent_grants.now_ms();
+        let entries = &mut state.timed_takeover.entries;
+        entries.retain(|_, entry| entry.is_live(now, now_ms));
+        entries
+            .values()
+            .any(|entry| entry.matches_worker_scope(Some(key)))
+    }
+}
+
+fn worker_scope_ended(context: &ConsentContext, scope: Option<&ScopeKey>) -> bool {
+    context
+        .timed_worker_scopes
+        .as_deref()
+        .zip(scope)
+        .is_some_and(|(scopes, scope)| scopes.timed_scope_ended(scope))
 }
 
 fn approval_key(

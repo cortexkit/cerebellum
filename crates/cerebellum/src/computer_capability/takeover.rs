@@ -43,11 +43,10 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticPoint, SyntheticScrollAxis, SyntheticScrollUnit,
 };
 use cerebellum_core::clock::MonotonicClock;
-use cerebellum_core::consent::OnceDispatchToken;
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::{json, Value};
 
-use crate::computer_grants::{ConsentRefusal, GrantCaller};
+use crate::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
 use crate::management::ManagementPlane;
 use crate::CancelHandle;
 
@@ -583,7 +582,7 @@ where
 
     /// Serve one takeover action: find its containment target, hold the
     /// takeover grant, and post under the observed-mode gates.
-    pub(super) async fn serve_takeover<C: MonotonicClock>(
+    pub(super) async fn serve_takeover<C: MonotonicClock + Clone + Send + 'static>(
         &self,
         capability: ComputerCapability,
         arguments: &Value,
@@ -770,7 +769,7 @@ where
                 capability,
                 action,
                 target,
-                takeover.into_token(),
+                takeover,
                 identity,
                 grantee,
                 cancel,
@@ -778,6 +777,8 @@ where
                 management,
                 &request,
                 scroll_window,
+                #[cfg(takeover_timed_approval_reviewed)]
+                consent.timed_worker_scopes,
             )
             .await;
         admission.decorate(&mut reply);
@@ -1247,12 +1248,12 @@ where
     /// applies the idle gate, watches for the person's input, and checks the
     /// target's generation and front before every post.
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_takeover<C: MonotonicClock>(
+    async fn dispatch_takeover<C: MonotonicClock + Clone + Send + 'static>(
         &self,
         capability: ComputerCapability,
         action: SyntheticAction,
         target: ProcessGrant,
-        token: OnceDispatchToken,
+        takeover: TakeoverDispatch,
         identity: JournalIdentity,
         grantee: &str,
         cancel: CancelHandle,
@@ -1260,6 +1261,9 @@ where
         management: &Arc<ManagementPlane>,
         takeover_request: &TakeoverRequest,
         scroll_window: Option<u32>,
+        #[cfg(takeover_timed_approval_reviewed)] scopes: Option<
+            Arc<crate::scope_watch::ScopeRevocation>,
+        >,
     ) -> Value {
         #[cfg(target_os = "linux")]
         let linux_session = self.linux_session.clone();
@@ -1300,6 +1304,18 @@ where
             super::held_input::HeldPress::global(&target, &action)
         };
         let target_name = management.application_name(&target);
+        #[cfg(not(takeover_timed_approval_reviewed))]
+        let token = takeover.into_token();
+        #[cfg(takeover_timed_approval_reviewed)]
+        let (token, timed) = takeover.into_timed_parts();
+        #[cfg(takeover_timed_approval_reviewed)]
+        let timed = timed.map(|approval| {
+            (
+                approval,
+                management.computer_grants().clone(),
+                clock.clone(),
+            )
+        });
         let request = DispatchRequest::new(
             row,
             DispatchMode::Observed,
@@ -1557,10 +1573,39 @@ where
                 }
             }
             let mut dispatcher = Dispatcher::new(driver, &cancelled);
-            let posting = own_input.begin_posting(
-                cerebellum_computer::app_state::person::last_input_instant(input_source.as_ref()),
-            );
-            work.publish_posting(&own_input, &posting);
+            let last_input =
+                cerebellum_computer::app_state::person::last_input_instant(input_source.as_ref());
+            let begin_posting = || {
+                let posting = own_input.begin_posting(last_input);
+                work.publish_posting(&own_input, &posting);
+                posting
+            };
+            #[cfg(not(takeover_timed_approval_reviewed))]
+            let posting = begin_posting();
+            #[cfg(takeover_timed_approval_reviewed)]
+            let posting = if let Some((approval, grants, clock)) = timed {
+                let Some(posting) =
+                    approval.begin_posting(&grants, &clock, scopes.as_deref(), begin_posting)
+                else {
+                    // This is the same refusal as dispatch without a takeover
+                    // token. No input posted, so no release is owed.
+                    let refusal = DispatchError::AttendanceUnavailable;
+                    super::settle_held_input(
+                        ticket,
+                        &Err::<(), _>(refusal.clone()),
+                        make_driver.as_ref(),
+                        None,
+                    );
+                    return if audit.release_unused(&refusal).is_err() {
+                        Err(DispatchError::AuditUnavailable)
+                    } else {
+                        Err(refusal)
+                    };
+                };
+                posting
+            } else {
+                begin_posting()
+            };
             let dispatched = dispatcher.dispatch(&mut audit, identity, request);
             own_input.end_posting(posting);
             let held = super::settle_held_input(ticket, &dispatched, make_driver.as_ref(), None);

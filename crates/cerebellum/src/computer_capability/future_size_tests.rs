@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(crate) fn sizes<C: MonotonicClock>(
+pub(crate) fn sizes<C: MonotonicClock + Clone + Send + 'static>(
     plane: &RunningComputerPlane,
     arguments: &Value,
     context: ServeContext<'_, C>,
