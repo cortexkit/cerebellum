@@ -5,9 +5,10 @@
 //! semantics cannot silently change the fingerprint or the evidence check used
 //! for authorization.
 
-use std::cmp::Ordering;
 use std::fmt;
 
+pub(crate) use cerebellum_ability::canonical::canonical_json_bytes;
+pub use cerebellum_ability::canonical::{canonical_grant_origin, canonical_origin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1166,135 +1167,12 @@ fn validate_origin(field: &'static str, origin: &str) -> Result<(), Classificati
     Ok(())
 }
 
-/// Canonicalize an RFC 6454 origin.  This intentionally accepts only the
-/// origins that can be used by the HTTP(S) browser plane plus the opaque
-/// sentinel, and never retains URL paths, queries, fragments, or credentials.
-pub fn canonical_origin(value: &str) -> Option<String> {
-    if value == "null" {
-        return Some("null".to_string());
-    }
-    let (scheme, authority) = value.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-        return None;
-    }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        let host = &rest[..close];
-        let remaining = &rest[close + 1..];
-        let port = if remaining.is_empty() {
-            None
-        } else {
-            Some(remaining.strip_prefix(':')?)
-        };
-        (format!("[{host}]"), port)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.contains(':') {
-            return None;
-        }
-        (host.to_string(), Some(port))
-    } else {
-        (authority.to_string(), None)
-    };
-    if host.is_empty() || !host.is_ascii() {
-        return None;
-    }
-    let host = host.to_ascii_lowercase();
-    let port = match port {
-        Some(port) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => {
-            let parsed = port.parse::<u16>().ok()?;
-            if parsed == 0 {
-                return None;
-            }
-            if (scheme == "http" && parsed == 80) || (scheme == "https" && parsed == 443) {
-                None
-            } else {
-                Some(parsed.to_string())
-            }
-        }
-        Some(_) => return None,
-        None => None,
-    };
-    Some(match port {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    })
-}
-
-/// The canonical form of an origin a grant may name: an http or https scheme,
-/// host and port, and nothing else.
-///
-/// `canonical_origin` also accepts the opaque origin `null`, because a live
-/// page on about:blank, a data: URL or a sandboxed document really has that
-/// origin and classification has to describe it. A grant must never name it:
-/// `null` identifies no site, so the person asked to approve it cannot tell
-/// what they are allowing, and every opaque document shares that one value, so
-/// a grant for it would authorize reading all of them at once.
-pub fn canonical_grant_origin(value: &str) -> Option<String> {
-    canonical_origin(value).filter(|origin| origin != "null")
-}
-
 /// The canonical origin of an absolute http(s) URL, dropping its path, query
 /// and fragment. Returns `None` for anything `canonical_origin` would refuse.
 pub fn canonical_origin_from_url(value: &str) -> Option<String> {
     let (scheme, rest) = value.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     canonical_origin(&format!("{scheme}://{authority}"))
-}
-
-pub(crate) fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_canonical_json(value, &mut out);
-    out
-}
-
-fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
-        Value::Number(value) => out.extend_from_slice(value.to_string().as_bytes()),
-        Value::String(value) => out.extend_from_slice(
-            serde_json::to_string(value)
-                .expect("string serialization")
-                .as_bytes(),
-        ),
-        Value::Array(values) => {
-            out.push(b'[');
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    out.push(b',');
-                }
-                write_canonical_json(value, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(values) => {
-            let mut entries: Vec<_> = values.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| compare_utf16(left, right));
-            out.push(b'{');
-            for (index, (key, value)) in entries.into_iter().enumerate() {
-                if index != 0 {
-                    out.push(b',');
-                }
-                out.extend_from_slice(
-                    serde_json::to_string(key)
-                        .expect("key serialization")
-                        .as_bytes(),
-                );
-                out.push(b':');
-                write_canonical_json(value, out);
-            }
-            out.push(b'}');
-        }
-    }
-}
-
-// RFC 8785 orders object member names by their UTF-16 code units.
-fn compare_utf16(left: &str, right: &str) -> Ordering {
-    left.encode_utf16().cmp(right.encode_utf16())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
