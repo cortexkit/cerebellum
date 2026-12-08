@@ -1,0 +1,263 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-messages",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "conversations.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "last_message_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "participants": {
+                  "items": {
+                    "maxLength": 256,
+                    "type": "string",
+                    "x-maxSerializedBytes": 256
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title",
+                      "participants"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "participants",
+                "last_message_ms",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the person's message conversations.",
+      "title": "List conversations"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "since_ms": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "conversation"
+        ],
+        "type": "object"
+      },
+      "name": "messages.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "conversation": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "from_me": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "sender": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "type": "string",
+                      "x-maxSerializedBytes": 256
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sent_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "text": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "text_state": {
+                  "enum": [
+                    "ok",
+                    "absent",
+                    "undecodable"
+                  ],
+                  "type": "string"
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "sender",
+                      "text"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "conversation",
+                "sent_ms",
+                "from_me",
+                "sender",
+                "text",
+                "text_state",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists messages in one conversation.",
+      "title": "List messages"
+    }
+  ],
+  "platforms": [
+    "macos"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/messages.read@1"
+    ]
+  },
+  "title": "Messages",
+  "version": "1.0.0"
+}

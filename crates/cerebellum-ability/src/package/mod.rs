@@ -1,5 +1,6 @@
 //! Read and validate `ck-ability/1` packages without executing the module.
 
+mod builtin;
 mod directory;
 mod members;
 mod scan;
@@ -11,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
+
+pub use builtin::builtin_manifest;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
