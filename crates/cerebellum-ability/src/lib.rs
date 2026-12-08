@@ -15,6 +15,7 @@ pub mod ids;
 pub mod items;
 pub mod mime;
 pub mod order;
+pub mod package;
 pub mod page;
 pub mod recurrence;
 pub mod schema;

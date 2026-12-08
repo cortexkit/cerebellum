@@ -1,0 +1,220 @@
+//! Read and validate `ck-ability/1` packages without executing the module.
+
+mod directory;
+mod members;
+mod scan;
+
+use std::{fmt, path::Path};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::canonical::canonical_json_bytes;
+
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+const BUILTIN_NAMES: [&str; 5] = [
+    "@cortexkit/ability-calendar",
+    "@cortexkit/ability-reminders",
+    "@cortexkit/ability-contacts",
+    "@cortexkit/ability-messages",
+    "@cortexkit/ability-mail",
+];
+
+/// A manifest and the exact module bytes, if any, used for its digest.
+#[derive(Debug)]
+pub struct Package {
+    manifest: Value,
+    module: Option<Vec<u8>>,
+    package_digest: String,
+    reach_digest: String,
+}
+
+impl Package {
+    /// The validated manifest. Only the roots of operation schemas are checked.
+    pub fn manifest(&self) -> &Value {
+        &self.manifest
+    }
+
+    /// The hashed module bytes for a directory package, or `None` for a built-in.
+    pub fn module_bytes(&self) -> Option<&[u8]> {
+        self.module.as_deref()
+    }
+
+    pub fn package_digest(&self) -> &str {
+        &self.package_digest
+    }
+
+    pub fn reach_digest(&self) -> &str {
+        &self.reach_digest
+    }
+}
+
+/// A package refusal. The field is an RFC 6901 pointer, empty at the root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageError {
+    pub field: String,
+    pub reason: PackageReason,
+}
+
+impl PackageError {
+    pub const fn code(&self) -> &'static str {
+        "package_invalid"
+    }
+}
+
+impl fmt::Display for PackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} at {:?}: {}",
+            self.code(),
+            self.field,
+            self.reason.as_str()
+        )
+    }
+}
+
+impl std::error::Error for PackageError {}
+
+macro_rules! reasons {
+    ($($variant:ident => $word:literal),+ $(,)?) => {
+        /// The closed set of reasons returned by the parser.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum PackageReason {
+            $($variant),+
+        }
+
+        impl PackageReason {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $word),+
+                }
+            }
+        }
+    };
+}
+
+reasons! {
+    EntryMissing => "entry_missing",
+    EntryExtra => "entry_extra",
+    EntryLink => "entry_link",
+    TooLarge => "too_large",
+    ManifestNotJson => "manifest_not_json",
+    DuplicateMember => "duplicate_member",
+    NumberNotInteger => "number_not_integer",
+    NumberOutOfRange => "number_out_of_range",
+    MemberUnknown => "member_unknown",
+    MemberMissing => "member_missing",
+    WrongType => "wrong_type",
+    TextControl => "text_control",
+    LengthOutOfRange => "length_out_of_range",
+    CountOutOfRange => "count_out_of_range",
+    PatternMismatch => "pattern_mismatch",
+    NotUnique => "not_unique",
+    ValueUnknown => "value_unknown",
+    VersionInvalid => "version_invalid",
+    NameMismatch => "name_mismatch",
+    BuiltinName => "builtin_name",
+    OriginInvalid => "origin_invalid",
+    OriginNotCanonical => "origin_not_canonical",
+    ReachEmpty => "reach_empty",
+    SchemaType => "schema_type",
+}
+
+fn invalid(field: impl Into<String>, reason: PackageReason) -> PackageError {
+    PackageError {
+        field: field.into(),
+        reason,
+    }
+}
+
+fn pointer(field: &str, member: &str) -> String {
+    let mut field = field.to_owned();
+    push_member(&mut field, member);
+    field
+}
+
+fn push_member(field: &mut String, member: &str) {
+    field.push('/');
+    for c in member.chars() {
+        match c {
+            '~' => field.push_str("~0"),
+            '/' => field.push_str("~1"),
+            _ => field.push(c),
+        }
+    }
+}
+
+/// Load a directory package named `@scope/ability-<name>`.
+///
+/// The caller must keep the directory and its entries stable during loading.
+pub fn load_dir(path: impl AsRef<Path>) -> Result<Package, PackageError> {
+    let path = path.as_ref();
+    let (manifest, module) = directory::read(path)?;
+    parse(&manifest, Some(module), Some(path))
+}
+
+/// Parse compiled-in manifest bytes, with no associated module.
+pub fn parse_builtin(manifest: &[u8]) -> Result<Package, PackageError> {
+    parse(manifest, None, None)
+}
+
+fn parse(
+    bytes: &[u8],
+    module: Option<Vec<u8>>,
+    dir: Option<&Path>,
+) -> Result<Package, PackageError> {
+    use PackageReason::*;
+
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid("", TooLarge));
+    }
+    scan::check(bytes)?;
+    let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;
+    let name = members::check(&manifest)?;
+    if let Some(dir) = dir {
+        if BUILTIN_NAMES.contains(&name) {
+            return Err(invalid("/name", BuiltinName));
+        }
+        let (scope, leaf) = name.split_once('/').expect("checked package name");
+        if dir.file_name().and_then(|part| part.to_str()) != Some(leaf)
+            || dir
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|part| part.to_str())
+                != Some(scope)
+        {
+            return Err(invalid("/name", NameMismatch));
+        }
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(canonical_json_bytes(&manifest));
+    if let Some(module) = &module {
+        hash.update(module);
+    }
+    let package_digest = format!("sha256:{:x}", hash.finalize());
+
+    let mut reach = manifest["reach"].clone();
+    reach["apps"]
+        .as_array_mut()
+        .expect("checked apps list")
+        .sort_unstable_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
+    for key in ["sites", "stores"] {
+        reach[key]
+            .as_array_mut()
+            .expect("checked reach list")
+            .sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    let reach_digest = format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(&reach)));
+    Ok(Package {
+        manifest,
+        module,
+        package_digest,
+        reach_digest,
+    })
+}
+
+#[cfg(test)]
+mod tests;
