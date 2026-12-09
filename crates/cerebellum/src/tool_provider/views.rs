@@ -29,12 +29,12 @@ const COMPUTER_PAGE: &str = include_str!("../../resources/tool-views/computer-pa
 /// --catalog` prints it. Catalog 1.1 can change without changing our template
 /// sources, but the display server refuses a template naming a retired digest.
 const TOOL_CATALOG_DIGEST: &str =
-    "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654";
+    "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb";
 
 /// Raised whenever a template changes. A pin's record schema and reads never
 /// change; the display server replaces a kept view only at a higher revision.
-pub(crate) const TEMPLATE_REVISION: u64 = 7;
-const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 8;
+pub(crate) const TEMPLATE_REVISION: u64 = 8;
+const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 9;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({

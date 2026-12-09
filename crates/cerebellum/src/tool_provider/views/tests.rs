@@ -179,11 +179,11 @@ fn browser_key_view_keeps_the_previous_pin_and_uses_its_own_revision() {
 fn retained_views_use_the_new_catalog_at_the_next_revision() {
     let served = published();
     for (table, next_revision) in [
-        (PUBLISHED, 7),
-        (POINTER_FRONTING_PUBLISHED, 7),
-        (POINTER_MOVE_SCROLL_PUBLISHED, 7),
-        (BROWSER_FILTERED_WAIT_PUBLISHED, 7),
-        (BROWSER_KEYS_PUBLISHED, 8),
+        (PUBLISHED, 8),
+        (POINTER_FRONTING_PUBLISHED, 8),
+        (POINTER_MOVE_SCROLL_PUBLISHED, 8),
+        (BROWSER_FILTERED_WAIT_PUBLISHED, 8),
+        (BROWSER_KEYS_PUBLISHED, 9),
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         for pin in kept.keys() {

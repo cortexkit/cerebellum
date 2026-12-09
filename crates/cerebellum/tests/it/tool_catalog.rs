@@ -299,7 +299,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         };
         assert_eq!(view.record_schema.name, "cerebellum_call");
         // A catalog change also raises the revision so readers replace retained views.
-        let expected_revision = if tool.name == "browser_use" { 8 } else { 7 };
+        let expected_revision = if tool.name == "browser_use" { 9 } else { 8 };
         assert_eq!(view.template_revision, expected_revision, "{}", tool.name);
         assert!(view.reads.is_empty());
         assert_eq!(view.template["row"]["profile"], "tool_row");
@@ -307,7 +307,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         for profile in ["row", "page"] {
             assert_eq!(
                 view.template[profile]["catalog"]["digest"],
-                "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+                "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
             );
         }
         // The view carries the definition behind its pin, so the display server
