@@ -50,12 +50,14 @@ name = "cerebellum"
 path = "src/lib.rs"
 
 [dependencies]
+async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-client = "=0.5.1"
 cortexkit-bus-nats = "=0.5.10"
+cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
 cortexkit-paths = "=0.1.2"
@@ -92,7 +94,6 @@ signal-hook = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 cerebellum-macos = { path = "../cerebellum-macos" }
 avatar = { package = "cortexkit-avatar", version = "=0.3.1" }

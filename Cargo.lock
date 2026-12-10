@@ -332,6 +332,7 @@ dependencies = [
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
+ "cortexkit-bus-trait",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-lease",

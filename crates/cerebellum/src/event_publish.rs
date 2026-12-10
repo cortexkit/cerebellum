@@ -27,6 +27,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::ability_grants::{AccessState, CommittedChange};
 
+mod access_notice;
 mod health;
 mod late_result;
 mod records;
@@ -63,15 +64,15 @@ impl Kind {
     pub(crate) fn subject(&self, account: &str) -> Result<String, Failure> {
         let names = cortexkit_bus_naming::AccountNames::derive(account)
             .map_err(|_| Failure::Unavailable)?;
-        let (event, version, reader) = self.parts();
-        match reader {
+        let (event, version, qualifier) = self.publish_parts();
+        match qualifier {
             Some(reader) => names.event_subject_with_reader("cerebellum", event, version, reader),
             None => names.event_subject("cerebellum", event, version),
         }
         .map_err(|_| Failure::Unavailable)
     }
 
-    fn parts(&self) -> (&'static str, u32, Option<&str>) {
+    fn publish_parts(&self) -> (&'static str, u32, Option<&str>) {
         match self {
             Self::LateResultReady { custodian_module } => (
                 LATE_RESULT_READY_EVENT,
@@ -89,17 +90,6 @@ impl Kind {
             ),
             Self::AbilityAccessChanged { .. } => (ABILITY_ACCESS_CHANGED_EVENT, 1, None),
         }
-    }
-
-    fn publish_parts(&self) -> (&'static str, u32, Option<&str>) {
-        let (event, version, reader) = self.parts();
-        // An access notice has no designated reader. The bus client uses the
-        // agent qualifier as a suffix on the wire, grouping notices by agent.
-        let qualifier = match self {
-            Self::AbilityAccessChanged { agent_id, .. } => Some(agent_id.as_str()),
-            _ => reader,
-        };
-        (event, version, qualifier)
     }
 }
 

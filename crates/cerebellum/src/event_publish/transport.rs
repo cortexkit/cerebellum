@@ -52,7 +52,18 @@ impl Connection for BusConnection {
         bytes: &'a [u8],
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            let _ = kind.subject(self.client.acct())?;
+            let subject = kind.subject(self.client.acct())?;
+            if let Some(headers) = kind.access_notice_headers(message_id, bytes)? {
+                // The reader's grant matches only the exact, unqualified subject.
+                // Agent and ability are filters in headers, not subject qualifiers.
+                async_nats::jetstream::new(self.client.connection().client())
+                    .publish_with_headers(subject, headers, bytes.to_vec().into())
+                    .await
+                    .map_err(|_| Failure::Unavailable)?
+                    .await
+                    .map_err(|_| Failure::Unavailable)?;
+                return Ok(());
+            }
             let (event, version, qualifier) = kind.publish_parts();
             let _receipt = self
                 .client
