@@ -1,0 +1,124 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use super::{row, GrantRow, Rows, StoreError};
+
+const FORMAT: u64 = 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    format: u64,
+    #[serde(deserialize_with = "row::objects")]
+    rows: Vec<GrantRow>,
+}
+
+#[derive(Serialize)]
+struct DocumentRef<'a> {
+    format: u64,
+    rows: Vec<&'a GrantRow>,
+}
+
+pub(super) struct Filesystem {
+    path: PathBuf,
+    #[cfg(test)]
+    pub(super) fault: Option<Fault>,
+}
+
+impl Filesystem {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(test)]
+            fault: None,
+        }
+    }
+
+    pub(super) fn load(&self) -> Result<Rows, StoreError> {
+        let bytes = match self.read() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
+            Err(error) => return Err(StoreError::Read(error)),
+        };
+        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+        let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
+        decoder.end().map_err(StoreError::Malformed)?;
+        if document.format != FORMAT {
+            return Err(StoreError::UnsupportedFormat(document.format));
+        }
+        let mut rows = Rows::new();
+        for row in document.rows {
+            if rows.insert((&row).into(), row).is_some() {
+                return Err(StoreError::DuplicatePair);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(&DocumentRef {
+            format: FORMAT,
+            rows: rows.values().collect(),
+        })
+        .map_err(|error| StoreError::Write(io::Error::other(error)))?;
+        self.replace(&bytes).map_err(StoreError::Write)
+    }
+
+    fn read(&self) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Read) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::read(&self.path)
+    }
+
+    fn replace(&self, bytes: &[u8]) -> io::Result<()> {
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let directory = self.path.parent().expect("grants path has a parent");
+        let temporary = self.path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        cerebellum_core::private_fs::create_dir_all(directory)?;
+        let file = cerebellum_core::private_fs::create_new_file(&temporary)?;
+        let written = (|| {
+            self.write(file, bytes)?;
+            #[cfg(test)]
+            if self.fault == Some(Fault::Rename) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(&temporary, &self.path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(temporary);
+        } else if let Ok(directory) = File::open(directory) {
+            // Once rename succeeds, the new file is visible. A directory sync
+            // error cannot turn that committed replacement into a failed write.
+            let _ = directory.sync_all();
+        }
+        written
+    }
+
+    fn write(&self, mut file: File, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Write) {
+            file.write_all(&bytes[..1])?;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Fault {
+    Read,
+    Write,
+    Rename,
+}

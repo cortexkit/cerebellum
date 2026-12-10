@@ -1,0 +1,407 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Value};
+
+use super::storage::Fault;
+use super::*;
+
+const AGENT: &str = "head";
+const ABILITY: &str = "@cortexkit/ability-calendar";
+const MACHINE: &str = "this-machine";
+
+struct DataHome(PathBuf);
+
+impl DataHome {
+    fn new() -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ability-grants-tests-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0
+            .join("cortexkit/cerebellum/journal/ability-grants.json")
+    }
+
+    fn seed(&self, bytes: &[u8]) {
+        fs::create_dir_all(self.path().parent().unwrap()).unwrap();
+        fs::write(self.path(), bytes).unwrap();
+    }
+
+    fn store(&self, machine: Option<&str>) -> AbilityGrants {
+        AbilityGrants::at_data_home(&self.0, machine.map(str::to_owned))
+    }
+}
+
+impl Drop for DataHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn row_json() -> Value {
+    json!({
+        "agent_id": AGENT,
+        "ability": ABILITY,
+        "reach": {
+            "apps": [{
+                "title": "Calendar",
+                "macos": {"bundle_id": "com.example.calendar", "team_id": "EXAMPLE"},
+                "linux": {"desktop_id": "example.desktop"},
+                "windows": {"publisher": "Example", "exe": "calendar.exe"}
+            }],
+            "sites": ["https://example.com"],
+            "stores": ["calendar"]
+        },
+        "reach_digest": "sha256:example",
+        "acts_allowed": false,
+        "picks": {"apps": ["Calendar"], "sites": [], "stores": {"calendar": ["picked"]}},
+        "granted_at_ms": 1,
+        "machine_uuid": MACHINE
+    })
+}
+
+fn row() -> GrantRow {
+    serde_json::from_value(row_json()).unwrap()
+}
+
+fn snapshot(store: &AbilityGrants) -> Snapshot {
+    store.snapshot(AGENT, ABILITY).unwrap()
+}
+
+fn save(store: &AbilityGrants, row: GrantRow) -> CommittedChange {
+    let expected = store.snapshot(&row.agent_id, &row.ability).unwrap().stamp;
+    store.compare_and_write(row, expected).unwrap().unwrap()
+}
+
+fn assert_unavailable(error: &StoreError) {
+    assert_eq!(error.code(), "ability_grants_unavailable");
+}
+
+#[test]
+fn missing_store_is_empty_and_first_durable_write_round_trips() {
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    assert_eq!(
+        snapshot(&store),
+        Snapshot {
+            row: None,
+            stamp: Stamp::default()
+        }
+    );
+    assert!(store.rows_for_agent(AGENT).unwrap().is_empty());
+    assert!(!home.path().exists());
+
+    let mut unbound = row();
+    unbound.machine_uuid = Some("not-the-current-machine".into());
+    assert_eq!(
+        save(&store, unbound),
+        CommittedChange {
+            agent_id: AGENT.into(),
+            ability: ABILITY.into(),
+            state: AccessState::Granted,
+            row_removed: false
+        }
+    );
+    let document: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    assert_eq!(document, json!({"format": 1, "rows": [row_json()]}));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(home.path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!home.path().with_file_name("agent-grants.json").exists());
+    assert_eq!(snapshot(&store).stamp.generation, 1);
+    drop(store);
+
+    let reopened = home.store(Some(MACHINE));
+    assert_eq!(
+        snapshot(&reopened),
+        Snapshot {
+            row: Some(row()),
+            stamp: Stamp::default()
+        }
+    );
+    assert!(reopened.rows_for_agent(AGENT).unwrap()[0].durable());
+    assert!(reopened.rows_for_agent("other-agent").unwrap().is_empty());
+}
+
+fn assert_refuses_all_mutations(store: &AbilityGrants) {
+    assert_unavailable(
+        &store
+            .compare_and_write(row(), Stamp::default())
+            .unwrap_err(),
+    );
+    assert_unavailable(&store.revoke(AGENT, ABILITY).unwrap_err());
+    assert_unavailable(&store.remove_ability(ABILITY).unwrap_err());
+}
+
+#[test]
+fn document_rejects_duplicate_pairs_and_unknown_or_missing_members() {
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    let mut unknown_row_member = row_json();
+    unknown_row_member["generation"] = json!(1);
+    let mut missing_row_member = row_json();
+    missing_row_member
+        .as_object_mut()
+        .unwrap()
+        .remove("machine_uuid");
+    let mut unknown_nested_member = row_json();
+    unknown_nested_member["reach"]["apps"][0]["linux"]["bundle_id"] = json!("unexpected");
+    let mut missing_nested_member = row_json();
+    missing_nested_member["picks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("apps");
+    let mut positional_picks = row_json();
+    positional_picks["picks"] = json!([[], [], {}]);
+    for (document, duplicate) in [
+        (json!({"format": 1, "rows": [row_json(), row_json()]}), true),
+        (
+            json!({"format": 1, "rows": [], "unrecognized": true}),
+            false,
+        ),
+        (json!({"format": 1}), false),
+        (json!([1, []]), false),
+        (json!({"format": 1, "rows": [unknown_row_member]}), false),
+        (json!({"format": 1, "rows": [missing_row_member]}), false),
+        (json!({"format": 1, "rows": [unknown_nested_member]}), false),
+        (json!({"format": 1, "rows": [missing_nested_member]}), false),
+        (json!({"format": 1, "rows": [positional_picks]}), false),
+    ] {
+        let contents = serde_json::to_vec(&document).unwrap();
+        home.seed(&contents);
+        let error = store.snapshot(AGENT, ABILITY).unwrap_err();
+        assert!(
+            match error {
+                StoreError::DuplicatePair => duplicate,
+                StoreError::Malformed(_) => !duplicate,
+                other => panic!("wrong error for {document}: {other:?}"),
+            },
+            "wrong error for {document}"
+        );
+        assert_unavailable(&error);
+        assert_refuses_all_mutations(&store);
+        assert_eq!(fs::read(home.path()).unwrap(), contents);
+    }
+}
+
+#[test]
+fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
+    let home = DataHome::new();
+    let mut store = home.store(Some(MACHINE));
+    save(&store, row());
+    for (bytes, fault) in [
+        (fs::read(home.path()).unwrap(), Some(Fault::Read)),
+        (b"\xffnot JSON".to_vec(), None),
+        (br#"{"format":2,"rows":[]}"#.to_vec(), None),
+    ] {
+        home.seed(&bytes);
+        store.storage.fault = fault;
+        let error = store.snapshot(AGENT, ABILITY).unwrap_err();
+        match error {
+            StoreError::Read(ref error) => {
+                assert_eq!(fault, Some(Fault::Read));
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+            StoreError::Malformed(_) => assert_eq!(bytes, b"\xffnot JSON"),
+            StoreError::UnsupportedFormat(version) => assert_eq!(version, 2),
+            other => panic!("unexpected refusal: {other:?}"),
+        }
+        assert_unavailable(&error);
+        assert_unavailable(&store.rows_for_agent(AGENT).unwrap_err());
+        assert_refuses_all_mutations(&store);
+        assert_eq!(fs::read(home.path()).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
+    for fault in [Fault::Write, Fault::Rename] {
+        let home = DataHome::new();
+        let mut store = home.store(Some(MACHINE));
+        save(&store, row());
+        let mut other = row();
+        other.agent_id = "other".into();
+        save(&store, other.clone());
+        let before = snapshot(&store);
+        let contents = fs::read(home.path()).unwrap();
+        let mut updated = row();
+        updated.granted_at_ms = 9;
+        store.storage.fault = Some(fault);
+
+        for error in [
+            store.compare_and_write(updated, before.stamp).unwrap_err(),
+            store.revoke(AGENT, ABILITY).unwrap_err(),
+            store.remove_ability(ABILITY).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, StoreError::Write(_)),
+                "{fault:?}: {error:?}"
+            );
+            assert_unavailable(&error);
+        }
+        let after = snapshot(&store);
+        assert_eq!(after.row, before.row);
+        assert_eq!(after.stamp.generation, before.stamp.generation);
+        assert_eq!(after.stamp.removal_epoch, before.stamp.removal_epoch + 1);
+        assert_eq!(
+            store.snapshot("other", ABILITY).unwrap().stamp.generation,
+            1
+        );
+        assert_eq!(fs::read(home.path()).unwrap(), contents);
+        assert_eq!(
+            fs::read_dir(home.path().parent().unwrap()).unwrap().count(),
+            1
+        );
+
+        drop(store);
+        let restarted = home.store(Some(MACHINE));
+        assert_eq!(
+            snapshot(&restarted),
+            Snapshot {
+                row: Some(row()),
+                stamp: Stamp::default()
+            }
+        );
+        assert_eq!(restarted.rows_for_agent("other").unwrap(), vec![other]);
+    }
+}
+
+#[test]
+fn no_machine_keeps_grants_in_memory_without_creating_a_file() {
+    let home = DataHome::new();
+    let store = home.store(None);
+    assert_eq!(save(&store, row()).state, AccessState::Granted);
+    let visible = store.rows_for_agent(AGENT).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(!visible[0].durable());
+    let mut unbound = row();
+    unbound.machine_uuid = None;
+    assert_eq!(snapshot(&store).row, Some(unbound));
+    assert!(!home.path().exists());
+
+    drop(store);
+    assert_eq!(
+        snapshot(&home.store(None)),
+        Snapshot {
+            row: None,
+            stamp: Stamp::default()
+        }
+    );
+}
+
+#[test]
+fn no_machine_leaves_stored_rows_inert_even_on_revoke_and_removal() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    let bytes = fs::read(home.path()).unwrap();
+    let store = home.store(None);
+    assert!(snapshot(&store).row.is_none());
+    assert!(store.rows_for_agent(AGENT).unwrap().is_empty());
+    assert!(store.revoke(AGENT, ABILITY).unwrap().is_none());
+    assert_eq!(snapshot(&store).stamp.generation, 1);
+    assert!(store.remove_ability(ABILITY).unwrap().is_empty());
+
+    save(&store, row());
+    assert!(!snapshot(&store).row.unwrap().durable());
+    let revoked = store.revoke(AGENT, ABILITY).unwrap().unwrap();
+    assert_eq!(revoked.state, AccessState::None);
+    assert!(revoked.row_removed);
+    assert!(snapshot(&store).row.is_none());
+
+    save(&store, row());
+    let removed = store.remove_ability(ABILITY).unwrap();
+    assert_eq!(removed, [revoked]);
+    assert!(snapshot(&store).row.is_none());
+    assert_eq!(fs::read(home.path()).unwrap(), bytes);
+    drop(store);
+    assert_eq!(snapshot(&home.store(Some(MACHINE))).row, Some(row()));
+}
+
+#[test]
+fn stored_grant_for_another_machine_is_not_visible() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    let store = home.store(Some("other-machine"));
+    assert!(snapshot(&store).row.is_none());
+    assert!(store.rows_for_agent(AGENT).unwrap().is_empty());
+}
+
+#[test]
+fn pair_generations_guard_absent_revoke_write_replacement_and_removal() {
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    let absent_stamp = snapshot(&store).stamp;
+    assert_eq!(
+        store.revoke(AGENT, ABILITY).unwrap().unwrap(),
+        CommittedChange {
+            agent_id: AGENT.into(),
+            ability: ABILITY.into(),
+            state: AccessState::None,
+            row_removed: false
+        }
+    );
+    assert_eq!(snapshot(&store).stamp.generation, 1);
+    assert!(store
+        .compare_and_write(row(), absent_stamp)
+        .unwrap()
+        .is_none());
+    assert!(!home.path().exists());
+
+    save(&store, row());
+    let first = snapshot(&store).stamp;
+    assert_eq!(first.generation, 2);
+    let mut replacement = row();
+    replacement.granted_at_ms = 2;
+    save(&store, replacement.clone());
+    assert_eq!(snapshot(&store).stamp.generation, 3);
+    assert!(store.compare_and_write(row(), first).unwrap().is_none());
+    assert_eq!(snapshot(&store).row, Some(replacement));
+
+    let mut other = row();
+    other.agent_id = "other".into();
+    save(&store, other);
+    let absent = store.snapshot("third", ABILITY).unwrap().stamp;
+    let mut unrelated = row();
+    unrelated.ability = "@cortexkit/ability-mail".into();
+    save(&store, unrelated.clone());
+    let changes = store.remove_ability(ABILITY).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].agent_id, AGENT);
+    assert_eq!(changes[1].agent_id, "other");
+    assert!(changes.iter().all(|change| change.row_removed
+        && change.ability == ABILITY
+        && change.state == AccessState::None));
+    assert_eq!(
+        snapshot(&store).stamp,
+        Stamp {
+            generation: 4,
+            removal_epoch: 1
+        }
+    );
+    assert_eq!(
+        store.snapshot("other", ABILITY).unwrap().stamp.generation,
+        2
+    );
+    let mut third = row();
+    third.agent_id = "third".into();
+    assert!(store.compare_and_write(third, absent).unwrap().is_none());
+    assert_eq!(store.rows_for_agent(AGENT).unwrap(), [unrelated.clone()]);
+    assert!(store.rows_for_agent("other").unwrap().is_empty());
+    drop(store);
+    let reopened = home.store(Some(MACHINE));
+    assert_eq!(reopened.rows_for_agent(AGENT).unwrap(), [unrelated]);
+    assert_eq!(snapshot(&reopened).stamp, Stamp::default());
+}
