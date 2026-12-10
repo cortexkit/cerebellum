@@ -308,7 +308,11 @@ jobs:
         run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
 
       - name: Packaged-ability library tests (test-support)
-        run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'test-support', '--lib')
+        run: |
+          $filters = @( & python scripts/lib/test-support-filters.py )
+          if ($LASTEXITCODE -ne 0) { throw 'deriving the test-support-only tests failed' }
+          if (-not $filters -or $filters.Count -eq 0) { throw 'the derived test-support-only list is empty; refusing to pass nothing' }
+          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'test-support', '--lib') -TestArgs ($filters + @('--exact'))
 
   real-browser:
     name: Real browser predicates (${{ matrix.image }})
