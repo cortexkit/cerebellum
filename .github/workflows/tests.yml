@@ -95,7 +95,8 @@ jobs:
         run: node extension/test-gate.mjs
 
       # CI and local contributors use the same verification script so their
-      # definitions cannot drift apart.
+      # definitions cannot drift apart. The gate also runs cerebellum's
+      # test-support library tests, reusing this job's workspace build tree.
       - name: Rust test gate
         run: ./scripts/rust-test-gate.sh
 
@@ -305,6 +306,9 @@ jobs:
 
       - name: Native Rust workspace tests
         run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
+
+      - name: Packaged-ability library tests (test-support)
+        run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'test-support', '--lib')
 
   real-browser:
     name: Real browser predicates (${{ matrix.image }})

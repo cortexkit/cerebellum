@@ -11,7 +11,7 @@ use cerebellum_computer::dispatch::MutationGate;
 use cerebellum_computer::platform::ProcessGrant;
 use std::time::Duration;
 
-#[cfg(all(test, feature = "test-support", not(windows)))]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
 
 // Resolution uses the same blocking capacity and bound as the lane's lookup.
