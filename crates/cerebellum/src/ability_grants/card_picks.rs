@@ -6,7 +6,7 @@ use cerebellum_ability::{canonical::canonical_json_bytes, page::ScopeChoice, Pla
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, Reach};
+use super::{card_text, card_text::SectionKind, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -81,6 +81,16 @@ pub struct Section {
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
+    #[serde(skip)]
+    item_noun: &'static str,
+}
+
+// Settings need the noun without changing the consent card or its digest.
+#[derive(Serialize)]
+pub(crate) struct ChoiceSection<'a> {
+    #[serde(flatten)]
+    section: &'a Section,
+    item_noun: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
@@ -104,6 +114,17 @@ pub struct OfferedPicks {
 }
 
 impl OfferedPicks {
+    pub(crate) fn choice_sections(&self) -> Vec<ChoiceSection<'_>> {
+        self.card_picks
+            .sections
+            .iter()
+            .map(|section| ChoiceSection {
+                section,
+                item_noun: section.item_noun,
+            })
+            .collect()
+    }
+
     pub fn target(&self, section: &str, id: &str) -> Option<&Target> {
         self.targets.get(section)?.get(id)
     }
@@ -200,9 +221,7 @@ struct Sections {
 impl Sections {
     fn add(
         &mut self,
-        key: &'static str,
-        kind: impl Into<String>,
-        label: &'static str,
+        section_kind: SectionKind,
         entries: impl Iterator<Item = (PickOption, Target)>,
     ) -> bool {
         let (options, targets): (Vec<_>, BTreeMap<_, _>) = entries
@@ -217,13 +236,23 @@ impl Sections {
         if options.len() != targets.len() {
             return false;
         }
+        let text = section_kind.text();
+        let (key, kind) = match section_kind {
+            SectionKind::Apps => ("apps", "ability.apps".into()),
+            SectionKind::Sites => ("sites", "ability.sites".into()),
+            SectionKind::Store(token) => {
+                let key = token.info().scope_key;
+                (key, format!("ability.store.{key}"))
+            }
+        };
         self.sections.push(Section {
             key,
-            kind: kind.into(),
-            label,
+            kind,
+            label: text.label,
             min: 0,
             max: options.len(),
             options,
+            item_noun: text.item_noun,
         });
         self.targets.insert(key, targets);
         true
@@ -268,9 +297,7 @@ pub(super) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     let mut apps: Vec<_> = reach.apps.iter().collect();
     apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
     sections.add(
-        "apps",
-        "ability.apps",
-        card_text::APPS,
+        SectionKind::Apps,
         apps.into_iter().enumerate().filter_map(|(index, app)| {
             use card_text::AppIdentity::*;
             let identity = match platform {
@@ -291,9 +318,7 @@ pub(super) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     let mut sites: Vec<_> = reach.sites.iter().collect();
     sites.sort_unstable();
     sections.add(
-        "sites",
-        "ability.sites",
-        card_text::SITES,
+        SectionKind::Sites,
         sites.into_iter().enumerate().map(|(index, site)| {
             (
                 PickOption {
@@ -305,12 +330,9 @@ pub(super) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         }),
     );
     for (token, choices) in listings {
-        let key = token.info().scope_key;
         let labels = card_text::store_options(&choices);
         if !sections.add(
-            key,
-            format!("ability.store.{key}"),
-            card_text::store_section(token),
+            SectionKind::Store(token),
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {
