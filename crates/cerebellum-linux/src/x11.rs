@@ -1181,7 +1181,12 @@ impl Connection {
                             e.event, e.mode, e.detail
                         ),
                     );
-                    InputReading::Focus(e.event)
+                    InputReading::Focus {
+                        window: e.event,
+                        entered: true,
+                        direct: is_direct_focus(e.mode, e.detail),
+                        sequence,
+                    }
                 }
                 Event::FocusOut(e)
                     if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
@@ -1195,7 +1200,12 @@ impl Connection {
                             e.event, e.mode, e.detail
                         ),
                     );
-                    InputReading::Focus(e.event)
+                    InputReading::Focus {
+                        window: e.event,
+                        entered: false,
+                        direct: is_direct_focus(e.mode, e.detail),
+                        sequence,
+                    }
                 }
                 Event::PropertyNotify(e)
                     if e.response_type & 0x80 == 0
@@ -2152,14 +2162,34 @@ pub enum RawInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputReading {
     Raw(u16, RawInput, u32),
-    ButtonReleased { window: u32, detail: u32, time: u32 },
+    ButtonReleased {
+        window: u32,
+        detail: u32,
+        time: u32,
+    },
     Destroyed(u32),
-    Focus(u32),
+    Focus {
+        window: u32,
+        entered: bool,
+        direct: bool,
+        sequence: u64,
+    },
     ActiveWindowChanged(u64),
     ActiveWindowRequested(u32),
     KeymapChanged,
-    NewKeyboard { sequence: u64, destination: u16 },
+    NewKeyboard {
+        sequence: u64,
+        destination: u16,
+    },
     Group(u8),
+}
+
+fn is_direct_focus(mode: xproto::NotifyMode, detail: xproto::NotifyDetail) -> bool {
+    mode == xproto::NotifyMode::NORMAL
+        && matches!(
+            detail,
+            xproto::NotifyDetail::ANCESTOR | xproto::NotifyDetail::NONLINEAR
+        )
 }
 
 pub enum Reading {

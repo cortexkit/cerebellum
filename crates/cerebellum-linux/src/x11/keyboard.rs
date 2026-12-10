@@ -12,24 +12,15 @@ pub use routing::KeyboardGrabMods;
 impl Connection {
     /// Observe EWMH activation requests and changes to the active-window property.
     pub fn watch_active_window(&self) -> Result<(), Error> {
-        check_request_deadline()?;
-        let root = self.root();
-        let current = self
-            .wire
-            .get_window_attributes(root)?
-            .reply()?
-            .your_event_mask;
-        self.wire
-            .change_window_attributes(
-                root,
-                &xproto::ChangeWindowAttributesAux::new().event_mask(
-                    current
-                        | xproto::EventMask::PROPERTY_CHANGE
-                        | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                ),
-            )?
-            .check()?;
-        Ok(())
+        self.add_event_mask(
+            self.root(),
+            xproto::EventMask::PROPERTY_CHANGE | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+        )
+    }
+
+    /// Subscribe to genuine core focus events on the input observer's wire.
+    pub fn watch_core_focus(&self, window: u32) -> Result<(), Error> {
+        self.add_event_mask(window, xproto::EventMask::FOCUS_CHANGE)
     }
 
     /// Read a bounded prefix of an EWMH window title or ICCCM window class.
@@ -71,24 +62,25 @@ impl Connection {
 
     /// Subscribe on the same connection that drains input and takes the grab.
     pub fn watch_keyboard_focus(&self, window: u32) -> Result<(), Error> {
-        check_request_deadline()?;
-        for (window, mask) in [
-            (window, xproto::EventMask::FOCUS_CHANGE),
-            (self.root(), xproto::EventMask::PROPERTY_CHANGE),
-        ] {
-            let current = self
-                .wire
-                .get_window_attributes(window)?
-                .reply()?
-                .your_event_mask;
-            self.wire
-                .change_window_attributes(
-                    window,
-                    &xproto::ChangeWindowAttributesAux::new().event_mask(current | mask),
-                )?
-                .check()?;
-        }
+        self.watch_core_focus(window)?;
+        self.add_event_mask(self.root(), xproto::EventMask::PROPERTY_CHANGE)?;
         self.check()
+    }
+
+    fn add_event_mask(&self, window: u32, mask: xproto::EventMask) -> Result<(), Error> {
+        check_request_deadline()?;
+        let current = self
+            .wire
+            .get_window_attributes(window)?
+            .reply()?
+            .your_event_mask;
+        self.wire
+            .change_window_attributes(
+                window,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(current | mask),
+            )?
+            .check()?;
+        Ok(())
     }
 
     /// Read only the EWMH UTF-8 name; do not substitute a legacy title.

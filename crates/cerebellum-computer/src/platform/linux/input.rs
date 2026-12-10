@@ -54,6 +54,7 @@ impl Seat {
             inputs: 0,
             focus_watch: None,
             focus_changes: 0,
+            focus_order: 0,
             active_changes: ActiveChanges::default(),
         };
         if !observer.devices.has_physical_slave || !connection.xtest_available() {
@@ -399,6 +400,7 @@ impl Seat {
                     stamp,
                     holders: 1,
                     front_requests: 0,
+                    focus: EndpointFocus::default(),
                 },
             );
             stamp
@@ -500,6 +502,7 @@ struct Observer {
     inputs: u64,
     focus_watch: Option<u32>,
     focus_changes: u64,
+    focus_order: u64,
     active_changes: ActiveChanges,
 }
 
@@ -513,6 +516,21 @@ struct WindowWatch {
     stamp: u64,
     holders: usize,
     front_requests: u64,
+    focus: EndpointFocus,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EndpointFocus {
+    entered: FocusNotices,
+    left: FocusNotices,
+    ambiguous: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FocusNotices {
+    count: u64,
+    sequence: u64,
+    order: u64,
 }
 
 impl Observer {
@@ -572,14 +590,39 @@ impl Observer {
                 InputReading::Destroyed(id) => {
                     self.watches.remove(&id);
                 }
-                InputReading::Focus(id) if self.focus_watch == Some(id) => {
-                    self.focus_changes = self.focus_changes.wrapping_add(1);
-                    #[cfg(feature = "desk-probe")]
-                    cerebellum_linux::desk_trace::note(
-                        "X11 focus watch",
-                        "advance generation for watched focus event",
-                        format_args!("xid={id:#x} generation={}", self.focus_changes),
-                    );
+                InputReading::Focus {
+                    window,
+                    entered,
+                    direct,
+                    sequence,
+                } => {
+                    if self.focus_watch == Some(window) {
+                        self.focus_changes = self.focus_changes.wrapping_add(1);
+                        #[cfg(feature = "desk-probe")]
+                        cerebellum_linux::desk_trace::note(
+                            "X11 focus watch",
+                            "advance generation for watched focus event",
+                            format_args!("xid={window:#x} generation={}", self.focus_changes),
+                        );
+                    }
+                    if let Some(window) = self.watches.get_mut(&window) {
+                        self.focus_order = self.focus_order.wrapping_add(1);
+                        let focus = &mut window.focus;
+                        if direct {
+                            let notices = if entered {
+                                &mut focus.entered
+                            } else {
+                                &mut focus.left
+                            };
+                            *notices = FocusNotices {
+                                count: notices.count.wrapping_add(1),
+                                sequence,
+                                order: self.focus_order,
+                            };
+                        } else {
+                            focus.ambiguous = focus.ambiguous.wrapping_add(1);
+                        }
+                    }
                 }
                 InputReading::ActiveWindowChanged(sequence) => {
                     self.active_changes.count = self.active_changes.count.wrapping_add(1);
@@ -597,7 +640,6 @@ impl Observer {
                         watch.front_requests = watch.front_requests.wrapping_add(1);
                     }
                 }
-                InputReading::Focus(_) => {}
                 InputReading::ButtonReleased { .. } => {}
                 InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
                 InputReading::Group(group) if group != self.last_group => {
@@ -987,6 +1029,7 @@ mod pivot_tests {
             inputs: 0,
             focus_watch: None,
             focus_changes: 0,
+            focus_order: 0,
             active_changes: ActiveChanges::default(),
         }
     }

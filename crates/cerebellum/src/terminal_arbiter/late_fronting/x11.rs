@@ -30,11 +30,15 @@ pub(super) fn start(
             Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
             &|| stop.load(Ordering::Acquire) != 0,
         );
+        // The recorder can block on persistence. It must not keep the
+        // observer connection alive after the watch ends.
+        drop(host);
         WATCHES.lock().unwrap().remove(&key);
         if let (Some(record), Some(result)) = (recorder, result) {
             use LateRestoreStatus::*;
             let status = match result.status {
                 Restored => "restored",
+                RestoredWithInputRace => "restored_with_input_race",
                 Person => "skipped_person",
                 Coverage => "skipped_coverage",
                 Stale => "skipped_stale",
@@ -42,7 +46,7 @@ pub(super) fn start(
             };
             record(json!({"cleanup": "restore", "target_xid": result.target,
                 "previous_xid": result.previous, "restore": status,
-                "person_input_during_fronting": matches!(result.status, Person)}));
+                "person_input_during_fronting": matches!(result.status, Person | RestoredWithInputRace)}));
         }
     });
 }

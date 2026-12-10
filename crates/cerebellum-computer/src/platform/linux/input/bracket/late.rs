@@ -2,7 +2,7 @@
 
 use super::{Restore, Seat, WindowRecord, POLL, RESTORE_WAIT};
 use crate::dispatch::RestoreOutcome;
-use crate::platform::linux::input::ActiveChanges;
+use crate::platform::linux::input::{ActiveChanges, EndpointFocus};
 use cerebellum_linux::x11;
 use std::time::{Duration, Instant};
 
@@ -21,13 +21,14 @@ pub struct LateRestore {
 #[derive(Clone, Copy)]
 pub enum LateRestoreStatus {
     Restored,
+    RestoredWithInputRace,
     Person,
     Coverage,
     Stale,
     WmRefused,
 }
 
-use LateRestoreStatus::{Coverage, Person, Restored, Stale, WmRefused};
+use LateRestoreStatus::{Coverage, Person, Restored, RestoredWithInputRace, Stale, WmRefused};
 
 #[derive(Clone, Copy)]
 pub(super) struct History {
@@ -35,21 +36,33 @@ pub(super) struct History {
     changes: u64,
     target_requests: u64,
     previous_requests: u64,
+    focus: CoreTransition,
 }
 
 impl History {
     pub(super) fn before_request(seat: &Seat, target: u32, previous: Option<u32>) -> Option<Self> {
+        let previous = previous?;
         seat.connection.watch_active_window().ok()?;
         let mut observer = seat.observer.try_lock().ok()?;
+        // The window records hold the subscription until the last owner
+        // drops. Include events from before the send, not just after cutoff.
+        seat.connection.watch_core_focus(previous).ok()?;
+        seat.connection.watch_core_focus(target).ok()?;
         seat.consume(&mut observer, None, None).ok()?;
-        if seat.connection.active_window().ok()? != previous {
+        if seat.connection.active_window().ok()? != Some(previous) {
             return None;
         }
+        let target = observer.watches.get(&target)?;
+        let previous = observer.watches.get(&previous)?;
         Some(Self {
             inputs: observer.inputs,
             changes: observer.active_changes.count,
-            target_requests: observer.watches.get(&target)?.front_requests,
-            previous_requests: observer.watches.get(&previous?)?.front_requests,
+            target_requests: target.front_requests,
+            previous_requests: previous.front_requests,
+            focus: CoreTransition {
+                from: previous.focus,
+                to: target.focus,
+            },
         })
     }
 
@@ -59,7 +72,7 @@ impl History {
         previous: &WindowRecord,
         requested_restore: bool,
         require_above: bool,
-    ) -> Result<ActiveChanges, LateRestoreStatus> {
+    ) -> Result<Observation, LateRestoreStatus> {
         let seat = &restore.seat;
         let mut observer = seat.observer.try_lock().map_err(|_| Coverage)?;
         seat.consume(&mut observer, None, None)
@@ -87,10 +100,70 @@ impl History {
         {
             return Err(Stale);
         }
-        Ok(ActiveChanges {
-            count: observer.active_changes.count.wrapping_sub(self.changes),
-            ..observer.active_changes
+        Ok(Observation {
+            active: ActiveChanges {
+                count: observer.active_changes.count.wrapping_sub(self.changes),
+                ..observer.active_changes
+            },
+            focus: if requested_restore {
+                CoreTransition {
+                    from: target.focus,
+                    to: previous.focus,
+                }
+            } else {
+                CoreTransition {
+                    from: previous.focus,
+                    to: target.focus,
+                }
+            },
         })
+    }
+}
+
+struct Observation {
+    active: ActiveChanges,
+    focus: CoreTransition,
+}
+
+#[derive(Clone, Copy)]
+struct CoreTransition {
+    from: EndpointFocus,
+    to: EndpointFocus,
+}
+
+impl CoreTransition {
+    fn reversed(self) -> Self {
+        Self {
+            from: self.to,
+            to: self.from,
+        }
+    }
+
+    fn landed(self, observed: Self, read_sequence: u64) -> Result<bool, LateRestoreStatus> {
+        // Endpoint events prove departure from one window and arrival at the
+        // other. The property history catches third windows announced by the
+        // window manager. A same-user X client can call XSetInputFocus on an
+        // unsubscribed window and leave that property untouched; that path
+        // can still look like a direct endpoint transition.
+        if observed.from.entered.count != self.from.entered.count
+            || observed.to.left.count != self.to.left.count
+            || observed.from.ambiguous != self.from.ambiguous
+            || observed.to.ambiguous != self.to.ambiguous
+        {
+            return Err(Stale);
+        }
+        let left = observed.from.left;
+        let entered = observed.to.entered;
+        match (
+            left.count.wrapping_sub(self.from.left.count),
+            entered.count.wrapping_sub(self.to.entered.count),
+        ) {
+            (0, 0) | (1, 0) => Ok(false),
+            (1, 1) if left.order < entered.order => {
+                Ok(left.sequence < read_sequence && entered.sequence < read_sequence)
+            }
+            _ => Err(Stale),
+        }
     }
 }
 
@@ -114,27 +187,14 @@ impl ActivationTransition {
     fn observe(
         &mut self,
         active: Option<u32>,
-        core: Option<u32>,
         read_sequence: u64,
         notifications: ActiveChanges,
     ) -> Result<bool, LateRestoreStatus> {
         let changes = notifications.count.wrapping_sub(self.baseline);
-        let [penultimate, latest] = notifications.last_two;
-        // The server puts its last processed request sequence on each event
-        // to this connection. An event at or after GetProperty's sequence
-        // did not change the value returned by that read.
-        let one_before_read = match changes {
-            1 => latest < read_sequence,
-            2 => penultimate < read_sequence && latest >= read_sequence,
-            _ => false,
-        };
         match active {
             // Some window managers publish None during FocusOut. Accept it
-            // only if we actually read it with exactly one notification and
-            // core focus is not on another window. PropertyNotify has no
-            // value: two notifications followed by the target prove nothing
-            // about which window, if any, was active in between.
-            None if one_before_read && core.is_none_or(|id| id == self.from || id == self.to) => {
+            // only if the read can be tied to a single notification.
+            None if one_before_read(changes, notifications.last_two, read_sequence) => {
                 self.saw_no_active = true;
                 Ok(false)
             }
@@ -145,7 +205,32 @@ impl ActivationTransition {
     }
 }
 
+fn one_before_read(changes: u64, [penultimate, latest]: [u64; 2], read_sequence: u64) -> bool {
+    // The server puts its last processed request sequence on each event
+    // to this connection. An event at or after GetProperty's sequence
+    // did not change the value returned by that read.
+    match changes {
+        1 => latest < read_sequence,
+        2 => penultimate < read_sequence && latest >= read_sequence,
+        _ => false,
+    }
+}
+
 impl Restore {
+    pub(super) fn proved_none_before_cutoff(&self, sequence: u64) -> bool {
+        let Some(previous) = &self.previous else {
+            return false;
+        };
+        let Some(history) = self.history.get().copied().flatten() else {
+            return false;
+        };
+        history
+            .changes_after(self, previous, false, false)
+            .is_ok_and(|observed| {
+                one_before_read(observed.active.count, observed.active.last_two, sequence)
+            })
+    }
+
     pub(super) fn watch_late(
         &self,
         bound: Duration,
@@ -162,11 +247,16 @@ impl Restore {
     ) -> Result<LateRestoreStatus, LateRestoreStatus> {
         let end = self.origin + bound;
         let _scope = x11::bracket_scope(end);
+        if self.late_coverage_lost || !self.seat.is_live() {
+            return Err(Coverage);
+        }
         let previous = self.previous.as_ref().ok_or(Stale)?;
         let history = self.history.get().copied().flatten().ok_or(Coverage)?;
         let x = &self.seat.connection;
         let target = self.target.id;
         let mut transition = ActivationTransition::new(previous.id, target, 0);
+        transition.saw_no_active = self.saw_no_active;
+        let mut focus = history.focus;
         let mut restore_end = None;
         let mut restacked = false;
         loop {
@@ -187,19 +277,19 @@ impl Restore {
                 continue;
             };
             let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
-            let core = if active.is_none() {
-                x.input_focus().map_err(|_| Coverage)?
-            } else {
-                None
+            let observed = match history.changes_after(self, previous, restore_end.is_some(), false)
+            {
+                Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                result => result?,
             };
-            let changes = history.changes_after(self, previous, restore_end.is_some(), false)?;
-            if transition.observe(active, core, read_sequence, changes)? {
-                (self.epoch)().map_err(|_| Coverage)?;
+            let landed = transition.observe(active, read_sequence, observed.active)?;
+            let core_landed = focus.landed(observed.focus, read_sequence)?;
+            if landed && core_landed {
                 let expected = active.ok_or(Stale)?;
                 let _grab_scope = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
                 let _grab = x.grab_server().map_err(|_| Coverage)?;
-                if x.active_window().map_err(|_| Coverage)? != Some(expected)
-                    || x.input_focus().map_err(|_| Coverage)? != Some(expected)
+                let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
+                if active != Some(expected)
                     || !previous.viewable_incarnation()
                     || !self.target.viewable_incarnation()
                 {
@@ -221,17 +311,35 @@ impl Restore {
                 {
                     return Err(Stale);
                 }
-                let final_changes =
-                    history.changes_after(self, previous, restore_end.is_some(), will_restack)?;
-                if final_changes.count != changes.count || stopped() {
+                (self.epoch)().map_err(|_| Coverage)?;
+                let final_observed = match history.changes_after(
+                    self,
+                    previous,
+                    restore_end.is_some(),
+                    will_restack,
+                ) {
+                    Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                    result => result?,
+                };
+                if final_observed.active.count != observed.active.count
+                    || !focus.landed(final_observed.focus, read_sequence)?
+                    || stopped()
+                {
                     return Err(Stale);
                 }
                 if restore_end.is_none() {
                     x.request_active(previous.id, Some(target))
                         .map_err(|_| WmRefused)?;
+                    match history.changes_after(self, previous, true, false) {
+                        Err(Person) => return Ok(RestoredWithInputRace),
+                        result => {
+                            result?;
+                        }
+                    }
                     restore_end = Some(end.min(Instant::now() + RESTORE_WAIT));
                     transition =
-                        ActivationTransition::new(target, previous.id, final_changes.count);
+                        ActivationTransition::new(target, previous.id, final_observed.active.count);
+                    focus = final_observed.focus.reversed();
                 } else if !needs_restack {
                     return Ok(Restored);
                 } else if will_restack {
@@ -299,29 +407,29 @@ mod tests {
         let notices = |count, last_two| ActiveChanges { count, last_two };
         let mut transition = ActivationTransition::new(1, 2, 0);
         assert!(matches!(
-            transition.observe(Some(1), None, 4, notices(0, [0, 0])),
+            transition.observe(Some(1), 4, notices(0, [0, 0])),
             Ok(false)
         ));
         assert!(matches!(
-            transition.observe(None, Some(2), 6, notices(1, [0, 5])),
+            transition.observe(None, 6, notices(1, [0, 5])),
             Ok(false)
         ));
         assert!(matches!(
-            transition.observe(None, Some(2), 7, notices(1, [0, 5])),
+            transition.observe(None, 7, notices(1, [0, 5])),
             Ok(false)
         ));
         assert!(matches!(
-            transition.observe(Some(2), None, 9, notices(2, [5, 8])),
+            transition.observe(Some(2), 9, notices(2, [5, 8])),
             Ok(true)
         ));
 
         let mut returning = ActivationTransition::new(2, 1, 2);
         assert!(matches!(
-            returning.observe(None, None, 11, notices(3, [8, 10])),
+            returning.observe(None, 11, notices(3, [8, 10])),
             Ok(false)
         ));
         assert!(matches!(
-            returning.observe(Some(1), None, 13, notices(4, [10, 12])),
+            returning.observe(Some(1), 13, notices(4, [10, 12])),
             Ok(true)
         ));
     }
@@ -334,7 +442,7 @@ mod tests {
             last_two: [4, 5],
         };
         assert!(matches!(
-            transition.observe(None, Some(2), 6, both_before),
+            transition.observe(None, 6, both_before),
             Err(Stale)
         ));
         let both_after = ActiveChanges {
@@ -342,7 +450,7 @@ mod tests {
             last_two: [6, 7],
         };
         assert!(matches!(
-            transition.observe(None, Some(2), 6, both_after),
+            transition.observe(None, 6, both_after),
             Err(Stale)
         ));
         let across_read = ActiveChanges {
@@ -350,11 +458,11 @@ mod tests {
             last_two: [5, 6],
         };
         assert!(matches!(
-            transition.observe(None, Some(2), 6, across_read),
+            transition.observe(None, 6, across_read),
             Ok(false)
         ));
         assert!(matches!(
-            transition.observe(Some(2), None, 8, across_read),
+            transition.observe(Some(2), 8, across_read),
             Ok(true)
         ));
     }
@@ -367,7 +475,7 @@ mod tests {
             last_two: [1, 2],
         };
         assert!(matches!(
-            transition.observe(Some(2), None, 3, changes),
+            transition.observe(Some(2), 3, changes),
             Err(Stale)
         ));
     }
@@ -379,21 +487,63 @@ mod tests {
             count: 1,
             last_two: [0, 1],
         };
-        assert!(matches!(
-            transition.observe(None, Some(3), 2, first),
-            Err(Stale)
-        ));
-        assert!(matches!(
-            transition.observe(None, Some(2), 2, first),
-            Ok(false)
-        ));
+        assert!(matches!(transition.observe(None, 2, first), Ok(false)));
         let second = ActiveChanges {
             count: 2,
             last_two: [1, 3],
         };
+        assert!(matches!(transition.observe(Some(3), 4, second), Err(Stale)));
+    }
+
+    #[test]
+    fn a_second_none_notification_is_stale() {
+        let mut transition = ActivationTransition::new(1, 2, 0);
         assert!(matches!(
-            transition.observe(Some(3), None, 4, second),
+            transition.observe(
+                None,
+                2,
+                ActiveChanges {
+                    count: 1,
+                    last_two: [0, 1]
+                }
+            ),
+            Ok(false)
+        ));
+        assert!(matches!(
+            transition.observe(
+                None,
+                4,
+                ActiveChanges {
+                    count: 2,
+                    last_two: [1, 3]
+                }
+            ),
             Err(Stale)
         ));
+    }
+
+    #[test]
+    fn a_landing_needs_ordered_core_events_before_the_property_read() {
+        use crate::platform::linux::input::FocusNotices;
+        let baseline = CoreTransition {
+            from: EndpointFocus::default(),
+            to: EndpointFocus::default(),
+        };
+        let mut seen = baseline;
+        seen.from.left = FocusNotices {
+            sequence: 10,
+            order: 1,
+            count: 1,
+        };
+        assert!(matches!(baseline.landed(seen, 11), Ok(false)));
+        seen.to.entered = FocusNotices {
+            sequence: 11,
+            order: 2,
+            count: 1,
+        };
+        assert!(matches!(baseline.landed(seen, 11), Ok(false)));
+        assert!(matches!(baseline.landed(seen, 12), Ok(true)));
+        seen.from.entered.count += 1;
+        assert!(matches!(baseline.landed(seen, 12), Err(Stale)));
     }
 }

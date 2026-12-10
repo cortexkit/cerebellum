@@ -869,6 +869,8 @@ pub fn run(
             restore_end,
             history: history.clone(),
             late: false,
+            late_coverage_lost: false,
+            saw_no_active: false,
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
         };
@@ -949,7 +951,7 @@ pub fn run(
                 break Ok(true);
             }
             let active = x.active_window().map_err(|_| FOCUS)?;
-            if active != old && active != Some(target.window.id) {
+            if active.is_some() && active != old && active != Some(target.window.id) {
                 break Err(FOCUS);
             }
             std::thread::sleep(POLL);
@@ -1132,6 +1134,8 @@ struct Restore {
     restore_end: Instant,
     history: Arc<std::sync::OnceLock<Option<late::History>>>,
     late: bool,
+    late_coverage_lost: bool,
+    saw_no_active: bool,
     #[cfg(feature = "desk-probe")]
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
@@ -1150,11 +1154,11 @@ impl Restore {
         let x = &self.seat.connection;
         let target = self.target.id;
         let old = self.previous.as_ref().map(|w| w.id);
-        let state = || -> Result<(Option<u32>, bool), &'static str> {
+        let state = || -> Result<(Option<u32>, u64, bool), &'static str> {
             (self.epoch)()?;
-            let now = x.active_window().map_err(|_| UNAVAILABLE)?;
+            let (now, sequence) = x.active_window_at().map_err(|_| UNAVAILABLE)?;
             let input = self.seat.sample()?.inputs != self.sample.inputs;
-            Ok((now, input))
+            Ok((now, sequence, input))
         };
         // Restore declined. `person` is true only when the hardware sample
         // changed; an active-window change, including one made by another
@@ -1201,6 +1205,8 @@ impl Restore {
         // A fresh wire can identify what was left in front, but cannot replay
         // the hardware input or window destruction events that restore needs.
         if x.is_disconnected() {
+            self.late = self.history.get().is_some();
+            self.late_coverage_lost = true;
             return failed();
         }
         loop {
@@ -1212,15 +1218,24 @@ impl Restore {
                 let _settle = (!confirmed).then(|| x11::bracket_scope(self.settle_end));
                 state()
             };
-            let Ok((now, person)) = observed else {
+            let Ok((now, sequence, person)) = observed else {
+                if !self.seat.is_live() {
+                    self.late = self.history.get().is_some();
+                    self.late_coverage_lost = true;
+                    return unreadable();
+                }
                 if !confirmed && Instant::now() >= self.settle_end {
                     self.late = self.history.get().is_some();
                     return failed();
                 }
                 return unreadable();
             };
-            if person || (now != Some(target) && (confirmed || now != old)) {
+            if person || (now != Some(target) && (confirmed || now.is_some() && now != old)) {
                 return skipped(now, person);
+            }
+            if !confirmed && now.is_none() && !self.saw_no_active {
+                let _settle = x11::bracket_scope(self.settle_end);
+                self.saw_no_active = self.proved_none_before_cutoff(sequence);
             }
             if now == Some(target) {
                 if !confirmed && Instant::now() >= self.settle_end {
@@ -1244,7 +1259,7 @@ impl Restore {
             return failed();
         }
         match state() {
-            Ok((now, person)) if person || now != Some(target) => return skipped(now, person),
+            Ok((now, _, person)) if person || now != Some(target) => return skipped(now, person),
             Err(_) => return unreadable(),
             _ => {}
         }
@@ -1272,7 +1287,7 @@ impl Restore {
         });
         let mut restacked = false;
         while Instant::now() < end {
-            let Ok((now, person)) = state() else {
+            let Ok((now, _, person)) = state() else {
                 return unreadable();
             };
             if person || (now != old && now != Some(target)) {
@@ -1295,7 +1310,9 @@ impl Restore {
                 }
                 if !restacked {
                     match state() {
-                        Ok((now, person)) if person || now != old => return skipped(now, person),
+                        Ok((now, _, person)) if person || now != old => {
+                            return skipped(now, person)
+                        }
                         Err(_) => return unreadable(),
                         _ => {}
                     }
