@@ -29,7 +29,9 @@ and grant information without reading personal stores or checking setup.
 Each section in a successful `choices` reply includes `item_noun`, a lowercase
 singular noun with no article. Use it to name a list that still needs a choice,
 for example, “Choose at least one calendar first.” The Cingulate card's
-`card_picks` sections do not include this field.
+`card_picks` sections carry the same `item_noun` from the same table, so the
+greyed Allow reads “Choose at least one calendar first.” The noun is display
+only and is not part of `picks_digest`.
 
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and

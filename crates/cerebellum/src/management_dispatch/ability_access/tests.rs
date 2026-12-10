@@ -497,9 +497,8 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     )
     .await
     .unwrap();
-    let mut sections = json!(card.card_picks.sections);
-    assert!(sections[0].get("item_noun").is_none());
-    sections[0]["item_noun"] = json!("calendar");
+    let sections = json!(card.card_picks.sections);
+    assert_eq!(sections[0]["item_noun"], json!("calendar"));
     let live_id = sections[0]["options"][0]["id"].clone();
     for (covers, ids, expected) in [
         (false, &["live"][..], None),

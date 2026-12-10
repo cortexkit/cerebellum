@@ -57,11 +57,11 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
     assert_eq!(
         serde_json::to_value(&first.card_picks).unwrap(),
         json!({"sections":[
-            {"key":"apps", "kind":"ability.apps", "label":"Apps it may use", "min":0, "max":2, "options":[
+            {"key":"apps", "kind":"ability.apps", "label":"Apps it may use", "min":0, "max":2, "item_noun":"app", "options":[
                 {"id":"1", "label":"com.example.editor"},
                 {"id":"2", "label":"The Installed Editor · com.example.editor (REALTEAM)"}
             ]},
-            {"key":"sites", "kind":"ability.sites", "label":"Sites it may open", "min":0, "max":2, "options":[
+            {"key":"sites", "kind":"ability.sites", "label":"Sites it may open", "min":0, "max":2, "item_noun":"site", "options":[
                 {"id":"0", "label":"https://a.test"}, {"id":"1", "label":"https://z.test"}
             ]}
         ]})
@@ -285,4 +285,114 @@ async fn duplicate_store_options_refuse_the_whole_offer() {
             reason: "choice_id_collision",
         }
     );
+}
+
+#[tokio::test]
+async fn digest_ignores_the_display_only_item_noun() {
+    use cerebellum_ability::canonical::canonical_json_bytes;
+    use sha2::{Digest, Sha256};
+
+    let reach = Reach {
+        apps: vec![AppReach {
+            title: "Editor".into(),
+            macos: Some(MacosIdentity {
+                bundle_id: "com.example.editor".into(),
+                team_id: None,
+            }),
+            windows: None,
+            linux: None,
+        }],
+        sites: vec!["https://example.com".into()],
+        stores: vec![Token::Calendar.as_str().into()],
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |_| {
+            ready(Ok(vec![ScopeChoice {
+                id: "work".into(),
+                label: "Work".into(),
+                kind: None,
+                account: None,
+            }]))
+        },
+    )
+    .await
+    .unwrap();
+    let full = serde_json::to_value(&offer.card_picks).unwrap();
+    let sections = full["sections"].as_array().unwrap();
+    assert!(!sections.is_empty());
+    for section in sections {
+        assert!(
+            section
+                .get("item_noun")
+                .is_some_and(|noun| noun.is_string()),
+            "every card section carries a noun: {section}",
+        );
+    }
+    let mut stripped = full.clone();
+    for section in stripped["sections"].as_array_mut().unwrap() {
+        section.as_object_mut().unwrap().remove("item_noun");
+    }
+    let without_noun = format!(
+        "sha256:{:x}",
+        Sha256::digest(canonical_json_bytes(&stripped))
+    );
+    assert_eq!(offer.picks_digest, without_noun);
+}
+
+#[tokio::test]
+async fn every_item_noun_matches_cingulates_grammar() {
+    let reach = Reach {
+        apps: vec![AppReach {
+            title: "Editor".into(),
+            macos: Some(MacosIdentity {
+                bundle_id: "com.example.editor".into(),
+                team_id: None,
+            }),
+            windows: None,
+            linux: None,
+        }],
+        sites: vec!["https://example.com".into()],
+        stores: Platform::MacOs
+            .tokens()
+            .iter()
+            .map(|token| token.as_str().into())
+            .collect(),
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |_| {
+            ready(Ok(vec![ScopeChoice {
+                id: "work".into(),
+                label: "Work".into(),
+                kind: None,
+                account: None,
+            }]))
+        },
+    )
+    .await
+    .unwrap();
+    let sections = serde_json::to_value(&offer.card_picks).unwrap();
+    let sections = sections["sections"].as_array().unwrap();
+    assert!(!sections.is_empty());
+    for section in sections {
+        let noun = section["item_noun"].as_str().unwrap();
+        assert!(
+            (1..=40).contains(&noun.len()),
+            "noun {noun:?} is 1 to 40 characters",
+        );
+        assert!(
+            noun.bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_lowercase()),
+            "noun {noun:?} is lowercase letters with single spaces",
+        );
+        assert!(
+            !noun.starts_with(' ') && !noun.ends_with(' ') && !noun.contains("  "),
+            "noun {noun:?} has no leading, trailing or doubled spaces",
+        );
+    }
 }

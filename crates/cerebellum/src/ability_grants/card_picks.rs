@@ -81,15 +81,6 @@ pub struct Section {
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
-    #[serde(skip)]
-    item_noun: &'static str,
-}
-
-// Settings need the noun without changing the consent card or its digest.
-#[derive(Serialize)]
-pub(crate) struct ChoiceSection<'a> {
-    #[serde(flatten)]
-    section: &'a Section,
     item_noun: &'static str,
 }
 
@@ -114,15 +105,8 @@ pub struct OfferedPicks {
 }
 
 impl OfferedPicks {
-    pub(crate) fn choice_sections(&self) -> Vec<ChoiceSection<'_>> {
-        self.card_picks
-            .sections
-            .iter()
-            .map(|section| ChoiceSection {
-                section,
-                item_noun: section.item_noun,
-            })
-            .collect()
+    pub(crate) fn choice_sections(&self) -> Vec<&Section> {
+        self.card_picks.sections.iter().collect()
     }
 
     pub fn target(&self, section: &str, id: &str) -> Option<&Target> {
@@ -265,9 +249,22 @@ impl Sections {
         let card_picks = CardPicks {
             sections: self.sections,
         };
-        let canonical = canonical_json_bytes(
-            &serde_json::to_value(&card_picks).expect("pick sections serialize"),
-        );
+        // The item noun names the listed items for the operator's display.
+        // It rides on the card and the settings sections from the same table,
+        // but it is not part of the picks digest, so strip it before hashing
+        // to keep the digest byte-identical for the same options.
+        let mut digest_value = serde_json::to_value(&card_picks).expect("pick sections serialize");
+        if let Some(sections) = digest_value
+            .get_mut("sections")
+            .and_then(|sections| sections.as_array_mut())
+        {
+            for section in sections {
+                if let Some(section) = section.as_object_mut() {
+                    section.remove("item_noun");
+                }
+            }
+        }
+        let canonical = canonical_json_bytes(&digest_value);
         let picks_digest = format!("sha256:{:x}", Sha256::digest(canonical));
         Ok(OfferedPicks {
             card_picks,
