@@ -17,22 +17,42 @@ fn sandbox(handler: Handler) -> JoinHandle<Outcome> {
 }
 
 #[tokio::test]
-async fn not_started_and_route_errors_resume_the_guest() {
+async fn plane_refusals_and_route_errors_resume_the_guest() {
     use crate::ability_runtime::{tests::guard, SeamOutcome};
 
-    for (outcome, code, message) in [
+    for (outcome, vocabulary, code, message) in [
         (
             SeamOutcome::Reply {
                 value: json!({"outcome":"not_started","remedy":"Try again after reading state."}),
                 plane: None,
             },
+            Vocabulary::Browser,
             "not_started",
             "Try again after reading state.",
         ),
         (
             SeamOutcome::error("tool_disabled", "The tool is not served here."),
+            Vocabulary::Browser,
             "tool_disabled",
             "The tool is not served here.",
+        ),
+        (
+            SeamOutcome::Reply {
+                value: json!({"outcome":"secure_field_refused"}),
+                plane: None,
+            },
+            Vocabulary::Computer("computer.write_text"),
+            "secure_field_refused",
+            "secure_field_refused",
+        ),
+        (
+            SeamOutcome::Reply {
+                value: json!({"outcome":"chord_blocked","reason":"session_ending"}),
+                plane: None,
+            },
+            Vocabulary::Computer("computer.keys"),
+            "chord_blocked",
+            "session_ending",
         ),
     ] {
         let (sender, mut requests) = mpsc::unbounded_channel();
@@ -41,7 +61,7 @@ async fn not_started_and_route_errors_resume_the_guest() {
         assert!(complete_slot(
             &guard(),
             request.slot,
-            packaged::seam(outcome, Vocabulary::Browser, "site")
+            packaged::seam(outcome, vocabulary, "app")
         )
         .is_none());
         let outcome = sandbox.await.unwrap();
@@ -70,9 +90,97 @@ async fn a_closed_async_receiver_aborts_instead_of_dropping_the_slot() {
     );
 }
 
+#[tokio::test]
+async fn app_consent_pending_counts_only_earlier_dispatched_acting_blocks() {
+    use crate::ability_runtime::{test_guest::scripted, tests::guard};
+
+    for (prior_action, expected_calls) in [(false, 1), (true, 3)] {
+        let keys = json!({"action":"keys","target":"Fixture","keys":["a"]});
+        let mut blocks = Vec::new();
+        if prior_action {
+            blocks.push((
+                "computer",
+                json!({"action":"read_state","target":"Fixture"}),
+            ));
+            blocks.push(("computer", keys.clone()));
+        }
+        blocks.push(("computer", keys));
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let sandbox = tokio::task::spawn_blocking(move || {
+            Module::load(&scripted(&blocks)).unwrap().invoke(
+                "echo",
+                b"{}",
+                std::time::Instant::now() + Duration::from_secs(5),
+                &Cancel::new(),
+                &Handler(sender),
+            )
+        });
+        let guard = guard();
+        let mut progress = Progress::default();
+        let mut ending = None;
+        for index in 1..=expected_calls {
+            let request = requests.recv().await.unwrap();
+            let args = serde_json::from_slice(&request.bytes).unwrap();
+            assert!(matches!(request.kind, CallKind::Computer));
+            let waiting_for_consent = index == expected_calls;
+            let acting = request::acting(Kind::Computer, &args, true).unwrap();
+            let outcome = if waiting_for_consent {
+                json!({"outcome":"consent_pending","ask_id":"app-card"})
+            } else {
+                json!({"outcome":"completed"})
+            };
+            let mut job = Pending {
+                slot: Some(request.slot),
+                task: tokio::spawn(async move {
+                    let mut reply = BlockReply::answer(packaged::seam(
+                        SeamOutcome::Reply {
+                            value: outcome,
+                            plane: None,
+                        },
+                        Vocabulary::Computer(if acting {
+                            "computer.keys"
+                        } else {
+                            "computer.read_state"
+                        }),
+                        "app",
+                    ));
+                    reply.dispatched = !waiting_for_consent;
+                    reply
+                }),
+                acting,
+                commit: Arc::default(),
+            };
+            let reply = (&mut job.task).await.unwrap();
+            job.record_reply_progress(&mut progress, reply.dispatched);
+            ending = complete_slot(&guard, job.slot.take().unwrap(), reply.answer);
+            assert_eq!(ending.is_some(), waiting_for_consent, "{ending:?}");
+        }
+        let outcome = sandbox.await.unwrap();
+        progress.host_calls = outcome.host_calls;
+        let Failure::Reply(mut reply) =
+            packaged::failed(outcome.result.unwrap_err(), ending, &guard)
+        else {
+            panic!("expected a terminal consent reply");
+        };
+        progress.annotate_failure(&mut reply);
+        assert_eq!(reply["outcome"], "consent_pending");
+        assert_eq!(reply["ask_id"], "app-card");
+        assert_eq!(
+            reply["ability_progress"],
+            json!({"host_calls":expected_calls,"acted":prior_action})
+        );
+        assert_eq!(
+            reply["remedy"].as_str(),
+            prior_action
+                .then_some("Earlier steps may already have run; check before calling again.")
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum End {
     DeadlineAfterCommit,
+    DeadlineBeforeMutation,
     Stalled,
     CancelAfterCommit,
 }
@@ -100,9 +208,20 @@ async fn arbiter(end: End) -> Value {
     let mut chosen = terminal.watch_reply();
     let worker = async move {
         task_terminal.register_packaged_invocation();
-        let witness = task_terminal.witness.linked();
-        if matches!(end, End::DeadlineAfterCommit | End::CancelAfterCommit) {
-            witness.mark_committed();
+        let commit = Arc::new(CommitFacts::default());
+        if matches!(
+            end,
+            End::DeadlineAfterCommit | End::DeadlineBeforeMutation | End::CancelAfterCommit
+        ) {
+            task_terminal.witness.mark_committed();
+        }
+        if matches!(end, End::DeadlineAfterCommit) {
+            BLOCK_COMMIT
+                .scope(commit.clone(), async {
+                    assert!(task_terminal.gate.begin_mutation());
+                    super::super::CommitRefusals::current().record_mutation_commit();
+                })
+                .await;
         }
         tokio::time::sleep_until(deadline).await;
         if matches!(end, End::CancelAfterCommit) {
@@ -119,7 +238,7 @@ async fn arbiter(end: End) -> Value {
             slot: None,
             task: tokio::spawn(future::pending()),
             acting: true,
-            witness,
+            commit,
         };
         let abort_task = job.task.abort_handle();
         let mut progress = Progress {
@@ -160,6 +279,14 @@ async fn packaged_deadline_reply_wins_after_grace_and_counts_a_committed_action(
         json!({"outcome":"ability_deadline",
         "remedy":"Earlier steps may already have run; check before calling again.",
         "ability_progress":{"host_calls":1,"acted":true}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn packaged_deadline_before_the_mutation_does_not_count_an_early_journal_commit() {
+    assert_eq!(
+        arbiter(End::DeadlineBeforeMutation).await,
+        json!({"outcome":"ability_deadline","ability_progress":{"host_calls":1,"acted":false}})
     );
 }
 

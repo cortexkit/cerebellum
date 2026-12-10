@@ -313,7 +313,7 @@ async fn native_events_read_rechecks_its_original_grant_after_reserving() {
         store.revoke(AGENT, CALENDAR).unwrap();
         row.picks
             .stores
-            .insert("calendar".into(), vec!["first".into()]);
+            .insert(Token::Calendar.as_str().into(), vec!["first".into()]);
         let stamp = store.snapshot(AGENT, CALENDAR).unwrap().stamp;
         store.compare_and_write(row, stamp).unwrap().unwrap();
     }));
@@ -333,6 +333,76 @@ async fn native_events_read_rechecks_its_original_grant_after_reserving() {
         fixture.source.steps.lock().unwrap().is_empty(),
         "the old picks must not reach the source"
     );
+}
+
+fn calendar_unit(fixture: &Fixture) -> &SourceUnit {
+    fixture
+        .planes
+        .management
+        .abilities
+        .units
+        .for_token(Token::Calendar)
+        .unwrap()
+}
+
+async fn hold_calendar(unit: &SourceUnit) -> crate::ability_source::SourceLease {
+    unit.arrive(Arc::new(TerminalArbiter::new(request(json!({})))))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
+fn regrant_first_calendar(fixture: &Fixture, ability: &str) {
+    let store = fixture.store();
+    let mut row = store.snapshot(AGENT, ability).unwrap().row.unwrap();
+    let token = Token::Calendar.as_str();
+    assert_eq!(row.picks.stores[token], ["second"]);
+    store.revoke(AGENT, ability).unwrap().unwrap();
+    row.picks.stores.insert(token.into(), vec!["first".into()]);
+    store
+        .compare_and_write(row, store.snapshot(AGENT, ability).unwrap().stamp)
+        .unwrap()
+        .unwrap();
+}
+
+async fn wait_for_queued_calendar(unit: &SourceUnit) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !unit.has_users_for_test(2) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ability read must queue behind the held calendar lease");
+}
+
+#[tokio::test]
+async fn native_events_read_does_not_use_old_picks_after_its_lease_wait() {
+    let fixture = Fixture::new(None);
+    fixture.head();
+    fixture.seed(AGENT);
+    let unit = calendar_unit(&fixture);
+    let lease = hold_calendar(unit).await;
+    let call = fixture.call(
+        CHANNEL,
+        CALENDAR,
+        "events.list",
+        json!({"from_ms":0,"to_ms":60_000}),
+        None,
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        () = wait_for_queued_calendar(unit) => {},
+        reply = &mut call => panic!("the call must wait on its lease: {reply:?}"),
+    }
+    regrant_first_calendar(&fixture, CALENDAR);
+    drop(lease);
+
+    let (kind, reply) = call.await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    assert!(reply.get("ability_progress").is_none());
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

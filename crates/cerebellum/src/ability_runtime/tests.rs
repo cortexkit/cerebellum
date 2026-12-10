@@ -15,6 +15,8 @@ use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
 
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+mod app_consent;
 #[cfg(feature = "test-support")]
 mod own_browser;
 
@@ -59,6 +61,14 @@ pub(super) fn guard() -> Arc<InvocationGuard> {
 }
 
 pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
+    let store = Arc::new(AbilityGrants::in_memory());
+    (bind_site_guard(&store, None), store)
+}
+
+fn bind_site_guard(
+    store: &Arc<AbilityGrants>,
+    deadline: Option<tokio::time::Instant>,
+) -> Arc<InvocationGuard> {
     let row = GrantRow {
         agent_id: "fixture-ability-agent".into(),
         ability: "@fixture/read-test".into(),
@@ -77,7 +87,6 @@ pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
         granted_at_ms: 1,
         machine_uuid: None,
     };
-    let store = Arc::new(AbilityGrants::in_memory());
     let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
     store
         .compare_and_write(row.clone(), snapshot().stamp)
@@ -89,8 +98,7 @@ pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
         reach_digest: row.reach_digest.clone(),
         acts: row.acts_allowed,
     };
-    let guard = InvocationGuard::bind(&store, &row, snapshot().stamp, version, None, None).unwrap();
-    (guard, store)
+    InvocationGuard::bind(store, &row, snapshot().stamp, version, deadline, None).unwrap()
 }
 
 fn planes() -> Planes {

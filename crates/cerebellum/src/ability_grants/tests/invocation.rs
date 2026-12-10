@@ -103,6 +103,31 @@ async fn failed_revoke_keeps_the_slot_live_but_failed_removal_aborts_it() {
     plane.await.unwrap();
 }
 
+#[tokio::test]
+async fn failed_revoke_does_not_replace_the_held_plane_result() {
+    let home = DataHome::new();
+    let mut store = home.store(Some(MACHINE));
+    save(&store, row());
+    store.storage.fault = Some(Fault::Rename);
+    let store = Arc::new(store);
+    let guard = bind(&store, None, None);
+    let (release, held) = oneshot::channel();
+    let mut plane = tokio::spawn(async { held.await.unwrap() });
+    let mut waiting = Box::pin(guard.await_or_abort((), &mut plane, |(), code| {
+        panic!("a failed write must not abort the held reply: {code}");
+    }));
+    assert_waiting(waiting.as_mut()).await;
+    assert!(matches!(
+        store.revoke(AGENT, ABILITY),
+        Err(StoreError::Write(_))
+    ));
+    assert_waiting(waiting.as_mut()).await;
+    release.send(42).unwrap();
+    let ((), returned) = waiting.await.unwrap();
+    assert_eq!(returned.unwrap(), 42);
+    assert_eq!(guard.check(), Ok(()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_read_failure_for_another_pair_wakes_the_bound_invocation() {
     let home = DataHome::new();

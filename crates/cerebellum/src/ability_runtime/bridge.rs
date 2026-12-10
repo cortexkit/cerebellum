@@ -9,16 +9,21 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::ability_runtime) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
+}
+
 use super::{
     inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind},
     own_browser::{self, BrowserRun, OwnBrowser},
+    plane::{CommitFacts, BLOCK_COMMIT},
     reply::packaged::{self, Answer, Ending, Vocabulary},
     request, Failure, PlaneCall, Progress, SeamOutcome,
 };
 use crate::{
     ability_grants::InvocationGuard, AcceptedBindFacts, CancelHandle, Planes, TerminalArbiter,
 };
-use cerebellum_core::dispatch_witness::DispatchWitness;
 
 pub(crate) const INFLIGHT_GRACE: Duration = Duration::from_secs(2);
 
@@ -135,16 +140,20 @@ impl Invocation<'_> {
                 finished = Pending::join(&mut pending), if pending.is_some() => {
                     let mut job = pending.take().expect("in-flight call");
                     let result = finished.unwrap_or_else(|_| BlockReply {
-                        dispatched: job.witness.committed(),
+                         dispatched: job.commit.mutation_committed(),
                         answer: Answer::error("internal_failure", "the inner call worker did not finish"),
                         delivered: None,
                     });
-                    progress.acted |= job.acting && result.dispatched;
+                     job.record_reply_progress(progress, result.dispatched);
                     if let Some(slot) = job.slot.take() {
                         ending = complete_slot(&self.guard, slot, result.answer);
-                        if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
-                            marks.delivered(self.planes, &identity, plane, &value);
-                        }
+                         if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
+                             marks.delivered(self.planes, &identity, plane, &value);
+                         }
+                         #[cfg(test)]
+                         if ending.is_none() {
+                             let _ = AFTER_BLOCK_REPLY.try_with(|after_reply| after_reply());
+                         }
                     }
                 }
                 request = requests.recv(), if requests_open && pending.is_none() => {
@@ -228,8 +237,8 @@ impl Invocation<'_> {
         if matches!(kind, CallKind::Browser) {
             facts.identity = browser.identity.clone();
         }
-        let witness = facts.identity.witness.linked();
-        facts.identity.witness = witness.clone();
+        facts.identity.witness = facts.identity.witness.linked();
+        let commit = Arc::new(CommitFacts::default());
         let terminal = Arc::clone(&self.terminal);
         let guard = Arc::clone(&self.guard);
         let request_key = self.request;
@@ -240,43 +249,59 @@ impl Invocation<'_> {
         let browser_park_limit = crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT
             .try_with(|limit| *limit)
             .unwrap_or(Duration::from_secs(120));
+        #[cfg(test)]
+        let computer_park_limit = crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
+            .try_with(|limit| *limit)
+            .ok();
         let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
             Arc::clone(&terminal),
-            crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
-                match kind {
-                    CallKind::Store => BlockReply::answer(
-                        Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
-                    ),
-                    CallKind::Computer | CallKind::Browser => {
-                        let kind = if matches!(kind, CallKind::Computer) {
-                            Kind::Computer
-                        } else {
-                            Kind::OwnBrowser
-                        };
-                        let observation = crate::tool_dispatch::CallObservation::new();
-                        let call = PlaneCall {
-                            conversation_key: &conversation_key,
-                            ..PlaneCall::direct(&planes, &facts, request_key, &observation)
-                        };
-                        if matches!(kind, Kind::OwnBrowser) {
-                            crate::codemode::CALL_MODE
-                                .scope(
-                                    facts.call_mode.clone(),
-                                    crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(
-                                        browser_park_limit,
-                                        crate::permission_scope::WORKER_HOLDER.scope(
-                                            worker_holder,
-                                            Box::pin(plane(call, &guard, kind, &args, &browser)),
+            BLOCK_COMMIT.scope(
+                Arc::clone(&commit),
+                crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
+                    match kind {
+                        CallKind::Store => BlockReply::answer(
+                            Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
+                        ),
+                        CallKind::Computer | CallKind::Browser => {
+                            let kind = if matches!(kind, CallKind::Computer) {
+                                Kind::Computer
+                            } else {
+                                Kind::OwnBrowser
+                            };
+                            let observation = crate::tool_dispatch::CallObservation::new();
+                            let call = PlaneCall {
+                                conversation_key: &conversation_key,
+                                ..PlaneCall::direct(&planes, &facts, request_key, &observation)
+                            };
+                            if matches!(kind, Kind::OwnBrowser) {
+                                crate::codemode::CALL_MODE
+                                    .scope(
+                                        facts.call_mode.clone(),
+                                        crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(
+                                            browser_park_limit,
+                                            crate::permission_scope::WORKER_HOLDER.scope(
+                                                worker_holder,
+                                                Box::pin(plane(
+                                                    call, &guard, kind, &args, &browser,
+                                                )),
+                                            ),
                                         ),
-                                    ),
-                                )
-                                .await
-                        } else {
-                            Box::pin(plane(call, &guard, kind, &args, &browser)).await
+                                    )
+                                    .await
+                            } else {
+                                let block = Box::pin(plane(call, &guard, kind, &args, &browser));
+                                #[cfg(test)]
+                                if let Some(limit) = computer_park_limit {
+                                    return crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
+                                        .scope(limit, block)
+                                        .await;
+                                }
+                                block.await
+                            }
                         }
                     }
-                }
-            }),
+                }),
+            ),
         ));
         Ok(Pending {
             slot: Some(slot),
@@ -287,7 +312,7 @@ impl Invocation<'_> {
                 None => tokio::spawn(job),
             },
             acting,
-            witness,
+            commit,
         })
     }
 }
@@ -339,10 +364,19 @@ struct Pending {
     slot: Option<Slot>,
     task: JoinHandle<BlockReply>,
     acting: bool,
-    witness: DispatchWitness,
+    commit: Arc<CommitFacts>,
 }
 
 impl Pending {
+    fn record_reply_progress(&self, progress: &mut Progress, dispatched: bool) {
+        progress.acted |= self.acting
+            && if self.slot.is_some() {
+                dispatched
+            } else {
+                self.commit.mutation_committed()
+            };
+    }
+
     async fn join(pending: &mut Option<Self>) -> Result<BlockReply, tokio::task::JoinError> {
         (&mut pending.as_mut().expect("in-flight call").task).await
     }
@@ -351,13 +385,12 @@ impl Pending {
         if let Some(slot) = self.slot.take() {
             slot.abort("ability_suppressed");
         }
-        let finished = tokio::time::timeout(INFLIGHT_GRACE, &mut self.task).await;
-        let grace_expired = finished.is_err();
-        let dispatched = match finished {
-            Ok(Ok(reply)) => reply.dispatched,
-            _ => self.witness.committed(),
-        };
-        progress.acted |= self.acting && dispatched;
+        let grace_expired = tokio::time::timeout(INFLIGHT_GRACE, &mut self.task)
+            .await
+            .is_err();
+        // The journal can commit before the final target and lifetime checks.
+        // Only a mutation that crossed its last guard counts for a still-held slot.
+        progress.acted |= self.acting && self.commit.mutation_committed();
         grace_expired
     }
 }

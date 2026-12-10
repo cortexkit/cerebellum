@@ -68,13 +68,19 @@ pub(crate) fn plane_consent_context(
 }
 
 tokio::task_local! {
-    static COMMIT_REFUSAL: Arc<CommitFacts>;
+    pub(super) static BLOCK_COMMIT: Arc<CommitFacts>;
 }
 
 #[derive(Default)]
-struct CommitFacts {
+pub(super) struct CommitFacts {
     refusal: OnceLock<CommitRefused>,
-    process_committed: AtomicBool,
+    mutation_committed: AtomicBool,
+}
+
+impl CommitFacts {
+    pub(super) fn mutation_committed(&self) -> bool {
+        self.mutation_committed.load(Ordering::Acquire)
+    }
 }
 
 /// A guarded dispatch's typed refusal, carried into the blocking job that
@@ -83,7 +89,7 @@ pub(crate) struct CommitRefusals(Option<Arc<CommitFacts>>);
 
 impl CommitRefusals {
     pub(crate) fn current() -> Self {
-        Self(COMMIT_REFUSAL.try_with(Arc::clone).ok())
+        Self(BLOCK_COMMIT.try_with(Arc::clone).ok())
     }
 
     pub(crate) fn record_before_input(&self, refusal: CommitRefused) {
@@ -92,9 +98,9 @@ impl CommitRefusals {
         }
     }
 
-    pub(crate) fn record_process_commit(&self) {
+    pub(crate) fn record_mutation_commit(&self) {
         if let Some(slot) = &self.0 {
-            slot.process_committed.store(true, Ordering::Release);
+            slot.mutation_committed.store(true, Ordering::Release);
         }
     }
 }
@@ -241,8 +247,8 @@ impl<'a> PlaneCall<'a> {
             } else if let Err(reason) = inner.guard.check() {
                 (SeamOutcome::GuardRefused(reason), false)
             } else {
-                let refusal = Arc::new(CommitFacts::default());
-                let outcome = COMMIT_REFUSAL
+                let refusal = BLOCK_COMMIT.try_with(Arc::clone).unwrap_or_default();
+                let outcome = BLOCK_COMMIT
                     .scope(Arc::clone(&refusal), async {
                         let outcome = serve.await;
                         if matches!(outcome, SeamOutcome::Suppressed) || self.suppressed(false) {
@@ -262,8 +268,7 @@ impl<'a> PlaneCall<'a> {
                 // the same batch already crossed its mutation gate.
                 (
                     outcome,
-                    refusal.refusal.get().is_some()
-                        && !refusal.process_committed.load(Ordering::Acquire),
+                    refusal.refusal.get().is_some() && !refusal.mutation_committed(),
                 )
             }
         } else {

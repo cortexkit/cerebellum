@@ -248,6 +248,7 @@ impl BrowserPlane {
                 if let Err(error) = check {
                     return (operation, Err(error));
                 }
+                refusals.record_mutation_commit();
             }
             let result =
                 operation.type_classified(&route_key, &dispatch, &text, clear_first, deadline_ms);

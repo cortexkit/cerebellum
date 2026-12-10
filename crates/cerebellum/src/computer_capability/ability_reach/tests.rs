@@ -112,6 +112,10 @@ fn pick(signer: Option<&str>) -> AppReach {
 }
 
 fn guard(pick: AppReach) -> Arc<InvocationGuard> {
+    guard_until(pick, None)
+}
+
+fn guard_until(pick: AppReach, deadline: Option<tokio::time::Instant>) -> Arc<InvocationGuard> {
     let store = Arc::new(AbilityGrants::in_memory());
     let row = GrantRow {
         agent_id: desk::GRANTEE.into(),
@@ -146,7 +150,7 @@ fn guard(pick: AppReach) -> Arc<InvocationGuard> {
             reach_digest: row.reach_digest.clone(),
             acts: true,
         },
-        None,
+        deadline,
         None,
     )
     .unwrap()
@@ -399,6 +403,37 @@ async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
         .await
         .is_err());
     assert!(carrier.questions().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ability_press_released_after_deadline_never_crosses_the_mutation_gate() {
+    let process = desk::grant();
+    let resolver = desk::MutableTargetResolver::new(TargetResolution::Resolved(process.clone()));
+    let management = desk::management_with(Arc::new(resolver));
+    let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
+    let mut consent = desk::relayed(&carrier);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let guard = guard_until(pick(Some(SIGNER)), Some(deadline));
+    consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
+    let gate = ProcessGate(
+        Arc::new(quarantine::ArbiterGate(None)),
+        ProcessCheck::new(&consent, &management).unwrap(),
+        Some(process),
+    );
+    let (release, held) = tokio::sync::oneshot::channel();
+    let press = tokio::spawn(async move {
+        held.await.unwrap();
+        gate.begin_mutation()
+            .then_some("pressed the fixture element")
+    });
+    assert_eq!(guard.check(), Ok(()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    release.send(()).unwrap();
+    assert_eq!(press.await.unwrap(), None);
+    assert_eq!(
+        guard.check(),
+        Err(crate::ability_grants::GuardRefusal::Deadline)
+    );
 }
 
 #[tokio::test]

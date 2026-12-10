@@ -223,6 +223,40 @@ fn prepare_store_guest(folder: &Path) -> Value {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
+async fn packaged_queued_store_call_aborts_on_regrant_without_reading_either_calendar() {
+    let folder = ScratchDir::new("packaged-queued-store-regrant");
+    let input = prepare_store_guest(folder.path());
+    let fixture = fixture(folder.path());
+    seed(&fixture);
+    let unit = calendar_unit(&fixture);
+    let lease = hold_calendar(unit).await;
+    let call = fixture.call(CHANNEL, NAME, "echo", input, None);
+    tokio::pin!(call);
+    tokio::select! {
+        () = wait_for_queued_calendar(unit) => {},
+        reply = &mut call => panic!("the guest must wait on its store block: {reply:?}"),
+    }
+    regrant_first_calendar(&fixture, NAME);
+
+    // The bridge may wait its in-flight grace, but must not wait for the lease
+    // or the admitted deadline before replying to the caller.
+    let (kind, reply) = tokio::time::timeout(std::time::Duration::from_secs(3), &mut call)
+        .await
+        .expect("a grant change must abort the held guest slot");
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    assert_eq!(
+        reply["ability_progress"],
+        json!({"host_calls":1,"acted":false})
+    );
+    drop(lease);
+    // Take the next FIFO lease so the old block has had its opportunity to run.
+    let _next = hold_calendar(unit).await;
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
 async fn packaged_guest_reads_under_the_grant_and_checks_output_before_replying() {
     let folder = ScratchDir::new("packaged-guarded-source");
     let fixture = fixture(folder.path());
