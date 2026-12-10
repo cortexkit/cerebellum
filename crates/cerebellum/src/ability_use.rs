@@ -381,7 +381,7 @@ impl Call<'_> {
         )
         .await
         .map_err(|error| pick_refusal(error).map_or(Failure::Stopped, Failure::Reply))?;
-        let name = match &self.planes.management.ability_fleet_identity {
+        let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };
