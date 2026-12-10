@@ -247,6 +247,40 @@ async fn management_timeout_refuses_and_withdraws_at_290_seconds() {
 
 #[tokio::test(start_paused = true)]
 async fn management_cancel_withdraws_on_the_open_route_and_discards_a_late_reply() {
+    assert_withdrawal(
+        frame(FrameType::Cancel, (7, 9), 42, Value::Null),
+        Some("cancelled"),
+        "cancelled",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ending_the_management_route_withdraws_confirmation() {
+    assert_withdrawal(
+        frame(FrameType::Goodbye, (7, 9), 0, Value::Null),
+        None,
+        "route_closed",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_the_module_withdraws_management_confirmation() {
+    assert_withdrawal(
+        frame(
+            FrameType::Push,
+            (0, 0),
+            7,
+            json!({"op":"module.draining", "reason":"restart", "deadline_ms":123}),
+        ),
+        Some("module_draining"),
+        "cancelled",
+    )
+    .await;
+}
+
+async fn assert_withdrawal(stop: Frame, terminal_outcome: Option<&str>, audit_reason: &str) {
     let f = Fixture::new();
     let terminal = Arc::new(TerminalArbiter::new(f.request.clone()));
     let cancellation = f.planes.cancellations.register((7, 9, 42));
@@ -277,13 +311,7 @@ async fn management_cancel_withdraws_on_the_open_route_and_discards_a_late_reply
     let daemon = async {
         let control_request = recv(&mut incoming).await;
         assert_eq!(control_request.header.ty, FrameType::Request);
-        crate::handle_frame(
-            frame(FrameType::Cancel, (7, 9), 42, Value::Null),
-            &writer,
-            &f.planes,
-        )
-        .await
-        .unwrap();
+        crate::handle_frame(stop, &writer, &f.planes).await.unwrap();
         let cancel = recv(&mut incoming).await;
         assert_eq!(cancel.header.ty, FrameType::Cancel);
         assert_eq!((cancel.header.channel, cancel.header.epoch), (0, 0));
@@ -296,24 +324,29 @@ async fn management_cancel_withdraws_on_the_open_route_and_discards_a_late_reply
         );
         assert!(!crate::deliver_control_reply(&late, &f.planes));
 
-        let reply = recv(&mut incoming).await;
-        assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(
-            (reply.header.channel, reply.header.epoch, reply.header.corr),
-            (7, 9, 42)
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&reply.body).unwrap(),
-            json!({"outcome":"cancelled"})
-        );
+        if let Some(outcome) = terminal_outcome {
+            let reply = recv(&mut incoming).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(
+                (reply.header.channel, reply.header.epoch, reply.header.corr),
+                (7, 9, 42)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply.body).unwrap(),
+                json!({"outcome": outcome})
+            );
+        }
     };
     tokio::join!(route, daemon);
-    assert!(f.planes.routes.get(7, 9).is_some());
+    assert_eq!(
+        f.planes.routes.get(7, 9).is_some(),
+        terminal_outcome.is_some()
+    );
     assert!(matches!(
         incoming.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
     let audit = f.audit().await;
     assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["reason"], "cancelled");
+    assert_eq!(audit[0]["reason"], audit_reason);
 }
