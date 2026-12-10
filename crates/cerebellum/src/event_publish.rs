@@ -25,6 +25,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::Instant};
 
+use crate::ability_grants::{AccessState, CommittedChange};
+
 mod health;
 mod late_result;
 mod records;
@@ -46,6 +48,7 @@ const PUBLISH_WINDOW: Duration = Duration::from_secs(3);
 const QUEUE_WINDOW: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(30);
 const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
+const ABILITY_ACCESS_CHANGED_EVENT: &str = "ability_access_changed";
 
 /// The transport builds subjects with `cortexkit-bus-naming` and the credential's
 /// account. No account, session, or agent name is inferred at the commit hooks.
@@ -53,6 +56,7 @@ const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 pub(crate) enum Kind {
     LateResultReady { custodian_module: Option<String> },
     DisplayRecordReady,
+    AbilityAccessChanged { agent_id: String, ability: String },
 }
 
 impl Kind {
@@ -83,7 +87,19 @@ impl Kind {
                     .expect("display event version fits u32"),
                 None,
             ),
+            Self::AbilityAccessChanged { .. } => (ABILITY_ACCESS_CHANGED_EVENT, 1, None),
         }
+    }
+
+    fn publish_parts(&self) -> (&'static str, u32, Option<&str>) {
+        let (event, version, reader) = self.parts();
+        // An access notice has no designated reader. The bus client uses the
+        // agent qualifier as a suffix on the wire, grouping notices by agent.
+        let qualifier = match self {
+            Self::AbilityAccessChanged { agent_id, .. } => Some(agent_id.as_str()),
+            _ => reader,
+        };
+        (event, version, qualifier)
     }
 }
 
@@ -378,6 +394,39 @@ impl Publisher {
             late_result_ready_msg_id(event_id, reader),
             serde_json::to_vec(&LateResultReady::new(call_key, outcome))
                 .expect("notice serializes"),
+        );
+    }
+
+    /// Queue a notice after the grant store has released its lock.
+    #[allow(dead_code, reason = "the ability access callers are wired separately")]
+    pub(crate) fn ability_access_changed(&self, change: CommittedChange) {
+        let state = match change.state {
+            AccessState::Granted => "granted",
+            AccessState::None if change.row_removed => "none",
+            AccessState::None => return,
+        };
+        let mut notice_id = [0; 16];
+        if getrandom::getrandom(&mut notice_id).is_err() {
+            self.gauges.failed(Failure::Unavailable);
+            return;
+        }
+        let message_id = format!(
+            "{ABILITY_ACCESS_CHANGED_EVENT}:{:032x}",
+            u128::from_be_bytes(notice_id)
+        );
+        let bytes = serde_json::to_vec(&json!({
+            "agent_id": change.agent_id,
+            "ability": change.ability,
+            "state": state,
+        }))
+        .expect("notice serializes");
+        self.enqueue(
+            Kind::AbilityAccessChanged {
+                agent_id: change.agent_id,
+                ability: change.ability,
+            },
+            message_id,
+            bytes,
         );
     }
 

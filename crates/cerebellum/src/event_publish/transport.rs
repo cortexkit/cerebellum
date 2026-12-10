@@ -53,10 +53,10 @@ impl Connection for BusConnection {
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             let _ = kind.subject(self.client.acct())?;
-            let (event, version, reader) = kind.parts();
+            let (event, version, qualifier) = kind.publish_parts();
             let _receipt = self
                 .client
-                .publish_event(event, version, reader, message_id, bytes.to_vec())
+                .publish_event(event, version, qualifier, message_id, bytes.to_vec())
                 .await
                 .map_err(|_| Failure::Unavailable)?;
             Ok(())

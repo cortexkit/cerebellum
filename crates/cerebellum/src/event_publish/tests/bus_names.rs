@@ -44,18 +44,19 @@ fn bus_names_used_by_cerebellum_are_pinned() {
             "ck.test.event.cerebellum.late_result_ready.v1.thalamus-harness",
         ),
     ] {
-        assert_eq!(
-            super::Kind::LateResultReady {
-                custodian_module: Some(reader.to_owned()),
-            }
-            .subject("test")
-            .unwrap(),
-            subject
-        );
+        let kind = super::Kind::LateResultReady {
+            custodian_module: Some(reader.to_owned()),
+        };
+        assert_eq!(kind.subject("test").unwrap(), subject);
+        assert_eq!(kind.publish_parts(), ("late_result_ready", 1, Some(reader)));
     }
     assert_eq!(
         super::Kind::DisplayRecordReady.subject("test").unwrap(),
         "ck.test.event.cerebellum.display_record_ready.v1"
+    );
+    assert_eq!(
+        super::Kind::DisplayRecordReady.publish_parts(),
+        ("display_record_ready", 1, None)
     );
     let buckets: Vec<_> = MODULE_BUCKETS
         .iter()

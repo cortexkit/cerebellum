@@ -9,6 +9,7 @@ use subc_protocol::{
 
 use super::*;
 
+mod ability_access_changed;
 mod bus_names;
 mod late_result_ready;
 
@@ -304,8 +305,8 @@ async fn bus_notice_bodies_and_ids_are_narrow_and_stable() {
     assert_ne!(writes[0].id, writes[2].id);
     assert_eq!(writes[3].kind, Kind::DisplayRecordReady);
     assert_eq!(
-        serde_json::from_slice::<Value>(&writes[3].bytes).unwrap(),
-        json!({"record_id": writes[3].id})
+        writes[3].bytes,
+        format!(r#"{{"record_id":"{}"}}"#, writes[3].id).as_bytes()
     );
     let pointer: cortexkit_role_tool_display::DisplayRecordReady =
         serde_json::from_slice(&writes[3].bytes).unwrap();
