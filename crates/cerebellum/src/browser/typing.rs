@@ -1,20 +1,6 @@
 use super::*;
 use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
-pub(super) fn check_ability_input(
-    guard: &crate::ability_grants::InvocationGuard,
-    origin: &str,
-    refusals: &crate::ability_runtime::CommitRefusals,
-) -> Result<(), BrowserError> {
-    let origin = crate::classification::canonical_origin_from_url(origin);
-    guard.check_origin(origin.as_deref()).map_err(|refusal| {
-        refusals.record_before_input(refusal);
-        BrowserError::AuthorizationDenied {
-            reason: refusal.code(),
-        }
-    })
-}
-
 pub(super) fn check_type_document(
     expected: Option<&CommittedDocument>,
     live: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
@@ -106,6 +92,18 @@ impl BrowserPlane {
                     .ok_or_else(|| BrowserError::RefNotFound {
                         reference: reference.into(),
                     })?;
+                let origin = record
+                    .frame_document
+                    .as_ref()
+                    .map(|frame| frame.origin.clone())
+                    .unwrap_or_else(|| snapshot.source_origin.clone());
+                if let Some(guard) = crate::grant_enforcement::current_invocation() {
+                    ability_reach::check_input_site(
+                        &guard,
+                        &origin,
+                        &crate::ability_runtime::CommitRefusals::current(),
+                    )?;
+                }
                 let classification = record
                     .classification
                     .as_ref()
@@ -124,11 +122,6 @@ impl BrowserPlane {
                             .unwrap_or_else(|| "none".into()),
                     });
                 }
-                let origin = record
-                    .frame_document
-                    .as_ref()
-                    .map(|frame| frame.origin.clone())
-                    .unwrap_or_else(|| snapshot.source_origin.clone());
                 Ok((
                     TypeDispatch {
                         identity: record
@@ -237,6 +230,8 @@ impl BrowserPlane {
             if let Some(guard) = &invocation {
                 let check = (|| {
                     let live = operation.committed_document(&route_key, deadline_ms);
+                    ability_reach::check_committed_site(guard, live.as_ref().ok())
+                        .map_err(|refusal| ability_reach::refuse_site(&refusals, refusal))?;
                     check_type_document(dispatch.document.as_ref(), live)?;
                     if let Some(frame) = &dispatch.frame {
                         if !matches!(
@@ -248,7 +243,7 @@ impl BrowserPlane {
                             });
                         }
                     }
-                    check_ability_input(guard, &origin, &refusals)
+                    ability_reach::check_input_site(guard, &origin, &refusals)
                 })();
                 if let Err(error) = check {
                     return (operation, Err(error));

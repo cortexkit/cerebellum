@@ -192,6 +192,7 @@ impl OwnedBrowserProcess for Process {
         _: u64,
     ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
         Ok(BrowserSnapshotObservation {
+            documents: None,
             records: vec![AxRecord {
                 depth: 0,
                 role: "StaticText".into(),

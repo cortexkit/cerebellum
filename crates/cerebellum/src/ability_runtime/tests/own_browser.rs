@@ -13,6 +13,8 @@ use crate::{
 use cerebellum_core::identity::{ProfileDisposition, SessionKind};
 use tokio::{sync::Semaphore, time::Instant};
 
+mod reach;
+
 #[derive(Default)]
 struct Launcher {
     launches: Mutex<Vec<(RouteIdentity, String)>>,
@@ -24,6 +26,7 @@ struct Launcher {
     killed: tokio::sync::Notify,
     launched: tokio::sync::Notify,
     navigating: tokio::sync::Notify,
+    site: reach::SiteFixture,
 }
 
 fn pass(gate: &Option<Arc<Semaphore>>) {
@@ -83,7 +86,7 @@ impl OwnedBrowserProcess for Driver {
             .push((route.into(), url.into()));
         self.launcher.navigating.notify_one();
         pass(&self.launcher.navigation_gate);
-        self.url = url.into();
+        self.url = self.launcher.site.navigation_landing.unwrap_or(url).into();
         tracker.main_frame_navigated(None, url.into());
         tracker.load(std::time::Instant::now());
         Ok(())
@@ -94,11 +97,8 @@ impl OwnedBrowserProcess for Driver {
         _: &str,
         _: u64,
     ) -> Result<crate::snapshot_store::CommittedDocument, NavigationDriveError> {
-        Ok(crate::snapshot_store::CommittedDocument::new(
-            &self.url,
-            1,
-            "fixture-loader",
-        ))
+        self.launcher.site.wait_on_live_read();
+        Ok(self.launcher.site.committed_document(&self.url))
     }
 
     fn snapshot(
@@ -108,10 +108,11 @@ impl OwnedBrowserProcess for Driver {
         _: u64,
     ) -> Result<crate::browser::navigation::BrowserSnapshotObservation, NavigationDriveError> {
         Ok(crate::browser::navigation::BrowserSnapshotObservation {
+            documents: self.launcher.site.documents(&self.url),
             records: vec![crate::snapshot_store::AxRecord {
                 depth: 0,
                 role: "StaticText".into(),
-                name: self.url.clone(),
+                name: self.launcher.site.snapshot_text.unwrap_or(&self.url).into(),
                 value: None,
                 reference: None,
             }],
@@ -121,6 +122,53 @@ impl OwnedBrowserProcess for Driver {
             refs_truncated: false,
             facts: Default::default(),
         })
+    }
+
+    fn prepare_frame(
+        &mut self,
+        _: &str,
+        expected: &crate::snapshot_store::FrameDocument,
+        _: u64,
+    ) -> Result<bool, NavigationDriveError> {
+        Ok(self.launcher.site.prepare_frame(expected))
+    }
+
+    fn click_classified(
+        &mut self,
+        _: &str,
+        _: &crate::snapshot_store::BackendNodeIdentity,
+        _: u64,
+        _: &str,
+        _: Option<&crate::classification::NonTypeClassificationRecord>,
+        _: u64,
+        input: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
+    ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError>
+    {
+        self.launcher.site.click(input)
+    }
+
+    fn press_key_classified(
+        &mut self,
+        _: &str,
+        _: &crate::browser::keys::KeyTarget,
+        _: u64,
+        _: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
+    ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError>
+    {
+        self.launcher.site.record_input("press_key");
+        Err(crate::browser_session::ClickDriveError::ClassificationChanged)
+    }
+
+    fn type_classified(
+        &mut self,
+        _: &str,
+        _: &crate::browser_type::TypeDispatch,
+        _: &str,
+        _: bool,
+        _: u64,
+    ) -> Result<crate::browser_type::BrowserTypeResult, NavigationDriveError> {
+        self.launcher.site.record_input("type");
+        Err(NavigationDriveError::Unavailable)
     }
 
     fn generation_matches(&self) -> bool {

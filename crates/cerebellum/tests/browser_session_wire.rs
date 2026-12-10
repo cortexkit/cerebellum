@@ -304,6 +304,7 @@ fn snapshot_observation(
         "Click probe before"
     };
     BrowserSnapshotObservation {
+        documents: None,
         records: vec![
             AxRecord {
                 depth: 0,
@@ -4379,6 +4380,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
         )
         .expect("the link on the page classifies");
         Ok(BrowserSnapshotObservation {
+            documents: None,
             records: vec![AxRecord {
                 depth: 0,
                 role: "link".into(),

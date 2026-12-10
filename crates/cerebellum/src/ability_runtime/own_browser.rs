@@ -4,12 +4,12 @@ use serde_json::json;
 
 use super::{
     inner::AdmittedBlock,
-    plane::InnerChecks,
+    plane::{InnerChecks, SeamResult},
     reply::packaged::{Answer, Ending},
     Failure, PlaneCall, SeamOutcome,
 };
 use crate::{
-    ability_grants::InvocationGuard,
+    ability_grants::{invocation::CommitRefused, InvocationGuard},
     browser::{navigate_request::NavigateRequest, BrowserError, NAVIGATE},
     browser_session::BROWSER_LAUNCH,
     flat_tools::FlatDispatch,
@@ -66,7 +66,7 @@ impl Drop for BrowserRun {
 
 enum Session {
     Unlaunched,
-    Open(String),
+    Open { id: String, navigated: bool },
     Ended,
 }
 
@@ -79,7 +79,7 @@ pub(super) struct OwnBrowser {
 impl OwnBrowser {
     fn end(&self) -> Option<String> {
         match std::mem::replace(&mut *self.session.lock().unwrap(), Session::Ended) {
-            Session::Open(id) => Some(id),
+            Session::Open { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -123,17 +123,15 @@ impl OwnBrowser {
             .check()
             .map_err(|reason| Answer::Abort(reason.into()))?;
 
-        // A non-navigate needs a live top-level origin check here, before
-        // consulting refs, opening a consent card, or calling the plane.
         let FlatDispatch::Browser {
             capability,
             arguments,
         } = block.translated()
         else {
-            return Err(Answer::Abort(Ending::out_of_reach("site")));
+            return self.check_action_site(guard).await;
         };
         if capability != NAVIGATE {
-            return Err(Answer::Abort(Ending::out_of_reach("site")));
+            return self.check_action_site(guard).await;
         }
         let request = NavigateRequest::parse(&call.planes.browser, arguments)
             .await
@@ -146,30 +144,77 @@ impl OwnBrowser {
                     "could not validate the browser navigation",
                 ),
             })?;
-        if !matches!(request.scheme, "http" | "https") {
-            return Err(Answer::error(
-                "navigation_policy_rejected",
-                "scheme_not_allowed",
-            ));
-        }
-        check_url(guard, request.url).map_err(|outcome| match outcome {
-            SeamOutcome::GuardRefused(reason) => Answer::Abort(reason.into()),
-            _ => Answer::Abort(Ending::out_of_reach("site")),
-        })?;
-        // A read requires proof of the origins of the frames it included.
-        if request.read_page {
-            return Err(Answer::Abort(Ending::out_of_reach("site")));
-        }
+        check_url(guard, request.url).map_err(abort_site)?;
 
         let needs_launch = match &*self.session.lock().unwrap() {
             Session::Unlaunched => true,
-            Session::Open(_) => false,
+            Session::Open { .. } => false,
             Session::Ended => return Err(Answer::Abort(Ending::from_code("ability_suppressed"))),
         };
         if needs_launch {
             self.launch(call, guard).await?;
         }
         Ok(())
+    }
+
+    async fn check_action_site(&self, guard: &InvocationGuard) -> Result<(), Answer> {
+        if !matches!(
+            *self.session.lock().unwrap(),
+            Session::Open {
+                navigated: true,
+                ..
+            }
+        ) {
+            return Err(abort_site(CommitRefused::OutOfReach));
+        }
+        self.planes
+            .browser
+            .check_live_site(&self.identity, guard, false)
+            .await
+            .map_err(abort_site)
+    }
+
+    pub(super) async fn check_action_reply(
+        &self,
+        guard: &InvocationGuard,
+        block: &AdmittedBlock,
+        reply: &mut SeamResult,
+    ) {
+        if matches!(
+            reply.outcome,
+            SeamOutcome::OutOfReach | SeamOutcome::GuardRefused(_) | SeamOutcome::Suppressed
+        ) {
+            return;
+        }
+        let navigate = matches!(block.translated(), FlatDispatch::Browser { capability, .. } if capability == NAVIGATE);
+        let initial_blank = match &mut *self.session.lock().unwrap() {
+            Session::Open { navigated, .. } => {
+                *navigated |= navigate && reply.dispatched;
+                !*navigated && navigate
+            }
+            _ => false,
+        };
+        let site = self
+            .planes
+            .browser
+            .check_live_site(&self.identity, guard, initial_blank)
+            .await;
+        let site = site.and_then(|()| {
+            // A reply can still describe an unapproved landing even after
+            // the tab returns to an origin approved for this ability.
+            if let SeamOutcome::Reply { value, .. } = &reply.outcome {
+                if let Some(url) = value["url_final"].as_str() {
+                    return check_url(guard, url);
+                }
+            }
+            Ok(())
+        });
+        if let Err(refusal) = site {
+            reply.outcome = match refusal {
+                CommitRefused::Guard(reason) => SeamOutcome::GuardRefused(reason),
+                CommitRefused::OutOfReach => SeamOutcome::OutOfReach,
+            };
+        }
     }
 
     async fn launch(
@@ -206,7 +251,10 @@ impl OwnBrowser {
         {
             let mut session = self.session.lock().unwrap();
             if !matches!(*session, Session::Ended) {
-                *session = Session::Open(id.to_owned());
+                *session = Session::Open {
+                    id: id.to_owned(),
+                    navigated: false,
+                };
                 return Ok(());
             }
         }
@@ -216,44 +264,33 @@ impl OwnBrowser {
 }
 
 pub(super) fn inner_call<'a>(
-    call: PlaneCall<'a>,
+    call: &PlaneCall<'a>,
     guard: &'a Arc<InvocationGuard>,
 ) -> PlaneCall<'a> {
     PlaneCall {
+        planes: call.planes,
+        facts: call.facts,
+        request: call.request,
+        conversation_key: call.conversation_key,
+        observation: call.observation,
         inner: Some(InnerChecks {
             guard,
             expected_app: None,
         }),
-        ..call
     }
 }
 
-fn check_url(guard: &InvocationGuard, url: &str) -> Result<(), SeamOutcome> {
-    use crate::ability_grants::invocation::CommitRefused;
+fn check_url(guard: &InvocationGuard, url: &str) -> Result<(), CommitRefused> {
     let origin = crate::network::parse_canonical_url(url)
         .ok()
         .filter(crate::network::CanonicalUrl::is_http)
         .map(|url| url.origin());
-    guard
-        .check_origin(origin.as_deref())
-        .map_err(|refusal| match refusal {
-            CommitRefused::Guard(reason) => SeamOutcome::GuardRefused(reason),
-            CommitRefused::OutOfReach => SeamOutcome::OutOfReach,
-        })
+    guard.check_origin(origin.as_deref())
 }
 
-pub(super) fn check_navigation_reply(guard: &InvocationGuard, outcome: SeamOutcome) -> SeamOutcome {
-    // Plain navigate carries no document content. Check its reported landing
-    // here before delivery. Live top-level and included-frame checks belong
-    // at this boundary for the actions that can read or mutate a document.
-    if let SeamOutcome::Reply { value, .. } = &outcome {
-        if let Some(url) = value["url_final"].as_str() {
-            if let Err(refusal) = check_url(guard, url) {
-                return refusal;
-            }
-        } else if value["outcome"] == "ok" {
-            return SeamOutcome::OutOfReach;
-        }
-    }
-    outcome
+fn abort_site(refusal: CommitRefused) -> Answer {
+    Answer::Abort(match refusal {
+        CommitRefused::Guard(reason) => reason.into(),
+        CommitRefused::OutOfReach => Ending::out_of_reach("site"),
+    })
 }

@@ -221,6 +221,7 @@ impl OwnedBrowserProcess for Process {
             ),
         ];
         let mut observation = BrowserSnapshotObservation {
+            documents: None,
             records: vec![],
             dom_text: Some("<main>Public page</main>".into()),
             refs: vec![],
