@@ -6,10 +6,7 @@ use subc_protocol::manifest::{ExecutionMode, Tool};
 pub const COMPUTER_USE: &str = "computer_use";
 pub const BROWSER_USE: &str = "browser_use";
 pub const ABILITY_USE: &str = "ability_use";
-// Route admission uses the capability id. The pinned tool-provider catalog
-// accepts unprefixed tags only from its closed set, which excludes this id.
 pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
-pub const ABILITY_USE_CATALOG_TAG: &str = "cerebellum:ability.use/v1";
 
 pub fn ability_tool() -> Tool {
     Tool {

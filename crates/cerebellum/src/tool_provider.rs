@@ -78,14 +78,14 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
         ),
         (
             Some(flat_tools::ability_tool()),
-            flat_tools::ABILITY_USE_CATALOG_TAG,
+            flat_tools::ABILITY_USE_CAPABILITY,
             budgets::BROWSER_REPLY_MAX_MS,
         ),
     ]
     .into_iter()
     .filter_map(|(tool, tag, max_ms)| {
         let tool = tool?;
-        let tags = if tag == flat_tools::ABILITY_USE_CATALOG_TAG {
+        let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
             vec![tag.to_string()]
         } else {
             vec![tag.to_string(), format!("cerebellum:{tag}")]
@@ -103,7 +103,7 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
         )
         .with_capabilities(tags)
         .with_reply(Reply::new(max_ms));
-        if tag == flat_tools::ABILITY_USE_CATALOG_TAG {
+        if tag == flat_tools::ABILITY_USE_CAPABILITY {
             definition = definition.with_emits_events(false);
         }
         definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(tools.len(), 1);
         let tool = &tools[0];
         assert_eq!(tool["name"], "ability_use");
-        assert_eq!(tool["capabilities"], json!(["cerebellum:ability.use/v1"]));
+        assert_eq!(tool["capabilities"], json!(["ability.use/v1"]));
         assert_eq!(tool["emits_events"], false);
         assert_eq!(tool["modes"], json!(["classic", "codemode", "flow"]));
         assert_eq!(tool["description"], "Run an operation of an ability the person turned on for you. Each ability does a multi-step job in one call. Name the ability, the action and its input.");
