@@ -4878,7 +4878,7 @@ fn refusal_detail_schema() -> Value {
     )
 }
 
-fn bounded_call_reply_schema() -> Value {
+pub(crate) fn bounded_call_reply_schema() -> Value {
     closed_object(
         json!({
             "outcome":enum_schema(&[
@@ -4946,7 +4946,7 @@ fn screenshot_properties() -> Value {
     })
 }
 
-fn browser_result_outcome_schema() -> Value {
+pub(crate) fn browser_result_outcome_schema() -> Value {
     json!({"type":"string","enum":[
         "ok",
         "javascript_dialog_dismissed",

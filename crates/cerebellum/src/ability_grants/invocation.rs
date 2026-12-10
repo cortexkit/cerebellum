@@ -193,7 +193,7 @@ impl InvocationGuard {
         }
     }
 
-    async fn wait_for_refusal(&self) -> GuardRefusal {
+    pub(crate) async fn wait_for_refusal(&self) -> GuardRefusal {
         let cancel = async {
             match &self.cancel {
                 Some(cancel) => cancel.cancelled().await,

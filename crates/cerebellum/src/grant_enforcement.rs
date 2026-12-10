@@ -114,6 +114,19 @@ pub(crate) fn current_invocation() -> Option<Arc<InvocationGuard>> {
         .flatten()
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) fn inherit<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let grants = CALL_GRANTS.try_with(Arc::clone).ok();
+    async move {
+        match grants {
+            Some(grants) => CALL_GRANTS.scope(grants, future).await,
+            None => future.await,
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn track_process(process: &ProcessApprovalUse) {
     let _ = CALL_GRANTS.try_with(|grants| {

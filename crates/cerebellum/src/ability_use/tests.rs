@@ -5,10 +5,9 @@ mod packaged;
 
 #[test]
 fn guest_error_has_a_host_code_and_caps_each_guest_string_by_character() {
-    let Failure::Reply(reply) = values::guest_failed(values::GuestError {
-        code: "é".repeat(257),
-        message: "🙂".repeat(300),
-    }) else {
+    let Failure::Reply(reply) =
+        crate::ability_runtime::guest_failed(&"é".repeat(257), &"🙂".repeat(300))
+    else {
         panic!("expected a refusal")
     };
     assert_eq!(

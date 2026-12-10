@@ -14,8 +14,9 @@ use crate::{
     ability_grants::{
         card_picks::OfferedPicks,
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
-        AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, NamedResolution, Stamp, StoreError,
+        AbilityGrants, GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
     },
+    ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
     journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
     management_dispatch::ability_access::{
@@ -23,37 +24,6 @@ use crate::{
     },
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
-
-const GRANT_REMEDY: &str = "Turn on this ability for this Alfonso on the Alfonso's settings page.";
-
-enum Failure {
-    Reply(Value),
-    Stopped,
-}
-
-impl From<StoreError> for Failure {
-    fn from(error: StoreError) -> Self {
-        refusal(error.code())
-    }
-}
-
-impl From<GuardRefusal> for Failure {
-    fn from(reason: GuardRefusal) -> Self {
-        match reason.code() {
-            "ability_grant_required" => grant_required(),
-            "cancelled" => Self::Stopped,
-            code => refusal(code),
-        }
-    }
-}
-
-fn refusal(outcome: &str) -> Failure {
-    Failure::Reply(json!({"outcome": outcome}))
-}
-
-fn grant_required() -> Failure {
-    Failure::Reply(json!({"outcome": "ability_grant_required", "remedy": GRANT_REMEDY}))
-}
 
 pub(super) fn is_request(frame: &Frame) -> bool {
     serde_json::from_slice::<Value>(&frame.body)
@@ -185,8 +155,8 @@ pub(super) async fn handle(
             stamp,
         );
     }
-    if reply.get("outcome").is_some() && audit.host_calls != 0 {
-        reply["ability_progress"] = json!({"host_calls": audit.host_calls, "acted": false});
+    if reply.get("outcome").is_some() {
+        audit.progress.annotate_failure(&mut reply);
     }
     let h = &frame.header;
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
@@ -305,7 +275,8 @@ impl Call<'_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        let result = self.invoke(prepared, &guard, audit).await?;
+        let result =
+            Box::pin(self.invoke(prepared, operation, &guard, &mut audit.progress)).await?;
         values::check_output(&package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
         Ok(
@@ -316,8 +287,9 @@ impl Call<'_> {
     async fn invoke(
         &self,
         prepared: values::PreparedInput<'_>,
-        guard: &InvocationGuard,
-        audit: &mut Audit,
+        _operation: &Value,
+        guard: &Arc<InvocationGuard>,
+        progress: &mut Progress,
     ) -> Result<Value, Failure> {
         match prepared {
             values::PreparedInput::Native(call) => {
@@ -331,7 +303,7 @@ impl Call<'_> {
                         self.gate.clone(),
                         call,
                         guard,
-                        || audit.host_calls += 1,
+                        || progress.host_calls += 1,
                     )
                     .await;
                 guard.end(match &result {
@@ -355,11 +327,39 @@ impl Call<'_> {
                 input: _input,
                 module: _module,
             } => {
-                // Validate the module after coverage, but don't run a guest until
-                // the host bridge can enforce the grant on every guest call.
-                let code = values::packaged_refusal(_module);
-                guard.end(code);
-                Err(refusal(code))
+                #[cfg(feature = "test-support")]
+                {
+                    // Wire calls always carry their admitted deadline, including
+                    // time already spent on preparation and consent.
+                    let deadline = self.deadline.ok_or_else(|| refusal("ability_deadline"))?;
+                    self.gate.register_packaged_invocation();
+                    crate::ability_runtime::Invocation {
+                        planes: self.planes,
+                        facts: self.facts,
+                        terminal: Arc::clone(&self.gate),
+                        guard: Arc::clone(guard),
+                        cancel: self.cancel.clone(),
+                        deadline,
+                        acts: _operation["acts"]
+                            .as_bool()
+                            .expect("validated operation acts"),
+                    }
+                    .run(
+                        _module.to_vec(),
+                        _operation["name"]
+                            .as_str()
+                            .expect("validated operation name")
+                            .to_owned(),
+                        _input,
+                        progress,
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "test-support"))]
+                {
+                    guard.end("ability_unavailable");
+                    Err(refusal("ability_unavailable"))
+                }
             }
         }
     }
@@ -490,7 +490,7 @@ fn unknown(store: &AbilityGrants, planes: &Planes, agent: &str) -> Result<Failur
 struct Audit {
     resolved: Option<Value>,
     operation: Option<String>,
-    host_calls: usize,
+    progress: Progress,
     stamp: Option<Stamp>,
 }
 
@@ -510,7 +510,7 @@ impl Audit {
     ) -> Result<(), crate::journal::JournalError> {
         let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
         if self.resolved.is_some() {
-            detail["host_calls"] = json!(self.host_calls);
+            detail["host_calls"] = json!(self.progress.host_calls);
         }
         if let Some(operation) = &self.operation {
             detail["operation"] = json!(operation);
