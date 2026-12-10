@@ -1211,7 +1211,12 @@ impl Connection {
                             e.window, e.state, e.time
                         ),
                     );
-                    InputReading::ActiveWindowChanged
+                    InputReading::ActiveWindowChanged(sequence)
+                }
+                Event::ClientMessage(e)
+                    if e.response_type & 0x80 != 0 && e.type_ == self.atoms.active =>
+                {
+                    InputReading::ActiveWindowRequested(e.window)
                 }
                 Event::XkbNewKeyboardNotify(event) if event.response_type & 0x80 == 0 => {
                     InputReading::NewKeyboard {
@@ -1678,27 +1683,31 @@ impl Connection {
     }
 
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
+        Ok(self.window_property_at(atom, maximum)?.0)
+    }
+
+    fn window_property_at(&self, atom: u32, maximum: u32) -> Result<(Vec<u32>, u64), Error> {
         check_request_deadline()?;
-        let p = self
-            .send_read(|| {
-                self.wire.get_property(
-                    false,
-                    self.root(),
-                    atom,
-                    xproto::AtomEnum::WINDOW,
-                    0,
-                    maximum,
-                )
-            })?
-            .reply()?;
+        let request = self.send_read(|| {
+            self.wire.get_property(
+                false,
+                self.root(),
+                atom,
+                xproto::AtomEnum::WINDOW,
+                0,
+                maximum,
+            )
+        })?;
+        let sequence = request.sequence_number();
+        let p = request.reply()?;
         if p.type_ == x11rb::NONE {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), sequence));
         }
         if p.bytes_after != 0 || p.type_ != u32::from(xproto::AtomEnum::WINDOW) {
             return Err(Error::Unreadable);
         }
         let windows = p.value32().ok_or(Error::Unreadable)?.collect();
-        Ok(windows)
+        Ok((windows, sequence))
     }
 
     pub fn client_stack(&self) -> Result<Vec<u32>, Error> {
@@ -1718,21 +1727,24 @@ impl Connection {
     }
 
     pub fn active_window(&self) -> Result<Option<u32>, Error> {
-        let active = desk_step!(
+        Ok(self.active_window_at()?.0)
+    }
+
+    /// Read the active XID and the sequence number of that read on this connection.
+    pub fn active_window_at(&self) -> Result<(Option<u32>, u64), Error> {
+        let (windows, sequence) = desk_step!(
             "Connection::active_window",
             "GetProperty _NET_ACTIVE_WINDOW",
-            self.window_property(self.atoms.active, 1)
-        )?
-        .first()
-        .copied()
-        .filter(|window| *window != 0);
+            self.window_property_at(self.atoms.active, 1)
+        )?;
+        let active = windows.first().copied().filter(|window| *window != 0);
         #[cfg(feature = "desk-probe")]
         crate::desk_trace::note(
             "Connection::active_window",
             "_NET_ACTIVE_WINDOW value",
             format_args!("xid={active:#x?}"),
         );
-        Ok(active)
+        Ok((active, sequence))
     }
 
     pub fn compositor(&self) -> Result<Option<u32>, Error> {
@@ -1811,6 +1823,14 @@ impl Connection {
             .send_read(|| self.wire.get_window_attributes(window))?
             .reply()?;
         Ok(attributes.map_state != xproto::MapState::UNMAPPED)
+    }
+
+    pub fn window_viewable(&self, window: u32) -> Result<bool, Error> {
+        check_request_deadline()?;
+        let attributes = self
+            .send_read(|| self.wire.get_window_attributes(window))?
+            .reply()?;
+        Ok(attributes.map_state == xproto::MapState::VIEWABLE)
     }
 
     pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {
@@ -2135,7 +2155,8 @@ pub enum InputReading {
     ButtonReleased { window: u32, detail: u32, time: u32 },
     Destroyed(u32),
     Focus(u32),
-    ActiveWindowChanged,
+    ActiveWindowChanged(u64),
+    ActiveWindowRequested(u32),
     KeymapChanged,
     NewKeyboard { sequence: u64, destination: u16 },
     Group(u8),

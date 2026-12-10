@@ -54,6 +54,7 @@ impl Seat {
             inputs: 0,
             focus_watch: None,
             focus_changes: 0,
+            active_changes: ActiveChanges::default(),
         };
         if !observer.devices.has_physical_slave || !connection.xtest_available() {
             return Err(Error::Unreadable);
@@ -91,15 +92,18 @@ impl Seat {
             if !self.is_live() {
                 return Err(UNAVAILABLE);
             }
-            if self
-                .lane
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Ok(SeatGuard(self.lane.clone()));
+            if let Some(guard) = self.try_take() {
+                return Ok(guard);
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn try_take(&self) -> Option<SeatGuard> {
+        self.lane
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SeatGuard(self.lane.clone()))
     }
 
     fn consume(
@@ -378,16 +382,28 @@ impl Seat {
         let _operation = x11::operation_scope();
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
-        if observer.watches.contains_key(&id) {
-            return Err("stale_reference");
-        }
-        self.connection
-            .watch_destroy(id, true)
-            .map_err(|_| "stale_reference")?;
+        let stamp = if let Some(watch) = observer.watches.get_mut(&id) {
+            // A new front can reuse the destruction subscription while the
+            // earlier request still watches for delayed activation.
+            watch.holders += 1;
+            watch.stamp
+        } else {
+            self.connection
+                .watch_destroy(id, true)
+                .map_err(|_| "stale_reference")?;
+            let stamp = observer.next_window;
+            observer.next_window = observer.next_window.wrapping_add(1);
+            observer.watches.insert(
+                id,
+                WindowWatch {
+                    stamp,
+                    holders: 1,
+                    front_requests: 0,
+                },
+            );
+            stamp
+        };
         let generation = generation_of(&self.connection, id);
-        let stamp = observer.next_window;
-        observer.next_window = observer.next_window.wrapping_add(1);
-        observer.watches.insert(id, stamp);
         drop(observer);
         let mut record = WindowRecord {
             seat: self.clone(),
@@ -477,13 +493,26 @@ struct Observer {
     opened: Instant,
     last_input: Option<Instant>,
     next_window: u64,
-    watches: HashMap<u32, u64>,
+    watches: HashMap<u32, WindowWatch>,
     map_change: u64,
     group_change: u64,
     last_group: u8,
     inputs: u64,
     focus_watch: Option<u32>,
     focus_changes: u64,
+    active_changes: ActiveChanges,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveChanges {
+    count: u64,
+    last_two: [u64; 2],
+}
+
+struct WindowWatch {
+    stamp: u64,
+    holders: usize,
+    front_requests: u64,
 }
 
 impl Observer {
@@ -552,7 +581,9 @@ impl Observer {
                         format_args!("xid={id:#x} generation={}", self.focus_changes),
                     );
                 }
-                InputReading::ActiveWindowChanged => {
+                InputReading::ActiveWindowChanged(sequence) => {
+                    self.active_changes.count = self.active_changes.count.wrapping_add(1);
+                    self.active_changes.last_two = [self.active_changes.last_two[1], sequence];
                     self.focus_changes = self.focus_changes.wrapping_add(1);
                     #[cfg(feature = "desk-probe")]
                     cerebellum_linux::desk_trace::note(
@@ -560,6 +591,11 @@ impl Observer {
                         "advance generation for active-window property event",
                         format_args!("generation={}", self.focus_changes),
                     );
+                }
+                InputReading::ActiveWindowRequested(id) => {
+                    if let Some(watch) = self.watches.get_mut(&id) {
+                        watch.front_requests = watch.front_requests.wrapping_add(1);
+                    }
                 }
                 InputReading::Focus(_) => {}
                 InputReading::ButtonReleased { .. } => {}
@@ -722,7 +758,23 @@ impl WindowRecord {
         binding.as_ref().ok() == self.binding.as_ref()
             && self.binding.is_some()
             && self.seat.consume(&mut observer, None, None).is_ok()
-            && observer.watches.get(&self.id) == Some(&self.stamp)
+            && self.observed(&observer).is_some()
+    }
+
+    fn observed<'a>(&self, observer: &'a Observer) -> Option<&'a WindowWatch> {
+        observer
+            .watches
+            .get(&self.id)
+            .filter(|watch| watch.stamp == self.stamp)
+    }
+
+    fn viewable_incarnation(&self) -> bool {
+        let x = &self.seat.connection;
+        x.window_viewable(self.id) == Ok(true)
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| generation_of(x, self.id).as_ref() == Ok(binding))
     }
 
     pub fn matches(&self, grant: &ProcessGrant) -> bool {
@@ -737,11 +789,19 @@ impl WindowRecord {
 impl Drop for WindowRecord {
     fn drop(&mut self) {
         if let Ok(mut observer) = self.seat.observer.lock() {
-            if self.seat.consume(&mut observer, None, None).is_ok()
-                && observer.watches.get(&self.id) == Some(&self.stamp)
+            if self.seat.consume(&mut observer, None, None).is_err() {
+                return;
+            }
+            if let Some(watch) = observer
+                .watches
+                .get_mut(&self.id)
+                .filter(|watch| watch.stamp == self.stamp)
             {
-                observer.watches.remove(&self.id);
-                let _ = self.seat.connection.watch_destroy(self.id, false);
+                watch.holders -= 1;
+                if watch.holders == 0 {
+                    observer.watches.remove(&self.id);
+                    let _ = self.seat.connection.watch_destroy(self.id, false);
+                }
             }
         }
     }
@@ -927,6 +987,7 @@ mod pivot_tests {
             inputs: 0,
             focus_watch: None,
             focus_changes: 0,
+            active_changes: ActiveChanges::default(),
         }
     }
 

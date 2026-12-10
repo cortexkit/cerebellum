@@ -598,6 +598,14 @@ impl Desk {
             .unwrap();
     }
 
+    pub fn destroy_previous(&self) {
+        self.app
+            .destroy_window(self.previous)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
     pub fn target_child(&self) -> u32 {
         button_child(&self.app, self.target)
     }

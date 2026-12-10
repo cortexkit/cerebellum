@@ -705,8 +705,17 @@ impl RestoreHost for PlatformRestoreHost {
         &mut self,
         confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
-    ) -> Option<cerebellum_computer::dispatch::RestoreOutcome> {
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision> {
         self.host.restore_x11(confirmed, permit)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_late_x11(
+        &mut self,
+        bound: Duration,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::LateRestore> {
+        self.host.watch_late_x11(bound, stopped)
     }
 
     fn now_ms(&mut self) -> u64 {

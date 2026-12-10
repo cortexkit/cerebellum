@@ -31,6 +31,10 @@ prefix=computer_capability::linux::semantic_tests::keyboard_tests::
 tests=(
     native_x11_keyboard_matrix
     native_x11_keyboard_matrix_late_front_misses_restore
+    native_x11_late_front_leaves_focus_alone_after_person_input
+    native_x11_late_front_leaves_focus_alone_after_a_third_window
+    native_x11_late_front_never_restores_a_destroyed_window
+    native_x11_late_front_yields_to_a_new_request_for_previous_xid
     native_x11_background_field_receives_keys_only_after_activation
     native_x11_keyboard_bracket_reuses_preflight_session_until_restore
     native_x11_background_password_is_refused_and_restored

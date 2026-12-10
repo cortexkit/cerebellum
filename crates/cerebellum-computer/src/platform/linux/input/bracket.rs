@@ -61,7 +61,9 @@ use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERS
 
 mod estimate;
 mod focus;
+mod late;
 pub(super) use estimate::TypingCosts;
+pub use late::{LateRestore, LateRestoreStatus, X11RestoreDecision};
 
 const FRONT_WAIT: Duration = Duration::from_millis(200);
 const SETTLE: Duration = Duration::from_millis(200);
@@ -852,6 +854,7 @@ pub fn run(
         let registration = trace
             .as_ref()
             .map(|trace| trace.phase("bracket", "register restore and recheck front permission"));
+        let history = Arc::new(std::sync::OnceLock::new());
         let restore = Restore {
             seat: target.seat.clone(),
             target: target.window.clone(),
@@ -864,6 +867,8 @@ pub fn run(
             settle_end,
             request_end,
             restore_end,
+            history: history.clone(),
+            late: false,
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
         };
@@ -892,6 +897,7 @@ pub fn run(
             if target.seat.sample()?.inputs != sample.inputs {
                 return Err(PERSON);
             }
+            let front_history = late::History::before_request(target.seat, target.window.id, old);
             if stopped() || cutoff.closed() || !attempt.hooks.begin_front_attempt(0) {
                 return Err("cancelled");
             }
@@ -908,7 +914,11 @@ pub fn run(
             let _request = trace
                 .as_ref()
                 .map(|trace| trace.phase("bracket", "send _NET_ACTIVE_WINDOW for target"));
-            x.request_active(target.window.id, old).map_err(|_| FOCUS)
+            let request = x.request_active(target.window.id, old);
+            // If the send did not round-trip, a later event for this XID
+            // cannot be attributed to this request instead of a newer one.
+            let _ = history.set(front_history.filter(|_| request.is_ok()));
+            request.map_err(|_| FOCUS)
         })();
         if !attempt.pending {
             return boundary;
@@ -1120,13 +1130,15 @@ struct Restore {
     settle_end: Instant,
     request_end: Instant,
     restore_end: Instant,
+    history: Arc<std::sync::OnceLock<Option<late::History>>>,
+    late: bool,
     #[cfg(feature = "desk-probe")]
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
 
 impl Restore {
     fn decision(
-        &self,
+        &mut self,
         mut confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> (RestoreStatus, bool, bool) {
@@ -1193,6 +1205,7 @@ impl Restore {
         }
         loop {
             if !confirmed && Instant::now() >= self.settle_end {
+                self.late = self.history.get().is_some();
                 return failed();
             }
             let observed = {
@@ -1201,6 +1214,7 @@ impl Restore {
             };
             let Ok((now, person)) = observed else {
                 if !confirmed && Instant::now() >= self.settle_end {
+                    self.late = self.history.get().is_some();
                     return failed();
                 }
                 return unreadable();
@@ -1210,12 +1224,14 @@ impl Restore {
             }
             if now == Some(target) {
                 if !confirmed && Instant::now() >= self.settle_end {
+                    self.late = self.history.get().is_some();
                     return failed();
                 }
                 confirmed = true;
                 break;
             }
             if Instant::now() >= self.settle_end || !permit() {
+                self.late = Instant::now() >= self.settle_end && self.history.get().is_some();
                 return failed();
             }
             std::thread::sleep(POLL);
@@ -1300,18 +1316,37 @@ impl FrontingRestoreHost for Restore {
         &mut self,
         confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
-    ) -> Option<RestoreOutcome> {
+    ) -> Option<X11RestoreDecision> {
         // The restore host runs on a separate thread from the input bracket.
-        let _restore = x11::bracket_scope(self.restore_end);
         let began = self.now_ms();
-        let (restore, input, unavailable) = self.decision(confirmed, permit);
+        let (restore, input, unavailable) = {
+            let _restore = x11::bracket_scope(self.restore_end);
+            self.decision(confirmed, permit)
+        };
         let ended = self.now_ms();
-        Some(RestoreOutcome {
-            restore,
-            person_input_during_fronting: input,
-            input_coverage_unavailable: unavailable,
-            finished_at_ms: ended,
-            restore_ms: Some(ended - began),
+        let remedy = matches!(restore, RestoreStatus::Failed { .. }).then(|| self.remedy());
+        Some(X11RestoreDecision {
+            outcome: RestoreOutcome {
+                restore,
+                person_input_during_fronting: input,
+                input_coverage_unavailable: unavailable,
+                finished_at_ms: ended,
+                restore_ms: Some(ended - began),
+            },
+            late: self.late,
+            remedy,
+        })
+    }
+
+    fn watch_late_x11(
+        &mut self,
+        bound: Duration,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<LateRestore> {
+        Some(LateRestore {
+            target: self.target.id,
+            previous: self.previous.as_ref().map(|w| w.id),
+            status: self.watch_late(bound, stopped),
         })
     }
 

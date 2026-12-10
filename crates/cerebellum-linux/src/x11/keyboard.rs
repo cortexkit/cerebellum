@@ -10,6 +10,65 @@ mod routing;
 pub use routing::KeyboardGrabMods;
 
 impl Connection {
+    /// Observe EWMH activation requests and changes to the active-window property.
+    pub fn watch_active_window(&self) -> Result<(), Error> {
+        check_request_deadline()?;
+        let root = self.root();
+        let current = self
+            .wire
+            .get_window_attributes(root)?
+            .reply()?
+            .your_event_mask;
+        self.wire
+            .change_window_attributes(
+                root,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(
+                    current
+                        | xproto::EventMask::PROPERTY_CHANGE
+                        | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                ),
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    /// Read a bounded prefix of an EWMH window title or ICCCM window class.
+    pub fn window_label(&self, window: u32) -> Result<String, Error> {
+        check_request_deadline()?;
+        let name = self.wire.intern_atom(true, b"_NET_WM_NAME")?;
+        let utf8 = self.wire.intern_atom(true, b"UTF8_STRING")?;
+        let (name, utf8) = (name.reply()?.atom, utf8.reply()?.atom);
+        if name != x11rb::NONE && utf8 != x11rb::NONE {
+            let reply = self
+                .wire
+                .get_property(false, window, name, utf8, 0, 64)?
+                .reply()?;
+            if reply.type_ == utf8 && reply.format == 8 && !reply.value.is_empty() {
+                return Ok(String::from_utf8_lossy(&reply.value).into_owned());
+            }
+        }
+        let reply = self
+            .wire
+            .get_property(
+                false,
+                window,
+                xproto::AtomEnum::WM_CLASS,
+                xproto::AtomEnum::STRING,
+                0,
+                64,
+            )?
+            .reply()?;
+        if reply.type_ != u32::from(xproto::AtomEnum::STRING) || reply.format != 8 {
+            return Err(Error::Unreadable);
+        }
+        let class = reply
+            .value
+            .split(|&byte| byte == 0)
+            .rfind(|part| !part.is_empty())
+            .ok_or(Error::Unreadable)?;
+        Ok(class.iter().copied().map(char::from).collect())
+    }
+
     /// Subscribe on the same connection that drains input and takes the grab.
     pub fn watch_keyboard_focus(&self, window: u32) -> Result<(), Error> {
         check_request_deadline()?;
