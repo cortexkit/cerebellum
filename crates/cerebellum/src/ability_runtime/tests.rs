@@ -50,7 +50,11 @@ fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     facts
 }
 
-fn guard() -> Arc<InvocationGuard> {
+pub(super) fn guard() -> Arc<InvocationGuard> {
+    guard_with_store().0
+}
+
+pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
     let row = GrantRow {
         agent_id: "fixture-ability-agent".into(),
         ability: "@fixture/read-test".into(),
@@ -81,7 +85,8 @@ fn guard() -> Arc<InvocationGuard> {
         reach_digest: row.reach_digest.clone(),
         acts: row.acts_allowed,
     };
-    InvocationGuard::bind(&store, &row, snapshot().stamp, version, None, None).unwrap()
+    let guard = InvocationGuard::bind(&store, &row, snapshot().stamp, version, None, None).unwrap();
+    (guard, store)
 }
 
 fn planes() -> Planes {

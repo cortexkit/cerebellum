@@ -157,25 +157,3 @@ fn schema_failure(
         SchemaValidationError::Shape(error) => invalid(error),
     }
 }
-
-#[cfg(test)]
-pub(super) struct GuestError {
-    pub code: String,
-    pub message: String,
-}
-
-pub(super) fn packaged_refusal(_module: &[u8]) -> &'static str {
-    #[cfg(feature = "test-support")]
-    if cerebellum_ability_host::Module::load(_module).is_err() {
-        return "ability_module_invalid";
-    }
-    "ability_unavailable"
-}
-
-#[cfg(test)]
-pub(super) fn guest_failed(error: GuestError) -> Failure {
-    let cap = |text: String| text.chars().take(256).collect::<String>();
-    Failure::Reply(json!({"outcome": "ability_failed", "detail": {
-        "code": cap(error.code), "message": cap(error.message),
-    }}))
-}

@@ -8,6 +8,9 @@ const VALID_WASM: &[u8] = include_bytes!(
     "../../../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
 );
 
+#[cfg(feature = "test-support")]
+use crate::ability_runtime::test_guest::STORE_GUEST;
+
 fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
     fs::create_dir_all(&path).unwrap();
@@ -31,9 +34,14 @@ async fn package_on_disk_does_not_resolve_without_test_support() {
 
 #[cfg(feature = "test-support")]
 fn fixture(folder: &Path) -> Fixture {
+    fixture_with_source(folder, FakeStore::default())
+}
+
+#[cfg(feature = "test-support")]
+fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
     let mut planes =
         Planes::with_test_ability_packages(Arc::new(HealthState::new()), folder.into());
-    let source = Arc::new(FakeStore::default());
+    let source = Arc::new(source);
     Arc::get_mut(&mut planes.management).unwrap().abilities =
         AbilityPlane::new(Platform::Linux, source.clone(), true);
     let fixture = Fixture::with_planes(planes, source);
@@ -178,9 +186,188 @@ async fn platform_input_and_coverage_checks_precede_module_loading() {
         "ability_module_invalid"
     );
     write_package(folder.path(), NAME, MANIFEST.as_bytes(), VALID_WASM);
-    assert_eq!(echo(&fixture, NAME).await["outcome"], "ability_unavailable");
+    // The valid module runs, but returns {} rather than the declared window.
+    assert_eq!(
+        echo(&fixture, NAME).await["outcome"],
+        "ability_output_invalid"
+    );
     assert_eq!(fixture.service.opens(), 0);
     assert!(fixture.source.steps.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "test-support")]
+fn prepare_store_guest(folder: &Path) -> Value {
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let operation = &mut manifest["operations"][0];
+    operation["input"] = json!({
+        "type":"object", "additionalProperties":false, "required":["args"],
+        "properties":{
+            "token": {"type":"string","default":Token::Calendar.as_str()},
+            "op": {"type":"string","default":"events.list"},
+            "args": {"type":"object","additionalProperties":false,"required":["from_ms","to_ms"],
+                "properties":{"from_ms":{"type":"integer"},"to_ms":{"type":"integer"}}},
+        },
+    });
+    operation["output"] = json!({
+        "type":"object", "additionalProperties":false, "required":["items"],
+        "properties":{"items":{"type":"array","items":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+    });
+    write_package(
+        folder,
+        NAME,
+        &serde_json::to_vec(&manifest).unwrap(),
+        STORE_GUEST,
+    );
+    json!({"args":{"from_ms":0,"to_ms":10}})
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn packaged_guest_reads_under_the_grant_and_checks_output_before_replying() {
+    let folder = ScratchDir::new("packaged-guarded-source");
+    let fixture = fixture(folder.path());
+    let input = prepare_store_guest(folder.path());
+    fixture.bind(
+        CHANNEL,
+        "packaged-store-flow",
+        true,
+        Some(AGENT),
+        true,
+        ABILITY_USE_CAPABILITY,
+    );
+    let (_, ungranted) = fixture
+        .call(CHANNEL, NAME, "echo", input.clone(), None)
+        .await;
+    assert_eq!(ungranted["outcome"], "ability_grant_required");
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+
+    seed(&fixture);
+    let (_, granted) = fixture.call(CHANNEL, NAME, "echo", input, None).await;
+    assert_eq!(
+        granted,
+        json!({"ability":NAME,"version":"1.0.0","action":"echo","result":{"items":[]}})
+    );
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
+    {
+        let scopes = fixture.source.scopes.lock().unwrap();
+        let [(scope, _, op)] = scopes.as_slice() else {
+            panic!("expected one read")
+        };
+        assert_eq!(
+            scope.as_json(),
+            json!({(Token::Calendar.info().scope_key):["second"]})
+        );
+        assert_eq!(op, "events.list");
+    }
+    let export = fixture.planes.browser.journal_export_for_test().await;
+    assert!(
+        export.lines().any(|line| {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            let d = &value["detail"];
+            d["ability"] == NAME
+                && d["outcome"] == "ok"
+                && d["host_calls"] == 1
+                && d["operation"] == "echo"
+                && d["package_digest"].is_string()
+        }),
+        "{export}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn packaged_guest_resumes_after_a_source_refusal() {
+    let folder = ScratchDir::new("packaged-reader-error");
+    let fixture = fixture_with_source(
+        folder.path(),
+        FakeStore {
+            read_error: Some(Refusal::SourceTimeout),
+            ..Default::default()
+        },
+    );
+    let input = prepare_store_guest(folder.path());
+    seed(&fixture);
+    let (_, reply) = fixture.call(CHANNEL, NAME, "echo", input, None).await;
+    assert_eq!(
+        reply,
+        json!({"outcome":"ability_failed",
+        "detail":{"code":Refusal::SourceTimeout.wire().0,"message":Refusal::SourceTimeout.wire().1},
+        "ability_progress":{"host_calls":1,"acted":false}})
+    );
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
+    let folder = ScratchDir::new("packaged-cancel");
+    let block = Arc::new(Block::default());
+    let _release = Release(block.clone());
+    let fixture = fixture_with_source(
+        folder.path(),
+        FakeStore {
+            block_read: Some(block.clone()),
+            ..Default::default()
+        },
+    );
+    let input = prepare_store_guest(folder.path());
+    seed(&fixture);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let frame = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        CHANNEL,
+        1,
+        7,
+        serde_json::to_vec(
+            &json!({"name":ABILITY_USE,"arguments":{"ability":NAME,"action":"echo","input":input}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    crate::handle_frame_for_test(frame, &writer, &fixture.planes)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), block.started.notified())
+        .await
+        .unwrap();
+    let cancel = Frame::build(
+        FrameType::Cancel,
+        crate::control_flags(),
+        CHANNEL,
+        1,
+        7,
+        vec![],
+    )
+    .unwrap();
+    crate::handle_frame_for_test(cancel, &writer, &fixture.planes)
+        .await
+        .unwrap();
+    block.release();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), outgoing.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body, json!({"outcome":"cancelled"}));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let export = fixture.planes.browser.journal_export_for_test().await;
+            if export.contains("\"host_calls\":1") && export.contains("\"outcome\":\"stopped\"") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        outgoing.try_recv().is_err(),
+        "the bridge must not send a second reply"
+    );
 }
 
 #[cfg(feature = "test-support")]
