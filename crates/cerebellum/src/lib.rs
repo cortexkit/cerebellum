@@ -27,6 +27,7 @@ use tool_dispatch::*;
 mod ability;
 pub mod ability_grants;
 pub mod ability_helper;
+mod ability_runtime;
 pub mod ability_source;
 mod ability_use;
 mod agent_data;
@@ -1923,6 +1924,22 @@ fn consent_context(
     channel: u16,
     epoch: u32,
 ) -> computer_grants::ConsentContext {
+    plane_consent_context(
+        planes,
+        facts,
+        (channel, epoch),
+        call_context::current_call_key(),
+        None,
+    )
+}
+
+fn plane_consent_context(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    (channel, epoch): (u16, u32),
+    call_key: Option<String>,
+    expected_app: Option<ability_grants::invocation::AppCall<computer_grants::ExpectedApp>>,
+) -> computer_grants::ConsentContext {
     let carrier: Option<Arc<dyn computer_grants::QuestionCarrier>> = Some(Arc::new(RouteCarrier {
         desk: Arc::clone(&planes.consent),
         facts: facts.clone(),
@@ -1933,7 +1950,7 @@ fn consent_context(
             conversation_key: facts.identity.conversation_key.clone(),
         }),
         guard: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
-        call_key: call_context::current_call_key(),
+        call_key,
     }));
     let mut context = computer_grants::ConsentContext::new(
         computer_grants::GrantCaller {
@@ -1961,6 +1978,7 @@ fn consent_context(
         context.park_limit = limit;
     }
     context.unattended = facts.flow_id.is_some();
+    context.expected_app = expected_app;
     context.agent_run = codemode::legacy_run(facts);
     context.approvals = planes.approval_settings();
     #[cfg(takeover_timed_approval_reviewed)]
@@ -4132,19 +4150,7 @@ async fn send_session_caller_not_admitted(
     corr: u64,
     facts: &AcceptedBindFacts,
 ) -> Result<(), ModuleError> {
-    let label = principal_label(&facts.principal);
-    let body = serde_json::to_vec(&ErrorBody {
-        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
-        message: format!(
-            "principal '{label}' is not admitted to act in a conversation: {}",
-            SESSION_CALLER_NOT_ADMITTED_REMEDY
-        ),
-        detail: Some(json!({
-            "principal": label,
-            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
-        })),
-    })
-    .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&session_caller_error(facts)).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -4156,6 +4162,21 @@ async fn send_session_caller_not_admitted(
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
+}
+
+fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
+    let label = principal_label(&facts.principal);
+    ErrorBody {
+        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
+        message: format!(
+            "principal '{label}' is not admitted to act in a conversation: {}",
+            SESSION_CALLER_NOT_ADMITTED_REMEDY
+        ),
+        detail: Some(json!({
+            "principal": label,
+            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
+        })),
+    }
 }
 
 /// The scope union `image.resolve` and `private_content.query` share, for

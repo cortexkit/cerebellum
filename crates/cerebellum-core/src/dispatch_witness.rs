@@ -88,6 +88,10 @@ enum Kind {
     Detached,
     OutsideToolCalls,
     Armed(Arc<AtomicBool>),
+    Linked {
+        committed: Arc<AtomicBool>,
+        outer: Arc<DispatchWitness>,
+    },
 }
 
 impl DispatchWitness {
@@ -95,6 +99,19 @@ impl DispatchWitness {
     pub fn armed() -> Self {
         Self(
             Kind::Armed(Arc::new(AtomicBool::new(false))),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+    }
+
+    /// Observe one block independently, without losing its commitment from
+    /// the enclosing tool request's cancellation and settlement evidence.
+    pub fn linked(&self) -> Self {
+        Self(
+            Kind::Linked {
+                committed: Arc::new(AtomicBool::new(false)),
+                outer: Arc::new(self.clone()),
+            },
             #[cfg(feature = "test-support")]
             None,
         )
@@ -142,6 +159,12 @@ impl DispatchWitness {
     pub fn mark_committed(&self) {
         match &self.0 {
             Kind::Armed(flag) => flag.store(true, Ordering::SeqCst),
+            Kind::Linked { committed, outer } => {
+                // Cancellation can read the outer witness even before the
+                // plane returns, so publish the enclosing commitment first.
+                outer.mark_committed();
+                committed.store(true, Ordering::SeqCst);
+            }
             Kind::Detached => {
                 // Test builds (the `test-support` feature, enabled only as a
                 // dev-dependency) refuse a detached commit outright, so no
@@ -160,7 +183,13 @@ impl DispatchWitness {
 
     /// Whether a dispatch was committed for this request.
     pub fn committed(&self) -> bool {
-        matches!(&self.0, Kind::Armed(flag) if flag.load(Ordering::SeqCst))
+        match &self.0 {
+            Kind::Armed(flag)
+            | Kind::Linked {
+                committed: flag, ..
+            } => flag.load(Ordering::SeqCst),
+            Kind::Detached | Kind::OutsideToolCalls => false,
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -182,7 +211,7 @@ impl std::fmt::Debug for DispatchWitness {
         match &self.0 {
             Kind::Detached => formatter.write_str("DispatchWitness(detached)"),
             Kind::OutsideToolCalls => formatter.write_str("DispatchWitness(outside tool calls)"),
-            Kind::Armed(_) => {
+            Kind::Armed(_) | Kind::Linked { .. } => {
                 write!(
                     formatter,
                     "DispatchWitness(committed: {})",
@@ -200,6 +229,21 @@ impl PartialEq for DispatchWitness {
 }
 
 impl Eq for DispatchWitness {}
+
+#[cfg(test)]
+#[test]
+fn linked_witness_separates_a_committed_read_from_a_refused_action() {
+    let outer = DispatchWitness::armed();
+    let read = outer.linked();
+    assert!(!read.committed());
+    assert!(!outer.committed());
+
+    read.clone().mark_committed();
+    let refused_action = outer.linked();
+    assert!(read.committed());
+    assert!(outer.committed());
+    assert!(!refused_action.committed());
+}
 
 #[cfg(all(test, feature = "test-support"))]
 mod fixture_scope_tests {

@@ -6,11 +6,12 @@ pub(super) fn check_ability_input(
     origin: &str,
 ) -> Result<(), BrowserError> {
     let origin = crate::classification::canonical_origin_from_url(origin);
-    guard
-        .check_origin(origin.as_deref())
-        .map_err(|refusal| BrowserError::AuthorizationDenied {
+    guard.check_origin(origin.as_deref()).map_err(|refusal| {
+        crate::ability_runtime::note_commit_refusal(refusal);
+        BrowserError::AuthorizationDenied {
             reason: refusal.code(),
-        })
+        }
+    })
 }
 
 pub(super) fn check_type_document(

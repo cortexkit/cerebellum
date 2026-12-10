@@ -236,6 +236,7 @@ impl InvocationGuard {
     dead_code,
     reason = "the desktop bridge supplies the resolved identity"
 )]
+#[derive(Clone)]
 pub(crate) struct AppCall<T> {
     invocation: Arc<InvocationGuard>,
     expected: T,

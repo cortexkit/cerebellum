@@ -774,9 +774,26 @@ impl RouteLiveness for AlwaysOpenRoute {
     }
 }
 
+/// Identity resolved before an ability block enters the computer plane.
+#[allow(
+    dead_code,
+    reason = "the desktop bridge supplies the resolved identity"
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedApp {
+    Process(cerebellum_computer::platform::ProcessGrant),
+    Installed {
+        path: std::path::PathBuf,
+        bundle_identity: String,
+        signer: AppIdentity,
+    },
+}
+
 /// Everything a call needs to ask for a grant and wait for the answer.
+#[derive(Clone)]
 pub struct ConsentContext {
     pub caller: GrantCaller,
+    pub(crate) expected_app: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
@@ -810,6 +827,7 @@ impl ConsentContext {
     ) -> Self {
         Self {
             caller,
+            expected_app: None,
             #[cfg(takeover_timed_approval_reviewed)]
             timed_worker_scopes: None,
             approvals: Default::default(),

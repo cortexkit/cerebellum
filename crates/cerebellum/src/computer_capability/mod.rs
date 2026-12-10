@@ -529,19 +529,7 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             cancel: self.cancel.clone(),
             identity: self.identity.clone(),
             management: self.management,
-            consent: ConsentContext {
-                caller: self.consent.caller.clone(),
-                #[cfg(takeover_timed_approval_reviewed)]
-                timed_worker_scopes: self.consent.timed_worker_scopes.clone(),
-                unattended: self.consent.unattended,
-                agent_run: self.consent.agent_run,
-                carrier: self.consent.carrier.clone(),
-                route: self.consent.route.clone(),
-                drain: self.consent.drain.clone(),
-                park_guard: self.consent.park_guard.clone(),
-                park_limit: self.consent.park_limit,
-                approvals: self.consent.approvals,
-            },
+            consent: self.consent.clone(),
             clock: self.clock,
             now_ms: self.now_ms,
         }
