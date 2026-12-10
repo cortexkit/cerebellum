@@ -87,28 +87,18 @@ impl AdmittedBlock {
         &mut self.0
     }
 
-    /// The caller has checked this action and its reach, and is running under
-    /// the outer call's grant and terminal scopes. The optional browser key
-    /// names the invocation's own browser context, never the outer browser.
+    /// The caller has checked that the ability may perform the action on the
+    /// requested app or site. A browser caller uses derived facts for its
+    /// browser context, but checks whether the outer conversation is still
+    /// bound because the invocation has no route of its own.
     pub(super) async fn dispatch(
         &self,
         call: PlaneCall<'_>,
         guard: &Arc<InvocationGuard>,
-        browser_key: &str,
         expected_app: Option<ExpectedApp>,
     ) -> InnerReply {
-        let mut facts = call.facts.clone();
-        if matches!(
-            self.0,
-            FlatDispatch::Browser { .. } | FlatDispatch::BrowserKey { .. }
-        ) {
-            facts.identity.conversation_key = browser_key.to_owned();
-        }
-        facts.identity.witness = facts.identity.witness.linked();
-        // Keep the bound route's conversation for liveness, even when the
-        // plane uses a derived key for the session, grants and profile.
+        let identity = call.facts.identity.clone();
         let call = PlaneCall {
-            facts: &facts,
             inner: Some(InnerChecks {
                 guard,
                 expected_app,
@@ -118,12 +108,9 @@ impl AdmittedBlock {
         crate::grant_enforcement::track_invocation(guard);
         let mut result = call.dispatch(PlaneDispatch::Flat(&self.0)).await;
         if let SeamOutcome::Reply { value, .. } = &mut result.outcome {
-            strip_images(value);
+            strip_host_fields(value);
         }
-        InnerReply {
-            result,
-            identity: facts.identity,
-        }
+        InnerReply { result, identity }
     }
 }
 
@@ -132,14 +119,15 @@ pub(super) struct InnerReply {
     pub(super) identity: RouteIdentity,
 }
 
-pub(super) fn strip_images(value: &mut Value) {
+pub(super) fn strip_host_fields(value: &mut Value) {
     match value {
         Value::Object(object) => {
             object.remove("image");
             object.remove("image_handle");
-            object.values_mut().for_each(strip_images);
+            object.remove("browser_session_id");
+            object.values_mut().for_each(strip_host_fields);
         }
-        Value::Array(values) => values.iter_mut().for_each(strip_images),
+        Value::Array(values) => values.iter_mut().for_each(strip_host_fields),
         _ => {}
     }
 }

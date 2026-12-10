@@ -192,7 +192,7 @@ impl<'a> PlaneCall<'a> {
         }
     }
 
-    fn suppressed(&self, browser: bool) -> bool {
+    pub(super) fn suppressed(&self, browser: bool) -> bool {
         let (channel, epoch, _) = self.request;
         self.planes.routes.get(channel, epoch).is_none()
             || (self.inner.is_some() && !self.planes.routes.carries_conversation(self.conversation_key))

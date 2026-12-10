@@ -1837,6 +1837,18 @@ pub(super) async fn serve_browser_with_consent(
     let (Some(origins), Some(hazards), Some(tier)) = (origins, hazards, tier) else {
         return Ok(reply);
     };
+    let invocation = crate::grant_enforcement::current_invocation();
+    if let Some(guard) = &invocation {
+        // A navigation can request consent for a redirected document, not
+        // just the URL the guest supplied. Never ask about an unpicked site.
+        for origin in &origins {
+            if let Err(refusal) = guard.check_origin(Some(origin)) {
+                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                return Ok(reply);
+            }
+        }
+    }
+    let detached = codemode::active() || (invocation.is_some() && codemode::program());
     let Ok((mut pending, Some(mut question))) = planes
         .management
         .open_in_call_browser_grant(
@@ -1899,7 +1911,7 @@ pub(super) async fn serve_browser_with_consent(
         &mut session,
         cingulate_client::card::CardKind::WebsiteAccessInCall,
         &question,
-        codemode::active(),
+        detached,
         approvals.device_check,
     )
     .await
@@ -1917,17 +1929,26 @@ pub(super) async fn serve_browser_with_consent(
         }
     };
     pending["ask_id"] = json!(id);
-    if codemode::active() {
+    if detached {
         pending["context"] = reply["context"].clone();
         return planes.browser.finish_reply(capability.name(), pending);
     }
     let mut drain = planes.drain_signal.subscribe();
     let mut draining = false;
+    let invocation_ended = async {
+        match invocation {
+            Some(guard) => {
+                guard.wait_for_refusal().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
     let cancelled = async {
         tokio::select! {
             biased;
             _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Withdraw },
             _ = cancel.cancelled() => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
+            _ = invocation_ended => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
         }
     };
     let guard = call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
@@ -2124,7 +2145,13 @@ pub(super) async fn handle_browser_control(
             } else if let Some(service) = planes.launch_service.clone() {
                 let accepted = accepted.clone();
                 let id = browser_session_id.clone();
+                let invocation = crate::grant_enforcement::current_invocation();
                 match tokio::task::spawn_blocking(move || {
+                    // The launcher can start after waiting in the blocking
+                    // pool. Check the invocation at the point it can launch.
+                    if invocation.is_some_and(|guard| guard.check().is_err()) {
+                        return Err(json!({"outcome":"launch_cancelled"}));
+                    }
                     let holder = accepted
                         .flow_id
                         .as_ref()

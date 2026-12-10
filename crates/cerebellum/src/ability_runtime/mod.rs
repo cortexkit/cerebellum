@@ -6,6 +6,8 @@ mod reply;
 #[cfg(feature = "test-support")]
 mod bridge;
 #[cfg(feature = "test-support")]
+mod own_browser;
+#[cfg(feature = "test-support")]
 mod request;
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) mod test_guest;

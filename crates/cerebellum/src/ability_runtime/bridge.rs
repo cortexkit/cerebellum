@@ -11,6 +11,7 @@ mod tests;
 
 use super::{
     inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind},
+    own_browser::{self, BrowserRun, OwnBrowser},
     reply::packaged::{self, Answer, Ending, Vocabulary},
     request, Failure, PlaneCall, Progress, SeamOutcome,
 };
@@ -84,6 +85,7 @@ impl Invocation<'_> {
         progress: &mut Progress,
     ) -> Result<Value, Failure> {
         self.guard.check()?;
+        let browser = BrowserRun::new(self.planes, self.facts.identity.clone())?;
         let (sender, mut requests) = mpsc::unbounded_channel();
         let cancel = Cancel::new();
         let sandbox_cancel = cancel.clone();
@@ -147,7 +149,7 @@ impl Invocation<'_> {
                 }
                 request = requests.recv(), if requests_open && pending.is_none() => {
                     match request {
-                        Some(request) => match self.start(request) {
+                        Some(request) => match self.start(request, &browser.0) {
                             Ok(job) => pending = Some(job),
                             Err((slot, reason)) => ending = Some(abort(&self.guard, slot, reason)),
                         },
@@ -164,9 +166,11 @@ impl Invocation<'_> {
         while let Ok(request) = requests.try_recv() {
             request.slot.abort("ability_suppressed");
         }
-        if let Some(job) = pending {
-            job.finish(progress).await;
-        }
+        let grace_expired = match pending {
+            Some(job) => job.finish(progress).await,
+            None => false,
+        };
+        browser.finish(&self.terminal, grace_expired).await;
         marks.finish(self.planes, self.facts, ()).await;
 
         if let Ok(Some(outcome)) = &outcome {
@@ -196,7 +200,11 @@ impl Invocation<'_> {
         }
     }
 
-    fn start(&self, request: Request) -> Result<Pending, (Slot, Ending)> {
+    fn start(
+        &self,
+        request: Request,
+        browser: &Arc<OwnBrowser>,
+    ) -> Result<Pending, (Slot, Ending)> {
         let Request { kind, bytes, slot } = request;
         let prepared = self.guard.check().map_err(Ending::from).and_then(|()| {
             let args: Value = serde_json::from_slice(&bytes)
@@ -214,13 +222,24 @@ impl Invocation<'_> {
         };
 
         let planes = self.planes.clone();
+        let browser = Arc::clone(browser);
         let mut facts = self.facts.clone();
+        let conversation_key = facts.identity.conversation_key.clone();
+        if matches!(kind, CallKind::Browser) {
+            facts.identity = browser.identity.clone();
+        }
         let witness = facts.identity.witness.linked();
         facts.identity.witness = witness.clone();
         let terminal = Arc::clone(&self.terminal);
         let guard = Arc::clone(&self.guard);
         let request_key = self.request;
         let route_guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
+        let worker_holder = crate::permission_scope::WORKER_HOLDER
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let browser_park_limit = crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT
+            .try_with(|limit| *limit)
+            .unwrap_or(Duration::from_secs(120));
         let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
             Arc::clone(&terminal),
             crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
@@ -235,8 +254,26 @@ impl Invocation<'_> {
                             Kind::OwnBrowser
                         };
                         let observation = crate::tool_dispatch::CallObservation::new();
-                        let call = PlaneCall::direct(&planes, &facts, request_key, &observation);
-                        Box::pin(plane(call, &guard, kind, &args)).await
+                        let call = PlaneCall {
+                            conversation_key: &conversation_key,
+                            ..PlaneCall::direct(&planes, &facts, request_key, &observation)
+                        };
+                        if matches!(kind, Kind::OwnBrowser) {
+                            crate::codemode::CALL_MODE
+                                .scope(
+                                    facts.call_mode.clone(),
+                                    crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(
+                                        browser_park_limit,
+                                        crate::permission_scope::WORKER_HOLDER.scope(
+                                            worker_holder,
+                                            Box::pin(plane(call, &guard, kind, &args, &browser)),
+                                        ),
+                                    ),
+                                )
+                                .await
+                        } else {
+                            Box::pin(plane(call, &guard, kind, &args, &browser)).await
+                        }
                     }
                 }
             }),
@@ -310,15 +347,18 @@ impl Pending {
         (&mut pending.as_mut().expect("in-flight call").task).await
     }
 
-    async fn finish(mut self, progress: &mut Progress) {
+    async fn finish(mut self, progress: &mut Progress) -> bool {
         if let Some(slot) = self.slot.take() {
             slot.abort("ability_suppressed");
         }
-        let dispatched = match tokio::time::timeout(INFLIGHT_GRACE, &mut self.task).await {
+        let finished = tokio::time::timeout(INFLIGHT_GRACE, &mut self.task).await;
+        let grace_expired = finished.is_err();
+        let dispatched = match finished {
             Ok(Ok(reply)) => reply.dispatched,
             _ => self.witness.committed(),
         };
         progress.acted |= self.acting && dispatched;
+        grace_expired
     }
 }
 
@@ -327,21 +367,31 @@ async fn plane(
     guard: &Arc<InvocationGuard>,
     kind: Kind,
     args: &Value,
+    browser: &Arc<OwnBrowser>,
 ) -> BlockReply {
     let reach = match kind {
         Kind::Computer => "app",
         Kind::OwnBrowser => "site",
     };
     let answer = match AdmittedBlock::admit(call.planes, call.facts, kind, args) {
+        Ok(block) if matches!(kind, Kind::OwnBrowser) => {
+            let call = own_browser::inner_call(call, guard);
+            if let Err(answer) = Box::pin(browser.prepare(&call, guard, &block)).await {
+                return BlockReply::answer(answer);
+            }
+            let mut reply = Box::pin(block.dispatch(call, guard, None)).await;
+            reply.result.outcome = own_browser::check_navigation_reply(guard, reply.result.outcome);
+            return plane_reply(reply, Vocabulary::Browser, reach);
+        }
         Ok(mut block) => {
             let crate::flat_tools::FlatDispatch::Computer {
                 capability,
                 arguments,
             } = block.translated_mut()
             else {
-                // Refuse browser input until the host can verify the acted-on
-                // document's origin against the picks immediately before input.
-                return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach)));
+                return BlockReply::answer(Answer::Abort(Ending::from_code(
+                    "ability_action_not_allowed",
+                )));
             };
             let Ok(plane) = &call.planes.computer else {
                 return BlockReply::answer(Answer::error(
@@ -401,20 +451,8 @@ async fn plane(
                 }
                 Err(_) => return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach))),
             };
-            let reply = Box::pin(block.dispatch(call, guard, "", expected)).await;
-            let delivered = match &reply.result.outcome {
-                SeamOutcome::Reply {
-                    value,
-                    plane: Some(plane),
-                } => Some((reply.identity, *plane, value.clone())),
-                _ => None,
-            };
-            let answer = packaged::seam(reply.result.outcome, vocabulary, reach);
-            return BlockReply {
-                dispatched: reply.result.dispatched,
-                answer,
-                delivered,
-            };
+            let reply = Box::pin(block.dispatch(call, guard, expected)).await;
+            return plane_reply(reply, vocabulary, reach);
         }
         Err(AdmissionRefusal::ActionNotAllowed) => {
             Answer::Abort(Ending::from_code("ability_action_not_allowed"))
@@ -431,6 +469,25 @@ async fn plane(
         }
     };
     BlockReply::answer(answer)
+}
+
+fn plane_reply(
+    reply: super::inner::InnerReply,
+    vocabulary: Vocabulary<'_>,
+    reach: &str,
+) -> BlockReply {
+    let delivered = match &reply.result.outcome {
+        SeamOutcome::Reply {
+            value,
+            plane: Some(plane),
+        } => Some((reply.identity, *plane, value.clone())),
+        _ => None,
+    };
+    BlockReply {
+        dispatched: reply.result.dispatched,
+        answer: packaged::seam(reply.result.outcome, vocabulary, reach),
+        delivered,
+    }
 }
 
 async fn store(

@@ -14,6 +14,7 @@ pub mod fill;
 pub(crate) mod filtered_wait;
 pub mod geometry;
 pub(crate) mod keys;
+pub(crate) mod navigate_request;
 pub mod navigation;
 mod refs;
 mod scroll;
@@ -2757,103 +2758,14 @@ impl BrowserPlane {
         identity: &RouteIdentity,
         args: &Value,
     ) -> Result<Value, BrowserError> {
-        let object = self
-            .validate_request(
-                args,
-                &[
-                    "url",
-                    "intent",
-                    "wait",
-                    "severity",
-                    "read_page",
-                    "max_bytes",
-                ],
-            )
-            .await?;
-        let url = required_string(object, "url", 1, 4096)?;
-        let _intent = bounded_string(object, "intent", 0, 512)?;
-        let read_page = match object.get("read_page") {
-            None => false,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => {
-                return Err(BrowserError::InvalidRequest {
-                    field: "read_page".into(),
-                    reason_code: "wrong_type",
-                })
-            }
-        };
-        let read_max_bytes = optional_integer(object, "max_bytes", 1, 262_144)?.unwrap_or(
-            if crate::codemode::program() {
-                262_144
-            } else {
-                DEFAULT_READ_PAGE_MAX_BYTES
-            },
-        ) as usize;
-        let wait = match object.get("wait") {
-            None => crate::browser_session::NavigationWait::Settle,
-            Some(Value::String(value)) if value == "settle" => {
-                crate::browser_session::NavigationWait::Settle
-            }
-            Some(Value::String(value)) if value == "none" => {
-                crate::browser_session::NavigationWait::None
-            }
-            Some(Value::String(_)) => {
-                return Err(BrowserError::InvalidRequest {
-                    field: "wait".into(),
-                    reason_code: "unsupported_value",
-                })
-            }
-            Some(_) => {
-                return Err(BrowserError::InvalidRequest {
-                    field: "wait".into(),
-                    reason_code: "wrong_type",
-                })
-            }
-        };
-        let requested_severity = parse_severity(object)?;
-        let scheme = url
-            .split_once(':')
-            .map(|(scheme, _)| scheme)
-            .unwrap_or_default();
-        if scheme.is_empty()
-            || !url.contains("://")
-            || scheme.len() > 64
-            || scheme.bytes().any(|byte| {
-                !byte.is_ascii_lowercase()
-                    && !byte.is_ascii_digit()
-                    && byte != b'+'
-                    && byte != b'-'
-                    && byte != b'.'
-            })
-        {
-            return Err(BrowserError::InvalidRequest {
-                field: "url".into(),
-                reason_code: "unsupported_value",
-            });
-        }
-        let authority = url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-            .unwrap_or_default();
-        if authority.is_empty() || authority.bytes().any(|byte| byte.is_ascii_whitespace()) {
-            return Err(BrowserError::InvalidRequest {
-                field: "url".into(),
-                reason_code: "unsupported_value",
-            });
-        }
-        if url.contains('@')
-            && url.find("//").is_some_and(|start| {
-                url[start + 2..]
-                    .split('/')
-                    .next()
-                    .is_some_and(|authority| authority.contains('@'))
-            })
-        {
-            return Err(BrowserError::InvalidRequest {
-                field: "url".into(),
-                reason_code: "unsupported_value",
-            });
-        }
+        let navigate_request::NavigateRequest {
+            url,
+            scheme,
+            read_page,
+            read_max_bytes,
+            wait,
+            requested_severity,
+        } = navigate_request::NavigateRequest::parse(self, args).await?;
         {
             let origin = origin_from_url(url);
             let decision = self

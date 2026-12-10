@@ -15,6 +15,9 @@ use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
 
+#[cfg(feature = "test-support")]
+mod own_browser;
+
 const REQUEST: (u16, u32, u64) = (7, 1, 25);
 const OUTER: &str = "fixture-conversation";
 const DERIVED: &str = "fixture-conversation/ability/example";
@@ -146,20 +149,25 @@ async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusa
         &json!({"action":"snapshot"}),
     )
     .unwrap();
-    let call = || PlaneCall::direct(&planes, &facts, REQUEST, &observation);
+    let mut derived = facts.clone();
+    derived.identity.conversation_key = DERIVED.into();
+    let call = || PlaneCall {
+        conversation_key: OUTER,
+        ..PlaneCall::direct(&planes, &derived, REQUEST, &observation)
+    };
     let guard = guard();
-    let unbound = block.dispatch(call(), &guard, DERIVED, None).await;
+    let unbound = block.dispatch(call(), &guard, None).await;
     assert!(!unbound.result.dispatched);
     assert!(matches!(unbound.result.outcome, SeamOutcome::Suppressed));
 
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
-    let refused = block.dispatch(call(), &guard, DERIVED, None).await;
+    let refused = block.dispatch(call(), &guard, None).await;
     assert!(!refused.result.dispatched);
     assert!(matches!(refused.result.outcome, SeamOutcome::Reply { .. }));
     assert_eq!(refused.identity.conversation_key, DERIVED);
 
     guard.end("fixture-ended");
-    let ended = block.dispatch(call(), &guard, DERIVED, None).await;
+    let ended = block.dispatch(call(), &guard, None).await;
     assert!(!ended.result.dispatched);
     assert!(matches!(
         ended.result.outcome,
@@ -329,11 +337,9 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
     let facts = facts(&observation);
     let guard = guard();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
-    let mut browser_identity = facts.identity.clone();
-    browser_identity.conversation_key = DERIVED.into();
-    ready_browser(&mut planes, &browser_identity).await;
-
-    let call = || PlaneCall::direct(&planes, &facts, REQUEST, &observation);
+    let mut derived = facts.clone();
+    derived.identity.conversation_key = DERIVED.into();
+    ready_browser(&mut planes, &derived.identity).await;
     let snapshot = AdmittedBlock::admit(
         &planes,
         &facts,
@@ -350,7 +356,13 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
     .unwrap();
     let cancel = crate::CancelHandle::pending();
     crate::grant_enforcement::scope(cancel, async {
-        let read = snapshot.dispatch(call(), &guard, DERIVED, None).await;
+        let call = |facts| PlaneCall {
+            conversation_key: OUTER,
+            ..PlaneCall::direct(&planes, facts, REQUEST, &observation)
+        };
+        let mut read_facts = derived.clone();
+        read_facts.identity.witness = derived.identity.witness.linked();
+        let read = snapshot.dispatch(call(&read_facts), &guard, None).await;
         assert!(read.result.dispatched);
         let SeamOutcome::Reply { value, plane: Some(ReplyPlane::OwnBrowser) } = read.result.outcome else {
             panic!("expected a browser reply, got {:?}", read.result.outcome);
@@ -358,7 +370,8 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         assert_eq!(value["outcome"], "ok");
         assert!(value["state_text"].as_str().unwrap().contains("Fixture page"));
 
-        let action = click.dispatch(call(), &guard, DERIVED, None).await;
+        derived.identity.witness = derived.identity.witness.linked();
+        let action = click.dispatch(call(&derived), &guard, None).await;
         assert!(!action.result.dispatched);
         assert!(matches!(action.result.outcome, SeamOutcome::Reply { value, .. } if value["outcome"] == "invalid_request"));
         assert!(observation.dispatch.committed());
@@ -540,15 +553,16 @@ impl crate::browser_session::OwnedBrowserProcess for ReadOnlyBrowser {
 }
 
 #[test]
-fn inner_replies_strip_inline_images_and_handles_at_every_level() {
+fn inner_replies_strip_host_fields_at_every_level() {
     let mut reply = json!({
         "outcome": "ok",
         "image": {"data_b64": "inline"},
         "image_handle": "handle",
+        "browser_session_id": "host-only",
         "read_page": {"state_text": "page", "image": "nested"},
-        "steps": [{"image_handle": "nested", "value": "text"}],
+        "steps": [{"image_handle": "nested", "browser_session_id": "host-only", "value": "text"}],
     });
-    super::inner::strip_images(&mut reply);
+    super::inner::strip_host_fields(&mut reply);
     assert_eq!(
         reply,
         json!({

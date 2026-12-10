@@ -1,0 +1,721 @@
+use std::{sync::Mutex, time::Duration};
+
+use super::*;
+use crate::{
+    ability_runtime::{test_guest::BROWSER_GUEST, Failure, Invocation, Progress},
+    browser_session::{
+        BrowserSessionLauncher, CleanupStage, LaunchedBrowser, NavigationDriveError,
+        NavigationWait, OwnedBrowserProcess, ProcessControlFailure, SessionCleanup,
+        SessionCleanupOutcome, BROWSER_LAUNCH,
+    },
+    Frame, FrameType, RouteIdentity, TerminalArbiter, Value,
+};
+use cerebellum_core::identity::{ProfileDisposition, SessionKind};
+use tokio::{sync::Semaphore, time::Instant};
+
+#[derive(Default)]
+struct Launcher {
+    launches: Mutex<Vec<(RouteIdentity, String)>>,
+    navigations: Mutex<Vec<(String, String)>>,
+    closed: Mutex<Vec<String>>,
+    refuse: bool,
+    launch_gate: Option<Arc<Semaphore>>,
+    navigation_gate: Option<Arc<Semaphore>>,
+    killed: tokio::sync::Notify,
+    launched: tokio::sync::Notify,
+    navigating: tokio::sync::Notify,
+}
+
+fn pass(gate: &Option<Arc<Semaphore>>) {
+    if let Some(gate) = gate {
+        tokio::runtime::Handle::current()
+            .block_on(gate.acquire())
+            .unwrap()
+            .forget();
+    }
+}
+
+impl BrowserSessionLauncher for Arc<Launcher> {
+    fn launch(&self, facts: &AcceptedBindFacts, id: &str) -> Result<LaunchedBrowser, Value> {
+        let route = facts.identity.conversation_key.clone();
+        self.launches
+            .lock()
+            .unwrap()
+            .push((facts.identity.clone(), id.into()));
+        self.launched.notify_one();
+        pass(&self.launch_gate);
+        if self.refuse {
+            return Err(json!({"outcome":"profile_busy", "browser_session_id":id}));
+        }
+        Ok(LaunchedBrowser {
+            process: Box::new(Driver {
+                launcher: self.clone(),
+                url: "about:blank".into(),
+            }),
+            cleanup: Box::new(Cleanup {
+                launcher: self.clone(),
+                route,
+            }),
+            executable_identity_checkpoints:
+                crate::browser_launch::ExecutableIdentityCheckpoints::AfterExecOnly,
+        })
+    }
+}
+
+struct Driver {
+    launcher: Arc<Launcher>,
+    url: String,
+}
+
+impl OwnedBrowserProcess for Driver {
+    fn navigate(
+        &mut self,
+        route: &str,
+        url: &str,
+        _: NavigationWait,
+        _: u64,
+        tracker: &mut crate::browser::Tracker,
+    ) -> Result<(), NavigationDriveError> {
+        self.launcher
+            .navigations
+            .lock()
+            .unwrap()
+            .push((route.into(), url.into()));
+        self.launcher.navigating.notify_one();
+        pass(&self.launcher.navigation_gate);
+        self.url = url.into();
+        tracker.main_frame_navigated(None, url.into());
+        tracker.load(std::time::Instant::now());
+        Ok(())
+    }
+
+    fn committed_document(
+        &mut self,
+        _: &str,
+        _: u64,
+    ) -> Result<crate::snapshot_store::CommittedDocument, NavigationDriveError> {
+        Ok(crate::snapshot_store::CommittedDocument::new(
+            &self.url,
+            1,
+            "fixture-loader",
+        ))
+    }
+
+    fn snapshot(
+        &mut self,
+        _: &str,
+        _: crate::snapshot_store::SnapshotKind,
+        _: u64,
+    ) -> Result<crate::browser::navigation::BrowserSnapshotObservation, NavigationDriveError> {
+        Ok(crate::browser::navigation::BrowserSnapshotObservation {
+            records: vec![crate::snapshot_store::AxRecord {
+                depth: 0,
+                role: "StaticText".into(),
+                name: self.url.clone(),
+                value: None,
+                reference: None,
+            }],
+            dom_text: None,
+            refs: vec![],
+            ax_truncated: false,
+            refs_truncated: false,
+            facts: Default::default(),
+        })
+    }
+
+    fn generation_matches(&self) -> bool {
+        true
+    }
+    fn request_graceful_termination(&mut self) -> Result<(), ProcessControlFailure> {
+        Ok(())
+    }
+    fn wait_for_exit(&mut self, _: Duration) -> Result<bool, ProcessControlFailure> {
+        Ok(true)
+    }
+    fn force_terminate(&mut self) -> Result<(), ProcessControlFailure> {
+        Ok(())
+    }
+    fn wait_until_reaped(&mut self) -> Result<(), ProcessControlFailure> {
+        Ok(())
+    }
+    fn shutdown_killer(&self) -> Option<Arc<dyn crate::browser_session::BrowserKiller>> {
+        Some(Arc::new(Killer(self.launcher.clone())))
+    }
+}
+
+struct Killer(Arc<Launcher>);
+impl crate::browser_session::BrowserKiller for Killer {
+    fn kill_exact_generation(&self) -> crate::browser_session::KillOutcome {
+        self.0.killed.notify_one();
+        crate::browser_session::KillOutcome::Dead
+    }
+}
+
+struct Cleanup {
+    launcher: Arc<Launcher>,
+    route: String,
+}
+
+impl SessionCleanup for Cleanup {
+    fn after_reap(&mut self) -> Result<SessionCleanupOutcome, CleanupStage> {
+        self.launcher
+            .closed
+            .lock()
+            .unwrap()
+            .push(self.route.clone());
+        Ok(SessionCleanupOutcome::Complete)
+    }
+}
+
+fn request() -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        REQUEST.0,
+        REQUEST.1,
+        REQUEST.2,
+        serde_json::to_vec(&json!({"name":"ability_use"})).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn invoke(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    input: Value,
+    module: Vec<u8>,
+) -> Result<Value, Failure> {
+    let cancel = planes.cancellations.register(REQUEST);
+    crate::call_context::ROUTE_GUARD
+        .scope(
+            Arc::new(planes.health.enter_request()),
+            crate::grant_enforcement::scope(
+                cancel.handle.clone(),
+                Invocation {
+                    planes,
+                    facts,
+                    terminal: Arc::new(TerminalArbiter::new(request())),
+                    guard: guard(),
+                    cancel: Some(cancel.handle.clone()),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    request: REQUEST,
+                    acts: true,
+                }
+                .run(module, "echo".into(), input, &mut Progress::default()),
+            ),
+        )
+        .await
+}
+
+fn attended_facts() -> AcceptedBindFacts {
+    let principal = crate::session_caller_principal_for_test().unwrap();
+    let agent = "fixture-ability-agent";
+    let mut facts = AcceptedBindFacts::from_bind(
+        &BindIdentity::new(agent, OUTER), Some(principal.clone()),
+        Some(&json!({"agentProjectId":agent,"sessionKind":"primary","effectiveCapabilityScope":["*"]})),
+        None, &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+    ).with_scope(Some(ScopeStamp::new(principal, "fixture-head", 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into())).with_delegates(true))));
+    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
+    facts
+}
+
+fn navigate(url: &str, tier: u8) -> Value {
+    json!({"action":"navigate","url":url,"intent":"read the fixture page",
+        "wait":"none","severity":{"tier":tier,"credential":false,"financial":false}})
+}
+
+#[tokio::test]
+async fn own_browser_launch_is_lazy_and_does_not_replace_the_outer_tab() {
+    use crate::{
+        authorization::{ActionGrant, GrantStore, Severity},
+        browser_signed_in::SignedInDomains,
+    };
+    let mut planes = planes();
+    let launcher = Arc::new(Launcher::default());
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    let mut facts = attended_facts();
+    facts.identity.session_kind = SessionKind::Subagent;
+    facts.identity.profile_disposition = ProfileDisposition::Disposable;
+    facts.effective_capability_scope = None;
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let outside = "https://example.net";
+    planes.browser = Arc::new(
+        Arc::try_unwrap(planes.browser)
+            .ok()
+            .unwrap()
+            .with_grants_installed(
+                GrantStore::new([ActionGrant::for_conversation(
+                    "outer",
+                    1,
+                    OUTER,
+                    Severity::new(1, false, false),
+                    [outside],
+                )])
+                .with_public_web_baseline(planes.signed_in.clone()),
+            ),
+    );
+    let outer =
+        crate::tool_dispatch::handle_browser_control(BROWSER_LAUNCH, &json!({}), &facts, &planes)
+            .await;
+    assert_eq!(outer["outcome"], "launched", "{outer}");
+    assert_eq!(
+        direct(&planes, 30, navigate(outside, 1)).await["outcome"],
+        "ok"
+    );
+
+    for (input, outcome) in [
+        (json!({"action":"snapshot"}), "ability_out_of_reach"),
+        (navigate(outside, 1), "ability_out_of_reach"),
+        (
+            json!({"action":"navigate","url":ORIGIN,"read_page":"yes"}),
+            "ability_request_invalid",
+        ),
+    ] {
+        let Err(Failure::Reply(reply)) =
+            invoke(&planes, &facts, input, BROWSER_GUEST.to_vec()).await
+        else {
+            panic!("expected an ability refusal");
+        };
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        assert_eq!(launcher.launches.lock().unwrap().len(), 1);
+    }
+
+    let reply = invoke(&planes, &facts, navigate(ORIGIN, 1), BROWSER_GUEST.to_vec())
+        .await
+        .unwrap();
+    assert_eq!(reply["url_final"], ORIGIN);
+    assert!(!reply.to_string().contains("browser_session_id"));
+    let (identity, id) = launcher.launches.lock().unwrap()[1].clone();
+    let derived = &identity.conversation_key;
+    assert!(derived.starts_with(&format!("{OUTER}/ability/")));
+    assert_eq!(
+        SignedInDomains::profile_name(&identity),
+        format!("disposable:{derived}")
+    );
+    assert_eq!(
+        identity.profile_disposition,
+        facts.identity.profile_disposition
+    );
+    assert_eq!(identity.agent_project_id, facts.identity.agent_project_id);
+    assert_eq!(
+        launcher.navigations.lock().unwrap().as_slice(),
+        &[
+            (OUTER.into(), outside.into()),
+            (derived.clone(), ORIGIN.into())
+        ]
+    );
+    assert_eq!(
+        launcher.closed.lock().unwrap().as_slice(),
+        std::slice::from_ref(derived)
+    );
+    assert!(!planes.sessions.has_open_session(derived));
+    assert!(!reply.to_string().contains(&id));
+    assert!(planes.sessions.has_open_session(OUTER));
+    let snapshot = direct(&planes, 31, json!({"action":"snapshot"})).await;
+    assert!(
+        snapshot["state_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(outside),
+        "{snapshot}"
+    );
+
+    let outer_profile = SignedInDomains::profile_name(&facts.identity);
+    let derived_profile = SignedInDomains::profile_name(&identity);
+    for (profile, uuid) in [
+        (&outer_profile, "outer-profile"),
+        (&derived_profile, "ability-profile"),
+    ] {
+        planes
+            .signed_in
+            .initialize_profile(&identity.agent_project_id, profile, uuid, true)
+            .unwrap();
+    }
+    // Both profiles may visit the same site, but login evidence belongs only
+    // to the profile that produced the read.
+    planes
+        .signed_in
+        .record(&identity.agent_project_id, &outer_profile, ORIGIN)
+        .unwrap();
+    let read = json!({"outcome":"ok","state_text":"fixture page","url": ORIGIN});
+    let classify = || {
+        crate::private_content::classify_delivered(
+            &planes,
+            &identity,
+            ReplyPlane::OwnBrowser,
+            &read,
+        )
+    };
+    assert_eq!(classify(), None);
+    planes
+        .signed_in
+        .record(&identity.agent_project_id, &derived_profile, ORIGIN)
+        .unwrap();
+    assert_eq!(
+        classify(),
+        Some(crate::private_content::Source::SignedInSite)
+    );
+}
+
+async fn direct(planes: &Planes, corr: u64, arguments: Value) -> Value {
+    let frame = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        REQUEST.0,
+        REQUEST.1,
+        corr,
+        serde_json::to_vec(&json!({"name":"browser_use","arguments":arguments})).unwrap(),
+    )
+    .unwrap();
+    let (sender, mut replies) = tokio::sync::mpsc::channel(4);
+    crate::handle_tool_request_for_test_with_existing_planes(frame, &sender, planes)
+        .await
+        .unwrap();
+    serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap()
+}
+
+#[tokio::test]
+async fn own_browser_launch_refusal_is_the_navigate_error() {
+    let mut planes = planes();
+    let launcher = Arc::new(Launcher {
+        refuse: true,
+        ..Launcher::default()
+    });
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let Err(Failure::Reply(reply)) =
+        invoke(&planes, &facts, navigate(ORIGIN, 1), BROWSER_GUEST.to_vec()).await
+    else {
+        panic!("expected the forwarding guest to return the launch error");
+    };
+    assert_eq!(reply["outcome"], "ability_failed");
+    assert_eq!(reply["detail"]["code"], "profile_busy");
+    assert!(launcher.navigations.lock().unwrap().is_empty());
+    let (identity, id) = launcher.launches.lock().unwrap()[0].clone();
+    assert_eq!(
+        crate::browser_signed_in::SignedInDomains::profile_name(&identity),
+        "default"
+    );
+    assert!(!reply.to_string().contains(&id));
+    assert!(!planes.sessions.has_open_session(&identity.conversation_key));
+}
+
+#[tokio::test]
+async fn own_browser_closes_after_a_guest_trap() {
+    let mut planes = planes();
+    let launcher = Arc::new(Launcher::default());
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let mut trapping = BROWSER_GUEST.to_vec();
+    // Insert unreachable after ck.call and account for its byte in the
+    // invoke function body and code section lengths.
+    let code = trapping
+        .windows(3)
+        .position(|bytes| bytes == [0x0a, 0x1a, 2])
+        .unwrap();
+    trapping[code + 1] += 1;
+    trapping[code + 15] += 1;
+    let end = code + 27;
+    assert_eq!(&trapping[end - 2..end + 1], &[0x10, 0, 0x0b]);
+    trapping.insert(end, 0);
+    let Err(Failure::Reply(reply)) = invoke(&planes, &facts, navigate(ORIGIN, 1), trapping).await
+    else {
+        panic!("expected a trap");
+    };
+    assert_eq!(reply["outcome"], "ability_trapped", "{reply}");
+    let route = launcher.launches.lock().unwrap()[0]
+        .0
+        .conversation_key
+        .clone();
+    assert_eq!(launcher.navigations.lock().unwrap().len(), 1);
+    assert_eq!(launcher.closed.lock().unwrap().as_slice(), &[route]);
+}
+
+#[tokio::test]
+async fn own_browser_deadline_replies_before_a_stuck_driver_returns() {
+    held_past_grace(false).await;
+}
+
+#[tokio::test]
+async fn own_browser_launch_returning_after_grace_is_closed_without_navigating() {
+    held_past_grace(true).await;
+}
+
+#[tokio::test]
+async fn own_browser_closes_on_cancel_and_suppression() {
+    for cancel in [true, false] {
+        let mut planes = planes();
+        let gate = Arc::new(Semaphore::new(0));
+        let launcher = Arc::new(Launcher {
+            navigation_gate: Some(gate.clone()),
+            ..Launcher::default()
+        });
+        planes.launch_service = Some(Arc::new(launcher.clone()));
+        let facts = attended_facts();
+        planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+        let job = tokio::spawn({
+            let planes = planes.clone();
+            async move { invoke(&planes, &facts, navigate(ORIGIN, 1), BROWSER_GUEST.to_vec()).await }
+        });
+        let started =
+            tokio::time::timeout(Duration::from_secs(3), launcher.navigating.notified()).await;
+        if started.is_ok() {
+            if cancel {
+                planes.cancellations.get(REQUEST).unwrap().cancel();
+            } else {
+                planes.routes.remove(REQUEST.0, REQUEST.1);
+            }
+        }
+        gate.add_permits(1);
+        started.expect("the fake reaches navigation");
+        assert!(matches!(job.await.unwrap(), Err(Failure::Stopped)));
+        let route = launcher.launches.lock().unwrap()[0]
+            .0
+            .conversation_key
+            .clone();
+        assert!(!planes.sessions.has_open_session(&route));
+        assert_eq!(launcher.closed.lock().unwrap().as_slice(), &[route]);
+    }
+}
+
+async fn held_past_grace(hold_launch: bool) {
+    let mut planes = planes();
+    let gate = Arc::new(Semaphore::new(0));
+    let launcher = Arc::new(Launcher {
+        launch_gate: hold_launch.then(|| gate.clone()),
+        navigation_gate: (!hold_launch).then(|| gate.clone()),
+        ..Launcher::default()
+    });
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let frame = request();
+    let version = frame.header.ver;
+    let terminal = Arc::new(TerminalArbiter::new(frame));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let cancellation = planes.cancellations.register(REQUEST);
+    let cancel = cancellation.handle.clone();
+    let (writer, mut replies) = tokio::sync::mpsc::channel(4);
+    let (proxy, worker_rx) = tokio::sync::mpsc::channel(4);
+    let worker_planes = planes.clone();
+    let worker_terminal = terminal.clone();
+    let worker = async move {
+        worker_terminal.register_packaged_invocation();
+        let result = crate::grant_enforcement::scope(
+            cancel.clone(),
+            Invocation {
+                planes: &worker_planes,
+                facts: &facts,
+                terminal: worker_terminal,
+                guard: guard(),
+                cancel: Some(cancel),
+                deadline,
+                request: REQUEST,
+                acts: true,
+            }
+            .run(
+                BROWSER_GUEST.to_vec(),
+                "echo".into(),
+                navigate(ORIGIN, 1),
+                &mut Progress::default(),
+            ),
+        )
+        .await;
+        let Err(Failure::Reply(reply)) = result else {
+            panic!("expected the ability's deadline refusal: {result:?}");
+        };
+        crate::send_tool_response(&proxy, version, REQUEST.0, REQUEST.1, REQUEST.2, reply).await
+    };
+    let arbiter = tokio::spawn(crate::terminal_arbiter::run_arbitrated_route(
+        worker,
+        worker_rx,
+        writer,
+        planes.clone(),
+        cancellation,
+        Arc::new(planes.health.enter_request()),
+        terminal,
+        deadline,
+        deadline + Duration::from_secs(10),
+    ));
+    let checked = tokio::time::timeout(Duration::from_secs(6), async {
+        if hold_launch {
+            launcher.launched.notified().await;
+        } else {
+            launcher.navigating.notified().await;
+        }
+        let reply: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
+        if !hold_launch {
+            launcher.killed.notified().await;
+        }
+        reply
+    })
+    .await;
+    // Let the blocking fake return even if the bounded check above failed.
+    gate.add_permits(1);
+    let reply = checked.expect("the reply and quarantined kill cannot wait for the blocking fake");
+    assert_eq!(reply["outcome"], "ability_deadline", "{reply}");
+    arbiter.await.unwrap();
+    let route = launcher.launches.lock().unwrap()[0]
+        .0
+        .conversation_key
+        .clone();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while planes.sessions.has_open_session(&route) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(launcher.closed.lock().unwrap().as_slice(), &[route]);
+    if hold_launch {
+        assert!(launcher.navigations.lock().unwrap().is_empty());
+    }
+}
+
+fn consent_planes(
+    consent: &crate::tests::ScriptedConsent,
+    legacy: bool,
+) -> (Planes, Arc<Launcher>) {
+    let mut planes = planes();
+    let launcher = Arc::new(Launcher::default());
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    if legacy {
+        use crate::browser_standing_grants::{InMemoryStandingGrantStorage, StandingBrowserGrants};
+        planes.management = Arc::new(
+            crate::ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+                .with_standing_browser_grants(Arc::new(StandingBrowserGrants::open(
+                    Arc::new(InMemoryStandingGrantStorage::new()),
+                    Some("legacy-site-fixture".into()),
+                ))),
+        );
+        planes.browser = Arc::new(
+            Arc::try_unwrap(planes.browser)
+                .ok()
+                .unwrap()
+                .with_shared_grants(planes.management.browser_grants()),
+        );
+    }
+    let planes = planes.with_cingulate(Arc::new(consent.script.clone()), Arc::new(consent.store()));
+    (planes, launcher)
+}
+
+async fn ask(planes: &Planes, facts: &AcceptedBindFacts) -> Result<Value, Failure> {
+    crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT
+        .scope(
+            Duration::from_secs(1),
+            invoke(planes, facts, navigate(ORIGIN, 3), BROWSER_GUEST.to_vec()),
+        )
+        .await
+}
+
+fn assert_pending(result: Result<Value, Failure>, id: &str) {
+    let Err(Failure::Reply(reply)) = result else {
+        panic!("expected consent pending, got {result:?}");
+    };
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    assert_eq!(reply["ask_id"], id);
+    assert!(!reply.to_string().contains("browser_session_id"));
+}
+
+#[tokio::test]
+async fn own_browser_in_call_site_approval_resumes_the_derived_navigation() {
+    let consent = crate::tests::ScriptedConsent::new();
+    consent
+        .raises("in-call-site")
+        .answered_in_call("in-call-site", "allow_30m");
+    let (planes, launcher) = consent_planes(&consent, true);
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let reply = ask(&planes, &facts).await.unwrap();
+    assert_eq!(reply["url_final"], ORIGIN);
+    let route = launcher.launches.lock().unwrap()[0]
+        .0
+        .conversation_key
+        .clone();
+    let grants = planes.management.browser_grants();
+    let grants = grants.lock().await;
+    assert!(grants
+        .current_grants()
+        .any(|grant| grant.conversation_key == route));
+    assert_eq!(
+        launcher.navigations.lock().unwrap().as_slice(),
+        &[(route.clone(), ORIGIN.into())]
+    );
+    assert_eq!(launcher.closed.lock().unwrap().as_slice(), &[route]);
+}
+
+#[tokio::test]
+async fn own_browser_late_site_answers_only_reuse_persisting_grants() {
+    for (legacy, choice) in [(false, "allow_origin_always"), (true, "allow_30m")] {
+        let consent = crate::tests::ScriptedConsent::new();
+        consent.raises("first-site").unanswered("first-site");
+        let (planes, launcher) = consent_planes(&consent, legacy);
+        let facts = attended_facts();
+        planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+        assert_pending(ask(&planes, &facts).await, "first-site");
+        assert_eq!(launcher.closed.lock().unwrap().len(), 1);
+        assert!(launcher.navigations.lock().unwrap().is_empty());
+
+        consent.feed(
+            json!([{"elicitation_id":"first-site","state":"answered","answered_choice_id":choice}]),
+        );
+        crate::call_context::ROUTE_GUARD
+            .scope(Arc::new(planes.health.enter_request()), async {
+                let live = crate::consent_drain::live_call(&request(), &facts, &planes).unwrap();
+                planes
+                    .consent_drain
+                    .run(&planes.consent, &live)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        if legacy {
+            consent.raises("second-site").unanswered("second-site");
+            assert_pending(ask(&planes, &facts).await, "second-site");
+            assert!(launcher.navigations.lock().unwrap().is_empty());
+            assert_eq!(consent.cards().len(), 2);
+        } else {
+            let reply = ask(&planes, &facts).await.unwrap();
+            assert_eq!(reply["url_final"], ORIGIN);
+            assert_eq!(launcher.navigations.lock().unwrap().len(), 1);
+            assert_eq!(consent.cards().len(), 1);
+        }
+        let launches = launcher.launches.lock().unwrap();
+        assert_ne!(
+            launches[0].0.conversation_key,
+            launches[1].0.conversation_key
+        );
+        assert_eq!(launcher.closed.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn own_browser_codemode_detaches_site_consent_without_awaiting() {
+    let consent = crate::tests::ScriptedConsent::new();
+    consent.raises("detached-site");
+    consent.script.then(
+        crate::cingulate_client::wire::CONSENT_DETACH,
+        crate::cingulate_client::Reply::Result(
+            json!({"elicitation_id":"detached-site","state":"pending","detached":true}),
+        ),
+    );
+    let (planes, launcher) = consent_planes(&consent, false);
+    let head = attended_facts();
+    let mut facts = head.clone().with_codemode_head(&head);
+    facts.call_mode = subc_protocol::call_mode::CallMode::Codemode;
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    assert_pending(ask(&planes, &facts).await, "detached-site");
+    let methods = consent.methods();
+    assert!(methods
+        .iter()
+        .any(|method| method == crate::cingulate_client::wire::CONSENT_DETACH));
+    assert!(!methods
+        .iter()
+        .any(|method| method == crate::cingulate_client::wire::CONSENT_AWAIT));
+    assert!(launcher.navigations.lock().unwrap().is_empty());
+    assert_eq!(launcher.closed.lock().unwrap().len(), 1);
+}

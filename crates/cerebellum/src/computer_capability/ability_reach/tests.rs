@@ -33,9 +33,9 @@ fn rig() -> (Plane, desk::Desk) {
         version: Some("1".into()),
         build_version: None,
     });
-    let plane = Plane::new(desk::audit())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.source());
+    let plane = Plane::new(desk::audit()).with_app_state_source(desk.source());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let plane = plane.with_session_lock_for_test(Some(false));
     (plane, desk)
 }
 
