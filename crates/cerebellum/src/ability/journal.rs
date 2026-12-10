@@ -2,14 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use cerebellum_ability::{BoundScope, Platform, Token};
-use serde_json::{json, Map, Value};
+use cerebellum_ability::{BoundScope, Token};
+use serde_json::{json, Value};
 
-use super::{
-    binding::Install,
-    serving::{ReadReply, ReadResult},
-    CALL, SETUP,
-};
+use super::serving::{ReadReply, ReadResult};
 use crate::{
     journal::{
         reservation::ReservationHandle, store::JournalStore, GoverningObservation, GrantDecision,
@@ -70,34 +66,24 @@ pub(super) struct Reservation {
     completion: Arc<Mutex<Option<Summary>>>,
 }
 
-pub(super) fn detail(
-    facts: &AcceptedBindFacts,
-    platform: Platform,
-    method: &str,
-    token: Token,
-    params: &Map<String, Value>,
-    call: Option<(&BoundScope, &Install)>,
-) -> Value {
-    let ids = call.and_then(|(scope, _)| {
-        if platform != Platform::MacOs
-            || !matches!(token, Token::Calendar | Token::Reminders | Token::Contacts)
-        {
-            return None;
-        }
-        let ids = json!(scope.ids());
-        (serde_json::to_vec(&ids).expect("ids serialize").len() <= 16 * 1024).then_some(ids)
-    });
+pub(super) fn read_detail(token: Token, op: &str, scope: &BoundScope) -> Value {
+    json!({"event": "ability.store_read", "token": token.as_str(), "operation": op,
+        "bound_count": scope.ids().len()})
+}
+
+pub(super) fn choices_detail(token: Token) -> Value {
+    // Keep the journal shape for internal pick listings stable.
     json!({
-        "event": method,
+        "event": "ability.scope_choices",
         "token": token.as_str(),
-        "op": if method == CALL { params.get("op") } else { None },
-        "key": if method != SETUP { params.get("key") } else { None },
-        "flow_id": call.and(facts.flow_id.as_deref()),
-        "run_id": call.and_then(|_| facts.scope.as_ref().and_then(|s| s.attributes.run_id.as_deref())),
-        "install_id": call.map(|(_, install)| &install.0),
-        "install_version": call.map(|(_, install)| &install.1),
-        "bound_count": call.map(|(scope, _)| scope.ids().len()),
-        "bound_ids": ids,
+        "op": null,
+        "key": token.info().scope_key,
+        "flow_id": null,
+        "run_id": null,
+        "install_id": null,
+        "install_version": null,
+        "bound_count": null,
+        "bound_ids": null,
         "outcome": null,
         "item_count": null,
     })

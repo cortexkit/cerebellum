@@ -3880,6 +3880,12 @@ fn struck_gates_remain_recorded_and_are_not_evaluated() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
+    let retired = [
+        ("ability.describe", "Describe declared personal-data abilities, their schemas and current source availability."),
+        ("ability.scope_choices", "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
+        ("ability.setup", "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
+        ("ability.call", "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
+    ];
     let historical = |mut manifest: Value| {
         // The fleet display name rides every current HELLO; the pinned
         // digests below predate it. Remove exactly that addition so they
@@ -3919,6 +3925,26 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                assert!(operations
+                    .iter()
+                    .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
+                // Put back exactly the retired operations for the historical pins.
+                if operations
+                    .first()
+                    .is_some_and(|op| op["name"] == cortexkit_role_tool_display::DISPLAY_READ)
+                {
+                    operations.splice(
+                        1..1,
+                        retired.map(|(name, description)| {
+                            serde_json::to_value(subc_protocol::manifest::ManagementOperation {
+                                name: name.into(),
+                                kind: subc_protocol::manifest::ManagementOperationKind::Query,
+                                description: Some(description.into()),
+                            })
+                            .unwrap()
+                        }),
+                    );
+                }
                 let before = operations.len();
                 operations.retain(|op| {
                     !matches!(
@@ -4183,11 +4209,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     for role in legacy["provides"].as_array_mut().unwrap() {
         if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
             let before = operations.len();
-            operations.retain(|operation| {
-                !operation["name"]
-                    .as_str()
-                    .is_some_and(ability::is_operation)
-            });
+            operations
+                .retain(|operation| !retired.iter().any(|(name, _)| operation["name"] == *name));
             removed_operations += before - operations.len();
         }
     }

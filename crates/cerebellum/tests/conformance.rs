@@ -961,10 +961,6 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             .collect::<Vec<_>>(),
         [
             cortexkit_role_tool_display::DISPLAY_READ,
-            "ability.describe",
-            "ability.scope_choices",
-            "ability.setup",
-            "ability.call",
             "ability_access.choices",
             "ability_access.grant",
             "ability_access.revoke",

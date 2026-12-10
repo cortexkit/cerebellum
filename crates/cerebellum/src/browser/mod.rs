@@ -1859,7 +1859,7 @@ impl BrowserPlane {
     }
 
     /// Ability reads share the browser journal, including its disabled mode and
-    /// lazy-open failure. The closure keeps ability.setup's reservation and
+    /// lazy-open failure. The closure keeps the reader's reservation and
     /// commit under one hold of the journal lock.
     pub(crate) async fn with_ability_journal<T>(
         &self,

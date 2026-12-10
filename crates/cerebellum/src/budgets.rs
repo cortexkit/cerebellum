@@ -950,46 +950,6 @@ budget!(
     cortexkit_role_tool_display::DISPLAY_READ,
     [("catalog", 3_000, 1), ("lookup", GRANT_LOOKUP_MS, 1)]
 );
-budget!(
-    MANAGEMENT_ABILITY_DESCRIBE,
-    crate::ability::DESCRIBE,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1)
-    ]
-);
-budget!(
-    MANAGEMENT_ABILITY_SCOPE_CHOICES,
-    crate::ability::SCOPE_CHOICES,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3)
-    ]
-);
-budget!(
-    MANAGEMENT_ABILITY_SETUP,
-    crate::ability::SETUP,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3)
-    ]
-);
-budget!(
-    MANAGEMENT_ABILITY_CALL,
-    crate::ability::CALL,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3),
-        ("binding", 10_000, 1)
-    ]
-);
 use crate::management_dispatch::ability_access;
 
 budget!(
@@ -1023,12 +983,8 @@ budget!(
     [("store", STORE_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
     MANAGEMENT_DISPLAY_READ,
-    MANAGEMENT_ABILITY_DESCRIBE,
-    MANAGEMENT_ABILITY_SCOPE_CHOICES,
-    MANAGEMENT_ABILITY_SETUP,
-    MANAGEMENT_ABILITY_CALL,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
     MANAGEMENT_ABILITY_ACCESS_REVOKE,
@@ -1214,12 +1170,8 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
-    management_limits(MANAGEMENT_ABILITY_DESCRIBE, 10_000, 0),
-    management_limits(MANAGEMENT_ABILITY_SCOPE_CHOICES, 10_000, 0),
-    management_limits(MANAGEMENT_ABILITY_SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
-    management_limits(MANAGEMENT_ABILITY_CALL, 10_000, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
         10_000,
@@ -1615,22 +1567,6 @@ mod tests {
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
             (MANAGEMENT_DISPLAY_READ, 3_000 + GRANT_LOOKUP_MS),
             (MANAGEMENT_SESSION_TURN_ENDED, GRANT_LOOKUP_MS),
-            (
-                MANAGEMENT_ABILITY_DESCRIBE,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS,
-            ),
-            (
-                MANAGEMENT_ABILITY_SCOPE_CHOICES,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
-            (
-                MANAGEMENT_ABILITY_SETUP,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
-            (
-                MANAGEMENT_ABILITY_CALL,
-                20_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
             (MANAGEMENT_ABILITY_ACCESS_CHOICES, 10_000 + STORE_MS),
             (
                 MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1840,10 +1776,6 @@ mod tests {
             (crate::private_content::QUERY, 0, 0),
             (cortexkit_role_tool_display::DISPLAY_READ, 0, 0),
             (management::SESSION_TURN_ENDED, 0, 0),
-            (crate::ability::DESCRIBE, 10_000, 0),
-            (crate::ability::SCOPE_CHOICES, 10_000, 0),
-            (crate::ability::SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
-            (crate::ability::CALL, 10_000, 0),
             (ability_access::CHOICES, 10_000, CONSENT_PARK_LIMIT_MS),
             (ability_access::GRANT, 0, 290_000),
             (ability_access::REVOKE, 0, 0),

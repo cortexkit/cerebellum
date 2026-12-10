@@ -1,20 +1,27 @@
 use super::*;
-use crate::{budgets, HealthState};
+use crate::{
+    ability_source::{SourceUnit, UnitStatus},
+    HealthState, Planes,
+};
+use cerebellum_ability::schema::token_schemas;
+use serde_json::Map;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Condvar, Mutex,
 };
 use subc_protocol::{
-    manifest::{ManagementOperationKind, ProviderRole},
-    scope::{ScopeAttributes, ScopeStamp},
-    BindIdentity, FrameType, RouteTarget,
+    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    BindIdentity, Frame, FrameType, Principal, RouteTarget,
 };
 
-mod binding_tests;
+mod retired_wire;
 mod serving_tests;
 mod use_tool;
-mod validation_tests;
-mod vector_tests;
+
+const DESCRIBE: &str = "fixture.status";
+const SCOPE_CHOICES: &str = "fixture.choices";
+const SETUP: &str = "fixture.setup";
+const CALL: &str = "fixture.read";
 
 fn principal(name: &str) -> Option<Principal> {
     Some(Principal::Reserved {
@@ -38,33 +45,6 @@ fn stamp(kind: ScopeKind, attrs: ScopeAttributes) -> ScopeStamp {
     ScopeStamp::new(principal("prefrontal").unwrap(), "ability-test", 1, kind)
         .with_owner_authorized(true)
         .with_attributes(attrs)
-}
-
-#[test]
-fn current_prefrontal_admits_only_core_ability_operations() {
-    for (principal, expected) in [
-        (principal("prefrontal-core"), false),
-        (principal("prefrontal"), true),
-        (principal("prefrontal-corex"), false),
-        (Some(Principal::Unverified), false),
-        (Some(Principal::Direct), false),
-        (None, false),
-    ] {
-        let mut route = facts("unused");
-        route.principal = principal;
-        for method in [DESCRIBE, SCOPE_CHOICES, SETUP] {
-            assert_eq!(
-                admitted(&route, method, false),
-                expected,
-                "{method}: {:?}",
-                route.principal
-            );
-        }
-        assert!(!admitted(&route, CALL, false));
-        for method in [SCOPE_CHOICES, SETUP] {
-            assert!(!admitted(&route, method, true));
-        }
-    }
 }
 
 fn flow() -> AcceptedBindFacts {
@@ -132,6 +112,59 @@ impl StatusSource for FakeStatus {
 }
 
 impl AbilityPlane {
+    async fn describe(&self, gate: Arc<TerminalArbiter>) -> Value {
+        let mut checks = tokio::task::JoinSet::new();
+        for unit in self.units.iter() {
+            let unit = unit.clone();
+            let source = self.source.clone();
+            let gate = gate.clone();
+            let tokens = if unit.kind() == UnitKind::Pim && !self.macos_14_or_newer {
+                &[Token::Contacts][..]
+            } else {
+                unit.kind().tokens()
+            };
+            let helper = self
+                .helpers
+                .as_ref()
+                .map(|helpers| helpers.for_unit(unit.kind()));
+            checks.spawn(async move {
+                if let Some(helper) = helper {
+                    helper::describe(&unit, &helper, gate, tokens).await
+                } else {
+                    unit.status_for_tokens(source, gate, tokens).await
+                }
+            });
+        }
+        let mut statuses = Vec::new();
+        while let Some(result) = checks.join_next().await {
+            if let Ok(UnitStatus::Responsive(values)) = result {
+                statuses.extend(values);
+            }
+        }
+        let tokens: Vec<_> = token_schemas(self.platform)
+            .into_iter()
+            .map(|schema| {
+                let reason = if self.os_unsupported(schema.token) {
+                    Some("os_unsupported")
+                } else {
+                    statuses
+                        .iter()
+                        .find(|(token, _)| *token == schema.token)
+                        .map_or(Some("source_unresponsive"), |(_, availability)| {
+                            availability.unavailable_reason
+                        })
+                };
+                let mut entry = serde_json::to_value(schema).unwrap();
+                entry["available"] = json!(reason.is_none());
+                if let Some(reason) = reason {
+                    entry["unavailable_reason"] = json!(reason);
+                }
+                entry
+            })
+            .collect();
+        json!({"tokens": tokens})
+    }
+
     pub(crate) fn for_access_tests(
         platform: Platform,
         choices: Arc<Mutex<Vec<serving::ScopeChoice>>>,
@@ -150,11 +183,6 @@ impl AbilityPlane {
             fn choices(&self, _: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
                 self.source_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(self.records.lock().unwrap().clone())
-            }
-
-            fn setup(&self, _: Token) -> Result<Value, Refusal> {
-                self.source_calls.fetch_add(1, Ordering::SeqCst);
-                Err(Refusal::SourceFailed)
             }
 
             fn read(
@@ -223,32 +251,109 @@ fn request(body: Value) -> Frame {
     .unwrap()
 }
 
-async fn observed_exchange(planes: &Planes, body: Value) -> Frame {
-    planes.routes.insert(19, 1, facts("prefrontal"));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(request(body), &tx, planes)
+// Existing adapter fixtures express their inputs as JSON. Translate them to
+// internal operations without exercising a management envelope or admission.
+async fn dispatch(
+    plane: &AbilityPlane,
+    browser: &BrowserPlane,
+    facts: &AcceptedBindFacts,
+    method: &str,
+    request: &Map<String, Value>,
+    gate: Arc<TerminalArbiter>,
+) -> Result<Option<Value>, Refusal> {
+    if method == DESCRIBE {
+        return Ok(Some(plane.describe(gate).await));
+    }
+    let params = request["params"].as_object().unwrap();
+    let token = Token::parse(params["token"].as_str().unwrap()).unwrap();
+    assert!(plane.platform.tokens().contains(&token));
+    if plane.os_unsupported(token) {
+        return Err(Refusal::Unavailable("os_unsupported"));
+    }
+    let (detail, operation) = match method {
+        CALL => {
+            let op = params["op"].as_str().unwrap();
+            let scope =
+                validate_scope(token, &params["scope"]).map_err(|_| Refusal::ScopeInvalid)?;
+            let args = StoreCall::prepare(token, op, &params["args"], None)
+                .map_err(|_| Refusal::ArgsInvalid)?
+                .args;
+            if let Some(cursor) = args.cursor() {
+                CursorContext::for_call(token, op, &args, &scope)
+                    .and_then(|context| context.validate(cursor))
+                    .map_err(|_| Refusal::ArgsInvalid)?;
+            }
+            check_message_scope(token, op, &args, &scope)?;
+            (
+                journal::read_detail(token, op, &scope),
+                ReadOperation::Call {
+                    op: op.into(),
+                    args,
+                    scope,
+                },
+            )
+        }
+        SCOPE_CHOICES => (
+            journal::choices_detail(token),
+            ReadOperation::choices(params),
+        ),
+        SETUP => {
+            assert!(plane.helpers.is_some(), "setup runs only on the helper");
+            (
+                json!({"event": "fixture.setup", "token": token.as_str()}),
+                ReadOperation::Setup,
+            )
+        }
+        _ => unreachable!("unknown reader fixture"),
+    };
+    plane
+        .journaled_read(browser, facts, detail, token, gate, operation, || Ok(()))
         .await
-        .unwrap();
-    rx.recv().await.unwrap()
+        .map(|result| result.map(wire_read))
 }
 
-async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, body: Value) -> Frame {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_management_request(request(body), &tx, facts, planes)
-        .await
-        .unwrap();
-    let response = rx.recv().await.unwrap();
-    assert_eq!(
-        (
-            response.header.channel,
-            response.header.epoch,
-            response.header.corr
-        ),
-        (19, 1, 7)
-    );
-    assert!(rx.try_recv().is_err(), "more than one reply");
-    response
+async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
+    let frame = request(inputs.clone());
+    let gate = Arc::new(TerminalArbiter::new(frame.clone()));
+    let result = dispatch(
+        &planes.management.abilities,
+        &planes.browser,
+        facts,
+        inputs["method"].as_str().unwrap(),
+        inputs.as_object().unwrap(),
+        gate,
+    )
+    .await;
+    let (writer, mut reader) = tokio::sync::mpsc::channel(1);
+    respond(&frame, &writer, result).await;
+    reader.recv().await.unwrap()
 }
+
+async fn respond(
+    frame: &Frame,
+    writer: &tokio::sync::mpsc::Sender<Frame>,
+    result: Result<Option<Value>, Refusal>,
+) {
+    let (ver, channel, epoch, corr) = (
+        frame.header.ver,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+    );
+    match result {
+        Ok(Some(reply)) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply)
+            .await
+            .unwrap(),
+        Err(refusal) => {
+            let (code, message) = refusal.wire();
+            crate::send_route_error(writer, ver, channel, epoch, corr, code, message)
+                .await
+                .unwrap();
+        }
+        Ok(None) => (),
+    }
+}
+
 fn body(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
@@ -259,85 +364,6 @@ fn assert_refusal(frame: &Frame, code: &str) {
     assert_eq!(body.as_object().unwrap().len(), 2);
     assert!(body["message"].is_string());
 }
-fn valid_params(method: &str) -> Value {
-    match method {
-        DESCRIBE => json!({}),
-        SCOPE_CHOICES => json!({"token":Token::Calendar.as_str(), "key":"calendar"}),
-        SETUP => json!({"token":Token::Calendar.as_str()}),
-        CALL => {
-            json!({"key":"family_calendar", "token":Token::Calendar.as_str(), "op":"calendars.list", "args":{}, "scope":{"calendar":["bound"]}})
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[test]
-fn ability_surfaces_dispatch_limits_and_phases_are_one_management_only_set() {
-    let manifest = crate::manifest::build("cerebellum");
-    for method in OPERATIONS {
-        assert_eq!(
-            crate::management::OPERATIONS
-                .iter()
-                .filter(|&&name| name == method)
-                .count(),
-            1
-        );
-        let operations: Vec<_> = manifest
-            .provides
-            .iter()
-            .flat_map(|role| match role {
-                ProviderRole::ManagementSurface { operations, .. } => operations.iter().collect(),
-                ProviderRole::ToolProvider { tools, .. } => {
-                    assert!(tools.iter().all(|tool| tool.name != method));
-                    vec![]
-                }
-                _ => vec![],
-            })
-            .filter(|operation| operation.name == method)
-            .collect();
-        assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].kind, ManagementOperationKind::Query);
-        assert!(operations[0]
-            .description
-            .as_ref()
-            .is_some_and(|value| !value.is_empty()));
-        assert!(crate::dispatchable_management_operation(method));
-        assert!(crate::dispatchable_tool(method).is_none());
-        let limits = crate::management::call_limits(method).unwrap();
-        assert_eq!(limits.queue_wait_ms, 10_000);
-        assert_eq!(
-            limits.park_ms,
-            if method == SETUP {
-                budgets::CONSENT_PARK_LIMIT_MS
-            } else {
-                0
-            }
-        );
-        let phases: Vec<_> = budgets::management(method)
-            .unwrap()
-            .phases
-            .iter()
-            .map(|phase| (phase.name, phase.cap_ms, phase.count))
-            .collect();
-        let mut expected = vec![
-            ("source", 10_000, 1),
-            ("teardown", budgets::EXIT_OBSERVATION_MS, 1),
-            ("slack", budgets::BOUNDARY_SLACK_MS, 1),
-        ];
-        if method != DESCRIBE {
-            expected.push(("journal", budgets::STORE_MS, 3));
-        }
-        if method == CALL {
-            expected.push(("binding", 10_000, 1));
-        }
-        assert_eq!(phases, expected);
-        assert_eq!(
-            limits.envelope_ms,
-            budgets::CALL_RECORD_BEGIN_MS + 10_000 + limits.park_ms + limits.work_ms
-        );
-    }
-}
-
 #[test]
 fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
     use subc_protocol::manifest::{
@@ -384,166 +410,6 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
         let single = json!({"capabilities":{"provides":[capability]}});
         validate_manifest_capability_grammar(&single).unwrap();
         validate_hello_capability_grammar(&json!({"manifest": single})).unwrap();
-    }
-}
-
-#[tokio::test]
-async fn refused_callers_have_identical_errors_no_source_access_and_no_journal() {
-    let source = Arc::new(FakeStatus::default());
-    let planes = fixture(source.clone(), Platform::MacOs);
-    let before = planes.browser.journal_export_for_test().await;
-    let mut cases = vec![
-        (facts("prefrontal"), CALL),
-        (flow(), SCOPE_CHOICES),
-        (flow(), SETUP),
-        (facts("basal"), DESCRIBE),
-    ];
-    for name in ["other", "cingulate", "cerebellum", "basal", "insula"] {
-        for method in OPERATIONS {
-            cases.push((facts(name), method));
-        }
-        let unadmitted = facts(name).with_scope(flow().scope);
-        assert!(unadmitted.flow_id.is_none() || name == "basal");
-        if name != "basal" {
-            for method in OPERATIONS {
-                cases.push((unadmitted.clone(), method));
-            }
-        }
-    }
-    let mut direct = facts("other");
-    direct.principal = Some(Principal::Direct);
-    for method in OPERATIONS {
-        cases.push((direct.clone(), method));
-    }
-    direct.principal = None;
-    for method in OPERATIONS {
-        cases.push((direct.clone(), method));
-    }
-    let expected = exchange(&planes, &facts("basal"), json!({"method":DESCRIBE}))
-        .await
-        .body;
-    for (facts, method) in cases {
-        let reply = exchange(
-            &planes,
-            &facts,
-            json!({"method":method,"params":valid_params(method)}),
-        )
-        .await;
-        assert_refusal(&reply, "principal_denied");
-        assert_eq!(reply.body, expected);
-    }
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(planes.browser.journal_export_for_test().await, before);
-}
-
-#[tokio::test]
-async fn each_broken_core_route_condition_refuses_before_source_access() {
-    let source = Arc::new(FakeStatus::default());
-    let planes = fixture(source.clone(), Platform::MacOs);
-    let core = facts("prefrontal");
-    let mut codemode = core.clone();
-    codemode.call_mode = CallMode::Codemode;
-    let mut head = core.clone();
-    head.codemode_head = Some(Box::new(core.clone()));
-    let run = core.clone().with_scope(Some(stamp(
-        ScopeKind::Ephemeral,
-        ScopeAttributes::new().with_run_id(Some("run".into())),
-    )));
-    let agent = core.clone().with_scope(Some(stamp(
-        ScopeKind::Head,
-        ScopeAttributes::new()
-            .with_agent_id(Some("agent".into()))
-            .with_delegates(true),
-    )));
-    let unstamped = AcceptedBindFacts::from_bind(
-        &BindIdentity::new("test", "s"),
-        principal("prefrontal"),
-        Some(&json!({"agentProjectId":"agent"})),
-        None,
-        &RouteTarget::ManagementSurface {
-            module_id: "cerebellum".into(),
-        },
-    );
-    assert!(unstamped.acts_as_agent);
-    let stamped_flow = core.with_scope(flow().scope);
-    let before = planes.browser.journal_export_for_test().await;
-    for route in [codemode, head, run, agent, unstamped, stamped_flow] {
-        for method in [DESCRIBE, SCOPE_CHOICES, SETUP] {
-            let reply = exchange(
-                &planes,
-                &route,
-                json!({"method":method,"params":valid_params(method)}),
-            )
-            .await;
-            assert_refusal(&reply, "principal_denied");
-        }
-    }
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(planes.browser.journal_export_for_test().await, before);
-}
-
-#[tokio::test]
-async fn core_card_operations_require_own_route_and_reject_any_origin_value() {
-    let source = Arc::new(FakeStatus::default());
-    let planes = fixture(source.clone(), Platform::MacOs);
-    let core = facts("prefrontal");
-    let agent = core.clone().with_scope(Some(stamp(
-        ScopeKind::Head,
-        ScopeAttributes::new()
-            .with_agent_id(Some("agent".into()))
-            .with_delegates(false),
-    )));
-    assert!(!agent.acts_as_agent);
-    let worker = core
-        .clone()
-        .with_scope(Some(stamp(ScopeKind::Worker, ScopeAttributes::new())));
-    let before = planes.browser.journal_export_for_test().await;
-    for method in [SCOPE_CHOICES, SETUP] {
-        for route in [&agent, &worker] {
-            assert_refusal(
-                &exchange(
-                    &planes,
-                    route,
-                    json!({"method":method,"params":valid_params(method)}),
-                )
-                .await,
-                "principal_denied",
-            );
-        }
-        for origin in [
-            Value::Null,
-            json!(false),
-            json!(1),
-            json!(""),
-            json!([]),
-            json!({"module_id":"core"}),
-        ] {
-            assert_refusal(
-                &exchange(
-                    &planes,
-                    &core,
-                    json!({"method":method,"params":valid_params(method),"origin":origin}),
-                )
-                .await,
-                "principal_denied",
-            );
-        }
-    }
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    let reply = exchange(&planes, &agent, json!({"method":DESCRIBE})).await;
-    assert_eq!(reply.header.ty, FrameType::Response);
-    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(planes.browser.journal_export_for_test().await, before);
-    for method in [
-        DESCRIBE,
-        CALL,
-        crate::management::WOULD_ASK,
-        "unknown.method",
-    ] {
-        let reply = exchange(&planes, &core, json!({"method":method,"origin":null})).await;
-        assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(body(&reply)["detail"]["reason_code"], "unknown_field");
-        assert_eq!(body(&reply)["detail"]["field"], "origin");
     }
 }
 
@@ -667,52 +533,9 @@ async fn default_adapters_never_advertise_available_and_manifest_is_unchanged() 
     );
 }
 
-#[tokio::test]
-async fn describe_invalid_params_use_fixed_error_and_principal_precedes_shape() {
-    let source = Arc::new(FakeStatus::default());
-    let planes = fixture(source.clone(), Platform::MacOs);
-    let mut expected = None;
-    for params in [
-        Value::Null,
-        json!([]),
-        json!(1),
-        json!({"secret":"do not echo"}),
-    ] {
-        let reply = exchange(
-            &planes,
-            &facts("prefrontal"),
-            json!({"method":DESCRIBE,"params":params}),
-        )
-        .await;
-        assert_refusal(&reply, "ability_args_invalid");
-        if let Some(expected) = &expected {
-            assert_eq!(&reply.body, expected);
-        } else {
-            expected = Some(reply.body);
-        }
-    }
-    assert_refusal(
-        &exchange(
-            &planes,
-            &facts("basal"),
-            json!({"method":DESCRIBE,"params":null}),
-        )
-        .await,
-        "principal_denied",
-    );
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-}
-
 async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let source = Arc::new(FakeStatus::default());
-    let planes = fixture(
-        source.clone(),
-        if method == SETUP {
-            Platform::MacOs
-        } else {
-            platform()
-        },
-    );
+    let planes = fixture(source.clone(), platform());
     let before = planes.browser.journal_export_for_test().await;
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": method}))));
     let holder = planes
@@ -730,19 +553,11 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let reply = exchange(
         &planes,
         &route,
-        json!({"method":method,"params":valid_params(method)}),
+        json!({"method":method,"params":{"token":Token::Calendar.as_str(), "key":"calendar"}}),
     )
     .await;
     assert_refusal(&reply, code);
-    assert_eq!(
-        start.elapsed(),
-        if method == CALL {
-            std::time::Duration::ZERO
-        } else {
-            std::time::Duration::from_secs(10)
-        },
-        "only bound and validated requests may wait for a source unit"
-    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(10),);
     assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     assert_eq!(planes.browser.journal_export_for_test().await, before);
     drop(holder);
@@ -751,82 +566,6 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
 async fn scope_choices_queue_expiry_refuses_without_source_or_journal() {
     assert_pending(SCOPE_CHOICES, facts("prefrontal"), "ability_source_timeout").await;
 }
-#[tokio::test(start_paused = true)]
-async fn mac_setup_queue_expiry_refuses_without_source_or_journal() {
-    assert_pending(SETUP, facts("prefrontal"), "ability_source_timeout").await;
-}
-#[tokio::test(start_paused = true)]
-async fn call_pending_binding_refuses_without_touching_source_unit() {
-    assert_pending(CALL, flow(), "ability_binding_unavailable").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn request_rows_precede_binding_and_the_busy_source_unit() {
-    let source = Arc::new(FakeStatus::default());
-    let planes = fixture(source.clone(), platform());
-    let before = planes.browser.journal_export_for_test().await;
-    let gate = Arc::new(TerminalArbiter::new(request(json!({"method": CALL}))));
-    let holder = planes
-        .management
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap()
-        .arrive(gate)
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    let call = valid_params(CALL);
-    let choices = valid_params(SCOPE_CHOICES);
-    let mut cases = Vec::new();
-    // A non-object scope is a params type error, before token or op lookup.
-    let mut p = call.clone();
-    p["token"] = json!("unknown");
-    p["scope"] = json!([]);
-    cases.push((CALL, p, "ability_args_invalid"));
-    let mut p = call.clone();
-    p["token"] = json!("unknown");
-    p["scope"] = json!({"calendar":[""]});
-    cases.push((CALL, p, "ability_token_unknown"));
-    let mut p = call.clone();
-    p["op"] = json!("unknown");
-    p["scope"] = json!({"calendar":[""]});
-    cases.push((CALL, p, "ability_op_unknown"));
-    let mut p = call.clone();
-    p["scope"] = json!({"calendar":[""]});
-    p["args"] = json!({"unknown":true});
-    cases.push((CALL, p, "ability_scope_invalid"));
-    let mut p = call.clone();
-    p["op"] = json!("events.get");
-    p["args"] = json!({"id":"é".repeat(1025)});
-    cases.push((CALL, p, "ability_args_invalid"));
-    let mut p = choices.clone();
-    p["token"] = json!("unknown");
-    p["limit"] = json!("wrong type");
-    cases.push((SCOPE_CHOICES, p, "ability_args_invalid"));
-    let mut p = choices;
-    p["token"] = json!("unknown");
-    p["limit"] = json!(201);
-    cases.push((SCOPE_CHOICES, p, "ability_token_unknown"));
-    let start = tokio::time::Instant::now();
-    for (method, params, code) in cases {
-        let route = if method == CALL {
-            flow()
-        } else {
-            facts("prefrontal")
-        };
-        assert_refusal(
-            &exchange(&planes, &route, json!({"method":method,"params":params})).await,
-            code,
-        );
-    }
-    assert_eq!(tokio::time::Instant::now(), start);
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(planes.browser.journal_export_for_test().await, before);
-    drop(holder);
-}
-
 #[tokio::test(start_paused = true)]
 async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_units() {
     let block = Arc::new(Block::default());
@@ -838,7 +577,12 @@ async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_un
     let planes = Arc::new(fixture(source.clone(), Platform::MacOs));
     let request_planes = planes.clone();
     let work = tokio::spawn(async move {
-        observed_exchange(&request_planes, json!({"method": DESCRIBE})).await
+        exchange(
+            &request_planes,
+            &facts("prefrontal"),
+            json!({"method": DESCRIBE}),
+        )
+        .await
     });
     block.started.notified().await;
     // The messages/mail status must run while the calendar/reminders/contacts
@@ -904,7 +648,12 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
         .unwrap();
     let request_planes = planes.clone();
     let work = tokio::spawn(async move {
-        observed_exchange(&request_planes, json!({"method": DESCRIBE})).await
+        exchange(
+            &request_planes,
+            &facts("prefrontal"),
+            json!({"method": DESCRIBE}),
+        )
+        .await
     });
     while source.calls.load(Ordering::SeqCst) < 1 {
         tokio::task::yield_now().await;
@@ -930,7 +679,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_then_hung_describe_returns_status_before_the_arbiter_envelope() {
+async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     let block = Arc::new(Block::default());
     let release = Release(block.clone());
     let source = Arc::new(FakeStatus {
@@ -953,7 +702,12 @@ async fn queued_then_hung_describe_returns_status_before_the_arbiter_envelope() 
     let start = tokio::time::Instant::now();
     let request_planes = planes.clone();
     let work = tokio::spawn(async move {
-        observed_exchange(&request_planes, json!({"method": DESCRIBE})).await
+        exchange(
+            &request_planes,
+            &facts("prefrontal"),
+            json!({"method": DESCRIBE}),
+        )
+        .await
     });
     while source.calls.load(Ordering::SeqCst) < 1 {
         tokio::task::yield_now().await;
