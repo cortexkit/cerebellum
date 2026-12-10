@@ -19,6 +19,10 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 | `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. |
 | `revoke` | `revoke` returns `none`. |
 
+Each `list` row and successful `choices` reply includes the ability's manifest
+`title`, exactly as it appears in `target.label` on the confirmation card shown
+when turning on the ability. `get` still returns only `state` in its result.
+
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and
 `ability_not_installed` when removal clears a saved grant. `retired_method`
