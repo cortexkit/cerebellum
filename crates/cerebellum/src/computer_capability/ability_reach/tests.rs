@@ -1,8 +1,14 @@
 use super::*;
+#[cfg(not(windows))]
+use crate::ability_grants::MacosIdentity;
+#[cfg(windows)]
+use crate::ability_grants::WindowsIdentity;
 use crate::ability_grants::{
-    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, MacosIdentity, Picks, Reach,
+    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
 };
 use crate::CancelHandle;
+#[cfg(windows)]
+use cerebellum_computer::platform::windows::identity::Principal;
 use cerebellum_computer::platform::TargetResolution;
 use cerebellum_core::clock::FakeClock;
 
@@ -16,6 +22,20 @@ mod desk {
 }
 
 const BUNDLE: &str = desk::TARGET_BUNDLE_ID;
+#[cfg(not(windows))]
+const SIGNER: &str = desk::FIXTURE_TEAM;
+#[cfg(windows)]
+const SIGNER: &str = "Fixture Publisher";
+#[cfg(windows)]
+const PROGRAM: &str = "Fixture.exe";
+#[cfg(not(windows))]
+const FIXTURE_PATH: &str = "/Applications/Fixture.app";
+#[cfg(windows)]
+const FIXTURE_PATH: &str = r"C:\CK-Test\Fixture.exe";
+#[cfg(not(windows))]
+const OTHER_COPY_PATH: &str = "/Applications/OtherCopy.app";
+#[cfg(windows)]
+const OTHER_COPY_PATH: &str = r"C:\CK-Test\OtherCopy\Fixture.exe";
 
 type Plane = ComputerPlane<
     desk::RefusingBackend,
@@ -29,24 +49,64 @@ fn rig() -> (Plane, desk::Desk) {
     desk.state().installed.apps.push(InstalledApp {
         name: "Fixture".into(),
         bundle_identity: BUNDLE.into(),
-        path: "/Applications/Fixture.app".into(),
+        path: FIXTURE_PATH.into(),
         version: Some("1".into()),
         build_version: None,
+        #[cfg(windows)]
+        windows_entry: None,
     });
-    let plane = Plane::new(desk::audit())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.source());
+    #[cfg(windows)]
+    set_windows_publisher(&desk, SIGNER);
+    let plane = Plane::new(desk::audit()).with_app_state_source(desk.source());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let plane = plane.with_session_lock_for_test(Some(false));
     (plane, desk)
 }
 
-fn pick(team: Option<String>) -> AppReach {
+#[cfg(not(windows))]
+use desk::team_identity as fixture_identity;
+
+#[cfg(windows)]
+fn fixture_identity(organization: &str) -> AppIdentity {
+    AppIdentity {
+        team_id: None,
+        designated_requirement: Principal::Signed {
+            root: [0x2a; 32],
+            cn: "Fixture Signer".into(),
+            organization: organization.into(),
+            program: PROGRAM.into(),
+        }
+        .to_string(),
+        ad_hoc: false,
+        apple_anchored: false,
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_publisher(desk: &desk::Desk, organization: &str) {
+    let mut state = desk.state();
+    let signature = state.signature.as_mut().unwrap();
+    signature.team_id = None;
+    signature.designated_requirement = Some(fixture_identity(organization).designated_requirement);
+}
+
+fn pick(signer: Option<&str>) -> AppReach {
     AppReach {
         title: "Picked fixture".into(),
+        #[cfg(not(windows))]
         macos: Some(MacosIdentity {
             bundle_id: BUNDLE.into(),
-            team_id: team,
+            team_id: signer.map(str::to_owned),
         }),
+        #[cfg(windows)]
+        macos: None,
+        #[cfg(not(windows))]
         windows: None,
+        #[cfg(windows)]
+        windows: signer.map(|organization| WindowsIdentity {
+            publisher: organization.into(),
+            exe: PROGRAM.into(),
+        }),
         linux: None,
     }
 }
@@ -109,10 +169,9 @@ fn context<'a>(
 }
 
 #[tokio::test]
-async fn installed_reach_uses_selected_copy_and_distinguishes_no_team_from_unreadable() {
+async fn installed_reach_uses_the_selected_copy_and_distinguishes_readable_signers() {
     let (plane, desk) = rig();
     let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
-    let original_team = desk.state().signature.as_ref().unwrap().team_id.clone();
     let args = json!({"target":"Fixture"});
     let resolve = |mut args: Value, picks: Vec<AppReach>| {
         let plane = &plane;
@@ -130,18 +189,32 @@ async fn installed_reach_uses_selected_copy_and_distinguishes_no_team_from_unrea
         }
     };
     assert!(matches!(
-        resolve(args.clone(), vec![pick(original_team.clone())]).await,
+        resolve(args.clone(), vec![pick(Some(SIGNER))]).await,
         Ok(ReachTarget::Ready(Some(ExpectedApp::Installed { .. })))
     ));
     assert!(resolve(args.clone(), vec![pick(None)]).await.is_err());
-    assert!(resolve(args.clone(), vec![pick(Some("other team".into()))])
-        .await
-        .is_err());
-
-    desk.state().signature.as_mut().unwrap().team_id = None;
-    assert!(resolve(args.clone(), vec![pick(None)]).await.is_ok());
-    desk.state().signature = None;
-    assert!(resolve(args.clone(), vec![pick(None)]).await.is_err());
+    #[cfg(not(windows))]
+    {
+        assert!(resolve(args.clone(), vec![pick(Some("other team"))])
+            .await
+            .is_err());
+        desk.state().signature.as_mut().unwrap().team_id = None;
+        assert!(resolve(args.clone(), vec![pick(None)]).await.is_ok());
+        desk.state().signature = None;
+        assert!(resolve(args, vec![pick(None)]).await.is_err());
+    }
+    #[cfg(windows)]
+    {
+        // The signed publisher and program must each match byte for byte.
+        assert!(resolve(args.clone(), vec![pick(Some("fixture Publisher"))])
+            .await
+            .is_err());
+        let mut wrong_program = pick(Some(SIGNER));
+        wrong_program.windows.as_mut().unwrap().exe = "fixture.exe".into();
+        assert!(resolve(args.clone(), vec![wrong_program]).await.is_err());
+        desk.state().signature = None;
+        assert!(resolve(args, vec![pick(Some(SIGNER))]).await.is_err());
+    }
 
     let refused = plane
         .ability_app_target(
@@ -163,8 +236,11 @@ async fn every_element_must_belong_to_the_named_picked_process() {
     use cerebellum_computer::app_state::source::{RawAppState, RawElement};
     let (plane, desk) = rig();
     let target = desk::grant();
-    let management = desk::management();
-    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let management = desk::management_with(Arc::new(desk::FixedWithCode(
+        TargetResolution::Resolved(target.clone()),
+        desk::InjectedCode::new(Ok(fixture_identity(SIGNER))),
+    )));
+    let picks = [pick(Some(SIGNER))];
     let mut foreign = target.clone();
     foreign.bundle_identity = "com.example.Other".into();
     foreign.pid += 1;
@@ -224,7 +300,7 @@ async fn every_element_must_belong_to_the_named_picked_process() {
 async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpicked_app() {
     let (plane, desk) = rig();
     let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
-    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let picks = [pick(Some(SIGNER))];
     let mut args = json!({"target":"Fixture"});
     let Ok(ReachTarget::Ready(Some(expected))) = plane
         .ability_app_target(
@@ -277,12 +353,12 @@ async fn a_resolution_that_outlives_the_lookup_bound_is_out_of_reach() {
         }
 
         fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
-            Arc::new(desk::InjectedCode::default())
+            Arc::new(desk::InjectedCode::new(Ok(fixture_identity(SIGNER))))
         }
     }
     let (plane, _) = rig();
     let management = desk::management_with(Arc::new(Slow));
-    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let picks = [pick(Some(SIGNER))];
     let mut args = json!({"target":BUNDLE});
     assert!(plane
         .ability_app_target(
@@ -303,7 +379,7 @@ async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
     let management = desk::management_with(Arc::new(resolver.clone()));
     let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
     let mut consent = desk::relayed(&carrier);
-    let guard = guard(pick(Some(desk::FIXTURE_TEAM.into())));
+    let guard = guard(pick(Some(SIGNER)));
     consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
     let check = ProcessCheck::new(&consent, &management).unwrap();
     let gate = ProcessGate(
@@ -343,8 +419,8 @@ async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle(
         fn app_code(&self, process: &ProcessGrant) -> Arc<dyn AppCode> {
             use crate::computer_grants::AppIdentityUnreadable;
             Arc::new(desk::InjectedCode::new(match process.pid {
-                1 => Ok(desk::team_identity(desk::FIXTURE_TEAM)),
-                2 => Ok(desk::team_identity("OTHER")),
+                1 => Ok(fixture_identity(SIGNER)),
+                2 => Ok(fixture_identity("OTHER")),
                 _ => Err(AppIdentityUnreadable::NoReader),
             }))
         }
@@ -363,7 +439,7 @@ async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle(
     plane
         .filter_ability_apps(
             &management,
-            &[pick(Some(desk::FIXTURE_TEAM.into()))],
+            &[pick(Some(SIGNER))],
             &mut running,
             &mut installed,
         )
@@ -377,8 +453,7 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
     for replacement in [None, Some("same path"), Some("other path")] {
         let (plane, desk) = rig();
         let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
-        let team = desk.state().signature.as_ref().unwrap().team_id.clone();
-        let pick = pick(team);
+        let pick = pick(Some(SIGNER));
         let guard = guard(pick.clone());
         let mut args = json!({"target":"Fixture"});
         let Ok(ReachTarget::Ready(Some(expected))) = plane
@@ -406,10 +481,16 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
         }
         match replacement {
             Some("same path") => {
-                desk.state().signature.as_mut().unwrap().team_id = Some("replacement team".into())
+                #[cfg(not(windows))]
+                {
+                    desk.state().signature.as_mut().unwrap().team_id =
+                        Some("replacement team".into());
+                }
+                #[cfg(windows)]
+                set_windows_publisher(&desk, "Replacement Publisher");
             }
             Some("other path") => {
-                desk.state().installed.apps[0].path = "/Applications/OtherCopy.app".into()
+                desk.state().installed.apps[0].path = OTHER_COPY_PATH.into();
             }
             _ => {}
         }
@@ -425,7 +506,7 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
             assert_eq!(reply["outcome"], "launched", "{reply}");
             assert_eq!(
                 desk.state().opened_paths,
-                [std::path::PathBuf::from("/Applications/Fixture.app")]
+                [std::path::PathBuf::from(FIXTURE_PATH)]
             );
         }
     }

@@ -19,6 +19,7 @@ cd "$repo_root"
 # Never inherit that choice into the ordinary workspace or conformance tests.
 unset CEREBELLUM_DESK_TESTS
 source "$repo_root/scripts/lib/desk-test-report.sh"
+source "$repo_root/scripts/lib/test-support-gate.sh"
 
 # Snapshot the tree before anything builds, so the final phase can attribute a
 # change to the build rather than to uncommitted work the author already had.
@@ -445,6 +446,14 @@ for desk_target in preview_hide source_rect_pattern; do
     not_verified="$not_verified; $desk_target skipped ($desk_reason)"
   fi
 done
+
+# The workspace phase does not enable the test-support feature.
+test_support_log="$parallel_phase_dir/test-support.log"
+run_phase "cerebellum test-support: all-target Clippy and library tests" \
+  run_test_support_checks "$test_support_log"
+while IFS= read -r skip_line; do
+  not_verified="$not_verified; test-support library tests $skip_line"
+done < <(desk_skip_lines < "$test_support_log")
 
 # Phase 5: the identity-resolution observer seam is feature-gated so production
 # builds emit no observer code. A plain `cargo test` therefore skips the
