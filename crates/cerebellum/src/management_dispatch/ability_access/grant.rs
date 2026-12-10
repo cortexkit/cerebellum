@@ -69,7 +69,7 @@ impl Call<'_> {
             }
         };
 
-        let name = match &self.planes.management.ability_fleet_identity {
+        let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent_id).await,
             None => None,
         };

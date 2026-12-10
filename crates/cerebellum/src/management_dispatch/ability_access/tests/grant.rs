@@ -236,16 +236,12 @@ impl VaultRoute for Fleet {
     }
 }
 
-fn name(f: &mut Fixture, value: String) {
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .ability_fleet_identity = Some(FleetIdentity::for_test(Fleet(value)));
-}
-
 #[tokio::test]
 async fn invalid_summary_is_audited_without_sending_a_check() {
-    let mut f = Fixture::new();
-    name(&mut f, "x".repeat(200));
+    let f = Fixture::new();
+    f.planes
+        .management
+        .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("x".repeat(200))));
     let offer = choices(&f, ABILITY).await;
     let refusal = json!({"outcome":"operator_confirmation_unavailable", "detail":{"reason":"summary_invalid"}});
     assert_eq!(
@@ -262,7 +258,8 @@ async fn invalid_summary_is_audited_without_sending_a_check() {
 async fn confirmed_grant_preserves_displayed_app_after_manifest_reorder() {
     let mut f = Fixture::new();
     let manifest = example(&mut f);
-    name(&mut f, "Lin".into());
+    let management = Arc::clone(&f.planes.management);
+    management.set_ability_fleet_identity(FleetIdentity::for_test(Fleet("Lin".into())));
     let offer = choices(&f, EXAMPLE).await;
     assert_eq!(
         offer["sections"][0]["options"][0]["label"],

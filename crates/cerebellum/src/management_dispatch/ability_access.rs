@@ -336,8 +336,12 @@ async fn dispatch(
             .map(|package| {
                 let version = AbilityVersion::from_package(&package);
                 let row = covering(rows.get(&version.ability), &version);
-                let entry = json!({"ability": version.ability, "state": state(row).as_str(),
-                "durable": row.is_some_and(GrantRow::durable)});
+                let entry = json!({
+                    "ability": version.ability,
+                    "title": package.manifest()["title"],
+                    "state": state(row).as_str(),
+                    "durable": row.is_some_and(GrantRow::durable),
+                });
                 (version.ability, entry)
             })
             .collect();
@@ -399,8 +403,15 @@ async fn dispatch(
             Ok(offer) => offer,
             Err(error) => return Ok(pick_refusal(error)),
         };
-    let mut result = json!({"ability": version.ability, "version": package.manifest()["version"],
-        "reach_digest": version.reach_digest, "acts": version.acts, "sections": offer.card_picks.sections});
+    let manifest = package.manifest();
+    let mut result = json!({
+        "ability": version.ability,
+        "title": manifest["title"],
+        "version": manifest["version"],
+        "reach_digest": version.reach_digest,
+        "acts": version.acts,
+        "sections": offer.card_picks.sections,
+    });
     if let Some(row) = row {
         result["picks"] = surviving_ids(&offer, row, &version);
     }

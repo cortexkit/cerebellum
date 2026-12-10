@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_computer::app_state::session::AppStateSessions;
@@ -22,6 +22,7 @@ use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolut
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::ability_grants::card_text::FleetIdentity;
 use crate::authorization::{
     ActionGrant, GrantStore, HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE,
     OBSERVE,
@@ -472,7 +473,7 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<crate::ability_grants::AbilityGrants>,
-    pub(crate) ability_fleet_identity: Option<crate::ability_grants::card_text::FleetIdentity>,
+    ability_fleet_identity: OnceLock<FleetIdentity>,
     #[cfg(test)]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
@@ -772,6 +773,15 @@ impl ClearSettlement {
 }
 
 impl ManagementPlane {
+    /// Publish the daemon-backed identity source after the plane is shared.
+    pub(crate) fn set_ability_fleet_identity(&self, identity: FleetIdentity) {
+        let _ = self.ability_fleet_identity.set(identity);
+    }
+
+    pub(crate) fn ability_fleet_identity(&self) -> Option<&FleetIdentity> {
+        self.ability_fleet_identity.get()
+    }
+
     pub fn with_agent_grants(mut self, grants: Arc<crate::agent_grants::AgentGrants>) -> Self {
         self.unified_grants = Some(Arc::clone(&grants));
         self.computer_grants =
@@ -809,7 +819,7 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(crate::ability_grants::AbilityGrants::in_memory()),
-            ability_fleet_identity: None,
+            ability_fleet_identity: OnceLock::new(),
             #[cfg(test)]
             ability_access_fixture: Default::default(),
             unified_grants: None,

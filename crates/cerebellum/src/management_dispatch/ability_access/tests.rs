@@ -318,9 +318,9 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
     assert_eq!(
         reply,
         json!({"result":{"abilities":[
-            {"ability":"@cortexkit/ability-calendar","state":"none","durable":false},
-            {"ability":"@cortexkit/ability-contacts","state":"none","durable":false},
-            {"ability":"@cortexkit/ability-reminders","state":"none","durable":false},
+            {"ability":ABILITY,"title":"Calendar","state":"none","durable":false},
+            {"ability":"@cortexkit/ability-contacts","title":"Contacts","state":"none","durable":false},
+            {"ability":"@cortexkit/ability-reminders","title":"Reminders","state":"none","durable":false},
         ]}})
     );
     assert_eq!(
@@ -331,12 +331,43 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
     let reply = call(&fixture.planes, LIST, params(LIST)).await;
     assert_eq!(
         reply["result"]["abilities"][0],
-        json!({"ability":ABILITY,"state":"granted","durable":true})
+        json!({"ability":ABILITY,"title":"Calendar","state":"granted","durable":true})
     );
     assert_eq!(
         call(&fixture.planes, GET, params(GET)).await,
         json!({"result":{"state":"granted"}})
     );
+}
+
+#[tokio::test]
+async fn list_and_choices_titles_match_the_turn_on_card_target_label() {
+    let fixture = Fixture::new();
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let offer = OfferedPicks::read(
+        &fixture.planes,
+        &desktop(),
+        Arc::new(TerminalArbiter::new(request(json!({})))),
+        &AbilityVersion::from_package(&package).reach,
+        PickRequest::DesktopChoices,
+        |_| None,
+    )
+    .await
+    .unwrap();
+    let (_, card) = crate::cingulate_client::card::ability_turn_on(AGENT, None, &package, &offer);
+    let label = card.params["target"]["label"].as_str().unwrap();
+
+    let list = call(&fixture.planes, LIST, params(LIST)).await;
+    let row = list["result"]["abilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["ability"] == ABILITY)
+        .unwrap();
+    assert_eq!(row["title"], label);
+
+    let choices = call(&fixture.planes, CHOICES, params(CHOICES)).await;
+    assert_eq!(choices["result"]["ability"], ABILITY);
+    assert_eq!(choices["result"]["title"], label);
 }
 
 #[tokio::test]
