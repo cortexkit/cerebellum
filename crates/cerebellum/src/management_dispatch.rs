@@ -1,6 +1,35 @@
 use super::*;
 
+pub(crate) mod ability_access;
 pub(crate) mod operator_confirmation;
+
+/// Whether the management dispatcher has an explicit arm for this operation.
+pub fn dispatchable_management_operation(name: &str) -> bool {
+    name == private_content::QUERY
+        || name == cortexkit_role_tool_display::DISPLAY_READ
+        || name == image_handles::RESOLVE
+        || permissions::is_operation(name)
+        || ability::is_operation(name)
+        || ability_access::is_operation(name)
+        || matches!(
+            name,
+            management::OPEN_TARGET
+                | management::WOULD_ASK
+                | management::LIST_APP_GRANTS
+                | management::REVOKE_APP_GRANT
+                | management::OPEN_GRANT
+                | management::IMPORT_LOGIN
+                | management::REBIND_PROFILE_ROOT
+                | management::CAPTURE_LOGIN
+                | management::CLEAR_LAUNCH_RECOVERY
+                | management::REVOKE_ACCESS
+                | management::REVOKE_GRANT
+                | management::LIST_GRANTS
+                | management::SESSION_TURN_ENDED
+        )
+        || (matches!(name, management::PRESENT | management::RESUME)
+            && browser::has_wire_dispatch_route(name))
+}
 
 /// The request fields of the standing-grant operations, checked in one
 /// place: `Err` names the field and the reason code of the refusal.
@@ -187,6 +216,24 @@ pub(super) async fn handle_management_request_observed(
             corr,
             "unknown_method",
             &format!("unknown method '{method}'"),
+        )
+        .await;
+    }
+    if ability_access::is_operation(method) {
+        return Box::pin(ability_access::handle(
+            &frame, writer, facts, planes, method, object,
+        ))
+        .await;
+    }
+    if ability_access::is_phone(facts.principal.as_ref()) {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "principal_denied",
+            "a federated phone route may call only ability access operations",
         )
         .await;
     }

@@ -1,0 +1,619 @@
+use super::*;
+
+use std::{fs, time::Duration};
+
+use cerebellum_ability::{page::ScopeChoice, Token};
+use cortexkit_test_support::ScratchDir;
+use subc_protocol::{
+    peer::{encode_route_bind, OperatorApp, RouteBindPeer},
+    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    session::ModuleControlRequest,
+    BindIdentity, FrameType,
+};
+
+use crate::{
+    ability_grants::{AbilityGrants, Picks, STORE_FILE},
+    HealthState,
+};
+
+const AGENT: &str = "settings-agent";
+const ABILITY: &str = "@cortexkit/ability-calendar";
+const UNKNOWN: &str = "@example/ability-missing";
+const METHODS: [&str; 5] = [CHOICES, GRANT, REVOKE, GET, LIST];
+
+fn principal(module: &str) -> Principal {
+    Principal::Reserved {
+        module_id: module.into(),
+    }
+}
+
+fn target() -> RouteTarget {
+    RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    }
+}
+
+fn facts(principal: Principal) -> AcceptedBindFacts {
+    AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "settings"),
+        Some(principal),
+        None,
+        None,
+        &target(),
+    )
+}
+
+fn desktop() -> AcceptedBindFacts {
+    let mut facts = facts(Principal::Direct);
+    facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
+    facts
+}
+
+fn params(method: &str) -> Value {
+    match method {
+        LIST => json!({"agent_id": AGENT}),
+        GRANT => {
+            json!({"agent_id": AGENT, "ability": ABILITY, "reach_digest": "sha256:test", "picks": {"calendar": ["test"]}})
+        }
+        _ => json!({"agent_id": AGENT, "ability": ABILITY}),
+    }
+}
+
+fn request(body: Value) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        19,
+        1,
+        7,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn exchange(planes: &Planes, frame: Frame) -> (FrameType, Value) {
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame_for_test(frame, &writer, planes)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), outgoing.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        outgoing.try_recv().is_err(),
+        "unexpected extra frame (e.g. a confirmation request)"
+    );
+    (
+        reply.header.ty,
+        serde_json::from_slice(&reply.body).unwrap(),
+    )
+}
+
+async fn call(planes: &Planes, method: &str, params: Value) -> Value {
+    let (ty, reply) = exchange(planes, request(json!({"method": method, "params": params}))).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    reply
+}
+
+struct Fixture {
+    planes: Planes,
+    home: ScratchDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = ScratchDir::new("ability-access-management");
+        let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+        let management = Arc::get_mut(&mut planes.management).unwrap();
+        management.ability_grants = Some(AbilityGrants::at_data_home(
+            home.path(),
+            Some("machine".into()),
+        ));
+        management.abilities = crate::ability::AbilityPlane::for_access_tests(
+            Platform::Linux,
+            vec![
+                ScopeChoice {
+                    id: "live".into(),
+                    label: "Work".into(),
+                    account: None,
+                    kind: None,
+                },
+                ScopeChoice {
+                    id: "other".into(),
+                    label: "Work".into(),
+                    account: None,
+                    kind: None,
+                },
+            ],
+        );
+        planes.routes.insert(19, 1, desktop());
+        Self { planes, home }
+    }
+
+    fn store(&self) -> &AbilityGrants {
+        self.planes.management.ability_grants.as_ref().unwrap()
+    }
+
+    fn set_bytes(&self, bytes: &[u8]) {
+        let dir = self.home.path().join("cortexkit/cerebellum/journal");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(STORE_FILE), bytes).unwrap();
+    }
+
+    fn seed(&self, covering: bool, picks: &[&str]) {
+        let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+        let mut version = AbilityVersion::from_package(&package);
+        if !covering {
+            version.reach.stores.clear();
+        }
+        let row = GrantRow {
+            agent_id: AGENT.into(),
+            ability: ABILITY.into(),
+            reach: version.reach,
+            acts_allowed: version.acts,
+            reach_digest: version.reach_digest,
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                stores: [(
+                    Token::Calendar.as_str().into(),
+                    picks.iter().map(|id| (*id).into()).collect(),
+                )]
+                .into(),
+            },
+            granted_at_ms: 1,
+            machine_uuid: None,
+        };
+        let stamp = self.store().snapshot(AGENT, ABILITY).unwrap().stamp;
+        self.store().compare_and_write(row, stamp).unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn admission_matrix_is_applied_before_params_or_store_reads() {
+    let fixture = Fixture::new();
+    fixture.set_bytes(b"not JSON");
+    let mut production_phone = facts(principal("fed-phone:test"));
+    production_phone.peer_build = Some("production".into());
+    let mut development_phone = production_phone.clone();
+    development_phone.peer_build = Some("development".into());
+    let mut acting = desktop();
+    acting.acts_as_agent = true;
+    let mut attested = facts(principal("prefrontal"));
+    attested.agent_project_id_attested = true;
+    let mut codemode = production_phone.clone();
+    codemode.call_mode = CallMode::Codemode;
+    let mut core_codemode = facts(principal("prefrontal"));
+    core_codemode.call_mode = CallMode::Codemode;
+    let mut flow_id = desktop();
+    flow_id.flow_id = Some("inherited-flow".into());
+    let flow_scope = desktop().with_scope(Some(
+        ScopeStamp::new(Principal::Direct, "test", 1, ScopeKind::Ephemeral)
+            .with_attributes(ScopeAttributes::new().with_flow_id(Some("unadmitted-flow".into()))),
+    ));
+    assert!(flow_scope.flow_id.is_none());
+    let mut borrowed = desktop();
+    borrowed.codemode_head = Some(Box::new(facts(principal("prefrontal"))));
+
+    for (facts, admitted) in [
+        (desktop(), &METHODS[..]),
+        (production_phone, &[CHOICES, GRANT, REVOKE, LIST][..]),
+        (development_phone, &[LIST][..]),
+        (facts(principal("fed-phone:unstamped")), &[LIST][..]),
+        (facts(principal("prefrontal")), &[REVOKE, GET, LIST][..]),
+        (facts(principal("fed-app:test")), &[][..]),
+        (facts(principal("fed-computer:test")), &[][..]),
+        (facts(Principal::Direct), &[][..]),
+        (acting, &[][..]),
+        (attested, &[][..]),
+        (flow_id, &[][..]),
+        (flow_scope, &[][..]),
+        (codemode, &[][..]),
+        (core_codemode, &[][..]),
+        (borrowed, &[][..]),
+    ] {
+        fixture.planes.routes.insert(19, 1, facts.clone());
+        for method in METHODS {
+            let before = fixture.store().load_count();
+            let reply = call(&fixture.planes, method, json!(null)).await;
+            if admitted.contains(&method) {
+                assert_eq!(reply, invalid("/params", "wrong_type"));
+                assert_eq!(fixture.store().load_count(), before);
+                assert_eq!(
+                    call(&fixture.planes, method, params(method)).await,
+                    refusal("ability_grants_unavailable")
+                );
+                assert_eq!(fixture.store().load_count(), before + 1);
+            } else {
+                assert_eq!(
+                    reply,
+                    refusal("operator_authority_required"),
+                    "{facts:?}: {method}"
+                );
+                assert_eq!(fixture.store().load_count(), before);
+            }
+        }
+    }
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn invalid_params_name_the_member_without_loading_the_store() {
+    let fixture = Fixture::new();
+    fixture.set_bytes(b"not JSON");
+    for (method, input, field, reason) in [
+        (
+            LIST,
+            json!({"agent_id": AGENT, "extra/~": 1}),
+            "/extra~1~0",
+            "unknown_field",
+        ),
+        (LIST, json!({}), "/agent_id", "missing_field"),
+        (LIST, json!({"agent_id": null}), "/agent_id", "wrong_type"),
+        (
+            LIST,
+            json!({"agent_id": "with space"}),
+            "/agent_id",
+            "invalid_value",
+        ),
+        (LIST, json!({"agent_id": ""}), "/agent_id", "invalid_value"),
+        (
+            LIST,
+            json!({"agent_id": "a".repeat(129)}),
+            "/agent_id",
+            "invalid_value",
+        ),
+        (LIST, json!({"agent_id": "ä"}), "/agent_id", "invalid_value"),
+        (
+            GET,
+            json!({"agent_id": AGENT, "ability": "Calendar"}),
+            "/ability",
+            "invalid_value",
+        ),
+        (
+            GRANT,
+            json!({"agent_id":AGENT,"ability":ABILITY,"reach_digest":"digest","picks":true}),
+            "/picks",
+            "wrong_type",
+        ),
+        (
+            GRANT,
+            json!({"agent_id":AGENT,"ability":ABILITY,"reach_digest":"digest","picks":{"calendar":[1]}}),
+            "/picks/calendar/0",
+            "wrong_type",
+        ),
+    ] {
+        assert_eq!(
+            call(&fixture.planes, method, input).await,
+            invalid(field, reason)
+        );
+    }
+    assert_eq!(fixture.store().load_count(), 0);
+}
+
+#[tokio::test]
+async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
+    let fixture = Fixture::new();
+    fixture.seed(false, &["live"]);
+    let before = fixture.store().load_count();
+    let reply = call(&fixture.planes, LIST, params(LIST)).await;
+    assert_eq!(fixture.store().load_count(), before + 1);
+    assert_eq!(
+        reply,
+        json!({"result":{"abilities":[
+            {"ability":"@cortexkit/ability-calendar","state":"none","durable":false},
+            {"ability":"@cortexkit/ability-contacts","state":"none","durable":false},
+            {"ability":"@cortexkit/ability-reminders","state":"none","durable":false},
+        ]}})
+    );
+    assert_eq!(
+        call(&fixture.planes, GET, params(GET)).await,
+        json!({"result":{"state":"none"}})
+    );
+    fixture.seed(true, &["live"]);
+    let reply = call(&fixture.planes, LIST, params(LIST)).await;
+    assert_eq!(
+        reply["result"]["abilities"][0],
+        json!({"ability":ABILITY,"state":"granted","durable":true})
+    );
+    assert_eq!(
+        call(&fixture.planes, GET, params(GET)).await,
+        json!({"result":{"state":"granted"}})
+    );
+}
+
+#[tokio::test]
+async fn revoke_narrows_once_and_invalidates_even_an_absent_pairs_stamp() {
+    let fixture = Fixture::new();
+    fixture.seed(true, &["live"]);
+    let none = json!({"result":{"state":"none"}});
+    assert_eq!(call(&fixture.planes, REVOKE, params(REVOKE)).await, none);
+    let after_revoke = fixture.store().snapshot(AGENT, ABILITY).unwrap();
+    assert!(after_revoke.row.is_none());
+    assert_eq!(
+        fixture.planes.calls.events.drain_queued_access_changes(),
+        vec![json!({"agent_id":AGENT,"ability":ABILITY,"state":"none"})]
+    );
+    assert_eq!(call(&fixture.planes, REVOKE, params(REVOKE)).await, none);
+    assert_ne!(
+        fixture.store().snapshot(AGENT, ABILITY).unwrap().stamp,
+        after_revoke.stamp
+    );
+    assert_eq!(
+        call(
+            &fixture.planes,
+            REVOKE,
+            json!({"agent_id": AGENT,"ability": UNKNOWN})
+        )
+        .await,
+        none
+    );
+    assert_eq!(
+        call(
+            &fixture.planes,
+            GET,
+            json!({"agent_id": AGENT,"ability": UNKNOWN})
+        )
+        .await,
+        refusal("ability_unknown")
+    );
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
+    use crate::cingulate_client::{
+        desk::ConsentDesk,
+        features::CingulateFeatures,
+        live_call::{CallHold, LiveCall},
+        ScriptedCingulate,
+    };
+    struct Held;
+    impl CallHold for Held {
+        fn held(&self) -> bool {
+            true
+        }
+    }
+    let fixture = Fixture::new();
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let version = AbilityVersion::from_package(&package);
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        card_presence: true,
+        ..Default::default()
+    }));
+    let stamp = ScopeStamp::new(principal("prefrontal"), "session", 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())));
+    let live = LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap();
+    let desk = ConsentDesk::new(Arc::new(peer));
+    let session = desk.session(&live).await.unwrap();
+    let card = OfferedPicks::read_attended_miss(
+        &session,
+        &fixture.planes,
+        &facts(principal("prefrontal")),
+        Arc::new(TerminalArbiter::new(request(json!({})))),
+        &version.reach,
+        |_| None,
+    )
+    .await
+    .unwrap();
+    let sections = json!(card.card_picks.sections);
+    let live_id = sections[0]["options"][0]["id"].clone();
+    for (covers, ids, expected) in [
+        (false, &["live"][..], None),
+        (
+            true,
+            &["live", "gone"][..],
+            Some(json!({"calendar":[live_id]})),
+        ),
+        (true, &["gone"][..], Some(json!({}))),
+    ] {
+        fixture.seed(covers, ids);
+        let reply = call(&fixture.planes, CHOICES, params(CHOICES)).await;
+        assert_eq!(reply["result"]["ability"], ABILITY, "{reply}");
+        assert_eq!(reply["result"]["version"], package.manifest()["version"]);
+        assert_eq!(reply["result"]["reach_digest"], version.reach_digest);
+        assert_eq!(reply["result"]["acts"], version.acts);
+        assert_eq!(reply["result"]["sections"], sections);
+        assert_eq!(reply["result"].get("picks"), expected.as_ref());
+    }
+}
+
+async fn bind(
+    planes: &Planes,
+    principal: Principal,
+    target: RouteTarget,
+    stamps: RouteBindPeer,
+) -> (FrameType, Value) {
+    let bind = ModuleControlRequest::RouteBind {
+        principal: Some(principal),
+        target,
+        route_channel: 19,
+        epoch: 1,
+        identity: BindIdentity::new("test", "settings"),
+        admission_facts: None,
+        consumer_capabilities: None,
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    };
+    let bytes = encode_route_bind(&bind, &stamps).unwrap();
+    exchange(
+        planes,
+        Frame::build(FrameType::Request, crate::control_flags(), 0, 0, 3, bytes).unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn daemon_stamps_survive_bind_without_giving_phones_other_authority() {
+    let fixture = Fixture::new();
+    let planes = &fixture.planes;
+    let phone = principal("fed-phone:test");
+    let stamp = RouteBindPeer::new().with_peer_build(Some("production".into()));
+    let (ty, reply) = bind(
+        planes,
+        phone.clone(),
+        RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+        stamp.clone(),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "principal_denied");
+
+    let (ty, reply) = bind(planes, phone, target(), stamp).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(
+        planes.routes.get(19, 1).unwrap().peer_build.as_deref(),
+        Some("production")
+    );
+    let reply = call(planes, CHOICES, params(CHOICES)).await;
+    assert!(reply["result"]["sections"].is_array(), "{reply}");
+    for tool in ["browser_use", "computer_use"] {
+        let (_, reply) = exchange(planes, request(json!({"name": tool, "arguments": {}}))).await;
+        assert_eq!(reply["outcome"], "invalid_request", "{tool}: {reply}");
+    }
+    let (ty, reply) = exchange(
+        planes,
+        request(json!({"method":crate::management::LIST_APP_GRANTS,"params":{}})),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "principal_denied");
+
+    let (ty, reply) = bind(planes, Principal::Direct, target(), RouteBindPeer::new()).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let mut forged = params(GET);
+    forged["operator_app"] = json!({"app":"alfonso-desktop","pid":42});
+    assert_eq!(
+        call(planes, GET, forged).await,
+        refusal("operator_authority_required")
+    );
+    let (ty, reply) = bind(
+        planes,
+        Principal::Direct,
+        target(),
+        RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("alfonso-desktop", 42))),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(
+        call(planes, GET, params(GET)).await,
+        json!({"result":{"state":"none"}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn grant_wire_request_has_300_seconds_and_never_grants_without_a_check() {
+    let mut fixture = Fixture::new();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    fixture.planes.route_test_handler = Some(Arc::new({
+        let seen = seen.clone();
+        move || {
+            let seen = seen.clone();
+            Box::pin(async move {
+                *seen.lock().unwrap() = Some(
+                    crate::call_context::CALL_DEADLINE
+                        .with(|deadline| *deadline - tokio::time::Instant::now()),
+                );
+            })
+        }
+    }));
+    assert_eq!(
+        call(&fixture.planes, GRANT, params(GRANT)).await,
+        json!({"outcome":"operator_confirmation_unavailable","detail":{"reason":"unsupported"}})
+    );
+    let remaining = seen.lock().unwrap().unwrap();
+    assert!(remaining >= crate::computer_capability::operator_confirm::CONFIRM_LIMIT);
+    assert_eq!(remaining, Duration::from_secs(300));
+    assert!(fixture
+        .store()
+        .snapshot(AGENT, ABILITY)
+        .unwrap()
+        .row
+        .is_none());
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn retired_names_are_unknown() {
+    let fixture = Fixture::new();
+    for method in [
+        "ability_access.request",
+        "ability.grants.request",
+        "ability.grants.grant",
+        "ability.grants.revoke",
+        "ability.grants.choices",
+        "ability.grants.get",
+        "ability.grants.list",
+    ] {
+        let (ty, reply) = exchange(
+            &fixture.planes,
+            request(json!({"method":method,"params":{}})),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "unknown_method", "{method}");
+    }
+    assert_eq!(fixture.store().load_count(), 0);
+}
+
+#[test]
+fn manifest_declares_only_the_expected_ability_access_methods_and_kinds() {
+    use subc_protocol::manifest::{
+        ManagementOperationKind::{Mutate, Query},
+        ProviderRole,
+    };
+    let manifest = crate::manifest::build("cerebellum");
+    let operations = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .unwrap();
+    let actual = operations
+        .iter()
+        .filter(|op| op.name.starts_with("ability_access."))
+        .map(|op| {
+            assert!(op.description.as_ref().is_some_and(|s| !s.is_empty()));
+            assert!(!crate::is_operator_operation(&op.name));
+            (op.name.as_str(), op.kind.clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            (CHOICES, Query),
+            (GRANT, Mutate),
+            (REVOKE, Mutate),
+            (GET, Query),
+            (LIST, Query)
+        ]
+    );
+    let provides = manifest.capabilities.unwrap().provides;
+    assert!(provides.iter().any(|name| name == "operator-app/v1"));
+    assert!(provides.iter().any(|name| name == "peer-build/v1"));
+    assert!(!provides.iter().any(|name| name == "ability.use/v1"));
+}

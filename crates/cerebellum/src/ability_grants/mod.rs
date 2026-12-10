@@ -83,6 +83,15 @@ pub enum AccessState {
     None,
 }
 
+impl AccessState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::None => "none",
+        }
+    }
+}
+
 /// A completed mutation, returned after releasing the store lock. A `None`
 /// state with `row_removed: false` is not an event: no row was removed.
 #[derive(Debug, Eq, PartialEq)]
@@ -141,6 +150,22 @@ pub struct AbilityGrants {
 }
 
 impl AbilityGrants {
+    #[cfg(test)]
+    pub(crate) fn load_count(&self) -> u64 {
+        self.storage
+            .loads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            storage: Filesystem::in_memory(),
+            machine_uuid: None,
+            process: Mutex::default(),
+            filings: Mutex::default(),
+        }
+    }
+
     pub fn production() -> Result<Self, StoreError> {
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;

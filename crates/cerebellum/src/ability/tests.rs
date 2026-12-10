@@ -130,6 +130,22 @@ impl StatusSource for FakeStatus {
     }
 }
 
+impl AbilityPlane {
+    pub(crate) fn for_access_tests(platform: Platform, choices: Vec<serving::ScopeChoice>) -> Self {
+        struct Choices(Vec<serving::ScopeChoice>);
+        impl StatusSource for Choices {
+            fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
+                FakeStatus::default().status(tokens)
+            }
+
+            fn choices(&self, _: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
+                Ok(self.0.clone())
+            }
+        }
+        Self::new(platform, Arc::new(Choices(choices)), true)
+    }
+}
+
 fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.browser = Arc::new(

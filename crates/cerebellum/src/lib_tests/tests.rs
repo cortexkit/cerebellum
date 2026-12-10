@@ -3905,6 +3905,31 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             + 1;
         assert_eq!(provides.remove(index), "doctor/v1");
         assert!(!provides.iter().any(|capability| capability == "doctor/v1"));
+        // The historical manifests also predate the ability settings surface.
+        let before = provides.len();
+        provides
+            .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
+        assert_eq!(before - provides.len(), 2);
+        let mut removed = 0;
+        for role in manifest["provides"].as_array_mut().unwrap() {
+            if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                let before = operations.len();
+                operations.retain(|op| {
+                    !matches!(
+                        op["name"].as_str(),
+                        Some(
+                            "ability_access.choices"
+                                | "ability_access.grant"
+                                | "ability_access.revoke"
+                                | "ability_access.get"
+                                | "ability_access.list"
+                        )
+                    )
+                });
+                removed += before - operations.len();
+            }
+        }
+        assert_eq!(removed, 5);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;

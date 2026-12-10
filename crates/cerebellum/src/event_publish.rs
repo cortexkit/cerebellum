@@ -388,13 +388,10 @@ impl Publisher {
     }
 
     /// Queue a notice after the grant store has released its lock.
-    #[allow(dead_code, reason = "the ability access callers are wired separately")]
     pub(crate) fn ability_access_changed(&self, change: CommittedChange) {
-        let state = match change.state {
-            AccessState::Granted => "granted",
-            AccessState::None if change.row_removed => "none",
-            AccessState::None => return,
-        };
+        if change.state == AccessState::None && !change.row_removed {
+            return;
+        }
         let mut notice_id = [0; 16];
         if getrandom::getrandom(&mut notice_id).is_err() {
             self.gauges.failed(Failure::Unavailable);
@@ -407,7 +404,7 @@ impl Publisher {
         let bytes = serde_json::to_vec(&json!({
             "agent_id": change.agent_id,
             "ability": change.ability,
-            "state": state,
+            "state": change.state.as_str(),
         }))
         .expect("notice serializes");
         self.enqueue(
@@ -492,6 +489,16 @@ impl Publisher {
     #[cfg(test)]
     pub(crate) fn in_memory(gauges: Arc<Gauges>) -> Self {
         Self::new(gauges)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_queued_access_changes(&self) -> Vec<Value> {
+        let mut receiver = self.receiver.lock().unwrap();
+        let receiver = receiver.as_mut().expect("test publisher is not connected");
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter(|event| matches!(event.kind, Kind::AbilityAccessChanged { .. }))
+            .map(|event| serde_json::from_slice(&event.bytes).unwrap())
+            .collect()
     }
 
     #[cfg(test)]

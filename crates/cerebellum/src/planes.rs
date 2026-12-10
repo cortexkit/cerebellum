@@ -243,13 +243,16 @@ impl Planes {
                 JournalPersistence::Isolated => browser_signed_in::SignedInDomains::default(),
             })
         });
-        let management = ManagementPlane::with_computer_grants(
+        let mut management = ManagementPlane::with_computer_grants(
             Arc::new(management::PlatformResolver::new()),
             computer_grants,
         )
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
+        if journal == JournalPersistence::Durable {
+            management.ability_grants = crate::ability_grants::AbilityGrants::production().ok();
+        }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),
             None => management,

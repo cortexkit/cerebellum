@@ -2957,7 +2957,7 @@ fn build_an_isolated_plane_with_a_launcher() {
 ))]
 fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path::Path) {
     use cerebellum_core::identity::{
-        AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
+        AcceptedBindFacts, ProfileDisposition, RouteIdentity, SessionKind,
     };
 
     let config = cerebellum::browser_config::BrowserConfig {
@@ -2991,20 +2991,18 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
             profile_disposition: ProfileDisposition::Durable,
             origin: Default::default(),
         },
-        // The bind validator refuses an empty principal before the registry
-        // is opened.
-        principal: Some(subc_protocol::Principal::Direct),
         agent_project_id_attested: true,
         acts_as_agent: true,
         session_kind_attested: true,
-        control_operations: Vec::new(),
-        effective_capability_scope: None,
-        flow_id: None,
-        consumer_capabilities: Vec::new(),
-        surface: RouteSurface::Tools,
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        codemode_head: None,
-        scope: None,
+        ..AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "isolated-conversation"),
+            Some(Principal::Direct),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
     };
     // A refusal before opening the registry would also leave the data home empty.
     let profile_directory = service
@@ -10695,9 +10693,7 @@ async fn flow_browser_missing_permission_roundtrip_and_private_journal() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn only_profile_creation_marks_signed_in_coverage_complete() {
-    use cerebellum_core::identity::{
-        AcceptedBindFacts, ProfileDisposition, RouteSurface, SessionKind,
-    };
+    use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition, SessionKind};
     let scratch = cortexkit_test_support::ScratchDir::new("profile-sign-in-coverage");
     let signed_in = Arc::new(cerebellum::browser_signed_in::SignedInDomains::open(
         scratch.join("signed-in-domains.json"),
@@ -10718,18 +10714,18 @@ fn only_profile_creation_marks_signed_in_coverage_complete() {
             profile_disposition: ProfileDisposition::Durable,
             origin: Default::default(),
         },
-        principal: Some(subc_protocol::Principal::Direct),
         agent_project_id_attested: true,
         acts_as_agent: true,
         session_kind_attested: true,
-        control_operations: vec![],
-        effective_capability_scope: None,
-        flow_id: None,
-        consumer_capabilities: vec![],
-        surface: RouteSurface::Tools,
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        codemode_head: None,
-        scope: None,
+        ..AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "coverage-legacy"),
+            Some(Principal::Direct),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
     };
     let legacy = service
         .take_and_return_profile_custody(&accepted, "before-coverage-tracking")

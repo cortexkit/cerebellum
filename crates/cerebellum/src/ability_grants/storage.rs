@@ -24,21 +24,37 @@ struct DocumentRef<'a> {
 }
 
 pub(super) struct Filesystem {
-    path: PathBuf,
+    path: Option<PathBuf>,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
+    #[cfg(test)]
+    pub(super) loads: AtomicU64,
 }
 
 impl Filesystem {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
-            path,
+            path: Some(path),
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            loads: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn in_memory() -> Self {
+        Self {
+            path: None,
+            #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
+            loads: AtomicU64::new(0),
         }
     }
 
     pub(super) fn load(&self) -> Result<Rows, StoreError> {
+        #[cfg(test)]
+        self.loads.fetch_add(1, Ordering::Relaxed);
         let bytes = match self.read() {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
@@ -73,13 +89,14 @@ impl Filesystem {
         if self.fault == Some(Fault::Read) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        fs::read(&self.path)
+        fs::read(self.path.as_ref().ok_or(io::ErrorKind::NotFound)?)
     }
 
     fn replace(&self, bytes: &[u8]) -> io::Result<()> {
         static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let directory = self.path.parent().expect("grants path has a parent");
-        let temporary = self.path.with_extension(format!(
+        let path = self.path.as_deref().ok_or(io::ErrorKind::Unsupported)?;
+        let directory = path.parent().expect("grants path has a parent");
+        let temporary = path.with_extension(format!(
             "{}.{}.tmp",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -92,7 +109,7 @@ impl Filesystem {
             if self.fault == Some(Fault::Rename) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            fs::rename(&temporary, &self.path)
+            fs::rename(&temporary, path)
         })();
         if written.is_err() {
             let _ = fs::remove_file(temporary);

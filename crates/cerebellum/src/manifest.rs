@@ -130,6 +130,11 @@ fn management_surface() -> ProviderRole {
             (crate::ability::SCOPE_CHOICES, "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
             (crate::ability::SETUP, "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
             (crate::ability::CALL, "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
+            (crate::management_dispatch::ability_access::CHOICES, "List the choices the operator can grant for one agent and ability."),
+            (crate::management_dispatch::ability_access::GRANT, "Grant one agent the selected ability access after the operator confirms."),
+            (crate::management_dispatch::ability_access::REVOKE, "Remove one agent's access to an ability without asking for confirmation."),
+            (crate::management_dispatch::ability_access::GET, "Read whether an agent's grant covers the current version of one ability."),
+            (crate::management_dispatch::ability_access::LIST, "List the installed built-in abilities and their grant states for an agent."),
             (
                 crate::management::WOULD_ASK,
                 "Check standing per-agent grants for flow installation without asking or touching targets. Prefrontal core only.",
@@ -231,8 +236,10 @@ fn management_surface() -> ProviderRole {
                     | crate::management::REVOKE_ACCESS
                     | crate::management::REVOKE_GRANT
                     | crate::permissions::REVOKE
+                    | crate::management_dispatch::ability_access::GRANT
+                    | crate::management_dispatch::ability_access::REVOKE
             ) {
-                // A revoke rewrites a durable grant store.
+                // A grant or revoke can rewrite a durable grant store.
                 ManagementOperationKind::Mutate
             } else {
                 // The remaining operations report state or arrange authority;
@@ -498,6 +505,8 @@ fn build_with_browser_config_and_provenance(
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::call_mode::CALL_MODES_CAPABILITY.to_string(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
+                subc_protocol::peer::PEER_BUILD_CAPABILITY.to_string(),
                 LATE_RESULTS_CAPABILITY.to_string(),
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
@@ -1060,6 +1069,11 @@ mod tests {
                 crate::ability::SCOPE_CHOICES,
                 crate::ability::SETUP,
                 crate::ability::CALL,
+                "ability_access.choices",
+                "ability_access.grant",
+                "ability_access.revoke",
+                "ability_access.get",
+                "ability_access.list",
                 crate::management::WOULD_ASK,
                 crate::management::OPEN_TARGET,
                 crate::management::LIST_APP_GRANTS,

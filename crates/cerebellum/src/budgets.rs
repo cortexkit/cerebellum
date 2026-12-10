@@ -990,12 +990,50 @@ budget!(
         ("binding", 10_000, 1)
     ]
 );
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 23] = [
+use crate::management_dispatch::ability_access;
+
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_CHOICES,
+    ability_access::CHOICES,
+    [("source", 10_000, 1), ("store", STORE_MS, 1)]
+);
+const ABILITY_GRANT_CONFIRM_MS: u64 = 290_000;
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_GRANT,
+    ability_access::GRANT,
+    [(
+        "validation_and_commit",
+        300_000 - ABILITY_GRANT_CONFIRM_MS - CALL_RECORD_BEGIN_MS,
+        1
+    )]
+);
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_REVOKE,
+    ability_access::REVOKE,
+    [("store", STORE_MS, 2)]
+);
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_GET,
+    ability_access::GET,
+    [("store", STORE_MS, 1)]
+);
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_LIST,
+    ability_access::LIST,
+    [("store", STORE_MS, 1)]
+);
+
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_DESCRIBE,
     MANAGEMENT_ABILITY_SCOPE_CHOICES,
     MANAGEMENT_ABILITY_SETUP,
     MANAGEMENT_ABILITY_CALL,
+    MANAGEMENT_ABILITY_ACCESS_CHOICES,
+    MANAGEMENT_ABILITY_ACCESS_GRANT,
+    MANAGEMENT_ABILITY_ACCESS_REVOKE,
+    MANAGEMENT_ABILITY_ACCESS_GET,
+    MANAGEMENT_ABILITY_ACCESS_LIST,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
     MANAGEMENT_LIST_APP_GRANTS,
@@ -1176,12 +1214,21 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 23] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(MANAGEMENT_ABILITY_DESCRIBE, 10_000, 0),
     management_limits(MANAGEMENT_ABILITY_SCOPE_CHOICES, 10_000, 0),
     management_limits(MANAGEMENT_ABILITY_SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_ABILITY_CALL, 10_000, 0),
+    management_limits(
+        MANAGEMENT_ABILITY_ACCESS_CHOICES,
+        10_000,
+        CONSENT_PARK_LIMIT_MS,
+    ),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_GRANT, 0, ABILITY_GRANT_CONFIRM_MS),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_REVOKE, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_GET, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_LIST, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
@@ -1584,6 +1631,14 @@ mod tests {
                 MANAGEMENT_ABILITY_CALL,
                 20_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
             ),
+            (MANAGEMENT_ABILITY_ACCESS_CHOICES, 10_000 + STORE_MS),
+            (
+                MANAGEMENT_ABILITY_ACCESS_GRANT,
+                10_000 - CALL_RECORD_BEGIN_MS,
+            ),
+            (MANAGEMENT_ABILITY_ACCESS_REVOKE, 2 * STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1789,6 +1844,11 @@ mod tests {
             (crate::ability::SCOPE_CHOICES, 10_000, 0),
             (crate::ability::SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
             (crate::ability::CALL, 10_000, 0),
+            (ability_access::CHOICES, 10_000, CONSENT_PARK_LIMIT_MS),
+            (ability_access::GRANT, 0, 290_000),
+            (ability_access::REVOKE, 0, 0),
+            (ability_access::GET, 0, 0),
+            (ability_access::LIST, 0, 0),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(expected.len(), MANAGEMENT_LIMITS.len());

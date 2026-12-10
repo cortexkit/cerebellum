@@ -1128,32 +1128,7 @@ pub fn dispatchable_tool(name: &str) -> Option<&str> {
     dispatchable_tool_with_browser(name, false)
 }
 
-/// Whether the management dispatcher has an explicit arm for this operation.
-pub fn dispatchable_management_operation(name: &str) -> bool {
-    name == private_content::QUERY
-        || name == cortexkit_role_tool_display::DISPLAY_READ
-        || name == image_handles::RESOLVE
-        || permissions::is_operation(name)
-        || ability::is_operation(name)
-        || matches!(
-            name,
-            management::OPEN_TARGET
-                | management::WOULD_ASK
-                | management::LIST_APP_GRANTS
-                | management::REVOKE_APP_GRANT
-                | management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::REBIND_PROFILE_ROOT
-                | management::CAPTURE_LOGIN
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REVOKE_ACCESS
-                | management::REVOKE_GRANT
-                | management::LIST_GRANTS
-                | management::SESSION_TURN_ENDED
-        )
-        || (matches!(name, management::PRESENT | management::RESUME)
-            && browser::has_wire_dispatch_route(name))
-}
+pub use management_dispatch::dispatchable_management_operation;
 
 /// The operator's own management operations: the ones served to a caller that
 /// is not admitted to act in a conversation, and served to it outside any
@@ -3814,7 +3789,9 @@ async fn handle_route_request(
     if facts.surface == RouteSurface::AgentData {
         return Box::pin(agent_data::handle(&frame, writer, &facts, planes)).await;
     }
-    if facts.surface == RouteSurface::Management {
+    if facts.surface == RouteSurface::Management
+        && !management_dispatch::ability_access::is_phone(facts.principal.as_ref())
+    {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         if body
             .as_ref()
@@ -3899,6 +3876,17 @@ async fn handle_route_request(
         }
         return handle_management_request_observed(frame, writer, &facts, planes, None).await;
     }
+    if let Some(method) = permissions::refused_method(&frame, &facts) {
+        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
+            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
+            .await;
+    }
+    if management_dispatch::ability_access::dispatch_before_session(&frame, &facts) {
+        return Box::pin(handle_management_request_observed(
+            frame, writer, &facts, planes, None,
+        ))
+        .await;
+    }
     if let Err(refusal) = codemode::live_head(planes, &facts) {
         return send_route_error(
             writer,
@@ -3910,11 +3898,6 @@ async fn handle_route_request(
             refusal.message(),
         )
         .await;
-    }
-    if let Some(method) = permissions::refused_method(&frame, &facts) {
-        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
-            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
-            .await;
     }
     // A route of a session that a newer epoch has replaced, whose close has
     // not reached this module yet. Serving it could mint a grant under the
