@@ -2930,16 +2930,18 @@ impl BrowserPlane {
         // have written it as a navigation -- and that hole closed when the
         // members were added rather than by anything here changing.
         let read_start = self.state.lock().await.operation_sequence;
-        let mut page = match self
-            .capture_snapshot(
-                identity,
-                SnapshotKind::Actionable,
-                read_max_bytes,
-                true,
-                None,
-                &state_text::Filters::default(),
-            )
-            .await
+        // An inline snapshot future reserves stack space for its frame
+        // observations in every navigation, even without a page read.
+        // Box it to keep navigation within the route thread's stack budget.
+        let mut page = match Box::pin(self.capture_snapshot(
+            identity,
+            SnapshotKind::Actionable,
+            read_max_bytes,
+            true,
+            None,
+            &state_text::Filters::default(),
+        ))
+        .await
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -3032,7 +3034,7 @@ impl BrowserPlane {
         };
         let filters = state_text::Filters::parse(object, kind)?;
         let max_bytes = filtered_wait::text_budget(args, max_bytes);
-        self.capture_snapshot(identity, kind, max_bytes, true, zoom.as_deref(), &filters)
+        Box::pin(self.capture_snapshot(identity, kind, max_bytes, true, zoom.as_deref(), &filters))
             .await
     }
 
