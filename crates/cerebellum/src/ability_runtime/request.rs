@@ -152,17 +152,26 @@ mod tests {
                 );
             }
         }
-        let Err(Ending {
-            failure: crate::ability_runtime::Failure::Reply(reply),
-            ..
-        }) = acting(Kind::Computer, &json!({"action":"read_state"}), false)
-        else {
-            panic!("expected a refusal")
-        };
-        assert_eq!(
-            reply["detail"],
-            json!({"field":"target","reason":"missing_field"})
-        );
+        for action in [
+            "read_state",
+            "press_element",
+            "write_text",
+            "type",
+            "keys",
+            "open_app",
+        ] {
+            let Err(Ending {
+                code: "ability_request_invalid",
+                failure: crate::ability_runtime::Failure::Reply(reply),
+            }) = acting(Kind::Computer, &json!({"action":action}), true)
+            else {
+                panic!("{action} must require a target")
+            };
+            assert_eq!(
+                reply["detail"],
+                json!({"field":"target","reason":"missing_field"})
+            );
+        }
         assert!(!acting(Kind::Computer, &json!({"action":"wait"}), false).unwrap());
     }
 

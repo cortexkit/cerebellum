@@ -82,6 +82,11 @@ impl AdmittedBlock {
         &self.0
     }
 
+    #[cfg(feature = "test-support")]
+    pub(super) fn translated_mut(&mut self) -> &mut FlatDispatch {
+        &mut self.0
+    }
+
     /// The caller has checked this action and its reach, and is running under
     /// the outer call's grant and terminal scopes. The optional browser key
     /// names the invocation's own browser context, never the outer browser.

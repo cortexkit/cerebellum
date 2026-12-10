@@ -624,7 +624,11 @@ pub(crate) async fn admit_session_app(
     let same_process = |grant: &ProcessGrant| {
         grant.pid == pid && grant.process_generation_evidence == process_generation
     };
-    let Ok(grant) = management.resolve_process(bundle_identity) else {
+    let resolved = management.resolve_process(bundle_identity);
+    if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
+        return SessionAdmission::Refused(refusal.reply(None));
+    }
+    let Ok(grant) = resolved else {
         return SessionAdmission::Gone;
     };
     if !same_process(&grant) {
@@ -643,7 +647,7 @@ pub(crate) async fn admit_session_app(
     let need = management.app_need(bundle_identity, &grant, management.application_name(&grant));
     let admission = match management
         .computer_grants()
-        .require(&need, consent, cancel)
+        .require_process(&grant, &need, consent, cancel)
         .await
     {
         Ok(admission) => admission,
@@ -660,7 +664,11 @@ pub(crate) async fn admit_session_app(
         }
     };
     let grant = if admission.waited {
-        match management.resolve_process(bundle_identity) {
+        let current = management.resolve_process(bundle_identity);
+        if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
+            return SessionAdmission::Refused(refusal.reply(None));
+        }
+        match current {
             Ok(grant) if same_process(&grant) => grant,
             _ => return SessionAdmission::Gone,
         }
@@ -2287,6 +2295,7 @@ where
             process_generation_evidence: generation,
         };
         if let Some(refusal) = self.check_element_target(target, &binding).await {
+            let _ = consent.check_process(None);
             return PressDone::alone(refusal);
         }
         let (grant, admission) = match self
@@ -2484,6 +2493,7 @@ where
             .check_element_target(parsed.target.clone(), &binding)
             .await
         {
+            let _ = consent.check_process(None);
             return refusal;
         }
         let (grant, admission) = match self
@@ -2607,7 +2617,7 @@ where
             admission.decorate(&mut refusal);
             return refusal;
         }
-        let gate = BadgeGate::new(work.gate(), watch);
+        let gate = BadgeGate::new(work.gate_for(&grant), watch);
         let audit = AuditToken::new(self.audit.clone(), gate.clone());
         // The write's own row records any front this call made.
         super::fronting::action_row_started();
@@ -3131,7 +3141,7 @@ where
                 .unwrap_or_else(|_| audit_unavailable_reply(false)),
             );
         }
-        let gate = BadgeGate::new(work.gate(), watch);
+        let gate = BadgeGate::new(work.gate_for(&grant), watch);
         // The press's own row records any front this call made.
         super::fronting::action_row_started();
         if needs_front {

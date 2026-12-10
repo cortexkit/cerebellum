@@ -10,9 +10,9 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 mod tests;
 
 use super::{
-    inner::{AdmissionRefusal, AdmittedBlock, Kind},
+    inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind},
     reply::packaged::{self, Answer, Ending, Vocabulary},
-    request, Failure, Progress,
+    request, Failure, PlaneCall, Progress, SeamOutcome,
 };
 use crate::{
     ability_grants::InvocationGuard, AcceptedBindFacts, CancelHandle, Planes, TerminalArbiter,
@@ -71,6 +71,7 @@ pub(crate) struct Invocation<'a> {
     pub(crate) guard: Arc<InvocationGuard>,
     pub(crate) cancel: Option<CancelHandle>,
     pub(crate) deadline: Instant,
+    pub(crate) request: (u16, u32, u64),
     pub(crate) acts: bool,
 }
 
@@ -114,6 +115,7 @@ impl Invocation<'_> {
         let mut requests_open = true;
         let mut pending: Option<Pending> = None;
         let mut ending = None;
+        let mut marks = InvocationMarks::default();
 
         let outcome = loop {
             tokio::select! {
@@ -133,10 +135,14 @@ impl Invocation<'_> {
                     let result = finished.unwrap_or_else(|_| BlockReply {
                         dispatched: job.witness.committed(),
                         answer: Answer::error("internal_failure", "the inner call worker did not finish"),
+                        delivered: None,
                     });
                     progress.acted |= job.acting && result.dispatched;
                     if let Some(slot) = job.slot.take() {
                         ending = complete_slot(&self.guard, slot, result.answer);
+                        if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
+                            marks.delivered(self.planes, &identity, plane, &value);
+                        }
                     }
                 }
                 request = requests.recv(), if requests_open && pending.is_none() => {
@@ -161,6 +167,7 @@ impl Invocation<'_> {
         if let Some(job) = pending {
             job.finish(progress).await;
         }
+        marks.finish(self.planes, self.facts, ()).await;
 
         if let Ok(Some(outcome)) = &outcome {
             progress.host_calls = outcome.host_calls;
@@ -212,25 +219,36 @@ impl Invocation<'_> {
         facts.identity.witness = witness.clone();
         let terminal = Arc::clone(&self.terminal);
         let guard = Arc::clone(&self.guard);
+        let request_key = self.request;
+        let route_guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
         let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
             Arc::clone(&terminal),
             crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
-                let answer = match kind {
-                    CallKind::Store => {
-                        Box::pin(store(&planes, &facts, terminal, &guard, &args)).await
+                match kind {
+                    CallKind::Store => BlockReply::answer(
+                        Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
+                    ),
+                    CallKind::Computer | CallKind::Browser => {
+                        let kind = if matches!(kind, CallKind::Computer) {
+                            Kind::Computer
+                        } else {
+                            Kind::OwnBrowser
+                        };
+                        let observation = crate::tool_dispatch::CallObservation::new();
+                        let call = PlaneCall::direct(&planes, &facts, request_key, &observation);
+                        Box::pin(plane(call, &guard, kind, &args)).await
                     }
-                    CallKind::Computer => plane(&planes, &facts, Kind::Computer, &args),
-                    CallKind::Browser => plane(&planes, &facts, Kind::OwnBrowser, &args),
-                };
-                BlockReply {
-                    dispatched: facts.identity.witness.committed(),
-                    answer,
                 }
             }),
         ));
         Ok(Pending {
             slot: Some(slot),
-            task: tokio::spawn(job),
+            task: match route_guard {
+                Some(route_guard) => {
+                    tokio::spawn(crate::call_context::ROUTE_GUARD.scope(route_guard, job))
+                }
+                None => tokio::spawn(job),
+            },
             acting,
             witness,
         })
@@ -263,6 +281,21 @@ fn complete_slot(guard: &InvocationGuard, slot: Slot, answer: Answer) -> Option<
 struct BlockReply {
     dispatched: bool,
     answer: Answer,
+    delivered: Option<(
+        crate::RouteIdentity,
+        crate::private_content::ReplyPlane,
+        Value,
+    )>,
+}
+
+impl BlockReply {
+    fn answer(answer: Answer) -> Self {
+        Self {
+            dispatched: false,
+            answer,
+            delivered: None,
+        }
+    }
 }
 
 struct Pending {
@@ -289,15 +322,100 @@ impl Pending {
     }
 }
 
-fn plane(planes: &Planes, facts: &AcceptedBindFacts, kind: Kind, args: &Value) -> Answer {
+async fn plane(
+    call: PlaneCall<'_>,
+    guard: &Arc<InvocationGuard>,
+    kind: Kind,
+    args: &Value,
+) -> BlockReply {
     let reach = match kind {
         Kind::Computer => "app",
         Kind::OwnBrowser => "site",
     };
-    match AdmittedBlock::admit(planes, facts, kind, args) {
-        // Until the host can resolve the actual app or document and bind the
-        // result to the commit point, shape and route admission are not enough.
-        Ok(_) => Answer::Abort(Ending::out_of_reach(reach)),
+    let answer = match AdmittedBlock::admit(call.planes, call.facts, kind, args) {
+        Ok(mut block) => {
+            let crate::flat_tools::FlatDispatch::Computer {
+                capability,
+                arguments,
+            } = block.translated_mut()
+            else {
+                // Refuse browser input until the host can verify the acted-on
+                // document's origin against the picks immediately before input.
+                return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach)));
+            };
+            let Ok(plane) = &call.planes.computer else {
+                return BlockReply::answer(Answer::error(
+                    "computer_plane_unavailable",
+                    "the computer plane could not be built on this host",
+                ));
+            };
+            let Some(servable) = crate::computer_capability::servable(capability) else {
+                return BlockReply::answer(Answer::Abort(Ending::from_code(
+                    "ability_action_not_allowed",
+                )));
+            };
+            let capability_id = servable.capability().capability_id();
+            let vocabulary = Vocabulary::Computer(capability_id);
+            let picks = guard.reach().apps().unwrap_or_default();
+            #[cfg(all(test, target_os = "macos"))]
+            let resolution = if let Some(scripted) = &call.planes.computer_for_test {
+                scripted
+                    .ability_app_target(
+                        &call.planes.management,
+                        call.conversation_key,
+                        servable.capability(),
+                        arguments,
+                        picks,
+                    )
+                    .await
+            } else {
+                plane
+                    .ability_app_target(
+                        &call.planes.management,
+                        call.conversation_key,
+                        servable.capability(),
+                        arguments,
+                        picks,
+                    )
+                    .await
+            };
+            #[cfg(not(all(test, target_os = "macos")))]
+            let resolution = plane
+                .ability_app_target(
+                    &call.planes.management,
+                    call.conversation_key,
+                    servable.capability(),
+                    arguments,
+                    picks,
+                )
+                .await;
+            use crate::computer_capability::ability_reach::ReachTarget;
+            let expected = match resolution {
+                Ok(ReachTarget::Ready(expected)) => expected,
+                Ok(ReachTarget::Invalid(value)) => {
+                    return BlockReply::answer(packaged::seam(
+                        SeamOutcome::Reply { value, plane: None },
+                        vocabulary,
+                        reach,
+                    ))
+                }
+                Err(_) => return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach))),
+            };
+            let reply = Box::pin(block.dispatch(call, guard, "", expected)).await;
+            let delivered = match &reply.result.outcome {
+                SeamOutcome::Reply {
+                    value,
+                    plane: Some(plane),
+                } => Some((reply.identity, *plane, value.clone())),
+                _ => None,
+            };
+            let answer = packaged::seam(reply.result.outcome, vocabulary, reach);
+            return BlockReply {
+                dispatched: reply.result.dispatched,
+                answer,
+                delivered,
+            };
+        }
         Err(AdmissionRefusal::ActionNotAllowed) => {
             Answer::Abort(Ending::from_code("ability_action_not_allowed"))
         }
@@ -311,7 +429,8 @@ fn plane(planes: &Planes, facts: &AcceptedBindFacts, kind: Kind, args: &Value) -
             };
             packaged::seam(outcome, vocabulary, reach)
         }
-    }
+    };
+    BlockReply::answer(answer)
 }
 
 async fn store(

@@ -1,0 +1,432 @@
+use super::*;
+use crate::ability_grants::{
+    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, MacosIdentity, Picks, Reach,
+};
+use crate::CancelHandle;
+use cerebellum_computer::platform::TargetResolution;
+use cerebellum_core::clock::FakeClock;
+
+#[allow(dead_code)]
+mod desk {
+    use crate as cerebellum;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/it/support/computer.rs"
+    ));
+}
+
+const BUNDLE: &str = desk::TARGET_BUNDLE_ID;
+
+type Plane = ComputerPlane<
+    desk::RefusingBackend,
+    desk::TestRedactor,
+    cerebellum_core::journal::ValidatedSeverityTaxonomy,
+    cerebellum_core::journal::InMemoryJournalStorage,
+>;
+
+fn rig() -> (Plane, desk::Desk) {
+    let desk = desk::Desk::new(Vec::new());
+    desk.state().installed.apps.push(InstalledApp {
+        name: "Fixture".into(),
+        bundle_identity: BUNDLE.into(),
+        path: "/Applications/Fixture.app".into(),
+        version: Some("1".into()),
+        build_version: None,
+    });
+    let plane = Plane::new(desk::audit())
+        .with_session_lock_for_test(Some(false))
+        .with_app_state_source(desk.source());
+    (plane, desk)
+}
+
+fn pick(team: Option<String>) -> AppReach {
+    AppReach {
+        title: "Picked fixture".into(),
+        macos: Some(MacosIdentity {
+            bundle_id: BUNDLE.into(),
+            team_id: team,
+        }),
+        windows: None,
+        linux: None,
+    }
+}
+
+fn guard(pick: AppReach) -> Arc<InvocationGuard> {
+    let store = Arc::new(AbilityGrants::in_memory());
+    let row = GrantRow {
+        agent_id: desk::GRANTEE.into(),
+        ability: "@fixture/reach".into(),
+        reach: Reach {
+            apps: vec![pick.clone()],
+            sites: vec![],
+            stores: vec![],
+        },
+        reach_digest: "sha256:fixture".into(),
+        acts_allowed: true,
+        picks: Picks {
+            apps: vec![pick.title],
+            sites: vec![],
+            stores: Default::default(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: None,
+    };
+    let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
+    store
+        .compare_and_write(row.clone(), snapshot().stamp)
+        .unwrap()
+        .unwrap();
+    InvocationGuard::bind(
+        &store,
+        &row,
+        snapshot().stamp,
+        AbilityVersion {
+            ability: row.ability.clone(),
+            reach: row.reach.clone(),
+            reach_digest: row.reach_digest.clone(),
+            acts: true,
+        },
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn context<'a>(
+    management: &'a Arc<ManagementPlane>,
+    consent: ConsentContext,
+    clock: &'a FakeClock,
+) -> ServeContext<'a, FakeClock> {
+    ServeContext {
+        grantee: desk::GRANTEE,
+        cancel: CancelHandle::pending(),
+        identity: desk::identity(),
+        management,
+        consent,
+        clock,
+        now_ms: 1,
+    }
+}
+
+#[tokio::test]
+async fn installed_reach_uses_selected_copy_and_distinguishes_no_team_from_unreadable() {
+    let (plane, desk) = rig();
+    let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+    let original_team = desk.state().signature.as_ref().unwrap().team_id.clone();
+    let args = json!({"target":"Fixture"});
+    let resolve = |mut args: Value, picks: Vec<AppReach>| {
+        let plane = &plane;
+        let management = &management;
+        async move {
+            plane
+                .ability_app_target(
+                    management,
+                    "conversation",
+                    ComputerCapability::OpenApp,
+                    &mut args,
+                    &picks,
+                )
+                .await
+        }
+    };
+    assert!(matches!(
+        resolve(args.clone(), vec![pick(original_team.clone())]).await,
+        Ok(ReachTarget::Ready(Some(ExpectedApp::Installed { .. })))
+    ));
+    assert!(resolve(args.clone(), vec![pick(None)]).await.is_err());
+    assert!(resolve(args.clone(), vec![pick(Some("other team".into()))])
+        .await
+        .is_err());
+
+    desk.state().signature.as_mut().unwrap().team_id = None;
+    assert!(resolve(args.clone(), vec![pick(None)]).await.is_ok());
+    desk.state().signature = None;
+    assert!(resolve(args.clone(), vec![pick(None)]).await.is_err());
+
+    let refused = plane
+        .ability_app_target(
+            &management,
+            "conversation",
+            ComputerCapability::Wait,
+            &mut json!({}),
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(refused, Ok(ReachTarget::Invalid(value)) if value["reason"] == "missing_field" && value["field"] == "app")
+    );
+    assert!(desk.state().opened_paths.is_empty());
+}
+
+#[tokio::test]
+async fn every_element_must_belong_to_the_named_picked_process() {
+    use cerebellum_computer::app_state::source::{RawAppState, RawElement};
+    let (plane, desk) = rig();
+    let target = desk::grant();
+    let management = desk::management();
+    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let mut foreign = target.clone();
+    foreign.bundle_identity = "com.example.Other".into();
+    foreign.pid += 1;
+    let observe = |process, token| {
+        management
+            .app_state_sessions()
+            .observe(
+                "conversation",
+                process,
+                &RawAppState {
+                    roots: vec![RawElement::fixture(token, "AXButton")],
+                    focused: None,
+                    unreadable_subtrees: 0,
+                    read_bound_reached: false,
+                },
+            )
+            .roots[0]
+            .element_id
+            .clone()
+            .unwrap()
+    };
+    let inside = observe(&target, 1);
+    let outside = observe(&foreign, 2);
+    let resolve = |capability, mut args: Value| {
+        let (plane, management, picks) = (&plane, &management, &picks);
+        async move {
+            plane
+                .ability_app_target(management, "conversation", capability, &mut args, picks)
+                .await
+        }
+    };
+    assert!(
+        matches!(resolve(ComputerCapability::PressElement, json!({"target":BUNDLE,"element_id":inside})).await,
+        Ok(ReachTarget::Ready(Some(ExpectedApp::Process(process)))) if process == target)
+    );
+    for (capability, args) in [
+        (
+            ComputerCapability::PressElement,
+            json!({"target":BUNDLE,"element_id":outside}),
+        ),
+        (
+            ComputerCapability::PressElement,
+            json!({"target":BUNDLE,"element_ids":[inside,outside]}),
+        ),
+        (
+            ComputerCapability::WriteText,
+            json!({"target":BUNDLE,"element_id":outside,"text":"no","write_mode":"replace_value"}),
+        ),
+    ] {
+        assert!(resolve(capability, args).await.is_err());
+    }
+    assert!(desk.state().presses.is_empty());
+    assert!(desk.state().writes.is_empty());
+}
+
+#[tokio::test]
+async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpicked_app() {
+    let (plane, desk) = rig();
+    let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let mut args = json!({"target":"Fixture"});
+    let Ok(ReachTarget::Ready(Some(expected))) = plane
+        .ability_app_target(
+            &management,
+            "conversation",
+            ComputerCapability::ReadState,
+            &mut args,
+            &picks,
+        )
+        .await
+    else {
+        panic!("the picked inactive app must resolve");
+    };
+    assert_eq!(args["target"], BUNDLE);
+    let guard = guard(picks[0].clone());
+    let carrier = desk::ScriptedCarrier::answering(&[]);
+    let mut consent = desk::relayed(&carrier);
+    consent.expected_app = Some(guard.for_app(expected));
+    let clock = FakeClock::new();
+    let reply = plane
+        .serve_read_state(&args, context(&management, consent, &clock), |_| {
+            panic!("a non-running app should not open a capture backend")
+        })
+        .await;
+    assert_eq!(reply["outcome"], "not_running", "{reply}");
+    assert!(carrier.questions().is_empty());
+    assert_eq!(desk.state().app_reads, 0);
+
+    let mut wait =
+        json!({"app":BUNDLE, "predicate":"element_present Identifier=save", "timeout_ms":1});
+    assert!(plane
+        .ability_app_target(
+            &management,
+            "conversation",
+            ComputerCapability::Wait,
+            &mut wait,
+            &[]
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_resolution_that_outlives_the_lookup_bound_is_out_of_reach() {
+    struct Slow;
+    impl crate::management::TargetResolver for Slow {
+        fn resolve(&self, _: &str) -> TargetResolution {
+            std::thread::sleep(REACH_BOUND + Duration::from_millis(100));
+            TargetResolution::Resolved(desk::grant())
+        }
+
+        fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
+            Arc::new(desk::InjectedCode::default())
+        }
+    }
+    let (plane, _) = rig();
+    let management = desk::management_with(Arc::new(Slow));
+    let picks = [pick(Some(desk::FIXTURE_TEAM.into()))];
+    let mut args = json!({"target":BUNDLE});
+    assert!(plane
+        .ability_app_target(
+            &management,
+            "conversation",
+            ComputerCapability::ReadState,
+            &mut args,
+            &picks
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
+    let process = desk::grant();
+    let resolver = desk::MutableTargetResolver::new(TargetResolution::Resolved(process.clone()));
+    let management = desk::management_with(Arc::new(resolver.clone()));
+    let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
+    let mut consent = desk::relayed(&carrier);
+    let guard = guard(pick(Some(desk::FIXTURE_TEAM.into())));
+    consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
+    let check = ProcessCheck::new(&consent, &management).unwrap();
+    let gate = ProcessGate(
+        Arc::new(quarantine::ArbiterGate(None)),
+        check,
+        Some(process.clone()),
+    );
+    assert!(gate.begin_mutation());
+    let replacement = ProcessGrant {
+        process_generation_evidence: "new generation".into(),
+        ..process
+    };
+    resolver.replace(TargetResolution::Resolved(replacement));
+    assert!(!gate.begin_mutation());
+    assert!(management
+        .admit_app(BUNDLE, &consent, &CancelHandle::pending())
+        .await
+        .is_err());
+    assert!(carrier.questions().is_empty());
+}
+
+#[tokio::test]
+async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle() {
+    struct Signers;
+    impl crate::management::TargetResolver for Signers {
+        fn resolve(&self, _: &str) -> TargetResolution {
+            TargetResolution::NotRunning
+        }
+
+        fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
+            Some(ProcessGrant {
+                pid,
+                ..desk::grant()
+            })
+        }
+
+        fn app_code(&self, process: &ProcessGrant) -> Arc<dyn AppCode> {
+            use crate::computer_grants::AppIdentityUnreadable;
+            Arc::new(desk::InjectedCode::new(match process.pid {
+                1 => Ok(desk::team_identity(desk::FIXTURE_TEAM)),
+                2 => Ok(desk::team_identity("OTHER")),
+                _ => Err(AppIdentityUnreadable::NoReader),
+            }))
+        }
+    }
+    let (plane, desk) = rig();
+    let management = desk::management_with(Arc::new(Signers));
+    let mut installed = desk.state().installed.clone();
+    let mut running = (1..=3)
+        .map(|pid| RunningApp {
+            name: format!("Fixture {pid}"),
+            bundle_identity: BUNDLE.into(),
+            pid,
+            frontmost: false,
+        })
+        .collect();
+    plane
+        .filter_ability_apps(
+            &management,
+            &[pick(Some(desk::FIXTURE_TEAM.into()))],
+            &mut running,
+            &mut installed,
+        )
+        .await;
+    assert_eq!(running.iter().map(|app| app.pid).collect::<Vec<_>>(), [1]);
+    assert!(installed.apps.is_empty());
+}
+
+#[tokio::test]
+async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
+    for replacement in [None, Some("same path"), Some("other path")] {
+        let (plane, desk) = rig();
+        let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+        let team = desk.state().signature.as_ref().unwrap().team_id.clone();
+        let pick = pick(team);
+        let guard = guard(pick.clone());
+        let mut args = json!({"target":"Fixture"});
+        let Ok(ReachTarget::Ready(Some(expected))) = plane
+            .ability_app_target(
+                &management,
+                "conversation",
+                ComputerCapability::OpenApp,
+                &mut args,
+                &[pick],
+            )
+            .await
+        else {
+            panic!("the picked fixture must resolve");
+        };
+        let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
+        carrier.defer_awaits();
+        let mut consent = desk::relayed(&carrier);
+        consent.expected_app = Some(guard.for_app(expected));
+        let clock = FakeClock::new();
+        let serving = plane.serve_open_app(&args, context(&management, consent, &clock));
+        tokio::pin!(serving);
+        tokio::select! {
+            reply = &mut serving => panic!("launch finished before its app card: {reply}"),
+            _ = carrier.card(1, 1) => {},
+        }
+        match replacement {
+            Some("same path") => {
+                desk.state().signature.as_mut().unwrap().team_id = Some("replacement team".into())
+            }
+            Some("other path") => {
+                desk.state().installed.apps[0].path = "/Applications/OtherCopy.app".into()
+            }
+            _ => {}
+        }
+        carrier.resume_awaits();
+        let reply = serving.await;
+        if replacement.is_some() {
+            assert_ne!(reply["outcome"], "launched", "{reply}");
+            assert!(
+                desk.state().opened_paths.is_empty(),
+                "{replacement:?}: {reply}"
+            );
+        } else {
+            assert_eq!(reply["outcome"], "launched", "{reply}");
+            assert_eq!(
+                desk.state().opened_paths,
+                [std::path::PathBuf::from("/Applications/Fixture.app")]
+            );
+        }
+    }
+}

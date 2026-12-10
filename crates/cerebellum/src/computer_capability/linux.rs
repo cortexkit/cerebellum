@@ -664,7 +664,7 @@ impl LinuxSession {
         };
         let admission = management
             .computer_grants()
-            .require(&need, consent, cancel)
+            .require_process(&grant, &need, consent, cancel)
             .await
             .map_err(AppRefusal::Consent)?;
         self.verify_bound(&grant)

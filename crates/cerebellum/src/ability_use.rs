@@ -340,6 +340,11 @@ impl Call<'_> {
                         guard: Arc::clone(guard),
                         cancel: self.cancel.clone(),
                         deadline,
+                        request: (
+                            self.frame.header.channel,
+                            self.frame.header.epoch,
+                            self.frame.header.corr,
+                        ),
                         acts: _operation["acts"]
                             .as_bool()
                             .expect("validated operation acts"),

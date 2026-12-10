@@ -1057,6 +1057,10 @@ impl ManagementPlane {
         self.resolver.process_for_pid(pid)
     }
 
+    pub(crate) fn target_resolver(&self) -> Arc<dyn TargetResolver> {
+        self.resolver.clone()
+    }
+
     /// Resolve an application and hold its app grant, asking the person and
     /// waiting for the answer when it is not held.
     ///
@@ -1069,19 +1073,27 @@ impl ManagementPlane {
         consent: &ConsentContext,
         cancel: &CancelHandle,
     ) -> Result<(ProcessGrant, crate::computer_grants::GrantAdmission), AppRefusal> {
-        let grant = self
-            .resolve_process(bundle_identity)
-            .map_err(AppRefusal::Resolution)?;
+        let resolve = || {
+            let result = self.resolve_process(bundle_identity);
+            if let Err(reply) = &result {
+                if consent.expects_process() || reply["outcome"] != "not_running" {
+                    consent.check_process(None).map_err(AppRefusal::Consent)?;
+                }
+            }
+            result.map_err(AppRefusal::Resolution)
+        };
+        let grant = resolve()?;
         let need = self.app_need(bundle_identity, &grant, self.application_name(&grant));
         let admission = self
             .computer_grants
-            .require(&need, consent, cancel)
+            .require_process(&grant, &need, consent, cancel)
             .await
             .map_err(AppRefusal::Consent)?;
         let grant = if admission.waited {
-            let current = self
-                .resolve_process(bundle_identity)
-                .map_err(AppRefusal::Resolution)?;
+            let current = resolve()?;
+            consent
+                .check_process(Some(&current))
+                .map_err(AppRefusal::Consent)?;
             // A different process may answer to the name after the wait. The
             // grant is then checked against it too, so a process that did not
             // satisfy the signature the person approved does not act under

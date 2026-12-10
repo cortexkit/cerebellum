@@ -232,21 +232,17 @@ impl InvocationGuard {
 
 /// A desktop call keeps its resolved identity while waiting for consent or
 /// for another desktop action to finish. A name match is not enough.
-#[allow(
-    dead_code,
-    reason = "the desktop bridge supplies the resolved identity"
-)]
 #[derive(Clone)]
 pub(crate) struct AppCall<T> {
     invocation: Arc<InvocationGuard>,
     expected: T,
 }
 
-#[allow(
-    dead_code,
-    reason = "the desktop bridge supplies the resolved identity"
-)]
 impl<T: Eq> AppCall<T> {
+    pub(crate) fn expected(&self) -> &T {
+        &self.expected
+    }
+
     pub(crate) fn check(&self, observed: Option<&T>) -> Result<(), CommitRefused> {
         self.invocation.check().map_err(CommitRefused::Guard)?;
         if observed != Some(&self.expected) {
