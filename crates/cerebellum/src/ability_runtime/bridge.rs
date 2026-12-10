@@ -375,12 +375,15 @@ async fn plane(
     };
     let answer = match AdmittedBlock::admit(call.planes, call.facts, kind, args) {
         Ok(block) if matches!(kind, Kind::OwnBrowser) => {
-            let call = own_browser::inner_call(call, guard);
-            if let Err(answer) = Box::pin(browser.prepare(&call, guard, &block)).await {
+            let inner = own_browser::inner_call(&call, guard);
+            if let Err(answer) = Box::pin(browser.prepare(&inner, guard, &block)).await {
                 return BlockReply::answer(answer);
             }
-            let mut reply = Box::pin(block.dispatch(call, guard, None)).await;
-            reply.result.outcome = own_browser::check_navigation_reply(guard, reply.result.outcome);
+            let mut reply = Box::pin(block.dispatch(inner, guard, None)).await;
+            Box::pin(browser.check_action_reply(guard, &block, &mut reply.result)).await;
+            if own_browser::inner_call(&call, guard).suppressed(true) {
+                reply.result.outcome = SeamOutcome::Suppressed;
+            }
             return plane_reply(reply, Vocabulary::Browser, reach);
         }
         Ok(mut block) => {
@@ -469,6 +472,17 @@ async fn plane(
         }
     };
     BlockReply::answer(answer)
+}
+
+#[cfg(test)]
+pub(super) async fn browser_block_for_test(
+    call: PlaneCall<'_>,
+    guard: &Arc<InvocationGuard>,
+    args: &Value,
+    browser: &Arc<OwnBrowser>,
+) -> (Answer, bool, bool) {
+    let reply = Box::pin(plane(call, guard, Kind::OwnBrowser, args, browser)).await;
+    (reply.answer, reply.dispatched, reply.delivered.is_some())
 }
 
 fn plane_reply(

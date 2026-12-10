@@ -1839,6 +1839,16 @@ pub(super) async fn serve_browser_with_consent(
     };
     let invocation = crate::grant_enforcement::current_invocation();
     if let Some(guard) = &invocation {
+        if capability != browser::BrowserCapability::Navigate {
+            if let Err(refusal) = planes
+                .browser
+                .check_live_site(&facts.identity, guard, false)
+                .await
+            {
+                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                return Ok(reply);
+            }
+        }
         // A navigation can request consent for a redirected document, not
         // just the URL the guest supplied. Never ask about an unpicked site.
         for origin in &origins {
@@ -1936,7 +1946,7 @@ pub(super) async fn serve_browser_with_consent(
     let mut drain = planes.drain_signal.subscribe();
     let mut draining = false;
     let invocation_ended = async {
-        match invocation {
+        match &invocation {
             Some(guard) => {
                 guard.wait_for_refusal().await;
             }
@@ -1958,6 +1968,19 @@ pub(super) async fn serve_browser_with_consent(
     drop(parked);
     match ending {
         InCall::Settled(_) if matches!(settled, management::BrowserGrantSettlement::Granted(_)) => {
+            if let Some(guard) = &invocation {
+                if capability != browser::BrowserCapability::Navigate {
+                    if let Err(refusal) = planes
+                        .browser
+                        .check_live_site(&facts.identity, guard, false)
+                        .await
+                    {
+                        crate::ability_runtime::CommitRefusals::current()
+                            .record_before_input(refusal);
+                        return Ok(reply);
+                    }
+                }
+            }
             if !browser_held::can_resume(arguments) || capability.name() == "browser.click_point" {
                 return Ok(
                     json!({"outcome":"not_started", "detail":{"consent":"approved","ask_id":id}, "remedy":"Approved; call again to run it."}),

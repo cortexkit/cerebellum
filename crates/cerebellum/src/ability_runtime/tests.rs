@@ -24,6 +24,7 @@ const DERIVED: &str = "fixture-conversation/ability/example";
 const TARGET: &str = "fixture-ability-scope";
 const PARENT: &str = "fixture-head";
 const ORIGIN: &str = "https://example.com";
+const UNPICKED_SITE: &str = "https://example.net";
 
 fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     let principal = Principal::Reserved {
@@ -63,7 +64,7 @@ pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
         ability: "@fixture/read-test".into(),
         reach: Reach {
             apps: vec![],
-            sites: vec![ORIGIN.into()],
+            sites: vec![ORIGIN.into(), UNPICKED_SITE.into()],
             stores: vec![],
         },
         reach_digest: "sha256:test".into(),
@@ -517,11 +518,13 @@ impl crate::browser_session::OwnedBrowserProcess for ReadOnlyBrowser {
         crate::snapshot_store::CommittedDocument,
         crate::browser_session::NavigationDriveError,
     > {
-        Ok(crate::snapshot_store::CommittedDocument::new(
+        let mut document = crate::snapshot_store::CommittedDocument::new(
             "https://example.com/",
             1,
             "fixture-loader",
-        ))
+        );
+        document.security_origin = ORIGIN.into();
+        Ok(document)
     }
 
     fn snapshot_classified(
@@ -536,6 +539,16 @@ impl crate::browser_session::OwnedBrowserProcess for ReadOnlyBrowser {
         crate::browser_session::NavigationDriveError,
     > {
         Ok(crate::browser::navigation::BrowserSnapshotObservation {
+            documents: Some(vec![crate::snapshot_store::FrameDocument {
+                network: Default::default(),
+                navigation_revision: 0,
+                frame_id: "fixture-main".into(),
+                parent_id: None,
+                session_id: "fixture-session".into(),
+                loader_id: "fixture-loader".into(),
+                url: "https://example.com/".into(),
+                origin: ORIGIN.into(),
+            }]),
             records: vec![crate::snapshot_store::AxRecord {
                 depth: 0,
                 role: "StaticText".into(),
