@@ -273,18 +273,43 @@ impl AsyncWrite for FakeChannel {
 }
 
 fn fixture_helper(config: Config) -> (Planes, Arc<Fake>) {
+    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
+    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
+    let fake = install_helper(abilities, config);
+    (planes, fake)
+}
+
+fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
     let fake = Arc::new(Fake {
         config: Mutex::new(config),
         ..Default::default()
     });
-    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
     abilities.binding = Arc::new(Bound);
     abilities.helpers = Some(Helpers::new(
         "same-commit".into(),
         Arc::new(FakeLauncher(fake.clone())),
     ));
-    (planes, fake)
+    fake
+}
+
+impl AbilityPlane {
+    pub(crate) fn for_access_setup_tests(unavailable: bool) -> Self {
+        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
+        install_helper(
+            &mut abilities,
+            Config {
+                status: if unavailable {
+                    PermissionStatus::SourceMissing
+                } else {
+                    PermissionStatus::Undecided
+                },
+                prompting: true,
+                setup_status: Some(PermissionStatus::Denied),
+                ..Config::default()
+            },
+        );
+        abilities
+    }
 }
 
 fn setup_request(token: Token) -> Value {

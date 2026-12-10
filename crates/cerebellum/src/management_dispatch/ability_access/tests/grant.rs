@@ -31,7 +31,7 @@ fn body(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-async fn recv(outgoing: &mut mpsc::Receiver<Frame>) -> Frame {
+pub(super) async fn recv(outgoing: &mut mpsc::Receiver<Frame>) -> Frame {
     tokio::time::timeout(HANG_GUARD, outgoing.recv())
         .await
         .unwrap()
@@ -73,7 +73,7 @@ async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: Val
     .unwrap();
 }
 
-async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>, summary: &str) -> u64 {
+pub(super) async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>, summary: &str) -> u64 {
     let request = recv(outgoing).await;
     assert_eq!(
         (
@@ -90,14 +90,14 @@ async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>, summary: &str) -> u6
     request.header.corr
 }
 
-fn check_reply(f: &Fixture, corr: u64, kind: FrameType, body: Value) {
+pub(super) fn check_reply(f: &Fixture, corr: u64, kind: FrameType, body: Value) {
     assert!(crate::deliver_control_reply(
         &frame(kind, 0, 0, corr, body),
         &f.planes
     ));
 }
 
-fn allow(f: &Fixture, corr: u64) {
+pub(super) fn allow(f: &Fixture, corr: u64) {
     check_reply(
         f,
         corr,
@@ -124,7 +124,7 @@ fn notices(f: &Fixture) -> Vec<Value> {
     f.planes.calls.events.drain_queued_access_changes()
 }
 
-fn assert_no_effect(f: &Fixture, ability: &str) {
+pub(super) fn assert_no_effect(f: &Fixture, ability: &str) {
     assert!(f.store().snapshot(AGENT, ability).unwrap().row.is_none());
     assert!(notices(f).is_empty());
 }

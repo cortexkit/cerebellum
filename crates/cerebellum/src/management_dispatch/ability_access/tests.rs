@@ -1,6 +1,7 @@
 use super::*;
 
 mod grant;
+mod samples;
 
 use std::{fs, sync::Mutex, time::Duration};
 
@@ -148,6 +149,10 @@ impl Fixture {
     }
 
     fn seed(&self, covering: bool, picks: &[&str]) {
+        self.seed_named(ABILITY, covering, picks);
+    }
+
+    fn seed_named(&self, ability: &str, covering: bool, picks: &[&str]) {
         let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let mut version = AbilityVersion::from_package(&package);
         if !covering {
@@ -155,7 +160,7 @@ impl Fixture {
         }
         let row = GrantRow {
             agent_id: AGENT.into(),
-            ability: ABILITY.into(),
+            ability: ability.into(),
             reach: version.reach,
             acts_allowed: version.acts,
             reach_digest: version.reach_digest,
@@ -171,7 +176,7 @@ impl Fixture {
             granted_at_ms: 1,
             machine_uuid: None,
         };
-        let stamp = self.store().snapshot(AGENT, ABILITY).unwrap().stamp;
+        let stamp = self.store().snapshot(AGENT, ability).unwrap().stamp;
         self.store().compare_and_write(row, stamp).unwrap().unwrap();
     }
 }
