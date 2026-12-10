@@ -18,8 +18,32 @@ pub const ALLOW: &str = "Allow";
 pub const DECLINE: &str = "Decline";
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already open. Turn it on on the Alfonso's settings page, or ask again after it expires.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
-pub const APPS: &str = "Apps it may use";
-pub const SITES: &str = "Sites it may open";
+
+pub(super) enum SectionKind {
+    Apps,
+    Sites,
+    Store(Token),
+}
+
+pub(super) struct SectionText {
+    pub label: &'static str,
+    pub item_noun: &'static str,
+}
+
+impl SectionKind {
+    pub(super) fn text(&self) -> SectionText {
+        let (label, item_noun) = match self {
+            Self::Apps => ("Apps it may use", "app"),
+            Self::Sites => ("Sites it may open", "site"),
+            Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
+            Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
+            Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),
+            Self::Store(Token::Messages) => ("Chats it may read", "conversation"),
+            Self::Store(Token::Mail) => ("Mailboxes it may read", "mailbox"),
+        };
+        SectionText { label, item_noun }
+    }
+}
 
 pub struct FleetIdentity {
     route: Box<dyn CookieVault>,
@@ -88,16 +112,6 @@ pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
         "It can read.".into()
     });
     lines
-}
-
-pub fn store_section(token: Token) -> &'static str {
-    match token {
-        Token::Calendar => "Calendars it may read",
-        Token::Reminders => "Reminder lists it may read",
-        Token::Contacts => "Contact groups it may read",
-        Token::Messages => "Chats it may read",
-        Token::Mail => "Mailboxes it may read",
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

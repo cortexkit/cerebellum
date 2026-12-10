@@ -21,7 +21,15 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 
 Each `list` row and successful `choices` reply includes the ability's manifest
 `title`, exactly as it appears in `target.label` on the confirmation card shown
-when turning on the ability. `get` still returns only `state` in its result.
+when turning on the ability. Both also include the package `version` and an
+`acts` boolean that is true if any operation can act. `list` reports package
+and grant information without reading personal stores or checking setup.
+`get` still returns only `state` in its result.
+
+Each section in a successful `choices` reply includes `item_noun`, a lowercase
+singular noun with no article. Use it to name a list that still needs a choice,
+for example, “Choose at least one calendar first.” The Cingulate card's
+`card_picks` sections do not include this field.
 
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and

@@ -334,13 +334,16 @@ async fn dispatch(
             .collect();
         let abilities: BTreeMap<_, _> = builtins(platform)
             .map(|package| {
+                let manifest = package.manifest();
                 let version = AbilityVersion::from_package(&package);
                 let row = covering(rows.get(&version.ability), &version);
                 let entry = json!({
                     "ability": version.ability,
-                    "title": package.manifest()["title"],
-                    "state": state(row).as_str(),
+                    "acts": version.acts,
                     "durable": row.is_some_and(GrantRow::durable),
+                    "state": state(row).as_str(),
+                    "title": manifest["title"],
+                    "version": manifest["version"],
                 });
                 (version.ability, entry)
             })
@@ -410,7 +413,7 @@ async fn dispatch(
         "version": manifest["version"],
         "reach_digest": version.reach_digest,
         "acts": version.acts,
-        "sections": offer.card_picks.sections,
+        "sections": offer.choice_sections(),
     });
     if let Some(row) = row {
         result["picks"] = surviving_ids(&offer, row, &version);

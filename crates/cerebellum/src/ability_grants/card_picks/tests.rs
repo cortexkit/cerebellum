@@ -110,6 +110,61 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
 }
 
 #[tokio::test]
+async fn every_choice_section_serializes_its_singular_item_noun() {
+    let reach = Reach {
+        apps: vec![AppReach {
+            title: "Editor".into(),
+            macos: Some(MacosIdentity {
+                bundle_id: "com.example.editor".into(),
+                team_id: None,
+            }),
+            windows: None,
+            linux: None,
+        }],
+        sites: vec!["https://example.com".into()],
+        stores: Platform::MacOs
+            .tokens()
+            .iter()
+            .map(|token| token.as_str().into())
+            .collect(),
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |_| {
+            ready(Ok(vec![ScopeChoice {
+                id: "work".into(),
+                label: "Work".into(),
+                kind: None,
+                account: None,
+            }]))
+        },
+    )
+    .await
+    .unwrap();
+    let choices = json!(offer.choice_sections());
+    let kinds_and_nouns: Vec<_> = choices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| (section["kind"].as_str(), section["item_noun"].as_str()))
+        .collect();
+    assert_eq!(
+        kinds_and_nouns,
+        [
+            (Some("ability.apps"), Some("app")),
+            (Some("ability.sites"), Some("site")),
+            (Some("ability.store.calendar"), Some("calendar")),
+            (Some("ability.store.group"), Some("contact group")),
+            (Some("ability.store.mailbox"), Some("mailbox")),
+            (Some("ability.store.conversation"), Some("conversation")),
+            (Some("ability.store.list"), Some("reminder list")),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn digest_hashes_only_canonical_card_picks() {
     let reach = Reach {
         sites: vec!["https://example.com".into()],

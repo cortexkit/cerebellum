@@ -135,18 +135,47 @@ impl AbilityPlane {
     pub(crate) fn for_access_tests(
         platform: Platform,
         choices: Arc<Mutex<Vec<serving::ScopeChoice>>>,
+        source_calls: Arc<AtomicUsize>,
     ) -> Self {
-        struct Choices(Arc<Mutex<Vec<serving::ScopeChoice>>>);
+        struct Choices {
+            records: Arc<Mutex<Vec<serving::ScopeChoice>>>,
+            source_calls: Arc<AtomicUsize>,
+        }
         impl StatusSource for Choices {
             fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
+                self.source_calls.fetch_add(1, Ordering::SeqCst);
                 FakeStatus::default().status(tokens)
             }
 
             fn choices(&self, _: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
-                Ok(self.0.lock().unwrap().clone())
+                self.source_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.records.lock().unwrap().clone())
+            }
+
+            fn setup(&self, _: Token) -> Result<Value, Refusal> {
+                self.source_calls.fetch_add(1, Ordering::SeqCst);
+                Err(Refusal::SourceFailed)
+            }
+
+            fn read(
+                &self,
+                _: Token,
+                _: &str,
+                _: &ValidatedArgs,
+                _: &BoundScope,
+            ) -> Result<serving::SourceRead, Refusal> {
+                self.source_calls.fetch_add(1, Ordering::SeqCst);
+                Err(Refusal::SourceFailed)
             }
         }
-        Self::new(platform, Arc::new(Choices(choices)), true)
+        Self::new(
+            platform,
+            Arc::new(Choices {
+                records: choices,
+                source_calls,
+            }),
+            true,
+        )
     }
 }
 

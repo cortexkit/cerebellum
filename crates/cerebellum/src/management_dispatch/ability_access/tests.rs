@@ -3,7 +3,14 @@ use super::*;
 mod grant;
 mod samples;
 
-use std::{fs, sync::Mutex, time::Duration};
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use cerebellum_ability::{page::ScopeChoice, Token};
 use cortexkit_test_support::ScratchDir;
@@ -103,6 +110,7 @@ struct Fixture {
     planes: Planes,
     home: ScratchDir,
     choices: Arc<Mutex<Vec<ScopeChoice>>>,
+    source_calls: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -128,13 +136,18 @@ impl Fixture {
                 kind: None,
             },
         ]));
-        management.abilities =
-            crate::ability::AbilityPlane::for_access_tests(Platform::Linux, choices.clone());
+        let source_calls = Arc::new(AtomicUsize::new(0));
+        management.abilities = crate::ability::AbilityPlane::for_access_tests(
+            Platform::Linux,
+            choices.clone(),
+            source_calls.clone(),
+        );
         planes.routes.insert(19, 1, desktop());
         Self {
             planes,
             home,
             choices,
+            source_calls,
         }
     }
 
@@ -318,9 +331,18 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
     assert_eq!(
         reply,
         json!({"result":{"abilities":[
-            {"ability":ABILITY,"title":"Calendar","state":"none","durable":false},
-            {"ability":"@cortexkit/ability-contacts","title":"Contacts","state":"none","durable":false},
-            {"ability":"@cortexkit/ability-reminders","title":"Reminders","state":"none","durable":false},
+            {
+                "ability":ABILITY, "acts":false, "durable":false,
+                "state":"none", "title":"Calendar", "version":"1.0.0"
+            },
+            {
+                "ability":"@cortexkit/ability-contacts", "acts":false, "durable":false,
+                "state":"none", "title":"Contacts", "version":"1.0.0"
+            },
+            {
+                "ability":"@cortexkit/ability-reminders", "acts":false, "durable":false,
+                "state":"none", "title":"Reminders", "version":"1.0.0"
+            },
         ]}})
     );
     assert_eq!(
@@ -331,12 +353,35 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
     let reply = call(&fixture.planes, LIST, params(LIST)).await;
     assert_eq!(
         reply["result"]["abilities"][0],
-        json!({"ability":ABILITY,"title":"Calendar","state":"granted","durable":true})
+        json!({
+            "ability":ABILITY, "acts":false, "durable":true,
+            "state":"granted", "title":"Calendar", "version":"1.0.0"
+        })
     );
     assert_eq!(
         call(&fixture.planes, GET, params(GET)).await,
         json!({"result":{"state":"granted"}})
     );
+}
+
+#[tokio::test]
+async fn list_matches_choices_package_metadata_without_touching_a_source() {
+    let fixture = Fixture::new();
+    let list = call(&fixture.planes, LIST, params(LIST)).await;
+    assert_eq!(fixture.source_calls.load(Ordering::SeqCst), 0);
+    let row = list["result"]["abilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["ability"] == ABILITY)
+        .unwrap();
+
+    let choices = call(&fixture.planes, CHOICES, params(CHOICES)).await;
+    assert!(fixture.source_calls.load(Ordering::SeqCst) > 0);
+    let choices = &choices["result"];
+    assert_eq!(choices["ability"], ABILITY);
+    assert_eq!(row["version"], choices["version"].as_str().unwrap());
+    assert_eq!(row["acts"], choices["acts"].as_bool().unwrap());
 }
 
 #[tokio::test]
@@ -452,7 +497,9 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     )
     .await
     .unwrap();
-    let sections = json!(card.card_picks.sections);
+    let mut sections = json!(card.card_picks.sections);
+    assert!(sections[0].get("item_noun").is_none());
+    sections[0]["item_noun"] = json!("calendar");
     let live_id = sections[0]["options"][0]["id"].clone();
     for (covers, ids, expected) in [
         (false, &["live"][..], None),
