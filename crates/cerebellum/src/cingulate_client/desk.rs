@@ -1335,26 +1335,23 @@ impl DeskSession<'_> {
             .ok_or(Ending::DeliveryFailed)?
             .to_string();
         {
-            use std::collections::hash_map::Entry;
-
             let mut registry = lock(&self.desk.registry);
-            match registry.entry(elicitation_id.clone()) {
-                Entry::Occupied(entry) => {
-                    let existing = entry.get();
-                    if !may_apply_from(existing, self.live)
-                        || existing.kind != card.kind
-                        || existing.subject != subject
-                    {
-                        return Err(if card.kind == CardKind::AbilityTurnOn {
-                            Ending::NoCard(NoCard::AbilityCardBusy)
-                        } else {
-                            Ending::DeliveryFailed
-                        });
-                    }
-                    // A join must not reset the original card's lifecycle.
-                    return Ok(elicitation_id);
+            if let Some(existing) = registry
+                .get(&elicitation_id)
+                .filter(|_| card.kind == CardKind::AbilityTurnOn)
+            {
+                if !may_apply_from(existing, self.live)
+                    || existing.kind != card.kind
+                    || existing.subject != subject
+                {
+                    return Err(Ending::NoCard(NoCard::AbilityCardBusy));
                 }
-                Entry::Vacant(entry) => entry.insert(RaisedCard {
+                // The original turn-on offer belongs to this registry entry.
+                return Ok(elicitation_id);
+            }
+            registry.insert(
+                elicitation_id.clone(),
+                RaisedCard {
                     elicitation_id: elicitation_id.clone(),
                     session: self.live.session().clone(),
                     kind: card.kind,
@@ -1370,8 +1367,8 @@ impl DeskSession<'_> {
                         raised_at_ms: Some((self.desk.clock)()),
                         ..Default::default()
                     },
-                }),
-            };
+                },
+            );
         }
         // The save result is deliberately ignored: if it fails, the card is
         // missing from the stored registry and an answer arriving after a

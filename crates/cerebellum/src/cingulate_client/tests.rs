@@ -713,6 +713,38 @@ async fn a_raised_card_is_the_vector_request_and_is_remembered() {
     assert_eq!(card.grant_ids, vec!["allow_once".to_string()]);
 }
 
+#[tokio::test]
+async fn an_app_card_join_replaces_the_registry_entry_across_sessions() {
+    let cingulate = ScriptedCingulate::new();
+    cingulate
+        .then(wire::CONSENT_REQUEST, created())
+        .then(wire::CONSENT_GET, Reply::Result(answered()))
+        .then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(cingulate));
+    let (first, _) = live_call("sc_head_first");
+    let (second, _) = live_call("sc_head_second");
+    let mut origin = desk.session(&first).await.unwrap();
+    let mut joiner = desk.session(&second).await.unwrap();
+
+    let id = origin
+        .raise(vector_card(CardKind::AppControl), "com.apple.TextEdit")
+        .await
+        .unwrap();
+    origin.get(&id).await.unwrap();
+    let original = desk.raised(&id).unwrap();
+    assert_eq!(original.session, *first.session());
+    assert!(original.lifecycle.answered);
+
+    let joined = joiner
+        .raise(vector_card(CardKind::AppControl), "com.apple.TextEdit")
+        .await
+        .unwrap();
+    assert_eq!(joined, id);
+    let replaced = desk.raised(&joined).unwrap();
+    assert_eq!(replaced.session, *second.session());
+    assert!(!replaced.lifecycle.answered);
+}
+
 /// Every card kind goes out as its golden request.
 #[tokio::test]
 async fn every_card_kind_is_raised_with_cingulate() {
