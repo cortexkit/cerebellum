@@ -4,7 +4,7 @@ use crate::ability_grants::{invocation::CommitRefused, GuardRefusal, InvocationG
 use crate::computer_grants::{ConsentContext, ExpectedApp};
 use crate::flat_tools::FlatDispatch;
 use crate::private_content::ReplyPlane;
-use std::cell::Cell;
+use std::sync::OnceLock;
 
 pub(crate) fn plane_consent_context(
     planes: &Planes,
@@ -65,13 +65,23 @@ pub(crate) fn plane_consent_context(
 }
 
 tokio::task_local! {
-    static COMMIT_REFUSAL: Cell<Option<CommitRefused>>;
+    static COMMIT_REFUSAL: Arc<OnceLock<CommitRefused>>;
 }
 
-/// A guarded caller needs the typed reason, without interpreting a plane's
-/// authorization reply or changing what a direct caller receives.
-pub(crate) fn note_commit_refusal(refusal: CommitRefused) {
-    let _ = COMMIT_REFUSAL.try_with(|current| current.set(Some(refusal)));
+/// A guarded dispatch's typed refusal, carried into the blocking job that
+/// checks the live target. The plane still returns its normal reply.
+pub(crate) struct CommitRefusals(Option<Arc<OnceLock<CommitRefused>>>);
+
+impl CommitRefusals {
+    pub(crate) fn current() -> Self {
+        Self(COMMIT_REFUSAL.try_with(Arc::clone).ok())
+    }
+
+    pub(crate) fn record_before_input(&self, refusal: CommitRefused) {
+        if let Some(slot) = &self.0 {
+            let _ = slot.set(refusal);
+        }
+    }
 }
 
 pub(crate) enum PlaneDispatch<'a> {
@@ -198,19 +208,27 @@ impl<'a> PlaneCall<'a> {
     }
 
     pub(crate) async fn dispatch(self, dispatch: PlaneDispatch<'_>) -> SeamResult {
-        let outcome = if let Some(inner) = &self.inner {
+        self.dispatch_with(self.serve(dispatch)).await
+    }
+
+    pub(super) async fn dispatch_with(
+        &self,
+        serve: impl std::future::Future<Output = SeamOutcome>,
+    ) -> SeamResult {
+        let (outcome, refused_before_input) = if let Some(inner) = &self.inner {
             if self.suppressed(false) {
-                SeamOutcome::Suppressed
+                (SeamOutcome::Suppressed, false)
             } else if let Err(reason) = inner.guard.check() {
-                SeamOutcome::GuardRefused(reason)
+                (SeamOutcome::GuardRefused(reason), false)
             } else {
-                COMMIT_REFUSAL
-                    .scope(Cell::new(None), async {
-                        let outcome = self.serve(dispatch).await;
+                let refusal = Arc::new(OnceLock::new());
+                let outcome = COMMIT_REFUSAL
+                    .scope(Arc::clone(&refusal), async {
+                        let outcome = serve.await;
                         if matches!(outcome, SeamOutcome::Suppressed) || self.suppressed(false) {
                             return SeamOutcome::Suppressed;
                         }
-                        match COMMIT_REFUSAL.with(Cell::get) {
+                        match refusal.get().copied() {
                             Some(CommitRefused::OutOfReach) => SeamOutcome::OutOfReach,
                             Some(CommitRefused::Guard(reason)) => SeamOutcome::GuardRefused(reason),
                             None => match inner.guard.check() {
@@ -219,13 +237,17 @@ impl<'a> PlaneCall<'a> {
                             },
                         }
                     })
-                    .await
+                    .await;
+                (outcome, refusal.get().is_some())
             }
         } else {
-            self.serve(dispatch).await
+            (serve.await, false)
         };
         SeamResult {
-            dispatched: self.facts.identity.witness.committed(),
+            // The browser commits its journal before the blocking job's last
+            // origin check. Only that check can prove no input was sent after
+            // the commitment. The enclosing request's witness stays marked for Cancel.
+            dispatched: !refused_before_input && self.facts.identity.witness.committed(),
             outcome,
         }
     }

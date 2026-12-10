@@ -6,7 +6,7 @@ use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 use super::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind};
-use super::plane::InnerChecks;
+use super::plane::{InnerChecks, SeamResult};
 use super::{PlaneCall, SeamOutcome};
 use crate::ability_grants::{
     turn_on::AbilityVersion, AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, Picks, Reach,
@@ -358,6 +358,63 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         assert!(matches!(action.result.outcome, SeamOutcome::Reply { value, .. } if value["outcome"] == "invalid_request"));
         assert!(observation.dispatch.committed());
     }).await;
+}
+
+#[tokio::test]
+async fn blocking_input_check_can_prove_no_input_after_the_journal_commit() {
+    let (result, outer_committed) = commit_then_fail_in_browser_worker("https://example.net").await;
+    assert!(matches!(result.outcome, SeamOutcome::OutOfReach));
+    assert!(!result.dispatched);
+    assert!(outer_committed);
+}
+
+#[tokio::test]
+async fn an_ordinary_browser_error_after_commit_still_reports_possible_dispatch() {
+    let (result, outer_committed) = commit_then_fail_in_browser_worker(ORIGIN).await;
+    assert!(
+        matches!(result.outcome, SeamOutcome::RouteError(error) if error.code == "fixture_worker_error")
+    );
+    assert!(result.dispatched);
+    assert!(outer_committed);
+}
+
+async fn commit_then_fail_in_browser_worker(origin: &'static str) -> (SeamResult, bool) {
+    let planes = planes();
+    let observation = CallObservation::new();
+    let mut facts = facts(&observation);
+    facts.identity.witness = observation.dispatch.linked();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let guard = guard();
+    let call = PlaneCall {
+        inner: Some(InnerChecks {
+            guard: &guard,
+            expected_app: None,
+        }),
+        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation)
+    };
+    let result = call
+        .dispatch_with(async {
+            facts.identity.witness.mark_committed();
+            let refusals = super::CommitRefusals::current();
+            let guard = Arc::clone(&guard);
+            tokio::task::spawn_blocking(move || {
+                if let Err(refusal) = guard.check_origin(Some(origin)) {
+                    refusals.record_before_input(refusal);
+                    return SeamOutcome::Reply {
+                        value: json!({"outcome": "authorization_denied", "reason": refusal.code()}),
+                        plane: Some(ReplyPlane::OwnBrowser),
+                    };
+                }
+                SeamOutcome::error(
+                    "fixture_worker_error",
+                    "an error after the last input check",
+                )
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    (result, observation.dispatch.committed())
 }
 
 async fn ready_browser(planes: &mut Planes, identity: &crate::RouteIdentity) {

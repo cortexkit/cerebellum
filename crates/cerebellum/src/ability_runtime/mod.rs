@@ -7,7 +7,7 @@ mod plane;
 #[allow(dead_code)]
 mod inner;
 
-pub(crate) use plane::note_commit_refusal;
+pub(crate) use plane::CommitRefusals;
 pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
 
 #[cfg(test)]

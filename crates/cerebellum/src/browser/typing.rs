@@ -4,10 +4,11 @@ use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 pub(super) fn check_ability_input(
     guard: &crate::ability_grants::InvocationGuard,
     origin: &str,
+    refusals: &crate::ability_runtime::CommitRefusals,
 ) -> Result<(), BrowserError> {
     let origin = crate::classification::canonical_origin_from_url(origin);
     guard.check_origin(origin.as_deref()).map_err(|refusal| {
-        crate::ability_runtime::note_commit_refusal(refusal);
+        refusals.record_before_input(refusal);
         BrowserError::AuthorizationDenied {
             reason: refusal.code(),
         }
@@ -231,6 +232,7 @@ impl BrowserPlane {
         let text = text.to_owned();
         let characters = text.chars().count();
         let invocation = crate::grant_enforcement::current_invocation();
+        let refusals = crate::ability_runtime::CommitRefusals::current();
         let (operation, result) = tokio::task::spawn_blocking(move || {
             if let Some(guard) = &invocation {
                 let check = (|| {
@@ -246,7 +248,7 @@ impl BrowserPlane {
                             });
                         }
                     }
-                    check_ability_input(guard, &origin)
+                    check_ability_input(guard, &origin, &refusals)
                 })();
                 if let Err(error) = check {
                     return (operation, Err(error));
