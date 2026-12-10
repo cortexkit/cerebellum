@@ -1054,7 +1054,20 @@ impl RestoreCell {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
             #[cfg(target_os = "linux")]
-            let remedy = self.inner().x11_remedy.clone().unwrap_or(remedy);
+            let remedy = {
+                let inner = self.inner();
+                if inner.x11_late_pending
+                    && inner.front_confirmed
+                    && !decided.input_coverage_unavailable
+                {
+                    if let Some(fronted) = object.get_mut("target_fronted") {
+                        *fronted = json!(true);
+                    }
+                    "Restore cleanup is still running after this reply.".to_owned()
+                } else {
+                    inner.x11_remedy.clone().unwrap_or(remedy)
+                }
+            };
             // A shortcut that already sent keys keeps saying which.
             let sent = object
                 .get("remedy")

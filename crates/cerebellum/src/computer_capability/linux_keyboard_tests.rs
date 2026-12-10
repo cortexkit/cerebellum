@@ -322,7 +322,16 @@ async fn native_x11_late_front_restores_after_none_before_cutoff() {
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_settle_rejects_a_second_none_before_target() {
     let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (read_target, target_read) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::SettleReadTarget, move |_| {
+        assert!(Instant::now() < x11::current_deadline().unwrap());
+        read_target.send(()).unwrap();
+    });
     let reply = activate_after_none_read(&rig, Checkpoint::SettleReadNone, true).await;
+    target_read
+        .try_recv()
+        .expect("settle must read the target before its cutoff");
     assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
     rig.late_cleanup("skipped_stale").await;
@@ -349,11 +358,56 @@ async fn native_x11_settle_hands_a_clean_none_landing_to_the_watcher() {
 async fn native_x11_confirmed_front_after_none_hands_restore_to_the_watcher() {
     let rig = KeyboardRig::start().await;
     let reply = activate_after_none_read(&rig, Checkpoint::FrontReadNone, false).await;
+    validate_capability_result("computer.type", &reply).unwrap();
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["target_fronted"], true, "{reply}");
+    assert_eq!(reply["posts_returned"], 2, "{reply}");
+    assert_eq!(reply["effect_status"], "no_effect_observed", "{reply}");
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(remedy.contains("after this reply"), "{reply}");
+    assert!(!remedy.contains("may come forward late"), "{reply}");
     rig.late_cleanup("restored").await;
     assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
     assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.key_events().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_clear_before_grab_never_restores_synchronously() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    let (cleared, clear_processed) = std::sync::mpsc::channel();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            assert_eq!(desk.active(), Some(desk.target));
+            desk.publish_active_only(0);
+            cleared.send(()).unwrap();
+        },
+    );
+    let desk = rig.desk.clone();
+    restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
+        clear_processed
+            .try_recv()
+            .expect("the keyboard body reached its grab");
+        assert_eq!(desk.active(), None);
+        desk.publish_active_only(desk.target);
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["target_fronted"], true, "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert!(rig.desk.key_events().is_empty());
 }
 
 async fn activate_after_none_read(
@@ -387,6 +441,24 @@ async fn native_x11_sync_restore_refuses_unmapped_previous_window() {
     let reply = rig.type_text("a").await;
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
     assert_eq!(reply["fronting"]["restore"], "not_needed", "{reply}");
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_sync_restore_discloses_unreadable_previous_window() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
+        desk.destroy_previous();
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
     assert_eq!(rig.desk.requests(), [rig.desk.target]);
     assert_eq!(rig.desk.active(), Some(rig.desk.target));
 }
@@ -493,10 +565,60 @@ async fn native_x11_late_front_same_user_core_only_residual() {
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_late_front_rejects_a_second_none() {
     let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (release_watch, wait_to_watch) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::WatchStart, move |_| {
+        wait_to_watch.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
     let release = blocked_activation_with_none(&rig).await;
     rig.desk.publish_active_only(0);
+    release_watch.send(()).unwrap();
     rig.late_cleanup("skipped_stale").await;
     release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_keeps_coverage_at_the_front_cutoff() {
+    late_front_keeps_coverage_at_cutoff(Checkpoint::FrontPoll).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_keeps_coverage_at_the_settle_cutoff() {
+    late_front_keeps_coverage_at_cutoff(Checkpoint::SettleStart).await;
+}
+
+async fn late_front_keeps_coverage_at_cutoff(point: Checkpoint) {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (entered_sync, sync_entered) = tokio::sync::oneshot::channel();
+    let (release_sync, wait_to_sync) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, point, move |wire| {
+        cerebellum_linux::x11::fixture::keyboard::before_next_observer_sync(wire, move || {
+            entered_sync.send(x11::current_deadline().unwrap()).unwrap();
+            wait_to_sync.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    });
+    let release_wm = block_target_after_none(&rig, false, false).await;
+    let (reply, ()) = tokio::join!(rig.type_text("a"), async {
+        let cutoff = tokio::time::timeout(Duration::from_secs(2), sync_entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // The observer passed its deadline check but has not written the
+        // sync request yet. Let the actual bracket deadline expire there.
+        tokio::time::sleep_until(cutoff.into()).await;
+        release_sync.send(()).unwrap();
+    });
+    assert_blocked_at_none(&rig, reply);
+    rig.desk.publish_active_only(0);
+    rig.late_cleanup("skipped_stale").await;
+    assert!(
+        seat.is_live(),
+        "an ordinary cutoff must not retire the observer"
+    );
+    release_without_restore(&rig, release_wm).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,7 +637,13 @@ async fn blocked_activation(rig: &KeyboardRig) -> (std::sync::mpsc::Sender<()>, 
     assert!(rig.desk.requests().is_empty());
     let (release, wait) = std::sync::mpsc::channel();
     rig.desk.on_next_target_front(move || {
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A failed assertion drops the sender; leave that assertion as the
+        // failure instead of also panicking on the WM thread during teardown.
+        assert_ne!(
+            wait.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the test never released the WM"
+        );
     });
     let reply = rig.type_text("a").await;
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");

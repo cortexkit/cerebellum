@@ -57,7 +57,10 @@ use crate::platform::{
 };
 
 use super::super::{actions::FocusProofError, ClassifiedFocus};
-use super::{active, keyboard, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON, UNAVAILABLE};
+use super::{
+    active, keyboard, read_active_window, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON,
+    UNAVAILABLE,
+};
 
 mod estimate;
 mod focus;
@@ -122,16 +125,44 @@ pub struct Target<'a> {
     pub grant: &'a ProcessGrant,
     pub window: Arc<WindowRecord>,
     pub epoch: EpochCheck,
+    none_sequence: Arc<std::sync::OnceLock<u64>>,
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    pub fn new(
+        seat: &'a Arc<Seat>,
+        grant: &'a ProcessGrant,
+        window: Arc<WindowRecord>,
+        epoch: EpochCheck,
+    ) -> Self {
+        Self {
+            seat,
+            grant,
+            window,
+            epoch,
+            none_sequence: Arc::default(),
+        }
+    }
+
     pub(in crate::platform::linux) fn check(&self) -> Result<(), &'static str> {
         (self.epoch)()?;
         self.window.current().then_some(()).ok_or("stale_reference")
     }
 
     pub(in crate::platform::linux) fn active(&self) -> Result<bool, &'static str> {
-        active(&self.seat.connection, self.window.id, self.grant)
+        let _operation = x11::operation_scope();
+        super::active_from_read(
+            &self.seat.connection,
+            self.window.id,
+            self.grant,
+            self.read_active()?,
+        )
+    }
+
+    fn read_active(&self) -> Result<Option<u32>, &'static str> {
+        read_active_window(&self.seat.connection, Some(&self.none_sequence))
+            .map(|(active, _)| active)
+            .map_err(|_| FOCUS)
     }
 
     pub(in crate::platform::linux) fn require_active(&self) -> Result<(), &'static str> {
@@ -757,7 +788,7 @@ pub fn run(
             perform(&target, work, stopped, None, None, &mut output);
             return Ok(());
         }
-        let old = x.active_window().map_err(|_| FOCUS)?;
+        let old = target.read_active()?;
         let previous = old.map(|id| target.seat.record(id)).transpose()?;
         let above_id = stack
             .iter()
@@ -772,9 +803,7 @@ pub fn run(
             .transpose()?;
         output.previous_frontmost = previous_pid;
         target.check()?;
-        if x.active_window().map_err(|_| FOCUS)? != old
-            || x.client_stack().map_err(|_| FOCUS)? != stack
-        {
+        if target.read_active()? != old || x.client_stack().map_err(|_| FOCUS)? != stack {
             return Err(FOCUS);
         }
         if target.seat.sample()?.inputs != sample.inputs {
@@ -855,7 +884,6 @@ pub fn run(
             .as_ref()
             .map(|trace| trace.phase("bracket", "register restore and recheck front permission"));
         let history = Arc::new(std::sync::OnceLock::new());
-        let none_sequence = Arc::new(std::sync::OnceLock::new());
         let restore = Restore {
             seat: target.seat.clone(),
             target: target.window.clone(),
@@ -871,7 +899,7 @@ pub fn run(
             history: history.clone(),
             late: false,
             late_coverage_lost: false,
-            none_sequence: none_sequence.clone(),
+            none_sequence: target.none_sequence.clone(),
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
         };
@@ -894,13 +922,13 @@ pub fn run(
         let front_io = x11::bracket_scope(front_end);
         let boundary = (|| {
             target.check()?;
-            if x.active_window().map_err(|_| FOCUS)? != old {
+            if target.read_active()? != old {
                 return Err(FOCUS);
             }
             if target.seat.sample()?.inputs != sample.inputs {
                 return Err(PERSON);
             }
-            let front_history = late::History::before_request(target.seat, target.window.id, old);
+            let front_history = late::History::before_request(&target, old);
             if stopped() || cutoff.closed() || !attempt.hooks.begin_front_attempt(0) {
                 return Err("cancelled");
             }
@@ -932,37 +960,46 @@ pub fn run(
             .as_ref()
             .filter(|_| boundary.is_ok())
             .map(|trace| trace.phase("bracket", "wait until the exact target holds X input focus"));
-        let fronting = boundary.and_then(|_| loop {
-            if stopped() {
-                break Err("cancelled");
-            }
-            if cutoff.closed() || origin.elapsed() >= FRONT_WAIT {
-                break Ok(false);
-            }
-            let Some(observed) = target.seat.sample_before(front_end)? else {
-                break Ok(false);
-            };
-            if observed.inputs != sample.inputs {
-                break Err(PERSON);
-            }
-            if Instant::now() >= front_end {
-                break Ok(false);
-            }
-            let (active, sequence) = x.active_window_at().map_err(|_| FOCUS)?;
-            if active.is_none() {
-                let _ = none_sequence.set(sequence);
+        let fronting = boundary.and_then(|_| {
+            // A poll cutoff ends the wait, not the observer's coverage. A
+            // read already in flight can finish its write without accepting a
+            // late reply or leaving a broken sequence on the restore wire.
+            let _read = x11::read_cleanup_scope(restore_end);
+            loop {
+                if stopped() {
+                    break Err("cancelled");
+                }
+                if cutoff.closed() || origin.elapsed() >= FRONT_WAIT {
+                    break Ok(false);
+                }
                 #[cfg(feature = "test-support")]
                 target
                     .seat
-                    .restore_checkpoint(super::restore_fixture::Checkpoint::FrontReadNone);
+                    .restore_checkpoint(super::restore_fixture::Checkpoint::FrontPoll);
+                let Some(observed) = target.seat.sample_before(front_end)? else {
+                    break Ok(false);
+                };
+                if observed.inputs != sample.inputs {
+                    break Err(PERSON);
+                }
+                if Instant::now() >= front_end {
+                    break Ok(false);
+                }
+                let active = target.read_active()?;
+                #[cfg(feature = "test-support")]
+                if active.is_none() {
+                    target
+                        .seat
+                        .restore_checkpoint(super::restore_fixture::Checkpoint::FrontReadNone);
+                }
+                if active == Some(target.window.id) {
+                    break super::active_from_read(x, target.window.id, target.grant, active);
+                }
+                if active.is_some() && active != old {
+                    break Err(FOCUS);
+                }
+                std::thread::sleep(POLL);
             }
-            if active == Some(target.window.id) {
-                break super::active_from_read(x, target.window.id, target.grant, active);
-            }
-            if active.is_some() && active != old {
-                break Err(FOCUS);
-            }
-            std::thread::sleep(POLL);
         });
         drop(front_io);
         let front_latency = origin.elapsed();
@@ -1148,12 +1185,81 @@ struct Restore {
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
 
+enum RequestPrevious {
+    Sent,
+    NotNeeded,
+    Skipped(Option<u32>, bool),
+    Handoff,
+    Unreadable,
+    Failed,
+}
+
 impl Restore {
+    fn read_active(&self) -> Result<(Option<u32>, u64), x11::Error> {
+        read_active_window(&self.seat.connection, Some(&self.none_sequence))
+    }
+
+    fn state(&self) -> Result<(Option<u32>, bool), &'static str> {
+        (self.epoch)()?;
+        let (now, _) = self.read_active().map_err(|_| UNAVAILABLE)?;
+        let input = self.seat.sample()?.inputs != self.sample.inputs;
+        Ok((now, input))
+    }
+
+    fn request_previous(
+        &self,
+        previous: &WindowRecord,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> RequestPrevious {
+        use RequestPrevious::*;
+        let x = &self.seat.connection;
+        let target = self.target.id;
+        let _request_io = x11::bracket_scope(self.request_end.min(Instant::now() + GRAB_LIMIT));
+        let Ok(_grab) = x.grab_server() else {
+            return Failed;
+        };
+        // Check the previous window and send on the same grab so it cannot
+        // be unmapped or replaced between the proof and the request.
+        match previous.viewable_incarnation() {
+            Ok(false) => return NotNeeded,
+            Ok(true) => {}
+            Err(_) => return Failed,
+        }
+        match previous.current_incarnation() {
+            Ok(false) => return NotNeeded,
+            Ok(true) => {}
+            Err(_) => return Failed,
+        }
+        if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
+            return Failed;
+        }
+        match self.state() {
+            Ok((now, true)) => return Skipped(now, true),
+            Ok(_) if self.none_sequence.get().is_some() => return Handoff,
+            Ok((now, false)) if now != Some(target) => return Skipped(now, false),
+            Err(_) => return Unreadable,
+            _ => {}
+        }
+        #[cfg(feature = "desk-probe")]
+        let _request = self
+            .trace
+            .as_ref()
+            .map(|trace| trace.phase("restore", "send _NET_ACTIVE_WINDOW for previous window"));
+        if permit() && x.request_active(previous.id, Some(target)).is_ok() {
+            Sent
+        } else {
+            Failed
+        }
+    }
+
     fn decision(
         &mut self,
         mut confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
     ) -> (RestoreStatus, bool, bool) {
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::restore_fixture::Checkpoint::RestoreStart);
         #[cfg(feature = "desk-probe")]
         let preparation = self
             .trace
@@ -1162,15 +1268,6 @@ impl Restore {
         let x = &self.seat.connection;
         let target = self.target.id;
         let old = self.previous.as_ref().map(|w| w.id);
-        let state = |remember_none| -> Result<(Option<u32>, bool), &'static str> {
-            (self.epoch)()?;
-            let (now, sequence) = x.active_window_at().map_err(|_| UNAVAILABLE)?;
-            if remember_none && now.is_none() {
-                let _ = self.none_sequence.set(sequence);
-            }
-            let input = self.seat.sample()?.inputs != self.sample.inputs;
-            Ok((now, input))
-        };
         let needs_watch = || old.is_some() && self.none_sequence.get().is_some();
         // Restore declined. `person` is true only when the hardware sample
         // changed; an active-window change, including one made by another
@@ -1185,16 +1282,21 @@ impl Restore {
             )
         };
         let failed = || {
-            let front_pid = |wire: &x11::Connection| {
-                wire.active_window()
+            let front_pid = |wire: &x11::Connection, active: Result<(Option<u32>, u64), _>| {
+                active
                     .ok()
-                    .flatten()
-                    .and_then(|id| wire.owner_pid(id).ok().flatten())
+                    .and_then(|(id, _)| wire.owner_pid(id?).ok().flatten())
             };
-            let mut observed = (!x.is_disconnected()).then(|| front_pid(x)).flatten();
+            let mut observed = (!x.is_disconnected())
+                .then(|| front_pid(x, read_active_window(x, Some(&self.none_sequence))))
+                .flatten();
             if x.is_disconnected() {
                 // This new wire is only evidence of what is now in front.
-                observed = x.reopen_proven().ok().as_ref().and_then(front_pid);
+                observed = x
+                    .reopen_proven()
+                    .ok()
+                    .as_ref()
+                    .and_then(|wire| front_pid(wire, read_active_window(wire, None)));
             }
             (
                 RestoreStatus::Failed {
@@ -1228,16 +1330,23 @@ impl Restore {
             }
             let observed = {
                 let _settle = (!confirmed).then(|| x11::bracket_scope(self.settle_end));
+                let _read = (!confirmed).then(|| x11::read_cleanup_scope(self.restore_end));
                 #[cfg(feature = "test-support")]
                 if !confirmed {
                     self.seat
                         .restore_checkpoint(super::restore_fixture::Checkpoint::SettleStart);
                 }
-                let observed = state(true);
+                let observed = self.state();
                 #[cfg(feature = "test-support")]
-                if !confirmed && matches!(observed, Ok((None, _))) {
-                    self.seat
-                        .restore_checkpoint(super::restore_fixture::Checkpoint::SettleReadNone);
+                if !confirmed {
+                    use super::restore_fixture::Checkpoint;
+                    match observed {
+                        Ok((None, _)) => self.seat.restore_checkpoint(Checkpoint::SettleReadNone),
+                        Ok((Some(id), _)) if id == target => {
+                            self.seat.restore_checkpoint(Checkpoint::SettleReadTarget);
+                        }
+                        _ => {}
+                    }
                 }
                 observed
             };
@@ -1260,7 +1369,7 @@ impl Restore {
                 // Only the watcher ties a None read to its notification,
                 // proves focus left the previous window and entered the
                 // target, and rules out competing requests for either window.
-                self.late = self.history.get().is_some();
+                self.late = self.history.get().is_some_and(Option::is_some);
                 return failed();
             }
             if now != Some(target) && (confirmed || now.is_some() && now != old) {
@@ -1281,39 +1390,26 @@ impl Restore {
             std::thread::sleep(POLL);
         }
         debug_assert!(confirmed);
-        let Some(previous) = self
-            .previous
-            .as_ref()
-            .filter(|w| w.current() && w.viewable_incarnation())
-        else {
+        let Some(previous) = self.previous.as_ref() else {
             return (RestoreStatus::NotNeeded, false, false);
         };
-        if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
-            return failed();
-        }
-        match state(true) {
-            Ok((now, true)) => return skipped(now, true),
-            Ok(_) if needs_watch() => {
-                self.late = self.history.get().is_some();
-                return failed();
-            }
-            Ok((now, false)) if now != Some(target) => return skipped(now, false),
-            Err(_) => return unreadable(),
-            _ => {}
-        }
+        let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
+        let request = self.request_previous(previous, permit);
         #[cfg(feature = "desk-probe")]
         drop(preparation);
-        let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
-        if !permit() || {
-            let _request_io = x11::bracket_scope(self.request_end);
-            #[cfg(feature = "desk-probe")]
-            let _request = self
-                .trace
-                .as_ref()
-                .map(|trace| trace.phase("restore", "send _NET_ACTIVE_WINDOW for previous window"));
-            x.request_active(previous.id, Some(target)).is_err()
-        } {
+        if x.is_disconnected() {
             return failed();
+        }
+        match request {
+            RequestPrevious::Sent => {}
+            RequestPrevious::NotNeeded => return (RestoreStatus::NotNeeded, false, false),
+            RequestPrevious::Skipped(now, person) => return skipped(now, person),
+            RequestPrevious::Handoff => {
+                self.late = self.history.get().is_some_and(Option::is_some);
+                return failed();
+            }
+            RequestPrevious::Unreadable => return unreadable(),
+            RequestPrevious::Failed => return failed(),
         }
         let _restack = x11::bracket_scope(end);
         #[cfg(feature = "desk-probe")]
@@ -1325,7 +1421,7 @@ impl Restore {
         });
         let mut restacked = false;
         while Instant::now() < end {
-            let Ok((now, person)) = state(false) else {
+            let Ok((now, person)) = self.state() else {
                 return unreadable();
             };
             if person || (now != old && now != Some(target)) {
@@ -1333,7 +1429,7 @@ impl Restore {
             }
             if now == old {
                 if !previous.current()
-                    || !previous.viewable_incarnation()
+                    || previous.viewable_incarnation() != Ok(true)
                     || !self.target.current()
                     || self.above.as_ref().is_some_and(|w| !w.current())
                 {
@@ -1348,7 +1444,7 @@ impl Restore {
                     }
                 }
                 if !restacked {
-                    match state(false) {
+                    match self.state() {
                         Ok((now, person)) if person || now != old => return skipped(now, person),
                         Err(_) => return unreadable(),
                         _ => {}
@@ -1378,7 +1474,8 @@ impl FrontingRestoreHost for Restore {
             self.decision(confirmed, permit)
         };
         let ended = self.now_ms();
-        let remedy = matches!(restore, RestoreStatus::Failed { .. }).then(|| self.remedy());
+        let remedy =
+            matches!(restore, RestoreStatus::Failed { .. }).then(|| self.remedy(confirmed));
         Some(X11RestoreDecision {
             outcome: RestoreOutcome {
                 restore,
@@ -1415,11 +1512,9 @@ impl FrontingRestoreHost for Restore {
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
         let _restore = x11::bracket_scope(self.restore_end);
-        self.seat
-            .connection
-            .active_window()
+        self.read_active()
             .ok()
-            .flatten()
+            .and_then(|(active, _)| active)
             .and_then(|id| self.seat.connection.owner_pid(id).ok().flatten())
     }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
@@ -1479,9 +1574,9 @@ impl FrontingSession for OneWay {
         if let Some((record, grant)) = &self.destination {
             return (record.current() && active(x, record.id, grant).ok()?).then_some(grant.pid);
         }
-        x.active_window()
+        read_active_window(x, None)
             .ok()
-            .flatten()
+            .and_then(|(active, _)| active)
             .and_then(|id| x.owner_pid(id).ok().flatten())
     }
     fn request_front(&mut self, _pid: u32) -> bool {
@@ -1502,7 +1597,7 @@ impl FrontingSession for OneWay {
             if !record.matches(grant) || !record.current() {
                 return Err("stale_reference");
             }
-            let old = x.active_window().map_err(|_| FOCUS)?;
+            let (old, _) = read_active_window(x, None).map_err(|_| FOCUS)?;
             if baseline.inputs != self.seat.sample()?.inputs {
                 return Err(PERSON);
             }

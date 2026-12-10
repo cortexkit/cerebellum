@@ -3,9 +3,12 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Checkpoint {
+    FrontPoll,
     FrontReadNone,
+    RestoreStart,
     SettleStart,
     SettleReadNone,
+    SettleReadTarget,
     WatchStart,
     RestoreSent,
 }

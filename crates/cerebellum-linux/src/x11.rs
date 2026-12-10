@@ -1102,6 +1102,18 @@ impl Connection {
 
     pub fn drain_input_with_deadline(&self) -> Result<Vec<InputReading>, InputDrainError> {
         check_deadline().map_err(|_| InputDrainError::SyncDeadline)?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let hook = self
+                .button_probe
+                .lock()
+                .unwrap()
+                .before_observer_sync
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.sync_sequence_raw().map_err(|error| {
             if read_reply_timed_out(&error) {
                 InputDrainError::SyncDeadline

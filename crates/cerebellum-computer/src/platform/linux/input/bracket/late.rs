@@ -1,6 +1,6 @@
 //! Window-bound cleanup of a target that the window manager may activate after the reply.
 
-use super::{Restore, Seat, WindowRecord, POLL, RESTORE_WAIT};
+use super::{Restore, Target, WindowRecord, POLL, RESTORE_WAIT};
 use crate::dispatch::RestoreOutcome;
 use crate::platform::linux::input::{ActiveChanges, EndpointFocus};
 use cerebellum_linux::x11;
@@ -40,20 +40,21 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn before_request(seat: &Seat, target: u32, previous: Option<u32>) -> Option<Self> {
+    pub(super) fn before_request(target: &Target<'_>, previous: Option<u32>) -> Option<Self> {
         let previous = previous?;
+        let seat = target.seat;
         seat.connection.watch_active_window().ok()?;
         let mut observer = seat.observer.try_lock().ok()?;
         // The window records keep these focus subscriptions until their last
         // owner drops. Subscribe before the front request is sent, so the
         // late watch also sees focus events from before the settle cutoff.
         seat.connection.watch_core_focus(previous).ok()?;
-        seat.connection.watch_core_focus(target).ok()?;
+        seat.connection.watch_core_focus(target.window.id).ok()?;
         seat.consume(&mut observer, None, None).ok()?;
-        if seat.connection.active_window().ok()? != Some(previous) {
+        if target.read_active().ok()? != Some(previous) {
             return None;
         }
-        let target = observer.watches.get(&target)?;
+        let target = observer.watches.get(&target.window.id)?;
         let previous = observer.watches.get(&previous)?;
         Some(Self {
             inputs: observer.inputs,
@@ -266,7 +267,7 @@ impl Restore {
                 std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
                 continue;
             };
-            let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
+            let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
             let observed = match history.changes_after(self, previous, restore_end.is_some(), false)
             {
                 Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
@@ -283,10 +284,10 @@ impl Restore {
                 let expected = active.ok_or(Stale)?;
                 let _grab_scope = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
                 let _grab = x.grab_server().map_err(|_| Coverage)?;
-                let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
+                let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
                 if active != Some(expected)
-                    || !previous.viewable_incarnation()
-                    || !self.target.viewable_incarnation()
+                    || previous.viewable_incarnation() != Ok(true)
+                    || self.target.viewable_incarnation() != Ok(true)
                 {
                     return Err(Stale);
                 }
@@ -302,7 +303,7 @@ impl Restore {
                     && self
                         .above
                         .as_ref()
-                        .is_some_and(|above| !above.viewable_incarnation())
+                        .is_some_and(|above| above.viewable_incarnation() != Ok(true))
                 {
                     return Err(Stale);
                 }
@@ -351,7 +352,7 @@ impl Restore {
         }
     }
 
-    pub(super) fn remedy(&self) -> String {
+    pub(super) fn remedy(&self, confirmed: bool) -> String {
         let _scope = x11::bracket_scope(Instant::now() + super::GRAB_LIMIT);
         let label = |window: &WindowRecord| {
             self.seat
@@ -368,7 +369,7 @@ impl Restore {
             || "the previous window".to_owned(),
             |label| format!("\"{label}\""),
         );
-        if self.late {
+        if self.late && !confirmed {
             format!(
                 "Watch for {target}: it may come forward late; switch back to {previous} if needed"
             )

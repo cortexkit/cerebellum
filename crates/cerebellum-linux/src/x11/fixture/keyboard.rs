@@ -78,6 +78,16 @@ pub fn before_next_keyboard_state_request(
         .is_none());
 }
 
+pub fn before_next_observer_sync(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_observer_sync
+        .replace(Box::new(action))
+        .is_none());
+}
+
 pub fn after_next_server_ungrab(connection: &Connection, action: impl FnOnce() + Send + 'static) {
     assert!(connection
         .button_probe

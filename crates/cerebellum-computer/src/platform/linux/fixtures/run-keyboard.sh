@@ -35,6 +35,8 @@ tests=(
     native_x11_late_front_rejects_a_core_only_focus_excursion
     native_x11_late_front_same_user_core_only_residual
     native_x11_late_front_rejects_a_second_none
+    native_x11_late_front_keeps_coverage_at_the_front_cutoff
+    native_x11_late_front_keeps_coverage_at_the_settle_cutoff
     native_x11_late_front_rejects_none_with_previous_unmapped
     native_x11_late_front_leaves_focus_alone_after_motion
     native_x11_late_front_leaves_focus_alone_after_button_input
@@ -48,7 +50,9 @@ tests=(
     native_x11_settle_rejects_a_second_none_before_target
     native_x11_settle_hands_a_clean_none_landing_to_the_watcher
     native_x11_confirmed_front_after_none_hands_restore_to_the_watcher
+    native_x11_keyboard_clear_before_grab_never_restores_synchronously
     native_x11_sync_restore_refuses_unmapped_previous_window
+    native_x11_sync_restore_discloses_unreadable_previous_window
     native_x11_late_restore_observes_input_in_the_post_send_drain
     native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation

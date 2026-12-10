@@ -798,16 +798,18 @@ impl PointerPress {
 
 impl WindowRecord {
     pub fn current(&self) -> bool {
+        self.current_incarnation() == Ok(true)
+    }
+
+    fn current_incarnation(&self) -> Result<bool, &'static str> {
         let _operation = x11::operation_scope();
-        let x = &self.seat.connection;
-        let binding = generation_of(x, self.id);
-        let Ok(mut observer) = self.seat.observer.lock() else {
-            return false;
-        };
-        binding.as_ref().ok() == self.binding.as_ref()
-            && self.binding.is_some()
-            && self.seat.consume(&mut observer, None, None).is_ok()
-            && self.observed(&observer).is_some()
+        let binding = generation_of(&self.seat.connection, self.id)?;
+        if self.binding.as_ref() != Some(&binding) {
+            return Ok(false);
+        }
+        let mut observer = self.seat.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.seat.consume(&mut observer, None, None)?;
+        Ok(self.observed(&observer).is_some())
     }
 
     fn observed<'a>(&self, observer: &'a Observer) -> Option<&'a WindowWatch> {
@@ -817,13 +819,13 @@ impl WindowRecord {
             .filter(|watch| watch.stamp == self.stamp)
     }
 
-    fn viewable_incarnation(&self) -> bool {
+    fn viewable_incarnation(&self) -> Result<bool, Error> {
         let x = &self.seat.connection;
-        x.window_viewable(self.id) == Ok(true)
-            && self
-                .binding
-                .as_ref()
-                .is_some_and(|binding| generation_of(x, self.id).as_ref() == Ok(binding))
+        if !x.window_viewable(self.id)? {
+            return Ok(false);
+        }
+        let binding = x.window_generation(self.id)?;
+        Ok(self.binding.as_ref() == Some(&binding))
     }
 
     pub fn matches(&self, grant: &ProcessGrant) -> bool {
@@ -919,12 +921,24 @@ pub fn ancestors(x: &Connection, window: u32) -> Result<Vec<u32>, &'static str> 
 
 pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool, &'static str> {
     let _operation = x11::operation_scope();
-    let active = desk_step!(
+    let active = read_active_window(x, None).map_err(|_| FOCUS)?.0;
+    active_from_read(x, window, grant, active)
+}
+
+// The first None must come from the X connection that receives the watcher's notifications.
+fn read_active_window(
+    x: &Connection,
+    none_sequence: Option<&std::sync::OnceLock<u64>>,
+) -> Result<(Option<u32>, u64), Error> {
+    let (active, sequence) = desk_step!(
         "X11 active target",
         "read active-window XID",
-        x.active_window().map_err(|_| FOCUS)
+        x.active_window_at()
     )?;
-    active_from_read(x, window, grant, active)
+    if let (None, Some(latch)) = (active, none_sequence) {
+        let _ = latch.set(sequence);
+    }
+    Ok((active, sequence))
 }
 
 fn active_from_read(

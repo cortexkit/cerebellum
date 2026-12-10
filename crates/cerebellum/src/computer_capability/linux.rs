@@ -2369,12 +2369,7 @@ impl LinuxDriver {
         drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);
-        let target = bracket::Target {
-            seat: &seat,
-            grant: &request.target,
-            window,
-            epoch,
-        };
+        let target = bracket::Target::new(&seat, &request.target, window, epoch);
         let typing = bracket::Typing {
             plan: &plan,
             interval: character_interval,
@@ -2577,12 +2572,7 @@ impl PlatformDriver for LinuxDriver {
         let _lane = seat.take(cancelled).map_err(input_preflight)?;
         self.source().verify(target).map_err(input_preflight)?;
         let (window, stack) = Self::bind_window(&seat, target).map_err(input_preflight)?;
-        let target = bracket::Target {
-            seat: &seat,
-            grant: target,
-            window,
-            epoch,
-        };
+        let target = bracket::Target::new(&seat, target, window, epoch);
         Ok(bracket::run(
             target,
             &stack,
@@ -2827,12 +2817,7 @@ impl PlatformDriver for LinuxDriver {
         if !window.matches(&grant) {
             return Err(fail(pointer::UNVERIFIABLE));
         }
-        let target = bracket::Target {
-            seat: &seat,
-            grant: &grant,
-            window,
-            epoch,
-        };
+        let target = bracket::Target::new(&seat, &grant, window, epoch);
         let gesture = pointer::Gesture::plan(
             &seat,
             &action,
