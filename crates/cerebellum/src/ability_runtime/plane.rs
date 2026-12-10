@@ -6,6 +6,64 @@ use crate::flat_tools::FlatDispatch;
 use crate::private_content::ReplyPlane;
 use std::cell::Cell;
 
+pub(crate) fn plane_consent_context(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    (channel, epoch): (u16, u32),
+    call_key: Option<String>,
+    expected_app: Option<ability_grants::invocation::AppCall<computer_grants::ExpectedApp>>,
+) -> computer_grants::ConsentContext {
+    let carrier: Option<Arc<dyn computer_grants::QuestionCarrier>> = Some(Arc::new(RouteCarrier {
+        desk: Arc::clone(&planes.consent),
+        facts: facts.clone(),
+        route: Arc::new(BoundRoute {
+            routes: Arc::clone(&planes.routes),
+            channel,
+            epoch,
+            conversation_key: facts.identity.conversation_key.clone(),
+        }),
+        guard: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
+        call_key,
+    }));
+    let mut context = computer_grants::ConsentContext::new(
+        computer_grants::GrantCaller {
+            holder: permission_scope::authorizing_holder(facts),
+            conversation_key: facts.identity.conversation_key.clone(),
+            scope: facts.scope.as_ref().map(scope_watch::ScopeKey::from_stamp),
+            agent_project_id: facts.identity.agent_project_id.clone(),
+            durable_identity_attested: facts.agent_project_id_attested
+                && facts.session_kind_attested
+                && facts.acts_as_agent
+                && !permission_scope::is_worker(facts),
+        },
+        carrier,
+        Arc::new(BoundRoute {
+            routes: Arc::clone(&planes.routes),
+            channel,
+            epoch,
+            conversation_key: facts.identity.conversation_key.clone(),
+        }),
+        planes.drain_signal.subscribe(),
+        call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
+    );
+    #[cfg(test)]
+    if let Ok(limit) = COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST.try_with(|limit| *limit) {
+        context.park_limit = limit;
+    }
+    context.unattended = facts.flow_id.is_some();
+    context.expected_app = expected_app;
+    context.agent_run = codemode::legacy_run(facts);
+    context.approvals = planes.approval_settings();
+    #[cfg(takeover_timed_approval_reviewed)]
+    {
+        context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
+    }
+    if context.unattended {
+        context.caller.conversation_key.clear();
+    }
+    context
+}
+
 tokio::task_local! {
     static COMMIT_REFUSAL: Cell<Option<CommitRefused>>;
 }
