@@ -497,6 +497,10 @@ impl Desk {
         self.wm.focus(id);
     }
 
+    pub fn focus_core_only(&self, id: u32) {
+        self.wm.focus_core(id);
+    }
+
     pub fn publish_active_only(&self, id: u32) {
         self.wm.set_active_property(Some(id));
     }
@@ -593,6 +597,22 @@ impl Desk {
     pub fn destroy_target(&self) {
         self.app
             .destroy_window(self.target)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn destroy_previous(&self) {
+        self.app
+            .destroy_window(self.previous)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    pub fn unmap_previous(&self) {
+        self.app
+            .unmap_window(self.previous)
             .unwrap()
             .check()
             .unwrap();
@@ -933,16 +953,16 @@ impl Wm {
     fn focus(&self, id: Option<u32>) {
         // The driver reads _NET_ACTIVE_WINDOW before checking X input focus.
         // Do not announce the new active client before it actually has focus.
+        self.focus_core(id.unwrap_or(self.root));
+        self.set_active_property(id);
+    }
+
+    fn focus_core(&self, id: u32) {
         self.x
-            .set_input_focus(
-                x::InputFocus::PARENT,
-                id.unwrap_or(self.root),
-                x11rb::CURRENT_TIME,
-            )
+            .set_input_focus(x::InputFocus::PARENT, id, x11rb::CURRENT_TIME)
             .unwrap()
             .check()
             .unwrap();
-        self.set_active_property(id);
     }
 
     fn publish_stack(&self) {

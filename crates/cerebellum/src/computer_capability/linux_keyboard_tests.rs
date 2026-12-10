@@ -272,15 +272,132 @@ async fn native_x11_keyboard_matrix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix_late_front_misses_restore() {
-    // Start with a new seat so no prior transition can refuse at preflight.
     let rig = KeyboardRig::start().await;
+    let stack = rig.desk.stack();
+    let (release, reply) = blocked_activation(&rig).await;
+    release.send(()).unwrap();
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.stack(), stack);
+    assert!(rig.desk.key_events().is_empty());
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("Editor window") && remedy.contains("may come forward late"),
+        "{reply}"
+    );
+    assert!(!remedy.contains("was left in front"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_restores_after_none_before_cutoff() {
+    let rig = KeyboardRig::start().await;
+    let release = blocked_activation_with_none(&rig).await;
+    release.send(()).unwrap();
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert!(rig.desk.key_events().is_empty());
+}
+
+async fn blocked_activation_with_none(rig: &KeyboardRig) -> std::sync::mpsc::Sender<()> {
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (release, wait) = std::sync::mpsc::channel();
+    let desk = rig.desk.clone();
+    rig.desk.on_next_target_front(move || {
+        desk.publish_active_only(0);
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(rig.desk.active(), None);
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    release
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_rejects_a_core_only_focus_excursion() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let desk = &rig.desk;
+    desk.focus_core_only(desk.third);
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.third));
+    desk.focus_core_only(desk.previous);
+    assert_eq!(desk.active(), Some(desk.previous));
+    release.send(()).unwrap();
+
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(desk.requests(), [desk.target]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_same_user_core_only_residual() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let desk = &rig.desk;
+    desk.focus_core_only(desk.third);
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.third));
+    assert_eq!(desk.active(), Some(desk.previous));
+    release.send(()).unwrap();
+
+    // Known limitation: a program running as the same user can move focus
+    // with XSetInputFocus through a window nobody subscribed to. The previous
+    // and target windows then see the same focus events as a direct switch,
+    // so the late watch cannot tell and still restores.
+    rig.late_cleanup("restored").await;
+    assert_eq!(desk.requests(), [desk.target, desk.previous]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_rejects_a_second_none() {
+    let rig = KeyboardRig::start().await;
+    let release = blocked_activation_with_none(&rig).await;
+    rig.desk.publish_active_only(0);
+    rig.late_cleanup("skipped_stale").await;
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_rejects_none_with_previous_unmapped() {
+    let rig = KeyboardRig::start().await;
+    let release = blocked_activation_with_none(&rig).await;
+    rig.desk.unmap_previous();
+    release_without_restore(&rig, release).await;
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+}
+
+async fn blocked_activation(rig: &KeyboardRig) -> (std::sync::mpsc::Sender<()>, Value) {
     rig.background_focus(KeyboardFocus::Entry).await;
     assert!(rig.desk.requests().is_empty());
-    rig.desk.delay(450);
+    let (release, wait) = std::sync::mpsc::channel();
+    rig.desk.on_next_target_front(move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
     let reply = rig.type_text("a").await;
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert!(rig.desk.key_events().is_empty());
+    (release, reply)
+}
+
+async fn release_without_restore(rig: &KeyboardRig, release: std::sync::mpsc::Sender<()>) {
+    release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while rig.desk.active() != Some(rig.desk.target) {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -290,6 +407,148 @@ async fn native_x11_keyboard_matrix_late_front_misses_restore() {
     .expect("the WM eventually honors the original front request");
     assert_eq!(rig.desk.requests(), [rig.desk.target]);
     assert!(rig.desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_leaves_focus_alone_after_person_input() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let key = rig.code(u32::from(b'b'));
+    rig.desk.physical_keyboard_tap(key);
+    rig.late_cleanup("skipped_person").await;
+    assert_eq!(rig.desk.key_events().len(), 2);
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_leaves_focus_alone_after_motion() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let (x, y) = rig.listener.pointer_position().unwrap();
+    rig.listener
+        .post_pointer_motion((if x > 0 { x - 1 } else { x + 1 }, y))
+        .unwrap();
+    rig.late_cleanup("skipped_person").await;
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_leaves_focus_alone_after_button_input() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    rig.listener.post_pointer_button(1, true).unwrap();
+    rig.listener.post_pointer_button(1, false).unwrap();
+    rig.late_cleanup("skipped_person").await;
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_leaves_focus_alone_after_a_third_window() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    rig.desk.focus(Some(rig.desk.third));
+    rig.desk.focus(Some(rig.desk.previous));
+    rig.late_cleanup("skipped_stale").await;
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_never_restores_a_destroyed_window() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    rig.desk.destroy_previous();
+    rig.late_cleanup("skipped_stale").await;
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_yields_to_a_new_request_for_previous_xid() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let desk = &rig.desk;
+    assert_eq!(
+        rig.listener.owner_pid(desk.target).unwrap(),
+        rig.listener.owner_pid(desk.previous).unwrap()
+    );
+    rig.listener
+        .request_active(desk.previous, Some(desk.previous))
+        .unwrap();
+    // The window manager has not yet read the newer request or changed focus.
+    assert_eq!(desk.requests(), [desk.target]);
+    rig.late_cleanup("skipped_stale").await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while desk.requests() != [desk.target, desk.previous]
+            || desk.active() != Some(desk.previous)
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_yields_to_a_new_request_for_target_xid() {
+    let rig = KeyboardRig::start().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let desk = &rig.desk;
+    rig.listener
+        .request_active(desk.target, Some(desk.previous))
+        .unwrap();
+    assert_eq!(desk.requests(), [desk.target]);
+    rig.late_cleanup("skipped_stale").await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while desk.requests() != [desk.target, desk.target] || desk.active() != Some(desk.target) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_checks_cancellation_inside_the_grab() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (release, _) = blocked_activation(&rig).await;
+    let cancellations = rig.wire.cancellations.clone();
+    cerebellum_linux::x11::fixture::button::after_next_server_grab(&seat.connection, move || {
+        cancellations.cancel_route(7, 1);
+    });
+    release_without_restore(&rig, release).await;
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_records_an_early_observer_disconnect() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let peer = rig.listener.reopen_proven().unwrap();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (release, wait) = std::sync::mpsc::channel();
+    rig.desk.on_next_target_front(move || {
+        cerebellum_linux::x11::fixture::keyboard::disconnect_observer(&seat.connection, &peer);
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    rig.late_cleanup("skipped_coverage").await;
+    release_without_restore(&rig, release).await;
 }
 
 struct KeyboardRig {
@@ -302,6 +561,37 @@ struct KeyboardRig {
 }
 
 impl KeyboardRig {
+    async fn late_cleanup(&self, status: &str) {
+        let audit = &self.wire.computer.as_ref().unwrap().audit;
+        let record = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let bytes = cerebellum_computer::audit::lock_audit(audit)
+                    .journal()
+                    .export_bytes();
+                for entry in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
+                    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
+                        entry.unwrap().to_string().as_bytes(),
+                    )
+                    .unwrap();
+                    let Some(material) = entry.get("completed_result") else {
+                        continue;
+                    };
+                    let material: Vec<u8> = serde_json::from_value(material.clone()).unwrap();
+                    let result: Value = serde_json::from_slice(&material).unwrap();
+                    if result["cleanup"] == "restore" {
+                        return result;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("late restore is recorded in the journal");
+        assert_eq!(record["restore"], status, "{record}");
+        assert_eq!(record["target_xid"], self.desk.target, "{record}");
+        assert_eq!(record["previous_xid"], self.desk.previous, "{record}");
+    }
+
     async fn start() -> Self {
         Self::start_with(None).await
     }

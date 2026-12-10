@@ -180,7 +180,16 @@ pub trait RestoreHost: Send {
         &mut self,
         _confirmed: bool,
         _permit: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::computer::dispatch::RestoreOutcome> {
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_late_x11(
+        &mut self,
+        _bound: Duration,
+        _stopped: &dyn Fn() -> bool,
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::LateRestore> {
         None
     }
 
@@ -370,6 +379,10 @@ struct RestoreCellInner {
     /// watched for, so the late watch starts with the previous application
     /// restored and only a further landing needs it.
     pending_restored: bool,
+    #[cfg(target_os = "linux")]
+    x11_remedy: Option<String>,
+    #[cfg(target_os = "linux")]
+    x11_late_pending: bool,
     /// Picture reads still running while the target may be in front. The
     /// fronting lock is kept until the last one returns, even when the
     /// decision completed first, so no other front starts under a capture.
@@ -405,6 +418,10 @@ impl RestoreCell {
                 front_confirmed: false,
                 pending_since: None,
                 pending_restored: false,
+                #[cfg(target_os = "linux")]
+                x11_remedy: None,
+                #[cfg(target_os = "linux")]
+                x11_late_pending: false,
                 reads_in_flight: 0,
                 release_wait: None,
             }),
@@ -636,9 +653,7 @@ impl RestoreCell {
         if let Some(outcome) = host.restore_x11(confirmed, &mut || {
             deadline.is_none_or(|end| fronting_now() < end)
         }) {
-            // The window-bound decision has already settled late activation.
-            // Never hand its host to the process-level late watcher.
-            return self.complete_x11(outcome);
+            return self.complete_x11(outcome, Some(host));
         }
         if !timed && deadline.is_some() {
             restore_preparation::record_held_release(native_overrun.is_some());
@@ -889,7 +904,7 @@ impl RestoreCell {
         if let Some(outcome) = host.restore_x11(false, &mut || false) {
             // A release settling after the reply never reopens the X11
             // restore write window.
-            return self.complete_x11(outcome);
+            return self.complete_x11(outcome, None);
         }
         let restored = {
             let mut adapter = RestoreDecisionHost {
@@ -920,9 +935,22 @@ impl RestoreCell {
     }
 
     #[cfg(target_os = "linux")]
-    fn complete_x11(&self, outcome: crate::computer::dispatch::RestoreOutcome) -> RestoreDecided {
+    fn complete_x11(
+        &self,
+        decision: cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision,
+        mut host: Option<Box<dyn RestoreHost>>,
+    ) -> RestoreDecided {
+        let mut inner = self.inner();
+        inner.x11_remedy = decision.remedy;
+        if decision.late && host.is_some() {
+            // The X11 host keeps its own request instant for the watch bound.
+            inner.pending_since = Some(0);
+            inner.x11_late_pending = true;
+            inner.host = host.take();
+        }
+        let outcome = decision.outcome;
         self.complete(
-            self.inner(),
+            inner,
             RestoreDecided {
                 restore: outcome.restore,
                 person_input_during_fronting: outcome.person_input_during_fronting,
@@ -1026,6 +1054,8 @@ impl RestoreCell {
             } else {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
+            #[cfg(target_os = "linux")]
+            let remedy = self.inner().x11_remedy.clone().unwrap_or(remedy);
             // A shortcut that already sent keys keeps saying which.
             let sent = object
                 .get("remedy")
