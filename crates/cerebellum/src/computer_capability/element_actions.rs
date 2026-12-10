@@ -1322,6 +1322,9 @@ pub(crate) fn write_blocking<R, T, S>(
     handle: &ElementHandle,
     request: &ParsedWriteText,
     readback_bound: Duration,
+    #[cfg(all(test, target_os = "linux"))] timing: Option<
+        &std::sync::Mutex<super::linux::WriteTimingForTest>,
+    >,
 ) -> Value
 where
     R: Redactor,
@@ -1435,7 +1438,8 @@ where
         return reply;
     }
     journal.effects.sample(source, grant);
-    let deadline = Instant::now() + readback_bound;
+    let settle_started = Instant::now();
+    let deadline = settle_started + readback_bound;
     let confirmed = written.is_ok()
         && loop {
             journal.effects.sample(source, grant);
@@ -1448,6 +1452,10 @@ where
             }
             std::thread::sleep(SETTLE_POLL.min(deadline - now));
         };
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(timing) = timing {
+        timing.lock().unwrap().settle = written.is_ok().then(|| settle_started.elapsed());
+    }
     #[cfg(windows)]
     if matches!(written, Err(ElementActionError::Gone)) {
         let reply = windows_background::apply(background_change, journal, stale_element_reply());
@@ -2621,6 +2629,11 @@ where
         let audit = AuditToken::new(self.audit.clone(), gate.clone());
         // The write's own row records any front this call made.
         super::fronting::action_row_started();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = self
+            .linux_session
+            .as_ref()
+            .and_then(|session| session.write_timing_for_test.clone());
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
         let mut reply = tokio::task::spawn_blocking(move || {
@@ -2649,6 +2662,8 @@ where
                     &handle,
                     &parsed,
                     settle,
+                    #[cfg(all(test, target_os = "linux"))]
+                    timing.as_deref(),
                 )
             });
             let mut reply = if gate.refused_for_end() {

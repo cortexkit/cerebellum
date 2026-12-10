@@ -65,6 +65,9 @@ pub trait Session: Send + Sync {
         generation: &str,
         subject: &str,
     ) -> Result<VerifiedApp, identity::Refusal>;
+
+    #[cfg(feature = "test-support")]
+    fn record_write_setter_ack_for_test(&self, _elapsed: Duration) {}
 }
 
 #[derive(Clone)]
