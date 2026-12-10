@@ -1,0 +1,490 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
+
+use cerebellum_ability::{page::ScopeChoice, scope::MAX_BOUND_IDS, Token};
+use serde_json::{json, Value};
+
+use super::{AbilityVersion, FiledTurnOn, Offer};
+use crate::ability_grants::{
+    card_picks::{OfferedPicks, PickError, PickRequest, Target},
+    AbilityGrants, CommittedChange, GrantRow, NamedResolution, Picks, StoreError,
+};
+use crate::cingulate_client::{
+    desk::{
+        AbilityAnswers, ApplyFailed, ConsentDesk, DeskSession, DrainReport, Ending, InCall, LetGo,
+        RaisedCard,
+    },
+    live_call::{LiveCall, SessionKey},
+    route::BoxFuture,
+    wire::{CardState, Record},
+};
+use crate::consent_drain::ConsentDrain;
+use crate::{terminal_arbiter::TerminalArbiter, AcceptedBindFacts, Planes};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Settlement {
+    Saved,
+    Declined,
+    NoPicks,
+    NotOffered,
+    TooManyPicks,
+    AbilityChanged,
+    StoreUnavailable,
+}
+
+impl Settlement {
+    pub fn reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Saved | Self::Declined => return None,
+            Self::NoPicks => "no_picks",
+            Self::NotOffered => "not_offered",
+            Self::TooManyPicks => "too_many_picks",
+            Self::AbilityChanged => "ability_changed",
+            Self::StoreUnavailable => "store_unavailable",
+        })
+    }
+}
+
+/// A checked selection in the card or settings-page option-id namespace.
+/// Reject repeated ids rather than counting them as additional authority.
+pub fn map_picks(
+    offer: &OfferedPicks,
+    selections: &BTreeMap<String, Vec<String>>,
+) -> Result<Picks, Settlement> {
+    let mut picks = Picks {
+        apps: Vec::new(),
+        sites: Vec::new(),
+        stores: BTreeMap::new(),
+    };
+    let mut any = false;
+    for (key, ids) in selections {
+        let section = offer
+            .card_picks
+            .sections
+            .iter()
+            .find(|section| section.key == key)
+            .ok_or(Settlement::NotOffered)?;
+        if !(section.min..=section.max).contains(&ids.len()) {
+            return Err(Settlement::NotOffered);
+        }
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(Settlement::NotOffered);
+            }
+            any = true;
+            match offer.target(key, id).ok_or(Settlement::NotOffered)? {
+                Target::App(title) => picks.apps.push(title.clone()),
+                Target::Site(origin) => picks.sites.push(origin.clone()),
+                Target::Store { token, id } => {
+                    let ids = picks.stores.entry(token.as_str().into()).or_default();
+                    ids.push(id.clone());
+                    if ids.len() > MAX_BOUND_IDS {
+                        return Err(Settlement::TooManyPicks);
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        return Err(Settlement::NoPicks);
+    }
+    Ok(picks)
+}
+
+fn answer_picks(offer: &OfferedPicks, record: &Record) -> Result<Picks, Settlement> {
+    if record.raw["presence"] != "verified" || record.raw["picks_digest"] != offer.picks_digest {
+        return Err(Settlement::NotOffered);
+    }
+    let selections: BTreeMap<String, Vec<String>> = serde_json::from_value(
+        record
+            .raw
+            .get("selections")
+            .ok_or(Settlement::NoPicks)?
+            .clone(),
+    )
+    .map_err(|_| Settlement::NotOffered)?;
+    if selections.is_empty() {
+        return Err(Settlement::NoPicks);
+    }
+    if selections.len() != offer.card_picks.sections.len() {
+        return Err(Settlement::NotOffered);
+    }
+    map_picks(offer, &selections)
+}
+
+pub trait FreshChoices: Sync {
+    fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>>;
+}
+
+/// Use the same complete source listing as the card, but do not run setup
+/// again while applying an answer.
+pub struct CallChoices<'a> {
+    pub planes: &'a Planes,
+    pub facts: &'a AcceptedBindFacts,
+    pub gate: Arc<TerminalArbiter>,
+}
+
+impl FreshChoices for CallChoices<'_> {
+    fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
+        Box::pin(self.planes.management.abilities.offer_choices(
+            &self.planes.browser,
+            self.facts,
+            self.gate.clone(),
+            token,
+            PickRequest::Grant,
+        ))
+    }
+}
+
+/// The caller supplies the live package resolver and the grant-change publisher.
+/// The resolver runs under the store lock and must not re-enter the store.
+pub struct TurnOnSettlement<'a> {
+    pub grants: &'a AbilityGrants,
+    pub resolve: &'a (dyn Fn(&str) -> Option<AbilityVersion> + Sync),
+    pub choices: &'a dyn FreshChoices,
+    pub publish: &'a (dyn Fn(CommittedChange) + Sync),
+}
+
+#[derive(Debug)]
+pub enum CallAnswer {
+    Covered {
+        row: Box<GrantRow>,
+        stamp: crate::ability_grants::Stamp,
+    },
+    Denied(Option<Settlement>),
+    Store(StoreError),
+    Desk(InCall),
+}
+
+impl CallAnswer {
+    pub fn denial_reply(&self) -> Option<Value> {
+        let Self::Denied(reason) = self else {
+            return None;
+        };
+        let mut reply = json!({"outcome": "consent_denied", "grant": "ability"});
+        if let Some(reason) = reason.and_then(Settlement::reason) {
+            reply["detail"] = json!({"reason": reason});
+        }
+        Some(reply)
+    }
+}
+
+enum Prepare {
+    Validate(Arc<OfferedPicks>),
+    Finished(Settlement),
+}
+
+#[derive(Debug)]
+enum SettleError {
+    Store(StoreError),
+    Stopped,
+}
+
+impl From<StoreError> for SettleError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl TurnOnSettlement<'_> {
+    /// Drain from the raising session before an attended call looks up its
+    /// grant. Other calls use the ordinary drain without an ability adapter.
+    pub async fn drain_before_lookup(
+        &self,
+        drain: &ConsentDrain,
+        desk: &ConsentDesk,
+        live: &LiveCall,
+        calls: Option<&crate::journal::call_records::CallRecords>,
+    ) -> Result<DrainReport, Ending> {
+        drain.run_with_ability(desk, live, calls, Some(self)).await
+    }
+
+    /// Wait for the checked answer without scheduling any late execution of
+    /// the operation. Only the original held call can continue under a row.
+    pub async fn await_filed(
+        &self,
+        session: &mut DeskSession<'_>,
+        filing: &FiledTurnOn,
+        park: Duration,
+        cancelled: impl Future<Output = LetGo>,
+    ) -> CallAnswer {
+        let id = filing.ask_id();
+        let (ending, record) = session.park_recording(id, park, cancelled).await;
+        if record
+            .as_ref()
+            .is_some_and(|record| record.elicitation_id != id)
+        {
+            return CallAnswer::Desk(InCall::Settled(Ending::DeliveryFailed));
+        }
+        match ending {
+            InCall::Settled(Ending::Granted { .. }) => {
+                let Some(record) = record else {
+                    return CallAnswer::Desk(InCall::Settled(Ending::DeliveryFailed));
+                };
+                let result = match self.settle(session, id, Some(record)).await {
+                    Ok(result) => result,
+                    Err(SettleError::Store(error)) => return CallAnswer::Store(error),
+                    Err(SettleError::Stopped) => return CallAnswer::Desk(InCall::Cancelled),
+                };
+                session
+                    .record_ability_answer(id, Some(result == Settlement::Saved))
+                    .await;
+                self.lookup_after_allow(session, filing, result)
+            }
+            InCall::Settled(Ending::Declined { .. }) => {
+                if let Err(error) = self.settled_without_allow(id, session.session_key()) {
+                    return CallAnswer::Store(error);
+                }
+                session.record_ability_answer(id, None).await;
+                CallAnswer::Denied(None)
+            }
+            other => CallAnswer::Desk(other),
+        }
+    }
+
+    fn lookup_after_allow(
+        &self,
+        session: &DeskSession<'_>,
+        filing: &FiledTurnOn,
+        result: Settlement,
+    ) -> CallAnswer {
+        if !session.is_held() {
+            return CallAnswer::Desk(InCall::Cancelled);
+        }
+        let Some(agent) = session.agent_id() else {
+            return CallAnswer::Desk(InCall::Settled(Ending::NoCard(
+                crate::cingulate_client::desk::NoCard::NoAgentSession,
+            )));
+        };
+        let name = &filing.version.ability;
+        match self.grants.resolve_named(
+            agent,
+            name,
+            || Ok::<_, ()>((self.resolve)(name)),
+            |_| BTreeSet::new(),
+            self.publish,
+        ) {
+            Ok(NamedResolution::Resolved { ability, grant }) => {
+                if let Some(row) = grant
+                    .row
+                    .filter(|row| row.covers(&ability.reach, ability.acts))
+                {
+                    return CallAnswer::Covered {
+                        row: Box::new(row),
+                        stamp: grant.stamp,
+                    };
+                }
+            }
+            Err(error) => return CallAnswer::Store(error),
+            _ => {}
+        }
+        CallAnswer::Denied(Some(if result == Settlement::Saved {
+            Settlement::AbilityChanged
+        } else {
+            result
+        }))
+    }
+
+    fn prepare(&self, id: &str, session: &SessionKey) -> Result<Prepare, StoreError> {
+        let mut state = self.grants.lock()?;
+        state.offers.prune();
+        let Some(offer) = state
+            .offers
+            .0
+            .get(id)
+            .filter(|offer| &offer.filing.session == session)
+        else {
+            return Ok(Prepare::Finished(Settlement::AbilityChanged));
+        };
+        if let Some(result) = offer.settled {
+            return Ok(Prepare::Finished(result));
+        }
+        if self.stale(&state, offer) {
+            state
+                .offers
+                .0
+                .get_mut(id)
+                .expect("looked up under lock")
+                .finish(Settlement::AbilityChanged);
+            return Ok(Prepare::Finished(Settlement::AbilityChanged));
+        }
+        Ok(Prepare::Validate(offer.filing.offered.clone()))
+    }
+
+    fn stale(&self, state: &crate::ability_grants::ProcessState, offer: &Offer) -> bool {
+        let filing = &offer.filing;
+        filing.machine != self.grants.machine_uuid || state.stamp(&filing.pair) != filing.stamp
+    }
+
+    fn settled_without_allow(&self, id: &str, session: &SessionKey) -> Result<(), StoreError> {
+        let mut state = self.grants.lock()?;
+        state.offers.prune();
+        if let Some(offer) = state
+            .offers
+            .0
+            .get_mut(id)
+            .filter(|offer| &offer.filing.session == session && offer.settled.is_none())
+        {
+            offer.finish(Settlement::Declined);
+        }
+        Ok(())
+    }
+
+    async fn settle(
+        &self,
+        session: &mut DeskSession<'_>,
+        id: &str,
+        record: Option<Record>,
+    ) -> Result<Settlement, SettleError> {
+        if !session.is_held() {
+            return Err(SettleError::Stopped);
+        }
+        let mapping = match self.prepare(id, session.session_key())? {
+            Prepare::Finished(result) => return Ok(result),
+            Prepare::Validate(mapping) => mapping,
+        };
+        let record = match record {
+            Some(record) => record,
+            // The desk's answers feed identifies the settled card. Read its
+            // picks through the raising session's route only if still needed.
+            None => session.get(id).await.map_err(|_| SettleError::Stopped)?,
+        };
+        if record.elicitation_id != id
+            || record.state != CardState::Answered
+            || record.answered_choice_id.as_deref() != Some("allow")
+        {
+            return Err(SettleError::Stopped);
+        }
+        let picks = match answer_picks(&mapping, &record) {
+            Ok(picks) => self.fresh_picks(picks).await?,
+            Err(reason) => Err(reason),
+        };
+        let (result, change) = self.commit(session, id, &mapping, picks)?;
+        if let Some(change) = change {
+            (self.publish)(change);
+        }
+        Ok(result)
+    }
+
+    async fn fresh_picks(&self, picks: Picks) -> Result<Result<Picks, Settlement>, SettleError> {
+        for (name, ids) in &picks.stores {
+            let token = Token::parse(name).expect("mapped from a token");
+            let choices = match self.choices.list(token).await {
+                Ok(choices) => choices,
+                Err(PickError::Stopped) => return Err(SettleError::Stopped),
+                Err(_) => return Ok(Err(Settlement::StoreUnavailable)),
+            };
+            let listed: BTreeSet<_> = choices.iter().map(|choice| &choice.id).collect();
+            if !ids.iter().all(|id| listed.contains(id)) {
+                return Ok(Err(Settlement::NotOffered));
+            }
+        }
+        Ok(Ok(picks))
+    }
+
+    fn commit(
+        &self,
+        session: &DeskSession<'_>,
+        id: &str,
+        mapping: &Arc<OfferedPicks>,
+        picks: Result<Picks, Settlement>,
+    ) -> Result<(Settlement, Option<CommittedChange>), SettleError> {
+        let mut state = self.grants.lock()?;
+        state.offers.prune();
+        if !session.is_held() {
+            return Err(SettleError::Stopped);
+        }
+        let Some(offer) = state.offers.0.get(id).filter(|offer| {
+            &offer.filing.session == session.session_key()
+                && Arc::ptr_eq(&offer.filing.offered, mapping)
+        }) else {
+            return Ok((Settlement::AbilityChanged, None));
+        };
+        if let Some(result) = offer.settled {
+            return Ok((result, None));
+        }
+        let filing = &offer.filing;
+        let (result, change) = if self.stale(&state, offer) {
+            (Settlement::AbilityChanged, None)
+        } else if let Err(reason) = picks {
+            (reason, None)
+        } else {
+            let version = &filing.version;
+            let current = (self.resolve)(&filing.pair.ability).is_some_and(|current| {
+                current.ability == version.ability
+                    && current.reach_digest == version.reach_digest
+                    && current.acts == version.acts
+            });
+            if !current {
+                (Settlement::AbilityChanged, None)
+            } else {
+                let stamp = filing.stamp;
+                let row = GrantRow {
+                    agent_id: filing.pair.agent_id.clone(),
+                    ability: filing.pair.ability.clone(),
+                    reach: version.reach.clone(),
+                    reach_digest: version.reach_digest.clone(),
+                    acts_allowed: version.acts,
+                    picks: picks.expect("validated picks"),
+                    granted_at_ms: crate::wall_clock_ms(),
+                    machine_uuid: None,
+                };
+                let change = self
+                    .grants
+                    .compare_and_write_locked(&mut state, row, stamp)?;
+                (
+                    if change.is_some() {
+                        Settlement::Saved
+                    } else {
+                        Settlement::AbilityChanged
+                    },
+                    change,
+                )
+            }
+        };
+        state
+            .offers
+            .0
+            .get_mut(id)
+            .expect("looked up under lock")
+            .finish(result);
+        Ok((result, change))
+    }
+}
+
+impl AbilityAnswers for TurnOnSettlement<'_> {
+    fn allow<'a>(
+        &'a self,
+        session: &'a mut DeskSession<'_>,
+        card: &'a RaisedCard,
+    ) -> BoxFuture<'a, Result<bool, ApplyFailed>> {
+        Box::pin(async move {
+            let result = self.settle(session, &card.elicitation_id, None).await;
+            result
+                .map(|result| result == Settlement::Saved)
+                .map_err(|error| {
+                    let reason = match error {
+                        SettleError::Store(error) => error.code(),
+                        SettleError::Stopped => "no live checked answer could be read",
+                    };
+                    ApplyFailed(reason.into())
+                })
+        })
+    }
+
+    fn non_allow(&self, card: &RaisedCard) -> Result<(), ApplyFailed> {
+        self.settled_without_allow(&card.elicitation_id, &card.session)
+            .map_err(|error| ApplyFailed(error.code().into()))
+    }
+
+    fn acknowledged(&self, id: &str) {
+        if let Ok(mut state) = self.grants.lock() {
+            state.offers.0.remove(id);
+        }
+    }
+}

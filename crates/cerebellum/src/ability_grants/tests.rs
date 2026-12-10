@@ -9,6 +9,7 @@ use super::*;
 
 mod coverage;
 mod removal;
+mod turn_on;
 
 const AGENT: &str = "head";
 const ABILITY: &str = "@cortexkit/ability-calendar";

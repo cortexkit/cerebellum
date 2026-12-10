@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use super::answer_time::{applying, AnswerTime};
 use super::card::{CardKind, CardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
-use super::route::{CallError, CingulateOpener, CingulateRoute};
+use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
 
 /// How a card ended, from the point of view of the code that raised it.
@@ -101,6 +101,8 @@ pub enum NoCard {
     DeviceCheckUnsupported,
     /// The approval service cannot show a checked ability picks card.
     AbilityCardUnsupported,
+    /// The returned ability card belongs to another filing.
+    AbilityCardBusy,
 }
 
 impl NoCard {
@@ -125,6 +127,7 @@ impl NoCard {
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("consent_unavailable"),
             Self::AbilityCardUnsupported => Some("ability_card_unsupported"),
+            Self::AbilityCardBusy => Some("ability_card_busy"),
             Self::SecretUseRefused(SecretUseRefusal::MissingCapability) => {
                 Some("secret_use_approval_unsupported")
             }
@@ -156,6 +159,7 @@ impl NoCard {
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
             Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices and device checks on consent cards."),
+            Self::AbilityCardBusy => Some(crate::ability_grants::card_text::BUSY_REMEDY),
             Self::SecretUseRefused(_) => Some("Cingulate must advertise secret-use-approval/v1 and admit the dedicated vault approval; update Cingulate or report the refusal"),
         }
     }
@@ -397,6 +401,20 @@ pub struct ExecutionReport {
     pub reason: Option<ExecutionReason>,
 }
 
+fn ability_report(saved: bool) -> ExecutionReport {
+    if saved {
+        ExecutionReport {
+            execution: Execution::Executed,
+            reason: None,
+        }
+    } else {
+        ExecutionReport {
+            execution: Execution::ApprovedNotExecuted,
+            reason: Some(ExecutionReason::RefusedAtDispatch),
+        }
+    }
+}
+
 /// Cingulate owns cards by cerebellum's principal and fixed "consent" session,
 /// not by the agent scope that authorized opening the route. Any live agent
 /// call can deliver an old scope's report; only the raising agent can use its answer.
@@ -605,6 +623,20 @@ impl RegistryStore for FileRegistryStore {
 /// read and applied again on a later call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyFailed(pub String);
+
+/// Only an attended ability call supplies this adapter. Unlike other card
+/// effects, ability settlement may need to await a fresh source listing.
+pub(crate) trait AbilityAnswers: Sync {
+    fn allow<'a>(
+        &'a self,
+        session: &'a mut DeskSession<'_>,
+        card: &'a RaisedCard,
+    ) -> BoxFuture<'a, Result<bool, ApplyFailed>>;
+
+    fn non_allow(&self, card: &RaisedCard) -> Result<(), ApplyFailed>;
+
+    fn acknowledged(&self, id: &str);
+}
 
 /// What applying one settlement from the answers feed did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,9 +889,15 @@ impl ConsentDesk {
     /// the drain already applied: its acknowledgement failed, so the next call
     /// reads the feed again even with nothing left to apply.
     pub fn owes_ack(&self, live: &LiveCall) -> bool {
-        lock(&self.registry)
-            .values()
-            .any(|card| card.lifecycle.ack_owed && may_apply_from(card, live))
+        self.owes_ack_for(live, true)
+    }
+
+    pub(crate) fn owes_ack_for(&self, live: &LiveCall, ability: bool) -> bool {
+        lock(&self.registry).values().any(|card| {
+            card.lifecycle.ack_owed
+                && may_apply_from(card, live)
+                && (ability || card.kind != CardKind::AbilityTurnOn)
+        })
     }
 
     pub fn unapplied_for(&self, live: &LiveCall) -> Vec<RaisedCard> {
@@ -948,9 +986,20 @@ impl ConsentDesk {
     /// means the registry could not be stored, so the mark may not survive a
     /// restart and nothing that depends on it may be acknowledged.
     pub fn mark_applied(&self, elicitation_id: &str) -> Result<bool, String> {
+        self.mark_applied_with_report(elicitation_id, None)
+    }
+
+    fn mark_applied_with_report(
+        &self,
+        elicitation_id: &str,
+        report: Option<ExecutionReport>,
+    ) -> Result<bool, String> {
         let flipped = match lock(&self.registry).get_mut(elicitation_id) {
             Some(card) if !card.applied => {
                 card.applied = true;
+                if card.lifecycle.final_report.is_none() {
+                    card.lifecycle.final_report = report;
+                }
                 if card.lifecycle.answered
                     && card
                         .lifecycle
@@ -1174,6 +1223,30 @@ fn check_ability_turn_on(features: super::features::CingulateFeatures) -> Result
 }
 
 impl DeskSession<'_> {
+    pub(crate) fn session_key(&self) -> &SessionKey {
+        self.live.session()
+    }
+
+    pub(crate) fn settlement_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.desk.settlement_lock(self.live.session())
+    }
+
+    pub(crate) fn agent_id(&self) -> Option<&str> {
+        self.live.agent_id()
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.live.is_held()
+    }
+
+    pub(crate) fn known_ids_for(&self, subject: &str) -> BTreeSet<String> {
+        lock(&self.desk.registry)
+            .values()
+            .filter(|card| card.subject == subject)
+            .map(|card| card.elicitation_id.clone())
+            .collect()
+    }
+
     /// Run before reading stores for an attended call that has no grant
     /// covering the ability's current reach and authority.
     pub(crate) fn check_ability_turn_on(&self) -> Result<(), NoCard> {
@@ -1261,25 +1334,45 @@ impl DeskSession<'_> {
             .and_then(Value::as_str)
             .ok_or(Ending::DeliveryFailed)?
             .to_string();
-        lock(&self.desk.registry).insert(
-            elicitation_id.clone(),
-            RaisedCard {
-                elicitation_id: elicitation_id.clone(),
-                session: self.live.session().clone(),
-                kind: card.kind,
-                subject: subject.to_string(),
-                grant_ids: card.grant_ids,
-                decline_id: card.decline_id,
-                next_steps: card.next_steps,
-                applied: false,
-                lifecycle: CardLifecycle {
-                    agent_id: self.live.agent_id().map(str::to_string),
-                    deferred_use: card.kind.single_use() || card.kind == CardKind::UserBrowserSite,
-                    raised_at_ms: Some((self.desk.clock)()),
-                    ..Default::default()
-                },
-            },
-        );
+        {
+            use std::collections::hash_map::Entry;
+
+            let mut registry = lock(&self.desk.registry);
+            match registry.entry(elicitation_id.clone()) {
+                Entry::Occupied(entry) => {
+                    let existing = entry.get();
+                    if !may_apply_from(existing, self.live)
+                        || existing.kind != card.kind
+                        || existing.subject != subject
+                    {
+                        return Err(if card.kind == CardKind::AbilityTurnOn {
+                            Ending::NoCard(NoCard::AbilityCardBusy)
+                        } else {
+                            Ending::DeliveryFailed
+                        });
+                    }
+                    // A join must not reset the original card's lifecycle.
+                    return Ok(elicitation_id);
+                }
+                Entry::Vacant(entry) => entry.insert(RaisedCard {
+                    elicitation_id: elicitation_id.clone(),
+                    session: self.live.session().clone(),
+                    kind: card.kind,
+                    subject: subject.to_string(),
+                    grant_ids: card.grant_ids,
+                    decline_id: card.decline_id,
+                    next_steps: card.next_steps,
+                    applied: false,
+                    lifecycle: CardLifecycle {
+                        agent_id: self.live.agent_id().map(str::to_string),
+                        deferred_use: card.kind.single_use()
+                            || card.kind == CardKind::UserBrowserSite,
+                        raised_at_ms: Some((self.desk.clock)()),
+                        ..Default::default()
+                    },
+                }),
+            };
+        }
         // The save result is deliberately ignored: if it fails, the card is
         // missing from the stored registry and an answer arriving after a
         // restart would be ignored, but the card is raised either way, so an
@@ -1355,58 +1448,67 @@ impl DeskSession<'_> {
         park: Duration,
         cancelled: impl Future<Output = LetGo>,
     ) -> InCall {
+        self.park_recording(elicitation_id, park, cancelled).await.0
+    }
+
+    pub(crate) async fn park_recording(
+        &mut self,
+        elicitation_id: &str,
+        park: Duration,
+        cancelled: impl Future<Output = LetGo>,
+    ) -> (InCall, Option<Record>) {
         let Some(card) = self.desk.raised(elicitation_id) else {
             // Never wait on, and never act on, a card this desk did not raise.
             // Being asked to is a defect on this side.
-            return InCall::Settled(Ending::DeliveryFailed);
+            return (InCall::Settled(Ending::DeliveryFailed), None);
         };
+        if card.kind == CardKind::AbilityTurnOn && !may_apply_from(&card, self.live) {
+            return (
+                InCall::Settled(Ending::NoCard(NoCard::AbilityCardBusy)),
+                None,
+            );
+        }
         if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
             terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
         }
         let read = match self.wait_on(elicitation_id, park, cancelled).await {
             Woke::Read(read) => read,
-            Woke::GiveUp => {
-                return match self.detach_or_withdraw(elicitation_id).await {
-                    Ok(Detach::Detached(_)) => InCall::Pending {
-                        ask_id: elicitation_id.to_string(),
-                    },
-                    Ok(Detach::AlreadySettled(record)) => InCall::Settled(
-                        Ending::of_record(&record, &card).unwrap_or(Ending::NoAnswer),
-                    ),
-                    Ok(Detach::NotDetached) => InCall::Settled(Ending::DeliveryFailed),
-                    Err(ending) => InCall::Settled(ending),
-                }
-            }
+            Woke::GiveUp => return self.park_detach(&card).await,
             Woke::Cancelled(LetGo::Detach) => {
                 let _ = self.detach_or_withdraw(elicitation_id).await;
-                return InCall::Cancelled;
+                return (InCall::Cancelled, None);
             }
             Woke::Cancelled(LetGo::Withdraw) => {
                 let _ = self.withdraw(elicitation_id).await;
-                return InCall::Cancelled;
+                return (InCall::Cancelled, None);
             }
             Woke::RouteClosed => {
                 let _ = self.withdraw(elicitation_id).await;
-                return InCall::RouteClosed;
+                return (InCall::RouteClosed, None);
             }
         };
         let record = match read {
             Ok(record) => record,
-            Err(error) => return InCall::Settled(Ending::of_refusal(&error)),
+            Err(error) => return (InCall::Settled(Ending::of_refusal(&error)), None),
         };
         if let Some(ending) = Ending::of_record(&record, &card) {
-            return InCall::Settled(ending);
+            return (InCall::Settled(ending), Some(record));
         }
-        match self.detach_or_withdraw(elicitation_id).await {
-            Ok(Detach::Detached(_)) => InCall::Pending {
-                ask_id: elicitation_id.to_string(),
-            },
+        self.park_detach(&card).await
+    }
+
+    async fn park_detach(&mut self, card: &RaisedCard) -> (InCall, Option<Record>) {
+        let id = &card.elicitation_id;
+        let state = match self.detach_or_withdraw(id).await {
+            Ok(Detach::Detached(_)) => InCall::Pending { ask_id: id.clone() },
             Ok(Detach::AlreadySettled(record)) => {
-                InCall::Settled(Ending::of_record(&record, &card).unwrap_or(Ending::NoAnswer))
+                let ending = Ending::of_record(&record, card).unwrap_or(Ending::NoAnswer);
+                return (InCall::Settled(ending), Some(record));
             }
             Ok(Detach::NotDetached) => InCall::Settled(Ending::DeliveryFailed),
             Err(ending) => InCall::Settled(ending),
-        }
+        };
+        (state, None)
     }
 
     /// User-browser calls use the same bounded wait and detach handoff as all
@@ -1531,15 +1633,34 @@ impl DeskSession<'_> {
         Ok(())
     }
 
+    pub(crate) async fn record_ability_answer(&mut self, id: &str, saved: Option<bool>) {
+        if let Some(card) = lock(&self.desk.registry).get_mut(id) {
+            card.lifecycle.ack_owed = !card.lifecycle.acked;
+        }
+        if self
+            .desk
+            .mark_applied_with_report(id, saved.map(ability_report))
+            .is_ok()
+        {
+            self.retry_reports_for(Some(id)).await;
+        }
+    }
+
     /// The outbox is driven by live route opens, not by a background timer.
     /// Read back an uncertain send before retrying: a lost response may have
     /// committed, and a completed execution report must never be overwritten.
     async fn retry_reports(&mut self) {
+        self.retry_reports_for(None).await;
+    }
+
+    async fn retry_reports_for(&mut self, id: Option<&str>) {
         let _reporting = self.desk.reporting.lock().await;
         let cards: Vec<_> = lock(&self.desk.registry)
             .values()
             .filter(|card| {
-                may_report_from(card, self.live)
+                id.is_none_or(|id| id == card.elicitation_id)
+                    && (card.kind != CardKind::AbilityTurnOn || card.applied)
+                    && may_report_from(card, self.live)
                     && card.lifecycle.final_report.is_some()
                     && !card.lifecycle.reported
                     && !card.lifecycle.report_undeliverable
@@ -1688,6 +1809,15 @@ impl DeskSession<'_> {
         apply: &mut (dyn FnMut(&RaisedCard, &Record, &Ending) -> Result<Apply, ApplyFailed> + Send),
         stored: &mut (dyn FnMut(&RaisedCard, &Ending) -> Result<(), ApplyFailed> + Send),
     ) -> Result<DrainReport, Ending> {
+        self.drain_answers_with_ability(apply, stored, None).await
+    }
+
+    pub(crate) async fn drain_answers_with_ability(
+        &mut self,
+        apply: &mut (dyn FnMut(&RaisedCard, &Record, &Ending) -> Result<Apply, ApplyFailed> + Send),
+        stored: &mut (dyn FnMut(&RaisedCard, &Ending) -> Result<(), ApplyFailed> + Send),
+        ability: Option<&dyn AbilityAnswers>,
+    ) -> Result<DrainReport, Ending> {
         let mut report = DrainReport::default();
         let mut seen = Vec::new();
         let mut since = 0;
@@ -1713,6 +1843,13 @@ impl DeskSession<'_> {
                     report.ignored.push(record.elicitation_id.clone());
                     continue;
                 };
+                let turn_on = card.kind == CardKind::AbilityTurnOn;
+                if turn_on && ability.is_none() {
+                    // This call cannot settle ability cards, and must not
+                    // consume their answers while draining other kinds.
+                    can_ack &= card.lifecycle.acked;
+                    continue;
+                }
                 seen.push(card.elicitation_id.clone());
                 if record.state == CardState::Expired
                     && record.raw.get("settled_at").is_some()
@@ -1732,7 +1869,7 @@ impl DeskSession<'_> {
                     }
                 }
                 if card.applied {
-                    if let Some(ending) = Ending::of_record(record, &card) {
+                    if let Some(ending) = Ending::of_record(record, &card).filter(|_| !turn_on) {
                         if stored(&card, &ending).is_err() {
                             return Ok(report);
                         }
@@ -1751,8 +1888,27 @@ impl DeskSession<'_> {
                         .raised_at_ms
                         .map_or(AnswerTime::Unknown, AnswerTime::RaisedNoEarlierThan),
                 };
-                let applied = match applying(answered, || apply(&card, record, &ending)) {
-                    Ok(applied) => applied,
+                let result = if let Some(ability) = ability.filter(|_| turn_on) {
+                    if matches!(ending, Ending::Granted { .. }) {
+                        ability.allow(self, &card).await.map(|saved| {
+                            (
+                                if saved {
+                                    Apply::Applied
+                                } else {
+                                    Apply::NoRecord
+                                },
+                                Some(ability_report(saved)),
+                            )
+                        })
+                    } else {
+                        ability.non_allow(&card).map(|()| (Apply::NoRecord, None))
+                    }
+                } else {
+                    applying(answered, || apply(&card, record, &ending))
+                        .map(|applied| (applied, None))
+                };
+                let (applied, execution) = match result {
+                    Ok(result) => result,
                     // Not acknowledged: the next call reads it again.
                     Err(ApplyFailed(_)) => return Ok(report),
                 };
@@ -1776,10 +1932,17 @@ impl DeskSession<'_> {
                 if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                     current.lifecycle.ack_owed = true;
                 }
-                if self.desk.mark_applied(&card.elicitation_id).is_err() {
+                if self
+                    .desk
+                    .mark_applied_with_report(&card.elicitation_id, execution)
+                    .is_err()
+                {
                     return Ok(report);
                 }
-                if stored(&card, &ending).is_err() {
+                if turn_on && record.state == CardState::Answered {
+                    self.retry_reports_for(Some(&card.elicitation_id)).await;
+                }
+                if !turn_on && stored(&card, &ending).is_err() {
                     return Ok(report);
                 }
                 if record.state == CardState::Answered && matches!(ending, Ending::Declined { .. })
@@ -1789,7 +1952,10 @@ impl DeskSession<'_> {
                         Execution::ApprovedNotExecuted,
                         Some(ExecutionReason::RefusedAtDispatch),
                     );
-                } else if record.state == CardState::Answered && applied == Apply::NoRecord {
+                } else if record.state == CardState::Answered
+                    && applied == Apply::NoRecord
+                    && !turn_on
+                {
                     let _ = self.desk.finish_execution(
                         &card.elicitation_id,
                         Execution::ApprovedNotExecuted,
@@ -1835,9 +2001,16 @@ impl DeskSession<'_> {
         {
             report.acked = Some(cursor);
             for id in seen {
-                if let Some(card) = lock(&self.desk.registry).get_mut(&id) {
+                let mut registry = lock(&self.desk.registry);
+                if let Some(card) = registry.get_mut(&id) {
                     card.lifecycle.acked = true;
                     card.lifecycle.ack_owed = false;
+                    if card.kind == CardKind::AbilityTurnOn {
+                        drop(registry);
+                        if let Some(ability) = ability {
+                            ability.acknowledged(&id);
+                        }
+                    }
                 }
             }
             let _ = self.desk.save();

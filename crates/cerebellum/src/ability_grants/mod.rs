@@ -6,6 +6,7 @@ mod coverage;
 mod removal;
 mod row;
 mod storage;
+pub mod turn_on;
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, Wi
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, Weak};
 
 use storage::Filesystem;
 
@@ -109,6 +110,7 @@ struct ProcessState {
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
+    offers: turn_on::Offers,
 }
 
 impl ProcessState {
@@ -135,6 +137,7 @@ pub struct AbilityGrants {
     storage: Filesystem,
     machine_uuid: Option<String>,
     process: Mutex<ProcessState>,
+    filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl AbilityGrants {
@@ -145,6 +148,7 @@ impl AbilityGrants {
             storage: Filesystem::new(path),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
             process: Mutex::default(),
+            filings: Mutex::default(),
         })
     }
 
@@ -160,6 +164,7 @@ impl AbilityGrants {
             storage: Filesystem::new(path),
             machine_uuid,
             process: Mutex::default(),
+            filings: Mutex::default(),
         }
     }
 
@@ -212,10 +217,19 @@ impl AbilityGrants {
     /// `Ok(None)` means the stamp is stale and nothing was written.
     pub fn compare_and_write(
         &self,
-        mut row: GrantRow,
+        row: GrantRow,
         expected: Stamp,
     ) -> Result<Option<CommittedChange>, StoreError> {
         let mut state = self.lock()?;
+        self.compare_and_write_locked(&mut state, row, expected)
+    }
+
+    fn compare_and_write_locked(
+        &self,
+        state: &mut ProcessState,
+        mut row: GrantRow,
+        expected: Stamp,
+    ) -> Result<Option<CommittedChange>, StoreError> {
         let mut stored = self.storage.load()?;
         let pair = Pair::from(&row);
         if state.removal_owed.contains_key(&pair.ability) {

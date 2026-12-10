@@ -256,8 +256,14 @@ async fn website_and_app_device_checks_keep_their_picks_only_gate() {
     let desk = ConsentDesk::new(Arc::new(peer.clone()));
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
-    for kind in [CardKind::WebsiteAccessInCall, CardKind::AppControl] {
-        peer.then(wire::CONSENT_REQUEST, created());
+    for (id, kind) in [
+        ("el_site", CardKind::WebsiteAccessInCall),
+        ("el_app", CardKind::AppControl),
+    ] {
+        peer.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id": id})),
+        );
         session
             .raise(vector_card(kind).with_device_check(true), "subject")
             .await

@@ -119,9 +119,9 @@ impl AbilityGrants {
                             .entry(pair.ability.clone())
                             .or_default();
                         *epoch = epoch.wrapping_add(1);
-                        state
-                            .removal_owed
-                            .insert(pair.ability.clone(), invalidate_offers(&pair.ability));
+                        let mut pending = state.offers.remove_ability(&pair.ability);
+                        pending.extend(invalidate_offers(&pair.ability));
+                        state.removal_owed.insert(pair.ability.clone(), pending);
                         removal.insert(self.finish_removal(state, &mut stored, &pair.ability)?)
                     }
                 };

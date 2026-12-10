@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{
-    Apply, ApplyFailed, ConsentDesk, DrainReport, Ending, RaisedCard, RegistryStore,
+    AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Ending, RaisedCard, RegistryStore,
 };
 use crate::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
@@ -102,11 +102,25 @@ impl ConsentDrain {
         live: &LiveCall,
         calls: Option<&crate::journal::call_records::CallRecords>,
     ) -> Result<DrainReport, Ending> {
+        self.run_with_ability(desk, live, calls, None).await
+    }
+
+    pub(crate) async fn run_with_ability(
+        &self,
+        desk: &ConsentDesk,
+        live: &LiveCall,
+        calls: Option<&crate::journal::call_records::CallRecords>,
+        ability: Option<&dyn AbilityAnswers>,
+    ) -> Result<DrainReport, Ending> {
         let lock = desk.settlement_lock(live.session());
         let _pass = lock.lock().await;
-        let cards = desk.unapplied_for(live);
+        let mut cards = desk.unapplied_for(live);
+        if ability.is_none() {
+            cards.retain(|card| card.kind != CardKind::AbilityTurnOn);
+        }
         let owed = cards.is_empty()
-            && (desk.owes_ack(live) || calls.is_some_and(|calls| calls.has_pending_consents()));
+            && (desk.owes_ack_for(live, ability.is_some())
+                || calls.is_some_and(|calls| calls.has_pending_consents()));
         if cards.is_empty() && !desk.has_pending_reports() && !owed {
             return Ok(DrainReport::default());
         }
@@ -140,7 +154,7 @@ impl ConsentDrain {
         }
         let mut completions = Vec::new();
         let result = session
-            .drain_answers_recording(
+            .drain_answers_with_ability(
                 &mut |card, record, ending| {
                     let adapter = effects.get(&card.kind).ok_or_else(|| {
                         ApplyFailed("the card's flow has not registered a consent adapter".into())
@@ -174,6 +188,7 @@ impl ConsentDrain {
                     }
                     Ok(())
                 },
+                ability,
             )
             .await;
         // A caller that lost the settlement election may now use the stored

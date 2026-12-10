@@ -129,11 +129,7 @@ pub fn ability_turn_on(
         .as_str()
         .expect("validated ability version");
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
-    let acts = manifest["operations"]
-        .as_array()
-        .expect("validated operations")
-        .iter()
-        .any(|operation| operation["acts"] == true);
+    let acts = ability_acts(package);
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
     let card = CardRequest {
         kind: CardKind::AbilityTurnOn,
@@ -149,7 +145,7 @@ pub fn ability_turn_on(
             ],
             "default": "decline",
             "on_expiry": "deny",
-            "expires_in_ms": 1_800_000,
+            "expires_in_ms": ABILITY_TURN_ON_EXPIRES_MS,
             "material_damage": false,
             "urgency": "normal",
             "late_execution": "notify_only",
@@ -163,6 +159,16 @@ pub fn ability_turn_on(
     }
     .with_device_check(true);
     (subject, card)
+}
+
+pub(crate) const ABILITY_TURN_ON_EXPIRES_MS: u64 = 30 * 60 * 1000;
+
+pub(crate) fn ability_acts(package: &Package) -> bool {
+    package.manifest()["operations"]
+        .as_array()
+        .expect("validated operations")
+        .iter()
+        .any(|operation| operation["acts"] == true)
 }
 
 /// Why a rendered body could not become a request. Only a bug in a card
