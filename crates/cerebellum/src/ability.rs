@@ -6,7 +6,7 @@ use cerebellum_ability::{
     cursor::CursorContext,
     schema::token_schemas,
     tokens::{Platform, Token},
-    validate_args, validate_scope, BoundScope, ValidatedArgs,
+    validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, scope::ScopeKind, Frame, Principal};
@@ -178,6 +178,32 @@ pub(crate) struct AbilityPlane {
     helpers: Option<helper::Helpers>,
     #[cfg(test)]
     after_reserve: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+pub(crate) struct StoreCall<'a> {
+    token: Token,
+    op: &'a str,
+    args: ValidatedArgs,
+    scope: Option<&'a Value>,
+}
+
+impl<'a> StoreCall<'a> {
+    /// Validate arguments without consulting a source or a grant. The tool can
+    /// report the schema problem before asking the person to turn the ability on.
+    pub(crate) fn prepare(
+        token: Token,
+        op: &'a str,
+        args: &Value,
+        scope: Option<&'a Value>,
+    ) -> Result<Self, (&'static str, ValidationError)> {
+        Ok(Self {
+            token,
+            op,
+            args: validate_args(token, op, args)
+                .map_err(|error| ("ability_request_invalid", error))?,
+            scope,
+        })
+    }
 }
 
 impl Default for AbilityPlane {
@@ -398,35 +424,53 @@ impl AbilityPlane {
             .map(|result| result.map(wire_read))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn use_native(
+    pub(crate) async fn read_guarded(
         &self,
         browser: &BrowserPlane,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
-        token: Token,
-        op: &str,
-        args: ValidatedArgs,
+        call: StoreCall<'_>,
         guard: &InvocationGuard,
         on_commit: impl FnOnce(),
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        let StoreCall {
+            token,
+            op,
+            args,
+            scope,
+        } = call;
         let ids = guard
             .reach()
             .store_ids(token.as_str())
             .map_err(|error| Refusal::UseRefused(error.code()).wire())?;
-        let scope = validate_scope(token, &json!({token.info().scope_key: ids}))
+        let picked = validate_scope(token, &json!({token.info().scope_key: ids}))
             .map_err(|_| Refusal::ScopeInvalid.wire())?;
+        let scope = match scope {
+            None => picked,
+            Some(scope) => {
+                let scope = validate_scope(token, scope)
+                    .map_err(|_| ("ability_request_invalid", Refusal::ScopeInvalid.wire().1))?;
+                if !scope.is_subset_of(&picked) {
+                    return Err(Refusal::UseRefused("ability_out_of_reach").wire());
+                }
+                scope
+            }
+        };
         if let Some(cursor) = args.cursor() {
             CursorContext::for_call(token, op, &args, &scope)
                 .and_then(|context| context.validate(cursor))
                 .map_err(|_| Refusal::ArgsInvalid.wire())?;
         }
-        check_message_scope(token, op, &args, &scope).map_err(Refusal::wire)?;
+        check_message_scope(token, op, &args, &scope)
+            .map_err(|_| Refusal::UseRefused("ability_out_of_reach").wire())?;
+        if !self.platform.tokens().contains(&token) {
+            return Err(Refusal::TokenUnknown.wire());
+        }
         if self.os_unsupported(token) {
             return Err(Refusal::Unavailable("os_unsupported").wire());
         }
         let detail = json!({"event": "ability.store_read", "token": token.as_str(), "operation": op,
-            "bound_count": ids.len()});
+            "bound_count": scope.ids().len()});
         let operation = ReadOperation::Call {
             op: op.to_owned(),
             args,

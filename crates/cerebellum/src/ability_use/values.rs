@@ -1,12 +1,9 @@
-use cerebellum_ability::{
-    package::Package,
-    schema::{validate_args, SchemaValidationError, ValidatedArgs},
-    Token, ValidationError,
-};
+use cerebellum_ability::{package::Package, schema::SchemaValidationError, Token, ValidationError};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{refusal, Failure};
+use crate::ability::StoreCall;
 
 pub(super) struct Arguments<'a> {
     pub ability: &'a str,
@@ -46,8 +43,8 @@ impl<'a> Arguments<'a> {
     }
 }
 
-pub(super) enum PreparedInput {
-    Native(Token, ValidatedArgs),
+pub(super) enum PreparedInput<'a> {
+    Native(StoreCall<'a>),
     Packaged(Value),
 }
 
@@ -58,12 +55,12 @@ pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn prepare(
+pub(super) fn prepare<'a>(
     package: &Package,
-    operation: &Value,
+    operation: &'a Value,
     input: &Value,
     deadline: Option<Instant>,
-) -> Result<PreparedInput, Failure> {
+) -> Result<PreparedInput<'a>, Failure> {
     let action = operation["name"]
         .as_str()
         .expect("validated operation name");
@@ -86,7 +83,9 @@ pub(super) fn prepare(
             .as_str()
             .and_then(Token::parse)
             .expect("native token from built-in name");
-        PreparedInput::Native(token, validate_args(token, action, input).map_err(invalid)?)
+        PreparedInput::Native(
+            StoreCall::prepare(token, action, input, None).map_err(|(_, error)| invalid(error))?,
+        )
     } else {
         PreparedInput::Packaged(prepare_packaged(declaration, input).map_err(invalid)?)
     };

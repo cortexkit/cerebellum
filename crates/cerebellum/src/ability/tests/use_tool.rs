@@ -7,23 +7,32 @@ use crate::{
     flat_tools::{ABILITY_USE, ABILITY_USE_CAPABILITY},
 };
 use cerebellum_ability::{
+    filter::TaggedItem,
+    items::Event,
     package::{builtin_manifest, parse_builtin},
     page::ScopeChoice,
+    Item,
 };
 use tokio::sync::mpsc;
+
+mod native;
 
 const AGENT: &str = "fixture-alfonso";
 const CALENDAR: &str = "@cortexkit/ability-calendar";
 const ASK: &str = "el_ability_test";
 const CHANNEL: u16 = 51;
 
-struct Calendar {
+#[derive(Default)]
+struct FakeStore {
     steps: Mutex<Vec<&'static str>>,
-    scopes: Mutex<Vec<(BoundScope, usize)>>,
+    scopes: Mutex<Vec<(BoundScope, usize, String)>>,
     availability: Option<&'static str>,
+    events: Vec<Event>,
+    read_error: Option<Refusal>,
+    block_read: Option<Arc<Block>>,
 }
 
-impl StatusSource for Calendar {
+impl StatusSource for FakeStore {
     fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
         self.steps.lock().unwrap().push("status");
         Ok(tokens
@@ -59,35 +68,61 @@ impl StatusSource for Calendar {
         args: &ValidatedArgs,
         scope: &BoundScope,
     ) -> Result<serving::SourceRead, Refusal> {
-        assert_eq!(token, Token::Calendar);
-        assert!(matches!(op, "calendars.list" | "events.list"));
+        assert_eq!(token, scope.token());
         self.steps.lock().unwrap().push("read");
         self.scopes
             .lock()
             .unwrap()
-            .push((scope.clone(), args.limit().unwrap()));
+            .push((scope.clone(), args.limit().unwrap_or(0), op.to_owned()));
+        if let Some(block) = &self.block_read {
+            block.started.notify_one();
+            let mut done = block.done.lock().unwrap();
+            while !*done {
+                done = block.wake.wait(done).unwrap();
+            }
+        }
+        if let Some(error) = self.read_error {
+            return Err(error);
+        }
         Ok(serving::SourceRead {
-            containers: ["first", "second"].into_iter().map(str::to_owned).collect(),
-            time_zone: None,
-            records: Vec::new(),
+            containers: ["first", "second", "bound", "outside"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            time_zone: Some("America/New_York".into()),
+            records: self
+                .events
+                .iter()
+                .cloned()
+                .map(|event| serving::SourceRecord {
+                    tagged: TaggedItem::from_item(Item::Event(event)),
+                    reminder_due: None,
+                })
+                .collect(),
         })
     }
 }
 
 struct Fixture {
     planes: Planes,
-    source: Arc<Calendar>,
+    source: Arc<FakeStore>,
     service: Arc<ScriptedCingulate>,
 }
 
 impl Fixture {
     fn new(availability: Option<&'static str>) -> Self {
-        let source = Arc::new(Calendar {
-            steps: Mutex::default(),
-            scopes: Mutex::default(),
-            availability,
-        });
-        let mut planes = fixture(source.clone(), Platform::Linux);
+        Self::with_source(
+            Platform::Linux,
+            FakeStore {
+                availability,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn with_source(platform: Platform, source: FakeStore) -> Self {
+        let source = Arc::new(source);
+        let mut planes = fixture(source.clone(), platform);
         Arc::get_mut(&mut planes.management).unwrap().ability_grants =
             Some(Arc::new(AbilityGrants::in_memory()));
         let service = ScriptedCingulate::new().accept_execution_reports();
@@ -109,10 +144,13 @@ impl Fixture {
     }
 
     fn seed(&self, agent: &str) {
-        let version = AbilityVersion::from_package(
-            &parse_builtin(builtin_manifest(Token::Calendar)).unwrap(),
-        );
-        let stamp = self.store().snapshot(agent, CALENDAR).unwrap().stamp;
+        self.seed_picks(agent, Token::Calendar, &["second"]);
+    }
+
+    fn seed_picks(&self, agent: &str, token: Token, ids: &[&str]) {
+        let version =
+            AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
+        let snapshot = self.store().snapshot(agent, &version.ability).unwrap();
         let row = GrantRow {
             agent_id: agent.into(),
             ability: version.ability,
@@ -124,10 +162,21 @@ impl Fixture {
             picks: Picks {
                 apps: vec![],
                 sites: vec![],
-                stores: [(Token::Calendar.as_str().into(), vec!["second".into()])].into(),
+                stores: if ids.is_empty() {
+                    Default::default()
+                } else {
+                    [(
+                        token.as_str().into(),
+                        ids.iter().map(|&id| id.into()).collect(),
+                    )]
+                    .into()
+                },
             },
         };
-        self.store().compare_and_write(row, stamp).unwrap().unwrap();
+        self.store()
+            .compare_and_write(row, snapshot.stamp)
+            .unwrap()
+            .unwrap();
     }
 
     fn bind(

@@ -300,7 +300,7 @@ impl Call<'_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        let result = self.invoke(prepared, &guard, action, audit).await?;
+        let result = self.invoke(prepared, &guard, audit).await?;
         values::check_output(&package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
         Ok(
@@ -310,24 +310,21 @@ impl Call<'_> {
 
     async fn invoke(
         &self,
-        prepared: values::PreparedInput,
+        prepared: values::PreparedInput<'_>,
         guard: &InvocationGuard,
-        action: &str,
         audit: &mut Audit,
     ) -> Result<Value, Failure> {
         match prepared {
-            values::PreparedInput::Native(token, args) => {
+            values::PreparedInput::Native(call) => {
                 let result = self
                     .planes
                     .management
                     .abilities
-                    .use_native(
+                    .read_guarded(
                         &self.planes.browser,
                         self.facts,
                         self.gate.clone(),
-                        token,
-                        action,
-                        args,
+                        call,
                         guard,
                         || audit.host_calls += 1,
                     )
