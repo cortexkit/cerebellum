@@ -1,0 +1,256 @@
+use std::{
+    future,
+    sync::{Arc, OnceLock},
+};
+
+use tokio::{
+    sync::Notify,
+    task::{JoinError, JoinHandle},
+    time::Instant,
+};
+
+use crate::CancelHandle;
+
+use super::{turn_on::AbilityVersion, AbilityGrants, AllowedReach, GrantRow, Pair, Stamp};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuardRefusal {
+    Ended(&'static str),
+    Deadline,
+    GrantChanged,
+    StoreUnavailable,
+}
+
+impl GuardRefusal {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Ended(code) => code,
+            Self::Deadline => "ability_deadline",
+            Self::GrantChanged => "ability_grant_required",
+            Self::StoreUnavailable => "ability_grants_unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommitRefused {
+    Guard(GuardRefusal),
+    OutOfReach,
+}
+
+impl CommitRefused {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Guard(reason) => reason.code(),
+            Self::OutOfReach => super::OutOfReach.code(),
+        }
+    }
+}
+
+/// Authority bound to the row and stamp that covered the invocation, not to
+/// whichever row happens to cover it at the next dispatch.
+pub(crate) struct InvocationGuard {
+    store: Arc<AbilityGrants>,
+    pair: Pair,
+    stamp: Stamp,
+    version: AbilityVersion,
+    reach: AllowedReach,
+    deadline: Option<Instant>,
+    cancel: Option<CancelHandle>,
+    ending: OnceLock<&'static str>,
+    changed: Arc<Notify>,
+}
+
+impl InvocationGuard {
+    pub(crate) fn bind(
+        store: &Arc<AbilityGrants>,
+        row: &GrantRow,
+        stamp: Stamp,
+        version: AbilityVersion,
+        deadline: Option<Instant>,
+        cancel: Option<CancelHandle>,
+    ) -> Result<Arc<Self>, GuardRefusal> {
+        let reach = row
+            .allowed_reach(&version.reach, version.acts)
+            .ok_or(GuardRefusal::GrantChanged)?;
+        let guard = Arc::new(Self {
+            store: Arc::clone(store),
+            pair: Pair::from(row),
+            stamp,
+            version,
+            reach,
+            deadline,
+            cancel,
+            ending: OnceLock::new(),
+            changed: Arc::new(Notify::new()),
+        });
+        let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
+        state.invocations.retain(|_, signals| {
+            signals.retain(|signal| signal.strong_count() != 0);
+            !signals.is_empty()
+        });
+        state
+            .invocations
+            .entry(guard.pair.clone())
+            .or_default()
+            .push(Arc::downgrade(&guard.changed));
+        Ok(guard)
+    }
+
+    pub(crate) fn reach(&self) -> &AllowedReach {
+        &self.reach
+    }
+
+    /// `Ok(())` is live. Check at the point of use, not at admission to a queue.
+    pub(crate) fn check(&self) -> Result<(), GuardRefusal> {
+        self.check_lifetime()?;
+        self.check_grant()?;
+        // A store read can wait for a writer. Do not spend that time past the
+        // deadline or treat a call that ended during the read as live.
+        self.check_lifetime()
+    }
+
+    fn check_lifetime(&self) -> Result<(), GuardRefusal> {
+        if self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            self.end("cancelled");
+        }
+        if let Some(&code) = self.ending.get() {
+            return Err(GuardRefusal::Ended(code));
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(GuardRefusal::Deadline);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn end(&self, code: &'static str) {
+        if self.ending.set(code).is_ok() {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn check_grant(&self) -> Result<(), GuardRefusal> {
+        let current = self
+            .store
+            .snapshot(&self.pair.agent_id, &self.pair.ability)
+            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        if current.stamp != self.stamp
+            || !current.row.is_some_and(|row| {
+                row.allowed_reach(&self.version.reach, self.version.acts)
+                    .as_ref()
+                    == Some(&self.reach)
+            })
+        {
+            return Err(GuardRefusal::GrantChanged);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_origin(&self, origin: Option<&str>) -> Result<(), CommitRefused> {
+        self.check().map_err(CommitRefused::Guard)?;
+        self.reach
+            .sites()
+            .ok()
+            .zip(origin)
+            .filter(|(sites, origin)| sites.iter().any(|site| site == origin))
+            .map(|_| ())
+            .ok_or(CommitRefused::OutOfReach)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "the packaged bridge owns seam task and reply slot delivery"
+)]
+impl InvocationGuard {
+    /// Consult after any non-successful, non-cancelled sandbox exit. The
+    /// sandbox's deadline can fire before the async handler processes a revoke.
+    pub(crate) fn grant_loss_code(&self) -> Option<&'static str> {
+        match self.ending.get().copied() {
+            code @ Some("ability_grant_required" | "ability_grants_unavailable") => code,
+            _ => self.check_grant().err().map(GuardRefusal::code),
+        }
+    }
+
+    /// Keep ownership of the action task with the caller so an aborted slot
+    /// does not drop the action or its cleanup. On `None` the slot was aborted;
+    /// the task is still available for the caller's in-flight wait.
+    pub(crate) async fn await_or_abort<S, T>(
+        &self,
+        slot: S,
+        plane: &mut JoinHandle<T>,
+        abort: impl FnOnce(S, &'static str),
+    ) -> Option<(S, Result<T, JoinError>)> {
+        tokio::select! {
+            biased;
+            reason = self.wait_for_refusal() => {
+                self.end(reason.code());
+                let code = self.ending.get().copied().unwrap_or_else(|| reason.code());
+                abort(slot, code);
+                None
+            }
+            result = plane => Some((slot, result)),
+        }
+    }
+
+    async fn wait_for_refusal(&self) -> GuardRefusal {
+        let cancel = async {
+            match &self.cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => future::pending().await,
+            }
+        };
+        let deadline = async {
+            match self.deadline {
+                Some(end) => tokio::time::sleep_until(end).await,
+                None => future::pending().await,
+            }
+        };
+        tokio::pin!(cancel, deadline);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Err(reason) = self.check() {
+                return reason;
+            }
+            tokio::select! {
+                _ = &mut cancel => {},
+                _ = &mut deadline => {},
+                _ = changed => {},
+            }
+        }
+    }
+
+    pub(crate) fn for_app<T: Eq>(self: &Arc<Self>, expected: T) -> AppCall<T> {
+        AppCall {
+            invocation: Arc::clone(self),
+            expected,
+        }
+    }
+}
+
+/// A desktop call keeps its resolved identity while waiting for consent or
+/// for another desktop action to finish. A name match is not enough.
+#[allow(
+    dead_code,
+    reason = "the desktop bridge supplies the resolved identity"
+)]
+pub(crate) struct AppCall<T> {
+    invocation: Arc<InvocationGuard>,
+    expected: T,
+}
+
+#[allow(
+    dead_code,
+    reason = "the desktop bridge supplies the resolved identity"
+)]
+impl<T: Eq> AppCall<T> {
+    pub(crate) fn check(&self, observed: Option<&T>) -> Result<(), CommitRefused> {
+        self.invocation.check().map_err(CommitRefused::Guard)?;
+        if observed != Some(&self.expected) {
+            return Err(CommitRefused::OutOfReach);
+        }
+        Ok(())
+    }
+}

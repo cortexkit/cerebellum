@@ -59,7 +59,8 @@ impl StatusSource for Calendar {
         args: &ValidatedArgs,
         scope: &BoundScope,
     ) -> Result<serving::SourceRead, Refusal> {
-        assert_eq!((token, op), (Token::Calendar, "calendars.list"));
+        assert_eq!(token, Token::Calendar);
+        assert!(matches!(op, "calendars.list" | "events.list"));
         self.steps.lock().unwrap().push("read");
         self.scopes
             .lock()
@@ -88,7 +89,7 @@ impl Fixture {
         });
         let mut planes = fixture(source.clone(), Platform::Linux);
         Arc::get_mut(&mut planes.management).unwrap().ability_grants =
-            Some(AbilityGrants::in_memory());
+            Some(Arc::new(AbilityGrants::in_memory()));
         let service = ScriptedCingulate::new().accept_execution_reports();
         service.report_features(Some(CingulateFeatures {
             card_picks: true,
@@ -244,6 +245,41 @@ impl Fixture {
         assert_eq!(ty, FrameType::Response, "{reply}");
         reply
     }
+}
+
+#[tokio::test]
+async fn native_events_read_rechecks_its_original_grant_after_reserving() {
+    let mut fixture = Fixture::new(None);
+    fixture.head();
+    fixture.seed(AGENT);
+    let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
+    let store = management.ability_grants.as_ref().unwrap().clone();
+    management.abilities.after_reserve = Some(Arc::new(move |count| {
+        assert_eq!(count, 1, "the store-read journal must already be reserved");
+        let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
+        store.revoke(AGENT, CALENDAR).unwrap();
+        row.picks
+            .stores
+            .insert("calendar".into(), vec!["first".into()]);
+        let stamp = store.snapshot(AGENT, CALENDAR).unwrap().stamp;
+        store.compare_and_write(row, stamp).unwrap().unwrap();
+    }));
+
+    let (kind, reply) = fixture
+        .call(
+            CHANNEL,
+            CALENDAR,
+            "events.list",
+            json!({"from_ms":0, "to_ms":60_000}),
+            None,
+        )
+        .await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    assert!(
+        fixture.source.steps.lock().unwrap().is_empty(),
+        "the old picks must not reach the source"
+    );
 }
 
 #[tokio::test]

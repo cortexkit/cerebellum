@@ -61,15 +61,16 @@ impl DispatchGate {
     }
 
     pub fn begin_mutation(&self) -> bool {
-        if self
-            .1
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|grants| !grants.is_live())
-        {
-            self.stop();
-            return false;
+        let grants = self.1.lock().unwrap().clone();
+        if let Some(grants) = grants {
+            if !grants.ordinary_grants_live() {
+                self.stop();
+                return false;
+            }
+            if !grants.invocation_live() {
+                // The caller must still deliver the ability's refusal.
+                return false;
+            }
         }
         use std::sync::atomic::Ordering::SeqCst;
         if self

@@ -8,6 +8,7 @@ use super::storage::Fault;
 use super::*;
 
 mod coverage;
+mod invocation;
 mod removal;
 mod turn_on;
 

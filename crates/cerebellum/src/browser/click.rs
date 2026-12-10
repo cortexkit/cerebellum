@@ -415,6 +415,7 @@ impl BrowserPlane {
         let route_key = identity.conversation_key.clone();
         let expected_classification = classification.ok();
         let origin = source_origin;
+        let invocation = crate::grant_enforcement::current_invocation();
         let driven = tokio::task::spawn_blocking(move || {
             // Lock order: this callback runs inside the driver call, while the
             // session's driver lock is held, and it takes the browser state
@@ -454,6 +455,11 @@ impl BrowserPlane {
                             }),
                         )
                     }
+                }
+            }
+            if let Some(guard) = &invocation {
+                if let Err(error) = super::typing::check_ability_input(guard, &origin) {
+                    return (session_operation, Err(error));
                 }
             }
             let result = if let Some(key) = key {

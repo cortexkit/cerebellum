@@ -97,7 +97,7 @@ impl AbilityGrants {
         resolve: impl FnOnce() -> Result<Option<T>, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
     ) -> Result<Lookup<T, E>, StoreError> {
-        let mut stored = self.storage.load()?;
+        let mut stored = self.load_locked(state)?;
         let mut removal = if state.removal_owed.contains_key(&pair.ability) {
             // Retry before consulting the resolver, even if the package is back.
             Some(self.finish_removal(state, &mut stored, &pair.ability)?)
@@ -122,6 +122,7 @@ impl AbilityGrants {
                         let mut pending = state.offers.remove_ability(&pair.ability);
                         pending.extend(invalidate_offers(&pair.ability));
                         state.removal_owed.insert(pair.ability.clone(), pending);
+                        state.signal_invocations(|key| key.ability == pair.ability);
                         removal.insert(self.finish_removal(state, &mut stored, &pair.ability)?)
                     }
                 };

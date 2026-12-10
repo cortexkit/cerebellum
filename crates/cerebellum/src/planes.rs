@@ -251,7 +251,9 @@ impl Planes {
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
         if journal == JournalPersistence::Durable {
-            management.ability_grants = crate::ability_grants::AbilityGrants::production().ok();
+            management.ability_grants = crate::ability_grants::AbilityGrants::production()
+                .ok()
+                .map(Arc::new);
         }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),

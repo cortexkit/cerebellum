@@ -472,7 +472,7 @@ impl TargetResolver for PlatformResolver {
 /// The state a management route needs.
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
-    pub(crate) ability_grants: Option<crate::ability_grants::AbilityGrants>,
+    pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
     ability_fleet_identity: OnceLock<FleetIdentity>,
     #[cfg(test)]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
@@ -818,7 +818,7 @@ impl ManagementPlane {
         let signed_in_domains = Arc::new(crate::browser_signed_in::SignedInDomains::default());
         Self {
             abilities: crate::ability::AbilityPlane::default(),
-            ability_grants: Some(crate::ability_grants::AbilityGrants::in_memory()),
+            ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
             ability_fleet_identity: OnceLock::new(),
             #[cfg(test)]
             ability_access_fixture: Default::default(),

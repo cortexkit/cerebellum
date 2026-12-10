@@ -1,6 +1,18 @@
 use super::*;
 use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
+pub(super) fn check_ability_input(
+    guard: &crate::ability_grants::InvocationGuard,
+    origin: &str,
+) -> Result<(), BrowserError> {
+    let origin = crate::classification::canonical_origin_from_url(origin);
+    guard
+        .check_origin(origin.as_deref())
+        .map_err(|refusal| BrowserError::AuthorizationDenied {
+            reason: refusal.code(),
+        })
+}
+
 pub(super) fn check_type_document(
     expected: Option<&CommittedDocument>,
     live: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
@@ -217,17 +229,38 @@ impl BrowserPlane {
         let route_key = identity.conversation_key.clone();
         let text = text.to_owned();
         let characters = text.chars().count();
+        let invocation = crate::grant_enforcement::current_invocation();
         let (operation, result) = tokio::task::spawn_blocking(move || {
+            if let Some(guard) = &invocation {
+                let check = (|| {
+                    let live = operation.committed_document(&route_key, deadline_ms);
+                    check_type_document(dispatch.document.as_ref(), live)?;
+                    if let Some(frame) = &dispatch.frame {
+                        if !matches!(
+                            operation.prepare_frame(&route_key, frame, deadline_ms),
+                            Ok(true)
+                        ) {
+                            return Err(BrowserError::StaleSnapshot {
+                                reason_code: "frame_document_changed",
+                            });
+                        }
+                    }
+                    check_ability_input(guard, &origin)
+                })();
+                if let Err(error) = check {
+                    return (operation, Err(error));
+                }
+            }
             let result =
                 operation.type_classified(&route_key, &dispatch, &text, clear_first, deadline_ms);
-            (operation, result)
+            (operation, Ok(result))
         })
         .await
         .map_err(|_| BrowserError::Internal {
             reason_code: JournalReasonCode::InternalFailure,
         })?;
         operation.finish();
-        let result = result.map_err(|_| BrowserError::TypeNotReady {
+        let result = result?.map_err(|_| BrowserError::TypeNotReady {
             reason_code: "type_attachment_not_ready",
         })?;
         let response = result.to_value();

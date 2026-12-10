@@ -3,6 +3,7 @@
 pub mod card_picks;
 pub mod card_text;
 mod coverage;
+pub(crate) mod invocation;
 mod removal;
 mod row;
 mod storage;
@@ -12,6 +13,7 @@ pub mod turn_on;
 mod tests;
 
 pub use coverage::{AllowedReach, OutOfReach};
+pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
 
@@ -126,6 +128,7 @@ struct ProcessState {
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     offers: turn_on::Offers,
+    invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
 }
 
 impl ProcessState {
@@ -141,8 +144,24 @@ impl ProcessState {
     }
 
     fn bump(&mut self, pair: Pair) {
-        let generation = self.generations.entry(pair).or_default();
+        let generation = self.generations.entry(pair.clone()).or_default();
         *generation = generation.wrapping_add(1);
+        self.signal_invocations(|key| key == &pair);
+    }
+
+    fn signal_invocations(&mut self, matches: impl Fn(&Pair) -> bool) {
+        self.invocations.retain(|pair, signals| {
+            signals.retain(|signal| {
+                let Some(signal) = signal.upgrade() else {
+                    return false;
+                };
+                if matches(pair) {
+                    signal.notify_waiters();
+                }
+                true
+            });
+            !signals.is_empty()
+        });
     }
 }
 
@@ -202,15 +221,14 @@ impl AbilityGrants {
     /// Read the pair without resolving the package. Rows with cleanup still
     /// owed are hidden, including from rechecks of a running invocation.
     pub fn snapshot(&self, agent_id: &str, ability: &str) -> Result<Snapshot, StoreError> {
-        let state = self.lock()?;
-        let stored = self.storage.load()?;
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
         Ok(self.snapshot_locked(&state, &stored, &pair))
     }
 
     pub(crate) fn check_usable(&self) -> Result<(), StoreError> {
-        let _state = self.lock()?;
-        self.storage.load().map(drop)
+        self.load_locked(&mut *self.lock()?).map(drop)
     }
 
     fn snapshot_locked(&self, state: &ProcessState, stored: &Rows, pair: &Pair) -> Snapshot {
@@ -234,8 +252,8 @@ impl AbilityGrants {
 
     /// Rows for one agent on this machine, before checking coverage of a version.
     pub fn rows_for_agent(&self, agent_id: &str) -> Result<Vec<GrantRow>, StoreError> {
-        let state = self.lock()?;
-        let stored = self.storage.load()?;
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
         let rows = if self.machine_uuid.is_some() {
             &stored
         } else {
@@ -286,7 +304,7 @@ impl AbilityGrants {
         mut row: GrantRow,
         expected: Stamp,
     ) -> Result<Option<CommittedChange>, StoreError> {
-        let mut stored = self.storage.load()?;
+        let mut stored = self.load_locked(state)?;
         let pair = Pair::from(&row);
         if state.removal_owed.contains_key(&pair.ability) {
             return Err(StoreError::RemovalOwed);
@@ -297,7 +315,7 @@ impl AbilityGrants {
         row.machine_uuid.clone_from(&self.machine_uuid);
         if self.machine_uuid.is_some() {
             stored.insert(pair.clone(), row);
-            self.storage.save(&stored)?;
+            self.save_pair_locked(state, &pair, &stored)?;
         } else {
             state.rows.insert(pair.clone(), row);
         }
@@ -318,7 +336,7 @@ impl AbilityGrants {
         ability: &str,
     ) -> Result<Option<CommittedChange>, StoreError> {
         let mut state = self.lock()?;
-        let mut stored = self.storage.load()?;
+        let mut stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
         self.revoke_locked(&mut state, &mut stored, pair)
     }
@@ -338,7 +356,7 @@ impl AbilityGrants {
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.storage.save(stored)?;
+                self.save_pair_locked(state, &pair, stored)?;
             }
             belongs_here
         } else {
@@ -352,6 +370,28 @@ impl AbilityGrants {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
-        self.process.lock().map_err(|_| StoreError::Poisoned)
+        self.process.lock().map_err(|mut poisoned| {
+            poisoned.get_mut().signal_invocations(|_| true);
+            StoreError::Poisoned
+        })
+    }
+
+    fn load_locked(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
+        self.storage.load().inspect_err(|_| {
+            // Unreadable bytes invalidate the file, not just the requested pair.
+            state.signal_invocations(|_| true);
+        })
+    }
+
+    fn save_pair_locked(
+        &self,
+        state: &mut ProcessState,
+        pair: &Pair,
+        rows: &Rows,
+    ) -> Result<(), StoreError> {
+        self.storage.save(rows).inspect_err(|_| {
+            // The waiter rechecks the old authority; a failed write did not change it.
+            state.signal_invocations(|key| key == pair);
+        })
     }
 }
