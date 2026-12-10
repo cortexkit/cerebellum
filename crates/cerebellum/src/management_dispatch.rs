@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod operator_confirmation;
+
 /// The request fields of the standing-grant operations, checked in one
 /// place: `Err` names the field and the reason code of the refusal.
 mod standing_grant_params {
