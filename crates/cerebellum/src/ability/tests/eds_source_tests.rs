@@ -144,6 +144,47 @@ fn source(token: Token, uid: &str) -> EdsContainer {
 }
 
 #[tokio::test]
+async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
+    use crate::ability_grants::{card_picks::OfferedPicks, Reach};
+
+    let token = Token::Calendar;
+    let (planes, _) = eds_fixture(FakeData {
+        sources: [("b", "Home"), ("a", "Office")]
+            .into_iter()
+            .map(|(uid, account)| EdsContainer {
+                label: "Work".into(),
+                account: Some(account.into()),
+                ..source(token, uid)
+            })
+            .collect(),
+        ..FakeData::default()
+    });
+    let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
+    let offer = OfferedPicks::read(
+        &planes,
+        &facts("prefrontal"),
+        gate,
+        &Reach {
+            apps: vec![],
+            sites: vec![],
+            stores: vec![token.as_str().into()],
+        },
+        PickRequest::DesktopChoices,
+        |_| None,
+    )
+    .await
+    .unwrap();
+    let choices = &offer.card_picks.sections[0].options;
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("b", "Work · Home"), ("a", "Work · Office")]
+    );
+}
+
+#[tokio::test]
 async fn eds_choice_labels_use_parent_accounts() {
     let token = Token::Calendar;
     let (planes, _) = eds_fixture(FakeData {

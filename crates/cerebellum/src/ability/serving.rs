@@ -16,9 +16,17 @@ use super::{
     AbilityPlane, Availability, Refusal, StatusSource,
 };
 use crate::{
+    ability_grants::card_picks::PickRequest,
     ability_source::{SourceLease, SourceOutcome},
     terminal_arbiter::TerminalArbiter,
 };
+
+pub(super) enum ReadReply {
+    Wire(Value),
+    OfferChoices(Vec<ScopeChoice>),
+}
+
+pub(super) type ReadResult = Result<Option<ReadReply>, Refusal>;
 
 pub(super) struct SourceRead {
     /// All currently existing containers, including empty ones. Check every
@@ -91,6 +99,7 @@ pub(super) enum ReadOperation {
         limit: Option<usize>,
         cursor: Option<String>,
     },
+    OfferChoices(PickRequest),
     Call {
         op: String,
         args: ValidatedArgs,
@@ -98,57 +107,19 @@ pub(super) enum ReadOperation {
     },
 }
 
-impl ReadRequest {
-    pub(super) fn setup(proof: ReservedRead, token: Token, gate: Arc<TerminalArbiter>) -> Self {
-        Self {
-            _reservation: proof,
-            token,
-            gate,
-            operation: ReadOperation::Setup,
-        }
-    }
-    pub(super) fn call(
-        proof: ReservedRead,
-        token: Token,
-        op: &str,
-        args: ValidatedArgs,
-        scope: BoundScope,
-        gate: Arc<TerminalArbiter>,
-    ) -> Self {
-        Self {
-            _reservation: proof,
-            token,
-            gate,
-            operation: ReadOperation::Call {
-                op: op.into(),
-                args,
-                scope,
-            },
-        }
-    }
-
-    pub(super) fn choices(
-        proof: ReservedRead,
-        token: Token,
-        params: &Map<String, Value>,
-        gate: Arc<TerminalArbiter>,
-    ) -> Self {
-        Self {
-            _reservation: proof,
-            token,
-            gate,
-            operation: ReadOperation::Choices {
-                key: params["key"]
-                    .as_str()
-                    .expect("validated choices key")
-                    .into(),
-                limit: params
-                    .get("limit")
-                    .map(|v| v.as_u64().expect("validated limit") as usize),
-                cursor: params
-                    .get("cursor")
-                    .map(|v| v.as_str().expect("validated cursor").into()),
-            },
+impl ReadOperation {
+    pub(super) fn choices(params: &Map<String, Value>) -> Self {
+        Self::Choices {
+            key: params["key"]
+                .as_str()
+                .expect("validated choices key")
+                .into(),
+            limit: params
+                .get("limit")
+                .map(|v| v.as_u64().expect("validated limit") as usize),
+            cursor: params
+                .get("cursor")
+                .map(|v| v.as_str().expect("validated cursor").into()),
         }
     }
 }
@@ -156,11 +127,7 @@ impl ReadRequest {
 impl AbilityPlane {
     /// The journaled handler keeps this lease through reservation, read and
     /// commit; serving does not acquire a second position in the same unit.
-    pub(super) async fn serve(
-        &self,
-        lease: &mut SourceLease,
-        request: ReadRequest,
-    ) -> Result<Option<Value>, Refusal> {
+    pub(super) async fn serve(&self, lease: &mut SourceLease, request: ReadRequest) -> ReadResult {
         if let Some(helpers) = &self.helpers {
             return super::helper::serve(helpers, lease, request).await;
         }
@@ -175,26 +142,22 @@ impl AbilityPlane {
 
 /// Preflight and data access share one blocking closure and one source deadline.
 /// No session or thread-affine source handle crosses back to the async handler.
-pub(super) fn read(
-    source: &dyn StatusSource,
-    request: ReadRequest,
-) -> Result<Option<Value>, Refusal> {
+pub(super) fn read(source: &dyn StatusSource, request: ReadRequest) -> ReadResult {
     let completion = request._reservation.completion();
     let result = source.request(request);
     *completion.lock().unwrap() = Some(Summary::from_result(&result));
     result
 }
 
-pub(super) fn read_inner(
-    source: &(impl ReadAccess + ?Sized),
-    request: ReadRequest,
-) -> Result<Option<Value>, Refusal> {
+pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadRequest) -> ReadResult {
     if request.gate.gate.stopped() {
         return Ok(None);
     }
     let token = request.token;
     if matches!(request.operation, ReadOperation::Setup) {
-        return source.setup(token).map(Some);
+        return source
+            .setup(token)
+            .map(|value| Some(ReadReply::Wire(value)));
     }
     let tokens: &'static [Token] = match token {
         Token::Calendar => &[Token::Calendar],
@@ -216,13 +179,30 @@ pub(super) fn read_inner(
         return Ok(None);
     }
     if let Some(reason) = availability.unavailable_reason {
-        return Err(if reason == "source_unresponsive" {
-            Refusal::SourceTimeout
-        } else {
-            Refusal::Unavailable(reason)
-        });
+        return Err(
+            if reason == "source_unresponsive"
+                && !matches!(request.operation, ReadOperation::OfferChoices(_))
+            {
+                Refusal::SourceTimeout
+            } else {
+                Refusal::Unavailable(reason)
+            },
+        );
     }
-    read_available(source, token, request.operation).map(Some)
+    if matches!(request.operation, ReadOperation::OfferChoices(_)) {
+        // Native sources provide one complete result, unlike the helper's
+        // cursor protocol. Keep source order and the original labels/accounts.
+        let mut choices = source.choices(token)?;
+        choices.retain(|choice| cerebellum_ability::ids::validate_id("id", &choice.id).is_ok());
+        if choices
+            .iter()
+            .any(|choice| (token == Token::Contacts) != choice.kind.is_some())
+        {
+            return Err(Refusal::SourceFailed);
+        }
+        return Ok(Some(ReadReply::OfferChoices(choices)));
+    }
+    read_available(source, token, request.operation).map(|value| Some(ReadReply::Wire(value)))
 }
 
 fn read_available(
@@ -231,7 +211,9 @@ fn read_available(
     operation: ReadOperation,
 ) -> Result<Value, Refusal> {
     match operation {
-        ReadOperation::Setup => unreachable!("setup is served without read preflight"),
+        ReadOperation::Setup | ReadOperation::OfferChoices(_) => {
+            unreachable!("served separately")
+        }
         ReadOperation::Choices { key, limit, cursor } => {
             let choices = source.choices(token)?;
             let page = build_choices_page(token, &key, limit, cursor.as_deref(), choices)

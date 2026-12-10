@@ -1,5 +1,7 @@
 //! Per-agent ability grants and the process-local counters used to settle them.
 
+pub mod card_picks;
+pub mod card_text;
 mod coverage;
 mod removal;
 mod row;

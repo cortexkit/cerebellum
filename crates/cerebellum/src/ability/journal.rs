@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 use cerebellum_ability::{BoundScope, Platform, Token};
 use serde_json::{json, Map, Value};
 
-use super::{binding::Install, Refusal, CALL, SETUP};
+use super::{
+    binding::Install,
+    serving::{ReadReply, ReadResult},
+    CALL, SETUP,
+};
 use crate::{
     journal::{
         reservation::ReservationHandle, store::JournalStore, GoverningObservation, GrantDecision,
@@ -21,11 +25,12 @@ pub(super) struct Summary {
 }
 
 impl Summary {
-    pub(super) fn from_result(result: &Result<Option<Value>, Refusal>) -> Self {
+    pub(super) fn from_result(result: &ReadResult) -> Self {
         let (outcome, item_count) = match result {
             Err(refusal) => (refusal.wire().0.to_owned(), None),
             Ok(None) => ("stopped".into(), None),
-            Ok(Some(reply)) => {
+            Ok(Some(ReadReply::OfferChoices(choices))) => ("ok".into(), Some(choices.len())),
+            Ok(Some(ReadReply::Wire(reply))) => {
                 if let Some(state) = reply.get("state").and_then(Value::as_str) {
                     (state.to_owned(), None)
                 } else {
@@ -160,7 +165,7 @@ impl Reservation {
         mut self,
         store: Option<&mut JournalStore>,
         pending: &mut Option<u64>,
-        result: &Result<Option<Value>, Refusal>,
+        result: &ReadResult,
     ) -> Result<(), JournalError> {
         let Some(handle) = self.handle else {
             return Ok(());

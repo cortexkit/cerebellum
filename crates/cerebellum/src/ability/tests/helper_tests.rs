@@ -1,4 +1,8 @@
 use super::*;
+use crate::ability_grants::{
+    card_picks::{OfferedPicks, Target},
+    Reach,
+};
 use crate::{ability::helper::Helpers, ability_helper::*, terminal_arbiter::TerminalCause};
 use std::{
     collections::VecDeque,
@@ -12,6 +16,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{advance, Duration, Instant},
 };
+
+#[path = "helper_tests/offers.rs"]
+mod offers;
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -28,6 +35,8 @@ struct Config {
     status: PermissionStatus,
     prompting: bool,
     hang: bool,
+    hang_after_proceed: bool,
+    setup_status: Option<PermissionStatus>,
     fault: Fault,
     result: Value,
     choice_replies: VecDeque<Option<Value>>,
@@ -42,6 +51,8 @@ impl Default for Config {
             status: PermissionStatus::Granted,
             prompting: false,
             hang: false,
+            hang_after_proceed: false,
+            setup_status: None,
             fault: Fault::None,
             result: json!({"items":[]}),
             choice_replies: VecDeque::new(),
@@ -187,10 +198,10 @@ impl FakeChannel {
             }),
             "proceed" => {
                 self.fake.request_apis.fetch_add(1, Ordering::SeqCst);
-                if !config.hang {
-                    self.reply(Reply::Setup {
-                        status: config.status,
-                    });
+                if !config.hang && !config.hang_after_proceed {
+                    let status = config.setup_status.unwrap_or(config.status);
+                    self.fake.config.lock().unwrap().status = status;
+                    self.reply(Reply::Setup { status });
                 }
             }
             "choices" => {
