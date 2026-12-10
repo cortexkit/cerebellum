@@ -340,6 +340,50 @@ fn stored_grant_for_another_machine_is_not_visible() {
 }
 
 #[test]
+fn foreign_machine_row_survives_revoke_without_a_committed_change() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    let original = fs::read(home.path()).unwrap();
+    let store = home.store(Some("other-machine"));
+
+    assert_eq!(store.revoke(AGENT, ABILITY).unwrap(), None);
+    assert_eq!(snapshot(&store).stamp.generation, 1);
+    assert_eq!(fs::read(home.path()).unwrap(), original);
+    drop(store);
+    assert_eq!(snapshot(&home.store(Some(MACHINE))).row, Some(row()));
+}
+
+#[test]
+fn foreign_machine_row_survives_ability_removal_and_only_local_rows_are_reported() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    let original = fs::read(home.path()).unwrap();
+    let store = home.store(Some("other-machine"));
+
+    assert!(store.remove_ability(ABILITY).unwrap().is_empty());
+    assert_eq!(fs::read(home.path()).unwrap(), original);
+    let mut local = row();
+    local.agent_id = "local".into();
+    save(&store, local);
+    assert_eq!(
+        store.remove_ability(ABILITY).unwrap(),
+        [CommittedChange {
+            agent_id: "local".into(),
+            ability: ABILITY.into(),
+            state: AccessState::None,
+            row_removed: true,
+        }]
+    );
+    assert_eq!(snapshot(&store).stamp.generation, 0);
+    assert_eq!(
+        store.snapshot("local", ABILITY).unwrap().stamp.generation,
+        2
+    );
+    assert!(store.rows_for_agent("local").unwrap().is_empty());
+    assert_eq!(fs::read(home.path()).unwrap(), original);
+}
+
+#[test]
 fn pair_generations_guard_absent_revoke_write_replacement_and_removal() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));

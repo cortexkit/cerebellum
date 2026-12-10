@@ -219,7 +219,7 @@ impl AbilityGrants {
     }
 
     /// An absent pair still gets a new generation to invalidate an outstanding
-    /// offer. A stored row is inert when the machine identity is unavailable.
+    /// offer. A stored row is inert unless it belongs to this machine.
     pub fn revoke(
         &self,
         agent_id: &str,
@@ -229,16 +229,19 @@ impl AbilityGrants {
         let mut stored = self.storage.load()?;
         let pair = Pair::new(agent_id, ability);
         let removed = if self.machine_uuid.is_some() {
-            let removed = stored.remove(&pair).is_some();
-            if removed {
+            let belongs_here = stored
+                .get(&pair)
+                .is_some_and(|row| row.machine_uuid == self.machine_uuid);
+            if belongs_here {
+                stored.remove(&pair);
                 self.storage.save(&stored)?;
             }
-            removed
+            belongs_here
         } else {
             state.rows.remove(&pair).is_some()
         };
         state.bump(pair.clone());
-        if !removed && self.machine_uuid.is_none() && stored.contains_key(&pair) {
+        if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }
         Ok(Some(CommittedChange::new(pair, AccessState::None, removed)))
@@ -257,8 +260,8 @@ impl AbilityGrants {
             &mut state.rows
         };
         let mut removed = Vec::new();
-        rows.retain(|pair, _| {
-            if pair.ability != ability {
+        rows.retain(|pair, row| {
+            if pair.ability != ability || row.machine_uuid != self.machine_uuid {
                 return true;
             }
             removed.push(pair.clone());
