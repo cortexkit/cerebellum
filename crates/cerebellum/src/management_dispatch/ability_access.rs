@@ -1,5 +1,7 @@
 //! Settings operations for per-agent ability access.
 
+mod grant;
+
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 use cerebellum_ability::{
@@ -91,6 +93,12 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
 struct Params<'a> {
     agent_id: &'a str,
     ability: &'a str,
+    grant: Option<GrantParams<'a>>,
+}
+
+struct GrantParams<'a> {
+    reach_digest: &'a str,
+    picks: BTreeMap<String, Vec<String>>,
 }
 
 impl<'a> Params<'a> {
@@ -121,18 +129,42 @@ impl<'a> Params<'a> {
             }
             ability
         };
-        if method == GRANT {
-            member(params, "reach_digest", "/reach_digest", Value::as_str)?;
-            let picks = member(params, "picks", "/picks", Value::as_object)?;
-            for (section, ids) in picks {
+        let grant = (method == GRANT)
+            .then(|| GrantParams::parse(params))
+            .transpose()?;
+        Ok(Self {
+            agent_id,
+            ability,
+            grant,
+        })
+    }
+}
+
+impl<'a> GrantParams<'a> {
+    fn parse(params: &'a Map<String, Value>) -> Result<Self, Value> {
+        let reach_digest = member(params, "reach_digest", "/reach_digest", Value::as_str)?;
+        let picks = member(params, "picks", "/picks", Value::as_object)?;
+        let picks = picks
+            .iter()
+            .map(|(section, ids)| {
                 let path = pointer("/picks", section);
                 let ids = ids.as_array().ok_or_else(|| invalid(&path, "wrong_type"))?;
-                if let Some(index) = ids.iter().position(|id| !id.is_string()) {
-                    return Err(invalid(format!("{path}/{index}"), "wrong_type"));
-                }
-            }
-        }
-        Ok(Self { agent_id, ability })
+                let ids = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        id.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid(format!("{path}/{index}"), "wrong_type"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok((section.clone(), ids))
+            })
+            .collect::<Result<_, Value>>()?;
+        Ok(Self {
+            reach_digest,
+            picks,
+        })
     }
 }
 
@@ -176,6 +208,16 @@ fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
     platform.tokens().iter().map(|&token| {
         parse_builtin(builtin_manifest(token)).expect("the compiled-in ability manifest is valid")
     })
+}
+
+fn resolve_package(planes: &Planes, name: &str) -> Option<Package> {
+    #[cfg(test)]
+    if !name.starts_with("@cortexkit/") {
+        if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
+            return resolve(name);
+        }
+    }
+    builtins(planes.management.abilities.platform).find(|p| p.manifest()["name"] == name)
 }
 
 fn state(row: Option<&GrantRow>) -> AccessState {
@@ -241,9 +283,17 @@ pub(super) async fn handle(
         None => Some(refusal("operator_authority_required")),
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
-            Ok(params) => dispatch(planes, facts, gate.clone(), method, caller, params)
-                .await
-                .unwrap_or_else(|error| Some(refusal(error.code()))),
+            Ok(params) => dispatch(
+                planes,
+                facts,
+                gate.clone(),
+                method,
+                caller,
+                params,
+                (frame, writer),
+            )
+            .await
+            .unwrap_or_else(|error| Some(refusal(error.code()))),
         },
     };
     if let Some(reply) = reply.filter(|_| !gate.gate.stopped()) {
@@ -268,6 +318,7 @@ async fn dispatch(
     method: &str,
     caller: Caller,
     params: Params<'_>,
+    (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
     let store = planes
         .management
@@ -295,21 +346,7 @@ async fn dispatch(
         ));
     }
 
-    let resolve =
-        || Ok::<_, Infallible>(builtins(platform).find(|p| p.manifest()["name"] == params.ability));
-    if method == GRANT {
-        // Check the store and name without creating a row or triggering Removal.
-        // Until confirmation is wired, this path must not mutate the store.
-        store.snapshot(params.agent_id, params.ability)?;
-        let outcome = match resolve() {
-            Ok(Some(_)) => {
-                json!({"outcome": "operator_confirmation_unavailable", "detail": {"reason": "unsupported"}})
-            }
-            Ok(None) => refusal("ability_unknown"),
-            Err(error) => match error {},
-        };
-        return Ok(Some(outcome));
-    }
+    let resolve = || Ok::<_, Infallible>(resolve_package(planes, params.ability));
     let publish = |change| planes.calls.events.ability_access_changed(change);
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
@@ -335,6 +372,18 @@ async fn dispatch(
         NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
         NamedResolution::Invalid(error) => match error {},
     };
+    if let Some(request) = params.grant {
+        let call = grant::Call {
+            frame,
+            writer,
+            facts,
+            planes,
+            gate,
+        };
+        return call
+            .run(store, params.agent_id, package, grant.stamp, request)
+            .await;
+    }
     let version = AbilityVersion::from_package(&package);
     let row = covering(grant.row.as_ref(), &version);
     if method == GET {
@@ -356,6 +405,16 @@ async fn dispatch(
         result["picks"] = surviving_ids(&offer, row, &version);
     }
     Ok(Some(json!({"result": result})))
+}
+
+#[cfg(test)]
+type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Fixtures {
+    resolve: Option<TestResolver>,
+    before_grant_commit: Option<crate::RouteTestHandler>,
 }
 
 #[cfg(test)]

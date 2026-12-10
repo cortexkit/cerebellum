@@ -1,0 +1,635 @@
+use super::*;
+
+use crate::ability_grants::{
+    card_text::FleetIdentity,
+    turn_on::{CallAnswer, CallChoices, TurnOnSettlement},
+};
+use crate::cingulate_client::{
+    desk::ConsentDesk,
+    features::CingulateFeatures,
+    live_call::{CallHold, LiveCall},
+    wire, Reply, ScriptedCingulate,
+};
+use crate::login_capture::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
+use crate::test_support::HANG_GUARD;
+
+const EXAMPLE: &str = "@example/ability-notes";
+
+fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {
+    Frame::build(
+        ty,
+        crate::control_flags(),
+        channel,
+        epoch,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap()
+}
+
+fn body(frame: &Frame) -> Value {
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+async fn recv(outgoing: &mut mpsc::Receiver<Frame>) -> Frame {
+    tokio::time::timeout(HANG_GUARD, outgoing.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn choices(f: &Fixture, ability: &str) -> Value {
+    call(
+        &f.planes,
+        CHOICES,
+        json!({"agent_id": AGENT, "ability": ability}),
+    )
+    .await["result"]
+        .clone()
+}
+
+fn grant_params(choices: &Value, picks: Value) -> Value {
+    json!({"agent_id": AGENT, "ability": choices["ability"], "reach_digest": choices["reach_digest"], "picks": picks})
+}
+
+fn first_pick(choices: &Value) -> Value {
+    let section = &choices["sections"][0];
+    json!({section["key"].as_str().unwrap(): [section["options"][0]["id"]]})
+}
+
+async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: Value) {
+    crate::handle_frame(
+        frame(
+            FrameType::Request,
+            19,
+            1,
+            corr,
+            json!({"method": GRANT, "params": params}),
+        ),
+        writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+}
+
+async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>, summary: &str) -> u64 {
+    let request = recv(outgoing).await;
+    assert_eq!(
+        (
+            request.header.ty,
+            request.header.channel,
+            request.header.epoch
+        ),
+        (FrameType::Request, 0, 0)
+    );
+    assert_eq!(
+        body(&request),
+        json!({"op":"operator.confirm", "summary":summary, "route_channel":19, "route_epoch":1})
+    );
+    request.header.corr
+}
+
+fn check_reply(f: &Fixture, corr: u64, kind: FrameType, body: Value) {
+    assert!(crate::deliver_control_reply(
+        &frame(kind, 0, 0, corr, body),
+        &f.planes
+    ));
+}
+
+fn allow(f: &Fixture, corr: u64) {
+    check_reply(
+        f,
+        corr,
+        FrameType::Response,
+        json!({"op":"operator.confirm", "outcome":"confirmed"}),
+    );
+}
+
+async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
+    let reply = recv(outgoing).await;
+    assert_eq!(
+        (
+            reply.header.ty,
+            reply.header.channel,
+            reply.header.epoch,
+            reply.header.corr
+        ),
+        (FrameType::Response, 19, 1, corr)
+    );
+    body(&reply)
+}
+
+fn notices(f: &Fixture) -> Vec<Value> {
+    f.planes.calls.events.drain_queued_access_changes()
+}
+
+fn assert_no_effect(f: &Fixture, ability: &str) {
+    assert!(f.store().snapshot(AGENT, ability).unwrap().row.is_none());
+    assert!(notices(f).is_empty());
+}
+
+async fn audit(f: &Fixture) -> Vec<Value> {
+    f.planes
+        .browser
+        .journal_export_for_test()
+        .await
+        .lines()
+        .filter_map(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["detail"]["event"] != "operator.confirm" {
+                return None;
+            }
+            assert_eq!(row["detail"]["operation"], GRANT);
+            Some(row["detail"].clone())
+        })
+        .collect()
+}
+
+fn example(f: &mut Fixture) -> Arc<Mutex<Option<Value>>> {
+    let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Calendar)).unwrap();
+    manifest["name"] = json!(EXAMPLE);
+    manifest["title"] = json!("Notes");
+    manifest["reach"]["stores"] = json!([]);
+    manifest["reach"]["apps"] = json!([
+        {"title":"Editor", "linux":{"desktop_id":"org.example.editor.desktop"}},
+        {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
+    ]);
+    let manifest = Arc::new(Mutex::new(Some(manifest)));
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_access_fixture
+        .resolve = Some(Box::new({
+        let manifest = manifest.clone();
+        move |name| {
+            assert_eq!(name, EXAMPLE);
+            manifest
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|value| parse_builtin(&serde_json::to_vec(value).unwrap()).unwrap())
+        }
+    }));
+    manifest
+}
+
+#[tokio::test]
+async fn validation_refuses_before_sending_a_check() {
+    let f = Fixture::new();
+    {
+        let mut choices = f.choices.lock().unwrap();
+        *choices = (0..65)
+            .map(|id| ScopeChoice {
+                id: format!("source-{id}"),
+                label: format!("Calendar {id}"),
+                account: None,
+                kind: None,
+            })
+            .collect();
+    }
+    let offered = choices(&f, ABILITY).await;
+    let ids: Vec<_> = offered["sections"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| &option["id"])
+        .collect();
+    for (picks, reason) in [
+        (json!({"unexpected": []}), "not_offered"),
+        (json!({"calendar": ["not-listed"]}), "not_offered"),
+        (json!({"calendar": []}), "no_picks"),
+        (json!({"calendar": ids}), "too_many_picks"),
+    ] {
+        assert_eq!(
+            call(&f.planes, GRANT, grant_params(&offered, picks)).await,
+            invalid("picks", reason)
+        );
+    }
+    let mut stale = grant_params(&offered, first_pick(&offered));
+    stale["reach_digest"] = json!("sha256:stale");
+    assert_eq!(
+        call(&f.planes, GRANT, stale).await,
+        refusal("ability_changed")
+    );
+    assert_no_effect(&f, ABILITY);
+    assert!(audit(&f).await.is_empty());
+}
+
+#[derive(Clone)]
+struct Fleet(String);
+
+impl CookieVault for Fleet {
+    fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn VaultRoute>) })
+    }
+}
+
+impl VaultRoute for Fleet {
+    fn call<'a>(
+        &'a mut self,
+        request: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+        Box::pin(async move {
+            assert_eq!(request, br#"{"method":"agent.fleet_identity","params":{}}"#);
+            Ok(serde_json::to_vec(&json!({"result":{"token":"fleet","agents":[{"agentId": AGENT,"displayName": self.0}]}})).unwrap())
+        })
+    }
+}
+
+fn name(f: &mut Fixture, value: String) {
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_fleet_identity = Some(FleetIdentity::for_test(Fleet(value)));
+}
+
+#[tokio::test]
+async fn invalid_summary_is_audited_without_sending_a_check() {
+    let mut f = Fixture::new();
+    name(&mut f, "x".repeat(200));
+    let offer = choices(&f, ABILITY).await;
+    let refusal = json!({"outcome":"operator_confirmation_unavailable", "detail":{"reason":"summary_invalid"}});
+    assert_eq!(
+        call(&f.planes, GRANT, grant_params(&offer, first_pick(&offer))).await,
+        refusal
+    );
+    assert_no_effect(&f, ABILITY);
+    let audit = audit(&f).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["reason"], "summary_invalid");
+}
+
+#[tokio::test]
+async fn confirmed_grant_preserves_displayed_app_after_manifest_reorder() {
+    let mut f = Fixture::new();
+    let manifest = example(&mut f);
+    name(&mut f, "Lin".into());
+    let offer = choices(&f, EXAMPLE).await;
+    assert_eq!(
+        offer["sections"][0]["options"][0]["label"],
+        "org.example.editor.desktop"
+    );
+    manifest.lock().unwrap().as_mut().unwrap()["reach"]["apps"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+
+    let before = f.store().snapshot(AGENT, EXAMPLE).unwrap().stamp;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Notes for Lin").await;
+    assert_no_effect(&f, EXAMPLE);
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"result":{"state":"granted"}})
+    );
+    let after = f.store().snapshot(AGENT, EXAMPLE).unwrap();
+    let row = after.row.unwrap();
+    assert_eq!(row.picks.apps, ["Editor"]);
+    assert_eq!(row.reach_digest, offer["reach_digest"]);
+    assert_eq!(after.stamp.generation, before.generation + 1);
+    assert_eq!(after.stamp.removal_epoch, before.removal_epoch);
+    assert_eq!(
+        notices(&f),
+        [json!({"agent_id":AGENT,"ability":EXAMPLE,"state":"granted"})]
+    );
+    assert_eq!(
+        call(&f.planes, GET, json!({"agent_id":AGENT,"ability":EXAMPLE})).await,
+        json!({"result":{"state":"granted"}})
+    );
+    let audit = audit(&f).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["outcome"], "confirmed");
+}
+
+#[tokio::test]
+async fn reach_acts_and_removal_epoch_each_invalidate_a_waiting_grant() {
+    for kind in ["reach", "acts", "removal"] {
+        let mut f = Fixture::new();
+        let manifest = example(&mut f);
+        let offer = choices(&f, EXAMPLE).await;
+        let (writer, mut outgoing) = mpsc::channel(8);
+        start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+        let check = confirmation(&mut outgoing, "Turn on Notes for this Alfonso").await;
+        if kind == "removal" {
+            let old = manifest.lock().unwrap().take();
+            assert_eq!(
+                call(&f.planes, GET, json!({"agent_id":AGENT,"ability":EXAMPLE})).await,
+                refusal("ability_unknown")
+            );
+            *manifest.lock().unwrap() = old;
+        } else {
+            let mut manifest = manifest.lock().unwrap();
+            let manifest = manifest.as_mut().unwrap();
+            if kind == "reach" {
+                manifest["reach"]["sites"] = json!(["https://example.com"]);
+            } else {
+                manifest["operations"][0]["acts"] = json!(true);
+            }
+        }
+        allow(&f, check);
+        assert_eq!(
+            reply(&mut outgoing, 7).await,
+            refusal("ability_changed"),
+            "{kind}"
+        );
+        assert_no_effect(&f, EXAMPLE);
+        assert_eq!(audit(&f).await.len(), 1, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_disappearing_picked_id_invalidates_a_waiting_grant() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    f.choices
+        .lock()
+        .unwrap()
+        .retain(|choice| choice.id != "live");
+    allow(&f, check);
+    assert_eq!(reply(&mut outgoing, 7).await, refusal("ability_changed"));
+    assert_no_effect(&f, ABILITY);
+}
+
+#[tokio::test]
+async fn revoke_of_an_absent_row_invalidates_a_waiting_grant() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    assert_eq!(
+        call(&f.planes, REVOKE, params(REVOKE)).await,
+        json!({"result":{"state":"none"}})
+    );
+    allow(&f, check);
+    assert_eq!(reply(&mut outgoing, 7).await, refusal("ability_changed"));
+    assert_no_effect(&f, ABILITY);
+}
+
+#[tokio::test]
+async fn only_the_first_confirmed_grant_commits() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let older = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let second_pick = json!({"calendar":[offer["sections"][0]["options"][1]["id"]]});
+    start(&f, &writer, 8, grant_params(&offer, second_pick)).await;
+    let newer = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    assert_ne!(older, newer);
+    allow(&f, newer);
+    assert_eq!(
+        reply(&mut outgoing, 8).await,
+        json!({"result":{"state":"granted"}})
+    );
+    let after = f.store().snapshot(AGENT, ABILITY).unwrap();
+    allow(&f, older);
+    assert_eq!(reply(&mut outgoing, 7).await, refusal("ability_changed"));
+    assert_eq!(f.store().snapshot(AGENT, ABILITY).unwrap(), after);
+    assert_eq!(
+        after.row.unwrap().picks.stores[Token::Calendar.as_str()],
+        ["other"]
+    );
+    assert_eq!(
+        notices(&f),
+        [json!({"agent_id":AGENT,"ability":ABILITY,"state":"granted"})]
+    );
+    assert_eq!(audit(&f).await.len(), 2);
+}
+
+#[tokio::test]
+async fn refused_confirmation_outcomes_are_audited_once_without_a_row_or_event() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    for (index, (kind, answer, reason)) in [
+        (FrameType::Error, json!({"code":"operator_declined","message":"refused"}), None),
+        (FrameType::Error, json!({"code":"operator_declined","message":"refused","detail":{"reason":"backoff","retry_after_ms":1234}}), None),
+        (FrameType::Error, json!({"code":"operator_presence_unavailable","message":"refused"}), Some("presence_unavailable")),
+        (FrameType::Error, json!({"code":"unsupported_control_frame","message":"refused"}), Some("unsupported")),
+        (FrameType::Error, json!({"code":"operator_request_not_permitted","message":"refused"}), Some("not_permitted")),
+        (FrameType::Response, json!({"op":"operator.confirm","outcome":"other"}), Some("not_confirmed")),
+        (FrameType::Error, json!({"code":"operator_summary_invalid","message":"refused"}), Some("summary_invalid")),
+        (FrameType::Error, json!({"code":"operator_declined","message":"refused","detail":{"reason":"caller_cancelled"}}), Some("cancelled")),
+    ].into_iter().enumerate() {
+        let (writer, mut outgoing) = mpsc::channel(8);
+        let corr = 7 + index as u64;
+        start(&f, &writer, corr, grant_params(&offer, first_pick(&offer))).await;
+        let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+        check_reply(&f, check, kind, answer);
+        let expected = match reason {
+            None => refusal("operator_confirmation_declined"),
+            Some(reason) => json!({"outcome":"operator_confirmation_unavailable","detail":{"reason":reason}}),
+        };
+        assert_eq!(reply(&mut outgoing, corr).await, expected);
+        assert_no_effect(&f, ABILITY);
+        let entries = audit(&f).await;
+        assert_eq!(entries.len(), index + 1);
+        assert_eq!(entries[index]["outcome"], expected["outcome"]);
+        assert_eq!(entries[index]["reason"].as_str(), reason);
+    }
+}
+
+#[tokio::test]
+async fn management_cancel_after_confirmation_cannot_commit() {
+    let mut f = Fixture::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_access_fixture
+        .before_grant_commit = Some(Arc::new({
+        let (entered, release) = (entered.clone(), release.clone());
+        move || {
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        }
+    }));
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    allow(&f, check);
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    crate::handle_frame(
+        frame(FrameType::Cancel, 19, 1, 7, Value::Null),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    release.notify_one();
+    assert_eq!(reply(&mut outgoing, 7).await, refusal("cancelled"));
+    assert!(f.planes.routes.get(19, 1).is_some());
+    assert_no_effect(&f, ABILITY);
+    let audit = audit(&f).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["outcome"], "confirmed");
+}
+
+#[tokio::test]
+async fn restart_drain_keeps_the_grant_in_flight_through_its_terminal_reply() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(1);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    // Hold the writer full while the arbiter tries to forward the withdrawal and reply.
+    writer
+        .send(frame(FrameType::Pong, 0, 0, 123, Value::Null))
+        .await
+        .unwrap();
+    crate::handle_frame(
+        frame(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
+        ),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    assert!(f.planes.drain_notice.get().is_some());
+    assert!(f.planes.health.oldest_in_flight_instant().is_some());
+    assert_eq!(recv(&mut outgoing).await.header.ty, FrameType::Pong);
+    let withdrawal = recv(&mut outgoing).await;
+    assert_eq!(
+        (withdrawal.header.ty, withdrawal.header.corr),
+        (FrameType::Cancel, check)
+    );
+    assert_eq!(reply(&mut outgoing, 7).await, refusal("module_draining"));
+    tokio::time::timeout(HANG_GUARD, async {
+        while f.planes.health.oldest_in_flight_instant().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_no_effect(&f, ABILITY);
+    let audit = audit(&f).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["reason"], "cancelled");
+}
+
+#[tokio::test]
+async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_order() {
+    for settings_first in [true, false] {
+        let f = Fixture::new();
+        let service = ScriptedCingulate::new().accept_execution_reports();
+        service.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            card_presence: true,
+            no_expiry: true,
+            option_group: true,
+            single_use: false,
+            secret_use_approval: false,
+        }));
+        let desk = ConsentDesk::new(Arc::new(service.clone()));
+        let scope = ScopeStamp::new(
+            principal("prefrontal"),
+            "turn-on-session",
+            1,
+            ScopeKind::Head,
+        )
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
+        .with_owner_authorized(true);
+        struct Held;
+        impl CallHold for Held {
+            fn held(&self) -> bool {
+                true
+            }
+        }
+        let live = LiveCall::new(Some(&scope), Arc::new(Held)).unwrap();
+        let mut session = desk.session(&live).await.unwrap();
+        let pkg = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+        let version = AbilityVersion::from_package(&pkg);
+        let source = CallChoices {
+            planes: &f.planes,
+            facts: &desktop(),
+            gate: Arc::new(TerminalArbiter::new(request(json!({})))),
+        };
+        let offered = OfferedPicks::read_attended_miss(
+            &session,
+            &f.planes,
+            source.facts,
+            source.gate.clone(),
+            &version.reach,
+            |_| None,
+        )
+        .await
+        .unwrap();
+        let ask = "el_ability";
+        service.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id": ask})),
+        );
+        let filed = f
+            .store()
+            .file_turn_on(&mut session, &pkg, offered, None)
+            .await
+            .unwrap();
+        let settlement = TurnOnSettlement {
+            grants: f.store(),
+            resolve: &|_| Some(version.clone()),
+            choices: &source,
+            publish: &|change| f.planes.calls.events.ability_access_changed(change),
+        };
+        let offer = choices(&f, ABILITY).await;
+        let settings_pick = json!({"calendar":[offer["sections"][0]["options"][1]["id"]]});
+        let (writer, mut outgoing) = mpsc::channel(8);
+        start(&f, &writer, 7, grant_params(&offer, settings_pick)).await;
+        let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+        if settings_first {
+            allow(&f, check);
+            assert_eq!(
+                reply(&mut outgoing, 7).await,
+                json!({"result":{"state":"granted"}})
+            );
+        }
+
+        service.then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(json!({
+                "elicitation_id": ask, "state": "answered", "answered_choice_id": "allow",
+                "presence": "verified", "picks_digest": filed.offered.picks_digest,
+                "selections": first_pick(&offer),
+            })),
+        );
+        let CallAnswer::Covered { row, stamp } = settlement
+            .await_filed(
+                &mut session,
+                &filed,
+                Duration::from_secs(60),
+                std::future::pending(),
+            )
+            .await
+        else {
+            panic!("the parked call must proceed under the winning grant")
+        };
+        let expected = if settings_first { "other" } else { "live" };
+        assert_eq!(row.picks.stores[Token::Calendar.as_str()], [expected]);
+        assert_eq!(stamp.generation, 1);
+        if !settings_first {
+            allow(&f, check);
+            assert_eq!(reply(&mut outgoing, 7).await, refusal("ability_changed"));
+        }
+        let after = f.store().snapshot(AGENT, ABILITY).unwrap();
+        assert_eq!(after.row.as_ref(), Some(row.as_ref()));
+        assert_eq!(after.stamp, stamp);
+        assert_eq!(
+            notices(&f),
+            [json!({"agent_id":AGENT,"ability":ABILITY,"state":"granted"})]
+        );
+    }
+}

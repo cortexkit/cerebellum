@@ -131,15 +131,18 @@ impl StatusSource for FakeStatus {
 }
 
 impl AbilityPlane {
-    pub(crate) fn for_access_tests(platform: Platform, choices: Vec<serving::ScopeChoice>) -> Self {
-        struct Choices(Vec<serving::ScopeChoice>);
+    pub(crate) fn for_access_tests(
+        platform: Platform,
+        choices: Arc<Mutex<Vec<serving::ScopeChoice>>>,
+    ) -> Self {
+        struct Choices(Arc<Mutex<Vec<serving::ScopeChoice>>>);
         impl StatusSource for Choices {
             fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
                 FakeStatus::default().status(tokens)
             }
 
             fn choices(&self, _: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
-                Ok(self.0.clone())
+                Ok(self.0.lock().unwrap().clone())
             }
         }
         Self::new(platform, Arc::new(Choices(choices)), true)

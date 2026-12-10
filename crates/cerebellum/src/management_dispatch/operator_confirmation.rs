@@ -70,7 +70,6 @@ impl Outcome {
     }
 }
 
-#[allow(dead_code, reason = "ability_access.grant calls this")]
 pub(crate) async fn confirm(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,

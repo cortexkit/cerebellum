@@ -22,18 +22,29 @@ pub const APPS: &str = "Apps it may use";
 pub const SITES: &str = "Sites it may open";
 
 pub struct FleetIdentity {
-    route: ClaustrumVault,
+    route: Box<dyn CookieVault>,
 }
 
 impl FleetIdentity {
     pub fn supervised(connection_file: PathBuf, module_id: String) -> Self {
         Self {
-            route: ClaustrumVault::management(connection_file, module_id, "entorhinal"),
+            route: Box::new(ClaustrumVault::management(
+                connection_file,
+                module_id,
+                "entorhinal",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(route: impl CookieVault + 'static) -> Self {
+        Self {
+            route: Box::new(route),
         }
     }
 
     pub async fn name(&self, agent_id: &str) -> Option<String> {
-        read_name(&self.route, agent_id).await
+        read_name(self.route.as_ref(), agent_id).await
     }
 }
 

@@ -2247,6 +2247,12 @@ fn prepare_module(
                 config.module_id.clone(),
             ))),
     );
+    Arc::get_mut(&mut planes.management)
+        .expect("startup owns the management plane")
+        .ability_fleet_identity = Some(ability_grants::card_text::FleetIdentity::supervised(
+        config.connection_file_path.clone(),
+        config.module_id.clone(),
+    ));
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
     // bind the extension listener leaves the Chrome extension disconnected;

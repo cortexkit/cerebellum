@@ -102,6 +102,12 @@ pub struct CommittedChange {
     pub row_removed: bool,
 }
 
+pub(crate) enum GrantCommit {
+    Saved(CommittedChange),
+    Stale,
+    Stopped,
+}
+
 impl CommittedChange {
     fn new(pair: Pair, state: AccessState, row_removed: bool) -> Self {
         Self {
@@ -247,6 +253,26 @@ impl AbilityGrants {
     ) -> Result<Option<CommittedChange>, StoreError> {
         let mut state = self.lock()?;
         self.compare_and_write_locked(&mut state, row, expected)
+    }
+
+    /// Settings grants must still own a live request once they acquire the
+    /// store lock. A request can end while waiting for another writer.
+    pub(crate) fn commit_settings_grant(
+        &self,
+        row: GrantRow,
+        expected: Stamp,
+        live: impl FnOnce() -> bool,
+    ) -> Result<GrantCommit, StoreError> {
+        let mut state = self.lock()?;
+        if !live() {
+            return Ok(GrantCommit::Stopped);
+        }
+        Ok(
+            match self.compare_and_write_locked(&mut state, row, expected)? {
+                Some(change) => GrantCommit::Saved(change),
+                None => GrantCommit::Stale,
+            },
+        )
     }
 
     fn compare_and_write_locked(

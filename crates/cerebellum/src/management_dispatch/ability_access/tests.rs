@@ -1,6 +1,8 @@
 use super::*;
 
-use std::{fs, time::Duration};
+mod grant;
+
+use std::{fs, sync::Mutex, time::Duration};
 
 use cerebellum_ability::{page::ScopeChoice, Token};
 use cortexkit_test_support::ScratchDir;
@@ -99,6 +101,7 @@ async fn call(planes: &Planes, method: &str, params: Value) -> Value {
 struct Fixture {
     planes: Planes,
     home: ScratchDir,
+    choices: Arc<Mutex<Vec<ScopeChoice>>>,
 }
 
 impl Fixture {
@@ -110,25 +113,28 @@ impl Fixture {
             home.path(),
             Some("machine".into()),
         ));
-        management.abilities = crate::ability::AbilityPlane::for_access_tests(
-            Platform::Linux,
-            vec![
-                ScopeChoice {
-                    id: "live".into(),
-                    label: "Work".into(),
-                    account: None,
-                    kind: None,
-                },
-                ScopeChoice {
-                    id: "other".into(),
-                    label: "Work".into(),
-                    account: None,
-                    kind: None,
-                },
-            ],
-        );
+        let choices = Arc::new(Mutex::new(vec![
+            ScopeChoice {
+                id: "live".into(),
+                label: "Work".into(),
+                account: None,
+                kind: None,
+            },
+            ScopeChoice {
+                id: "other".into(),
+                label: "Work".into(),
+                account: None,
+                kind: None,
+            },
+        ]));
+        management.abilities =
+            crate::ability::AbilityPlane::for_access_tests(Platform::Linux, choices.clone());
         planes.routes.insert(19, 1, desktop());
-        Self { planes, home }
+        Self {
+            planes,
+            home,
+            choices,
+        }
     }
 
     fn store(&self) -> &AbilityGrants {
@@ -536,7 +542,7 @@ async fn grant_wire_request_has_300_seconds_and_never_grants_without_a_check() {
     }));
     assert_eq!(
         call(&fixture.planes, GRANT, params(GRANT)).await,
-        json!({"outcome":"operator_confirmation_unavailable","detail":{"reason":"unsupported"}})
+        refusal("ability_changed")
     );
     let remaining = seen.lock().unwrap().unwrap();
     assert!(remaining >= crate::computer_capability::operator_confirm::CONFIRM_LIMIT);

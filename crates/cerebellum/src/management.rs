@@ -472,6 +472,9 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<crate::ability_grants::AbilityGrants>,
+    pub(crate) ability_fleet_identity: Option<crate::ability_grants::card_text::FleetIdentity>,
+    #[cfg(test)]
+    pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
     /// The computer plane's app and takeover grants, and the questions out
     /// for them.
@@ -806,6 +809,9 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(crate::ability_grants::AbilityGrants::in_memory()),
+            ability_fleet_identity: None,
+            #[cfg(test)]
+            ability_access_fixture: Default::default(),
             unified_grants: None,
             computer_grants,
             app_state_sessions: Arc::new(AppStateSessions::new()),
