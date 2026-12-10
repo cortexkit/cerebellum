@@ -126,10 +126,6 @@ fn management_surface() -> ProviderRole {
         concurrency: Concurrency::ModuleManaged,
         operations: [
             (cortexkit_role_tool_display::DISPLAY_READ, "Read recent call-time display arguments by record id. Only the single attested tool-display module may read them."),
-            (crate::ability::DESCRIBE, "Describe declared personal-data abilities, their schemas and current source availability."),
-            (crate::ability::SCOPE_CHOICES, "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
-            (crate::ability::SETUP, "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
-            (crate::ability::CALL, "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
             (crate::management_dispatch::ability_access::CHOICES, "List the choices the operator can grant for one agent and ability."),
             (crate::management_dispatch::ability_access::GRANT, "Grant one agent the selected ability access after the operator confirms."),
             (crate::management_dispatch::ability_access::REVOKE, "Remove one agent's access to an ability without asking for confirmation."),
@@ -1079,10 +1075,6 @@ mod tests {
             advertised,
             vec![
                 cortexkit_role_tool_display::DISPLAY_READ,
-                crate::ability::DESCRIBE,
-                crate::ability::SCOPE_CHOICES,
-                crate::ability::SETUP,
-                crate::ability::CALL,
                 "ability_access.choices",
                 "ability_access.grant",
                 "ability_access.revoke",

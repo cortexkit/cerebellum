@@ -1,9 +1,6 @@
 use super::*;
-use crate::ability::{
-    binding::{BindingEntry, BindingRead, BindingReader, BindingRecord},
-    eds::{
-        self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
-    },
+use crate::ability::eds::{
+    self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
 };
 use cerebellum_ability::events::occurrence_id;
 use std::collections::BTreeMap;
@@ -95,38 +92,12 @@ impl Client for FakeClient {
     }
 }
 
-struct EdsBinding;
-impl BindingReader for EdsBinding {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async {
-            Ok(BindingRecord {
-                install_id: "eds-fixture".into(),
-                version: "1".into(),
-                _description: Value::Null,
-                entries: Platform::Linux
-                    .tokens()
-                    .iter()
-                    .map(|&token| BindingEntry {
-                        key: token.as_str().into(),
-                        token,
-                        ids: ["bound".into(), "other".into()].into(),
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
-
 fn eds_fixture(data: FakeData) -> (Planes, Arc<Mutex<Vec<String>>>) {
     let calls = data.calls.clone();
-    let mut planes = fixture(
+    let planes = fixture(
         Arc::new(EdsSource::new(Some(Arc::new(data)))),
         Platform::Linux,
     );
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(EdsBinding);
     (planes, calls)
 }
 fn source(token: Token, uid: &str) -> EdsContainer {

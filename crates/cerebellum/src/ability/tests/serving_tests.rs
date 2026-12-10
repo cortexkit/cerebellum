@@ -1,8 +1,5 @@
 use super::*;
-use crate::ability::{
-    binding::{BindingEntry, BindingRead, BindingRecord},
-    serving::{ScopeChoice, SourceRead, SourceRecord},
-};
+use crate::ability::serving::{ScopeChoice, SourceRead, SourceRecord};
 use cerebellum_ability::{filter::TaggedItem, items::*, time::ReminderDue, Item};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,30 +13,8 @@ mod journal_tests;
 mod outlook_guard_tests;
 #[path = "outlook_source_tests.rs"]
 mod outlook_source_tests;
-
-struct Bound;
-impl BindingReader for Bound {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async {
-            Ok(BindingRecord {
-                install_id: "install".into(),
-                version: "1".into(),
-                _description: Value::Null,
-                entries: Platform::MacOs
-                    .tokens()
-                    .iter()
-                    .flat_map(|&token| {
-                        ["first", "second"].map(move |key| BindingEntry {
-                            key: format!("{}-{key}", token.as_str()),
-                            token,
-                            ids: ["bound", "also-bound", "other"].map(str::to_owned).into(),
-                        })
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
+#[path = "reader_cases.rs"]
+mod reader_cases;
 
 struct Data {
     items: Vec<Item>,
@@ -121,12 +96,7 @@ impl StatusSource for Data {
 
 fn setup(data: Data, platform: Platform) -> (Planes, Arc<Data>) {
     let source = Arc::new(data);
-    let mut planes = fixture(source.clone(), platform);
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(Bound);
-    (planes, source)
+    (fixture(source.clone(), platform), source)
 }
 
 fn call(token: Token, op: &str, args: Value) -> Value {
@@ -135,26 +105,13 @@ fn call(token: Token, op: &str, args: Value) -> Value {
 }
 
 async fn reserved(planes: &Planes, request_body: Value) -> Frame {
-    let frame = request(request_body.clone());
-    let gate = Arc::new(TerminalArbiter::new(frame.clone()));
     let method = request_body["method"].as_str().unwrap();
     let route = if method == CALL {
         flow()
     } else {
         facts("prefrontal")
     };
-    let result = dispatch(
-        &planes.management.abilities,
-        &planes.browser,
-        &route,
-        method,
-        request_body.as_object().unwrap(),
-        gate.clone(),
-    )
-    .await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    respond(&frame, &tx, &gate, result).await.unwrap();
-    rx.recv().await.unwrap()
+    exchange(planes, &route, request_body).await
 }
 
 fn item(token: Token, id: &str, container: &str) -> Item {
@@ -449,7 +406,7 @@ async fn reply_byte_cut_keeps_whole_items_and_normalized_truncation_flags() {
 }
 
 #[tokio::test]
-async fn production_dispatch_serves_with_a_real_journal_reservation() {
+async fn internal_reader_serves_with_a_real_journal_reservation() {
     let (planes, source) = setup(
         Data {
             items: vec![item(Token::Calendar, "one", "bound")],
@@ -464,7 +421,19 @@ async fn production_dispatch_serves_with_a_real_journal_reservation() {
             .len(),
         1
     );
-    assert_eq!(body(&exchange(&planes, &facts("prefrontal"), json!({"method":SCOPE_CHOICES,"params":{"token":Token::Calendar.as_str(),"key":"calendar"}})).await)["choices"], json!([]));
+    let choices = planes
+        .management
+        .abilities
+        .offer_choices(
+            &planes.browser,
+            &facts("prefrontal"),
+            Arc::new(TerminalArbiter::new(request(json!({})))),
+            Token::Calendar,
+            PickRequest::Grant,
+        )
+        .await
+        .unwrap();
+    assert!(choices.is_empty());
     assert_eq!(source.calls.load(Ordering::SeqCst), 4);
     assert_eq!(
         planes
@@ -475,51 +444,6 @@ async fn production_dispatch_serves_with_a_real_journal_reservation() {
             .count(),
         2
     );
-}
-
-#[tokio::test]
-async fn non_mac_setup_neither_uses_source_nor_takes_a_busy_unit() {
-    for platform in [Platform::Windows, Platform::Linux] {
-        for unavailable in [
-            None,
-            Some("permission_missing"),
-            Some("source_unresponsive"),
-        ] {
-            let (planes, source) = setup(
-                Data {
-                    unavailable,
-                    ..Default::default()
-                },
-                platform,
-            );
-            let unit = planes
-                .management
-                .abilities
-                .units
-                .for_token(Token::Calendar)
-                .unwrap();
-            let holder = unit
-                .arrive(Arc::new(TerminalArbiter::new(request(
-                    json!({"method":SETUP}),
-                ))))
-                .unwrap()
-                .wait()
-                .await
-                .unwrap();
-            for &token in platform.tokens() {
-                let frame = exchange(
-                    &planes,
-                    &facts("prefrontal"),
-                    json!({"method":SETUP,"params":{"token":token.as_str()}}),
-                )
-                .await;
-                assert_eq!(body(&frame), json!({"state":"not_required"}));
-                assert!(unit.has_users_for_test(1));
-            }
-            assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-            drop(holder);
-        }
-    }
 }
 
 #[tokio::test]
@@ -891,7 +815,7 @@ async fn largest_ability_reply_fits_one_management_frame_using_the_real_serializ
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_call_taken_just_before_limit_reports_source_timeout_not_arbiter_deadline() {
+async fn queued_read_taken_just_before_limit_reports_source_timeout() {
     let block = Arc::new(Block::default());
     let release = Release(block.clone());
     let (planes, _) = setup(
@@ -901,7 +825,6 @@ async fn queued_call_taken_just_before_limit_reports_source_timeout_not_arbiter_
         },
         Platform::MacOs,
     );
-    planes.routes.insert(19, 1, flow());
     let planes = Arc::new(planes);
     let unit = planes
         .management
@@ -917,11 +840,11 @@ async fn queued_call_taken_just_before_limit_reports_source_timeout_not_arbiter_
         .wait()
         .await
         .unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let started = tokio::time::Instant::now();
-    crate::handle_frame_for_test(request(list(Token::Calendar, 100)), &tx, &planes)
-        .await
-        .unwrap();
+    let read = {
+        let planes = planes.clone();
+        tokio::spawn(async move { reserved(&planes, list(Token::Calendar, 100)).await })
+    };
     while !unit.has_users_for_test(2) {
         tokio::task::yield_now().await;
     }
@@ -929,7 +852,7 @@ async fn queued_call_taken_just_before_limit_reports_source_timeout_not_arbiter_
     drop(holder);
     block.started.notified().await;
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
-    let reply = rx.recv().await.unwrap();
+    let reply = read.await.unwrap();
     assert_refusal(&reply, "ability_source_timeout");
     assert_eq!(started.elapsed(), std::time::Duration::from_millis(19_999));
     drop(release);
@@ -937,10 +860,6 @@ async fn queued_call_taken_just_before_limit_reports_source_timeout_not_arbiter_
         tokio::task::yield_now().await;
     }
     wait_for_status_to_release(unit).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "late source completion sent a second reply"
-    );
 }
 
 #[tokio::test]
@@ -997,11 +916,7 @@ async fn stopped_status_preflight_never_starts_read_or_choices() {
             status_calls: AtomicUsize::new(0),
             data_calls: AtomicUsize::new(0),
         });
-        let mut planes = fixture(source.clone(), Platform::MacOs);
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .binding = Arc::new(Bound);
+        let planes = fixture(source.clone(), Platform::MacOs);
         let method = request_body["method"].as_str().unwrap();
         let route = if method == CALL {
             flow()

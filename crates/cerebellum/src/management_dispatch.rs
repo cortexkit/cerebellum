@@ -9,7 +9,6 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || name == cortexkit_role_tool_display::DISPLAY_READ
         || name == image_handles::RESOLVE
         || permissions::is_operation(name)
-        || ability::is_operation(name)
         || ability_access::is_operation(name)
         || matches!(
             name,
@@ -143,6 +142,23 @@ pub(super) async fn send_display_read(
     }
 }
 
+async fn send_unknown_method(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    method: &str,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "unknown_method",
+        &format!("unknown method '{method}'"),
+    )
+    .await
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -171,16 +187,18 @@ pub(super) async fn handle_management_request_observed(
         return send_invalid_request_response(writer, ver, channel, epoch, corr, "$", "wrong_type")
             .await;
     };
+    let method = object.get("method").and_then(Value::as_str);
+    // Older clients may still send origin with a retired ability request.
+    // Report the retired method rather than rejecting its request fields.
+    if let Some(
+        method @ ("ability.describe" | "ability.scope_choices" | "ability.setup" | "ability.call"),
+    ) = method
+    {
+        return send_unknown_method(writer, (ver, channel, epoch, corr), method).await;
+    }
     if let Some(field) = object
         .keys()
-        .filter(|field| {
-            !matches!(field.as_str(), "method" | "params")
-                && !(field.as_str() == "origin"
-                    && matches!(
-                        object.get("method").and_then(Value::as_str),
-                        Some(ability::SCOPE_CHOICES | ability::SETUP)
-                    ))
-        })
+        .filter(|field| !matches!(field.as_str(), "method" | "params"))
         .min()
     {
         return send_invalid_request_response(
@@ -195,7 +213,7 @@ pub(super) async fn handle_management_request_observed(
         .await;
     }
 
-    let Some(method) = object.get("method").and_then(serde_json::Value::as_str) else {
+    let Some(method) = method else {
         return send_invalid_request_response(
             writer,
             ver,
@@ -208,16 +226,7 @@ pub(super) async fn handle_management_request_observed(
         .await;
     };
     if !dispatchable_management_operation(method) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "unknown_method",
-            &format!("unknown method '{method}'"),
-        )
-        .await;
+        return send_unknown_method(writer, (ver, channel, epoch, corr), method).await;
     }
     if ability_access::is_operation(method) {
         return Box::pin(ability_access::handle(
@@ -239,9 +248,6 @@ pub(super) async fn handle_management_request_observed(
     }
     if permissions::is_operation(method) {
         return permissions::handle(&frame, writer, facts, planes, method, object).await;
-    }
-    if ability::is_operation(method) {
-        return ability::handle(&frame, writer, facts, planes, method, object).await;
     }
     if method == private_content::QUERY {
         return private_content::handle(&frame, writer, facts, planes, object).await;

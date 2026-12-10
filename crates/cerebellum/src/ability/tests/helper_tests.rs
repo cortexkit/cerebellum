@@ -284,7 +284,6 @@ fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
         config: Mutex::new(config),
         ..Default::default()
     });
-    abilities.binding = Arc::new(Bound);
     abilities.helpers = Some(Helpers::new(
         "same-commit".into(),
         Arc::new(FakeLauncher(fake.clone())),

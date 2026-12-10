@@ -1,17 +1,13 @@
 //! Async helper serving keeps exclusive use of the helper's request queue
 //! through prompt teardown and the journal commit, without parking a pool thread.
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{io, path::Path, sync::Arc};
 
 use cerebellum_ability::{
     cursor::CursorContext,
     filter::check_page_scope,
     ids::validate_id,
-    page::{build_choices_page, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
+    page::{CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
     schema::MAX_LIMIT,
     Item, Token,
 };
@@ -29,8 +25,15 @@ use crate::{
         Completion, ErrorCode, Failure, HelperFuture, Launcher, Manager, PermissionStatus, Process,
         Reply, Request,
     },
-    ability_source::{SourceLease, SourceUnit, UnitKind, UnitStatus, SOURCE_LIMIT},
+    ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
     terminal_arbiter::TerminalArbiter,
+};
+
+#[cfg(test)]
+use {
+    crate::ability_source::{SourceUnit, UnitStatus},
+    cerebellum_ability::page::build_choices_page,
+    std::path::PathBuf,
 };
 
 pub(super) struct Helpers {
@@ -146,6 +149,7 @@ async fn statuses(
         .collect())
 }
 
+#[cfg(test)]
 pub(super) async fn describe(
     unit: &SourceUnit,
     helper: &Manager,
@@ -198,6 +202,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
     let deadline = lease.source_deadline();
     let gate = &request.gate;
     let wire = match &request.operation {
+        #[cfg(test)]
         ReadOperation::Setup => Request::Setup { token },
         ReadOperation::OfferChoices(request) => {
             let result = Box::pin(offer_choices(&helper, deadline, gate, token, *request)).await;
@@ -221,6 +226,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
                 return Err(Refusal::Unavailable(reason));
             }
             match operation {
+                #[cfg(test)]
                 ReadOperation::Choices { key, limit, cursor } => {
                     let result = Box::pin(collect_choices(&helper, deadline, gate, token, key))
                         .await
@@ -252,7 +258,9 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
                     args: args.as_json().clone(),
                     scope: json!({token.info().scope_key: scope.ids()}),
                 },
-                ReadOperation::Setup | ReadOperation::OfferChoices(_) => unreachable!(),
+                #[cfg(test)]
+                ReadOperation::Setup => unreachable!(),
+                ReadOperation::OfferChoices(_) => unreachable!(),
             }
         }
     };
@@ -260,10 +268,13 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
         Err(Failure::Stopped) => return Ok(None),
         result => result.map_err(failure)?,
     };
-    if matches!(result, Completion::Unanswered) {
+    #[cfg(test)]
+    if matches!(request.operation, ReadOperation::Setup) && matches!(result, Completion::Unanswered)
+    {
         return Ok(Some(ReadReply::Wire(json!({"state":"unanswered"}))));
     }
     let result = match (request.operation, reply(result)?) {
+        #[cfg(test)]
         (ReadOperation::Setup, Reply::Setup { status }) => {
             setup_state(&helper, token, status).map(SetupState::into_wire)
         }
@@ -302,7 +313,7 @@ async fn offer_choices(
                 };
                 match setup_state(helper, token, status)? {
                     SetupState::Denied => return Err(Refusal::OfferSetupDeclined),
-                    SetupState::NeedsPersonAction(_) => {
+                    SetupState::NeedsPersonAction { .. } => {
                         return Err(Refusal::Unavailable("setup_needed"))
                     }
                     SetupState::Granted => {}
@@ -397,15 +408,19 @@ async fn collect_choices(
 enum SetupState {
     Granted,
     Denied,
-    NeedsPersonAction(PathBuf),
+    NeedsPersonAction {
+        #[cfg(test)]
+        path: PathBuf,
+    },
 }
 
+#[cfg(test)]
 impl SetupState {
     fn into_wire(self) -> Value {
         match self {
             Self::Granted => json!({"state":"granted"}),
             Self::Denied => json!({"state":"denied"}),
-            Self::NeedsPersonAction(path) => {
+            Self::NeedsPersonAction { path } => {
                 json!({"state":"needs_person_action", "executable_path":path})
             }
         }
@@ -421,10 +436,13 @@ fn setup_state(
     match status {
         SourceMissing => Err(Refusal::Unavailable("source_missing")),
         PermissionMissing if matches!(token, Token::Messages | Token::Mail) => {
-            let path = helper
+            let _path = helper
                 .executable_path()
                 .map_err(|_| Refusal::Unavailable("helper_unverified"))?;
-            Ok(SetupState::NeedsPersonAction(path))
+            Ok(SetupState::NeedsPersonAction {
+                #[cfg(test)]
+                path: _path,
+            })
         }
         Granted => Ok(SetupState::Granted),
         FormatUnrecognized if matches!(token, Token::Messages | Token::Mail) => {
@@ -512,9 +530,7 @@ fn validate_result(
                 value["item"] = json!(items[0]);
             }
         }
-        ReadOperation::Setup | ReadOperation::Choices { .. } | ReadOperation::OfferChoices(_) => {
-            return Err(Refusal::SourceFailed)
-        }
+        _ => return Err(Refusal::SourceFailed),
     }
     Ok(value)
 }

@@ -5,11 +5,14 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) use cerebellum_ability::page::ScopeChoice;
 use cerebellum_ability::{
     filter::{retain_in_scope, scoped_get, TaggedItem},
-    page::{build_choices_page, build_page},
+    page::build_page,
     time::{ReminderDue, SourceTimeZone},
     BoundScope, Item, Token, ValidatedArgs,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
+
+#[cfg(test)]
+use {cerebellum_ability::page::build_choices_page, serde_json::Map};
 
 use super::{
     journal::{ReservedRead, Summary},
@@ -48,9 +51,6 @@ pub(super) struct SourceRecord {
 /// or Sync. Its interfaces never leave the blocking thread that opened it.
 pub(super) trait ReadAccess {
     fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()>;
-    fn setup(&self, _token: Token) -> Result<Value, Refusal> {
-        Err(Refusal::SourceFailed)
-    }
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal>;
     fn read(
         &self,
@@ -68,10 +68,6 @@ impl<S: StatusSource + ?Sized> ReadAccess for S {
 
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
         StatusSource::choices(self, token)
-    }
-
-    fn setup(&self, token: Token) -> Result<Value, Refusal> {
-        StatusSource::setup(self, token)
     }
 
     fn read(
@@ -93,7 +89,9 @@ pub(super) struct ReadRequest {
 }
 
 pub(super) enum ReadOperation {
+    #[cfg(test)]
     Setup,
+    #[cfg(test)]
     Choices {
         key: String,
         limit: Option<usize>,
@@ -107,6 +105,7 @@ pub(super) enum ReadOperation {
     },
 }
 
+#[cfg(test)]
 impl ReadOperation {
     pub(super) fn choices(params: &Map<String, Value>) -> Self {
         Self::Choices {
@@ -154,11 +153,6 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
         return Ok(None);
     }
     let token = request.token;
-    if matches!(request.operation, ReadOperation::Setup) {
-        return source
-            .setup(token)
-            .map(|value| Some(ReadReply::Wire(value)));
-    }
     let tokens: &'static [Token] = match token {
         Token::Calendar => &[Token::Calendar],
         Token::Reminders => &[Token::Reminders],
@@ -211,9 +205,12 @@ fn read_available(
     operation: ReadOperation,
 ) -> Result<Value, Refusal> {
     match operation {
-        ReadOperation::Setup | ReadOperation::OfferChoices(_) => {
+        ReadOperation::OfferChoices(_) => {
             unreachable!("served separately")
         }
+        #[cfg(test)]
+        ReadOperation::Setup => unreachable!("only the helper supports setup"),
+        #[cfg(test)]
         ReadOperation::Choices { key, limit, cursor } => {
             let choices = source.choices(token)?;
             let page = build_choices_page(token, &key, limit, cursor.as_deref(), choices)

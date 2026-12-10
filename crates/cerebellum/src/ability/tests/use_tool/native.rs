@@ -230,7 +230,7 @@ fn event(id: &str, calendar: &str, start_ms: i64) -> Event {
 }
 
 #[tokio::test]
-async fn calendar_success_and_paging_match_the_old_reply_without_marking_private_content() {
+async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_private_content() {
     let fixture = Fixture::with_source(
         Platform::Linux,
         FakeStore {
@@ -252,16 +252,13 @@ async fn calendar_success_and_paging_match_the_old_reply_without_marking_private
         format!("{}\n", serde_json::to_string_pretty(&first).unwrap()),
         pinned
     );
-    let old: Value = serde_json::from_str(include_str!(
-        "../../../../tests/vectors/ability-v1/call.list_page.json"
-    ))
-    .unwrap();
-    assert_eq!(first["result"], old["reply"]);
+    // The pinned result includes the first page and cursor from the retired ability.call method.
+    let pinned: Value = serde_json::from_str(pinned).unwrap();
 
     let mut next = input;
     next["cursor"] = first["result"]["next_cursor"].clone();
     let second = fixture.native(CALENDAR, "events.list", next.clone()).await;
-    let mut next_event = old["reply"]["items"][0].clone();
+    let mut next_event = pinned["result"]["items"][0].clone();
     next_event["id"] = json!("event-b");
     next_event["title"] = json!("Fixture event-b");
     next_event["start_ms"] = json!(20);
