@@ -99,6 +99,8 @@ pub enum NoCard {
     SecretUseRefused(SecretUseRefusal),
     /// The approval service cannot require verification on the person's device.
     DeviceCheckUnsupported,
+    /// The approval service cannot show a checked ability picks card.
+    AbilityCardUnsupported,
 }
 
 impl NoCard {
@@ -122,6 +124,7 @@ impl NoCard {
             Self::RegistryUnreadable => Some("consent_registry_unreadable"),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("consent_unavailable"),
+            Self::AbilityCardUnsupported => Some("ability_card_unsupported"),
             Self::SecretUseRefused(SecretUseRefusal::MissingCapability) => {
                 Some("secret_use_approval_unsupported")
             }
@@ -152,6 +155,7 @@ impl NoCard {
             }
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
+            Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices and device checks on consent cards."),
             Self::SecretUseRefused(_) => Some("Cingulate must advertise secret-use-approval/v1 and admit the dedicated vault approval; update Cingulate or report the refusal"),
         }
     }
@@ -450,9 +454,10 @@ pub trait RegistryStore: Send + Sync {
 /// The registry file's name under the module's journal directory.
 pub const CINGULATE_RAISED_FILE: &str = "cingulate_raised.json";
 
-/// The highest registry version this build reads. Writes use v3 only when a
-/// SecretUse card is present; ordinary v1/v2 saves remain byte-compatible.
-pub const CINGULATE_RAISED_VERSION: u64 = 3;
+/// The highest registry version this build reads. Writes use v4 when an
+/// AbilityTurnOn card is present, otherwise v3 when a SecretUse card is
+/// present, or v1/v2 for the other card kinds.
+pub const CINGULATE_RAISED_VERSION: u64 = 4;
 
 /// The registry file's durable format (name and version). Every format this
 /// module writes is recorded in the operator's format-floor file before its
@@ -536,7 +541,12 @@ impl RegistryStore for FileRegistryStore {
         // rolling back to a build without it stays a plain binary swap. Once
         // the file is written, the floor must record its format, or the
         // install-time check could accept a build that cannot read it.
-        let version = if cards.iter().any(|card| card.kind == CardKind::SecretUse) {
+        let version = if cards
+            .iter()
+            .any(|card| card.kind == CardKind::AbilityTurnOn)
+        {
+            4
+        } else if cards.iter().any(|card| card.kind == CardKind::SecretUse) {
             3
         } else if cards.iter().any(|card| !card.lifecycle.is_empty()) {
             2
@@ -1154,7 +1164,22 @@ enum Woke<C> {
     RouteClosed,
 }
 
+fn check_ability_turn_on(features: super::features::CingulateFeatures) -> Result<(), NoCard> {
+    // The turn-on card cannot offer Allow without both consent-card-picks/v1
+    // for the choices and card-presence/v1 for the person's device check.
+    if !features.card_picks || !features.card_presence {
+        return Err(NoCard::AbilityCardUnsupported);
+    }
+    Ok(())
+}
+
 impl DeskSession<'_> {
+    /// Run before reading stores for an attended call that has no grant
+    /// covering the ability's current reach and authority.
+    pub(crate) fn check_ability_turn_on(&self) -> Result<(), NoCard> {
+        check_ability_turn_on(super::features::negotiated(self.route.features()))
+    }
+
     pub(crate) fn check_device_presence(&self, required: bool) -> Result<(), Ending> {
         if required && !super::features::negotiated(self.route.features()).card_picks {
             return Err(Ending::NoCard(NoCard::DeviceCheckUnsupported));
@@ -1189,7 +1214,20 @@ impl DeskSession<'_> {
         }
         let features = super::features::negotiated(self.route.features());
         let secret_use = card.kind == CardKind::SecretUse;
-        self.check_device_presence(card.requires_device_check())?;
+        if card.kind == CardKind::AbilityTurnOn {
+            check_ability_turn_on(features).map_err(Ending::NoCard)?;
+            if !card.requires_device_check()
+                || !card.params["card_picks"]["sections"]
+                    .as_array()
+                    .is_some_and(|s| !s.is_empty())
+                || !card.params["picks_digest"].is_string()
+                || card.params["dedup_key"] != subject
+            {
+                return Err(Ending::DeliveryFailed);
+            }
+        } else {
+            self.check_device_presence(card.requires_device_check())?;
+        }
         if secret_use && !features.secret_use_approval {
             return Err(Ending::NoCard(NoCard::SecretUseRefused(
                 SecretUseRefusal::MissingCapability,

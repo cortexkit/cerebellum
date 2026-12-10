@@ -1,12 +1,66 @@
 use super::*;
+use crate::cingulate_client::{
+    desk::ConsentDesk,
+    features::CingulateFeatures,
+    live_call::{CallHold, LiveCall},
+    ScriptedCingulate,
+};
+use subc_protocol::{
+    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    Principal,
+};
 
-async fn offer(planes: &Planes, request_kind: PickRequest) -> Result<OfferedPicks, PickError> {
-    let reach = Reach {
+fn live_call(session: &str) -> LiveCall {
+    struct Held;
+    impl CallHold for Held {
+        fn held(&self) -> bool {
+            true
+        }
+    }
+    let stamp = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        session,
+        1,
+        ScopeKind::Head,
+    )
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some("agent-alf".into())))
+    .with_owner_authorized(true);
+    LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
+}
+
+fn calendar_reach() -> Reach {
+    Reach {
         apps: vec![],
         sites: vec![],
         stores: vec![Token::Calendar.as_str().into()],
-    };
+    }
+}
+
+async fn offer(planes: &Planes, request_kind: PickRequest) -> Result<OfferedPicks, PickError> {
+    let reach = calendar_reach();
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
+    if request_kind == PickRequest::AttendedCall {
+        let peer = ScriptedCingulate::new();
+        peer.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            card_presence: true,
+            ..Default::default()
+        }));
+        let desk = ConsentDesk::new(Arc::new(peer));
+        let live = live_call("sc_test");
+        let session = desk.session(&live).await.unwrap();
+        return OfferedPicks::read_attended_miss(
+            &session,
+            planes,
+            &facts("prefrontal"),
+            gate,
+            &reach,
+            |_| None,
+        )
+        .await;
+    }
     OfferedPicks::read(
         planes,
         &facts("prefrontal"),
@@ -25,6 +79,114 @@ fn methods(fake: &Fake) -> Vec<String> {
         .iter()
         .map(|frame| frame["method"].as_str().unwrap().to_owned())
         .collect()
+}
+
+#[tokio::test]
+async fn unsupported_turn_on_refuses_before_reading_any_personal_store_or_filing_a_card() {
+    use crate::cingulate_client::desk::NoCard;
+
+    for (card_picks, card_presence) in [(false, false), (true, false), (false, true)] {
+        let (planes, fake) = fixture_helper(Config {
+            status: PermissionStatus::Undecided,
+            prompting: true,
+            ..Config::default()
+        });
+        let peer = ScriptedCingulate::new();
+        peer.report_features(Some(CingulateFeatures {
+            card_picks,
+            card_presence,
+            ..Default::default()
+        }));
+        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let live = live_call("sc_test");
+        let session = desk.session(&live).await.unwrap();
+        let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
+        let error = OfferedPicks::read_attended_miss(
+            &session,
+            &planes,
+            &facts("prefrontal"),
+            gate,
+            &calendar_reach(),
+            |_| panic!("unsupported turn-on is not built"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Some("ability_card_unsupported"));
+        assert_eq!(
+            session.check_ability_turn_on(),
+            Err(NoCard::AbilityCardUnsupported)
+        );
+        assert!(methods(&fake).is_empty());
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert!(peer.calls().is_empty());
+        assert!(desk.unapplied(live.session()).is_empty());
+        assert!(rows(&planes).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ability_turn_on_matches_the_pinned_cingulate_request() {
+    use crate::cingulate_client::{card, wire, Reply};
+    use cerebellum_ability::package::{builtin_manifest, parse_builtin};
+    use sha2::{Digest, Sha256};
+
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let (planes, _) = fixture_helper(Config {
+        result: json!({"choices":[{"id":"EDS-Calendar-UID", "label":"Work"}]}),
+        ..Config::default()
+    });
+    let peer = ScriptedCingulate::new();
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let golden = include_bytes!("../../../../tests/vectors/ability-access-v1/ability-turn-on.json");
+    let sums = include_str!("../../../../tests/vectors/ability-access-v1/SHA256SUMS");
+    assert!(sums
+        .lines()
+        .any(|line| line == format!("{:x}  ability-turn-on.json", Sha256::digest(golden))));
+
+    for (index, no_expiry) in [false, true].into_iter().enumerate() {
+        peer.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            card_presence: true,
+            no_expiry,
+            ..Default::default()
+        }));
+        let ask_id = format!("el_{index}");
+        peer.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id": ask_id})),
+        );
+        let live = live_call(if no_expiry { "sc_second" } else { "sc_first" });
+        let mut session = desk.session(&live).await.unwrap();
+        let offer = OfferedPicks::read_attended_miss(
+            &session,
+            &planes,
+            &facts("prefrontal"),
+            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            &calendar_reach(),
+            |_| None,
+        )
+        .await
+        .unwrap();
+        let (subject, request) = card::ability_turn_on("agent-alf", None, &package, &offer);
+        assert_eq!(session.raise(request, &subject).await.unwrap(), ask_id);
+        let (method, params) = &peer.calls()[index];
+        assert_eq!(wire::envelope(method, params.clone()), golden.as_slice());
+        assert_eq!(params["dedup_key"], subject);
+        assert_eq!(params["require_presence"], true);
+
+        // The base validator predates the card-picks extension. Check the
+        // generic request with only that extension removed.
+        let mut base = params.clone();
+        for extension in ["require_presence", "card_picks", "picks_digest"] {
+            base.as_object_mut().unwrap().remove(extension);
+        }
+        crate::consent_card::core_verdict(&base).unwrap();
+        let raised = desk.raised(&ask_id).unwrap();
+        assert_eq!(raised.kind, card::CardKind::AbilityTurnOn);
+        assert_eq!(raised.subject, subject);
+        assert_eq!(raised.grant_ids, ["allow"]);
+        assert_eq!(raised.decline_id, "decline");
+    }
 }
 
 #[tokio::test]
@@ -64,7 +226,7 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
         ["Work · iCloud · 1", "Work · iCloud · 2"]
     );
     assert_eq!(
-        offer.target("calendar", "b"),
+        offer.target("calendar", &options[1].id),
         Some(&Target::Store {
             token: Token::Calendar,
             id: "b".into()
@@ -90,7 +252,15 @@ async fn only_attended_calls_and_desktop_choices_may_run_setup() {
         let result = offer(&planes, mode).await;
         match mode {
             PickRequest::AttendedCall | PickRequest::DesktopChoices => {
-                assert!(result.unwrap().target("calendar", "a").is_some());
+                let offer = result.unwrap();
+                let id = &offer.card_picks.sections[0].options[0].id;
+                assert_eq!(
+                    offer.target("calendar", id),
+                    Some(&Target::Store {
+                        token: Token::Calendar,
+                        id: "a".into(),
+                    })
+                );
                 assert_eq!(
                     methods(&fake),
                     ["status", "setup", "proceed", "status", "choices"]

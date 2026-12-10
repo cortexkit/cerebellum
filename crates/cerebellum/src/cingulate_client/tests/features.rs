@@ -13,6 +13,8 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
         "single-use-only",
         "no-expiry-only",
         "secret-use-only",
+        "picks-only",
+        "presence-only",
         "other-module",
         "unknown",
         "malformed",
@@ -49,15 +51,19 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "consent-no-expiry/v1".into(),
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
+                        "card-presence/v1".into(),
                     ],
                     "single-use-only" => vec!["consent-single-use/v1".into()],
                     "no-expiry-only" => vec!["consent-no-expiry/v1".into()],
                     "secret-use-only" => vec!["secret-use-approval/v1".into()],
+                    "picks-only" => vec!["consent-card-picks/v1".into()],
+                    "presence-only" => vec!["card-presence/v1".into()],
                     "unknown" => vec![
                         "consent-single-use/v10".into(),
                         "consent-no-expiry/v10".into(),
                         "secret-use-approval/v10".into(),
                         "consent-card-picks/v10".into(),
+                        "card-presence/v10".into(),
                     ],
                     "other-module" => vec![
                         "consent-option-group/v1".into(),
@@ -65,6 +71,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "consent-no-expiry/v1".into(),
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
+                        "card-presence/v1".into(),
                     ],
                     _ => vec![],
                 },
@@ -106,13 +113,11 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     no_expiry: true,
                     secret_use_approval: true,
                     card_picks: true,
+                    card_presence: true,
                 }),
                 "single-use-only" => Some(CingulateFeatures {
-                    option_group: false,
                     single_use: true,
-                    no_expiry: false,
-                    secret_use_approval: false,
-                    card_picks: false,
+                    ..Default::default()
                 }),
                 "no-expiry-only" => Some(CingulateFeatures {
                     no_expiry: true,
@@ -122,13 +127,15 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     secret_use_approval: true,
                     ..Default::default()
                 }),
-                "absent" | "other-module" | "unknown" => Some(CingulateFeatures {
-                    option_group: false,
-                    single_use: false,
-                    no_expiry: false,
-                    secret_use_approval: false,
-                    card_picks: false,
+                "picks-only" => Some(CingulateFeatures {
+                    card_picks: true,
+                    ..Default::default()
                 }),
+                "presence-only" => Some(CingulateFeatures {
+                    card_presence: true,
+                    ..Default::default()
+                }),
+                "absent" | "other-module" | "unknown" => Some(CingulateFeatures::default()),
                 _ => None,
             },
             "{mode}"
@@ -215,6 +222,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             no_expiry: false,
             secret_use_approval: false,
             card_picks: false,
+            card_presence: false,
         }),
         false,
     )
@@ -230,8 +238,34 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             no_expiry: false,
             secret_use_approval: false,
             card_picks: false,
+            card_presence: false,
         }),
         true,
     )
     .await;
+}
+
+#[tokio::test]
+async fn website_and_app_device_checks_keep_their_picks_only_gate() {
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        card_presence: false,
+        ..Default::default()
+    }));
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    for kind in [CardKind::WebsiteAccessInCall, CardKind::AppControl] {
+        peer.then(wire::CONSENT_REQUEST, created());
+        session
+            .raise(vector_card(kind).with_device_check(true), "subject")
+            .await
+            .unwrap();
+    }
+    assert_eq!(peer.calls().len(), 2);
+    assert!(peer
+        .calls()
+        .iter()
+        .all(|(_, params)| params["require_presence"] == true));
 }

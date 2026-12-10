@@ -180,8 +180,20 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
             .iter()
             .map(|choice| (choice.id.as_str(), choice.label.as_str()))
             .collect::<Vec<_>>(),
-        [("b", "Work · Home"), ("a", "Work · Office")]
+        [
+            ("s34e302470c06ca14f65be677", "Work · Home"),
+            ("sad04f41261c34b6750b0fb49", "Work · Office")
+        ]
     );
+    for (choice, source) in choices.iter().zip(["b", "a"]) {
+        assert_eq!(
+            offer.target("calendar", &choice.id),
+            Some(&crate::ability_grants::card_picks::Target::Store {
+                token,
+                id: source.into()
+            })
+        );
+    }
 }
 
 #[tokio::test]

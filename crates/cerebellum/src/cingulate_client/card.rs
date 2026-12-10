@@ -26,9 +26,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde_json::Value;
+use cerebellum_ability::package::Package;
+use serde_json::{json, Value};
 
-use super::wire;
+use crate::ability_grants::{card_picks::OfferedPicks, card_text};
+
+use super::{subject, wire};
 
 /// Local card families. SecretUse files `kind: "secret_use"`; the others file
 /// generic `kind: "consent"` cards.
@@ -53,10 +56,12 @@ pub enum CardKind {
     UserBrowserSite,
     /// The vault's request to release a saved login to `browser.fill_login`.
     SecretUse,
+    /// Turn on an ability for one agent, with the person's picks and check.
+    AbilityTurnOn,
 }
 
 impl CardKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::WebsiteAccessInCall,
         Self::WebsiteAccessInAdvance,
         Self::AppControl,
@@ -67,6 +72,7 @@ impl CardKind {
         Self::StuckProfileClearance,
         Self::UserBrowserSite,
         Self::SecretUse,
+        Self::AbilityTurnOn,
     ];
 
     /// Whether an approval of this card is consumed once rather than becoming
@@ -105,6 +111,58 @@ impl CardRequest {
     pub(crate) fn requires_device_check(&self) -> bool {
         self.params["require_presence"] == Value::Bool(true)
     }
+}
+
+/// Build the request and its deduplication key from the package and offer. The
+/// requester contract has no preselection field. The request omits
+/// `requester_ref` so another call for the same offer sends the same bytes.
+pub fn ability_turn_on(
+    agent_id: &str,
+    alfonso_name: Option<&str>,
+    package: &Package,
+    offer: &OfferedPicks,
+) -> (String, CardRequest) {
+    let manifest = package.manifest();
+    let ability = manifest["name"].as_str().expect("validated ability name");
+    let title = manifest["title"].as_str().expect("validated ability title");
+    let version = manifest["version"]
+        .as_str()
+        .expect("validated ability version");
+    let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
+    let acts = manifest["operations"]
+        .as_array()
+        .expect("validated operations")
+        .iter()
+        .any(|operation| operation["acts"] == true);
+    let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
+    let card = CardRequest {
+        kind: CardKind::AbilityTurnOn,
+        params: json!({
+            "kind": wire::KIND_CONSENT,
+            "title": card_text::title(title, alfonso_name),
+            "prompt": card_text::prompt(publisher, version, acts).join("\n"),
+            "scope": {"ability": ability},
+            "target": {"kind": "ability", "label": title},
+            "options": [
+                {"id": "allow", "effect": "grant", "label": card_text::ALLOW},
+                {"id": "decline", "effect": "decline", "label": card_text::DECLINE},
+            ],
+            "default": "decline",
+            "on_expiry": "deny",
+            "expires_in_ms": 1_800_000,
+            "material_damage": false,
+            "urgency": "normal",
+            "late_execution": "notify_only",
+            "dedup_key": &subject,
+            "card_picks": offer.card_picks,
+            "picks_digest": offer.picks_digest,
+        }),
+        grant_ids: vec!["allow".into()],
+        decline_id: "decline".into(),
+        next_steps: BTreeMap::new(),
+    }
+    .with_device_check(true);
+    (subject, card)
 }
 
 /// Why a rendered body could not become a request. Only a bug in a card

@@ -1,6 +1,6 @@
 //! The client's wire tests, against the scripted Cingulate in `double.rs`.
 //!
-//! Part one pins every card kind's bytes. Part two drives `ConsentDesk`
+//! Part one pins the original card kinds' bytes. Part two drives `ConsentDesk`
 //! through each ending Cingulate's `consent-requester-v2` contract allows.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,10 +32,16 @@ use super::wire::{self, Record};
 /// The call key generic golden cards carry as their `requester_ref`.
 const GOLDEN_CALL_KEY: &str = "pf:card-golden";
 
-/// One card of each kind, built by the production builder with the deadline
-/// its call site enforces.
+/// One card per original builder and its call-site deadline. The ability
+/// turn-on card has its own vector and tests with the ability offer builder.
 fn todays_cards() -> Vec<(CardKind, &'static str, Value, Duration)> {
     cards_with_standing(true)
+}
+
+fn legacy_card_kinds() -> impl Iterator<Item = CardKind> {
+    CardKind::ALL
+        .into_iter()
+        .filter(|kind| *kind != CardKind::AbilityTurnOn)
 }
 
 #[test]
@@ -327,7 +333,7 @@ fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> CardRequest 
 }
 
 #[test]
-fn every_generic_card_has_a_question_prompt_and_short_label() {
+fn every_legacy_generic_card_has_a_question_prompt_and_short_label() {
     let mut kinds = Vec::new();
     for (kind, name, body, deadline) in todays_cards()
         .into_iter()
@@ -344,8 +350,7 @@ fn every_generic_card_has_a_question_prompt_and_short_label() {
     }
     assert_eq!(
         kinds,
-        CardKind::ALL
-            .into_iter()
+        legacy_card_kinds()
             .filter(|kind| *kind != CardKind::SecretUse)
             .collect::<Vec<_>>(),
         "a generic card kind was not checked"
@@ -459,6 +464,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     no_expiry: false,
                     secret_use_approval: true,
                     card_picks: false,
+                    card_presence: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -517,7 +523,7 @@ fn uses_windows_capture_golden(kind: CardKind) -> bool {
 /// `CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS=1` to rewrite them after a
 /// deliberate change to a card.
 #[test]
-fn every_card_kind_matches_its_golden() {
+fn every_legacy_card_kind_matches_its_golden() {
     const DIR: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/cingulate-consent-cards-v1"
@@ -560,7 +566,11 @@ fn every_card_kind_matches_its_golden() {
         sums.push_str(&format!("{digest}  {name}\n"));
         kinds.push(kind);
     }
-    assert_eq!(kinds, CardKind::ALL, "a card kind has no golden");
+    assert_eq!(
+        kinds,
+        legacy_card_kinds().collect::<Vec<_>>(),
+        "a legacy card kind has no golden"
+    );
     let sums_path = std::path::Path::new(DIR).join("SHA256SUMS");
     if write {
         std::fs::write(&sums_path, &sums).unwrap();
@@ -820,6 +830,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         no_expiry: false,
         secret_use_approval: true,
         card_picks: false,
+        card_presence: false,
     });
 
     let cingulate = ScriptedCingulate::new();
@@ -2124,7 +2135,7 @@ async fn finished_cards_are_pruned_and_live_ones_survive() {
 #[tokio::test]
 async fn an_unreadable_registry_is_refused_and_never_overwritten() {
     for (name, bytes) in [
-        ("newer", br#"{"version":4,"cards":[]}"#.to_vec()),
+        ("newer", br#"{"version":5,"cards":[]}"#.to_vec()),
         ("damaged", b"{not json".to_vec()),
         ("unversioned", b"[]".to_vec()),
     ] {
@@ -2277,6 +2288,15 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
             CardKind::SecretUse,
             subject::secret_use(conversation, "req_1"),
         ),
+        (
+            CardKind::AbilityTurnOn,
+            subject::ability_turn_on(
+                "agent-alf",
+                "@cortexkit/ability-calendar",
+                "sha256:test",
+                false,
+            ),
+        ),
     ];
     assert_eq!(
         by_kind.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
@@ -2298,6 +2318,22 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
         subject::stuck_profile_clearance("project-1", 12),
         subject::stuck_profile_clearance("project-1", 13)
     );
+
+    let ability = "@cortexkit/ability-calendar";
+    let turn_on = subject::ability_turn_on("agent-alf", ability, "sha256:reach", false);
+    for changed in [
+        subject::ability_turn_on("other-agent", ability, "sha256:reach", false),
+        subject::ability_turn_on(
+            "agent-alf",
+            "@cortexkit/ability-mail",
+            "sha256:reach",
+            false,
+        ),
+        subject::ability_turn_on("agent-alf", ability, "sha256:new-reach", false),
+        subject::ability_turn_on("agent-alf", ability, "sha256:reach", true),
+    ] {
+        assert_ne!(turn_on, changed);
+    }
 
     let login = subject::login_parts(&by_kind[5].1).unwrap();
     assert_eq!(login.conversation_key, conversation);

@@ -7,7 +7,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{card_text, Reach};
-use crate::{terminal_arbiter::TerminalArbiter, AcceptedBindFacts, Planes};
+use crate::{
+    cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
+    Planes,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PickRequest {
@@ -25,6 +28,7 @@ impl PickRequest {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PickError {
+    CardUnsupported,
     NothingToPick,
     SetupDeclined,
     StoreUnavailable {
@@ -38,6 +42,7 @@ pub enum PickError {
 impl PickError {
     pub const fn code(&self) -> Option<&'static str> {
         match self {
+            Self::CardUnsupported => Some("ability_card_unsupported"),
             Self::NothingToPick => Some("ability_nothing_to_pick"),
             Self::SetupDeclined => Some("ability_setup_declined"),
             Self::StoreUnavailable { .. } => Some("ability_store_unavailable"),
@@ -103,11 +108,48 @@ impl OfferedPicks {
         self.targets.get(section)?.get(id)
     }
 
-    /// Build an offer after the caller authorizes the settings operation or
-    /// checks that the attended card supports `consent-card-picks/v1` and
-    /// `card-presence/v1`. The name lookup must match the full installed app
-    /// identity, not just the app title.
+    /// Begin an attended turn-on only after coverage misses. A covered call
+    /// does not use this path; an unsupported peer can't trigger a store read.
+    pub async fn read_attended_miss(
+        session: &DeskSession<'_>,
+        planes: &Planes,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        reach: &Reach,
+        installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    ) -> Result<Self, PickError> {
+        session
+            .check_ability_turn_on()
+            .map_err(|_| PickError::CardUnsupported)?;
+        Self::read_from_source(
+            planes,
+            facts,
+            gate,
+            reach,
+            PickRequest::AttendedCall,
+            installed_name,
+        )
+        .await
+    }
+
+    /// Build an offer for an authorized settings operation. Attended calls
+    /// use `read_attended_miss` to check the peer before reading any stores.
+    /// Match installed app names by full identity, not just the app title.
     pub async fn read(
+        planes: &Planes,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        reach: &Reach,
+        request: PickRequest,
+        installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    ) -> Result<Self, PickError> {
+        if request == PickRequest::AttendedCall {
+            return Err(PickError::CardUnsupported);
+        }
+        Self::read_from_source(planes, facts, gate, reach, request, installed_name).await
+    }
+
+    async fn read_from_source(
         planes: &Planes,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
@@ -128,6 +170,17 @@ impl OfferedPicks {
         }
         result
     }
+}
+
+// Store ids may be too long or use characters Cingulate refuses. Both the
+// settings page and the card use this stable id; only the mapping uses the
+// original id, which is what we save and use to call the personal store.
+fn store_option_id(token: Token, source_id: &str) -> String {
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\n{source_id}", token.as_str()))
+    );
+    format!("s{}", &digest[..24])
 }
 
 #[derive(Default)]
@@ -253,7 +306,7 @@ async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {
-                        id: choice.id.clone(),
+                        id: store_option_id(token, &choice.id),
                         label,
                     },
                     Target::Store {
@@ -265,7 +318,7 @@ async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
         ) {
             return Err(PickError::unavailable(
                 token.as_str(),
-                "ability_source_failed",
+                "choice_id_collision",
             ));
         }
     }

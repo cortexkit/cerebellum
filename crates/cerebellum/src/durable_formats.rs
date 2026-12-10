@@ -84,7 +84,10 @@ mod tests {
     #[test]
     fn the_raised_card_registry_reader_is_listed_for_the_staging_floor_gate() {
         assert!(
-            readable_formats().contains(&crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT)
+            readable_formats().contains(&cerebellum_core::format_floor::DurableFormat::new(
+                "cingulate-raised",
+                4,
+            ))
         );
     }
 

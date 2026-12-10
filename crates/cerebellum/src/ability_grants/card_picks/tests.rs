@@ -125,7 +125,7 @@ async fn digest_hashes_only_canonical_card_picks() {
 }
 
 #[tokio::test]
-async fn store_sections_have_scope_keys_and_unmodified_choice_ids() {
+async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids() {
     let tokens = [
         Token::Calendar,
         Token::Contacts,
@@ -163,25 +163,71 @@ async fn store_sections_have_scope_keys_and_unmodified_choice_ids() {
         ("conversation", "Chats it may read"),
         ("list", "Reminder lists it may read"),
     ]) {
-        let id = format!("{key}_id");
+        let source_id = format!("{key}_id");
         assert_eq!(
             (section.key, section.label, section.min, section.max),
             (key, label, 0, 1)
         );
         assert_eq!(section.kind, format!("ability.store.{key}"));
+        let [option] = section.options.as_slice() else {
+            panic!("expected one option")
+        };
+        assert_eq!(option.label, "Work");
+        assert_eq!(option.id, store_option_id(token, &source_id));
         assert_eq!(
-            section.options,
-            [PickOption {
-                id: id.clone(),
-                label: "Work".into()
-            }]
-        );
-        assert_eq!(
-            offer.target(key, &id),
+            offer.target(key, &option.id),
             Some(&Target::Store {
                 token,
-                id: id.clone()
+                id: source_id
             })
         );
     }
+}
+
+#[test]
+fn store_option_ids_fit_cingulates_grammar_and_are_pinned_to_source_bytes() {
+    let outlook = "QXV0b0FyY2hpdmVkTWFpbGJveElk.QWxwaGFCZXRhR2FtbWFFbnRyeUlk";
+    let eds = "EDS-Calendar-UID";
+    assert_eq!(
+        store_option_id(Token::Calendar, outlook),
+        "sae89c683434f3328e241a1fd"
+    );
+    assert_eq!(
+        store_option_id(Token::Calendar, eds),
+        "s898b9c42b6ecab7008ef9553"
+    );
+    assert_ne!(
+        store_option_id(Token::Calendar, eds),
+        store_option_id(Token::Reminders, eds)
+    );
+}
+
+#[tokio::test]
+async fn duplicate_store_options_refuse_the_whole_offer() {
+    let reach = Reach {
+        stores: vec![Token::Calendar.as_str().into()],
+        ..reach()
+    };
+    let choice = |label: &str| ScopeChoice {
+        id: "same-id".into(),
+        label: label.into(),
+        account: None,
+        kind: None,
+    };
+    let error = build(
+        &reach,
+        Platform::Linux,
+        |_| None,
+        |_| ready(Ok(vec![choice("First"), choice("Second")])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Some("ability_store_unavailable"));
+    assert_eq!(
+        error,
+        PickError::StoreUnavailable {
+            token: Token::Calendar.as_str().into(),
+            reason: "choice_id_collision",
+        }
+    );
 }
