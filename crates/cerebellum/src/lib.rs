@@ -28,6 +28,7 @@ mod ability;
 pub mod ability_grants;
 pub mod ability_helper;
 pub mod ability_source;
+mod ability_use;
 mod agent_data;
 pub mod agent_grants;
 pub mod authorization;
@@ -1274,7 +1275,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     let computer = cfg!(any(target_os = "macos", target_os = "windows"))
         && management::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
-    (browser || computer).then_some(name)
+    (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
 
 /// What this system reports about the permissions the computer plane needs, and
@@ -3927,6 +3928,7 @@ async fn handle_route_request(
     }
 
     let mut provider_operation = false;
+    let mut ability_without_agent = false;
     // Draining can apply a permission, so reject an unsupported tool mode before
     // reading or settling any consent answers for that call.
     if facts.surface == RouteSurface::Tools {
@@ -3934,6 +3936,8 @@ async fn handle_route_request(
             if let Some(name) = request.get("name").and_then(Value::as_str) {
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
+                ability_without_agent =
+                    name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
                 // A run (admitted head) acts in the person's Chrome as its head
                 // does. A codemode route with no admitted head has no head to
                 // act as, so it still cannot.
@@ -3958,7 +3962,7 @@ async fn handle_route_request(
     // Provider operations do not read or mint grants. Resolving their head
     // would make role discovery depend on consent authority and could return a
     // tool-call refusal where the caller expects a provider-operation answer.
-    let worker = if facts.admits_session_calls() && !provider_operation {
+    let worker = if facts.admits_session_calls() && !provider_operation && !ability_without_agent {
         match permission_scope::resolve_worker(&facts, &planes.scopes).await {
             Ok(worker) => worker,
             Err(refusal) => {
@@ -4017,7 +4021,8 @@ async fn dispatch_resolved_route(
         frame.header.epoch,
         frame.header.corr,
     );
-    if !browser_held::resuming() {
+    let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
+    if !ability && !browser_held::resuming() {
         if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
             // A failed drain is retried on a later call; it must not replace this
             // call's ordinary reply with a consent refusal.
@@ -4298,7 +4303,7 @@ fn tool_response_frame(
             binding.as_ref().is_some_and(|(tool, bind)| {
                 matches!(
                     tool.as_str(),
-                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE
+                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE | flat_tools::ABILITY_USE
                 ) && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                     bind.consumer_capabilities(),
                 )

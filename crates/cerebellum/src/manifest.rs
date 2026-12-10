@@ -459,11 +459,14 @@ fn build_with_browser_config_and_provenance(
         .self_signals(Some(self_signals()))
         .provides(vec![
             ProviderRole::ToolProvider {
-                tools: if browser_configured {
-                    browser_control_tools()
-                } else {
-                    Vec::new()
-                },
+                tools: std::iter::once(crate::flat_tools::ability_tool())
+                    .chain(
+                        browser_configured
+                            .then(browser_control_tools)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .collect(),
                 identity_scope: vec![IdentityScope::Session, IdentityScope::Project],
                 concurrency: Concurrency::ModuleManaged,
                 emits_push: false,
@@ -1022,7 +1025,13 @@ mod tests {
         let ProviderRole::ToolProvider { tools, .. } = &absent.provides[0] else {
             panic!("expected a ToolProvider role");
         };
-        assert!(tools.is_empty());
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ability_use"]
+        );
 
         let configured = build_with_browser_config("cerebellum", true);
         let ProviderRole::ToolProvider { tools, .. } = &configured.provides[0] else {
@@ -1033,7 +1042,12 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["browser.launch", "browser.status", "browser.close"]
+            [
+                "ability_use",
+                "browser.launch",
+                "browser.status",
+                "browser.close"
+            ]
         );
     }
 
@@ -1298,7 +1312,7 @@ mod tests {
         // that structured-data projection: they capture pixels or move the
         // viewport without classifying or activating a form control.
         assert_eq!(
-            tools.len(),
+            tools.iter().filter(|tool| tool.name != "ability_use").count(),
             8,
             "three controls, navigate, the extraction-free capture, the coordinate \
              click whose mapping is verified against a live browser, viewport scroll, and browser_use"
@@ -1315,7 +1329,10 @@ mod tests {
             panic!("expected tool provider");
         };
         assert_eq!(
-            tools.len(),
+            tools
+                .iter()
+                .filter(|tool| tool.name != "ability_use")
+                .count(),
             11,
             "three controls, navigate, screenshot, snapshot, click, type, the coordinate \
              click, and browser_use"

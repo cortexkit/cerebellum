@@ -76,11 +76,20 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
             capability_guides::BROWSER_TAG,
             budgets::BROWSER_REPLY_MAX_MS,
         ),
+        (
+            Some(flat_tools::ability_tool()),
+            flat_tools::ABILITY_USE_CATALOG_TAG,
+            budgets::BROWSER_REPLY_MAX_MS,
+        ),
     ]
     .into_iter()
     .filter_map(|(tool, tag, max_ms)| {
         let tool = tool?;
-        let tags = vec![tag.to_string(), format!("cerebellum:{tag}")];
+        let tags = if tag == flat_tools::ABILITY_USE_CATALOG_TAG {
+            vec![tag.to_string()]
+        } else {
+            vec![tag.to_string(), format!("cerebellum:{tag}")]
+        };
         for tag in &tags {
             check_capability_tag(tag).expect("provider capability tag is valid");
         }
@@ -94,6 +103,9 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
         )
         .with_capabilities(tags)
         .with_reply(Reply::new(max_ms));
+        if tag == flat_tools::ABILITY_USE_CATALOG_TAG {
+            definition = definition.with_emits_events(false);
+        }
         definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
         definition.result_format = Some(ResultFormat::ToolResultV1);
         cortexkit_role_tool_provider::catalog::check_modes(&definition)
@@ -265,13 +277,16 @@ fn windows_browser_unbound_catalog_pin() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert!(
-        tool_names.is_empty(),
-        "unbound Windows catalog included {tool_names:?} (catalog digest {})",
-        actual["catalog_digest"]
-    );
+    assert_eq!(tool_names, [flat_tools::ABILITY_USE]);
+    let legacy = catalog(&Map::new(), || {
+        catalog_tools(&planes)
+            .into_iter()
+            .filter(|tool| tool.name != flat_tools::ABILITY_USE)
+            .collect()
+    })
+    .unwrap();
     assert_eq!(
-        format!("{}\n", serde_json::to_string_pretty(&actual).unwrap()),
+        format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap()),
         expected
     );
     let configured = serialize_manifest_with_browser_configuration(
@@ -711,12 +726,12 @@ mod tests {
             &[crate::browser::NAVIGATE.to_owned()],
             &["computer.wait".to_owned()],
         );
-        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions.len(), 3);
         for tool in definitions {
             cortexkit_role_tool_provider::catalog::check_reply(&tool).unwrap();
             let max_ms = match tool.name.as_str() {
                 "computer_use" => budgets::COMPUTER_REPLY_MAX_MS,
-                "browser_use" => budgets::BROWSER_REPLY_MAX_MS,
+                "browser_use" | "ability_use" => budgets::BROWSER_REPLY_MAX_MS,
                 _ => panic!("unexpected tool: {}", tool.name),
             };
             let mut serialized = serde_json::to_value(&tool).unwrap();
@@ -808,10 +823,29 @@ mod tests {
     fn computer_catalog_carries_exact_capability_tags() {
         let names = vec!["computer.wait".to_string()];
         let tools = definitions(&[], &names);
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(
             tools[0].capabilities,
             ["computer.use/v1", "cerebellum:computer.use/v1"]
+        );
+    }
+
+    #[test]
+    fn ability_catalog_is_fixed_without_browser_or_computer_tools() {
+        let reply = catalog(&Map::new(), || definitions(&[], &[])).unwrap();
+        let tools = reply["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool["name"], "ability_use");
+        assert_eq!(tool["capabilities"], json!(["cerebellum:ability.use/v1"]));
+        assert_eq!(tool["emits_events"], false);
+        assert_eq!(tool["modes"], json!(["classic", "codemode", "flow"]));
+        assert_eq!(tool["description"], "Run an operation of an ability the person turned on for you. Each ability does a multi-step job in one call. Name the ability, the action and its input.");
+        assert_eq!(
+            tool["input_schema"],
+            json!({"type":"object", "properties":{
+            "ability":{"type":"string"}, "action":{"type":"string"}, "input":{"type":"object"}},
+            "required":["ability", "action", "input"], "additionalProperties":false})
         );
     }
 }

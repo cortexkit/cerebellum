@@ -204,13 +204,13 @@ fn valid_ability(ability: &str) -> bool {
         .is_some_and(|(scope, name)| part(scope, 64) && part(name, 56))
 }
 
-fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
+pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
     platform.tokens().iter().map(|&token| {
         parse_builtin(builtin_manifest(token)).expect("the compiled-in ability manifest is valid")
     })
 }
 
-fn resolve_package(planes: &Planes, name: &str) -> Option<Package> {
+pub(crate) fn resolve_package(planes: &Planes, name: &str) -> Option<Package> {
     #[cfg(test)]
     if !name.starts_with("@cortexkit/") {
         if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
@@ -258,7 +258,7 @@ fn refusal(outcome: &str) -> Value {
     json!({"outcome": outcome})
 }
 
-fn pick_refusal(error: PickError) -> Option<Value> {
+pub(crate) fn pick_refusal(error: PickError) -> Option<Value> {
     let mut reply = refusal(error.code()?);
     if let Some(remedy) = error.remedy() {
         reply["remedy"] = json!(remedy);

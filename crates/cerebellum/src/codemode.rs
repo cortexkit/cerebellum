@@ -130,6 +130,11 @@ pub(crate) fn call_detail(
 ) -> Option<Value> {
     facts.codemode_head.as_ref()?;
     let request: Value = serde_json::from_slice(&frame.body).ok()?;
+    // Ability consent saves permission only. Its pending reply is not a
+    // suspended program step and cannot promise a late result.
+    if request["name"] == crate::flat_tools::ABILITY_USE {
+        return None;
+    }
     let args = request.get("arguments").or_else(|| request.get("params"))?;
     let action = args["action"]
         .as_str()

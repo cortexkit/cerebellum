@@ -100,8 +100,12 @@ async fn hello_body_matches_wire_v2_contract() {
         .find(|role| role["role"] == "tool_provider")
         .expect("a tool_provider role");
     let tools = tool_role["tools"].as_array().unwrap();
-    assert!(
-        tools.is_empty(),
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["ability_use"],
         "absent browser config advertises no browser tool"
     );
 
@@ -119,7 +123,13 @@ async fn manifest_omits_browser_capabilities_without_browser_configuration() {
     let ProviderRole::ToolProvider { tools, .. } = &manifest.provides[0] else {
         panic!("expected ToolProvider");
     };
-    assert!(tools.is_empty());
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ability_use"]
+    );
 }
 
 /// A first-party route.bind (Direct principal) is acked with a RouteBindAck
@@ -995,11 +1005,14 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     let names: std::collections::BTreeSet<_> =
         tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.iter().all(|name| name.starts_with("browser")),
+        names
+            .iter()
+            .all(|name| name.starts_with("browser") || *name == "ability_use"),
         "{names:?}"
     );
     assert!(names.contains("browser.status"), "{names:?}");
     assert!(names.contains("browser_use"), "{names:?}");
+    assert!(names.contains("ability_use"), "{names:?}");
 
     let route = open_live_route(&mut client).await;
 
@@ -1157,6 +1170,7 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         "browser.click_point",
         "browser.scroll",
         "browser_use",
+        "ability_use",
     ] {
         assert!(
             registered.contains(&expected),
@@ -1175,8 +1189,8 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
 
     assert_eq!(
         registered.len(),
-        11,
-        "expected ten browser tools and the flat browser_use adapter: {registered:?}"
+        12,
+        "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
     );
 
     // Close the client before the daemon and module guards are dropped so the

@@ -12,6 +12,7 @@ use subc_protocol::{
 
 mod binding_tests;
 mod serving_tests;
+mod use_tool;
 mod validation_tests;
 mod vector_tests;
 

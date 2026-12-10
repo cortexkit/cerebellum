@@ -390,9 +390,47 @@ impl AbilityPlane {
             None if method == SETUP => ReadOperation::Setup,
             None => ReadOperation::choices(params),
         };
-        self.journaled_read(browser, facts, detail, token, gate, operation)
+        self.journaled_read(browser, facts, detail, token, gate, operation, || Ok(()))
             .await
             .map(|result| result.map(wire_read))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn use_native(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        token: Token,
+        op: &str,
+        args: ValidatedArgs,
+        ids: &[String],
+        commit: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        let scope = validate_scope(token, &json!({token.info().scope_key: ids}))
+            .map_err(|_| Refusal::ScopeInvalid.wire())?;
+        if let Some(cursor) = args.cursor() {
+            CursorContext::for_call(token, op, &args, &scope)
+                .and_then(|context| context.validate(cursor))
+                .map_err(|_| Refusal::ArgsInvalid.wire())?;
+        }
+        check_message_scope(token, op, &args, &scope).map_err(Refusal::wire)?;
+        if self.os_unsupported(token) {
+            return Err(Refusal::Unavailable("os_unsupported").wire());
+        }
+        let detail = json!({"event": "ability.store_read", "token": token.as_str(), "operation": op,
+            "bound_count": ids.len()});
+        let operation = ReadOperation::Call {
+            op: op.to_owned(),
+            args,
+            scope,
+        };
+        self.journaled_read(browser, facts, detail, token, gate, operation, || {
+            commit().map_err(Refusal::UseRefused)
+        })
+        .await
+        .map(|result| result.map(wire_read))
+        .map_err(Refusal::wire)
     }
 
     pub(crate) async fn offer_choices(
@@ -422,6 +460,7 @@ impl AbilityPlane {
                 token,
                 gate.clone(),
                 ReadOperation::OfferChoices(request),
+                || Ok(()),
             )
             .await;
         if gate.gate.stopped() {
@@ -436,6 +475,7 @@ impl AbilityPlane {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn journaled_read(
         &self,
         browser: &BrowserPlane,
@@ -444,6 +484,7 @@ impl AbilityPlane {
         token: Token,
         gate: Arc<TerminalArbiter>,
         operation: ReadOperation,
+        commit: impl FnOnce() -> Result<(), Refusal>,
     ) -> ReadResult {
         let unit = self.units.for_token(token).expect("declared token unit");
         let lease = match unit.arrive(gate.clone()).map(|ticket| ticket.wait()) {
@@ -474,13 +515,19 @@ impl AbilityPlane {
                 let Some(reservation) = reservation else {
                     return Ok(None);
                 };
-                let request = ReadRequest {
-                    _reservation: reservation.proof(),
-                    token,
-                    gate,
-                    operation,
+                let result = if gate.gate.stopped() {
+                    Ok(None)
+                } else if let Err(refusal) = commit() {
+                    Err(refusal)
+                } else {
+                    let request = ReadRequest {
+                        _reservation: reservation.proof(),
+                        token,
+                        gate,
+                        operation,
+                    };
+                    self.serve(&mut lease, request).await
                 };
-                let result = self.serve(&mut lease, request).await;
                 browser
                     .with_ability_journal(|store| reservation.commit(store, &mut pending, &result))
                     .await
@@ -565,6 +612,7 @@ enum Refusal {
     JournalUnavailable,
     OfferSetupDeclined,
     Unavailable(&'static str),
+    UseRefused(&'static str),
 }
 impl Refusal {
     fn wire(self) -> (&'static str, &'static str) {
@@ -617,6 +665,7 @@ impl Refusal {
                 "the personal-store setup was declined or unanswered",
             ),
             Self::Unavailable(reason) => (reason, "the ability token is unavailable"),
+            Self::UseRefused(code) => (code, ""),
         }
     }
 }

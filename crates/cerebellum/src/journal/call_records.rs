@@ -727,8 +727,13 @@ pub enum Begin {
     InFlight,
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
+    AbilityReplay(CachedReply, Option<crate::ability_grants::Stamp>),
+    /// The key is already in use, but its ability reply is scoped to its caller.
+    ReplayRefused,
     /// The first call replied, and its body is no longer held.
-    NotRetained { outcome: Option<String> },
+    NotRetained {
+        outcome: Option<String>,
+    },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
     /// No record can be written, so the call is not run: it could not be
@@ -800,6 +805,8 @@ type Key = (String, String);
 
 #[derive(Debug)]
 struct Entry {
+    ability_agent: Option<Option<String>>,
+    ability_stamp: Option<crate::ability_grants::Stamp>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -824,7 +831,12 @@ impl Entry {
             outcome: self.record.outcome.clone(),
             refusal_reason: self.record.refusal_reason.clone(),
             ask_id: self.ask_id.clone(),
-            reply: self.reply.clone(),
+            // Withdraw has its own admission and does not check ability grants.
+            reply: self
+                .ability_agent
+                .is_none()
+                .then(|| self.reply.clone())
+                .flatten(),
         }
     }
 }
@@ -918,6 +930,18 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
 }
 
 impl CallRecords {
+    pub(crate) fn bind_ability_stamp(
+        &self,
+        principal: String,
+        key: String,
+        stamp: crate::ability_grants::Stamp,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            if entry.ability_agent.is_some() && entry.record.state == CallState::Started {
+                entry.ability_stamp = Some(stamp);
+            }
+        }
+    }
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -1037,6 +1061,8 @@ impl CallRecords {
             inner.entries.insert(
                 key,
                 Entry {
+                    ability_agent: None,
+                    ability_stamp: None,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1280,6 +1306,30 @@ impl CallRecords {
         origin: CallOriginRecord,
         now_ms: u64,
     ) -> Begin {
+        self.begin_tool(
+            principal,
+            call_key,
+            conversation_key,
+            scope,
+            origin,
+            now_ms,
+            None,
+        )
+    }
+
+    /// `ability_agent` is present for ability calls, even if they had no
+    /// attested agent. Cached ability replies never cross tools or scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_tool(
+        &self,
+        principal: &str,
+        call_key: &str,
+        conversation_key: &str,
+        scope: Option<ScopeIdentity>,
+        origin: CallOriginRecord,
+        now_ms: u64,
+        ability_agent: Option<Option<String>>,
+    ) -> Begin {
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1287,11 +1337,22 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
+            if (ability_agent.is_some() || entry.ability_agent.is_some())
+                && (!matches!(&ability_agent, Some(Some(_)))
+                    || entry.ability_agent != ability_agent
+                    || entry.record.scope != scope
+                    || entry.conversation_key != conversation_key)
+            {
+                return Begin::ReplayRefused;
+            }
             return match entry.record.state {
                 CallState::Started => Begin::InFlight,
                 CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
                 CallState::Replied | CallState::Refused | CallState::Asked | CallState::Unknown => {
                     match &entry.reply {
+                        Some(reply) if ability_agent.is_some() => {
+                            Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
+                        }
                         Some(reply) => Begin::Replay(reply.clone()),
                         None => Begin::NotRetained {
                             outcome: entry.record.outcome.clone(),
@@ -1318,6 +1379,8 @@ impl CallRecords {
             return Begin::Unavailable(error);
         }
         let entry = Entry {
+            ability_agent,
+            ability_stamp: None,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,

@@ -3911,7 +3911,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
         assert_eq!(before - provides.len(), 2);
         let mut removed = 0;
+        let mut removed_tools = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
+            if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
+                let before = tools.len();
+                tools.retain(|tool| tool["name"] != "ability_use");
+                removed_tools += before - tools.len();
+            }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
                 let before = operations.len();
                 operations.retain(|op| {
@@ -3930,6 +3936,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             }
         }
         assert_eq!(removed, 5);
+        assert_eq!(removed_tools, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;
@@ -4253,6 +4260,29 @@ fn hello_manifest_declares_no_map_an_older_daemon_does_not_know() {
         let manifest =
             serialize_manifest_with_computer_plane_configured("cerebellum", &context, &surface);
         let keys: Vec<&String> = manifest.as_object().unwrap().keys().collect();
+        let tool_role = manifest["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|role| role["role"] == "tool_provider")
+            .unwrap();
+        let tools = tool_role["tools"].as_array().unwrap();
+        let ability = tools
+            .iter()
+            .find(|tool| tool["name"] == "ability_use")
+            .unwrap();
+        assert_eq!(
+            *ability,
+            serde_json::to_value(flat_tools::ability_tool()).unwrap()
+        );
+        assert_eq!(ability["execution_mode"], "unfenceable");
+        let provides = manifest["capabilities"]["provides"].as_array().unwrap();
+        assert!(provides.contains(&json!("flow-scopes/v1")));
+        assert!(!provides.contains(&json!("ability.use/v1")));
+        assert!(!manifest["flow_operations"].as_array().is_some_and(|ops| {
+            ops.iter()
+                .any(|op| op == "ability_use" || op["name"] == "ability_use")
+        }));
         assert!(keys.iter().any(|key| *key == "provides"), "{keys:?}");
         for newer in ["operation_payload", "role_declarations"] {
             assert!(

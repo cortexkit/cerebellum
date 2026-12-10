@@ -110,26 +110,34 @@ impl OfferedPicks {
 
     /// Begin an attended turn-on only after coverage misses. A covered call
     /// does not use this path; an unsupported peer can't trigger a store read.
-    pub async fn read_attended_miss(
+    pub fn read_attended_miss<'a, F>(
         session: &DeskSession<'_>,
-        planes: &Planes,
-        facts: &AcceptedBindFacts,
+        planes: &'a Planes,
+        facts: &'a AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
-        reach: &Reach,
-        installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
-    ) -> Result<Self, PickError> {
-        session
+        reach: &'a Reach,
+        installed_name: F,
+    ) -> impl Future<Output = Result<Self, PickError>> + use<'a, F>
+    where
+        F: FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    {
+        // Check the approval service's features before waiting on a personal
+        // store, without holding a reference to the desk session across the wait.
+        let checked = session
             .check_ability_turn_on()
-            .map_err(|_| PickError::CardUnsupported)?;
-        Self::read_from_source(
-            planes,
-            facts,
-            gate,
-            reach,
-            PickRequest::AttendedCall,
-            installed_name,
-        )
-        .await
+            .map_err(|_| PickError::CardUnsupported);
+        async move {
+            checked?;
+            Self::read_from_source(
+                planes,
+                facts,
+                gate,
+                reach,
+                PickRequest::AttendedCall,
+                installed_name,
+            )
+            .await
+        }
     }
 
     /// Build an offer for an authorized settings operation. Attended calls

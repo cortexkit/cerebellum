@@ -405,6 +405,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
         object.get("name").and_then(Value::as_str),
         Some(flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE)
     );
+    let ability_tool = object["name"] == flat_tools::ABILITY_USE;
     let mut call = frame;
     call.body = serde_json::to_vec(&Value::Object(object)).map_err(ModuleError::Json)?;
     // Without an accepted bind there is no principal to record the call under.
@@ -442,14 +443,17 @@ pub(super) async fn handle_keyed_tool_request_inner(
         // Stored on a new record only; the record is still found by the
         // route's principal and the call key alone.
         let origin = origin.clone();
+        let ability_agent =
+            ability_tool.then(|| crate::ability_use::agent(&facts).map(str::to_owned));
         begin_call_record(planes, (ver, channel, epoch, corr), move || {
-            calls.begin_attributed(
+            calls.begin_tool(
                 &principal,
                 &call_key,
                 &conversation_key,
                 scope,
                 origin,
                 wall_clock_ms(),
+                ability_agent,
             )
         })
         .await
@@ -460,9 +464,64 @@ pub(super) async fn handle_keyed_tool_request_inner(
         if let Some(refusal) = session_flow_refusal(&facts) {
             return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
         }
+        if ability_tool {
+            if !facts.admits_session_calls() {
+                return send_session_caller_not_admitted(writer, ver, channel, epoch, corr, &facts)
+                    .await;
+            }
+            if !facts.allows_capability(flat_tools::ABILITY_USE_CAPABILITY) {
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "capability_denied",
+                    "capability is outside the effective capability scope",
+                )
+                .await;
+            }
+            if crate::ability_use::agent(&facts).is_none() {
+                return send_tool_response(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    json!({"outcome": "ability_agent_required"}),
+                )
+                .await;
+            }
+        }
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
+        Begin::AbilityReplay(reply, stamp) => {
+            let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
+            if let Some(body) = reply.result() {
+                let result = if let Some(refusal) =
+                    crate::ability_use::check_replay(planes, agent, &body, stamp)
+                {
+                    refusal
+                } else {
+                    body.get("structuredContent").cloned().unwrap_or(body)
+                };
+                return send_tool_response(writer, ver, channel, epoch, corr, result).await;
+            }
+            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
+        }
+        Begin::ReplayRefused => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "call_result_not_retained",
+                "this call key cannot replay a reply outside its original tool and scope",
+            )
+            .await;
+        }
         Begin::Replay(reply) => {
             // A reconnect can change its declared result reader without changing
             // the recorded action. Adapt only the encoding, never execute again.
@@ -1428,7 +1487,12 @@ pub(super) async fn handle_tool_request_inner(
     if let Err(error) = tool_provider::check_tool_call(object, planes) {
         return tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await;
     }
-    if !accepted_facts.allows_capability(capability_name) {
+    let scope_capability = if name == flat_tools::ABILITY_USE {
+        flat_tools::ABILITY_USE_CAPABILITY
+    } else {
+        capability_name
+    };
+    if !accepted_facts.allows_capability(scope_capability) {
         return send_route_error(
             writer,
             ver,
@@ -1438,6 +1502,17 @@ pub(super) async fn handle_tool_request_inner(
             "capability_denied",
             "capability is outside the effective capability scope",
         )
+        .await;
+    }
+
+    if name == flat_tools::ABILITY_USE {
+        return Box::pin(crate::ability_use::handle(
+            &frame,
+            writer,
+            &accepted_facts,
+            planes,
+            object.get("arguments"),
+        ))
         .await;
     }
 

@@ -208,6 +208,11 @@ impl AbilityGrants {
         Ok(self.snapshot_locked(&state, &stored, &pair))
     }
 
+    pub(crate) fn check_usable(&self) -> Result<(), StoreError> {
+        let _state = self.lock()?;
+        self.storage.load().map(drop)
+    }
+
     fn snapshot_locked(&self, state: &ProcessState, stored: &Rows, pair: &Pair) -> Snapshot {
         let rows = if self.machine_uuid.is_some() {
             stored
