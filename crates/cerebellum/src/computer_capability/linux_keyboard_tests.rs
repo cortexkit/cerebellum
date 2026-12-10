@@ -348,8 +348,10 @@ async fn native_x11_late_front_same_user_core_only_residual() {
     assert_eq!(desk.active(), Some(desk.previous));
     release.send(()).unwrap();
 
-    // Same-user X client residual: a direct XSetInputFocus through an
-    // unsubscribed window leaves the same endpoint events as a direct landing.
+    // Known limitation: a program running as the same user can move focus
+    // with XSetInputFocus through a window nobody subscribed to. The previous
+    // and target windows then see the same focus events as a direct switch,
+    // so the late watch cannot tell and still restores.
     rig.late_cleanup("restored").await;
     assert_eq!(desk.requests(), [desk.target, desk.previous]);
 }

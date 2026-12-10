@@ -44,8 +44,9 @@ impl History {
         let previous = previous?;
         seat.connection.watch_active_window().ok()?;
         let mut observer = seat.observer.try_lock().ok()?;
-        // The window records hold the subscription until the last owner
-        // drops. Include events from before the send, not just after cutoff.
+        // The window records keep these focus subscriptions until their last
+        // owner drops. Subscribe before the front request is sent, so the
+        // late watch also sees focus events from before the settle cutoff.
         seat.connection.watch_core_focus(previous).ok()?;
         seat.connection.watch_core_focus(target).ok()?;
         seat.consume(&mut observer, None, None).ok()?;
