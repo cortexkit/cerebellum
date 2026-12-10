@@ -1,0 +1,167 @@
+//! Wording shared by ability consent cards and the settings-page check.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
+
+use cerebellum_ability::{page::ScopeChoice, Token};
+
+use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
+use crate::{
+    computer_capability::cursor::agent_names::Names,
+    login_capture::vault::{ClaustrumVault, CookieVault},
+};
+
+pub const ALLOW: &str = "Allow";
+pub const DECLINE: &str = "Decline";
+pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already open. Turn it on on the Alfonso's settings page, or ask again after it expires.";
+pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
+pub const APPS: &str = "Apps it may use";
+pub const SITES: &str = "Sites it may open";
+
+pub struct FleetIdentity {
+    route: ClaustrumVault,
+}
+
+impl FleetIdentity {
+    pub fn supervised(connection_file: PathBuf, module_id: String) -> Self {
+        Self {
+            route: ClaustrumVault::management(connection_file, module_id, "entorhinal"),
+        }
+    }
+
+    pub async fn name(&self, agent_id: &str) -> Option<String> {
+        read_name(&self.route, agent_id).await
+    }
+}
+
+async fn read_name(route: &dyn CookieVault, agent_id: &str) -> Option<String> {
+    // Use the same fleet-identity request and decoder as the agent cursor,
+    // but do not use a cached name when the read is unavailable.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut names = Names::default();
+        let mut route = route.open().await.ok()?;
+        let response = route.call(&names.request()).await.ok()?;
+        if !names.apply(&response) {
+            return None;
+        }
+        names.known(agent_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn alfonso_name(name: Option<&str>) -> &str {
+    name.unwrap_or("this Alfonso")
+}
+
+pub fn title(ability_title: &str, name: Option<&str>) -> String {
+    format!("Let {} use {ability_title}?", alfonso_name(name))
+}
+
+pub fn summary(ability_title: &str, name: Option<&str>) -> String {
+    format!("Turn on {ability_title} for {}", alfonso_name(name))
+}
+
+pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
+    let mut lines = vec![format!("{publisher_scope} · version {version}")];
+    if publisher_scope != "@cortexkit" {
+        lines.push("Not audited by CortexKit.".into());
+    }
+    lines.push(if acts {
+        "It can read, and press, fill and type.".into()
+    } else {
+        "It can read.".into()
+    });
+    lines
+}
+
+pub fn store_section(token: Token) -> &'static str {
+    match token {
+        Token::Calendar => "Calendars it may read",
+        Token::Reminders => "Reminder lists it may read",
+        Token::Contacts => "Contact groups it may read",
+        Token::Messages => "Chats it may read",
+        Token::Mail => "Mailboxes it may read",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppIdentity<'a> {
+    MacOs(&'a MacosIdentity),
+    Windows(&'a WindowsIdentity),
+    Linux(&'a LinuxIdentity),
+}
+
+pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> String {
+    let identity = match identity {
+        AppIdentity::MacOs(identity) => match &identity.team_id {
+            Some(team) => format!("{} ({team})", identity.bundle_id),
+            None => identity.bundle_id.clone(),
+        },
+        AppIdentity::Windows(identity) => format!("{} {}", identity.publisher, identity.exe),
+        AppIdentity::Linux(identity) => identity.desktop_id.clone(),
+    };
+    match installed_name {
+        Some(name) => format!("{name} · {identity}"),
+        None => identity,
+    }
+}
+
+pub fn store_options(choices: &[ScopeChoice]) -> Vec<String> {
+    fn counts<'a>(labels: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+        let mut counts = HashMap::new();
+        for label in labels {
+            *counts.entry(label).or_default() += 1;
+        }
+        counts
+    }
+
+    let source = counts(choices.iter().map(|choice| choice.label.as_str()));
+    let qualified: Vec<_> = choices
+        .iter()
+        .map(|choice| match choice.account.as_deref() {
+            Some(account) if !account.is_empty() && source[choice.label.as_str()] > 1 => {
+                format!("{} · {account}", choice.label)
+            }
+            _ => choice.label.clone(),
+        })
+        .collect();
+    let step_one = counts(qualified.iter().map(String::as_str));
+    let mut used = HashSet::new();
+    let mut next_suffix = HashMap::new();
+    choices
+        .iter()
+        .zip(&qualified)
+        .map(|(choice, base)| {
+            // A label does not collide with its own source or step-one label.
+            let another_source = source.get(base.as_str()).copied().unwrap_or(0)
+                > usize::from(choice.label == *base);
+            let label = if another_source || step_one[base.as_str()] > 1 || used.contains(base) {
+                let suffix = next_suffix.entry(base).or_insert(1);
+                loop {
+                    let candidate = format!("{base} · {suffix}");
+                    *suffix += 1;
+                    // This suffix is not the choice's own source label: a
+                    // qualified base starts with the entire source label.
+                    if !source.contains_key(candidate.as_str())
+                        && !step_one.contains_key(candidate.as_str())
+                        && !used.contains(&candidate)
+                    {
+                        break candidate;
+                    }
+                }
+            } else {
+                base.clone()
+            };
+            used.insert(label.clone());
+            label
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

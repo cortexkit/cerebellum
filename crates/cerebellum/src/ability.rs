@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, scope::ScopeKind, Frame, Principal};
 
 use crate::{
+    ability_grants::card_picks::{PickError, PickRequest},
     ability_source::{QueueError, Source, SourceUnit, SourceUnits, UnitKind, UnitStatus},
     browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
@@ -25,6 +26,7 @@ mod journal;
 mod outlook;
 mod serving;
 use binding::{BindingReader, UnavailableBindingReader};
+use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
 pub(crate) const DESCRIBE: &str = "ability.describe";
 pub(crate) const SCOPE_CHOICES: &str = "ability.scope_choices";
@@ -95,7 +97,7 @@ trait StatusSource: Send + Sync + 'static {
 
     /// Thread-affine adapters override this to keep preflight and the read in
     /// one session, owned entirely by the request's blocking closure.
-    fn request(&self, request: serving::ReadRequest) -> Result<Option<Value>, Refusal> {
+    fn request(&self, request: ReadRequest) -> ReadResult {
         serving::read_inner(self, request)
     }
 
@@ -148,8 +150,8 @@ impl StatusSource for UnavailableSource {
 
 struct StatusAdapter(Arc<dyn StatusSource>);
 impl Source for StatusAdapter {
-    type Request = serving::ReadRequest;
-    type Reply = Option<Value>;
+    type Request = ReadRequest;
+    type Reply = Option<ReadReply>;
     type Status = Vec<(Token, Availability)>;
     type Error = Refusal;
 
@@ -163,7 +165,7 @@ impl Source for StatusAdapter {
 }
 
 pub(crate) struct AbilityPlane {
-    platform: Platform,
+    pub(crate) platform: Platform,
     macos_14_or_newer: bool,
     units: SourceUnits,
     source: Arc<StatusAdapter>,
@@ -375,14 +377,74 @@ impl AbilityPlane {
                     let result = if gate.gate.stopped() {
                         Ok(None)
                     } else {
-                        Ok(Some(json!({"state":"not_required"})))
+                        Ok(Some(ReadReply::Wire(json!({"state":"not_required"}))))
                     };
                     reservation.commit(store, &mut pending, &result)?;
-                    Ok(result.expect("setup cannot refuse"))
+                    Ok(result.expect("setup cannot refuse").map(wire_read))
                 })
                 .await
                 .map_err(|_| Refusal::JournalUnavailable);
         }
+        let operation = match call {
+            Some((op, args, scope, _)) => ReadOperation::Call { op, args, scope },
+            None if method == SETUP => ReadOperation::Setup,
+            None => ReadOperation::choices(params),
+        };
+        self.journaled_read(browser, facts, detail, token, gate, operation)
+            .await
+            .map(|result| result.map(wire_read))
+    }
+
+    pub(crate) async fn offer_choices(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        token: Token,
+        request: PickRequest,
+    ) -> Result<Vec<ScopeChoice>, PickError> {
+        if !self.platform.tokens().contains(&token) {
+            return Err(PickError::unavailable(
+                token.as_str(),
+                "ability_token_unknown",
+            ));
+        }
+        if self.os_unsupported(token) {
+            return Err(PickError::unavailable(token.as_str(), "os_unsupported"));
+        }
+        let params = Map::from_iter([("key".into(), json!(token.info().scope_key))]);
+        let detail = journal::detail(facts, self.platform, SCOPE_CHOICES, token, &params, None);
+        let result = self
+            .journaled_read(
+                browser,
+                facts,
+                detail,
+                token,
+                gate.clone(),
+                ReadOperation::OfferChoices(request),
+            )
+            .await;
+        if gate.gate.stopped() {
+            return Err(PickError::Stopped);
+        }
+        match result {
+            Ok(Some(ReadReply::OfferChoices(choices))) => Ok(choices),
+            Ok(Some(ReadReply::Wire(_))) => unreachable!("offer choices return internal records"),
+            Ok(None) => Err(PickError::Stopped),
+            Err(Refusal::OfferSetupDeclined) => Err(PickError::SetupDeclined),
+            Err(refusal) => Err(PickError::unavailable(token.as_str(), refusal.wire().0)),
+        }
+    }
+
+    async fn journaled_read(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        detail: Value,
+        token: Token,
+        gate: Arc<TerminalArbiter>,
+        operation: ReadOperation,
+    ) -> ReadResult {
         let unit = self.units.for_token(token).expect("declared token unit");
         let lease = match unit.arrive(gate.clone()).map(|ticket| ticket.wait()) {
             Ok(wait) => wait.await,
@@ -412,13 +474,11 @@ impl AbilityPlane {
                 let Some(reservation) = reservation else {
                     return Ok(None);
                 };
-                let proof = reservation.proof();
-                let request = match call {
-                    Some((op, args, scope, _)) => {
-                        serving::ReadRequest::call(proof, token, &op, args, scope, gate)
-                    }
-                    None if method == SETUP => serving::ReadRequest::setup(proof, token, gate),
-                    None => serving::ReadRequest::choices(proof, token, params, gate),
+                let request = ReadRequest {
+                    _reservation: reservation.proof(),
+                    token,
+                    gate,
+                    operation,
                 };
                 let result = self.serve(&mut lease, request).await;
                 browser
@@ -428,6 +488,13 @@ impl AbilityPlane {
                 result
             }
         }
+    }
+}
+
+fn wire_read(reply: ReadReply) -> Value {
+    match reply {
+        ReadReply::Wire(value) => value,
+        ReadReply::OfferChoices(_) => unreachable!("wire reads do not return internal choices"),
     }
 }
 
@@ -496,6 +563,7 @@ enum Refusal {
     ItemNotFound,
     RecurrenceUnsupported,
     JournalUnavailable,
+    OfferSetupDeclined,
     Unavailable(&'static str),
 }
 impl Refusal {
@@ -543,6 +611,10 @@ impl Refusal {
             Self::JournalUnavailable => (
                 "journal_unavailable",
                 "the ability request could not be audited",
+            ),
+            Self::OfferSetupDeclined => (
+                "ability_setup_declined",
+                "the personal-store setup was declined or unanswered",
             ),
             Self::Unavailable(reason) => (reason, "the ability token is unavailable"),
         }
