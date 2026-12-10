@@ -1,17 +1,16 @@
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_test_support::ScratchDir;
 
-use crate::ability_grants::{AbilityGrants, GrantRow, Picks, Reach, STORE_FILE};
+use crate::ability_grants::{AbilityGrants, AccessState, GrantRow, Picks, Reach, STORE_FILE};
 
 use super::*;
 
 const AGENT: &str = "agent_b1a9c546c33b84c9";
 const ABILITY: &str = "@cortexkit/ability-calendar";
 
-fn grant(store: &AbilityGrants, publisher: &Publisher) {
-    let stamp = store.snapshot(AGENT, ABILITY).unwrap().stamp;
-    let row = GrantRow {
-        agent_id: AGENT.into(),
+fn grant_row(agent_id: &str) -> GrantRow {
+    GrantRow {
+        agent_id: agent_id.into(),
         ability: ABILITY.into(),
         reach: Reach {
             apps: Vec::new(),
@@ -27,8 +26,15 @@ fn grant(store: &AbilityGrants, publisher: &Publisher) {
         },
         granted_at_ms: 1,
         machine_uuid: None,
-    };
-    let change = store.compare_and_write(row, stamp).unwrap().unwrap();
+    }
+}
+
+fn grant(store: &AbilityGrants, publisher: &Publisher) {
+    let stamp = store.snapshot(AGENT, ABILITY).unwrap().stamp;
+    let change = store
+        .compare_and_write(grant_row(AGENT), stamp)
+        .unwrap()
+        .unwrap();
     publisher.ability_access_changed(change);
 }
 
@@ -44,6 +50,44 @@ fn masked_message_id(id: &str) -> String {
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     format!("{event}:<notice-id>")
+}
+
+#[tokio::test]
+async fn first_revoke_after_removal_publishes_only_the_dropped_rows() {
+    for agents in [&[AGENT, "other-agent"][..], &[][..]] {
+        let home = ScratchDir::new("cerebellum-access-event-removal");
+        let store = AbilityGrants::at_data_home(home.path(), Some("machine".into()));
+        for agent in agents {
+            let stamp = store.snapshot(agent, ABILITY).unwrap().stamp;
+            assert!(store
+                .compare_and_write(grant_row(agent), stamp)
+                .unwrap()
+                .is_some());
+        }
+        let (publisher, fake) = publisher();
+        let state = store
+            .revoke_named(
+                AGENT,
+                ABILITY,
+                || Ok::<Option<()>, std::convert::Infallible>(None),
+                |_| Default::default(),
+                |change| publisher.ability_access_changed(change),
+            )
+            .unwrap();
+        assert_eq!(state, AccessState::None);
+        settle().await;
+        let writes = fake.writes.lock().unwrap();
+        assert_eq!(writes.len(), agents.len());
+        for (write, agent) in writes.iter().zip(agents) {
+            let body = serde_json::from_slice::<Value>(&write.bytes).unwrap();
+            assert_eq!(
+                body,
+                json!({"agent_id": agent, "ability": ABILITY, "state": "none"})
+            );
+            assert_eq!(write.kind.publish_parts().2, Some(*agent));
+            assert!(store.snapshot(agent, ABILITY).unwrap().row.is_none());
+        }
+    }
 }
 
 #[tokio::test]

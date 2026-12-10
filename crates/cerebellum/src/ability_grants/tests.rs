@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use super::storage::Fault;
 use super::*;
 
+mod coverage;
+mod removal;
+
 const AGENT: &str = "head";
 const ABILITY: &str = "@cortexkit/ability-calendar";
 const MACHINE: &str = "this-machine";
@@ -81,6 +84,18 @@ fn save(store: &AbilityGrants, row: GrantRow) -> CommittedChange {
     store.compare_and_write(row, expected).unwrap().unwrap()
 }
 
+fn remove_ability(store: &AbilityGrants) -> Result<Vec<CommittedChange>, StoreError> {
+    let mut changes = Vec::new();
+    store.resolve_named(
+        AGENT,
+        ABILITY,
+        || Ok::<Option<()>, std::convert::Infallible>(None),
+        |_| BTreeSet::new(),
+        |change| changes.push(change),
+    )?;
+    Ok(changes)
+}
+
 fn assert_unavailable(error: &StoreError) {
     assert_eq!(error.code(), "ability_grants_unavailable");
 }
@@ -143,7 +158,7 @@ fn assert_refuses_all_mutations(store: &AbilityGrants) {
             .unwrap_err(),
     );
     assert_unavailable(&store.revoke(AGENT, ABILITY).unwrap_err());
-    assert_unavailable(&store.remove_ability(ABILITY).unwrap_err());
+    assert_unavailable(&remove_ability(store).unwrap_err());
 }
 
 #[test]
@@ -244,7 +259,7 @@ fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
         for error in [
             store.compare_and_write(updated, before.stamp).unwrap_err(),
             store.revoke(AGENT, ABILITY).unwrap_err(),
-            store.remove_ability(ABILITY).unwrap_err(),
+            remove_ability(&store).unwrap_err(),
         ] {
             assert!(
                 matches!(error, StoreError::Write(_)),
@@ -253,7 +268,10 @@ fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
             assert_unavailable(&error);
         }
         let after = snapshot(&store);
-        assert_eq!(after.row, before.row);
+        assert!(
+            after.row.is_none(),
+            "a row must not cover while removal is owed"
+        );
         assert_eq!(after.stamp.generation, before.stamp.generation);
         assert_eq!(after.stamp.removal_epoch, before.stamp.removal_epoch + 1);
         assert_eq!(
@@ -312,7 +330,7 @@ fn no_machine_leaves_stored_rows_inert_even_on_revoke_and_removal() {
     assert!(store.rows_for_agent(AGENT).unwrap().is_empty());
     assert!(store.revoke(AGENT, ABILITY).unwrap().is_none());
     assert_eq!(snapshot(&store).stamp.generation, 1);
-    assert!(store.remove_ability(ABILITY).unwrap().is_empty());
+    assert!(remove_ability(&store).unwrap().is_empty());
 
     save(&store, row());
     assert!(!snapshot(&store).row.unwrap().durable());
@@ -322,7 +340,7 @@ fn no_machine_leaves_stored_rows_inert_even_on_revoke_and_removal() {
     assert!(snapshot(&store).row.is_none());
 
     save(&store, row());
-    let removed = store.remove_ability(ABILITY).unwrap();
+    let removed = remove_ability(&store).unwrap();
     assert_eq!(removed, [revoked]);
     assert!(snapshot(&store).row.is_none());
     assert_eq!(fs::read(home.path()).unwrap(), bytes);
@@ -360,13 +378,13 @@ fn foreign_machine_row_survives_ability_removal_and_only_local_rows_are_reported
     let original = fs::read(home.path()).unwrap();
     let store = home.store(Some("other-machine"));
 
-    assert!(store.remove_ability(ABILITY).unwrap().is_empty());
+    assert!(remove_ability(&store).unwrap().is_empty());
     assert_eq!(fs::read(home.path()).unwrap(), original);
     let mut local = row();
     local.agent_id = "local".into();
     save(&store, local);
     assert_eq!(
-        store.remove_ability(ABILITY).unwrap(),
+        remove_ability(&store).unwrap(),
         [CommittedChange {
             agent_id: "local".into(),
             ability: ABILITY.into(),
@@ -421,7 +439,7 @@ fn pair_generations_guard_absent_revoke_write_replacement_and_removal() {
     let mut unrelated = row();
     unrelated.ability = "@cortexkit/ability-mail".into();
     save(&store, unrelated.clone());
-    let changes = store.remove_ability(ABILITY).unwrap();
+    let changes = remove_ability(&store).unwrap();
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].agent_id, AGENT);
     assert_eq!(changes[1].agent_id, "other");

@@ -1,14 +1,18 @@
 //! Per-agent ability grants and the process-local counters used to settle them.
 
+mod coverage;
+mod removal;
 mod row;
 mod storage;
 
 #[cfg(test)]
 mod tests;
 
+pub use coverage::{AllowedReach, OutOfReach};
+pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -25,6 +29,7 @@ pub enum StoreError {
     DuplicatePair,
     UnsupportedFormat(u64),
     Write(io::Error),
+    RemovalOwed,
     Poisoned,
 }
 
@@ -101,6 +106,7 @@ struct ProcessState {
     rows: Rows,
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
+    removal_owed: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ProcessState {
@@ -155,22 +161,32 @@ impl AbilityGrants {
         }
     }
 
+    /// Read the pair without resolving the package. Rows with cleanup still
+    /// owed are hidden, including from rechecks of a running invocation.
     pub fn snapshot(&self, agent_id: &str, ability: &str) -> Result<Snapshot, StoreError> {
         let state = self.lock()?;
         let stored = self.storage.load()?;
         let pair = Pair::new(agent_id, ability);
+        Ok(self.snapshot_locked(&state, &stored, &pair))
+    }
+
+    fn snapshot_locked(&self, state: &ProcessState, stored: &Rows, pair: &Pair) -> Snapshot {
         let rows = if self.machine_uuid.is_some() {
-            &stored
+            stored
         } else {
             &state.rows
         };
-        Ok(Snapshot {
+        Snapshot {
             row: rows
-                .get(&pair)
-                .filter(|row| row.machine_uuid == self.machine_uuid)
+                .get(pair)
+                .filter(|row| self.row_is_usable(state, row))
                 .cloned(),
-            stamp: state.stamp(&pair),
-        })
+            stamp: state.stamp(pair),
+        }
+    }
+
+    fn row_is_usable(&self, state: &ProcessState, row: &GrantRow) -> bool {
+        row.machine_uuid == self.machine_uuid && !state.removal_owed.contains_key(&row.ability)
     }
 
     /// Rows for one agent on this machine, before checking coverage of a version.
@@ -184,7 +200,7 @@ impl AbilityGrants {
         };
         Ok(rows
             .values()
-            .filter(|row| row.agent_id == agent_id && row.machine_uuid == self.machine_uuid)
+            .filter(|row| row.agent_id == agent_id && self.row_is_usable(&state, row))
             .cloned()
             .collect())
     }
@@ -200,6 +216,9 @@ impl AbilityGrants {
         let mut state = self.lock()?;
         let mut stored = self.storage.load()?;
         let pair = Pair::from(&row);
+        if state.removal_owed.contains_key(&pair.ability) {
+            return Err(StoreError::RemovalOwed);
+        }
         if state.stamp(&pair) != expected {
             return Ok(None);
         }
@@ -220,6 +239,7 @@ impl AbilityGrants {
 
     /// An absent pair still gets a new generation to invalidate an outstanding
     /// offer. A stored row is inert unless it belongs to this machine.
+    /// Requests naming an ability use `revoke_named` to handle Removal first.
     pub fn revoke(
         &self,
         agent_id: &str,
@@ -228,13 +248,25 @@ impl AbilityGrants {
         let mut state = self.lock()?;
         let mut stored = self.storage.load()?;
         let pair = Pair::new(agent_id, ability);
+        self.revoke_locked(&mut state, &mut stored, pair)
+    }
+
+    fn revoke_locked(
+        &self,
+        state: &mut ProcessState,
+        stored: &mut Rows,
+        pair: Pair,
+    ) -> Result<Option<CommittedChange>, StoreError> {
+        if state.removal_owed.contains_key(&pair.ability) {
+            return Err(StoreError::RemovalOwed);
+        }
         let removed = if self.machine_uuid.is_some() {
             let belongs_here = stored
                 .get(&pair)
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.storage.save(&stored)?;
+                self.storage.save(stored)?;
             }
             belongs_here
         } else {
@@ -245,38 +277,6 @@ impl AbilityGrants {
             return Ok(None);
         }
         Ok(Some(CommittedChange::new(pair, AccessState::None, removed)))
-    }
-
-    /// Drop all non-inert rows for an ability in one replacement. Advance the
-    /// removal epoch even if nothing is dropped, so a pending grant is stale.
-    pub fn remove_ability(&self, ability: &str) -> Result<Vec<CommittedChange>, StoreError> {
-        let mut state = self.lock()?;
-        let epoch = state.removal_epochs.entry(ability.into()).or_default();
-        *epoch = epoch.wrapping_add(1);
-        let mut stored = self.storage.load()?;
-        let rows = if self.machine_uuid.is_some() {
-            &mut stored
-        } else {
-            &mut state.rows
-        };
-        let mut removed = Vec::new();
-        rows.retain(|pair, row| {
-            if pair.ability != ability || row.machine_uuid != self.machine_uuid {
-                return true;
-            }
-            removed.push(pair.clone());
-            false
-        });
-        if self.machine_uuid.is_some() && !removed.is_empty() {
-            self.storage.save(&stored)?;
-        }
-        Ok(removed
-            .into_iter()
-            .map(|pair| {
-                state.bump(pair.clone());
-                CommittedChange::new(pair, AccessState::None, true)
-            })
-            .collect())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
