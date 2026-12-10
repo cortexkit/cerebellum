@@ -45,6 +45,12 @@ tests=(
     native_x11_late_front_leaves_focus_alone_after_a_third_window
     native_x11_late_front_never_restores_a_destroyed_window
     native_x11_late_front_yields_to_a_new_request_for_previous_xid
+    native_x11_settle_rejects_a_second_none_before_target
+    native_x11_settle_hands_a_clean_none_landing_to_the_watcher
+    native_x11_confirmed_front_after_none_hands_restore_to_the_watcher
+    native_x11_sync_restore_refuses_unmapped_previous_window
+    native_x11_late_restore_observes_input_in_the_post_send_drain
+    native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation
     native_x11_keyboard_bracket_reuses_preflight_session_until_restore
     native_x11_background_password_is_refused_and_restored

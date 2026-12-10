@@ -17,6 +17,9 @@ use super::kernel_generation;
 
 pub mod bracket;
 pub mod keyboard;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod restore_fixture;
 
 const MAX_ANCESTORS: usize = 64;
 
@@ -35,6 +38,8 @@ pub struct Seat {
     observer: Mutex<Observer>,
     typing_costs: Mutex<bracket::TypingCosts>,
     live: AtomicBool,
+    #[cfg(feature = "test-support")]
+    restore_probe: restore_fixture::Probe,
     pub connection: Connection,
 }
 
@@ -67,6 +72,8 @@ impl Seat {
             lane: Arc::new(AtomicBool::new(false)),
             idle: Arc::new(Mutex::new(UserIdleEstimator::default())),
             live: AtomicBool::new(true),
+            #[cfg(feature = "test-support")]
+            restore_probe: restore_fixture::Probe::default(),
         };
         seat.marker().map_err(|_| Error::Unreadable)?;
         Ok(seat)
@@ -831,9 +838,8 @@ impl WindowRecord {
 impl Drop for WindowRecord {
     fn drop(&mut self) {
         if let Ok(mut observer) = self.seat.observer.lock() {
-            if self.seat.consume(&mut observer, None, None).is_err() {
-                return;
-            }
+            // Releasing this holder does not need an event drain. The stamp
+            // protects newer records, and record() drains before adding one.
             if let Some(watch) = observer
                 .watches
                 .get_mut(&self.id)
@@ -918,6 +924,15 @@ pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool,
         "read active-window XID",
         x.active_window().map_err(|_| FOCUS)
     )?;
+    active_from_read(x, window, grant, active)
+}
+
+fn active_from_read(
+    x: &Connection,
+    window: u32,
+    grant: &ProcessGrant,
+    active: Option<u32>,
+) -> Result<bool, &'static str> {
     if active != Some(window) {
         #[cfg(feature = "desk-probe")]
         cerebellum_linux::desk_trace::note(

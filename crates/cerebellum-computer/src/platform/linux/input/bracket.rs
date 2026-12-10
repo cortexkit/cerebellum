@@ -855,6 +855,7 @@ pub fn run(
             .as_ref()
             .map(|trace| trace.phase("bracket", "register restore and recheck front permission"));
         let history = Arc::new(std::sync::OnceLock::new());
+        let none_sequence = Arc::new(std::sync::OnceLock::new());
         let restore = Restore {
             seat: target.seat.clone(),
             target: target.window.clone(),
@@ -870,7 +871,7 @@ pub fn run(
             history: history.clone(),
             late: false,
             late_coverage_lost: false,
-            saw_no_active: false,
+            none_sequence: none_sequence.clone(),
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
         };
@@ -947,11 +948,18 @@ pub fn run(
             if Instant::now() >= front_end {
                 break Ok(false);
             }
-            if target.active()? {
-                break Ok(true);
+            let (active, sequence) = x.active_window_at().map_err(|_| FOCUS)?;
+            if active.is_none() {
+                let _ = none_sequence.set(sequence);
+                #[cfg(feature = "test-support")]
+                target
+                    .seat
+                    .restore_checkpoint(super::restore_fixture::Checkpoint::FrontReadNone);
             }
-            let active = x.active_window().map_err(|_| FOCUS)?;
-            if active.is_some() && active != old && active != Some(target.window.id) {
+            if active == Some(target.window.id) {
+                break super::active_from_read(x, target.window.id, target.grant, active);
+            }
+            if active.is_some() && active != old {
                 break Err(FOCUS);
             }
             std::thread::sleep(POLL);
@@ -1135,7 +1143,7 @@ struct Restore {
     history: Arc<std::sync::OnceLock<Option<late::History>>>,
     late: bool,
     late_coverage_lost: bool,
-    saw_no_active: bool,
+    none_sequence: Arc<std::sync::OnceLock<u64>>,
     #[cfg(feature = "desk-probe")]
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
@@ -1154,12 +1162,16 @@ impl Restore {
         let x = &self.seat.connection;
         let target = self.target.id;
         let old = self.previous.as_ref().map(|w| w.id);
-        let state = || -> Result<(Option<u32>, u64, bool), &'static str> {
+        let state = |remember_none| -> Result<(Option<u32>, bool), &'static str> {
             (self.epoch)()?;
             let (now, sequence) = x.active_window_at().map_err(|_| UNAVAILABLE)?;
+            if remember_none && now.is_none() {
+                let _ = self.none_sequence.set(sequence);
+            }
             let input = self.seat.sample()?.inputs != self.sample.inputs;
-            Ok((now, sequence, input))
+            Ok((now, input))
         };
+        let needs_watch = || old.is_some() && self.none_sequence.get().is_some();
         // Restore declined. `person` is true only when the hardware sample
         // changed; an active-window change, including one made by another
         // program, also declines without proving the person acted.
@@ -1216,9 +1228,20 @@ impl Restore {
             }
             let observed = {
                 let _settle = (!confirmed).then(|| x11::bracket_scope(self.settle_end));
-                state()
+                #[cfg(feature = "test-support")]
+                if !confirmed {
+                    self.seat
+                        .restore_checkpoint(super::restore_fixture::Checkpoint::SettleStart);
+                }
+                let observed = state(true);
+                #[cfg(feature = "test-support")]
+                if !confirmed && matches!(observed, Ok((None, _))) {
+                    self.seat
+                        .restore_checkpoint(super::restore_fixture::Checkpoint::SettleReadNone);
+                }
+                observed
             };
-            let Ok((now, sequence, person)) = observed else {
+            let Ok((now, person)) = observed else {
                 if !self.seat.is_live() {
                     self.late = self.history.get().is_some();
                     self.late_coverage_lost = true;
@@ -1230,12 +1253,18 @@ impl Restore {
                 }
                 return unreadable();
             };
-            if person || (now != Some(target) && (confirmed || now.is_some() && now != old)) {
+            if person {
                 return skipped(now, person);
             }
-            if !confirmed && now.is_none() && !self.saw_no_active {
-                let _settle = x11::bracket_scope(self.settle_end);
-                self.saw_no_active = self.proved_none_before_cutoff(sequence);
+            if needs_watch() && (confirmed || now == Some(target)) {
+                // Only the watcher ties a None read to its notification,
+                // proves focus left the previous window and entered the
+                // target, and rules out competing requests for either window.
+                self.late = self.history.get().is_some();
+                return failed();
+            }
+            if now != Some(target) && (confirmed || now.is_some() && now != old) {
+                return skipped(now, false);
             }
             if now == Some(target) {
                 if !confirmed && Instant::now() >= self.settle_end {
@@ -1252,14 +1281,23 @@ impl Restore {
             std::thread::sleep(POLL);
         }
         debug_assert!(confirmed);
-        let Some(previous) = self.previous.as_ref().filter(|w| w.current()) else {
+        let Some(previous) = self
+            .previous
+            .as_ref()
+            .filter(|w| w.current() && w.viewable_incarnation())
+        else {
             return (RestoreStatus::NotNeeded, false, false);
         };
         if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
             return failed();
         }
-        match state() {
-            Ok((now, _, person)) if person || now != Some(target) => return skipped(now, person),
+        match state(true) {
+            Ok((now, true)) => return skipped(now, true),
+            Ok(_) if needs_watch() => {
+                self.late = self.history.get().is_some();
+                return failed();
+            }
+            Ok((now, false)) if now != Some(target) => return skipped(now, false),
             Err(_) => return unreadable(),
             _ => {}
         }
@@ -1287,7 +1325,7 @@ impl Restore {
         });
         let mut restacked = false;
         while Instant::now() < end {
-            let Ok((now, _, person)) = state() else {
+            let Ok((now, person)) = state(false) else {
                 return unreadable();
             };
             if person || (now != old && now != Some(target)) {
@@ -1295,6 +1333,7 @@ impl Restore {
             }
             if now == old {
                 if !previous.current()
+                    || !previous.viewable_incarnation()
                     || !self.target.current()
                     || self.above.as_ref().is_some_and(|w| !w.current())
                 {
@@ -1309,10 +1348,8 @@ impl Restore {
                     }
                 }
                 if !restacked {
-                    match state() {
-                        Ok((now, _, person)) if person || now != old => {
-                            return skipped(now, person)
-                        }
+                    match state(false) {
+                        Ok((now, person)) if person || now != old => return skipped(now, person),
                         Err(_) => return unreadable(),
                         _ => {}
                     }

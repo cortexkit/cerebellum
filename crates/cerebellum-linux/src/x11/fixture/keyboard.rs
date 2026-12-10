@@ -129,6 +129,20 @@ pub fn focus_on_wire(connection: &Connection, window: u32) {
         .unwrap();
 }
 
+pub fn window_event_selection(connection: &Connection, window: u32) -> (bool, bool) {
+    let mask = connection
+        .wire
+        .get_window_attributes(window)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .your_event_mask;
+    (
+        mask.contains(x::EventMask::STRUCTURE_NOTIFY),
+        mask.contains(x::EventMask::FOCUS_CHANGE),
+    )
+}
+
 pub fn fail_next_passive_keyboard_probe(connection: &Connection) {
     connection
         .button_probe
@@ -380,6 +394,7 @@ struct Wm {
     messages: Mutex<Vec<u32>>,
     windows: Mutex<Vec<u32>>,
     next_target_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    next_previous_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Desk {
@@ -433,6 +448,7 @@ impl Desk {
             messages: Mutex::new(Vec::new()),
             windows: Mutex::new(vec![third, previous, target]),
             next_target_front: Mutex::new(None),
+            next_previous_front: Mutex::new(None),
         });
         wm.publish_stack();
         wm.focus(Some(target));
@@ -463,6 +479,12 @@ impl Desk {
                                 ms => delayed = Some(Instant::now() + Duration::from_millis(ms)),
                             }
                         } else {
+                            if id == previous {
+                                let before = worker.next_previous_front.lock().unwrap().take();
+                                if let Some(before) = before {
+                                    before();
+                                }
+                            }
                             worker.activate(id);
                         }
                     } else if message.type_ == worker.restack {
@@ -534,6 +556,16 @@ impl Desk {
         assert!(self
             .wm
             .next_target_front
+            .lock()
+            .unwrap()
+            .replace(Box::new(action))
+            .is_none());
+    }
+
+    pub fn on_next_previous_front(&self, action: impl FnOnce() + Send + 'static) {
+        assert!(self
+            .wm
+            .next_previous_front
             .lock()
             .unwrap()
             .replace(Box::new(action))

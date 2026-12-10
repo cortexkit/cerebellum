@@ -21,14 +21,14 @@ pub struct LateRestore {
 #[derive(Clone, Copy)]
 pub enum LateRestoreStatus {
     Restored,
-    RestoredWithInputRace,
+    SentWithInputObserved,
     Person,
     Coverage,
     Stale,
     WmRefused,
 }
 
-use LateRestoreStatus::{Coverage, Person, Restored, RestoredWithInputRace, Stale, WmRefused};
+use LateRestoreStatus::{Coverage, Person, Restored, SentWithInputObserved, Stale, WmRefused};
 
 #[derive(Clone, Copy)]
 pub(super) struct History {
@@ -218,20 +218,6 @@ fn one_before_read(changes: u64, [penultimate, latest]: [u64; 2], read_sequence:
 }
 
 impl Restore {
-    pub(super) fn proved_none_before_cutoff(&self, sequence: u64) -> bool {
-        let Some(previous) = &self.previous else {
-            return false;
-        };
-        let Some(history) = self.history.get().copied().flatten() else {
-            return false;
-        };
-        history
-            .changes_after(self, previous, false, false)
-            .is_ok_and(|observed| {
-                one_before_read(observed.active.count, observed.active.last_two, sequence)
-            })
-    }
-
     pub(super) fn watch_late(
         &self,
         bound: Duration,
@@ -251,12 +237,15 @@ impl Restore {
         if self.late_coverage_lost || !self.seat.is_live() {
             return Err(Coverage);
         }
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::super::restore_fixture::Checkpoint::WatchStart);
         let previous = self.previous.as_ref().ok_or(Stale)?;
         let history = self.history.get().copied().flatten().ok_or(Coverage)?;
         let x = &self.seat.connection;
         let target = self.target.id;
         let mut transition = ActivationTransition::new(previous.id, target, 0);
-        transition.saw_no_active = self.saw_no_active;
+        let mut earlier_none = self.none_sequence.get().copied();
         let mut focus = history.focus;
         let mut restore_end = None;
         let mut restacked = false;
@@ -280,9 +269,14 @@ impl Restore {
             let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
             let observed = match history.changes_after(self, previous, restore_end.is_some(), false)
             {
-                Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
                 result => result?,
             };
+            if let Some(sequence) = earlier_none.take() {
+                // The target may already be active on the watcher's first
+                // poll. Prove the earlier None using the same wire's sequence.
+                transition.observe(None, sequence, observed.active)?;
+            }
             let landed = transition.observe(active, read_sequence, observed.active)?;
             let core_landed = focus.landed(observed.focus, read_sequence)?;
             if landed && core_landed {
@@ -319,7 +313,7 @@ impl Restore {
                     restore_end.is_some(),
                     will_restack,
                 ) {
-                    Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                    Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
                     result => result?,
                 };
                 if final_observed.active.count != observed.active.count
@@ -331,8 +325,11 @@ impl Restore {
                 if restore_end.is_none() {
                     x.request_active(previous.id, Some(target))
                         .map_err(|_| WmRefused)?;
+                    #[cfg(feature = "test-support")]
+                    self.seat
+                        .restore_checkpoint(super::super::restore_fixture::Checkpoint::RestoreSent);
                     match history.changes_after(self, previous, true, false) {
-                        Err(Person) => return Ok(RestoredWithInputRace),
+                        Err(Person) => return Ok(SentWithInputObserved),
                         result => {
                             result?;
                         }
