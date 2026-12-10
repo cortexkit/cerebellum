@@ -4,7 +4,7 @@
 mod tests;
 mod values;
 
-use std::{convert::Infallible, sync::Arc};
+use std::sync::Arc;
 
 use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
@@ -18,7 +18,9 @@ use crate::{
     },
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
     journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
-    management_dispatch::ability_access::{builtins, pick_refusal, resolve_package},
+    management_dispatch::ability_access::{
+        builtins, package_refusal, pick_refusal, resolve_package,
+    },
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -76,6 +78,8 @@ pub(super) fn check_replay(
             .ok_or(StoreError::DataHomeUnavailable)?;
         let current = store.snapshot(agent, name)?;
         let version = resolve_package(planes, name)
+            .ok()
+            .flatten()
             .as_ref()
             .map(AbilityVersion::from_package);
         Ok::<_, StoreError>(
@@ -209,9 +213,10 @@ impl Call<'_> {
             .ok_or(StoreError::DataHomeUnavailable)?;
         store.check_usable()?;
 
-        let resolve = |name| resolve_package(self.planes, name);
         let version = |name: &str| {
             resolve_package(self.planes, name)
+                .ok()
+                .flatten()
                 .as_ref()
                 .map(AbilityVersion::from_package)
         };
@@ -251,7 +256,7 @@ impl Call<'_> {
         let (package, grant) = match store.resolve_named(
             agent,
             request.ability,
-            || Ok::<_, Infallible>(resolve(request.ability)),
+            || resolve_package(self.planes, request.ability),
             |_| Default::default(),
             publish,
         )? {
@@ -260,7 +265,7 @@ impl Call<'_> {
                 return Err(unknown(store, self.planes, agent)?);
             }
             NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
-            NamedResolution::Invalid(never) => match never {},
+            NamedResolution::Invalid(error) => return Err(Failure::Reply(package_refusal(error))),
         };
         audit.resolved(&package);
         let manifest = package.manifest();
@@ -346,9 +351,15 @@ impl Call<'_> {
                     })?
                     .ok_or(Failure::Stopped)
             }
-            values::PreparedInput::Packaged(input) => {
-                guard.end("ability_unavailable");
-                values::run_guest(input)?.map_err(values::guest_failed)
+            values::PreparedInput::Packaged {
+                input: _input,
+                module: _module,
+            } => {
+                // Validate the module after coverage, but don't run a guest until
+                // the host bridge can enforce the grant on every guest call.
+                let code = values::packaged_refusal(_module);
+                guard.end(code);
+                Err(refusal(code))
             }
         }
     }

@@ -1,11 +1,13 @@
 //! Settings operations for per-agent ability access.
 
 mod grant;
+#[cfg(feature = "test-support")]
+mod packaged;
 
-use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::{
-    package::{builtin_manifest, parse_builtin, Package},
+    package::{builtin_manifest, parse_builtin, Package, PackageError},
     Platform,
 };
 use serde_json::{json, Map, Value};
@@ -189,6 +191,10 @@ fn invalid(field: impl AsRef<str>, reason: &str) -> Value {
 }
 
 fn valid_ability(ability: &str) -> bool {
+    ability_name_parts(ability).is_some()
+}
+
+fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
     // Same grammar and bounds as the ck-ability/1 package manifest name.
     fn part(s: &str, max: usize) -> bool {
         fn alnum(b: u8) -> bool {
@@ -198,10 +204,9 @@ fn valid_ability(ability: &str) -> bool {
             && s.bytes().next().is_some_and(alnum)
             && s.bytes().all(|b| alnum(b) || b == b'-')
     }
-    ability
-        .strip_prefix('@')
-        .and_then(|s| s.split_once("/ability-"))
-        .is_some_and(|(scope, name)| part(scope, 64) && part(name, 56))
+    let (scope, package) = ability.split_once('/')?;
+    (part(scope.strip_prefix('@')?, 64) && part(package.strip_prefix("ability-")?, 56))
+        .then_some((scope, package))
 }
 
 pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
@@ -210,14 +215,32 @@ pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
     })
 }
 
-pub(crate) fn resolve_package(planes: &Planes, name: &str) -> Option<Package> {
-    #[cfg(test)]
-    if !name.starts_with("@cortexkit/") {
-        if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
-            return resolve(name);
-        }
+pub(crate) fn resolve_package(
+    planes: &Planes,
+    name: &str,
+) -> Result<Option<Package>, PackageError> {
+    let Some((scope, _package)) = ability_name_parts(name) else {
+        return Ok(None);
+    };
+    let platform = planes.management.abilities.platform;
+    if scope == "@cortexkit" {
+        return Ok(builtins(platform).find(|p| p.manifest()["name"] == name));
     }
-    builtins(planes.management.abilities.platform).find(|p| p.manifest()["name"] == name)
+    #[cfg(test)]
+    if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
+        return Ok(resolve(name));
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(folder) = &planes.management.ability_package_folder {
+        return packaged::resolve(folder, scope, _package, platform);
+    }
+    Ok(None)
+}
+
+pub(crate) fn package_refusal(error: PackageError) -> Value {
+    json!({"outcome": error.code(), "detail": {
+        "field": error.field, "reason": error.reason.as_str(),
+    }})
 }
 
 fn state(row: Option<&GrantRow>) -> AccessState {
@@ -353,7 +376,7 @@ async fn dispatch(
         ));
     }
 
-    let resolve = || Ok::<_, Infallible>(resolve_package(planes, params.ability));
+    let resolve = || resolve_package(planes, params.ability);
     let publish = |change| planes.calls.events.ability_access_changed(change);
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
@@ -377,7 +400,7 @@ async fn dispatch(
     )? {
         NamedResolution::Resolved { ability, grant } => (ability, grant),
         NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
-        NamedResolution::Invalid(error) => match error {},
+        NamedResolution::Invalid(error) => return Ok(Some(package_refusal(error))),
     };
     if let Some(request) = params.grant {
         let call = grant::Call {
