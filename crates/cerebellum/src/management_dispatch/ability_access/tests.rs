@@ -110,10 +110,10 @@ impl Fixture {
         let home = ScratchDir::new("ability-access-management");
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.ability_grants = Some(AbilityGrants::at_data_home(
+        management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
             home.path(),
             Some("machine".into()),
-        ));
+        )));
         let choices = Arc::new(Mutex::new(vec![
             ScopeChoice {
                 id: "live".into(),

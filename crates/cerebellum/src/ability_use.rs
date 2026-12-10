@@ -14,12 +14,12 @@ use crate::{
     ability_grants::{
         card_picks::OfferedPicks,
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
-        AbilityGrants, GrantRow, NamedResolution, Stamp, StoreError,
+        AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, NamedResolution, Stamp, StoreError,
     },
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
     journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
     management_dispatch::ability_access::{builtins, pick_refusal, resolve_package},
-    AcceptedBindFacts, Frame, ModuleError, Planes, TerminalArbiter,
+    AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
 const GRANT_REMEDY: &str = "Turn on this ability for this Alfonso on the Alfonso's settings page.";
@@ -32,6 +32,16 @@ enum Failure {
 impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         refusal(error.code())
+    }
+}
+
+impl From<GuardRefusal> for Failure {
+    fn from(reason: GuardRefusal) -> Self {
+        match reason.code() {
+            "ability_grant_required" => grant_required(),
+            "cancelled" => Self::Stopped,
+            code => refusal(code),
+        }
     }
 }
 
@@ -129,6 +139,11 @@ pub(super) async fn handle(
         planes,
         gate,
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
+        cancel: planes.cancellations.get((
+            frame.header.channel,
+            frame.header.epoch,
+            frame.header.corr,
+        )),
     };
     let mut audit = Audit::default();
     let started = Instant::now();
@@ -180,6 +195,7 @@ struct Call<'a> {
     planes: &'a Planes,
     gate: Arc<TerminalArbiter>,
     deadline: Option<Instant>,
+    cancel: Option<CancelHandle>,
 }
 
 impl Call<'_> {
@@ -275,18 +291,16 @@ impl Call<'_> {
                 Box::pin(self.turn_on(live, &settlement, &package, &version, agent)).await?
             }
         };
-        let result = self
-            .invoke(
-                prepared,
-                &version,
-                &row,
-                stamp,
-                action,
-                audit,
-                &settlement,
-                agent,
-            )
-            .await?;
+        let guard = InvocationGuard::bind(
+            store,
+            &row,
+            stamp,
+            version.clone(),
+            self.deadline,
+            self.cancel.clone(),
+        )?;
+        crate::grant_enforcement::track_invocation(&guard);
+        let result = self.invoke(prepared, &guard, action, audit).await?;
         values::check_output(&package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
         Ok(
@@ -294,43 +308,17 @@ impl Call<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
         prepared: values::PreparedInput,
-        version: &AbilityVersion,
-        row: &GrantRow,
-        stamp: Stamp,
+        guard: &InvocationGuard,
         action: &str,
         audit: &mut Audit,
-        settlement: &TurnOnSettlement<'_>,
-        agent: &str,
     ) -> Result<Value, Failure> {
         match prepared {
             values::PreparedInput::Native(token, args) => {
-                let reach = row
-                    .allowed_reach(&version.reach, version.acts)
-                    .ok_or_else(grant_required)?;
-                let ids = reach.store_ids(token.as_str()).map_err(|error| {
-                    Failure::Reply(json!({"outcome": error.code(), "detail": {"kind": "store"}}))
-                })?;
-                let commit = || {
-                    values::check_deadline(self.deadline).map_err(|_| "ability_deadline")?;
-                    let current = settlement
-                        .grants
-                        .snapshot(agent, &version.ability)
-                        .map_err(|err| err.code())?;
-                    if current.stamp != stamp
-                        || !current
-                            .row
-                            .is_some_and(|row| row.covers(&version.reach, version.acts))
-                    {
-                        return Err("ability_grant_required");
-                    }
-                    audit.host_calls += 1;
-                    Ok(())
-                };
-                self.planes
+                let result = self
+                    .planes
                     .management
                     .abilities
                     .use_native(
@@ -340,18 +328,29 @@ impl Call<'_> {
                         token,
                         action,
                         args,
-                        ids,
-                        commit,
+                        guard,
+                        || audit.host_calls += 1,
                     )
-                    .await
+                    .await;
+                guard.end(match &result {
+                    Ok(Some(_)) => "ok",
+                    Ok(None) => "cancelled",
+                    Err((code, _)) => code,
+                });
+                result
                     .map_err(|(code, message)| match code {
                         "ability_grant_required" => grant_required(),
+                        "ability_out_of_reach" => {
+                            Failure::Reply(json!({"outcome": code, "detail": {"kind": "store"}}))
+                        }
+                        "cancelled" => Failure::Stopped,
                         _ if message.is_empty() => refusal(code),
                         _ => Failure::Reply(json!({"outcome": code, "message": message})),
                     })?
                     .ok_or(Failure::Stopped)
             }
             values::PreparedInput::Packaged(input) => {
+                guard.end("ability_unavailable");
                 values::run_guest(input)?.map_err(values::guest_failed)
             }
         }

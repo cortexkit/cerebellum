@@ -12,7 +12,10 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, scope::ScopeKind, Frame, Principal};
 
 use crate::{
-    ability_grants::card_picks::{PickError, PickRequest},
+    ability_grants::{
+        card_picks::{PickError, PickRequest},
+        GuardRefusal, InvocationGuard,
+    },
     ability_source::{QueueError, Source, SourceUnit, SourceUnits, UnitKind, UnitStatus},
     browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
@@ -404,9 +407,13 @@ impl AbilityPlane {
         token: Token,
         op: &str,
         args: ValidatedArgs,
-        ids: &[String],
-        commit: impl FnOnce() -> Result<(), &'static str>,
+        guard: &InvocationGuard,
+        on_commit: impl FnOnce(),
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        let ids = guard
+            .reach()
+            .store_ids(token.as_str())
+            .map_err(|error| Refusal::UseRefused(error.code()).wire())?;
         let scope = validate_scope(token, &json!({token.info().scope_key: ids}))
             .map_err(|_| Refusal::ScopeInvalid.wire())?;
         if let Some(cursor) = args.cursor() {
@@ -426,7 +433,12 @@ impl AbilityPlane {
             scope,
         };
         self.journaled_read(browser, facts, detail, token, gate, operation, || {
-            commit().map_err(Refusal::UseRefused)
+            guard
+                .check()
+                .map_err(GuardRefusal::code)
+                .map_err(Refusal::UseRefused)?;
+            on_commit();
+            Ok(())
         })
         .await
         .map(|result| result.map(wire_read))
