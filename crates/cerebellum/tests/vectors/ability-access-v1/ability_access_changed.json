@@ -1,9 +1,12 @@
 [
   {
     "subject": "ck.test.event.cerebellum.ability_access_changed.v1",
-    "qualifier": "agent_b1a9c546c33b84c9",
-    "qualified_subject": "ck.test.event.cerebellum.ability_access_changed.v1.agent_b1a9c546c33b84c9",
-    "message_id": "ability_access_changed:<notice-id>",
+    "headers": {
+      "Nats-Msg-Id": "ability_access_changed:<notice-id>",
+      "Ck-Content-Digest": "ad860ce7bb1351905b1ddeff6958b10f3f5bace987979b00346454b5b5b92bea",
+      "agent": "agent_b1a9c546c33b84c9",
+      "ability": "@cortexkit/ability-calendar"
+    },
     "body": {
       "agent_id": "agent_b1a9c546c33b84c9",
       "ability": "@cortexkit/ability-calendar",
@@ -12,9 +15,12 @@
   },
   {
     "subject": "ck.test.event.cerebellum.ability_access_changed.v1",
-    "qualifier": "agent_b1a9c546c33b84c9",
-    "qualified_subject": "ck.test.event.cerebellum.ability_access_changed.v1.agent_b1a9c546c33b84c9",
-    "message_id": "ability_access_changed:<notice-id>",
+    "headers": {
+      "Nats-Msg-Id": "ability_access_changed:<notice-id>",
+      "Ck-Content-Digest": "7782268d13bb8c59d2f04771efa78066e6785d96764e6e1fe1c30e7ca69e72d0",
+      "agent": "agent_b1a9c546c33b84c9",
+      "ability": "@cortexkit/ability-calendar"
+    },
     "body": {
       "agent_id": "agent_b1a9c546c33b84c9",
       "ability": "@cortexkit/ability-calendar",

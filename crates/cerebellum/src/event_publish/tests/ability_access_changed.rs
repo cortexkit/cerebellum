@@ -1,4 +1,3 @@
-use cortexkit_bus_naming::AccountNames;
 use cortexkit_test_support::ScratchDir;
 
 use crate::ability_grants::{AbilityGrants, GrantRow, Picks, Reach, STORE_FILE};
@@ -47,7 +46,7 @@ fn masked_message_id(id: &str) -> String {
 }
 
 #[tokio::test]
-async fn granted_and_none_match_the_packaged_vector() {
+async fn granted_and_none_match_the_unqualified_packaged_vector() {
     let home = ScratchDir::new("cerebellum-access-event-vector");
     let store = AbilityGrants::at_data_home(home.path(), None);
     let (publisher, fake) = publisher();
@@ -58,7 +57,6 @@ async fn granted_and_none_match_the_packaged_vector() {
 
     let writes = fake.writes.lock().unwrap();
     assert_eq!(writes.len(), 2);
-    let names = AccountNames::derive("test").unwrap();
     let actual = writes
         .iter()
         .map(|write| {
@@ -69,20 +67,34 @@ async fn granted_and_none_match_the_packaged_vector() {
                     ability: ABILITY.into(),
                 }
             );
-            let (event, version, reader) = write.kind.parts();
-            assert_eq!(reader, None);
-            let (name, wire_version, qualifier) = write.kind.publish_parts();
-            assert_eq!((event, version), (name, wire_version));
-            let qualifier = qualifier.unwrap();
-            // BusClient 0.5.1 appends a supplied qualifier as a final subject token.
-            let qualified_subject = names
-                .event_subject_with_reader("cerebellum", name, wire_version, qualifier)
+            assert_eq!(
+                write.kind.publish_parts(),
+                ("ability_access_changed", 1, None)
+            );
+            let headers = write
+                .kind
+                .access_notice_headers(&write.id, &write.bytes)
+                .unwrap()
                 .unwrap();
+            let headers = headers
+                .iter()
+                .map(|(name, values)| {
+                    let [value] = values.as_slice() else {
+                        panic!("expected one value for {name}");
+                    };
+                    let name: &str = name.as_ref();
+                    let value = if name == "Nats-Msg-Id" {
+                        assert_eq!(value.as_str(), write.id);
+                        masked_message_id(value.as_str())
+                    } else {
+                        value.as_str().to_owned()
+                    };
+                    (name.to_owned(), Value::String(value))
+                })
+                .collect::<Map<_, _>>();
             json!({
                 "subject": write.kind.subject("test").unwrap(),
-                "qualifier": qualifier,
-                "qualified_subject": qualified_subject,
-                "message_id": masked_message_id(&write.id),
+                "headers": headers,
                 "body": serde_json::from_slice::<Value>(&write.bytes).unwrap(),
             })
         })
@@ -92,6 +104,20 @@ async fn granted_and_none_match_the_packaged_vector() {
     ))
     .unwrap();
     assert_eq!(Value::Array(actual), expected);
+}
+
+#[test]
+fn control_characters_cannot_be_used_as_access_filters() {
+    for (agent_id, ability) in [("bad\nagent", ABILITY), (AGENT, "bad\rability")] {
+        let kind = Kind::AbilityAccessChanged {
+            agent_id: agent_id.into(),
+            ability: ability.into(),
+        };
+        assert!(matches!(
+            kind.access_notice_headers("notice", b"{}"),
+            Err(Failure::Unavailable)
+        ));
+    }
 }
 
 #[tokio::test]
