@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(feature = "test-support")]
+mod packaged;
+
 #[test]
 fn guest_error_has_a_host_code_and_caps_each_guest_string_by_character() {
     let Failure::Reply(reply) = values::guest_failed(values::GuestError {
@@ -51,4 +54,10 @@ fn packaged_input_fills_top_level_defaults_and_checks_the_window_without_overflo
         values::prepare_packaged(&schema, &json!({"from_ms":i64::MIN,"to_ms":i64::MAX})).is_err()
     );
     assert!(values::prepare_packaged(&schema, &json!({"from_ms":4,"to_ms":4})).is_err());
+    assert_eq!(
+        values::prepare_packaged(&schema, &json!({"from_ms":0,"to_ms":11}))
+            .unwrap_err()
+            .field,
+        "from_ms/to_ms"
+    );
 }

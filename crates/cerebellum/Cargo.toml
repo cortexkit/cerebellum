@@ -20,6 +20,7 @@ desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cer
 # cerebellum-macos rejects the feature in signing-attested release builds.
 chrome-for-testing-parent-probe = ["cerebellum-macos/chrome-for-testing-parent-probe"]
 bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities"]
+test-support = []
 
 [[bin]]
 name = "ck-cerebellum"
@@ -53,6 +54,7 @@ path = "src/lib.rs"
 async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-client = "=0.5.1"

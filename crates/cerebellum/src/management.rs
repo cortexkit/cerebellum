@@ -469,6 +469,8 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) ability_package_folder: Option<std::path::PathBuf>,
     ability_fleet_identity: OnceLock<FleetIdentity>,
     #[cfg(test)]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
@@ -815,6 +817,8 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+            #[cfg(feature = "test-support")]
+            ability_package_folder: None,
             ability_fleet_identity: OnceLock::new(),
             #[cfg(test)]
             ability_access_fixture: Default::default(),

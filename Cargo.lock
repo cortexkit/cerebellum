@@ -321,6 +321,7 @@ dependencies = [
  "async-trait",
  "base64",
  "cerebellum-ability",
+ "cerebellum-ability-host",
  "cerebellum-bridge-protocol",
  "cerebellum-computer",
  "cerebellum-core",

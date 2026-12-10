@@ -16,6 +16,7 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod native;
+mod packaged;
 
 const AGENT: &str = "fixture-alfonso";
 const CALENDAR: &str = "@cortexkit/ability-calendar";
@@ -122,7 +123,10 @@ impl Fixture {
 
     fn with_source(platform: Platform, source: FakeStore) -> Self {
         let source = Arc::new(source);
-        let mut planes = fixture(source.clone(), platform);
+        Self::with_planes(fixture(source.clone(), platform), source)
+    }
+
+    fn with_planes(mut planes: Planes, source: Arc<FakeStore>) -> Self {
         Arc::get_mut(&mut planes.management).unwrap().ability_grants =
             Some(Arc::new(AbilityGrants::in_memory()));
         let service = ScriptedCingulate::new().accept_execution_reports();

@@ -85,6 +85,21 @@ impl Planes {
         )
     }
 
+    /// Build isolated test planes that resolve packaged abilities from `folder`.
+    /// The harness must keep the folder and its entries stable during each load.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_ability_packages(
+        health: Arc<HealthState>,
+        folder: std::path::PathBuf,
+    ) -> Self {
+        let mut planes = Self::new(health);
+        Arc::get_mut(&mut planes.management)
+            .expect("new planes own their management plane")
+            .ability_package_folder = Some(folder);
+        planes
+    }
+
     pub(super) fn short_test_browser_config() -> BrowserConfig {
         BrowserConfig {
             executable_path: None,

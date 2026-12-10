@@ -94,7 +94,7 @@ impl Call<'_> {
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
         // even if the package is back by the time we recheck.
-        let Some(current) = resolve_package(self.planes, &version.ability) else {
+        let Ok(Some(current)) = resolve_package(self.planes, &version.ability) else {
             return Ok(changed());
         };
         let current = AbilityVersion::from_package(&current);

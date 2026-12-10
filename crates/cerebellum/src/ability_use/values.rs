@@ -45,7 +45,7 @@ impl<'a> Arguments<'a> {
 
 pub(super) enum PreparedInput<'a> {
     Native(StoreCall<'a>),
-    Packaged(Value),
+    Packaged { input: Value, module: &'a [u8] },
 }
 
 pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), Failure> {
@@ -56,7 +56,7 @@ pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), Failure> {
 }
 
 pub(super) fn prepare<'a>(
-    package: &Package,
+    package: &'a Package,
     operation: &'a Value,
     input: &Value,
     deadline: Option<Instant>,
@@ -78,7 +78,12 @@ pub(super) fn prepare<'a>(
         .input()
         .validate(input, deadline.map(Instant::into_std))
         .map_err(|error| schema_failure(error, invalid))?;
-    let prepared = if package.module_bytes().is_none() {
+    let prepared = if let Some(module) = package.module_bytes() {
+        PreparedInput::Packaged {
+            input: prepare_packaged(declaration, input).map_err(invalid)?,
+            module,
+        }
+    } else {
         let token = package.manifest()["reach"]["stores"][0]
             .as_str()
             .and_then(Token::parse)
@@ -86,8 +91,6 @@ pub(super) fn prepare<'a>(
         PreparedInput::Native(
             StoreCall::prepare(token, action, input, None).map_err(|(_, error)| invalid(error))?,
         )
-    } else {
-        PreparedInput::Packaged(prepare_packaged(declaration, input).map_err(invalid)?)
     };
     check_deadline(deadline)?;
     Ok(prepared)
@@ -106,6 +109,8 @@ pub(super) fn prepare_packaged(
             }
         }
     }
+    // Only built-in schemas can declare this limit today: the package loader
+    // rejects the keyword. Check it here for when the package format allows it.
     if let Some(max) = declaration["x-maxWindowMs"].as_i64() {
         let window = input["from_ms"]
             .as_i64()
@@ -153,16 +158,21 @@ fn schema_failure(
     }
 }
 
+#[cfg(test)]
 pub(super) struct GuestError {
     pub code: String,
     pub message: String,
 }
 
-pub(super) fn run_guest(_input: Value) -> Result<Result<Value, GuestError>, Failure> {
-    // The host bridge replaces this refusal with the authorized sandbox invoke.
-    Err(refusal("ability_unavailable"))
+pub(super) fn packaged_refusal(_module: &[u8]) -> &'static str {
+    #[cfg(feature = "test-support")]
+    if cerebellum_ability_host::Module::load(_module).is_err() {
+        return "ability_module_invalid";
+    }
+    "ability_unavailable"
 }
 
+#[cfg(test)]
 pub(super) fn guest_failed(error: GuestError) -> Failure {
     let cap = |text: String| text.chars().take(256).collect::<String>();
     Failure::Reply(json!({"outcome": "ability_failed", "detail": {
