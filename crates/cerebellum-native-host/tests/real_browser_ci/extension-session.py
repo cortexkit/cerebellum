@@ -4,6 +4,7 @@
 import base64
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -208,6 +209,38 @@ def print_evidence(root):
             print(f"{name}:\n{data}", flush=True)
 
 
+@contextlib.contextmanager
+def download_site():
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                body = (b"<!doctype html><title>Download fixture</title>"
+                        b"<a style='position:absolute;inset:0 auto auto 0;padding:20px' "
+                        b"href='/attachment'>Download fixture attachment</a>")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+            elif self.path == "/attachment":
+                body = b"disposable fixture attachment\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="click-fixture.txt"')
+            else:
+                self.send_error(404)
+                return
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/"
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def exercise(browser, method, root, env, profile, extension, listener):
     args = [str(browser), f"--user-data-dir={profile}"]
     with contextlib.ExitStack() as stack:
@@ -283,7 +316,10 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     listener_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "server-step"))
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with registration(host, env, manifest), \
-            (root / "listener.log").open("wb") as log:
+            (root / "listener.log").open("wb") as log, \
+            (contextlib.nullcontext() if WINDOWS else download_site()) as download_url:
+        if download_url:
+            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = download_url
         if not WINDOWS and method == "cdp":
             # Chrome looks up the native host under the selected data directory.
             profile_manifest = profile / "NativeMessagingHosts" / manifest.name

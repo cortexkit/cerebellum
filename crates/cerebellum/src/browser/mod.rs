@@ -347,6 +347,7 @@ impl BrowserError {
             Self::InvalidRequest { reason_code: "credential_input_unsupported", .. } => {
                 "use browser_use present to hand sign-in or payment input to the person; resume afterward"
             }
+            Self::InvalidRequest { field, reason_code: "unsupported_mode" } => return format!("{field} is not accepted in dom_full or ax mode. Use actionable mode or omit {field}."),
             Self::NavigateNotReady { navigation_sent: false, .. } => "the setup step in detail.reason_code did not become ready before the deadline; Page.navigate was not sent; retry navigation when the browser is ready",
             Self::NavigateNotReady { navigation_sent: true, .. } => "Page.navigate was sent but its response did not arrive before the deadline; navigation may have completed; snapshot first to inspect the current page, then retry only if needed",
             Self::TypeNotReady { .. } => "the typing step in detail.reason_code was not ready; snapshot again and inspect the field before retrying, because earlier input may have reached the page",
@@ -386,6 +387,9 @@ impl BrowserError {
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "the hit node is outside the classified document; take a fresh frame-aware snapshot; if its frame remains unavailable, report the missing frame classification cause",
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "take a new snapshot to capture target classification before clicking",
             Self::ClassificationUnavailable(_) => "the browser could not supply complete DOM classification; retry a fresh snapshot after the page finishes loading; if it persists, report the named classification cause",
+            Self::Intercepted(detail) if !detail["hit_role"].is_null() || !detail["hit_name"].is_null() => {
+                "the element described by detail.hit_role and detail.hit_name is at the click position; take a fresh snapshot and choose a ref with a clear click position"
+            }
             Self::ElementIntercepted | Self::Intercepted(_) => {
                 "take a fresh snapshot and choose a ref that currently exposes a clickable position"
             }
@@ -8164,26 +8168,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn zoom_is_accepted_for_dom_full_and_still_refused_for_ax() {
-        let plane = BrowserPlane::new();
-        let identity = identity();
-        plane.open_context(identity.clone()).await.unwrap();
-        let (plane_ref, identity_ref) = (&plane, &identity);
-        let snapshot = |args: Value| async move {
-            plane_ref
-                .dispatch(identity_ref, BrowserCapability::Snapshot, &args)
-                .await
-        };
-        let ax = snapshot(json!({"mode":"ax","zoom":"e1"})).await;
-        assert_eq!(ax["outcome"], "invalid_request", "{ax}");
-        assert_eq!(ax["detail"]["field"], "zoom", "{ax}");
-        let filtered = snapshot(json!({"mode":"dom_full","text_filter":"event"})).await;
-        assert_eq!(filtered["detail"]["field"], "text_filter", "{filtered}");
-        // Past argument parsing, the request fails only for want of a browser.
-        let dom = snapshot(json!({"mode":"dom_full","zoom":"e1"})).await;
-        assert_eq!(dom["outcome"], "no_session", "{dom}");
-    }
+    mod snapshot_mode_tests;
 
     #[tokio::test]
     async fn every_late_browser_refusal_reaches_the_wait_result_schema() {

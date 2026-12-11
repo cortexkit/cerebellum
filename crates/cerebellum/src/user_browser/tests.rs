@@ -1,7 +1,8 @@
 use super::*;
 
+mod click_regressions;
 mod press_key;
-
+use click_regressions::click;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
     for action in [
@@ -117,9 +118,10 @@ struct DoubleState {
     payment: bool,
     remove_group_on_card: bool,
     foreign_hit: bool,
-    /// Model Chrome hit-testing an `<input type="submit">`: asked to include
-    /// user-agent shadow DOM, it answers the control's internal shadow root,
-    /// a node the flattened document never lists.
+    hit_backend: Option<u64>,
+    child_viewport_width: Option<u64>,
+    download_reply: Option<Value>,
+    /// Including UA shadow DOM hits a node absent from the flattened document.
     ua_shadow_hit: bool,
     viewport_changed: bool,
     screenshot_images: std::collections::VecDeque<String>,
@@ -1122,13 +1124,13 @@ fn execute(
                 json!({"backendNodeId":9003,"frameId":"main"})
             }
             "DOM.getNodeForLocation" => {
-                json!({"backendNodeId":3,"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
+                json!({"backendNodeId":state.hit_backend.unwrap_or(3),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
                 if state.clipped_click {
                     json!({"layoutViewport":{"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800,"scale":1},"cssLayoutViewport":{"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400,"scale":1}})
                 } else {
-                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":if state.viewport_changed {200} else {100},"clientHeight":100,"scale":1},
+                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":if command["frame_id"] == "foreign" {state.child_viewport_width.unwrap_or(100)} else if state.viewport_changed {200} else {100},"clientHeight":100,"scale":1},
                         "cssLayoutViewport":{"pageX":0,"pageY":state.scroll_y,"clientWidth":100,"clientHeight":100},
                         "layoutViewport":{"pageX":0,"pageY":state.scroll_y * FAKE_DEVICE_SCALE,"clientWidth":100.0 * FAKE_DEVICE_SCALE,"clientHeight":100.0 * FAKE_DEVICE_SCALE},
                         "cssContentSize":{"x":0,"y":0,"width":100,"height":state.page_height.unwrap_or(5000.0)}})
@@ -1255,6 +1257,7 @@ fn execute(
         state.observer_unavailable_reads -= 1;
     }
     let mut reply = json!({"tab":handle,"results":results,"interaction_epoch":tab.interaction,"observer_available":!observer_arriving && !state.observer_unavailable && !(state.observer_missing_on_blank && tab.url == "about:blank"),"observer_continuity":state.observer_continuity,"connection_epoch":epoch,"popup_activated_briefly":state.popup || metadata_popup,"frame_mappings":mappings});
+    click_regressions::attach_download_reply(&mut reply, commands, state.download_reply.as_ref());
     if let Some(cause) = state.interaction_cause {
         reply["interaction_cause"] = json!(cause);
     }
@@ -1570,10 +1573,6 @@ async fn type_rechecks_sensitive_name_after_focus() {
         .iter()
         .any(|method| method.starts_with("Input.")));
     assert_eq!(state.typed_value, "7");
-}
-
-fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
-    json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference,"intent":"press Go","severity":{"tier":2,"credential":false,"financial":false}})
 }
 
 #[tokio::test]

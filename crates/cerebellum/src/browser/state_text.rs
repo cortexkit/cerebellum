@@ -195,7 +195,7 @@ impl Filters {
         if kind != crate::snapshot_store::SnapshotKind::Actionable {
             for field in ["text_filter", "role_filter"] {
                 if object.contains_key(field) {
-                    return Err(invalid(field, "unsupported_value"));
+                    return Err(invalid(field, "unsupported_mode"));
                 }
             }
         }
@@ -1480,6 +1480,8 @@ impl<'a> Tree<'a> {
                     .reference(node)
                     .map(|reference| format!("{reference} "))
                     .unwrap_or_default();
+                text.push_str(display_role(self.role(node)));
+                text.push(' ');
                 text.push_str(texts);
                 out.push(self.line(node, depth, text));
                 return true;
@@ -2654,6 +2656,17 @@ mod tests {
         state.text.split_once('\n').map_or("", |(_, body)| body)
     }
 
+    #[test]
+    fn a_joined_filter_line_prints_the_refs_role_and_both_labels() {
+        let (records, facts) = ignored_wrapper_viewer(false);
+        let result = filtered_with(&records, &facts, "status");
+        assert!(
+            body(&result).contains("e5 text \" status \": \"status_ok\" ,"),
+            "{}",
+            result.text
+        );
+    }
+
     /// A filter on a key prints each matching property line with its value,
     /// element by element, so the key's chip keeps its ref and can be
     /// clicked. Both value shapes are covered, plain and clickable. A plain
@@ -2868,7 +2881,7 @@ mod tests {
         let found = filtered_with(&records, &facts, "status");
         assert_eq!(
             body(&found),
-            "e1 page Page\n  e5 \" status \": \"status_ok\" ,\n"
+            "e1 page Page\n  e5 text \" status \": \"status_ok\" ,\n"
         );
         assert!(found.printed_refs.contains("e5"));
         assert_eq!(

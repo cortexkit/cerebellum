@@ -2193,13 +2193,14 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
         .expect("the click reply matches its declared schema");
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
 
-    // A ref the outline never printed is not usable for a click.
+    // The ref shown by the zoom remains usable with another view of the same
+    // document, even though its outline folded the element away.
     assert!(!outline["state_text"]
         .as_str()
         .unwrap()
         .split_whitespace()
         .any(|word| word == reference));
-    let unprinted = plane
+    let cross_view = plane
         .serve(
             &route,
             BrowserCapability::Click,
@@ -2209,6 +2210,15 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
                 "intent": "like the post",
                 "severity": {"tier": 2, "credential": false, "financial": false}
             }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_view["outcome"], "ok", "{cross_view}");
+    let unprinted = plane
+        .serve(
+            &route,
+            BrowserCapability::Click,
+            &json!({"ref":"e999","snapshot_id":outline["snapshot_id"],"intent":"like the post","severity":{"tier":2,"credential":false,"financial":false}}),
         )
         .await
         .unwrap();

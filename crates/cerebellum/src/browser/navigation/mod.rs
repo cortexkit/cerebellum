@@ -5,6 +5,8 @@ mod classification_golden;
 mod classification_index;
 mod fill;
 mod frames;
+mod hit;
+pub(crate) use hit::ClickHit;
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;
@@ -1425,32 +1427,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             if !described_node_contains(&described, hit_backend_node_id)
                 .map_err(ClickDriveError::Navigation)?
             {
-                let mut params = Map::new();
-                params.insert("backendNodeId".into(), Value::from(hit_backend_node_id));
-                params.insert("fetchRelatives".into(), Value::Bool(false));
-                let ax = self
-                    .command_response(
-                        "Accessibility.getPartialAXTree",
-                        Some(params),
-                        Some(attachment.session_id.clone()),
-                        deadline,
-                        None,
-                        None,
-                        clock,
-                    )
-                    .ok()
-                    .and_then(|response| response.result);
-                let node = ax
-                    .as_ref()
-                    .and_then(|result| result.get("nodes"))
-                    .and_then(Value::as_array)
-                    .and_then(|nodes| nodes.first());
-                return Err(ClickDriveError::Intercepted(serde_json::json!({
-                    "hit_backend_node_id":hit_backend_node_id,
-                    "hit_role":node.and_then(|node| node.pointer("/role/value")),
-                    "hit_name":node.and_then(|node| node.pointer("/name/value")),
-                    "hit_inside_target":false,
-                })));
+                return Err(self.describe_interceptor(
+                    &attachment.session_id,
+                    hit_backend_node_id,
+                    deadline,
+                    clock,
+                ));
             }
         }
 
@@ -8203,7 +8185,7 @@ mod tests {
     fn a_text_filter_match_in_a_property_line_prints_the_key_with_its_value() {
         let (observation, url) = fixture_observation(OBSERVABILITY);
         let found = filtered_fixture(&observation, &url, "event", 65_536);
-        let reference = ref_line(&found.text, "event \"boat_endpoint_withdrawn\"")
+        let reference = ref_line(&found.text, "generic event \"boat_endpoint_withdrawn\"")
             .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         // Only the matching property line, not its siblings.
@@ -8216,8 +8198,11 @@ mod tests {
             "../fixtures/observability_nested_property_page.json"
         ));
         let found = filtered_fixture(&observation, &url, "event", 65_536);
-        let reference = ref_line(&found.text, "' event ': 'boat_endpoint_withdrawn' ,")
-            .unwrap_or_else(|| panic!("{}", found.text));
+        let reference = ref_line(
+            &found.text,
+            "generic ' event ': 'boat_endpoint_withdrawn' ,",
+        )
+        .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         let property = observation
             .records
@@ -8236,8 +8221,11 @@ mod tests {
             "../fixtures/observability_nested_property_page.json"
         ));
         let found = filtered_fixture(&observation, &url, "boat", 65_536);
-        let reference = ref_line(&found.text, "' event ': 'boat_endpoint_withdrawn' ,")
-            .unwrap_or_else(|| panic!("{}", found.text));
+        let reference = ref_line(
+            &found.text,
+            "generic ' event ': 'boat_endpoint_withdrawn' ,",
+        )
+        .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         assert!(!found.text.contains("outcome"), "{}", found.text);
         assert!(!found.text.contains("requestId"), "{}", found.text);
@@ -8250,7 +8238,7 @@ mod tests {
         assert!(
             ref_line(
                 &found.text,
-                "2025-01-02 10:00:01 boat-router POST /withdraw 200"
+                "row 2025-01-02 10:00:01 boat-router POST /withdraw 200"
             )
             .is_some(),
             "{}",
@@ -8378,7 +8366,7 @@ mod tests {
     fn the_captured_json_viewer_rows_stay_one_property_line() {
         let (observation, url) = json_viewer_observation();
         let value = filtered_fixture(&observation, &url, "boat_start", 65_536);
-        let reference = ref_line(&value.text, "\" event \": \"boat_start_timeout\" ,")
+        let reference = ref_line(&value.text, "generic \" event \": \"boat_start_timeout\" ,")
             .unwrap_or_else(|| panic!("{}", value.text));
         let generic = observation
             .records
@@ -8393,7 +8381,7 @@ mod tests {
 
         let nested = filtered_fixture(&observation, &url, "requestId", 65_536);
         assert!(
-            ref_line(&nested.text, "\" requestId \": \"8f2c1e0a9b7d4c36\" ,").is_some(),
+            ref_line(&nested.text, "text \" requestId \": \"8f2c1e0a9b7d4c36\" ,").is_some(),
             "{}",
             nested.text
         );

@@ -50,6 +50,80 @@ async fn signed_listener_round_trips_with_real_extension() {
     // A successful status request with this epoch proves the extension consumed
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
+    #[cfg(target_os = "linux")]
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
+        exercise_click_download(&bridge, &url).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_click_download(
+    bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
+    url: &str,
+) {
+    use cerebellum::user_browser_bridge::{Route, Terminal};
+    use serde_json::Value;
+
+    let invoke = |command: Value| async move {
+        bridge
+            .invoke(
+                Route {
+                    channel: 1,
+                    epoch: 1,
+                },
+                command,
+                cerebellum::CancelHandle::pending(),
+            )
+            .await
+    };
+    let opened = invoke(json!({"version":2,"action":"open_tab"})).await;
+    assert_eq!(opened.terminal, Terminal::Completed, "{opened:?}");
+    let tab = opened.result.unwrap()["tab"].clone();
+    let navigate = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[{"method":"Page.navigate","params":{"url":url}}]})).await;
+    assert_eq!(navigate.terminal, Terminal::Completed, "{navigate:?}");
+    let read = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let read = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+                {"method":"Accessibility.enable","params":{}},
+                {"method":"Accessibility.getFullAXTree","params":{}}
+            ]}))
+            .await;
+            if let Some(result) = read
+                .result
+                .filter(|result| result["observer_available"] == true)
+            {
+                if result["results"][1]["result"]["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| {
+                        nodes
+                            .iter()
+                            .any(|node| node["name"]["value"] == "Download fixture attachment")
+                    })
+                {
+                    break result;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the loopback attachment page did not become readable");
+    let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
+        {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":35,"y":30,"button":"left","clickCount":1}},
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":35,"y":30,"button":"left","clickCount":1}}
+    ]})).await;
+    assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
+    assert_eq!(clicked.input_dispatched, Some(true));
+    let result = clicked.result.unwrap();
+    assert_eq!(
+        result["download"]["suggested_filename"], "click-fixture.txt",
+        "{result}"
+    );
+    assert_eq!(
+        result["interaction_epoch"], read["interaction_epoch"],
+        "{result}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

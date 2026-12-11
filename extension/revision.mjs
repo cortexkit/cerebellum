@@ -9,4 +9,4 @@
 // whether a native option selection persists after page event handlers run).
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 7;
+export const EXTENSION_REVISION = 9;

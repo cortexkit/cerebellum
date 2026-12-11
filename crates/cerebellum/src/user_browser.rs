@@ -297,6 +297,14 @@ struct PlanReply {
     frame_mappings: Vec<FrameMapping>,
     #[serde(default)]
     interaction_cause: Option<String>,
+    #[serde(default)]
+    download: Option<DownloadStarted>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadStarted {
+    suggested_filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -570,7 +578,27 @@ impl UserBrowser {
         }
         if let Some(reference) = args.get("ref").and_then(Value::as_str) {
             if !snapshot.refs.contains_key(reference) {
-                return Err(refusal("ref_scope_mismatch"));
+                // A filtered view may omit a previously shown ref, but it does
+                // not refresh that ref across a person interaction or an observer gap.
+                let shown = state
+                    .snapshot_order
+                    .iter()
+                    .rev()
+                    .filter_map(|id| state.snapshots.get(id))
+                    .filter(|prior| {
+                        snapshot.image.is_none()
+                            && prior.route == route
+                            && prior.tab == tab
+                            && prior.connection == connection
+                            && prior.document == snapshot.document
+                            && prior.interaction == snapshot.interaction
+                            && prior.observer_continuity == snapshot.observer_continuity
+                    })
+                    .find_map(|prior| prior.refs.get(reference))
+                    .ok_or_else(|| refusal("ref_scope_mismatch"))?;
+                let mut snapshot = snapshot.clone();
+                snapshot.refs.insert(reference.into(), shown.clone());
+                return Ok(snapshot);
             }
         }
         Ok(snapshot.clone())
@@ -1356,6 +1384,7 @@ struct Plan {
     observer_available: bool,
     observer_continuity: u64,
     popup: bool,
+    download: Option<DownloadStarted>,
     frame_mappings: Vec<FrameMapping>,
 }
 
@@ -1468,6 +1497,7 @@ async fn plan(
         observer_available: reply.observer_available,
         observer_continuity: reply.observer_continuity,
         popup: reply.popup_activated_briefly,
+        download: reply.download,
         frame_mappings: reply.frame_mappings,
     })
 }
@@ -1917,7 +1947,18 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
                 continue;
             }
             if object.contains_key(field) {
-                return Err(invalid(field, "unsupported_value"));
+                if field == "zoom" {
+                    return Err(invalid(field, "unsupported_value"));
+                }
+                let mode = object
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("this mode");
+                let mut reply = invalid(field, "unsupported_mode");
+                reply["remedy"] = json!(format!(
+                    "{field} is not accepted in {mode} mode. Use actionable mode or omit {field}."
+                ));
+                return Err(reply);
             }
         }
     }
@@ -3834,10 +3875,8 @@ async fn screenshot(
                 ],
             )
             .await?;
-        if viewport != &capture.results[0]["cssVisualViewport"]
-            || viewport != &capture.results[2]["cssVisualViewport"]
-        {
-            return Err(refusal("viewport_changed"));
+        for read in [&capture.results[0], &capture.results[2]] {
+            check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
         }
         image = capture.results[1]["data"]
             .as_str()
@@ -4436,29 +4475,68 @@ fn viewport_transform(viewport: &Value) -> Result<crate::coordinate::TransformIn
     Ok(transform)
 }
 
+fn check_screenshot_viewport(expected: &Value, live: &Value) -> Result<(), Value> {
+    viewport_transform(live)?;
+    let changes = [
+        ("offsetX", "horizontal visual offset"),
+        ("offsetY", "vertical visual offset"),
+        ("pageX", "horizontal page offset"),
+        ("pageY", "vertical page offset"),
+        ("clientWidth", "width"),
+        ("clientHeight", "height"),
+        ("scale", "visual scale"),
+        ("zoom", "page zoom"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let before = expected[key].as_f64();
+        let after = live[key].as_f64();
+        (before != after).then(|| {
+            let value = |n: Option<f64>| n.map_or_else(|| "unavailable".into(), |n| n.to_string());
+            format!("{label}: {} → {}", value(before), value(after))
+        })
+    })
+    .collect::<Vec<_>>();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut reply = refusal("viewport_changed");
+    reply["remedy"] = json!(format!(
+        "The screenshot's top-level viewport changed ({}). Take a fresh screenshot.",
+        changes.join("; ")
+    ));
+    Err(reply)
+}
+
 async fn verify_click_position(
     context: &Context<'_>,
     tab: &str,
     snapshot: &Snapshot,
     frame: &FrameDocument,
+    requested: &BackendNodeIdentity,
     expected: &NonTypeClassificationRecord,
     position: (f64, f64),
-    dispatched: bool,
 ) -> Result<(), Value> {
     let (x, y) = position;
     // User-agent shadow roots are excluded for the reason given at the own
     // browser's `document_hit_params`: an input button's centre would resolve
     // to its internal shadow root, which the flattened document never lists.
-    let result = context.cdp_frame(tab, Some(snapshot.interaction), frame, vec![command("Page.getLayoutMetrics", json!({})), command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await.map_err(|mut reply| { if dispatched { reply["input_dispatched"] = json!(true); } reply })?;
+    let result = context.cdp_frame(tab, Some(snapshot.interaction), frame, vec![command("Page.getLayoutMetrics", json!({})), command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
     let viewport = &result.results[0]["cssVisualViewport"];
-    if snapshot
-        .image
-        .as_ref()
-        .is_some_and(|image| &image.viewport != viewport)
-    {
-        let mut reply = refusal("viewport_changed");
-        reply["input_dispatched"] = json!(dispatched);
-        return Err(reply);
+    if let Some(image) = &snapshot.image {
+        // The image covers the top-level viewport; a child has its own bounds.
+        if frame.parent_id.is_some() {
+            let top = context
+                .cdp(
+                    tab,
+                    Some(snapshot.interaction),
+                    vec![command("Page.getLayoutMetrics", json!({}))],
+                )
+                .await?;
+            check_screenshot_viewport(&image.viewport, &top.results[0]["cssVisualViewport"])?;
+        } else {
+            check_screenshot_viewport(&image.viewport, viewport)?;
+        }
     }
     let transform = viewport_transform(viewport)?;
     let rect = transform.input_rect();
@@ -4471,7 +4549,9 @@ async fn verify_click_position(
     }
     let hit = &result.results[1];
     if hit["frameId"] != frame.frame_id {
-        return Err(refusal("element_intercepted"));
+        let mut reply = refusal("element_intercepted");
+        reply["remedy"] = json!("A different frame is at the click position. Take a frame-aware snapshot before choosing a ref.");
+        return Err(reply);
     }
     let backend = hit["backendNodeId"]
         .as_u64()
@@ -4481,16 +4561,29 @@ async fn verify_click_position(
     let dom = context
         .cdp_frame(tab, Some(snapshot.interaction), frame, flattened_document())
         .await?;
-    let (_, record) = classify_frame_capture(
+    let (capture, record) = classify_frame_capture(
         dom.results.last(),
         &identity,
         frame,
         snapshot.interaction,
         "verify_click_position.classify_flattened_document",
     )?;
-    if record.activation_target_identity != expected.activation_target_identity {
+    if record.activation_target_identity == expected.activation_target_identity {
+        return Ok(());
+    }
+    let hit = crate::browser::navigation::ClickHit::from_capture(
+        capture,
+        backend,
+        requested.backend_node_id,
+    );
+    if !hit
+        .as_ref()
+        .is_some_and(|hit| hit.reaches(expected, &record))
+    {
         let mut reply = refusal("element_intercepted");
-        reply["input_dispatched"] = json!(dispatched);
+        if let Some(hit) = hit {
+            reply["remedy"] = json!(format!("{} is at the click position. Take a fresh snapshot and choose a ref with a clear click position.", hit.description));
+        }
         return Err(reply);
     }
     Ok(())

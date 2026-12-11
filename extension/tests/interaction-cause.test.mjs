@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { setup, turn } from "./harness.mjs";
+import { release, setup, turn } from "./harness.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { OBSERVED_INPUT_EVENTS } from "../epochs.mjs";
 
@@ -55,6 +55,46 @@ test("a main-frame navigation the agent did not start still counts, named as a n
   const read = await f.run(f.cdp([metadata]));
   assert.equal(read.interaction_epoch, epoch + 1);
   assert.equal(read.interaction_cause, "navigation.main");
+});
+
+test("only a download matching the dispatched click's navigation leaves the interaction epoch unchanged", async () => {
+  for (const scenario of ["navigation-first", "download-first", "person", "url", "tab", "frame", "session"]) {
+    const f = await setup();
+    new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    const epoch = (await f.fresh()).interaction_epoch;
+    assert.equal(epoch, 0);
+    const url = "https://example.com/attachments/report";
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      const result = await send(target, method, params);
+      if (method === release.method && params.type === release.params.type) {
+        const navigate = () => f.chrome.webNavigation.onBeforeNavigate.emit({ tabId: target.tabId, frameId: 0, url });
+        const download = () => f.chrome.debugger.onEvent.emit({ tabId: scenario === "tab" ? 9 : target.tabId, ...(scenario === "session" ? { sessionId: "unrelated" } : {}) }, "Page.downloadWillBegin", {
+          frameId: scenario === "frame" ? "child" : "root", url: scenario === "url" ? `${url}/other` : url, suggestedFilename: "report.txt",
+        });
+        if (scenario === "download-first") {
+          download();
+          navigate();
+        } else {
+          navigate();
+          if (scenario === "person") {
+            setTimeout(() => { f.chrome.input(2, { type: "keydown" }); download(); }, 20);
+          } else download();
+        }
+      }
+      return result;
+    };
+    if (scenario.endsWith("-first")) {
+      const clicked = await f.run(f.input(epoch));
+      assert.equal(clicked.interaction_epoch, 0);
+      assert.deepEqual(clicked.download, { suggested_filename: "report.txt" });
+    } else {
+      await assert.rejects(f.run(f.input(epoch)), { reason: "interaction_epoch_changed" }, scenario);
+      const later = await f.run(f.cdp([metadata]));
+      assert.equal(later.interaction_epoch, 1, scenario);
+      assert.equal(later.interaction_cause, scenario === "person" ? "input.keydown.main" : "navigation.main", scenario);
+    }
+  }
 });
 
 test("a person's key press between the agent's plans still counts", async () => {

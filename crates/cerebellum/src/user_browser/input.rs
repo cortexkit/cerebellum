@@ -62,9 +62,7 @@ async fn input_inner(
                 vec![command("Page.getLayoutMetrics", json!({}))],
             )
             .await?;
-        if metrics.results[0]["cssVisualViewport"] != image.viewport {
-            return Err(refusal("viewport_changed"));
-        }
+        check_screenshot_viewport(&image.viewport, &metrics.results[0]["cssVisualViewport"])?;
         let mapped = crate::coordinate::map_pixel_center(
             viewport_transform(&image.viewport)?,
             width as u32,
@@ -255,7 +253,14 @@ async fn input_inner(
                     requested,
                     Some(&classification),
                 )
-                .map_err(|_| refusal("severity_below_floor"))?,
+                .map_err(|error| match error {
+                    authorization::AuthorizationError::SeverityBelowFloor { required } => {
+                        let mut reply = refusal("severity_below_floor");
+                        reply["remedy"] = json!(format!("{action} needs tier {} for this target (credential: {}, financial: {}). Resubmit with that severity; a grant must cover it.", required.tier, required.credential, required.financial));
+                        reply
+                    }
+                    _ => policy_error(error),
+                })?,
                 authorization::target_hazards(authorized_action, Some(&classification))
                     .map_err(policy_error)?,
             )
@@ -400,6 +405,7 @@ async fn input_inner(
     }
     let mut dispatched = false;
     let mut popup = false;
+    let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
     let mut steps = steps.into_iter();
@@ -466,9 +472,9 @@ async fn input_inner(
                 tab,
                 &snapshot,
                 &frame,
+                &identity,
                 &classification,
                 (x, y),
-                dispatched,
             )
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
@@ -601,6 +607,7 @@ async fn input_inner(
                 dispatched = true;
                 after_focus = is_focus;
                 popup |= result.popup;
+                download = result.download.or(download);
             }
             Err(mut reply) => {
                 if dispatched {
@@ -664,6 +671,19 @@ async fn input_inner(
     }
     if popup {
         reply["popup_activated_briefly"] = json!(true);
+    }
+    if let Some(download) = download {
+        let filename = download.suggested_filename.as_deref().filter(|name| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 240
+                && !name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        });
+        reply["remedy"] = json!(filename.map_or_else(
+            || "Chrome started a download.".into(),
+            |name| format!("Chrome started downloading {name:?}.")
+        ));
     }
     Ok(reply)
 }

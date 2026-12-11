@@ -272,9 +272,16 @@ document and its outermost content/chrome landmarks. Cerebellum uses the shared
 main-first layout when the markup exceeds `max_bytes` and retains the refs named
 in its cut/omission comments. A `dom_full` zoom reads that ref's outerHTML in the
 same verified frame session, under the same layout and byte limit; `ax` still
-refuses zoom. Markup within the limit, including frame separators, is unchanged.
-These reads need no additional CDP methods or extension revision: the contract
-remains revision 2.
+refuses zoom. SVG drawing contents are omitted before layout; the SVG element,
+its attributes and a text title are retained.
+
+A planned mouse release can internally enable `Page.downloadWillBegin` on its
+debugger session. A matching session, frame and URL
+tie the download to a navigation started by that click without a new document
+commit. That navigation does not increment the person-interaction epoch; an
+unmatched navigation still does. Starting with extension revision 9, the CDP
+plan reply carries `download` with an optional `suggested_filename` basename.
+It does not expose a path, URL, file contents, or download-completion status.
 
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
