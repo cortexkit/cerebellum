@@ -13,6 +13,7 @@ use crate::{
 use cerebellum_core::identity::{ProfileDisposition, SessionKind};
 use tokio::{sync::Semaphore, time::Instant};
 
+mod boundaries;
 mod reach;
 
 #[derive(Default)]
@@ -485,12 +486,17 @@ async fn own_browser_closes_after_a_guest_trap() {
 
 #[tokio::test]
 async fn own_browser_deadline_replies_before_a_stuck_driver_returns() {
-    held_past_grace(false).await;
+    held_past_grace(false, false).await;
 }
 
 #[tokio::test]
 async fn own_browser_launch_returning_after_grace_is_closed_without_navigating() {
-    held_past_grace(true).await;
+    held_past_grace(true, false).await;
+}
+
+#[tokio::test]
+async fn own_browser_revoke_answers_before_the_deadline_and_without_cancel() {
+    held_past_grace(false, true).await;
 }
 
 #[tokio::test]
@@ -530,7 +536,7 @@ async fn own_browser_closes_on_cancel_and_suppression() {
     }
 }
 
-async fn held_past_grace(hold_launch: bool) {
+async fn held_past_grace(hold_launch: bool, revoke: bool) {
     let mut planes = planes();
     let gate = Arc::new(Semaphore::new(0));
     let launcher = Arc::new(Launcher {
@@ -544,9 +550,12 @@ async fn held_past_grace(hold_launch: bool) {
     let frame = request();
     let version = frame.header.ver;
     let terminal = Arc::new(TerminalArbiter::new(frame));
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(if revoke { 5 } else { 1 });
+    let store = Arc::new(AbilityGrants::in_memory());
+    let guard = bind_site_guard(&store, Some(deadline));
     let cancellation = planes.cancellations.register(REQUEST);
     let cancel = cancellation.handle.clone();
+    let call_cancel = cancel.clone();
     let (writer, mut replies) = tokio::sync::mpsc::channel(4);
     let (proxy, worker_rx) = tokio::sync::mpsc::channel(4);
     let worker_planes = planes.clone();
@@ -554,13 +563,13 @@ async fn held_past_grace(hold_launch: bool) {
     let worker = async move {
         worker_terminal.register_packaged_invocation();
         let result = crate::grant_enforcement::scope(
-            cancel.clone(),
+            call_cancel.clone(),
             Invocation {
                 planes: &worker_planes,
                 facts: &facts,
                 terminal: worker_terminal,
-                guard: guard(),
-                cancel: Some(cancel),
+                guard,
+                cancel: Some(call_cancel),
                 deadline,
                 request: REQUEST,
                 acts: true,
@@ -574,7 +583,7 @@ async fn held_past_grace(hold_launch: bool) {
         )
         .await;
         let Err(Failure::Reply(reply)) = result else {
-            panic!("expected the ability's deadline refusal: {result:?}");
+            panic!("expected an ability refusal: {result:?}");
         };
         crate::send_tool_response(&proxy, version, REQUEST.0, REQUEST.1, REQUEST.2, reply).await
     };
@@ -595,6 +604,12 @@ async fn held_past_grace(hold_launch: bool) {
         } else {
             launcher.navigating.notified().await;
         }
+        if revoke {
+            store
+                .revoke("fixture-ability-agent", "@fixture/read-test")
+                .unwrap()
+                .unwrap();
+        }
         let reply: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
         if !hold_launch {
             launcher.killed.notified().await;
@@ -602,10 +617,25 @@ async fn held_past_grace(hold_launch: bool) {
         reply
     })
     .await;
+    let answered_at = Instant::now();
+    if revoke && checked.is_ok() {
+        // Keep the plane stuck beyond the admitted deadline, even though its
+        // parked guest slot already got the grant refusal.
+        tokio::time::sleep_until(deadline).await;
+    }
     // Let the blocking fake return even if the bounded check above failed.
     gate.add_permits(1);
     let reply = checked.expect("the reply and quarantined kill cannot wait for the blocking fake");
-    assert_eq!(reply["outcome"], "ability_deadline", "{reply}");
+    if revoke {
+        assert!(
+            answered_at < deadline,
+            "revoke must not wait for the deadline"
+        );
+        assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+        assert!(!cancel.is_cancelled(), "the outer call was not cancelled");
+    } else {
+        assert_eq!(reply["outcome"], "ability_deadline", "{reply}");
+    }
     arbiter.await.unwrap();
     let route = launcher.launches.lock().unwrap()[0]
         .0

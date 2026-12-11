@@ -482,6 +482,7 @@ impl BrowserPlane {
                 if let Err(error) = ability_reach::check_input_site(guard, &origin, &refusals) {
                     return (session_operation, Err(error));
                 }
+                refusals.record_mutation_commit();
             }
             let result = if let Some(key) = key {
                 let target = keys::KeyTarget {

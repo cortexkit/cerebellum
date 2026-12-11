@@ -100,7 +100,7 @@ impl MutationGate for ProcessGate {
         if self.0.stopped() || !self.1.check(self.2.as_ref()) || !self.0.begin_mutation() {
             return false;
         }
-        self.1.refusals.record_process_commit();
+        self.1.refusals.record_mutation_commit();
         true
     }
 

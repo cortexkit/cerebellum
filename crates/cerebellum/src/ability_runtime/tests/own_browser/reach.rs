@@ -207,6 +207,61 @@ async fn navigate_uses_live_landing_not_just_reported_url() {
     assert_eq!(launcher.navigations.lock().unwrap()[0].1, ORIGIN);
 }
 
+#[test]
+fn navigate_waiting_for_a_launch_worker_cannot_launch_after_its_deadline() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (planes, launcher) = launcher_planes(SiteFixture::default());
+            let mut blocks = Blocks::new(planes);
+            let store = Arc::new(AbilityGrants::in_memory());
+            let deadline = Instant::now() + Duration::from_secs(1);
+            blocks.guard = bind_site_guard(&store, Some(deadline));
+            let (ready, worker_held) = tokio::sync::oneshot::channel();
+            let (release, queued) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                let _ = queued.recv();
+            });
+            worker_held.await.unwrap();
+            let call = blocks.call(navigate(ORIGIN, 1));
+            tokio::pin!(call);
+            poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let status = blocks.planes.sessions.status(
+                &blocks.browser.0.identity.conversation_key,
+                blocks.planes.lease_clock.as_ref(),
+                std::time::SystemTime::now(),
+            );
+            assert_ne!(
+                status["outcome"], "no_session",
+                "a launch slot was reserved: {status}"
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            let (answer, dispatched, delivered) = call.await;
+            assert!(
+                matches!(answer, Answer::Error(ref error) if error["code"] == "launch_cancelled"),
+                "{answer:?}"
+            );
+            assert!(!dispatched && !delivered);
+            assert!(launcher.launches.lock().unwrap().is_empty());
+        });
+}
+
 #[tokio::test]
 async fn route_loss_during_the_post_action_read_suppresses_the_reply() {
     let gate = Arc::new(Semaphore::new(0));
