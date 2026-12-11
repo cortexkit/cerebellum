@@ -1672,9 +1672,15 @@ async fn scope_epoch_admits_bind(
         if !cerebellum_core::identity::runner_head_scope_admitted(&stamp, &principal) {
             return Ok(true); // Let route.bind refuse it without tracking an epoch.
         }
-        cerebellum_core::identity::runner_conversation_key(&stamp)
+        Some(cerebellum_core::identity::runner_conversation_key(&stamp))
+    } else if cerebellum_core::principal::admits_session_calls(&principal)
+        || cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal)
+    {
+        Some(identity.session)
     } else {
-        identity.session
+        // Check the stamped epoch, but an observer or broker route's label
+        // cannot name a conversation to revoke when the scope ends.
+        None
     };
     // Runs borrow the resolved head route's conversation. A run being replaced
     // must not revoke the head conversation's grants or browser.
@@ -1699,7 +1705,7 @@ async fn scope_epoch_admits_bind(
         }
         return Ok(true);
     }
-    match planes.scopes.note_bind(&stamp, &conversation_key) {
+    match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
         scope_watch::BindEpoch::Current => Ok(true),
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
@@ -1780,6 +1786,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
         .read()
         .expect("route bindings lock poisoned")
         .values()
+        .filter(|facts| facts.admits_session_calls())
         .filter(|facts| facts.identity.conversation_key == conversation_key)
         .filter_map(|facts| facts.scope.as_ref())
         .map(|stamp| cingulate_client::live_call::SessionKey {
@@ -1808,6 +1815,9 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
 /// and a kill happens only under the existing kill rules.
 async fn revoke_scope(planes: &Planes, conversations: &std::collections::BTreeSet<String>) {
     for conversation_key in conversations {
+        // An open linked run can still carry handles under the head's key.
+        // A definitive scope end retires them without waiting for its Goodbye.
+        planes.image_handles.end_conversation(conversation_key);
         planes
             .management
             .end_browser_conversation(conversation_key)
@@ -3472,7 +3482,7 @@ async fn handle_frame(
             planes
                 .browser_resumes
                 .cancel_route(frame.header.channel, frame.header.epoch);
-            if let Some(facts) = removed {
+            if let Some(facts) = removed.filter(AcceptedBindFacts::admits_session_calls) {
                 let conversation_key = &facts.identity.conversation_key;
                 let last_route = !planes.routes.carries_conversation(conversation_key);
                 match facts.scope.as_ref() {
@@ -3492,15 +3502,10 @@ async fn handle_frame(
                             }
                         }
                     }
-                    None => {
-                        // A conversation's computer grants end with its last
-                        // route: another route may still carry the same
-                        // conversation.
-                        if last_route {
-                            planes.management.end_conversation(conversation_key);
-                            end_call_conversation(planes, conversation_key);
-                            planes.image_handles.end_conversation(conversation_key);
-                        }
+                    None if last_route => {
+                        planes.management.end_conversation(conversation_key);
+                        end_call_conversation(planes, conversation_key);
+                        planes.image_handles.end_conversation(conversation_key);
                         if let Some(config) = planes.browser_config.as_ref() {
                             planes.sessions.teardown_route(
                                 conversation_key,
@@ -3509,6 +3514,7 @@ async fn handle_frame(
                             );
                         }
                     }
+                    None => {}
                     // A route under a session scope closing is not the session
                     // ending: a client reconnect or a daemon restart closes it
                     // too, and the agent's browser and grants must survive

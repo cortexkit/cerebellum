@@ -116,22 +116,22 @@ impl RouteBindings {
         }
     }
 
-    /// Whether any bound route carries this conversation. Two routes may carry
-    /// one conversation, so a conversation ends only when its last route does.
+    /// Only a route admitted to act in a conversation can keep it alive.
+    /// Another caller's bind may carry the same string as an attribution label.
     pub(super) fn carries_conversation(&self, conversation_key: &str) -> bool {
         self.inner.read().ok().is_some_and(|routes| {
-            routes
-                .values()
-                .any(|facts| facts.identity.conversation_key == conversation_key)
+            routes.values().any(|facts| {
+                facts.admits_session_calls() && facts.identity.conversation_key == conversation_key
+            })
         })
     }
 
-    /// Whether any bound route was stamped with this session scope.
+    /// Whether any admitted session route was stamped with this scope.
     pub(super) fn carries_scope(&self, key: &scope_watch::ScopeKey) -> bool {
         !self.conversations_under_scope(key).is_empty()
     }
 
-    /// The conversations of the bound routes stamped with this session scope.
+    /// The admitted conversations of the routes stamped with this session scope.
     pub(super) fn conversations_under_scope(
         &self,
         key: &scope_watch::ScopeKey,
@@ -141,6 +141,7 @@ impl RouteBindings {
             .map(|routes| {
                 routes
                     .values()
+                    .filter(|facts| facts.admits_session_calls())
                     .filter(|facts| facts.scope.as_ref().is_some_and(|stamp| key.names(stamp)))
                     .map(|facts| facts.identity.conversation_key.clone())
                     .collect()
@@ -157,6 +158,7 @@ impl RouteBindings {
             .read()
             .expect("route bindings lock poisoned")
             .iter()
+            .filter(|(_, facts)| facts.admits_session_calls())
             .filter(|(_, facts)| {
                 facts.scope.as_ref().is_some_and(|stamp| {
                     stamp.kind == subc_protocol::scope::ScopeKind::Head && key.names(stamp)

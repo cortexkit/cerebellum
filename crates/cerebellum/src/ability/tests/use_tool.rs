@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 mod native;
 mod packaged;
+mod runner;
 
 const AGENT: &str = "fixture-alfonso";
 const CALENDAR: &str = "@cortexkit/ability-calendar";

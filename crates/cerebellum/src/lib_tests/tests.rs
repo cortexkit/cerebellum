@@ -1248,7 +1248,7 @@ async fn an_advanced_epoch_bind_forgets_the_ended_sessions_cards_without_a_route
     // closed, so no bound route names the ended session any more.
     planes
         .scopes
-        .note_bind(&old_stamp, &old.identity.conversation_key);
+        .note_bind(&old_stamp, Some(&old.identity.conversation_key));
     planes.routes.remove(4, 1);
     let count = planes.consent_test.as_ref().unwrap().calls().len();
 

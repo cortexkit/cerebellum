@@ -478,7 +478,9 @@ impl ScopeRevocation {
     /// On an advance, any watcher of a lower epoch of the same `(owner, ref)`
     /// stops holding its conversations: they are returned here to be ended
     /// now, rather than after that watcher's next answer.
-    pub fn note_bind(&self, stamp: &ScopeStamp, conversation_key: &str) -> BindEpoch {
+    /// Binds without conversation authority still carry an epoch, not a key
+    /// whose state can be revoked.
+    pub fn note_bind(&self, stamp: &ScopeStamp, conversation_key: Option<&str>) -> BindEpoch {
         let owner = ScopeKey::from_stamp(stamp).projection().0;
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
         let seen = epochs
@@ -517,7 +519,9 @@ impl ScopeRevocation {
         } else {
             BindEpoch::Current
         };
-        seen.conversations.insert(conversation_key.to_string());
+        if let Some(conversation_key) = conversation_key {
+            seen.conversations.insert(conversation_key.to_string());
+        }
         verdict
     }
 
@@ -671,7 +675,10 @@ mod tests {
             };
             let old = ScopeKey::from_stamp(&stamp);
             let scopes = ScopeRevocation::default();
-            assert_eq!(scopes.note_bind(&stamp, "conversation"), BindEpoch::Current);
+            assert_eq!(
+                scopes.note_bind(&stamp, Some("conversation")),
+                BindEpoch::Current
+            );
             assert!(scopes.note_closed(&old, "conversation"));
             stamp.owner = Principal::Reserved {
                 module_id: after.into(),
@@ -705,7 +712,7 @@ mod tests {
             stamp.scope_epoch += 1;
             assert_ne!(old, ScopeKey::from_stamp(&stamp));
             assert!(matches!(
-                scopes.note_bind(&stamp, "new"),
+                scopes.note_bind(&stamp, Some("new")),
                 BindEpoch::Advanced { .. }
             ));
             assert!(scopes.is_superseded(&subc_protocol::scope::ScopeStamp::new(
@@ -730,8 +737,8 @@ mod tests {
         let scopes = ScopeRevocation::default();
         let mut stamp = crate::computer_grants::tests::stamp("ended-scope");
         stamp.scope_epoch = 2;
-        assert_eq!(scopes.note_bind(&stamp, "first"), BindEpoch::Current);
-        assert_eq!(scopes.note_bind(&stamp, "second"), BindEpoch::Current);
+        assert_eq!(scopes.note_bind(&stamp, Some("first")), BindEpoch::Current);
+        assert_eq!(scopes.note_bind(&stamp, Some("second")), BindEpoch::Current);
         let older = ScopeKey {
             scope_epoch: 1,
             ..ScopeKey::from_stamp(&stamp)
@@ -747,12 +754,12 @@ mod tests {
         let mut late = stamp.clone();
         late.scope_epoch = 1;
         assert_eq!(
-            scopes.note_bind(&late, "late"),
+            scopes.note_bind(&late, Some("late")),
             BindEpoch::Stale { current: 2 }
         );
         stamp.scope_epoch = 3;
         assert_eq!(
-            scopes.note_bind(&stamp, "next"),
+            scopes.note_bind(&stamp, Some("next")),
             BindEpoch::Advanced {
                 ended_conversations: BTreeSet::new()
             }

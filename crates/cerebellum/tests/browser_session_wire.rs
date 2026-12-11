@@ -63,6 +63,9 @@ mod stable_refs;
 mod browser_queue;
 #[path = "support/permissions.rs"]
 mod permission_support;
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+#[path = "browser_session_wire/runner_lifecycle.rs"]
+mod runner_lifecycle;
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/turn_stop_browser.rs"]
 mod turn_stop_browser;
