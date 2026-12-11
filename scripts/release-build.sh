@@ -276,6 +276,20 @@ export CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION="linux-app-identity-review/
 export CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION="linux-semantic-review/v2@91b90fc2"
 export CEREBELLUM_LINUX_X11_CAPTURE_REVIEW_REVISION="linux-x11-capture-review/v2@6e416910"
 export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/v2@49e38318"
+#   - launch: opening a packaged app in its own systemd scope, refusing
+#     privilege helpers and terminal commands; minted after a hosted pass of
+#     the launch fixture at the release commit;
+#   - X11 fronting: bringing an app forward for typing and keys, and the
+#     bounded switch back, with the limits the README's "Typing on Linux
+#     (X11)" section states.
+export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@0efd5a84"
+export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/v2@0efd5a84"
+
+# The 30-minute takeover approval, on every platform: a person can approve
+# agent mouse and keyboard control for 30 minutes per agent instead of once
+# per action. Minted by SUBC after two re-reviews and Ufuk's approval of the
+# card wording (recorded in the same audit file as the Linux keys).
+export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approval-review/v1@c9386cc6"
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
@@ -322,7 +336,6 @@ readonly ATTESTATIONS=(
   CEREBELLUM_APP_STATE_REVIEW_REVISION
   CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION
-  # Leave unbound until timed takeover approval is authorized for release.
   CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
   CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION
