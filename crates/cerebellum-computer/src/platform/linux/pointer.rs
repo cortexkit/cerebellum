@@ -882,6 +882,111 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private Xvfb display with XI2"]
+    fn native_x11_first_up_never_releases_through_a_changed_client_pointer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
+        let other = x11::Connection::open_proven(&server).unwrap();
+        let added = button::second_pointer(&other);
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
+        let x = &seat.connection;
+        let peer = x.reopen_proven().unwrap();
+        let owner = x11::fixture::keyboard::PeerWindow::open(&display, Some(x.root()));
+        let target = Arc::new(seat.record(owner.window).unwrap());
+        let press = PointerPress::new(target.clone(), target).unwrap();
+        x.post_pointer_motion((45, 45)).unwrap();
+        let anchor = button::client_pointer_anchor(x);
+        let master = button::client_pointer(&peer, anchor).unwrap();
+        assert_ne!(master, added);
+        let sample = seat.sample().unwrap();
+        let mut held = Held {
+            seat: &seat,
+            press: Some((LEFT, press)),
+            debt: None,
+            capture: None,
+            deadline: None,
+        };
+        seat.post_pointer(
+            Event::Button(LEFT, true),
+            sample.inputs,
+            Some(x.prepare_pointer_press(LEFT)),
+            &mut held.debt,
+            &mut held.capture,
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner.button_events(), [(owner.window, LEFT, true)]);
+        assert_eq!(
+            held.debt.as_ref().and_then(|debt| debt.posting_master()),
+            Some(master)
+        );
+        let holding = || {
+            let mut masters = peer
+                .all_master_pointer_buttons()
+                .unwrap()
+                .into_iter()
+                .filter(|(_, mask)| mask[0] & (1 << LEFT) != 0)
+                .map(|(master, _)| master)
+                .collect::<Vec<_>>();
+            masters.sort_unstable();
+            masters
+        };
+        // Another client holds the button on a second master, then moves
+        // the seat client's ClientPointer there before the first up.
+        other.post_pointer_button(LEFT, true).unwrap();
+        button::set_client_pointer(&peer, anchor, added);
+        assert_eq!(button::client_pointer(&peer, anchor), Some(added));
+        let mut both = vec![master, added];
+        both.sort_unstable();
+        assert_eq!(holding(), both);
+        // The other client's press is input the seat observes; start the up
+        // from a sample taken after it.
+        let sample = seat.sample().unwrap();
+
+        button::start_recording(x);
+        let sent = Arc::new(AtomicBool::new(false));
+        let saw_up = sent.clone();
+        button::before_next_button_release(x, move |_| saw_up.store(true, Ordering::Release));
+        let posted = seat.post_pointer(
+            Event::Button(LEFT, false),
+            sample.inputs,
+            None,
+            &mut held.debt,
+            &mut held.capture,
+            || Ok(()),
+        );
+        assert_eq!(holding(), both, "the first up released a different master");
+        assert_eq!(posted.err(), Some(RELEASE_OUTCOME_UNKNOWN));
+        let outcome = held.release();
+        let trace = button::finish_recording(x);
+        assert_eq!(
+            holding(),
+            both,
+            "ledger cleanup released a different master"
+        );
+        assert!(
+            !sent.load(Ordering::Acquire),
+            "an up was sent through the moved ClientPointer"
+        );
+        assert_eq!(
+            trace.grabs.len(),
+            1,
+            "ledger reopened the release allowance"
+        );
+        assert_eq!(outcome, HeldStateDisposition::Unknown);
+
+        // The test owns this private server and releases both holds itself.
+        button::set_client_pointer(&peer, anchor, master);
+        x.post_pointer_button(LEFT, false).unwrap();
+        other.post_pointer_button(LEFT, false).unwrap();
+        assert!(holding().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a private Xvfb display with XI2"]
     fn native_x11_ambiguous_up_never_retries_through_a_changed_client_pointer() {
         check_spent_release(false, true, true, true);
     }
