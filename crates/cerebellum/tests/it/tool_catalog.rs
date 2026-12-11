@@ -23,6 +23,8 @@ use subc_protocol::{
 };
 use tokio::sync::mpsc;
 
+mod vectors;
+
 fn planes(configured: bool) -> Planes {
     Planes::with_browser_config_journaling(
         Arc::new(HealthState::new()),
@@ -39,8 +41,11 @@ fn planes(configured: bool) -> Planes {
     )
 }
 async fn exchange(planes: &Planes, channel: u16, body: Value) -> Frame {
-    let (tx, mut rx) = mpsc::channel(16);
-    let frame = Frame::build_with_version(
+    exchange_frame(planes, request_frame(channel, body)).await
+}
+
+fn request_frame(channel: u16, body: Value) -> Frame {
+    Frame::build_with_version(
         PROTOCOL_VERSION,
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -49,7 +54,11 @@ async fn exchange(planes: &Planes, channel: u16, body: Value) -> Frame {
         1,
         serde_json::to_vec(&body).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+async fn exchange_frame(planes: &Planes, frame: Frame) -> Frame {
+    let (tx, mut rx) = mpsc::channel(16);
     cerebellum::handle_frame_for_test(frame, &tx, planes)
         .await
         .unwrap();
