@@ -129,7 +129,11 @@ impl Connection {
                 .map(|window| {
                     let placed = check_request_deadline()
                         .and_then(|()| self.root_pointer())
-                        .is_ok_and(|(_, child)| child == window.id());
+                        .is_ok_and(|(_, child)| {
+                            #[cfg(test)]
+                            tests::expire_catcher_reply(child == window.id());
+                            child == window.id()
+                        });
                     (window, placed)
                 })
         };
@@ -391,6 +395,16 @@ pub(super) mod tests {
         static SKIP_PREPARATION: Cell<bool> = const { Cell::new(false) };
         static WRITE_PRESSURE: Cell<WritePressure> = const { Cell::new(WritePressure::Off) };
         static PRESSURE_REPLY_SEQUENCE: Cell<[u8; 2]> = const { Cell::new([0; 2]) };
+        static EXPIRE_CATCHER_REPLY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn expire_catcher_reply(matched: bool) {
+        if EXPIRE_CATCHER_REPLY.replace(false) {
+            assert!(matched, "fixture did not get a reply naming the mapped catcher");
+            let resume = current_deadline().unwrap() + Duration::from_millis(5);
+            std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() >= resume);
+        }
     }
 
     pub(super) fn skip_preparation() -> bool {
@@ -516,6 +530,21 @@ pub(super) mod tests {
             .unwrap()
             .iter()
             .any(|(_, mask)| mask[0] & (1 << 1) != 0)
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_catcher_reply_after_setup_cutoff_cannot_prove_placement() {
+        let (x, peer) = wires();
+        let mut debt = None;
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt).unwrap();
+        assert!(button_down(&peer));
+        EXPIRE_CATCHER_REPLY.set(true);
+        let sent = x.release_pointer_button(&mut debt.unwrap(), &mut None);
+        assert!(!EXPIRE_CATCHER_REPLY.replace(false));
+        assert!(!button_down(&peer));
+        assert_eq!(sent, Ok(None), "accepted a catcher reply past setup expiry");
+        x.check().unwrap();
     }
 
     #[test]

@@ -857,28 +857,34 @@ mod tests {
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_proved_up_does_not_retry() {
-        check_spent_release(true, true, false);
+        check_spent_release(true, true, false, false);
     }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_proved_down_gets_only_an_uncontained_up() {
-        check_spent_release(false, true, false);
+        check_spent_release(false, true, false, false);
     }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_unreadable_does_not_retry() {
-        check_spent_release(false, false, false);
+        check_spent_release(false, false, false, false);
     }
 
     #[test]
     #[ignore = "requires a private Xvfb display with XI2"]
     fn native_x11_ambiguous_up_ignores_button_on_another_master() {
-        check_spent_release(true, true, true);
+        check_spent_release(true, true, true, false);
     }
 
-    fn check_spent_release(up_sent: bool, verification_open: bool, other_master: bool) {
+    #[test]
+    #[ignore = "requires a private Xvfb display with XI2"]
+    fn native_x11_ambiguous_up_never_retries_through_a_changed_client_pointer() {
+        check_spent_release(false, true, true, true);
+    }
+
+    fn check_spent_release(up_sent: bool, verification_open: bool, other_master: bool, changed_client_pointer: bool) {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
         let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
@@ -894,6 +900,11 @@ mod tests {
         let target = Arc::new(seat.record(owner.window).unwrap());
         let press = PointerPress::new(target.clone(), target).unwrap();
         x.post_pointer_motion((45, 45)).unwrap();
+        let original = changed_client_pointer.then(|| {
+            let anchor = button::client_pointer_anchor(x);
+            let master = button::client_pointer(&peer, anchor).unwrap();
+            (anchor, master)
+        });
         let sample = seat.sample().unwrap();
         let mut held = Held {
             seat: &seat,
@@ -940,12 +951,18 @@ mod tests {
 
         if let Some((x, other)) = &other {
             x.post_pointer_button(LEFT, true).unwrap();
+            if let Some((anchor, _)) = original {
+                button::set_client_pointer(&peer, anchor, *other);
+                assert_eq!(button::client_pointer(&peer, anchor), Some(*other));
+            }
             let buttons = peer.all_master_pointer_buttons().unwrap();
             assert!(buttons.len() >= 2);
             for (id, mask) in buttons {
-                assert_eq!(mask[0] & (1 << LEFT) != 0, id == *other, "master {id}");
+                let expected_down = id == *other || original.is_some_and(|(_, master)| id == master);
+                assert_eq!(mask[0] & (1 << LEFT) != 0, expected_down, "master {id}");
             }
         }
+        let before_retry = peer.all_master_pointer_buttons().unwrap();
 
         if !verification_open {
             held.deadline = Some(Instant::now());
@@ -956,6 +973,12 @@ mod tests {
         button::before_next_button_release(x, move |_| saw_retry.store(true, Ordering::Release));
         let outcome = held.release();
         let trace = button::finish_recording(x);
+        if changed_client_pointer {
+            assert_eq!(
+                peer.all_master_pointer_buttons().unwrap(), before_retry,
+                "the retry released a different master instead of leaving both holds alone"
+            );
+        }
         assert_eq!(
             trace.grabs.len(),
             1,
@@ -963,7 +986,7 @@ mod tests {
         );
         assert_eq!(
             retried.load(Ordering::Acquire),
-            !up_sent && verification_open,
+            !up_sent && verification_open && !changed_client_pointer,
             "only the seat's proved-down button gets another up"
         );
         assert_eq!(
@@ -981,6 +1004,10 @@ mod tests {
         );
         if !up_sent && !verification_open {
             // The test owns this private server and intentionally left the hold in place.
+            x.post_pointer_button(LEFT, false).unwrap();
+        }
+        if let Some((anchor, master)) = original {
+            button::set_client_pointer(&peer, anchor, master);
             x.post_pointer_button(LEFT, false).unwrap();
         }
         if let Some((x, _)) = other {

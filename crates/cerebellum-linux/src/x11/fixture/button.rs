@@ -43,6 +43,26 @@ pub fn second_pointer(connection: &Connection) -> u16 {
     master
 }
 
+/// A window owned by the client whose pointer the fixture will change.
+pub fn client_pointer_anchor(connection: &Connection) -> u32 {
+    let wire = &connection.wire;
+    let window = wire.generate_id().unwrap();
+    wire.create_window(
+        0, window, connection.root(), 0, 0, 1, 1, 0,
+        x::WindowClass::INPUT_ONLY, x11rb::COPY_FROM_PARENT, &x::CreateWindowAux::new(),
+    ).unwrap().check().unwrap();
+    window
+}
+
+pub fn set_client_pointer(connection: &Connection, window: u32, master: u16) {
+    connection.wire.xinput_xi_set_client_pointer(window, master).unwrap().check().unwrap();
+}
+
+pub fn client_pointer(connection: &Connection, window: u32) -> Option<u16> {
+    let reply = connection.wire.xinput_xi_get_client_pointer(window).unwrap().reply().unwrap();
+    reply.set.then_some(reply.deviceid)
+}
+
 type Hook = Box<dyn FnOnce() + Send>;
 type MapHook = Box<dyn FnOnce(&Connection) + Send>;
 
