@@ -217,9 +217,10 @@ impl Connection {
             // With a confirmed grab, no other client can move the
             // ClientPointer between this read and the up. Without one, a
             // move in that interval is part of the documented same-user X
-            // client residual. A failed or late read is not a known move:
-            // the owed up still goes out, as a missed setup cutoff never
-            // withholds it.
+            // client residual. A read that fails, or that can't be sent before
+            // the setup cutoff, is not a known move, so the owed up still goes
+            // out. A reply that decodes to another master withholds the up even
+            // if it arrives after the cutoff: it is positive evidence of a move.
             let moved = route.is_some() && self.client_pointer_moved(debt.posting_master);
             let catcher = grab
                 .as_ref()
