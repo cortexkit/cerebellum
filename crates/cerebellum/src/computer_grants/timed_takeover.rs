@@ -413,16 +413,10 @@ impl ComputerGrants {
             .timed_takeover
             .entries
             .retain(|_, entry| entry.is_live(now, now_ms));
-        let Some((agent, granted_at_ms)) =
-            state
-                .timed_takeover
-                .entries
-                .iter()
-                .find_map(|(key, entry)| {
-                    let window = entry.wall_window.as_ref().filter(|_| entry.id == id)?;
-                    Some((key.holder.agent_id().to_owned(), window.granted_at_ms))
-                })
-        else {
+        let Some(granted_at_ms) = state.timed_takeover.entries.values().find_map(|entry| {
+            let window = entry.wall_window.as_ref().filter(|_| entry.id == id)?;
+            Some(window.granted_at_ms)
+        }) else {
             return RevokeOutcome::NotFound;
         };
         let outcome = RevokeOutcome::for_live_row(granted_at_ms, requested_at_ms);
@@ -432,15 +426,8 @@ impl ComputerGrants {
         state
             .timed_takeover
             .entries
-            .retain(|key, _| key.holder.agent_id() != agent);
+            .retain(|_, entry| entry.id != id);
         outcome
-    }
-
-    pub(crate) fn revoke_timed_takeover_for_agent(&self, agent: &str) {
-        lock(&self.state)
-            .timed_takeover
-            .entries
-            .retain(|key, _| key.holder.agent_id() != agent);
     }
 
     pub(crate) fn revoke_timed_takeover_scopes(&self, ended: impl Fn(&ScopeKey) -> bool) {

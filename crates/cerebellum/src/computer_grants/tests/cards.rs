@@ -212,6 +212,48 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
     bus.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
+    use cerebellum_core::consent::TakeoverAction;
+
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let grants = grants();
+    approve_settings_fixture_card(
+        &service,
+        &grants,
+        &GrantNeed::Takeover,
+        &consent,
+        COMPUTER_30M,
+    )
+    .await;
+    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
+    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
+        Arc::new(crate::management::PlatformResolver::new()),
+        grants.clone(),
+    ));
+    let reader = crate::grant_revokes::tests::offline(&planes);
+    let start = tokio::time::Instant::now();
+    let cancel = CancelHandle::pending();
+    let answer = async {
+        let card = service.card(1, 1).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+    };
+    let (dispatch, ()) = tokio::join!(
+        grants.require_takeover_dispatch(TakeoverAction::Move, &consent, &cancel),
+        answer
+    );
+    let dispatch = dispatch.unwrap();
+    assert!(dispatch.admission().waited);
+    assert!(dispatch.admission().row.is_none());
+    assert!(dispatch.into_token().admits(TakeoverAction::Move));
+    reader.abort();
+}
+
 fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants> {
     let store = crate::agent_grants::AgentGrants::open_filesystem(
         crate::agent_grants::FilesystemAgentGrantStorage::new(root.join("agent-grants.json")),

@@ -2223,27 +2223,6 @@ impl Context<'_> {
                 json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
             );
         }
-        if let Some((ask_id, choice_id)) = self
-            .planes
-            .consent
-            .take_single_use_approval(live.session(), &subject)
-        {
-            let Some(choice) = choices
-                .iter()
-                .find(|choice| choice.option_id() == choice_id)
-            else {
-                let _ = self.planes.consent.finish_execution(
-                    &ask_id,
-                    crate::cingulate_client::wire::Execution::ApprovedNotExecuted,
-                    Some(crate::cingulate_client::wire::ExecutionReason::RefusedAtDispatch),
-                );
-                return Err(refusal("unrecognized_answer"));
-            };
-            if let Some(terminal) = crate::TerminalArbiter::current() {
-                terminal.track_consent(Arc::clone(&self.planes.consent), &ask_id);
-            }
-            return self.record_agent_answer(grant, &ask_id, *choice);
-        }
         // Count this call as holding the card before raising it, so a drain
         // run by another call of this session never mistakes the card for an
         // abandoned one and withdraws it while this call raises or waits on

@@ -206,19 +206,8 @@ pub(crate) fn revoke(
         if timed != RevokeOutcome::NotFound {
             return Ok((timed, false));
         }
-        let (outcome, stopping, removed) = store.revoke_with_stopping(id, now, requested_at_ms)?;
-        if let Some(holder) = removed
-            .filter(|row| row.subject == GrantSubject::WholeComputer)
-            .map(|row| row.holder)
-        {
-            grants.revoke_timed_takeover_for_agent(holder.agent_id());
-        }
-        Ok((outcome, stopping))
     }
-    #[cfg(not(takeover_timed_approval_reviewed))]
-    store
-        .revoke_with_stopping(id, now, requested_at_ms)
-        .map(|(outcome, stopping, _)| (outcome, stopping))
+    store.revoke_with_stopping(id, now, requested_at_ms)
 }
 
 #[cfg(takeover_timed_approval_reviewed)]

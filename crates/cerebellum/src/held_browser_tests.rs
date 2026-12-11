@@ -1011,6 +1011,75 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
     assert_eq!(planes.calls.browser_request_count(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain() {
+    use agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+    use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
+
+    for (recover, subject) in [
+        (false, GrantSubject::Origin("https://example.com".into())),
+        (true, GrantSubject::AllSites),
+    ] {
+        let (planes, consent, page, _) =
+            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        let facts = planes.routes.get(8, 3).unwrap();
+        let holder = crate::permission_scope::authorizing_holder(&facts).unwrap();
+        let store = planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder,
+                    subject,
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("previous-answer".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        consent.script.then(
+            CONSENT_AWAIT,
+            cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        );
+        let reader = if recover {
+            crate::grant_revokes::tests::recovering(&planes)
+        } else {
+            crate::grant_revokes::tests::offline(&planes)
+        };
+        let start = tokio::time::Instant::now();
+        let mut request = navigate_request();
+        request.as_object_mut().unwrap().remove("call_key");
+        let reply = decode(exchange(&planes, 8, 3, request).await);
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            consent
+                .script
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == CONSENT_REQUEST)
+                .count(),
+            usize::from(!recover)
+        );
+        if recover {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(store.revoke_drain.ready());
+        } else {
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(!store.revoke_drain.ready());
+        }
+        reader.abort();
+    }
+}
+
 #[tokio::test]
 async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check() {
     use cingulate_client::features::CingulateFeatures;

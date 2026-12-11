@@ -15,6 +15,9 @@ struct BusState {
     body: Option<Vec<u8>>,
     offline: bool,
     fail_confirm: bool,
+    fail_ack: bool,
+    stale_after_ack: bool,
+    stale_counts: usize,
     calls: Vec<&'static str>,
     confirms: Vec<Value>,
 }
@@ -43,7 +46,14 @@ impl Transport for FakeBus {
 
 impl Reader for FakeBus {
     fn empty(&mut self) -> BusFuture<'_, bool> {
-        Box::pin(async { Ok(self.0.lock().unwrap().body.is_none()) })
+        Box::pin(async {
+            let mut state = self.0.lock().unwrap();
+            if state.stale_counts > 0 {
+                state.stale_counts -= 1;
+                return Ok(false);
+            }
+            Ok(state.body.is_none())
+        })
     }
 
     fn next(&mut self) -> BusFuture<'_, Box<dyn Delivery>> {
@@ -81,15 +91,19 @@ impl Reader for FakeBus {
 
 struct Message(Vec<u8>, FakeBus);
 impl Delivery for Message {
-    fn body(&self) -> Option<&[u8]> {
-        Some(&self.0)
+    fn revoke(&self) -> Option<Revoke> {
+        Revoke::decode(&self.0)
     }
 
     fn ack(&self) -> BusFuture<'_, ()> {
         Box::pin(async {
             let mut state = self.1 .0.lock().unwrap();
             state.calls.push("ack");
+            if state.fail_ack {
+                return Err(());
+            }
             state.body = None;
+            state.stale_counts = usize::from(state.stale_after_ack);
             Ok(())
         })
     }
@@ -193,12 +207,122 @@ async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     reader.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn malformed_revoke_never_makes_the_startup_drain_clean() {
+    let (planes, holder, _) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    store.revoke_drain.begin();
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(b"{corrupt revoke".to_vec());
+    let gauges = Arc::new(Gauges::default());
+    let reader = tokio::spawn({
+        let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
+        async move { run(bus, planes, &gauges).await }
+    });
+    tokio::time::sleep(STARTUP_WAIT * 2).await;
+    assert_eq!(bus.0.lock().unwrap().calls, ["term"]);
+    assert_eq!(gauges.invalid.load(Relaxed), 1);
+    assert_eq!(gauges.drained.load(Relaxed), 0);
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_none());
+    // Terminating the corrupt record does not prevent applying later valid revokes.
+    bus.0.lock().unwrap().body = Some(SAMPLE.to_vec());
+    bus.1.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        bus.0.lock().unwrap().calls,
+        ["term", "publish", "published", "ack"]
+    );
+    assert!(!store.revoke_drain.ready());
+    reader.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_revoke_acked_while_counts_settle_opens_the_drain_without_a_new_delivery() {
+    let (planes, holder, _) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    store.revoke_drain.begin();
+    let bus = FakeBus::default();
+    {
+        let mut state = bus.0.lock().unwrap();
+        state.body = Some(SAMPLE.to_vec());
+        // The immediate check after ack still sees one outstanding delivery.
+        state.stale_after_ack = true;
+    }
+    let reader = tokio::spawn({
+        let (bus, planes) = (bus.clone(), planes.clone());
+        async move { run(bus, planes, &Gauges::default()).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(bus.0.lock().unwrap().calls, ["publish", "published", "ack"]);
+    assert!(!store.revoke_drain.ready());
+    let started = tokio::time::Instant::now();
+    store.revoke_drain.wait().await;
+    assert!(store.revoke_drain.ready());
+    assert!(started.elapsed() < STARTUP_WAIT);
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_some());
+    reader.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ack_failure_retries_a_published_confirmation_and_keeps_startup_gated() {
+    let (planes, _, id) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    store.revoke_drain.begin();
+    let mut body: Value = serde_json::from_slice(SAMPLE).unwrap();
+    body["grant_id"] = json!(id);
+    let bus = FakeBus::default();
+    {
+        let mut state = bus.0.lock().unwrap();
+        state.body = Some(serde_json::to_vec(&body).unwrap());
+        state.fail_ack = true;
+    }
+    let reader = tokio::spawn({
+        let (bus, planes) = (bus.clone(), planes.clone());
+        async move { run(bus, planes, &Gauges::default()).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!store.revoke_drain.ready());
+    {
+        let mut state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert!(state.body.is_some());
+        state.fail_ack = false;
+    }
+    store.revoke_drain.wait().await;
+    assert!(store.revoke_drain.ready());
+    let state = bus.0.lock().unwrap();
+    assert_eq!(
+        state.calls,
+        ["publish", "published", "ack", "publish", "published", "ack"]
+    );
+    assert_eq!(state.confirms[0]["outcome"], "revoked");
+    assert_eq!(state.confirms[1]["outcome"], "not_found");
+    reader.abort();
+}
+
 pub(crate) fn offline(planes: &Planes) -> tokio::task::JoinHandle<()> {
+    startup_bus(planes, false)
+}
+
+pub(crate) fn recovering(planes: &Planes) -> tokio::task::JoinHandle<()> {
+    startup_bus(planes, true)
+}
+
+fn startup_bus(planes: &Planes, recover: bool) -> tokio::task::JoinHandle<()> {
     let bus = FakeBus::default();
     bus.set_offline(true);
     planes.management.agent_grants().revoke_drain.begin();
     let planes = planes.clone();
-    tokio::spawn(async move { run(bus, planes, &Gauges::default()).await })
+    tokio::spawn(async move {
+        let reconnect = async {
+            if recover {
+                tokio::time::sleep(INITIAL_BACKOFF / 2).await;
+                bus.set_offline(false);
+            }
+        };
+        let gauges = Gauges::default();
+        tokio::join!(run(bus.clone(), planes, &gauges), reconnect);
+    })
 }
 
 #[tokio::test(start_paused = true)]

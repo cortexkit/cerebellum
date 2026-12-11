@@ -704,10 +704,10 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     finish.send(()).unwrap();
     action.await.unwrap();
     resume.send(()).unwrap();
-    let (outcome, stopping, removed) = revoke.join().unwrap().unwrap();
-    assert_eq!(outcome, RevokeOutcome::Revoked);
-    assert!(!stopping);
-    assert_eq!(removed.unwrap().id, "grt_02");
+    assert_eq!(
+        revoke.join().unwrap().unwrap(),
+        (RevokeOutcome::Revoked, false)
+    );
 }
 
 #[test]

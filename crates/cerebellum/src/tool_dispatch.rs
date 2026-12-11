@@ -1801,7 +1801,7 @@ pub(super) async fn serve_browser_with_consent(
             facts.flow_id.is_some(),
             authorization::with_standing_caller(
                 standing_caller(facts),
-                planes.browser.serve(&facts.identity, capability, arguments),
+                Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
             ),
         )
     };

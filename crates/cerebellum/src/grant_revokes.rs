@@ -12,7 +12,6 @@ use tokio::sync::watch;
 
 use crate::{permissions, Planes};
 
-#[cfg(not(test))]
 mod transport;
 #[cfg(not(test))]
 pub(crate) use transport::start;
@@ -24,6 +23,7 @@ const STARTUP_WAIT: Duration = Duration::from_secs(2);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const BUS_DEADLINE: Duration = Duration::from_secs(5);
+const STARTUP_READ_WINDOW: Duration = Duration::from_millis(250);
 
 tokio::task_local! {
     /// The answer just received by an in-call consent handler. That call may
@@ -37,30 +37,55 @@ tokio::task_local! {
 /// Only permissions.list grants given by a person's answer to a consent card
 /// wait for the durable reader to finish its startup drain.
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
-pub(crate) struct FirstDrain(watch::Sender<bool>);
+pub(crate) struct FirstDrain(watch::Sender<DrainState>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainState {
+    Ready,
+    Draining,
+    Unapplied,
+}
 
 impl Default for FirstDrain {
     fn default() -> Self {
-        Self(watch::channel(true).0)
+        Self(watch::channel(DrainState::Ready).0)
     }
 }
 
 impl FirstDrain {
     pub(crate) fn ready(&self) -> bool {
-        *self.0.borrow()
+        *self.0.borrow() == DrainState::Ready
     }
 
     pub(crate) fn begin(&self) {
-        self.0.send_replace(false);
+        self.0.send_if_modified(|state| {
+            if *state != DrainState::Ready {
+                return false;
+            }
+            *state = DrainState::Draining;
+            true
+        });
     }
 
     pub(crate) async fn wait(&self) {
         let mut state = self.0.subscribe();
-        let _ = tokio::time::timeout(STARTUP_WAIT, state.wait_for(|ready| *ready)).await;
+        let _ = tokio::time::timeout(
+            STARTUP_WAIT,
+            state.wait_for(|state| *state != DrainState::Draining),
+        )
+        .await;
+    }
+
+    fn draining(&self) -> bool {
+        *self.0.borrow() == DrainState::Draining
     }
 
     fn finish(&self) {
-        self.0.send_replace(true);
+        self.0.send_replace(DrainState::Ready);
+    }
+
+    fn unapplied(&self) {
+        self.0.send_replace(DrainState::Unapplied);
     }
 }
 
@@ -102,8 +127,8 @@ trait Reader: Send {
 }
 
 trait Delivery: Send + Sync {
-    /// Only the exact revoke subject can supply a body.
-    fn body(&self) -> Option<&[u8]>;
+    /// Only a valid revoke on the exact subject can be applied.
+    fn revoke(&self) -> Option<Revoke>;
     fn ack(&self) -> BusFuture<'_, ()>;
     fn term(&self) -> BusFuture<'_, ()>;
 }
@@ -165,15 +190,25 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     let store = planes.management.agent_grants();
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
-    if !store.revoke_drain.ready() && bounded(reader.empty()).await? {
+    if store.revoke_drain.draining() && bounded(reader.empty()).await? {
         store.revoke_drain.finish();
         gauges.drained.fetch_add(1, Relaxed);
     }
-    let delivery = reader.next().await?;
-    let Some(event) = delivery.body().and_then(Revoke::decode) else {
+    let delivery = if store.revoke_drain.draining() {
+        // EventReader::next waits across empty pulls. Poll the server counts
+        // again if the last acknowledgement has settled but no event follows it.
+        let Ok(delivery) = tokio::time::timeout(STARTUP_READ_WINDOW, reader.next()).await else {
+            return Ok(());
+        };
+        delivery?
+    } else {
+        reader.next().await?
+    };
+    let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
-        // A malformed record cannot be applied or confirmed. Stop its retries
-        // explicitly so one bad record cannot keep the initial drain closed.
+        store.revoke_drain.unapplied();
+        // Terminate to make progress on valid records, but don't reopen the
+        // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;
     };
     let (outcome, _) = permissions::revoke(planes, &event.grant_id, Some(event.requested_at_ms))
