@@ -299,6 +299,15 @@ navigation notification. An unmatched navigation still counts. The internal
 `download_observation` code distinguishes an event, a navigation, a commit, or
 the absence of a signal; no path, URL, or file content is reported.
 
+A plan containing only `Emulation.setFocusEmulationEnabled(true)` prepares
+the addressed document for physical input. The adapter waits at most a
+second for Chrome's buffered first-paint timing in an isolated world. This
+is not a caller evaluation command and consumes no mouse or key input. After
+cerebellum rechecks the target and position, the actual input plan checks the
+paint entry without waiting for another frame. An unpainted document refuses
+without sending the press or key; focus emulation alone is not reported as
+dispatched input. A paint entry does not prove a later event was delivered.
+
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
 commands reaching another tab. The internal `Target.setAutoAttach` pin above is

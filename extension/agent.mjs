@@ -5,6 +5,7 @@ import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
+import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage } from "./settle.mjs";
 
@@ -494,6 +495,8 @@ export class Agent {
     let preSampleAttempted = false;
     let readFailure;
     const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
+    const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
+    const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
     const metadataOnly = state.plan.commands.every(command => classifyCommand(command) === "read") && !hasRead;
     const baseline = this.baselines.get(state.tabId);
@@ -543,6 +546,16 @@ export class Agent {
         const pressed = discharged && state.held?.get(discharged);
         const click = discharged?.startsWith("mouse:") && pressed && pressed.target.sessionId === target.sessionId && pressed.params.x === command.params.x && pressed.params.y === command.params.y
           ? await this.observeClickRelease(state, target, scope) : null;
+        const paintKey = JSON.stringify([target.sessionId, scope?.frame.frame_id, scope?.frame.loader_id]);
+        const checkPaint = FRAME_INPUT_METHODS.has(command.method) && !paintedFrames.has(paintKey);
+        if (checkPaint) {
+          this.epochs.endAction(state.actionWindow);
+          // The waiting plan ran before Rust's live hit and classification
+          // checks. Here a missing witness refuses rather than waiting on a stale point.
+          await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), false);
+          if (scope) await state.frames.resolve(command);
+          paintedFrames.add(paintKey);
+        }
         if (kind === "input") {
           await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
           if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
@@ -564,7 +577,8 @@ export class Agent {
           this.blankNavigations.delete(state.tabId);
           this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
         }
-        if (kind === "input") state.input = true;
+        if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
+        if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
@@ -584,6 +598,11 @@ export class Agent {
         } else {
           if (click) state.clickObservation = click;
           result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+          if (focusPreparation) {
+            // Person input during the bounded wait is not debugger input.
+            this.epochs.endAction(state.actionWindow);
+            await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), true);
+          }
         }
         if (discharged) state.held?.delete(discharged);
         if (scope) await state.frames.resolve(command, kind === "read" && !hasInput);
