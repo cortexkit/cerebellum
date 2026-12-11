@@ -52,7 +52,23 @@ async fn signed_listener_round_trips_with_real_extension() {
     println!("host_accepted epoch={epoch}; extension status round trip completed");
     #[cfg(target_os = "linux")]
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
-        exercise_click_download(&bridge, &url, &coord).await;
+        let mut failed = Vec::new();
+        for case in ["background", "active"] {
+            let (bridge, coord, url) = (bridge.clone(), coord.clone(), format!("{url}{case}"));
+            // The active control must run even when the background assertion fails.
+            if tokio::spawn(
+                async move { exercise_click_download(&bridge, &url, &coord, case).await },
+            )
+            .await
+            .is_err()
+            {
+                failed.push(case);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "download fixture cases failed: {failed:?}"
+        );
     }
 }
 
@@ -61,6 +77,7 @@ async fn exercise_click_download(
     bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
     url: &str,
     coord: &Path,
+    case: &str,
 ) {
     use cerebellum::user_browser_bridge::{Route, Terminal};
     use serde_json::Value;
@@ -111,6 +128,14 @@ async fn exercise_click_download(
     })
     .await
     .expect("the loopback attachment page did not become readable");
+    fs::write(coord.join(format!("trace-{case}-ready")), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join(format!("trace-{case}-go")).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher did not arm input tracing for the owned tab");
     let measured = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
         {"method":"DOM.enable","params":{}},
         {"method":"DOM.getContentQuads","params":{"backendNodeId":link}},
@@ -138,23 +163,24 @@ async fn exercise_click_download(
     assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
     let hit = hit.result.unwrap();
     let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
-    println!("Fixture link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"]);
+    println!("Fixture {case}: link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"]);
     let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
         {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
         {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
         {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
     ]})).await;
+    fs::write(coord.join(format!("trace-{case}-ended")), []).unwrap();
     assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
     assert_eq!(clicked.input_dispatched, Some(true));
     let result = clicked.result.unwrap();
     let observation = result["download_observation"].as_str().unwrap_or("missing");
-    let served = coord.join("attachment-response");
+    let served = coord.join(format!("attachment-response-{case}"));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !served.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap_or_else(|_| panic!("the click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
-    println!("Fixture attachment served; extension download observation: {observation}");
+    }).await.unwrap_or_else(|_| panic!("{case} click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
+    println!("Fixture {case} attachment served; extension download observation: {observation}");
     match observation {
         "matched_navigation" | "event_only" => assert_eq!(
             result["download"]["suggested_filename"], "click-fixture.txt",

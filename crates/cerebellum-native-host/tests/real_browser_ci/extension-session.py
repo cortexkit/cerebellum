@@ -3,6 +3,7 @@
 
 import base64
 import contextlib
+import ctypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -190,7 +191,7 @@ def assert_windows_stdio(path, pid):
 def print_evidence(root):
     for name in ("browser.stderr", "listener.log", "host-step", "server-step",
                  "windows-stdio.json", "parent-refusal.json", "handshake-failure.json",
-                 "attachment-response"):
+                 "attachment-response-background", "attachment-response-active"):
         path = root / name
         try:
             with path.open("rb") as file:
@@ -206,14 +207,24 @@ def print_evidence(root):
 def download_site(root):
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
+            if self.path in ("/background", "/active"):
                 body = b"""<!doctype html><title>Download fixture</title>
 <a id="attachment" style="position:absolute;inset:0 auto auto 0;padding:20px"
-   href="/attachment">Download fixture attachment</a>
+   href="/attachment/CASE">Download fixture attachment</a>
 <script>
 (() => {
   const link = document.getElementById("attachment");
   const events = [];
+  const lifecycle = [];
+  let rafTicks = 0;
+  const tick = () => { rafTicks++; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  const state = () => ({ focused: document.hasFocus(), visibility: document.visibilityState,
+    wasDiscarded: document.wasDiscarded, rafTicks, at: performance.now() });
+  for (const [target, names] of [[window, ["focus", "blur"]], [document, ["visibilitychange", "freeze", "resume"]]]) {
+    for (const type of names) target.addEventListener(type, () => lifecycle.push({ type, ...state() }));
+  }
+  window.__ckFixtureState = state;
   for (const type of ["pointerdown", "mousedown", "click"]) {
     document.addEventListener(type, event => {
       events.push({ type, isTrusted: event.isTrusted, onLink: event.composedPath().includes(link),
@@ -223,17 +234,17 @@ def download_site(root):
         focused: document.hasFocus(), visibility: document.visibilityState });
     }, { capture: true, passive: true });
   }
-  window.__ckFixtureInput = () => ({ events, linkRect: link.getBoundingClientRect().toJSON(),
+  window.__ckFixtureInput = () => ({ events, lifecycle, linkRect: link.getBoundingClientRect().toJSON(),
     viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY,
       visualWidth: visualViewport.width, visualHeight: visualViewport.height,
       visualScale: visualViewport.scale, visualX: visualViewport.offsetLeft,
       visualY: visualViewport.offsetTop },
-    devicePixelRatio, focused: document.hasFocus(), visibility: document.visibilityState });
+    devicePixelRatio, ...state() });
 })();
-</script>"""
+</script>""".replace(b"CASE", self.path[1:].encode("ascii"))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-            elif self.path == "/attachment":
+            elif self.path in ("/attachment/background", "/attachment/active"):
                 body = b"disposable fixture attachment\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -244,8 +255,9 @@ def download_site(root):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            if self.path == "/attachment":
-                (root / "attachment-response").write_text("Fixture served the attachment response.\n", encoding="utf-8")
+            if self.path.startswith("/attachment/"):
+                case = self.path.rsplit("/", 1)[1]
+                (root / f"attachment-response-{case}").write_text("Fixture served the attachment response.\n", encoding="utf-8")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -257,21 +269,237 @@ def download_site(root):
             worker.join()
 
 
+def fixture_target(call, kind, url):
+    targets = [target["targetId"] for target in call("Target.getTargets", {})["targetInfos"]
+               if target["type"] == kind and target["url"] == url]
+    assert len(targets) == 1, f"expected one fixture {kind}, found {len(targets)}"
+    return targets[0]
+
+
+def attach_target(call, target):
+    return call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+
+
+def evaluate(call, session, expression):
+    evaluation = call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True}, session_id=session)
+    assert "exceptionDetails" not in evaluation, evaluation
+    return evaluation["result"]["value"]
+
+
 def attachment_input_readback(call, download_url):
-    # Use the launcher's CDP pipe, not the extension port. Attach only after
-    # input has ended so the diagnostic cannot affect focus.
-    targets = call("Target.getTargets", {})["targetInfos"]
-    pages = [target for target in targets if target["type"] == "page" and target["url"] == download_url]
-    assert len(pages) == 1, f"expected one attachment fixture page, found {len(pages)}"
-    session = call("Target.attachToTarget", {"targetId": pages[0]["targetId"], "flatten": True})["sessionId"]
+    # Attach the launcher's debugger only after the extension has finished its click.
+    session = attach_target(call, fixture_target(call, "page", download_url))
     try:
-        evaluation = call("Runtime.evaluate", {"expression": "window.__ckFixtureInput()", "returnByValue": True}, session_id=session)
-        assert "exceptionDetails" not in evaluation, evaluation
-        observation = evaluation["result"]["value"]
-        print(f"Fixture DOM input readback: {json.dumps(observation, sort_keys=True)}", flush=True)
-        return observation
+        return evaluate(call, session, "window.__ckFixtureInput()")
     finally:
         call("Target.detachFromTarget", {"sessionId": session})
+
+
+def x11_input_windows(pid):
+    # Query the disposable Xvfb server without moving, mapping or focusing a window.
+    from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_uint, c_ulong, c_void_p
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [(name, c_int) for name in ("x", "y", "width", "height", "border_width", "depth")] + [
+            ("visual", c_void_p), ("root", c_ulong), ("window_class", c_int), ("bit_gravity", c_int),
+            ("win_gravity", c_int), ("backing_store", c_int), ("backing_planes", c_ulong),
+            ("backing_pixel", c_ulong), ("save_under", c_int), ("colormap", c_ulong),
+            ("map_installed", c_int), ("map_state", c_int), ("all_event_masks", c_long),
+            ("your_event_mask", c_long), ("do_not_propagate_mask", c_long),
+            ("override_redirect", c_int), ("screen", c_void_p),
+        ]
+
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError as error:
+        return {"error": str(error)}
+
+    def api(name, result, *args):
+        function = getattr(x11, name)
+        function.restype, function.argtypes = result, args
+        return function
+
+    open_display = api("XOpenDisplay", c_void_p, c_char_p)
+    close_display = api("XCloseDisplay", c_int, c_void_p)
+    default_screen = api("XDefaultScreen", c_int, c_void_p)
+    default_root = api("XDefaultRootWindow", c_ulong, c_void_p)
+    intern = api("XInternAtom", c_ulong, c_void_p, c_char_p, c_int)
+    selection = api("XGetSelectionOwner", c_ulong, c_void_p, c_ulong)
+    focus = api("XGetInputFocus", c_int, c_void_p, POINTER(c_ulong), POINTER(c_int))
+    attributes = api("XGetWindowAttributes", c_int, c_void_p, c_ulong, POINTER(Attributes))
+    children_type = POINTER(c_ulong)
+    tree = api("XQueryTree", c_int, c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(children_type), POINTER(c_uint))
+    get_property = api("XGetWindowProperty", c_int, c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong,
+                       POINTER(c_ulong), POINTER(c_int), POINTER(c_ulong), POINTER(c_ulong), POINTER(POINTER(c_ubyte)))
+    free = api("XFree", c_int, c_void_p)
+    set_error = api("XSetErrorHandler", c_void_p, c_void_p)
+    # A window can disappear during the tree walk. Let the individual X request fail.
+    ignore_error = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda *_: 0)
+    display = open_display(None)
+    if not display:
+        return {"error": "cannot open fixture X display"}
+    previous_error = set_error(ctypes.cast(ignore_error, c_void_p))
+
+    def property32(window, name):
+        atom = intern(display, name, 1)
+        if not atom:
+            return None
+        kind, form, count, remaining = c_ulong(), c_int(), c_ulong(), c_ulong()
+        data = POINTER(c_ubyte)()
+        try:
+            status = get_property(display, window, atom, 0, 1, 0, 0, byref(kind), byref(form), byref(count), byref(remaining), byref(data))
+            if status == 0 and data and form.value == 32 and count.value == 1:
+                return ctypes.cast(data, POINTER(c_ulong))[0]
+        finally:
+            if data:
+                free(data)
+
+    def query(window):
+        root, parent, children, count = c_ulong(), c_ulong(), children_type(), c_uint()
+        try:
+            if tree(display, window, byref(root), byref(parent), byref(children), byref(count)):
+                return parent.value, list(children[:count.value]) if children else []
+            return 0, []
+        finally:
+            if children:
+                free(children)
+
+    try:
+        root = default_root(display)
+        focused, revert = c_ulong(), c_int()
+        focus(display, byref(focused), byref(revert))
+        path = set()
+        window = focused.value
+        while window > 1 and window not in path:
+            path.add(window)
+            window, _ = query(window)
+        owned = []
+        pending = query(root)[1]
+        while pending:
+            window = pending.pop()
+            pending.extend(query(window)[1])
+            if property32(window, b"_NET_WM_PID") != pid:
+                continue
+            data = Attributes()
+            if attributes(display, window, byref(data)):
+                map_state = {0: "unmapped", 1: "unviewable", 2: "viewable"}.get(data.map_state, "unknown")
+                owned.append({"window": window, "map_state": map_state, "contains_focus": window in path})
+        wm = intern(display, f"WM_S{default_screen(display)}".encode(), 1)
+        return {"core_focus": focused.value, "active_window": property32(root, b"_NET_ACTIVE_WINDOW"),
+                "wm_selection_owner": selection(display, wm) if wm else 0,
+                "ewmh_window_manager": property32(root, b"_NET_SUPPORTING_WM_CHECK"), "chrome_windows": owned}
+    finally:
+        close_display(display)
+        set_error(previous_error)
+
+
+ARM_INPUT_TRACE = r"""(async (url, activate) => {
+  const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url);
+  if (tabs.length !== 1) throw Error(`expected one fixture tab, found ${tabs.length}`);
+  let [tab] = tabs;
+  // Select only the fixture tab. Do not separately focus the Chrome window.
+  if (activate) tab = await chrome.tabs.update(tab.id, {active:true});
+  if (tab.url !== url) throw Error("fixture tab navigated during setup");
+  const prior = globalThis.__ckFixtureTrace;
+  if (prior) {
+    chrome.debugger.sendCommand = prior.original;
+    chrome.debugger.onEvent.removeListener(prior.listener);
+  }
+  const original = chrome.debugger.sendCommand;
+  const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[]};
+  const send = (target, method, params) => original.call(chrome.debugger, target, method, params);
+  trace.listener = (source, method, params) => {
+    if (source.tabId === tab.id && !source.sessionId && method === "Page.lifecycleEvent") {
+      trace.lifecycle.push({name:params.name, timestamp:params.timestamp, loaderId:params.loaderId});
+    }
+  };
+  const sample = async (target, phase) => {
+    try {
+      const { result, exceptionDetails } = await send(target, "Runtime.evaluate", {
+        expression: "window.__ckFixtureState()", returnByValue: true
+      });
+      if (exceptionDetails || !result?.value) throw Error("fixture page state unavailable");
+      trace.samples.push({phase, ...result.value});
+    } catch (error) {
+      trace.samples.push({phase, error:String(error)});
+    }
+  };
+  const wrapped = async (target, method, params) => {
+    if (target.tabId !== tab.id || target.sessionId) return send(target, method, params);
+    if (method === "Emulation.setFocusEmulationEnabled" && params?.enabled === true) {
+      const current = await chrome.tabs.get(tab.id);
+      if (current.url !== url) throw Error("fixture tab navigated before trace");
+      await send(target, "Page.enable", {});
+      await send(target, "Page.setLifecycleEventsEnabled", {enabled:true});
+      await sample(target, "before_focus_emulation");
+      const result = await send(target, method, params);
+      await sample(target, "after_focus_emulation");
+      return result;
+    }
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+      await sample(target, "before_press");
+    }
+    const result = await send(target, method, params);
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
+      await sample(target, "after_release");
+    }
+    return result;
+  };
+  chrome.debugger.sendCommand = wrapped;
+  if (chrome.debugger.sendCommand !== wrapped) throw Error("fixture could not wrap debugger calls");
+  chrome.debugger.onEvent.addListener(trace.listener);
+  globalThis.__ckFixtureTrace = trace;
+  return {active:tab.active};
+})"""
+
+
+class DownloadInputTrace:
+    def __init__(self, call, root, url, pid):
+        self.call, self.root, self.url, self.pid = call, root, url, pid
+        self.worker = None
+        self.completed = set()
+        self.errors = []
+
+    def print_windows(self, case, phase):
+        windows = x11_input_windows(self.pid)
+        print(f"Fixture {case} X11 {phase} click: {json.dumps(windows)}", flush=True)
+        if "error" in windows:
+            self.errors.append(f"{case} X11 {phase}")
+
+    def arm(self, case):
+        url = self.url + case
+        fixture_target(self.call, "page", url)
+        if self.worker is None:
+            target = fixture_target(self.call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+            self.worker = attach_target(self.call, target)
+        status = evaluate(self.call, self.worker, f"{ARM_INPUT_TRACE}({json.dumps(url)}, {json.dumps(case == 'active')})")
+        assert status["active"] == (case == "active"), (case, status)
+        self.print_windows(case, "before")
+        (self.root / f"trace-{case}-go").touch(exist_ok=False)
+
+    def collect(self, case):
+        # Collect the window state and input observations even without an attachment request.
+        try:
+            self.print_windows(case, "after")
+            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle}) => ({active,samples,lifecycle}))(globalThis.__ckFixtureTrace)")
+            print(f"Fixture {case} attached input trace: {json.dumps(trace, sort_keys=True)}", flush=True)
+            observed = attachment_input_readback(self.call, self.url + case)
+            print(f"Fixture {case} DOM input readback: {json.dumps(observed, sort_keys=True)}", flush=True)
+            phases = [sample["phase"] for sample in trace["samples"] if "error" not in sample]
+            assert phases == ["before_focus_emulation", "after_focus_emulation", "before_press", "after_release"], trace
+            events = [event["type"] for event in observed["events"] if event["onLink"] and event["isTrusted"]]
+            assert events == ["pointerdown", "mousedown", "click"], observed
+        except (OSError, RuntimeError, AssertionError, KeyError) as error:
+            self.errors.append(case)
+            print(f"Fixture {case} observation failed: {error}", flush=True)
+        self.completed.add(case)
+
+    def poll(self):
+        for case in ("background", "active"):
+            if (self.root / f"trace-{case}-ready").is_file() and not (self.root / f"trace-{case}-go").exists():
+                self.arm(case)
+            if case not in self.completed and (self.root / f"trace-{case}-ended").is_file():
+                self.collect(case)
 
 
 def exercise(browser, method, root, env, profile, extension, listener, download_url):
@@ -279,9 +507,9 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
     with contextlib.ExitStack() as stack:
         child_ends = []
         pipe = None
-        if method == "cdp":
+        if method == "cdp" or download_url:
             args.append("--enable-unsafe-extension-debugging")
-        else:
+        if method != "cdp":
             args.append(f"--load-extension={extension}")
         if method == "cdp" or download_url:
             args.append("--remote-debugging-pipe")
@@ -318,26 +546,25 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
+        trace = None
+        if download_url:
+            assert call is not None, "the download fixture needs the launcher's CDP pipe"
+            trace = DownloadInputTrace(call, root, download_url, pid)
 
         def finished():
             if refusal.exists() and refusal.stat().st_size:
                 raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+            if trace:
+                trace.poll()
             return listener.poll() is not None
 
         wait_for("host_accepted and extension status", finished, exited, 45)
-        if download_url:
-            assert call is not None, "the download fixture needs the launcher's CDP pipe"
-            try:
-                observation = attachment_input_readback(call, download_url)
-            except (OSError, RuntimeError, AssertionError, KeyError) as error:
-                if listener.returncode == 0:
-                    raise
-                print(f"Fixture DOM input readback failed after listener failure: {error}", flush=True)
-            else:
-                if listener.returncode == 0:
-                    link_events = [event["type"] for event in observation["events"] if event["onLink"] and event["isTrusted"]]
-                    assert link_events == ["pointerdown", "mousedown", "click"], observation
+        if trace:
+            # The listener may leave its last marker between poll() and exit.
+            trace.poll()
         assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
+        if trace:
+            assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
