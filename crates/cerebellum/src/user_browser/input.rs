@@ -335,12 +335,32 @@ async fn input_inner(
             );
         }
     }
+    let physical_input = !keyboard && !native_option
+        || key.is_some()
+        || (action == "type"
+            && args["clear_first"] != true
+            && matches!(
+                classification.effective_input_type.as_deref(),
+                Some("number" | "email")
+            ));
+    if physical_input {
+        input_document(context, tab, &snapshot, false).await?;
+        // The extension waits for this document's first paint on a focus-only
+        // plan. Measure and verify the target after the wait, not before it.
+        context
+            .cdp_frame(
+                tab,
+                Some(snapshot.interaction),
+                &frame,
+                vec![focus_emulation()],
+            )
+            .await?;
+    }
     let position = if keyboard || native_option {
         None
     } else if position.is_some() {
         position
     } else {
-        input_document(context, tab, &snapshot, false).await?;
         let checkable = matches!(
             classification.effective_input_type.as_deref(),
             Some("checkbox" | "radio")
@@ -491,10 +511,7 @@ async fn input_inner(
                 // Choose the caret operation after any focus replacement: number and
                 // email inputs reject setSelectionRange, unlike text inputs.
                 vec![
-                    command(
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({"enabled":true}),
-                    ),
+                    focus_emulation(),
                     command(
                         "Input.dispatchKeyEvent",
                         json!({"type":"keyDown","key":"End","code":"End","windowsVirtualKeyCode":35}),
@@ -548,10 +565,7 @@ async fn input_inner(
             // it. Emulate page focus without activating the person's tab or
             // window. Keep each pair in one attachment so the extension can
             // release the press even if the interaction check refuses the release.
-            let mut commands = vec![command(
-                "Emulation.setFocusEmulationEnabled",
-                json!({"enabled":true}),
-            )];
+            let mut commands = vec![focus_emulation()];
             commands.push(step);
             if !keyboard || keypress {
                 commands.extend(steps.by_ref());
@@ -686,6 +700,13 @@ async fn input_inner(
         ));
     }
     Ok(reply)
+}
+
+fn focus_emulation() -> Value {
+    command(
+        "Emulation.setFocusEmulationEnabled",
+        json!({"enabled":true}),
+    )
 }
 
 async fn ref_click_position(

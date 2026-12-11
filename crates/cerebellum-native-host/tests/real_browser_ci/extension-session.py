@@ -207,7 +207,7 @@ def print_evidence(root):
 def download_site(root):
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/background", "/active"):
+            if self.path in ("/background", "/active", "/own"):
                 body = b"""<!doctype html><title>Download fixture</title>
 <a id="attachment" style="position:absolute;inset:0 auto auto 0;padding:20px"
    href="/attachment/CASE">Download fixture attachment</a>
@@ -242,6 +242,8 @@ def download_site(root):
     devicePixelRatio, ...state() });
 })();
 </script>""".replace(b"CASE", self.path[1:].encode("ascii"))
+                if self.path == "/own":
+                    body = body.replace(b"/attachment/own", b"#own-click")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
             elif self.path in ("/attachment/background", "/attachment/active"):
@@ -459,10 +461,11 @@ class DownloadInputTrace:
         self.worker = None
         self.completed = set()
         self.errors = []
+        self.details = {}
 
-    def print_windows(self, case, phase):
+    def observe_windows(self, case, phase):
         windows = x11_input_windows(self.pid)
-        print(f"Fixture {case} X11 {phase} click: {json.dumps(windows)}", flush=True)
+        self.details.setdefault(case, {})[f"X11 {phase} input"] = windows
         if "error" in windows:
             self.errors.append(f"{case} X11 {phase}")
 
@@ -474,24 +477,31 @@ class DownloadInputTrace:
             self.worker = attach_target(self.call, target)
         status = evaluate(self.call, self.worker, f"{ARM_INPUT_TRACE}({json.dumps(url)}, {json.dumps(case == 'active')})")
         assert status["active"] == (case == "active"), (case, status)
-        self.print_windows(case, "before")
+        self.observe_windows(case, "before")
         (self.root / f"trace-{case}-go").touch(exist_ok=False)
 
     def collect(self, case):
         # Collect the window state and input observations even without an attachment request.
         try:
-            self.print_windows(case, "after")
+            self.observe_windows(case, "after")
             trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle}) => ({active,samples,lifecycle}))(globalThis.__ckFixtureTrace)")
-            print(f"Fixture {case} attached input trace: {json.dumps(trace, sort_keys=True)}", flush=True)
+            self.details[case]["attached input trace"] = trace
             observed = attachment_input_readback(self.call, self.url + case)
-            print(f"Fixture {case} DOM input readback: {json.dumps(observed, sort_keys=True)}", flush=True)
+            self.details[case]["DOM input readback"] = observed
             phases = [sample["phase"] for sample in trace["samples"] if "error" not in sample]
-            assert phases == ["before_focus_emulation", "after_focus_emulation", "before_press", "after_release"], trace
+            prepared = ["before_focus_emulation", "after_focus_emulation"]
             events = [event["type"] for event in observed["events"] if event["onLink"] and event["isTrusted"]]
-            assert events == ["pointerdown", "mousedown", "click"], observed
+            ended = (self.root / f"trace-{case}-ended").read_text(encoding="utf-8")
+            if ended == "unpainted":
+                assert case == "background" and phases in (prepared, prepared * 2), trace
+                assert not observed["events"], observed
+                assert not (self.root / f"attachment-response-{case}").exists()
+            else:
+                assert ended == "clicked" and phases == prepared * 2 + ["before_press", "after_release"], trace
+                assert events == ["pointerdown", "mousedown", "click"], observed
         except (OSError, RuntimeError, AssertionError, KeyError) as error:
             self.errors.append(case)
-            print(f"Fixture {case} observation failed: {error}", flush=True)
+            self.details.setdefault(case, {})["observation error"] = str(error)
         self.completed.add(case)
 
     def poll(self):
@@ -500,6 +510,42 @@ class DownloadInputTrace:
                 self.arm(case)
             if case not in self.completed and (self.root / f"trace-{case}-ended").is_file():
                 self.collect(case)
+
+    def dump(self):
+        for case, details in self.details.items():
+            path = self.root / f"trace-{case}-geometry"
+            if path.is_file():
+                print(f"Fixture {case} geometry: {path.read_text(encoding='utf-8')}", flush=True)
+            for label, datum in details.items():
+                print(f"Fixture {case} {label}: {json.dumps(datum, sort_keys=True)}", flush=True)
+
+
+def own_style_control(call, url, exited):
+    # Match browser:own's background target and mouse pair without focus
+    # emulation. This link changes only its fragment, so it cannot download.
+    target = call("Target.createTarget", {"url": "about:blank", "background": True})["targetId"]
+    try:
+        session = attach_target(call, target)
+        def page(method, params):
+            return call(method, params, session_id=session)
+        page("Page.enable", {})
+        page("Network.enable", {})
+        page("Page.navigate", {"url": url + "own"})
+        wait_for("own-style fixture document", lambda: evaluate(call, session, "typeof window.__ckFixtureInput === 'function'"), exited, 8)
+        page("DOM.enable", {})
+        root = page("DOM.getDocument", {"depth": 0})["root"]["nodeId"]
+        link = page("DOM.querySelector", {"nodeId": root, "selector": "#attachment"})["nodeId"]
+        quad = page("DOM.getContentQuads", {"nodeId": link})["quads"][0]
+        x, y = sum(quad[::2]) / 4, sum(quad[1::2]) / 4
+        before = evaluate(call, session, "window.__ckFixtureState()")
+        for kind in ("mousePressed", "mouseReleased"):
+            page("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        observed = evaluate(call, session, "window.__ckFixtureInput()")
+        trusted = [event["type"] for event in observed["events"] if event["isTrusted"] and event["onLink"]]
+        if trusted != ["pointerdown", "mousedown", "click"]:
+            print(f"Own-style background input not observed: {json.dumps({'before': before, 'after': observed, 'quad': quad})}", flush=True)
+    finally:
+        call("Target.closeTarget", {"targetId": target})
 
 
 def exercise(browser, method, root, env, profile, extension, listener, download_url):
@@ -558,13 +604,19 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
                 trace.poll()
             return listener.poll() is not None
 
-        wait_for("host_accepted and extension status", finished, exited, 45)
-        if trace:
-            # The listener may leave its last marker between poll() and exit.
-            trace.poll()
-        assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
-        if trace:
-            assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+        try:
+            wait_for("host_accepted and extension status", finished, exited, 45)
+            if trace:
+                # The listener may leave its last marker between poll() and exit.
+                trace.poll()
+                own_style_control(trace.call, trace.url, exited)
+            assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
+            if trace:
+                assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+        except Exception:
+            if trace:
+                trace.dump()
+            raise
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
@@ -644,8 +696,10 @@ def main(args):
     root = Path(tempfile.mkdtemp(prefix="ck-real-", dir=base))
     try:
         fixture(browser, method, signer, host, listener, extension, root)
-    finally:
+    except Exception:
         print_evidence(root)
+        raise
+    finally:
         remove_scratch(root)
 
 

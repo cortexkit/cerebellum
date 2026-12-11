@@ -120,6 +120,7 @@ struct DoubleState {
     foreign_hit: bool,
     hit_backend: Option<u64>,
     label_hit_fixture: bool,
+    unpainted_input: bool,
     child_viewport_width: Option<u64>,
     download_reply: Option<Value>,
     /// Including UA shadow DOM hits a node absent from the flattened document.
@@ -503,7 +504,12 @@ impl Fixture {
                                         .any(|step| step["method"] == method)
                                 })))
                             || state.hang_action == command["action"].as_str();
-                        let result = execute(&mut state, route, epoch, &command);
+                        let result =
+                            if state.unpainted_input && click_regressions::focus_only(&command) {
+                                Err("viewport_not_ready".into())
+                            } else {
+                                execute(&mut state, route, epoch, &command)
+                            };
                         let input = result.as_ref().is_ok_and(|(_, input)| *input);
                         bridge.receive_for_policy_test(Message {
                             id: message.id,

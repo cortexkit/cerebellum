@@ -4,6 +4,27 @@ pub(super) fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
     json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference,"intent":"press Go","severity":{"tier":2,"credential":false,"financial":false}})
 }
 
+pub(super) fn focus_only(plan: &Value) -> bool {
+    plan["commands"].as_array().is_some_and(|steps| {
+        steps.len() == 1 && steps[0]["method"] == "Emulation.setFocusEmulationEnabled"
+    })
+}
+
+#[tokio::test]
+async fn an_unpainted_tab_refuses_before_measuring_or_dispatching_click_input() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    fixture.state.lock().unwrap().unpainted_input = true;
+    let request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+    let (reply, _) = fixture.call(1, request, "allow_30m").await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "viewport_not_ready", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    let state = fixture.state.lock().unwrap();
+    assert!(state.inputs.is_empty() && !state.scrolled);
+}
+
 pub(super) fn test_click_quads(label_fixture: bool, command: &Value) -> Value {
     if label_fixture && command["params"]["backendNodeId"] == 7 {
         json!({"quads":[[30,30,70,30,70,50,30,50]]})

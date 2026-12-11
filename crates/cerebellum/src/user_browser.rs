@@ -1431,7 +1431,6 @@ async fn plan(
                     || method == "DOM.focus"
                     || method == "Runtime.callFunctionOn"
                     || method == input::NATIVE_SELECT_METHOD
-                    || method == "Emulation.setFocusEmulationEnabled"
                     // A click scrolls its target into view only to measure
                     // it, before any input. For a scroll action, scrolling
                     // is the action itself, so once Chrome has done it the

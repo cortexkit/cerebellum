@@ -136,6 +136,14 @@ async fn exercise_click_download(
     })
     .await
     .expect("the launcher did not arm input tracing for the owned tab");
+    let prepared = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
+        {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}
+    ]})).await;
+    if unpainted_download_case(&prepared, case, coord) {
+        return;
+    }
+    assert_eq!(prepared.terminal, Terminal::Completed, "{prepared:?}");
+    assert_eq!(prepared.input_dispatched, Some(false), "{prepared:?}");
     let measured = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
         {"method":"DOM.enable","params":{}},
         {"method":"DOM.getContentQuads","params":{"backendNodeId":link}},
@@ -163,13 +171,16 @@ async fn exercise_click_download(
     assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
     let hit = hit.result.unwrap();
     let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
-    println!("Fixture {case}: link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"]);
+    fs::write(coord.join(format!("trace-{case}-geometry")), format!("link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"])).unwrap();
     let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
         {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
         {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
         {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
     ]})).await;
-    fs::write(coord.join(format!("trace-{case}-ended")), []).unwrap();
+    if unpainted_download_case(&clicked, case, coord) {
+        return;
+    }
+    fs::write(coord.join(format!("trace-{case}-ended")), "clicked").unwrap();
     assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
     assert_eq!(clicked.input_dispatched, Some(true));
     let result = clicked.result.unwrap();
@@ -180,7 +191,6 @@ async fn exercise_click_download(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap_or_else(|_| panic!("{case} click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
-    println!("Fixture {case} attachment served; extension download observation: {observation}");
     match observation {
         "matched_navigation" | "event_only" => assert_eq!(
             result["download"]["suggested_filename"], "click-fixture.txt",
@@ -196,6 +206,34 @@ async fn exercise_click_download(
         result["interaction_epoch"], read["interaction_epoch"],
         "{result}"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn unpainted_download_case(
+    outcome: &cerebellum::user_browser_bridge::ActionOutcome,
+    case: &str,
+    coord: &Path,
+) -> bool {
+    use cerebellum::user_browser_bridge::Terminal;
+    let reason = outcome
+        .extension_reason
+        .as_deref()
+        .and_then(|reason| serde_json::from_str::<serde_json::Value>(reason).ok());
+    if !reason
+        .as_ref()
+        .is_some_and(|reason| reason["reason"] == "viewport_not_ready")
+    {
+        return false;
+    }
+    assert_eq!(
+        case, "background",
+        "the active control must draw: {outcome:?}"
+    );
+    assert_eq!(outcome.terminal, Terminal::Refused, "{outcome:?}");
+    assert_eq!(outcome.input_dispatched, Some(false), "{outcome:?}");
+    assert!(!coord.join(format!("attachment-response-{case}")).exists());
+    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
+    true
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
