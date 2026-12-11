@@ -653,6 +653,10 @@ mod call_record_deadline_tests {
             "no retries during calls"
         );
 
+        // A refused call's record worker can drop its guard just after the
+        // refusal is sent, and until then health counts it as detached. Wait
+        // for every worker to finish before reading health.
+        idle(&planes).await;
         let health = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -666,20 +670,12 @@ mod call_record_deadline_tests {
         let response = frames.try_recv().unwrap();
         assert_eq!(response.header.ty, FrameType::Response);
         let ModuleControlResponse::HealthCheck {
-            status,
-            detail,
-            metrics,
-            ..
+            status, metrics, ..
         } = serde_json::from_slice(&response.body).unwrap()
         else {
             panic!("expected a health reply");
         };
-        // The bus gauges are shared by every test in this process, and other
-        // tests' failed bus connects can mark them unreachable. Only that
-        // reason may degrade this report; call records must add none.
-        if status != subc_protocol::session::HealthStatus::Ok {
-            assert_eq!(detail.as_deref(), Some("bus_unreachable"), "{status:?}");
-        }
+        assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(metrics.unwrap()["detachedCallRecordWorkers"], 0);
     }
 
