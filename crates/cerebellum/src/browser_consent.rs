@@ -814,6 +814,29 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_bus_outage_reasks_for_both_site_and_all_sites_grants() {
+        for subject in [
+            GrantSubject::Domain("example.com".into()),
+            GrantSubject::AllSites,
+        ] {
+            let fixture = Fixture::new(false);
+            fixture.grant(subject, None);
+            fixture.raised("el_drain_pending");
+            let bus = crate::grant_revokes::tests::offline(&fixture.planes);
+            let start = tokio::time::Instant::now();
+            let reply = fixture.open().await;
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+            assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+            assert_eq!(reply["ask_id"], "el_drain_pending");
+            assert_eq!(
+                fixture.service.methods(),
+                ["consent.request", "consent.detach"]
+            );
+            bus.abort();
+        }
+    }
+
     #[tokio::test]
     async fn open_grant_all_sites_excludes_non_public_origins_and_hazards() {
         for (origin, hazards, expected) in [

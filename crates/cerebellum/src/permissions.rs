@@ -11,6 +11,24 @@ pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RevokeOutcome {
+    NotFound,
+    Revoked,
+    KeptRegranted,
+}
+
+impl RevokeOutcome {
+    pub(crate) fn for_live_row(granted_at_ms: u64, requested_at_ms: Option<u64>) -> Self {
+        if requested_at_ms.is_some_and(|requested| granted_at_ms > requested) {
+            Self::KeptRegranted
+        } else {
+            Self::Revoked
+        }
+    }
+}
+
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, LIST | REVOKE)
 }
@@ -142,13 +160,11 @@ pub(crate) async fn handle(
         })
     } else {
         let id = value.expect("revoke requires an id");
-        revoke(planes, id).map(|(revoked, stopping)| {
-            if !revoked {
-                json!({"outcome":"not_found"})
-            } else if stopping {
-                json!({"outcome":"revoked","stopping":true})
+        revoke(planes, id, None).map(|(outcome, stopping)| {
+            if stopping {
+                json!({"outcome":outcome,"stopping":true})
             } else {
-                json!({"outcome":"revoked"})
+                json!({"outcome":outcome})
             }
         })
     };
@@ -171,32 +187,38 @@ pub(crate) async fn handle(
     }
 }
 
-fn revoke(
+pub(crate) fn revoke(
     planes: &Planes,
     id: &str,
-) -> Result<(bool, bool), crate::agent_grants::AgentGrantStoreError> {
+    requested_at_ms: Option<u64>,
+) -> Result<(RevokeOutcome, bool), crate::agent_grants::AgentGrantStoreError> {
     let store = planes.management.agent_grants();
     let now = store.now_ms();
     #[cfg(takeover_timed_approval_reviewed)]
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
-        if grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now()) {
-            return Ok((true, false));
+        let timed = grants.revoke_timed_takeover(
+            id,
+            planes.lease_clock.suspend_inclusive_now(),
+            requested_at_ms,
+        );
+        if timed != RevokeOutcome::NotFound {
+            return Ok((timed, false));
         }
-        let holder = store
-            .live_rows(None, now)?
-            .into_iter()
-            .find(|row| row.id == id && row.subject == GrantSubject::WholeComputer)
-            .map(|row| row.holder);
-        let result = store.revoke_with_stopping(id, now)?;
-        if let Some(holder) = holder.filter(|_| result.0) {
+        let (outcome, stopping, removed) = store.revoke_with_stopping(id, now, requested_at_ms)?;
+        if let Some(holder) = removed
+            .filter(|row| row.subject == GrantSubject::WholeComputer)
+            .map(|row| row.holder)
+        {
             grants.revoke_timed_takeover_for_agent(holder.agent_id());
         }
-        Ok(result)
+        Ok((outcome, stopping))
     }
     #[cfg(not(takeover_timed_approval_reviewed))]
-    store.revoke_with_stopping(id, now)
+    store
+        .revoke_with_stopping(id, now, requested_at_ms)
+        .map(|(outcome, stopping, _)| (outcome, stopping))
 }
 
 #[cfg(takeover_timed_approval_reviewed)]

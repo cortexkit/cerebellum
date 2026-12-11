@@ -1308,6 +1308,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         crate::permission_scope::WORKER_HOLDER
             .scope(resolved, async {
                 let context = Context {
+                    waited_for_revoke_drain: Default::default(),
                     planes: &fixture.planes,
                     facts: &facts,
                     route: Route {

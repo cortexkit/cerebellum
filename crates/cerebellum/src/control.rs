@@ -687,6 +687,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         metrics.insert("turnEndedLastAtMs".into(), last_at_ms);
         USER_BROWSER_CONNECTION_GAUGES.insert_into(metrics);
         event_publish::gauges().insert_into(metrics);
+        crate::grant_revokes::insert_health(metrics);
         #[cfg(any(target_os = "macos", test))]
         crate::turn_hints::HINT_GAUGES.insert_into(metrics);
         metrics.insert(

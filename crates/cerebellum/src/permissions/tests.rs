@@ -697,12 +697,49 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
         },
     ));
     started.await.unwrap();
-    let revoke = std::thread::spawn(move || store.revoke_with_stopping("grt_02", NOW));
+    let revoke = std::thread::spawn(move || store.revoke_with_stopping("grt_02", NOW, None));
     tokio::time::timeout(HANG_GUARD, writing.notified())
         .await
         .unwrap();
     finish.send(()).unwrap();
     action.await.unwrap();
     resume.send(()).unwrap();
-    assert_eq!(revoke.join().unwrap().unwrap(), (true, false));
+    let (outcome, stopping, removed) = revoke.join().unwrap().unwrap();
+    assert_eq!(outcome, RevokeOutcome::Revoked);
+    assert!(!stopping);
+    assert_eq!(removed.unwrap().id, "grt_02");
+}
+
+#[test]
+fn durable_revoke_checks_current_row_against_request_time() {
+    let original = corpus_rows().remove(0);
+    let id = original.id.clone();
+    let requested = NOW - 10;
+    let (planes, store, _, _) = fixture(vec![original.clone()]);
+
+    // Replace a thirty-minute row in place before the operator's revoke.
+    let mut upgraded = original;
+    upgraded.granted_at_ms = requested;
+    upgraded.expires_at_ms = None;
+    upgraded.card_ref = Some("upgrade-answer".into());
+    assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
+    assert_eq!(
+        revoke(&planes, &id, Some(requested)).unwrap(),
+        (RevokeOutcome::Revoked, false)
+    );
+    assert!(store.live_rows(None, NOW).unwrap().is_empty());
+    assert_eq!(
+        revoke(&planes, &id, Some(requested)).unwrap(),
+        (RevokeOutcome::NotFound, false)
+    );
+
+    let id = store.upsert(upgraded.clone(), NOW).unwrap();
+    upgraded.granted_at_ms = requested + 1;
+    assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
+    assert_eq!(
+        revoke(&planes, &id, Some(requested)).unwrap(),
+        (RevokeOutcome::KeptRegranted, false)
+    );
+    upgraded.id = id;
+    assert_eq!(store.live_rows(None, NOW).unwrap(), vec![upgraded]);
 }

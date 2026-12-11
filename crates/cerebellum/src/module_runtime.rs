@@ -188,6 +188,10 @@ pub(super) async fn run(
         };
         let planes = prepared.planes.clone();
         *ready_slot = Some(prepared);
+        #[cfg(not(test))]
+        let _grant_revokes = real_module.then(|| {
+            crate::grant_revokes::start(config.connection_file_path.clone(), planes.clone())
+        });
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));
         let serve = Box::pin(serve_registered(
             incoming,

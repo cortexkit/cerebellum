@@ -35,8 +35,13 @@ pub(crate) async fn with_context<F: std::future::Future>(
     match context {
         Some(context) => {
             let key = context.call_key.clone();
-            RESUMING
-                .scope(context, call_context::CALL_KEY.scope(key, future))
+            // This is the original held call, resuming after its card was
+            // approved. Only its own answer can bypass the first-drain gate.
+            crate::grant_revokes::IN_CALL_ANSWER
+                .scope(
+                    context.ask_id.clone(),
+                    RESUMING.scope(context, call_context::CALL_KEY.scope(key, future)),
+                )
                 .await
         }
         None => future.await,

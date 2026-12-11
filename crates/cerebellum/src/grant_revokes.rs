@@ -1,0 +1,191 @@
+//! Durable withdrawal of the rows served by `permissions.list`.
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::{permissions, Planes};
+
+#[cfg(not(test))]
+mod transport;
+#[cfg(not(test))]
+pub(crate) use transport::start;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub(crate) const CAPABILITY: &str = "grant-revoke/v1";
+const STARTUP_WAIT: Duration = Duration::from_secs(2);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+const BUS_DEADLINE: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// The answer just received by an in-call consent handler. That call may
+    /// proceed under its answer, but a later call cannot reuse the saved row.
+    pub(crate) static IN_CALL_ANSWER: String;
+    /// Set around the first browser dispatch. It must release its exclusive
+    /// access to the browser session before waiting for a revoke drain.
+    pub(crate) static BROWSER_GRANT_GATED: std::cell::Cell<bool>;
+}
+
+/// Only permissions.list grants given by a person's answer to a consent card
+/// wait for the durable reader to finish its startup drain.
+/// Ability access is withdrawn separately from Settings, not via permissions.revoke.
+pub(crate) struct FirstDrain(watch::Sender<bool>);
+
+impl Default for FirstDrain {
+    fn default() -> Self {
+        Self(watch::channel(true).0)
+    }
+}
+
+impl FirstDrain {
+    pub(crate) fn ready(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) fn begin(&self) {
+        self.0.send_replace(false);
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut state = self.0.subscribe();
+        let _ = tokio::time::timeout(STARTUP_WAIT, state.wait_for(|ready| *ready)).await;
+    }
+
+    fn finish(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+#[derive(Deserialize)]
+struct Revoke {
+    revoke_id: String,
+    module: String,
+    grant_id: String,
+    requested_at_ms: u64,
+}
+
+impl Revoke {
+    fn decode(body: &[u8]) -> Option<Self> {
+        let event: Self = serde_json::from_slice(body).ok()?;
+        (event.module == "cerebellum" && !event.revoke_id.is_empty() && !event.grant_id.is_empty())
+            .then_some(event)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Confirmation {
+    revoke_id: String,
+    grant_id: String,
+    outcome: permissions::RevokeOutcome,
+    applied_at_ms: u64,
+}
+
+type BusResult<T> = Result<T, ()>;
+type BusFuture<'a, T> = Pin<Box<dyn Future<Output = BusResult<T>> + Send + 'a>>;
+
+trait Transport: Send + Sync {
+    fn open(&self) -> BusFuture<'_, Box<dyn Reader>>;
+}
+
+trait Reader: Send {
+    fn empty(&mut self) -> BusFuture<'_, bool>;
+    fn next(&mut self) -> BusFuture<'_, Box<dyn Delivery>>;
+    fn confirm<'a>(&'a mut self, confirmation: &'a Confirmation) -> BusFuture<'a, ()>;
+}
+
+trait Delivery: Send + Sync {
+    /// Only the exact revoke subject can supply a body.
+    fn body(&self) -> Option<&[u8]>;
+    fn ack(&self) -> BusFuture<'_, ()>;
+    fn term(&self) -> BusFuture<'_, ()>;
+}
+
+#[derive(Default)]
+struct Gauges {
+    drained: AtomicU64,
+    confirmed: AtomicU64,
+    failures: AtomicU64,
+    invalid: AtomicU64,
+}
+
+static GAUGES: Gauges = Gauges {
+    drained: AtomicU64::new(0),
+    confirmed: AtomicU64::new(0),
+    failures: AtomicU64::new(0),
+    invalid: AtomicU64::new(0),
+};
+
+pub(crate) fn insert_health(metrics: &mut serde_json::Map<String, serde_json::Value>) {
+    for (name, count) in [
+        ("grantRevokesFirstDrainCompleted", &GAUGES.drained),
+        ("grantRevokesConfirmed", &GAUGES.confirmed),
+        ("grantRevokesFailed", &GAUGES.failures),
+        ("grantRevokesInvalid", &GAUGES.invalid),
+    ] {
+        metrics.insert(name.into(), count.load(Relaxed).into());
+    }
+}
+
+async fn bounded<T>(future: impl Future<Output = BusResult<T>>) -> BusResult<T> {
+    tokio::time::timeout(BUS_DEADLINE, future)
+        .await
+        .map_err(|_| ())?
+}
+
+async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
+    let mut backoff = INITIAL_BACKOFF;
+    let mut reader = None;
+    loop {
+        let step = async {
+            if reader.is_none() {
+                reader = Some(bounded(transport.open()).await?);
+            }
+            read_one(reader.as_mut().expect("opened").as_mut(), &planes, gauges).await
+        };
+        if step.await.is_ok() {
+            backoff = INITIAL_BACKOFF;
+        } else {
+            gauges.failures.fetch_add(1, Relaxed);
+            reader = None;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+}
+
+async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> BusResult<()> {
+    let store = planes.management.agent_grants();
+    // An empty server count is stronger than a local read timeout: a revoke
+    // awaiting redelivery is still outstanding even when none arrives now.
+    if !store.revoke_drain.ready() && bounded(reader.empty()).await? {
+        store.revoke_drain.finish();
+        gauges.drained.fetch_add(1, Relaxed);
+    }
+    let delivery = reader.next().await?;
+    let Some(event) = delivery.body().and_then(Revoke::decode) else {
+        gauges.invalid.fetch_add(1, Relaxed);
+        // A malformed record cannot be applied or confirmed. Stop its retries
+        // explicitly so one bad record cannot keep the initial drain closed.
+        return bounded(delivery.term()).await;
+    };
+    let (outcome, _) = permissions::revoke(planes, &event.grant_id, Some(event.requested_at_ms))
+        .map_err(|_| ())?;
+    bounded(reader.confirm(&Confirmation {
+        revoke_id: event.revoke_id,
+        grant_id: event.grant_id,
+        outcome,
+        applied_at_ms: store.now_ms(),
+    }))
+    .await?;
+    bounded(delivery.ack()).await?;
+    gauges.confirmed.fetch_add(1, Relaxed);
+    Ok(())
+}

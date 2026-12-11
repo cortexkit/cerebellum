@@ -242,6 +242,7 @@ pub struct AgentGrants {
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
+    pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
 }
 
 impl AgentGrants {
@@ -268,6 +269,7 @@ impl AgentGrants {
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
+            revoke_drain: Default::default(),
         }
     }
 
@@ -397,30 +399,42 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.mutate(now_ms, |state| {
-            let mut removed = Vec::new();
-            // Write the exception first. A crash between the two files may
-            // leave a grant to revoke again, but can't recreate a deleted grant.
-            let mut retained = Vec::new();
-            for row in std::mem::take(&mut state.grants) {
-                if row.is_live(now_ms, self.machine_uuid.as_deref()) && matches(&row) {
-                    if let GrantSubject::App(app) = &row.subject {
-                        if row.setting_issued() {
-                            lock(&self.app_approval_exceptions).withdraw(
-                                row.holder.agent_id(),
-                                app,
-                                now_ms,
-                            )?;
-                        }
+        self.revoke_matching_inner(now_ms, true, matches)
+    }
+
+    fn revoke_matching_inner(
+        &self,
+        now_ms: u64,
+        save_if_absent: bool,
+        mut matches: impl FnMut(&AgentGrant) -> bool,
+    ) -> Result<Vec<String>, AgentGrantStoreError> {
+        let mut current = lock(&self.state);
+        let mut next = current.as_ref().map_err(Clone::clone)?.clone();
+        let mut removed = Vec::new();
+        // Write the exception first. A crash between the two files may
+        // leave a grant to revoke again, but can't recreate a deleted grant.
+        let mut retained = Vec::new();
+        for row in std::mem::take(&mut next.grants) {
+            if row.is_live(now_ms, self.machine_uuid.as_deref()) && matches(&row) {
+                if let GrantSubject::App(app) = &row.subject {
+                    if row.setting_issued() {
+                        lock(&self.app_approval_exceptions).withdraw(
+                            row.holder.agent_id(),
+                            app,
+                            now_ms,
+                        )?;
                     }
-                    removed.push(row.id);
-                } else {
-                    retained.push(row);
                 }
+                removed.push(row.id);
+            } else {
+                retained.push(row);
             }
-            state.grants = retained;
-            Ok(removed)
-        })
+        }
+        if save_if_absent || !removed.is_empty() {
+            next.grants = retained;
+            self.publish(&mut current, next, now_ms)?;
+        }
+        Ok(removed)
     }
 
     fn mutate<T>(

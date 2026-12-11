@@ -65,6 +65,44 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
 }
 
 #[tokio::test]
+async fn durable_revoke_checks_timed_takeover_wall_time() {
+    let (planes, _, _, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    approve(
+        &service,
+        grants,
+        &consent,
+        &target,
+        planes.lease_clock.as_ref(),
+    )
+    .await;
+    let listed = timed_takeover_rows(&planes, None);
+    let id = listed[0]["id"].as_str().unwrap();
+    assert_eq!(listed[0]["granted_at_ms"], NOW);
+    assert_eq!(
+        revoke(&planes, id, Some(NOW - 1)).unwrap().0,
+        RevokeOutcome::KeptRegranted
+    );
+    assert_eq!(timed_takeover_rows(&planes, None), listed);
+    assert_eq!(
+        revoke(&planes, id, Some(NOW)).unwrap().0,
+        RevokeOutcome::Revoked
+    );
+    assert!(timed_takeover_rows(&planes, None).is_empty());
+    assert_eq!(
+        revoke(&planes, id, Some(NOW)).unwrap().0,
+        RevokeOutcome::NotFound
+    );
+}
+
+#[tokio::test]
 async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
     let (planes, _, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();

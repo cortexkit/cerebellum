@@ -2047,6 +2047,7 @@ struct Context<'a> {
     connection: u64,
     action: &'a str,
     key: Option<crate::browser::keys::Key>,
+    waited_for_revoke_drain: std::sync::atomic::AtomicBool,
 }
 
 impl Context<'_> {
@@ -2115,17 +2116,29 @@ impl Context<'_> {
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
             let holder = crate::permission_scope::authorizing_holder(self.facts);
-            if let Some(used) = holder.as_ref().and_then(|holder| {
-                store.authorize(
-                    holder,
-                    crate::agent_grants::GrantDemand::Browser {
-                        target: crate::agent_grants::BrowserTarget::UserBrowser,
-                        origin: origin.into(),
-                        severity,
-                        hazards: grant.hazards.clone(),
-                    },
-                )
-            }) {
+            let demand = crate::agent_grants::GrantDemand::Browser {
+                target: crate::agent_grants::BrowserTarget::UserBrowser,
+                origin: origin.into(),
+                severity,
+                hazards: grant.hazards.clone(),
+            };
+            let mut used = holder
+                .as_ref()
+                .and_then(|holder| store.authorize(holder, demand.clone()));
+            if used.is_none()
+                && holder
+                    .as_ref()
+                    .is_some_and(|holder| store.covered_while_draining(holder, &demand))
+                && !self
+                    .waited_for_revoke_drain
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                store.revoke_drain.wait().await;
+                used = holder
+                    .as_ref()
+                    .and_then(|holder| store.authorize(holder, demand));
+            }
+            if let Some(used) = used {
                 crate::grant_enforcement::track(&used);
                 grant.authorizing_row = Some(used);
                 return Ok(grant);
@@ -2536,6 +2549,7 @@ async fn serve_inner(
     };
     target.synchronize(connection);
     let context = Context {
+        waited_for_revoke_drain: Default::default(),
         planes,
         facts,
         route,

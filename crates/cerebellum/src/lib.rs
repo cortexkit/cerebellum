@@ -123,6 +123,7 @@ mod egress;
 mod event_publish;
 pub mod flat_tools;
 mod grant_enforcement;
+mod grant_revokes;
 mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;
