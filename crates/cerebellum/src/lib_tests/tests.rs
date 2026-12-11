@@ -1616,6 +1616,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
     let planes = Planes {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
+        catalog: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3615,6 +3616,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
     let planes = Planes {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
+        catalog: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3720,6 +3722,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
     let planes = Planes {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
+        catalog: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -4042,6 +4045,18 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         provides
             .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
         assert_eq!(before - provides.len(), 2);
+        // The catalog consumer was introduced after the historical HELLO pins.
+        let index = provides
+            .iter()
+            .position(|capability| capability == "ck-catalog-consumer-ability/v1")
+            .unwrap();
+        provides.remove(index);
+        let roles = manifest["provides"].as_array_mut().unwrap();
+        let index = roles
+            .iter()
+            .position(|role| role["service_id"] == "catalog-consumer")
+            .unwrap();
+        roles.remove(index);
         let mut removed = 0;
         let mut removed_tools = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {

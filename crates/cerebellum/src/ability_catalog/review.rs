@@ -6,34 +6,20 @@ use crate::ability_grants::turn_on::AbilityVersion;
 
 use super::wording::card_block;
 
-pub(crate) enum CheckedPackage<'a> {
-    Ability {
-        package: &'a Package,
-        root: bool,
-        dependency_of: &'a [String],
-    },
-    Other,
+#[derive(Default)]
+pub(super) struct Review {
+    facts: Vec<Value>,
+    roots: Vec<String>,
+    dependencies: Vec<String>,
 }
 
-/// Build a successful check reply from verified packages in request order.
-/// A request without an ability cannot supply an install review section.
-pub(crate) fn accepted_reply(packages: &[CheckedPackage<'_>]) -> Option<Value> {
-    let mut facts = Vec::new();
-    let mut roots = Vec::new();
-    let mut dependencies = Vec::new();
-    for entry in packages {
-        let CheckedPackage::Ability {
-            package,
-            root,
-            dependency_of,
-        } = entry
-        else {
-            continue;
-        };
+impl Review {
+    /// Keep only review metadata so each package's module can be dropped before the next read.
+    pub(super) fn add(&mut self, package: &Package, root: bool, dependency_of: &[String]) {
         let ability = AbilityVersion::from_package(package);
         let manifest = package.manifest();
         let version = manifest["version"].as_str().expect("validated version");
-        facts.push(json!({
+        self.facts.push(json!({
             "name": ability.ability,
             "version": version,
             "reach_digest": ability.reach_digest,
@@ -46,28 +32,31 @@ pub(crate) fn accepted_reply(packages: &[CheckedPackage<'_>]) -> Option<Value> {
             manifest["title"].as_str(),
             ability.acts,
             &ability.reach,
-            (!*root).then_some(*dependency_of),
+            (!root && !dependency_of.is_empty()).then_some(dependency_of),
         );
-        if *root {
-            roots.push(block);
+        if root {
+            self.roots.push(block);
         } else {
-            dependencies.push(block);
+            self.dependencies.push(block);
         }
     }
-    if facts.is_empty() {
-        return None;
-    }
 
-    // Keep the digest in request order even though the displayed blocks group roots first.
-    let abilities = facts.len();
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(canonical_json_bytes(&Value::Array(facts)))
-    );
-    roots.extend(dependencies);
-    Some(json!({
-        "ok": true,
-        "card_section": roots.join("\n\n"),
-        "card_facts": {"abilities": abilities, "digest": digest},
-    }))
+    pub(super) fn finish(mut self) -> Option<Value> {
+        if self.facts.is_empty() {
+            return None;
+        }
+
+        // Keep the digest in request order even though the displayed blocks group roots first.
+        let abilities = self.facts.len();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(canonical_json_bytes(&Value::Array(self.facts)))
+        );
+        self.roots.extend(self.dependencies);
+        Some(json!({
+            "ok": true,
+            "card_section": self.roots.join("\n\n"),
+            "card_facts": {"abilities": abilities, "digest": digest},
+        }))
+    }
 }

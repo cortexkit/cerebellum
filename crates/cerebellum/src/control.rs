@@ -212,6 +212,20 @@ pub(super) async fn handle_control_request(
             call_mode,
         } => {
             let surface = RouteSurface::from_target(&target);
+            let catalog_consumer = surface == RouteSurface::CatalogConsumer;
+            if catalog_consumer && !ability_catalog::caller_admitted(principal.as_ref()) {
+                let error = ability_catalog::caller_forbidden();
+                return send_route_error(
+                    writer,
+                    frame.header.ver,
+                    0,
+                    0,
+                    frame.header.corr,
+                    &error.code,
+                    &error.message,
+                )
+                .await;
+            }
             let runner_head = if surface == RouteSurface::Tools
                 && principal
                     .as_ref()
@@ -295,6 +309,7 @@ pub(super) async fn handle_control_request(
                 && !permissions::bind_admitted(&principal, &target)
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)
+                && !catalog_consumer
                 && !management_dispatch::ability_access::bind_admitted(&principal, &target)
                 && !view_reader
             {

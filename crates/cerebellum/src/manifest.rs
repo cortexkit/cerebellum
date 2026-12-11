@@ -478,6 +478,12 @@ fn build_with_browser_config_and_provenance(
                     .map(|op| op.method().into())
                     .collect(),
             },
+            ProviderRole::InternalService {
+                service_id: crate::ability_catalog::SERVICE.into(),
+                transport: subc_protocol::manifest::InternalTransport::Bulk,
+                agent_facing: false,
+                operations: crate::ability_catalog::OPERATIONS.map(str::to_owned).into(),
+            },
         ])
         // No capability is denied to this module as a caller.
         //
@@ -500,6 +506,7 @@ fn build_with_browser_config_and_provenance(
                 crate::permissions::CAPABILITY.to_string(),
                 crate::private_content::CAPABILITY.to_string(),
                 cortexkit_role_agent_data::PROVIDES.to_string(),
+                crate::ability_catalog::CAPABILITY.to_string(),
                 SCOPE_ADMISSION_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
@@ -1045,6 +1052,37 @@ mod tests {
                 "browser.close"
             ]
         );
+    }
+
+    #[test]
+    fn hello_manifest_always_declares_ability_catalog_consumer() {
+        for configured in [false, true] {
+            let manifest =
+                serde_json::to_value(build_with_browser_config("cerebellum", configured)).unwrap();
+            let capabilities = manifest["capabilities"]["provides"].as_array().unwrap();
+            assert_eq!(
+                capabilities
+                    .iter()
+                    .filter(|tag| *tag == "ck-catalog-consumer-ability/v1")
+                    .count(),
+                1
+            );
+            let roles = manifest["provides"].as_array().unwrap();
+            let catalog: Vec<_> = roles
+                .iter()
+                .filter(|role| role["service_id"] == "catalog-consumer")
+                .collect();
+            assert_eq!(
+                catalog,
+                [&serde_json::json!({
+                    "role": "internal_service",
+                    "service_id": "catalog-consumer",
+                    "transport": "bulk",
+                    "agent_facing": false,
+                    "operations": ["catalog_consumer.check", "catalog_consumer.prefetch"],
+                })]
+            );
+        }
     }
 
     /// The management surface advertises only what the dispatcher will serve.

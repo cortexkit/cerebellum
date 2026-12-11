@@ -2239,6 +2239,9 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
+    planes.catalog = Some(Arc::new(
+        ability_catalog::route::DaemonCatalog::from_config(config),
+    ));
     // Captures deposit into the vault over a connection of their own, opened
     // with the same connection file as this one. Set before `prepare`, so a
     // test can put its own vault in its place.
@@ -3196,6 +3199,7 @@ impl Drop for RequestCancellationGuard {
 /// every signature in the chain.
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
+    catalog: Option<Arc<dyn ability_catalog::route::CatalogOpener>>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
@@ -3773,6 +3777,9 @@ async fn handle_route_request(
         )
         .await;
     };
+    if ability_catalog::handles(&frame, &facts) {
+        return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
+    }
     if facts.surface == RouteSurface::Management
         && management_dispatch::refuses_image_resolve(&frame, &facts)
     {
@@ -4076,6 +4083,9 @@ async fn dispatch_bound_route(
     match facts.surface {
         RouteSurface::AgentData => {
             Box::pin(agent_data::handle(&frame, writer, facts, planes)).await
+        }
+        RouteSurface::CatalogConsumer => {
+            Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
         }
         // Boxed for the same stack-frame reason as the route worker's handler.
         RouteSurface::Tools => Box::pin(handle_keyed_tool_request(frame, writer, planes)).await,

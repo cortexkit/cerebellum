@@ -1,11 +1,121 @@
-//! Catalog install reviews and installed-ability wording.
+//! Admit only daemon-stamped Entorhinal callers on the catalog-consumer service.
 
+mod check;
+pub(crate) mod route;
+mod verify;
 pub(crate) mod wording;
 
-#[cfg(test)]
 pub(crate) mod reader;
-#[cfg(test)]
-pub(crate) mod review;
+mod review;
 
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
 mod tests;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Principal, Priority};
+use tokio::{sync::mpsc, time::Instant};
+
+use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, Planes, RouteSurface};
+
+pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-ability/v1";
+pub(crate) const SERVICE: &str = "catalog-consumer";
+const CHECK: &str = "catalog_consumer.check";
+const PREFETCH: &str = "catalog_consumer.prefetch";
+pub(crate) const OPERATIONS: [&str; 2] = [CHECK, PREFETCH];
+
+pub(crate) fn caller_admitted(principal: Option<&Principal>) -> bool {
+    matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "entorhinal")
+}
+
+pub(crate) fn caller_forbidden() -> ErrorBody {
+    ErrorBody::new(
+        "caller_forbidden",
+        "catalog consumer calls require reserved:entorhinal on the catalog-consumer service",
+    )
+}
+
+/// Route catalog operations here even on a different surface, so they are refused rather than dispatched there.
+pub(crate) fn handles(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
+    if facts.surface == RouteSurface::CatalogConsumer {
+        return true;
+    }
+    #[derive(Deserialize)]
+    struct Operation {
+        method: Option<Value>,
+        name: Option<Value>,
+    }
+    serde_json::from_slice::<Operation>(&frame.body).is_ok_and(|op| {
+        [op.method, op.name]
+            .iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|method| OPERATIONS.contains(&method))
+    })
+}
+
+pub(crate) async fn handle(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+) -> Result<(), ModuleError> {
+    let end = Instant::now() + reader::CHECK_READ_BUDGET;
+    let deadline = CALL_DEADLINE
+        .try_with(|inbound| end.min(*inbound))
+        .unwrap_or(end);
+    let outcome = if facts.surface != RouteSurface::CatalogConsumer
+        || !caller_admitted(facts.principal.as_ref())
+    {
+        Err(caller_forbidden())
+    } else {
+        dispatch(&frame.body, planes.catalog.as_deref(), deadline).await
+    };
+    let (ty, body) = match outcome {
+        Ok(reply) => (FrameType::Response, json!({"result": reply})),
+        Err(error) => (
+            FrameType::Error,
+            serde_json::to_value(error).map_err(ModuleError::Json)?,
+        ),
+    };
+    let header = &frame.header;
+    let reply = Frame::build_with_version(
+        header.ver,
+        ty,
+        Flags::new(false, Priority::Background, false),
+        header.channel,
+        header.epoch,
+        header.corr,
+        serde_json::to_vec(&body).map_err(ModuleError::Json)?,
+    )
+    .map_err(|error| ModuleError::Message(error.to_string()))?;
+    crate::send(writer, reply).await
+}
+
+async fn dispatch(
+    body: &[u8],
+    opener: Option<&dyn route::CatalogOpener>,
+    deadline: Instant,
+) -> Result<Value, ErrorBody> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        method: String,
+        params: Value,
+    }
+    let envelope: Envelope = serde_json::from_slice(body)
+        .map_err(|_| ErrorBody::new("invalid_request", "invalid catalog consumer envelope"))?;
+    match envelope.method.as_str() {
+        CHECK => check::check(envelope.params, opener, deadline).await,
+        // Never announce readiness until the verified copy store can persist it.
+        PREFETCH => Err(ErrorBody::new(
+            "unavailable",
+            "catalog prefetch storage is unavailable",
+        )),
+        _ => Err(ErrorBody::new(
+            "method_not_found",
+            "unknown catalog consumer operation",
+        )),
+    }
+}

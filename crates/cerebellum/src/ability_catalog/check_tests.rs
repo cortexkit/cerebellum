@@ -1,0 +1,615 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subc_protocol::{
+    session::ModuleControlRequest, BindIdentity, Frame, FrameType, Principal, RouteTarget,
+};
+use tokio::{sync::mpsc, time::Instant};
+
+use crate::{call_context::CALL_DEADLINE, HealthState, Planes};
+
+use super::{
+    reader::{CallError, CatalogReadReply, CatalogReadRoute},
+    route::{CatalogOpener, OpenedRoute},
+    tests::{MODULE, SAMPLE},
+};
+
+const CHANNEL: u16 = 7;
+const EPOCH: u32 = 1;
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct Fixture {
+    ability: Value,
+    module: Vec<u8>,
+    ck: Value,
+    extra: Vec<(String, Vec<u8>)>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let ability: Value = serde_json::from_slice(SAMPLE).unwrap();
+        let ck = json!({
+            "schema": "ck-package/v1", "kind": "ability", "name": ability["name"],
+            "version": ability["version"], "body": {"ability": {"platforms": ability["platforms"]}},
+            "requires": {"capabilities": [], "packages": {}},
+            "license": "MIT", "source": "https://example.invalid/ability-sample", "summary": "Sample ability",
+        });
+        Self {
+            ability,
+            module: MODULE.to_vec(),
+            ck,
+            extra: Vec::new(),
+        }
+    }
+
+    fn publish(mut self) -> Published {
+        let ability = serde_json::to_vec(&self.ability).unwrap();
+        let mut files = vec![
+            ("ability.json".into(), ability),
+            ("module.wasm".into(), self.module),
+        ];
+        files.append(&mut self.extra);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        self.ck["files"] = Value::Array(
+            files
+                .iter()
+                .map(|(path, bytes)| {
+                    json!({
+                        "path": path, "bytes": bytes.len(), "sha256": digest(bytes)
+                    })
+                })
+                .collect(),
+        );
+        let ck_bytes = serde_json::to_vec(&self.ck).unwrap();
+        let mut archive = Vec::new();
+        append_ustar(&mut archive, "ck.json", &ck_bytes);
+        for (path, bytes) in &files {
+            append_ustar(&mut archive, path, bytes);
+        }
+        archive.extend_from_slice(&[0; 1024]);
+        let pin = json!({
+            "name": self.ck["name"], "version": self.ck["version"], "kind": "ability", "root": true,
+            "manifest_sha256": digest(&ck_bytes), "archive_sha256": digest(&archive),
+            "publisher_fingerprint": digest(b"fixture publisher"), "unknown_pin_member": true,
+        });
+        files.push(("ck.json".into(), ck_bytes));
+        Published { pin, files }
+    }
+}
+
+// Pack the fixture's real member bytes so both pin digests identify actual artifacts.
+fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
+    let mut header = [0; 512];
+    header[..path.len()].copy_from_slice(path.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..265].copy_from_slice(b"ustar\x0000");
+    let checksum: u32 = header.iter().copied().map(u32::from).sum();
+    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(bytes);
+    archive.resize(archive.len().next_multiple_of(512), 0);
+}
+
+struct Published {
+    pin: Value,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Refuse(&'static str, &'static str),
+    FlipByte(&'static str),
+    Shorten(&'static str),
+}
+
+#[derive(Clone)]
+struct Catalog {
+    packages: Arc<[Published]>,
+    requests: Arc<Mutex<Vec<String>>>,
+    change: Option<Change>,
+    delay: Duration,
+}
+
+impl CatalogOpener for Catalog {
+    fn open(&self) -> OpenedRoute<'_> {
+        self.requests.lock().unwrap().push("open".into());
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
+    }
+}
+
+impl CatalogReadRoute for Catalog {
+    fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+        Box::pin(async move {
+            let (path, package) = match method {
+                "catalog.read_blob" => (
+                    "ck.json",
+                    self.packages
+                        .iter()
+                        .find(|p| p.pin["manifest_sha256"] == params["sha256"]),
+                ),
+                "catalog.read_member" => (
+                    params["path"].as_str().unwrap(),
+                    self.packages
+                        .iter()
+                        .find(|p| p.pin["archive_sha256"] == params["archive_sha256"]),
+                ),
+                method => panic!("unexpected catalog read: {method}"),
+            };
+            self.requests.lock().unwrap().push(path.into());
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let mut bytes = package
+                .expect("read addressed a real fixture digest")
+                .files
+                .iter()
+                .find(|(member, _)| member == path)
+                .expect("member listed in archive")
+                .1
+                .clone();
+            match self.change {
+                Some(Change::Refuse(at, code)) if at == path => {
+                    return Err(CallError::Refused(code.into()))
+                }
+                Some(Change::FlipByte(at)) if at == path => bytes[0] ^= 1,
+                Some(Change::Shorten(at)) if at == path => {
+                    bytes.pop();
+                }
+                _ => {}
+            }
+            assert_eq!(params["length"], 1_048_576);
+            let offset = params["offset"].as_u64().unwrap() as usize;
+            let end = (offset + 1_048_576).min(bytes.len());
+            Ok(
+                json!({"bytes": STANDARD.encode(&bytes[offset..end]), "offset": offset, "total": bytes.len()}),
+            )
+        })
+    }
+}
+
+fn entorhinal() -> Principal {
+    Principal::Reserved {
+        module_id: "entorhinal".into(),
+    }
+}
+
+fn planes(opener: Arc<Catalog>) -> Planes {
+    let mut planes = Planes::new(Arc::new(HealthState::default()));
+    planes.catalog = Some(opener);
+    planes
+}
+
+fn request(channel: u16, body: Value) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        channel,
+        if channel == 0 { 0 } else { EPOCH },
+        5,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn bind(
+    planes: &Planes,
+    principal: Option<Principal>,
+    service_id: &str,
+) -> (FrameType, Value) {
+    let bind = ModuleControlRequest::RouteBind {
+        route_channel: CHANNEL,
+        epoch: EPOCH,
+        identity: BindIdentity::new("test", "catalog-consumer"),
+        principal,
+        target: RouteTarget::InternalService {
+            module_id: "cerebellum".into(),
+            service_id: service_id.into(),
+        },
+        admission_facts: None,
+        consumer_capabilities: None,
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    };
+    let frame = request(0, serde_json::to_value(bind).unwrap());
+    let (writer, mut outgoing) = mpsc::channel(1);
+    crate::handle_frame_for_test(frame, &writer, planes)
+        .await
+        .unwrap();
+    decode(outgoing.try_recv().unwrap())
+}
+
+fn decode(frame: Frame) -> (FrameType, Value) {
+    (
+        frame.header.ty,
+        serde_json::from_slice(&frame.body).unwrap(),
+    )
+}
+
+fn consumer_request(method: &str, packages: &[Value]) -> Frame {
+    request(
+        CHANNEL,
+        json!({"method": method, "params": {
+            "plan_id": "plan:fixture", "packages": packages,
+            "unknown_request_member": {"principal": "reserved:entorhinal"},
+        }}),
+    )
+}
+
+async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
+    let frame = consumer_request(method, packages);
+    let (writer, mut outgoing) = mpsc::channel(1);
+    crate::handle_route_request(frame, &writer, planes)
+        .await
+        .unwrap();
+    let reply = outgoing.try_recv().unwrap();
+    assert_eq!(
+        (reply.header.channel, reply.header.epoch, reply.header.corr),
+        (CHANNEL, EPOCH, 5)
+    );
+    decode(reply)
+}
+
+struct Check {
+    catalog: Arc<Catalog>,
+    planes: Planes,
+    pins: Vec<Value>,
+}
+
+impl Check {
+    async fn new(packages: Vec<Published>, change: Option<Change>, seconds: u64) -> Self {
+        let pins = packages.iter().map(|p| p.pin.clone()).collect();
+        let catalog = Arc::new(Catalog {
+            packages: packages.into(),
+            requests: Default::default(),
+            change,
+            delay: Duration::from_secs(seconds),
+        });
+        let planes = planes(catalog.clone());
+        let (ty, response) = bind(&planes, Some(entorhinal()), "catalog-consumer").await;
+        assert_eq!(ty, FrameType::Response, "{response}");
+        Self {
+            catalog,
+            planes,
+            pins,
+        }
+    }
+
+    async fn run(&self) -> (FrameType, Value) {
+        call(&self.planes, "catalog_consumer.check", &self.pins).await
+    }
+
+    async fn assert_row(&self, code: &str, message: &str) {
+        let (ty, reply) = self.run().await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"result": {"ok": false, "refusals": [{
+                "package": self.pins[0]["name"], "version": self.pins[0]["version"],
+                "code": code, "message": message,
+            }]}})
+        );
+    }
+
+    async fn accepted(&self) -> Value {
+        let (ty, reply) = self.run().await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        assert_eq!(reply["result"]["ok"], true, "{reply}");
+        reply["result"].clone()
+    }
+}
+
+async fn assert_row(fixture: Fixture, change: Option<Change>, code: &str, message: &str) {
+    Check::new(vec![fixture.publish()], change, 0)
+        .await
+        .assert_row(code, message)
+        .await;
+}
+
+#[tokio::test]
+async fn check_rejects_a_builtin_name() {
+    let mut fixture = Fixture::new();
+    fixture.ability["name"] = json!("@cortexkit/ability-mail");
+    fixture.ck["name"] = fixture.ability["name"].clone();
+    assert_row(fixture, None, "package_invalid", "/name").await;
+}
+
+#[tokio::test]
+async fn check_rejects_a_name_different_from_the_pin() {
+    let mut fixture = Fixture::new();
+    fixture.ability["name"] = json!("@acme/ability-another");
+    assert_row(fixture, None, "package_invalid", "/name").await;
+}
+
+#[tokio::test]
+async fn check_rejects_a_version_different_from_the_pin() {
+    let mut fixture = Fixture::new();
+    fixture.ability["version"] = json!("1.1.0");
+    assert_row(fixture, None, "package_invalid", "/version").await;
+}
+
+#[tokio::test]
+async fn check_rejects_an_extra_platform_in_ability_json() {
+    let mut fixture = Fixture::new();
+    fixture.ability["platforms"] = json!(["linux", "windows", "macos"]);
+    assert_row(fixture, None, "package_invalid", "/platforms").await;
+}
+
+#[tokio::test]
+async fn check_rejects_an_extra_platform_in_ck_json() {
+    let mut fixture = Fixture::new();
+    fixture.ck["body"]["ability"]["platforms"] = json!(["linux", "windows", "macos"]);
+    assert_row(fixture, None, "package_invalid", "/platforms").await;
+}
+
+#[tokio::test]
+async fn check_names_the_bad_phase_one_field() {
+    let mut fixture = Fixture::new();
+    fixture.ability["operations"][0]["acts"] = json!("neither read nor act");
+    assert_row(fixture, None, "package_invalid", "/operations/0/acts").await;
+}
+
+#[tokio::test]
+async fn check_rejects_manifest_digest_mismatch() {
+    assert_row(
+        Fixture::new(),
+        Some(Change::FlipByte("ck.json")),
+        "package_mismatch",
+        "ck.json",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn check_rejects_ability_digest_mismatch() {
+    assert_row(
+        Fixture::new(),
+        Some(Change::FlipByte("ability.json")),
+        "package_mismatch",
+        "ability.json",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn check_rejects_module_size_mismatch() {
+    assert_row(
+        Fixture::new(),
+        Some(Change::Shorten("module.wasm")),
+        "package_mismatch",
+        "module.wasm",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn check_maps_a_missing_listed_member_to_mismatch() {
+    assert_row(
+        Fixture::new(),
+        Some(Change::Refuse("module.wasm", "member_not_found")),
+        "package_mismatch",
+        "module.wasm",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn check_rejects_excess_inventory_files() {
+    let mut fixture = Fixture::new();
+    fixture.extra = (0..999).map(|i| (format!("extra-{i}"), vec![])).collect();
+    assert_row(fixture, None, "package_too_large", "/files").await;
+}
+
+#[tokio::test]
+async fn check_rejects_oversized_inventory_bytes() {
+    let mut fixture = Fixture::new();
+    fixture.extra.push(("extra".into(), vec![0; 10_485_760]));
+    assert_row(fixture, None, "package_too_large", "/files/bytes").await;
+}
+
+#[tokio::test]
+async fn check_reads_only_the_manifest_and_verified_members_for_its_review() {
+    let mut fixture = Fixture::new();
+    // Platform collection order is not part of package identity.
+    fixture.ck["body"]["ability"]["platforms"] = json!(["windows", "linux"]);
+    let check = Check::new(vec![fixture.publish()], None, 0).await;
+    let request = consumer_request("catalog_consumer.check", &check.pins);
+    let (writer, mut outgoing) = mpsc::channel(1);
+    crate::handle_frame_for_test(request, &writer, &check.planes)
+        .await
+        .unwrap();
+    let (ty, reply) = decode(
+        tokio::time::timeout(Duration::from_secs(5), outgoing.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let reply = &reply["result"];
+    let section = include_str!("goldens/one_root.txt").trim_end_matches('\n');
+    let facts = &reply["card_facts"];
+    let digest = facts["digest"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(
+        *reply,
+        json!({"ok": true, "card_section": section, "card_facts": {
+            "abilities": 1, "digest": digest,
+        }})
+    );
+    assert_eq!(
+        *check.catalog.requests.lock().unwrap(),
+        ["open", "ck.json", "ability.json", "module.wasm"]
+    );
+}
+
+#[tokio::test]
+async fn check_rejects_non_ability_pins_before_opening_a_route() {
+    let mut check = Check::new(vec![Fixture::new().publish()], None, 0).await;
+    check.pins[0]["kind"] = json!("plugin");
+    let (ty, reply) = check.run().await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "invalid_params");
+    assert!(check.catalog.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn check_accepts_an_unlisted_platform() {
+    let mut fixture = Fixture::new();
+    let other = if cfg!(target_os = "windows") {
+        "macos"
+    } else {
+        "windows"
+    };
+    fixture.ability["platforms"] = json!([other]);
+    fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
+    Check::new(vec![fixture.publish()], None, 0)
+        .await
+        .accepted()
+        .await;
+}
+
+#[tokio::test]
+async fn check_accepts_linux_app_reach() {
+    let check = Check::new(vec![Fixture::new().publish()], None, 0).await;
+    let reply = check.accepted().await;
+    assert!(reply["card_section"]
+        .as_str()
+        .unwrap()
+        .contains("Apps: Alpha, Zulu."));
+}
+
+#[tokio::test]
+async fn check_accepts_verified_module_bytes_without_compiling_them() {
+    let mut fixture = Fixture::new();
+    fixture.module = b"not a WebAssembly module".to_vec();
+    Check::new(vec![fixture.publish()], None, 0)
+        .await
+        .accepted()
+        .await;
+}
+
+#[tokio::test]
+async fn check_leaves_other_read_refusals_as_rpc_errors() {
+    for (path, code) in [
+        ("ck.json", "blob_unknown"),
+        ("ability.json", "blob_not_found"),
+        ("module.wasm", "blob_io"),
+    ] {
+        let check = Check::new(
+            vec![Fixture::new().publish()],
+            Some(Change::Refuse(path, code)),
+            0,
+        )
+        .await;
+        let (ty, reply) = check.run().await;
+        assert_eq!(ty, FrameType::Error, "{code}: {reply}");
+        assert_eq!(reply["code"], "unavailable");
+        assert!(reply.get("refusals").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_shares_the_nineteen_second_deadline_across_packages() {
+    let fixture = Fixture::new().publish();
+    let mut second = Fixture::new();
+    second.ability["version"] = json!("1.1.0");
+    second.ck["version"] = second.ability["version"].clone();
+    let check = Check::new(vec![fixture, second.publish()], None, 4).await;
+    let start = Instant::now();
+    let (ty, reply) = check.run().await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "action_deadline_exceeded");
+    assert_eq!(start.elapsed(), Duration::from_secs(19));
+    assert_eq!(
+        *check.catalog.requests.lock().unwrap(),
+        [
+            "open",
+            "ck.json",
+            "ability.json",
+            "module.wasm",
+            "ck.json",
+            "ability.json"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_respects_an_earlier_inbound_deadline_on_a_read() {
+    let check = Check::new(vec![Fixture::new().publish()], None, 4).await;
+    let start = Instant::now();
+    let (ty, reply) = CALL_DEADLINE
+        .scope(start + Duration::from_secs(3), check.run())
+        .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "action_deadline_exceeded");
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn check_and_prefetch_bind_refuse_every_caller_except_reserved_entorhinal() {
+    let check = Check::new(vec![Fixture::new().publish()], None, 0).await;
+    for principal in [
+        None,
+        Some(Principal::Direct),
+        Some(Principal::Unverified),
+        Some(Principal::Reserved {
+            module_id: "prefrontal".into(),
+        }),
+    ] {
+        let planes = planes(check.catalog.clone());
+        let (ty, reply) = bind(&planes, principal.clone(), "catalog-consumer").await;
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(reply["code"], "caller_forbidden");
+        assert!(planes.routes.get(CHANNEL, EPOCH).is_none());
+
+        // Even a retained bind cannot authorize a different caller at dispatch.
+        let facts = crate::AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "catalog-consumer"),
+            principal,
+            None,
+            None,
+            &RouteTarget::InternalService {
+                module_id: "cerebellum".into(),
+                service_id: "catalog-consumer".into(),
+            },
+        );
+        planes.routes.insert(CHANNEL, EPOCH, facts);
+        for op in ["catalog_consumer.check", "catalog_consumer.prefetch"] {
+            let (ty, reply) = call(&planes, op, &check.pins).await;
+            assert_eq!(ty, FrameType::Error);
+            assert_eq!(reply["code"], "caller_forbidden");
+        }
+    }
+    assert!(check.catalog.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn check_and_prefetch_refuse_entorhinal_on_another_bound_service() {
+    let check = Check::new(vec![Fixture::new().publish()], None, 0).await;
+    assert_eq!(
+        bind(&check.planes, Some(entorhinal()), "agent-data")
+            .await
+            .0,
+        FrameType::Response
+    );
+    for op in ["catalog_consumer.check", "catalog_consumer.prefetch"] {
+        let (ty, reply) = call(&check.planes, op, &check.pins).await;
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(reply["code"], "caller_forbidden");
+    }
+    assert!(check.catalog.requests.lock().unwrap().is_empty());
+}

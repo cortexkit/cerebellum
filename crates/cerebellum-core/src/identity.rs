@@ -211,6 +211,8 @@ impl RouteIdentity {
 pub enum RouteSurface {
     /// The internal agent-data participant, never an agent tool.
     AgentData,
+    /// The internal ability package consumer, never an agent tool.
+    CatalogConsumer,
     /// Tool calls.
     Tools,
     /// Management operations.
@@ -233,6 +235,12 @@ impl RouteSurface {
                 module_id,
                 service_id,
             } if module_id == "cerebellum" && service_id == "agent-data" => Self::AgentData,
+            RouteTarget::InternalService {
+                module_id,
+                service_id,
+            } if module_id == "cerebellum" && service_id == "catalog-consumer" => {
+                Self::CatalogConsumer
+            }
             RouteTarget::InternalService { .. } => Self::Unsupported,
         }
     }

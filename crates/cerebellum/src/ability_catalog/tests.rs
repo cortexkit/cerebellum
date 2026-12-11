@@ -3,15 +3,12 @@ use serde_json::{json, Value};
 
 use crate::{ability_grants::Reach, ability_runtime};
 
-use super::{
-    review::{accepted_reply, CheckedPackage},
-    wording::card_block,
-};
+use super::{review::Review, wording::card_block};
 
-const SAMPLE: &[u8] = include_bytes!(
+pub(super) const SAMPLE: &[u8] = include_bytes!(
     "../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/ability.json"
 );
-const MODULE: &[u8] = include_bytes!(
+pub(super) const MODULE: &[u8] = include_bytes!(
     "../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
 );
 
@@ -35,20 +32,12 @@ fn helper() -> Package {
     })
 }
 
-fn root(package: &Package) -> CheckedPackage<'_> {
-    CheckedPackage::Ability {
-        package,
-        root: true,
-        dependency_of: &[],
+fn accepted_reply(packages: &[(&Package, bool, &[String])]) -> Option<Value> {
+    let mut review = Review::default();
+    for (package, root, dependency_of) in packages {
+        review.add(package, *root, dependency_of);
     }
-}
-
-fn dependency<'a>(package: &'a Package, dependency_of: &'a [String]) -> CheckedPackage<'a> {
-    CheckedPackage::Ability {
-        package,
-        root: false,
-        dependency_of,
-    }
+    review.finish()
 }
 
 fn check_section(reply: &Value, golden: &str) {
@@ -58,14 +47,14 @@ fn check_section(reply: &Value, golden: &str) {
 
 #[test]
 fn one_root_matches_golden() {
-    let reply = accepted_reply(&[root(&sample())]).unwrap();
+    let reply = accepted_reply(&[(&sample(), true, &[])]).unwrap();
     check_section(&reply, include_str!("goldens/one_root.txt"));
 }
 
 #[test]
 fn dependency_only_matches_golden() {
     let roots = ["@acme/ability-sample".into(), "@acme/ability-other".into()];
-    let reply = accepted_reply(&[dependency(&helper(), &roots)]).unwrap();
+    let reply = accepted_reply(&[(&helper(), false, &roots)]).unwrap();
     check_section(&reply, include_str!("goldens/dependency_only.txt"));
 }
 
@@ -75,11 +64,10 @@ fn mixed_check() -> Value {
     let first_names = ["@acme/ability-sample".into()];
     let second_names = ["@acme/ability-sample-more".into()];
     accepted_reply(&[
-        dependency(&helper(), &first_names),
-        root(&sample()),
-        CheckedPackage::Other,
-        dependency(&second_helper, &second_names),
-        root(&second_root),
+        (&helper(), false, &first_names),
+        (&sample(), true, &[]),
+        (&second_helper, false, &second_names),
+        (&second_root, true, &[]),
     ])
     .unwrap()
 }
@@ -105,7 +93,10 @@ fn many_packages_keep_only_a_count_and_digest_in_card_facts() {
     let packages: Vec<_> = (0..257)
         .map(|index| renamed(&format!("@acme/ability-sample-{index}"), "Sample", |_| {}))
         .collect();
-    let inputs: Vec<_> = packages.iter().map(root).collect();
+    let inputs: Vec<(&Package, bool, &[String])> = packages
+        .iter()
+        .map(|package| (package, true, &[][..]))
+        .collect();
     let one = accepted_reply(&inputs[..1]).unwrap();
     let many = accepted_reply(&inputs).unwrap();
     let facts = &many["card_facts"];
@@ -128,7 +119,6 @@ fn many_packages_keep_only_a_count_and_digest_in_card_facts() {
 #[test]
 fn no_ability_never_yields_an_empty_success_section() {
     assert!(accepted_reply(&[]).is_none());
-    assert!(accepted_reply(&[CheckedPackage::Other]).is_none());
 }
 
 #[test]

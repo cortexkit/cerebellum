@@ -1,6 +1,5 @@
 //! Draft wording for catalog install reviews and installed-ability refusals.
 
-#[cfg(test)]
 use crate::ability_grants::Reach;
 
 pub(crate) const TURN_ON_REMEDY: &str =
@@ -55,7 +54,6 @@ pub(crate) fn acts_sentence(acts: bool) -> &'static str {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn card_block(
     name: &str,
     version: &str,

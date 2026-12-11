@@ -7,7 +7,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 use tokio::time::{timeout_at, Instant};
 
 const CHUNK_BYTES: usize = 1_048_576;
-const MAX_BYTES: u64 = 10_485_760;
+pub(super) const MAX_BYTES: u64 = 10_485_760;
 pub(crate) const CHECK_READ_BUDGET: Duration = Duration::from_secs(19);
 
 #[derive(Debug, PartialEq, Eq)]
