@@ -332,6 +332,8 @@ pub enum CallRecordError {
     /// Written by a newer build: this one does not read it and must not
     /// overwrite it.
     UnknownVersion(u64),
+    /// The minimum reader version could not be recorded before writing.
+    FormatFloorFailed(String),
     WriteFailed(String),
 }
 
@@ -341,7 +343,7 @@ impl CallRecordError {
             Self::Unreadable(_) => "call_records_unreadable",
             Self::Corrupt(_) => "call_records_corrupt",
             Self::UnknownVersion(_) => "call_records_version_unknown",
-            Self::WriteFailed(_) => "call_records_write_failed",
+            Self::FormatFloorFailed(_) | Self::WriteFailed(_) => "call_records_write_failed",
         }
     }
 }
@@ -355,7 +357,7 @@ impl std::fmt::Display for CallRecordError {
                 formatter,
                 "call records are version {found}; this build reads version {CALL_RECORD_VERSION}"
             ),
-            Self::WriteFailed(detail) => {
+            Self::FormatFloorFailed(detail) | Self::WriteFailed(detail) => {
                 write!(formatter, "call records could not be written: {detail}")
             }
         }
@@ -458,7 +460,7 @@ impl FilesystemCallRecordStorage {
                 CALL_RECORD_FORMAT.name,
                 version,
             ))
-            .map_err(|error| CallRecordError::WriteFailed(error.to_string()))
+            .map_err(|error| CallRecordError::FormatFloorFailed(error.to_string()))
     }
 
     fn directory(&self) -> PathBuf {
@@ -1140,6 +1142,19 @@ impl CallRecords {
         dropped
     }
 
+    fn check_journal_write(
+        inner: &mut Inner,
+        result: Result<(), CallRecordError>,
+    ) -> Result<(), CallRecordError> {
+        result.inspect_err(|error| {
+            // Raising the floor happens before touching the journal. A journal
+            // write failure, by contrast, can leave a partial row on disk.
+            if !matches!(error, CallRecordError::FormatFloorFailed(_)) {
+                inner.broken = Some(error.clone());
+            }
+        })
+    }
+
     /// Rewrite the file as one line per kept record.
     fn compact(&self, inner: &mut Inner, version: u64) -> Result<(), CallRecordError> {
         self.compact_with(inner, version, None)
@@ -1178,7 +1193,7 @@ impl CallRecords {
         for record in records {
             bytes.extend(line(record)?);
         }
-        self.storage.replace(&bytes, version)?;
+        Self::check_journal_write(inner, self.storage.replace(&bytes, version))?;
         inner.header_written = true;
         inner.file_version = version;
         inner.appended_since_compaction = 0;
@@ -1194,25 +1209,11 @@ impl CallRecords {
         if let Some(error) = &inner.broken {
             return Err(error.clone());
         }
-        self.write_record(inner, record, now_ms)
-            .inspect_err(|error| {
-                // A failed append can leave part of a line. No further writes
-                // are safe until reopening has checked and trimmed the tail.
-                inner.broken = Some(error.clone());
-            })
-    }
-
-    fn write_record(
-        &self,
-        inner: &mut Inner,
-        record: &CallRecord,
-        now_ms: u64,
-    ) -> Result<(), CallRecordError> {
         let version = inner.file_version.max(record.required_version());
         if !inner.header_written {
             let mut bytes = header(version);
             bytes.extend(line(record)?);
-            self.storage.replace(&bytes, version)?;
+            Self::check_journal_write(inner, self.storage.replace(&bytes, version))?;
             inner.header_written = true;
             inner.file_version = version;
             return Ok(());
@@ -1224,7 +1225,8 @@ impl CallRecords {
         if inner.file_version < version {
             self.compact(inner, version)?;
         }
-        self.storage.append(&line(record)?, inner.file_version)?;
+        let bytes = line(record)?;
+        Self::check_journal_write(inner, self.storage.append(&bytes, version))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
             let key: Key = (record.principal.clone(), record.call_key.clone());
@@ -1357,7 +1359,7 @@ impl CallRecords {
     /// the frame only within its settlement budget; a late write preserves the
     /// same terminal reply while a retry may still find the call in flight.
     ///
-    /// A failed write stops keyed admissions until the journal is reopened.
+    /// A failed journal write stops keyed admissions until the store is reopened.
     /// If only `started` reached disk, reopening reads the key as `unknown`.
     pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
         let mut guard = self.lock();
