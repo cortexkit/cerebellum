@@ -4172,7 +4172,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         Some(provenance),
     ));
     for role in configured["provides"].as_array_mut().unwrap() {
-        if let Some(tools) = role["tools"].as_array_mut() {
+        if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
             for tool in tools {
                 match tool["name"].as_str() {
                     Some("browser_use") => restore_browser_definition_before_readback(tool),
