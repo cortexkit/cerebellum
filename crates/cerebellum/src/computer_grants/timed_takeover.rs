@@ -430,6 +430,27 @@ impl ComputerGrants {
         outcome
     }
 
+    pub(crate) fn revoke_timed_takeover_for_agent(
+        &self,
+        agent: &str,
+        requested_at_ms: Option<u64>,
+    ) {
+        lock(&self.state)
+            .timed_takeover
+            .entries
+            .retain(|key, entry| {
+                key.holder.agent_id() != agent
+                    || requested_at_ms.is_some_and(|requested| {
+                        // Pending cards have not issued an approval. A queued
+                        // revoke cannot date them; a direct revoke clears them.
+                        entry
+                            .wall_window
+                            .as_ref()
+                            .is_none_or(|window| window.granted_at_ms > requested)
+                    })
+            });
+    }
+
     pub(crate) fn revoke_timed_takeover_scopes(&self, ended: impl Fn(&ScopeKey) -> bool) {
         lock(&self.state)
             .timed_takeover

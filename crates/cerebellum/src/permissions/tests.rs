@@ -706,7 +706,7 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     resume.send(()).unwrap();
     assert_eq!(
         revoke.join().unwrap().unwrap(),
-        (RevokeOutcome::Revoked, false)
+        (RevokeOutcome::Revoked, false, Some("agent-alf".into()))
     );
 }
 

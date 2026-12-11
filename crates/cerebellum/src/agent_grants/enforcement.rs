@@ -292,18 +292,23 @@ impl AgentGrants {
         id: &str,
         now_ms: u64,
         requested_at_ms: Option<u64>,
-    ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
+    ) -> Result<(crate::permissions::RevokeOutcome, bool, Option<String>), AgentGrantStoreError>
+    {
         use crate::permissions::RevokeOutcome;
         // Serialize use registration with durable revocation. Work that has
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.
         let active = lock(&self.active);
         let mut outcome = RevokeOutcome::NotFound;
+        let mut whole_computer_agent = None;
         self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row| {
             if row.id != id {
                 return false;
             }
             outcome = RevokeOutcome::for_live_row(row.granted_at_ms, requested_at_ms);
+            if outcome == RevokeOutcome::Revoked && row.subject == GrantSubject::WholeComputer {
+                whole_computer_agent = Some(row.holder.agent_id().to_owned());
+            }
             outcome == RevokeOutcome::Revoked
         })?;
         let stopping = outcome == RevokeOutcome::Revoked
@@ -311,7 +316,7 @@ impl AgentGrants {
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
                 .any(|call| call.uses_row(id));
-        Ok((outcome, stopping))
+        Ok((outcome, stopping, whole_computer_agent))
     }
 
     pub fn authorize(

@@ -207,7 +207,18 @@ pub(crate) fn revoke(
             return Ok((timed, false));
         }
     }
-    store.revoke_with_stopping(id, now, requested_at_ms)
+    let (outcome, stopping, _whole_computer_agent) =
+        store.revoke_with_stopping(id, now, requested_at_ms)?;
+    #[cfg(takeover_timed_approval_reviewed)]
+    if let Some(agent) = _whole_computer_agent {
+        // Withdrawing whole-computer permission also withdraws older timed
+        // approvals. The reply still describes only the requested row.
+        planes
+            .management
+            .computer_grants()
+            .revoke_timed_takeover_for_agent(&agent, requested_at_ms);
+    }
+    Ok((outcome, stopping))
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
