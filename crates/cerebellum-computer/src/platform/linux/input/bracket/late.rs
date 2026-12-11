@@ -1,10 +1,14 @@
 //! Window-bound cleanup of a target that the window manager may activate after the reply.
 
-use super::{Restore, Seat, WindowRecord, POLL, RESTORE_WAIT};
+use super::{Restore, Target, WindowRecord, POLL, RESTORE_WAIT};
 use crate::dispatch::RestoreOutcome;
 use crate::platform::linux::input::{ActiveChanges, EndpointFocus};
 use cerebellum_linux::x11;
 use std::time::{Duration, Instant};
+
+/// The remedy for a restore handed to the late watch after the target was
+/// confirmed in front or the return request was already sent.
+pub const HANDED_OFF_REMEDY: &str = "The switch back may still finish after this reply, so check which window is in front before sending more keys.";
 
 pub struct X11RestoreDecision {
     pub outcome: RestoreOutcome,
@@ -21,14 +25,14 @@ pub struct LateRestore {
 #[derive(Clone, Copy)]
 pub enum LateRestoreStatus {
     Restored,
-    RestoredWithInputRace,
+    SentWithInputObserved,
     Person,
     Coverage,
     Stale,
     WmRefused,
 }
 
-use LateRestoreStatus::{Coverage, Person, Restored, RestoredWithInputRace, Stale, WmRefused};
+use LateRestoreStatus::{Coverage, Person, Restored, SentWithInputObserved, Stale, WmRefused};
 
 #[derive(Clone, Copy)]
 pub(super) struct History {
@@ -39,21 +43,49 @@ pub(super) struct History {
     focus: CoreTransition,
 }
 
+/// The observer's state just before the synchronous return request, so the
+/// late watch can keep confirming that return after the reply.
+#[derive(Clone, Copy)]
+pub(super) struct SentBaseline {
+    changes: u64,
+    focus: CoreTransition,
+    /// The sequence of a `None` active-window read seen after the request.
+    pub(super) none: Option<u64>,
+    pub(super) restacked: bool,
+}
+
 impl History {
-    pub(super) fn before_request(seat: &Seat, target: u32, previous: Option<u32>) -> Option<Self> {
+    /// Capture the state the return request starts from. Call it under the
+    /// server grab that also sends the request.
+    pub(super) fn sent_baseline(
+        self,
+        restore: &Restore,
+        previous: &WindowRecord,
+    ) -> Option<SentBaseline> {
+        let observed = self.changes_after(restore, previous, false, false).ok()?;
+        Some(SentBaseline {
+            changes: observed.active.count,
+            focus: observed.focus.reversed(),
+            none: None,
+            restacked: false,
+        })
+    }
+
+    pub(super) fn before_request(target: &Target<'_>, previous: Option<u32>) -> Option<Self> {
         let previous = previous?;
+        let seat = target.seat;
         seat.connection.watch_active_window().ok()?;
         let mut observer = seat.observer.try_lock().ok()?;
         // The window records keep these focus subscriptions until their last
         // owner drops. Subscribe before the front request is sent, so the
         // late watch also sees focus events from before the settle cutoff.
         seat.connection.watch_core_focus(previous).ok()?;
-        seat.connection.watch_core_focus(target).ok()?;
+        seat.connection.watch_core_focus(target.window.id).ok()?;
         seat.consume(&mut observer, None, None).ok()?;
-        if seat.connection.active_window().ok()? != Some(previous) {
+        if target.read_active().ok()? != Some(previous) {
             return None;
         }
-        let target = observer.watches.get(&target)?;
+        let target = observer.watches.get(&target.window.id)?;
         let previous = observer.watches.get(&previous)?;
         Some(Self {
             inputs: observer.inputs,
@@ -218,20 +250,6 @@ fn one_before_read(changes: u64, [penultimate, latest]: [u64; 2], read_sequence:
 }
 
 impl Restore {
-    pub(super) fn proved_none_before_cutoff(&self, sequence: u64) -> bool {
-        let Some(previous) = &self.previous else {
-            return false;
-        };
-        let Some(history) = self.history.get().copied().flatten() else {
-            return false;
-        };
-        history
-            .changes_after(self, previous, false, false)
-            .is_ok_and(|observed| {
-                one_before_read(observed.active.count, observed.active.last_two, sequence)
-            })
-    }
-
     pub(super) fn watch_late(
         &self,
         bound: Duration,
@@ -251,15 +269,28 @@ impl Restore {
         if self.late_coverage_lost || !self.seat.is_live() {
             return Err(Coverage);
         }
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::super::restore_fixture::Checkpoint::WatchStart);
         let previous = self.previous.as_ref().ok_or(Stale)?;
         let history = self.history.get().copied().flatten().ok_or(Coverage)?;
         let x = &self.seat.connection;
         let target = self.target.id;
         let mut transition = ActivationTransition::new(previous.id, target, 0);
-        transition.saw_no_active = self.saw_no_active;
+        let mut earlier_none = self.none_sequence.get().copied();
         let mut focus = history.focus;
         let mut restore_end = None;
         let mut restacked = false;
+        if let Some(sent) = self.sent {
+            // The synchronous path already asked for the previous window but
+            // could not confirm the return. Keep confirming that one request
+            // from the state it was sent in; never send a second.
+            transition = ActivationTransition::new(target, previous.id, sent.changes);
+            earlier_none = sent.none;
+            focus = sent.focus;
+            restore_end = Some(end);
+            restacked = sent.restacked;
+        }
         loop {
             let until = restore_end.unwrap_or(end);
             if stopped() {
@@ -277,22 +308,30 @@ impl Restore {
                 std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
                 continue;
             };
-            let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
+            let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
             let observed = match history.changes_after(self, previous, restore_end.is_some(), false)
             {
-                Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
                 result => result?,
             };
+            if let Some(sequence) = earlier_none.take() {
+                // The target may already be active on the watcher's first
+                // poll. Prove the earlier None using the same wire's sequence.
+                transition.observe(None, sequence, observed.active)?;
+            }
             let landed = transition.observe(active, read_sequence, observed.active)?;
             let core_landed = focus.landed(observed.focus, read_sequence)?;
             if landed && core_landed {
                 let expected = active.ok_or(Stale)?;
+                // The session check can use other X connections, which the
+                // server grab below would stall: check it first.
+                (self.epoch)().map_err(|_| Coverage)?;
                 let _grab_scope = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
                 let _grab = x.grab_server().map_err(|_| Coverage)?;
-                let (active, read_sequence) = x.active_window_at().map_err(|_| Coverage)?;
+                let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
                 if active != Some(expected)
-                    || !previous.viewable_incarnation()
-                    || !self.target.viewable_incarnation()
+                    || previous.viewable_incarnation() != Ok(true)
+                    || self.target.viewable_incarnation() != Ok(true)
                 {
                     return Err(Stale);
                 }
@@ -308,18 +347,17 @@ impl Restore {
                     && self
                         .above
                         .as_ref()
-                        .is_some_and(|above| !above.viewable_incarnation())
+                        .is_some_and(|above| above.viewable_incarnation() != Ok(true))
                 {
                     return Err(Stale);
                 }
-                (self.epoch)().map_err(|_| Coverage)?;
                 let final_observed = match history.changes_after(
                     self,
                     previous,
                     restore_end.is_some(),
                     will_restack,
                 ) {
-                    Err(Person) if restore_end.is_some() => return Ok(RestoredWithInputRace),
+                    Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
                     result => result?,
                 };
                 if final_observed.active.count != observed.active.count
@@ -331,8 +369,11 @@ impl Restore {
                 if restore_end.is_none() {
                     x.request_active(previous.id, Some(target))
                         .map_err(|_| WmRefused)?;
+                    #[cfg(feature = "test-support")]
+                    self.seat
+                        .restore_checkpoint(super::super::restore_fixture::Checkpoint::RestoreSent);
                     match history.changes_after(self, previous, true, false) {
-                        Err(Person) => return Ok(RestoredWithInputRace),
+                        Err(Person) => return Ok(SentWithInputObserved),
                         result => {
                             result?;
                         }
@@ -354,7 +395,7 @@ impl Restore {
         }
     }
 
-    pub(super) fn remedy(&self) -> String {
+    pub(super) fn remedy(&self, confirmed: bool) -> String {
         let _scope = x11::bracket_scope(Instant::now() + super::GRAB_LIMIT);
         let label = |window: &WindowRecord| {
             self.seat
@@ -371,7 +412,9 @@ impl Restore {
             || "the previous window".to_owned(),
             |label| format!("\"{label}\""),
         );
-        if self.late {
+        if self.late && self.sent.is_some() {
+            HANDED_OFF_REMEDY.to_owned()
+        } else if self.late && !confirmed {
             format!(
                 "Watch for {target}: it may come forward late; switch back to {previous} if needed"
             )

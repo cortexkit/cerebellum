@@ -38,7 +38,7 @@ pub(super) fn start(
             use LateRestoreStatus::*;
             let status = match result.status {
                 Restored => "restored",
-                RestoredWithInputRace => "restored_with_input_race",
+                SentWithInputObserved => "sent_with_input_observed",
                 Person => "skipped_person",
                 Coverage => "skipped_coverage",
                 Stale => "skipped_stale",
@@ -46,7 +46,7 @@ pub(super) fn start(
             };
             record(json!({"cleanup": "restore", "target_xid": result.target,
                 "previous_xid": result.previous, "restore": status,
-                "person_input_during_fronting": matches!(result.status, Person | RestoredWithInputRace)}));
+                "person_input_during_fronting": matches!(result.status, Person | SentWithInputObserved)}));
         }
     });
 }

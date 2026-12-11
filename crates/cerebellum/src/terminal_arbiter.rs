@@ -1055,7 +1055,21 @@ impl RestoreCell {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
             #[cfg(target_os = "linux")]
-            let remedy = self.inner().x11_remedy.clone().unwrap_or(remedy);
+            let remedy = {
+                let inner = self.inner();
+                if inner.x11_late_pending
+                    && inner.front_confirmed
+                    && !decided.input_coverage_unavailable
+                {
+                    // `target_fronted` stays false: the previous window was
+                    // not put back within the bound. `fronting.fronted`
+                    // still reports the confirmed front.
+                    cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY
+                        .to_owned()
+                } else {
+                    inner.x11_remedy.clone().unwrap_or(remedy)
+                }
+            };
             // A shortcut that already sent keys keeps saying which.
             let sent = object
                 .get("remedy")

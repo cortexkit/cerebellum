@@ -1102,6 +1102,18 @@ impl Connection {
 
     pub fn drain_input_with_deadline(&self) -> Result<Vec<InputReading>, InputDrainError> {
         check_deadline().map_err(|_| InputDrainError::SyncDeadline)?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let hook = self
+                .button_probe
+                .lock()
+                .unwrap()
+                .before_observer_sync
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.sync_sequence_raw().map_err(|error| {
             if read_reply_timed_out(&error) {
                 InputDrainError::SyncDeadline
@@ -1554,17 +1566,24 @@ impl Connection {
 
     /// A dedicated observer connection has no other subscriptions on a watched window.
     pub fn watch_destroy(&self, window: u32, enable: bool) -> Result<(), Error> {
-        let mask = if enable {
-            xproto::EventMask::STRUCTURE_NOTIFY
-        } else {
-            xproto::EventMask::NO_EVENT
-        };
-        self.wire
-            .change_window_attributes(
+        let select = |mask| {
+            self.wire.change_window_attributes(
                 window,
                 &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
-            )?
-            .check()?;
+            )
+        };
+        if enable {
+            select(xproto::EventMask::STRUCTURE_NOTIFY)?.check()?;
+        } else {
+            // A record can drop after its read deadline. Flush the deselection
+            // with a short write bound, without extending the reply deadline.
+            // BadWindow needs no reply: a destroyed window has no selection.
+            let _finish = IoScope::enter(IoLimit::FinishWrite(Instant::now() + IO_LIMIT));
+            select(xproto::EventMask::NO_EVENT)
+                .inspect_err(|_| self.disconnect())?
+                .ignore_error();
+            self.wire.flush().inspect_err(|_| self.disconnect())?;
+        }
         Ok(())
     }
 

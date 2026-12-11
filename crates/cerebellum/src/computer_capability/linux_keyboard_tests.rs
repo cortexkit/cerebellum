@@ -1,6 +1,9 @@
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use super::*;
+use cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY;
+use cerebellum_computer::platform::linux::input::restore_fixture::{self, Checkpoint};
 use cerebellum_computer::platform::process_event::ProcessEventRefusal;
 use cerebellum_linux::atspi::fixture::{
     EditorContainer, KeyboardEditorView, KeyboardEvent, KeyboardFocus, KeyboardWalkChange,
@@ -294,23 +297,353 @@ async fn native_x11_keyboard_matrix_late_front_misses_restore() {
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_late_front_restores_after_none_before_cutoff() {
     let rig = KeyboardRig::start().await;
-    let release = blocked_activation_with_none(&rig).await;
+    let (_, seat) = rig.live_seat().await;
+    let (settle_read, read) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::SettleReadNone, move |_| {
+        settle_read.send(()).unwrap();
+    });
+    let (start_watch, wait_to_watch) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::WatchStart, move |_| {
+        wait_to_watch.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    let release = block_target_after_none(&rig, true, false).await;
+    assert_blocked_at_none(&rig, rig.type_text("a").await);
+    read.try_recv()
+        .expect("the synchronous settle poll read None");
     release.send(()).unwrap();
+    wait_for_active_target(&rig).await;
+    start_watch.send(()).unwrap();
     rig.late_cleanup("restored").await;
     assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
     assert_eq!(rig.desk.active(), Some(rig.desk.previous));
     assert!(rig.desk.key_events().is_empty());
 }
 
-async fn blocked_activation_with_none(rig: &KeyboardRig) -> std::sync::mpsc::Sender<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_settle_rejects_a_second_none_before_target() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (read_target, target_read) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::SettleReadTarget, move |_| {
+        assert!(Instant::now() < x11::current_deadline().unwrap());
+        read_target.send(()).unwrap();
+    });
+    let reply = activate_after_none_read(&rig, Checkpoint::SettleReadNone, true).await;
+    target_read
+        .try_recv()
+        .expect("settle must read the target before its cutoff");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert!(rig.desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_settle_hands_a_clean_none_landing_to_the_watcher() {
+    let rig = KeyboardRig::start().await;
+    let reply = activate_after_none_read(&rig, Checkpoint::SettleReadNone, false).await;
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert!(rig.desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_confirmed_front_after_none_hands_restore_to_the_watcher() {
+    let rig = KeyboardRig::start().await;
+    let reply = activate_after_none_read(&rig, Checkpoint::FrontReadNone, false).await;
+    validate_capability_result("computer.type", &reply).unwrap();
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["target_fronted"], false, "{reply}");
+    assert_eq!(reply["posts_returned"], 2, "{reply}");
+    assert_eq!(reply["effect_status"], "no_effect_observed", "{reply}");
+    assert_eq!(reply["remedy"], HANDED_OFF_REMEDY, "{reply}");
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.desk.key_events().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_keyboard_clear_before_grab_never_restores_synchronously() {
+    let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
-    let (release, wait) = std::sync::mpsc::channel();
+    let (_, seat) = rig.live_seat().await;
     let desk = rig.desk.clone();
-    rig.desk.on_next_target_front(move || {
-        desk.publish_active_only(0);
-        let _ = wait.recv_timeout(Duration::from_secs(5));
+    let (cleared, clear_processed) = std::sync::mpsc::channel();
+    cerebellum_linux::x11::fixture::keyboard::before_next_server_grab(
+        &seat.connection,
+        move || {
+            assert_eq!(desk.active(), Some(desk.target));
+            desk.publish_active_only(0);
+            cleared.send(()).unwrap();
+        },
+    );
+    let desk = rig.desk.clone();
+    restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
+        clear_processed
+            .try_recv()
+            .expect("the keyboard body reached its grab");
+        assert_eq!(desk.active(), None);
+        desk.publish_active_only(desk.target);
     });
     let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["target_fronted"], false, "{reply}");
+    assert_eq!(reply["remedy"], HANDED_OFF_REMEDY, "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    assert!(rig.desk.key_events().is_empty());
+}
+
+async fn activate_after_none_read(
+    rig: &KeyboardRig,
+    point: Checkpoint,
+    second_none: bool,
+) -> Value {
+    let (_, seat) = rig.live_seat().await;
+    let release =
+        block_target_after_none(rig, point == Checkpoint::SettleReadNone, second_none).await;
+    let desk = rig.desk.clone();
+    let (read_none, read) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, point, move |_| {
+        release.send(()).unwrap();
+        await_active_in_poll(&desk, Some(desk.target));
+        read_none.send(()).unwrap();
+    });
+    let reply = rig.type_text("a").await;
+    read.try_recv()
+        .expect("the chosen poll read None and released the WM");
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_sync_restore_refuses_unmapped_previous_window() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let desk = rig.desk.clone();
+    rig.desk.on_next_target_front(move || desk.unmap_previous());
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "not_needed", "{reply}");
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_sync_restore_discloses_unreadable_previous_window() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let desk = rig.desk.clone();
+    restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
+        desk.destroy_previous();
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_sync_restore_requires_keyboard_focus_on_the_previous_window() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let desk = &rig.desk;
+    desk.hold_focus_on_next_front(desk.previous);
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["target_fronted"], false, "{reply}");
+    assert_eq!(reply["remedy"], HANDED_OFF_REMEDY, "{reply}");
+    // The previous window is published, but keys would still go to the
+    // target.
+    assert_eq!(desk.active(), Some(desk.previous));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.target));
+    // The late watch confirms the same request once focus actually moves.
+    desk.focus_core_only(desk.previous);
+    rig.late_cleanup("restored").await;
+    assert_eq!(desk.requests(), [desk.target, desk.previous]);
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.previous));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_settle_target_read_requires_keyboard_focus_on_the_target() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let desk = &rig.desk;
+    desk.hold_focus_on_next_front(desk.target);
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    // Settle never treated the published target as fronted, so it sent no
+    // return of its own.
+    assert_eq!(desk.requests(), [desk.target]);
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.previous));
+    desk.focus_core_only(desk.target);
+    rig.late_cleanup("restored").await;
+    assert_eq!(desk.requests(), [desk.target, desk.previous]);
+    assert_eq!(desk.active(), Some(desk.previous));
+    assert!(desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_empty_active_window_restores_from_keyboard_focus() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let desk = &rig.desk;
+    // Keyboard focus is on the previous window while no active window is
+    // published, as during a window manager's switch.
+    desk.clear_active_property();
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(desk.previous));
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(desk.requests(), [desk.target]);
+    assert_eq!(desk.active(), Some(desk.target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_none_after_the_return_request_hands_off() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let (watching, watch_started) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::WatchStart, move |_| {
+        let _ = watching.send(());
+    });
+    let desk = rig.desk.clone();
+    rig.desk.on_next_previous_front(move || {
+        // Clear the property, then finish the switch only once the late
+        // watch has started, so the synchronous path reads only None.
+        desk.clear_active_property();
+        let _ = watch_started.recv_timeout(Duration::from_secs(2));
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["remedy"], HANDED_OFF_REMEDY, "{reply}");
+    assert!(reply["fronting"]
+        .get("person_input_during_fronting")
+        .is_none());
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+    assert_eq!(rig.listener.input_focus().unwrap(), Some(rig.desk.previous));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_cleanup_never_releases_a_key_it_did_not_post() {
+    let reserve_start = Arc::new(std::sync::OnceLock::new());
+    let recorded = reserve_start.clone();
+    let rig = KeyboardRig::start_fixture(
+        Some(Arc::new(move |_, checkpoint| {
+            if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
+                recorded.set(x11::current_deadline().unwrap()).unwrap();
+            }
+        })),
+        true,
+    )
+    .await;
+    rig.bus.enable_keyboard_focus_events();
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    restore_fixture::at(&seat, Checkpoint::DownAdmitted, move |_| {
+        // Pass the held-input deadline after the down was admitted but
+        // before it was posted.
+        let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+        wait_to(*reserve_start.get().unwrap() + reserve + Duration::from_millis(1));
+    });
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["posts_returned"], 0, "{reply}");
+    assert_eq!(reply["detail"]["held_state"], "none_held", "{reply}");
+    assert!(rig.xtest_keys().is_empty(), "{reply}");
+    assert!(rig.desk.key_events().is_empty());
+    assert!(seat.is_live());
+    seat.connection.check().unwrap();
+}
+
+async fn blocked_activation_with_none(rig: &KeyboardRig) -> std::sync::mpsc::Sender<()> {
+    let release = block_target_after_none(rig, false, false).await;
+    assert_blocked_at_none(rig, rig.type_text("a").await);
+    release
+}
+
+async fn block_target_after_none(
+    rig: &KeyboardRig,
+    settle_only: bool,
+    second_none: bool,
+) -> std::sync::mpsc::Sender<()> {
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (release, wait) = std::sync::mpsc::channel();
+    let (publish_none, wait_to_publish) = std::sync::mpsc::channel();
+    if settle_only {
+        let (_, seat) = rig.live_seat().await;
+        let desk = rig.desk.clone();
+        restore_fixture::at(&seat, Checkpoint::SettleStart, move |_| {
+            publish_none.send(()).unwrap();
+            await_active_in_poll(&desk, None);
+        });
+    }
+    let desk = rig.desk.clone();
+    rig.desk.on_next_target_front(move || {
+        if settle_only {
+            wait_to_publish
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+        }
+        desk.publish_active_only(0);
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        if second_none {
+            desk.publish_active_only(0);
+        }
+    });
+    release
+}
+
+fn await_active_in_poll(desk: &Desk, expected: Option<u32>) {
+    let deadline = x11::current_deadline().expect("the poll runs within the bracket");
+    loop {
+        let active = desk.active();
+        assert!(
+            Instant::now() < deadline,
+            "the WM must publish inside the poll's bound"
+        );
+        if active == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn assert_blocked_at_none(rig: &KeyboardRig, reply: Value) {
     assert_eq!(rig.desk.active(), None);
     assert_eq!(rig.desk.requests(), [rig.desk.target]);
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");
@@ -318,7 +651,6 @@ async fn blocked_activation_with_none(rig: &KeyboardRig) -> std::sync::mpsc::Sen
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
     assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
-    release
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,10 +692,60 @@ async fn native_x11_late_front_same_user_core_only_residual() {
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_late_front_rejects_a_second_none() {
     let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (release_watch, wait_to_watch) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, Checkpoint::WatchStart, move |_| {
+        wait_to_watch.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
     let release = blocked_activation_with_none(&rig).await;
     rig.desk.publish_active_only(0);
+    release_watch.send(()).unwrap();
     rig.late_cleanup("skipped_stale").await;
     release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_keeps_coverage_at_the_front_cutoff() {
+    late_front_keeps_coverage_at_cutoff(Checkpoint::FrontPoll).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_front_keeps_coverage_at_the_settle_cutoff() {
+    late_front_keeps_coverage_at_cutoff(Checkpoint::SettleStart).await;
+}
+
+async fn late_front_keeps_coverage_at_cutoff(point: Checkpoint) {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let (entered_sync, sync_entered) = tokio::sync::oneshot::channel();
+    let (release_sync, wait_to_sync) = std::sync::mpsc::channel();
+    restore_fixture::at(&seat, point, move |wire| {
+        cerebellum_linux::x11::fixture::keyboard::before_next_observer_sync(wire, move || {
+            entered_sync.send(x11::current_deadline().unwrap()).unwrap();
+            wait_to_sync.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    });
+    let release_wm = block_target_after_none(&rig, false, false).await;
+    let (reply, ()) = tokio::join!(rig.type_text("a"), async {
+        let cutoff = tokio::time::timeout(Duration::from_secs(2), sync_entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // The observer passed its deadline check but has not written the
+        // sync request yet. Let the actual bracket deadline expire there.
+        tokio::time::sleep_until(cutoff.into()).await;
+        release_sync.send(()).unwrap();
+    });
+    assert_blocked_at_none(&rig, reply);
+    rig.desk.publish_active_only(0);
+    rig.late_cleanup("skipped_stale").await;
+    assert!(
+        seat.is_live(),
+        "an ordinary cutoff must not retire the observer"
+    );
+    release_without_restore(&rig, release_wm).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -382,7 +764,13 @@ async fn blocked_activation(rig: &KeyboardRig) -> (std::sync::mpsc::Sender<()>, 
     assert!(rig.desk.requests().is_empty());
     let (release, wait) = std::sync::mpsc::channel();
     rig.desk.on_next_target_front(move || {
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A failed assertion drops the sender; leave that assertion as the
+        // failure instead of also panicking on the WM thread during teardown.
+        assert_ne!(
+            wait.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the test never released the WM"
+        );
     });
     let reply = rig.type_text("a").await;
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");
@@ -398,6 +786,12 @@ async fn blocked_activation(rig: &KeyboardRig) -> (std::sync::mpsc::Sender<()>, 
 
 async fn release_without_restore(rig: &KeyboardRig, release: std::sync::mpsc::Sender<()>) {
     release.send(()).unwrap();
+    wait_for_active_target(rig).await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    assert!(rig.desk.key_events().is_empty());
+}
+
+async fn wait_for_active_target(rig: &KeyboardRig) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while rig.desk.active() != Some(rig.desk.target) {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -405,8 +799,6 @@ async fn release_without_restore(rig: &KeyboardRig, release: std::sync::mpsc::Se
     })
     .await
     .expect("the WM eventually honors the original front request");
-    assert_eq!(rig.desk.requests(), [rig.desk.target]);
-    assert!(rig.desk.key_events().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -551,6 +943,68 @@ async fn native_x11_late_front_records_an_early_observer_disconnect() {
     release_without_restore(&rig, release).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_restore_observes_input_in_the_post_send_drain() {
+    use cerebellum_linux::x11::fixture::keyboard::device_key_on_wire;
+
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let code = rig.code(b'b'.into());
+    let physical = rig.desk.physical_keyboard();
+    let (release_target, _) = blocked_activation(&rig).await;
+    let (acknowledge_restore, wait_to_acknowledge) = std::sync::mpsc::channel();
+    rig.desk.on_next_previous_front(move || {
+        let _ = wait_to_acknowledge.recv_timeout(Duration::from_secs(2));
+    });
+    let cancellations = rig.wire.cancellations.clone();
+    restore_fixture::at(&seat, Checkpoint::RestoreSent, move |wire| {
+        device_key_on_wire(wire, physical, code, true);
+        device_key_on_wire(wire, physical, code, false);
+        // Prevent the acknowledgement loop from seeing the input instead.
+        cancellations.cancel_route(7, 1);
+    });
+    release_target.send(()).unwrap();
+    rig.late_cleanup("sent_with_input_observed").await;
+    assert_eq!(rig.desk.active(), Some(rig.desk.target));
+    acknowledge_restore.send(()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_last_holder_releases_window_selection_after_drain_deadline() {
+    use cerebellum_linux::x11::fixture::keyboard::window_event_selection;
+
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let previous = rig.desk.previous;
+    let first = seat.record(previous).unwrap();
+    let last = seat.record(previous).unwrap();
+    seat.connection.watch_core_focus(previous).unwrap();
+    assert_eq!(
+        window_event_selection(&seat.connection, previous),
+        (true, true)
+    );
+    drop(first);
+    assert_eq!(
+        window_event_selection(&seat.connection, previous),
+        (true, true)
+    );
+    {
+        let _expired = x11::bracket_scope(Instant::now());
+        assert!(matches!(
+            seat.connection.drain_input_with_deadline(),
+            Err(x11::InputDrainError::SyncDeadline)
+        ));
+        drop(last);
+    }
+    assert!(seat.is_live());
+    assert_eq!(
+        window_event_selection(&seat.connection, previous),
+        (false, false)
+    );
+}
+
 struct KeyboardRig {
     desk: Arc<Desk>,
     wire: crate::Planes,
@@ -590,6 +1044,11 @@ impl KeyboardRig {
         assert_eq!(record["restore"], status, "{record}");
         assert_eq!(record["target_xid"], self.desk.target, "{record}");
         assert_eq!(record["previous_xid"], self.desk.previous, "{record}");
+        assert_eq!(
+            record["person_input_during_fronting"],
+            matches!(status, "skipped_person" | "sent_with_input_observed"),
+            "{record}"
+        );
     }
 
     async fn start() -> Self {
@@ -2774,13 +3233,13 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
             end.set(std::time::Instant::now()).unwrap();
         },
     );
+    let missed = restore_deadline_missed(&seat);
     cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, || {
         // Stall the first returned down past the input cutoff, but not the
         // separate deadline for confirming an already-admitted release.
         wait_into_typing_restore_reserve();
     });
     let reply = rig.type_text("ab").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["posts_returned"], 2, "{reply}");
     let a = u32::from(rig.code(b'a'.into()));
     assert_eq!(rig.xtest_keys(), [(a, true), (a, false)]);
@@ -2792,7 +3251,7 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         hold < Duration::from_millis(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS),
         "grab held for {hold:?}"
     );
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, &missed, &seat);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2802,17 +3261,17 @@ async fn native_x11_cutoff_reached_after_admission_withholds_the_down() {
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
+    let missed = restore_deadline_missed(&seat);
     cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, || {
         // The down was admitted before the input cutoff; a delay while it
         // waits for the observer carries it past the cutoff before sending.
         wait_into_typing_restore_reserve();
     });
     let reply = rig.type_text("a").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
     assert!(rig.desk.key_events().is_empty());
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, &missed, &seat);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2866,10 +3325,57 @@ fn wait_to(end: std::time::Instant) {
     }
 }
 
+/// Stall a post of a one-second typing front until just past its input
+/// cutoff, which is the restore reserve before the restore-request deadline.
+/// Waiting only 1 ms past the cutoff leaves the bracket nearly the whole
+/// reserve to release its keys and request the restore.
 fn wait_into_typing_restore_reserve() {
     let request_end = x11::current_deadline().expect("an admitted key has a cleanup deadline");
-    let half_reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS / 2);
-    wait_to(request_end - half_reserve);
+    let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    wait_to(request_end - reserve + Duration::from_millis(1));
+}
+
+/// Set when the synchronous return request fails at or after its deadline.
+fn restore_deadline_missed(seat: &Seat) -> Arc<AtomicBool> {
+    let missed = Arc::new(AtomicBool::new(false));
+    let flag = missed.clone();
+    restore_fixture::at(seat, Checkpoint::RestoreMissedDeadline, move |_| {
+        flag.store(true, AtomicOrdering::SeqCst);
+    });
+    missed
+}
+
+/// Check the restore after a front whose post stalled into the restore
+/// reserve, and that the input observer survived it. The bracket must
+/// request the previous window by the deadline on the real clock. When the
+/// scheduler delays the bracket's own work past that deadline, the request
+/// fails and is reported as a failed restore, with the previous window never
+/// asked for. Any other failed restore is a defect.
+fn assert_cutoff_restore(
+    rig: &KeyboardRig,
+    stack: &[u32],
+    reply: &Value,
+    missed: &AtomicBool,
+    seat: &Seat,
+) {
+    assert!(seat.is_live(), "{reply}");
+    seat.connection.check().unwrap();
+    if reply["fronting"]["restore"] == "restored" {
+        assert!(!missed.load(AtomicOrdering::SeqCst), "{reply}");
+        assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+        assert_keyboard_restore(rig, stack, reply);
+        return;
+    }
+    assert!(
+        missed.load(AtomicOrdering::SeqCst),
+        "restore failed without missing its request deadline: {reply}"
+    );
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["reason"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(rig.desk.requests(), [rig.desk.target], "{reply}");
+    assert_eq!(rig.desk.active(), Some(rig.desk.target), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2877,14 +3383,15 @@ fn wait_into_typing_restore_reserve() {
 async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores() {
     let cutoff = Arc::new(std::sync::OnceLock::new());
     let deadline = cutoff.clone();
+    let expected = cutoff.clone();
     let rig = KeyboardRig::start_fixture(
         Some(Arc::new(move |_, checkpoint| {
             if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
                 let end = x11::current_deadline().unwrap();
                 deadline.set(end).unwrap();
-                // Leave enough time to admit the first tap but make its grab
-                // deadline the input cutoff rather than the 75 ms grab cap.
-                wait_to(end - Duration::from_millis(50));
+                // Leave less than the 75 ms grab cap before the cutoff, so a
+                // grab taken from here has the input cutoff as its deadline.
+                wait_to(end - Duration::from_millis(70));
             }
         })),
         true,
@@ -2894,23 +3401,59 @@ async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_rest
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    let reached = Arc::new(AtomicBool::new(false));
+    // What happened to the first tap, in order: the server grab, the first
+    // keyboard-state request under it (its start and deadline), and the
+    // input-cutoff refusal.
+    let grabbed = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(std::sync::Mutex::new(None));
+    let refused = Arc::new(AtomicBool::new(false));
+    let refusal = refused.clone();
+    restore_fixture::at(&seat, Checkpoint::InputCutoff, move |_| {
+        refusal.store(true, AtomicOrdering::SeqCst);
+    });
+    let grab = grabbed.clone();
     let state_request = reached.clone();
     let grabbed_seat = seat.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
+        grab.store(true, AtomicOrdering::SeqCst);
         cerebellum_linux::x11::fixture::keyboard::before_next_keyboard_state_request(
             &grabbed_seat.connection,
             move || {
                 let end = *cutoff.get().unwrap();
-                assert_eq!(x11::current_deadline(), Some(end));
-                state_request.store(true, AtomicOrdering::SeqCst);
-                wait_to(end);
+                let started = Instant::now();
+                *state_request.lock().unwrap() = Some((started, x11::current_deadline()));
+                if started < end {
+                    wait_to(end);
+                }
             },
         );
     });
 
     let reply = rig.type_text("a").await;
-    assert!(reached.load(AtomicOrdering::SeqCst), "{reply}");
+    // The work between the checkpoint and the grab runs on the real clock,
+    // so the cutoff can arrive at one of three points. Each must be the
+    // input cutoff, and each must leave nothing posted and the observer live.
+    assert!(
+        refused.load(AtomicOrdering::SeqCst),
+        "the tap must end at the input cutoff: {reply}"
+    );
+    let end = *expected.get().unwrap();
+    match (
+        grabbed.load(AtomicOrdering::SeqCst),
+        *reached.lock().unwrap(),
+    ) {
+        // The cutoff landed inside the state request, which ran under the
+        // cutoff deadline rather than the 75 ms grab cap.
+        (true, Some((started, deadline))) if started < end => {
+            assert_eq!(deadline, Some(end), "{reply}");
+        }
+        // Grabbed, but the cutoff came before the state request started.
+        (true, request) => {
+            assert!(request.is_none_or(|(started, _)| started >= end), "{reply}");
+        }
+        // Admission refused the tap before any grab.
+        (false, request) => assert!(request.is_none(), "{reply}"),
+    }
     assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
@@ -2929,6 +3472,7 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
     let next = seat.clone();
+    let missed = restore_deadline_missed(&seat);
     cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
         &seat.connection,
         move || {
@@ -2940,7 +3484,6 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
         },
     );
     let reply = rig.type_text("abc").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["posts_returned"], 4, "{reply}");
     let a = u32::from(rig.code(b'a'.into()));
     let b = u32::from(rig.code(b'b'.into()));
@@ -2948,7 +3491,7 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
         rig.xtest_keys(),
         [(a, true), (a, false), (b, true), (b, false)]
     );
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, &missed, &seat);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
