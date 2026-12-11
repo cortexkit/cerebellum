@@ -6,6 +6,77 @@ import { setup, turn, read } from "./harness.mjs";
 
 const inputCalls = f => f.chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
 
+const portClosed = () => new Error("The message port closed before a response was received.");
+
+test("a transient port closure can recover the same observer before and after a click", async () => {
+  for (const afterRelease of [false, true]) {
+    const f = await setup();
+    const read = await f.fresh();
+    const send = f.chrome.tabs.sendMessage;
+    let failed = false;
+    f.chrome.tabs.sendMessage = async (tab, message, target) => {
+      assert.deepEqual(target, { documentId: "document-2" });
+      if (!failed && (afterRelease ? inputCalls(f).length === 2 : inputCalls(f).length === 0)) {
+        failed = true;
+        throw portClosed();
+      }
+      return send(tab, message, target);
+    };
+    const installed = f.chrome.calls.filter(call => call[0] === "inject").length;
+    const clicked = await f.run(f.input(read.interaction_epoch));
+    assert.equal(failed, true);
+    assert.equal(clicked.observer_continuity, read.observer_continuity);
+    assert.equal(inputCalls(f).length, 2);
+    assert.equal(f.chrome.calls.filter(call => call[0] === "inject").length, installed);
+  }
+});
+
+test("an unresolved observer port failure names the cause without sending the press", async () => {
+  const f = await setup();
+  const read = await f.fresh();
+  const installed = f.chrome.calls.filter(call => call[0] === "inject").length;
+  let samples = 0;
+  f.chrome.tabs.sendMessage = async () => { samples++; throw portClosed(); };
+  await assert.rejects(f.run(f.input(read.interaction_epoch)), error => {
+    assert.equal(error.reason, "observer_unavailable");
+    assert.match(error.detail.remedy, /message port closed/i);
+    return true;
+  });
+  assert.equal(samples, 2);
+  assert.equal(inputCalls(f).length, 0);
+  assert.equal(f.chrome.calls.filter(call => call[0] === "inject").length, installed);
+});
+
+test("the retry cannot replace the sentinel or hide a gap in its event history", async () => {
+  for (const problem of ["observer_replaced", "history_gap"]) {
+    const f = await setup();
+    const read = await f.fresh();
+    const send = f.chrome.tabs.sendMessage;
+    let samples = 0;
+    f.chrome.tabs.sendMessage = async (...args) => {
+      if (++samples === 1) throw portClosed();
+      const sample = await send(...args);
+      return problem === "observer_replaced" ? { ...sample, documentId: "replacement" }
+        : { ...sample, sequence: sample.sequence + 2 };
+    };
+    await assert.rejects(f.run(f.input(read.interaction_epoch)), error =>
+      error.reason === "observer_unavailable" && error.detail.observer_problem === problem);
+    assert.equal(samples, 2);
+    assert.equal(inputCalls(f).length, 0);
+  }
+});
+
+test("a queued observation from a previous document cannot poison a valid snapshot", async () => {
+  const f = await setup();
+  const read = await f.fresh();
+  await f.epochs.observe({ documentId: "previous-sentinel", observedAt: f.chrome.now(), sequence: 0, interactions: [] }, {
+    id: f.chrome.runtime.id, tab: { id: 2 }, frameId: 0, documentId: "previous-chrome-document",
+  });
+  const clicked = await f.run(f.input(read.interaction_epoch));
+  assert.equal(clicked.observer_continuity, read.observer_continuity);
+  assert.equal(inputCalls(f).length, 2);
+});
+
 test("host access is confirmed before injection and a permission binding race retries once", async () => {
   const f = await setup();
   Object.assign(f.chrome.tabData.get(2), { url: "http://127.0.0.1:54321/", documentId: "http-document" });

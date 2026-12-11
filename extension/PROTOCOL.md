@@ -288,7 +288,10 @@ tie the download to a navigation started by that click without a new document
 commit. That navigation does not increment the person-interaction epoch; an
 unmatched navigation still does. Starting with extension revision 9, the CDP
 plan reply carries `download` with an optional `suggested_filename` basename.
-It does not expose a path, URL, file contents, or download-completion status.
+Revision 10 also reports a matching debugger event when Chrome sent no
+navigation notification. An unmatched navigation still counts. The internal
+`download_observation` code distinguishes an event, a navigation, a commit, or
+the absence of a signal; no path, URL, or file content is reported.
 
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
@@ -387,6 +390,10 @@ by that frame's sentinel, since every live frame must answer a sample) or the
 back button walking a frame's history start it, and its new document changes
 continuity when it commits.
 Missing observer/frame coverage and changed document identity invalidate input.
+A dropped message reply can be sampled once more in the same Chrome document.
+Only the existing observer with a continuous event sequence preserves the saved
+input baseline. Unavailable replies in revision 10 carry a closed
+`observer_problem` code explaining the failed check, not a URL or page value.
 
 **Sentinel lifetime across extension reloads.**
 

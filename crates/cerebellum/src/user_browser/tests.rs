@@ -119,6 +119,7 @@ struct DoubleState {
     remove_group_on_card: bool,
     foreign_hit: bool,
     hit_backend: Option<u64>,
+    label_hit_fixture: bool,
     child_viewport_width: Option<u64>,
     download_reply: Option<Value>,
     /// Including UA shadow DOM hits a node absent from the flattened document.
@@ -515,7 +516,7 @@ impl Fixture {
                         });
                         let body = match result {
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
-                                reason: stamp_revision(&state, json!({"reason":"observer_unavailable","remedy":"read again"})).to_string(),
+                                reason: stamp_revision(&state, json!({"reason":"observer_unavailable","observer_problem":"port_closed"})).to_string(),
                                 input_dispatched: true,
                                 detached: true,
                             },
@@ -1106,7 +1107,9 @@ fn execute(
                     json!({"quads":[[10,1200,590,1200,590,2180,10,2180]]})
                 }
             }
-            "DOM.getContentQuads" => json!({"quads":[[0,0,20,0,20,20,0,20]]}),
+            "DOM.getContentQuads" => {
+                click_regressions::test_click_quads(state.label_hit_fixture, command)
+            }
             "DOM.getOuterHTML" => {
                 let frame = command["frame_id"].as_str().unwrap();
                 let backend = command["params"]["backendNodeId"].as_u64().unwrap();
@@ -1123,7 +1126,7 @@ fn execute(
                 json!({"backendNodeId":9003,"frameId":"main"})
             }
             "DOM.getNodeForLocation" => {
-                json!({"backendNodeId":state.hit_backend.unwrap_or(3),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
+                json!({"backendNodeId":click_regressions::hit_backend(state.label_hit_fixture, state.hit_backend, command),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
                 if state.clipped_click {
@@ -1255,6 +1258,9 @@ fn execute(
         state.observer_unavailable_reads -= 1;
     }
     let mut reply = json!({"tab":handle,"results":results,"interaction_epoch":tab.interaction,"observer_available":!observer_arriving && !state.observer_unavailable && !(state.observer_missing_on_blank && tab.url == "about:blank"),"observer_continuity":state.observer_continuity,"connection_epoch":epoch,"popup_activated_briefly":state.popup || metadata_popup,"frame_mappings":mappings});
+    if state.observer_unavailable && state.observer_loss_after_click {
+        reply["observer_problem"] = json!("port_closed");
+    }
     click_regressions::attach_download_reply(&mut reply, commands, state.download_reply.as_ref());
     if let Some(cause) = state.interaction_cause {
         reply["interaction_cause"] = json!(cause);
@@ -2285,6 +2291,10 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
             .as_str()
             .unwrap()
             .contains("Do not repeat"));
+        assert!(clicked["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("message port closed"));
         assert!(cards.is_empty());
         let sent = fixture.state.lock().unwrap().inputs.clone();
         assert_eq!(
@@ -2306,12 +2316,12 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
 
 #[test]
 fn a_post_dispatch_refusal_is_unknown_without_discarding_the_reason() {
-    let reply = dispatched_outcome(prior_input(observer_unavailable(), true));
+    let reply = dispatched_outcome(prior_input(observer::unavailable(None), true));
     assert_eq!(reply["outcome"], "outcome_unknown");
     assert_eq!(reply["reason"], "observer_unavailable");
     assert_eq!(reply["input_dispatched"], true);
     assert_eq!(
-        dispatched_outcome(observer_unavailable())["outcome"],
+        dispatched_outcome(observer::unavailable(None))["outcome"],
         "refused"
     );
 }

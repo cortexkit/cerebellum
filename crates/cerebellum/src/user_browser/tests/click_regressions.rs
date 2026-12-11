@@ -4,6 +4,94 @@ pub(super) fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
     json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference,"intent":"press Go","severity":{"tier":2,"credential":false,"financial":false}})
 }
 
+pub(super) fn test_click_quads(label_fixture: bool, command: &Value) -> Value {
+    if label_fixture && command["params"]["backendNodeId"] == 7 {
+        json!({"quads":[[30,30,70,30,70,50,30,50]]})
+    } else {
+        json!({"quads":[[0,0,20,0,20,20,0,20]]})
+    }
+}
+
+pub(super) fn hit_backend(label_fixture: bool, hit: Option<u64>, command: &Value) -> u64 {
+    if label_fixture {
+        if command["params"]["x"] == 50 {
+            8
+        } else {
+            11428
+        }
+    } else {
+        hit.unwrap_or(3)
+    }
+}
+
+#[tokio::test]
+async fn hidden_native_checkbox_uses_the_associated_label_position() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        state.label_hit_fixture = true;
+        state.dom_override = Some(json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document"},
+            {"nodeId":7,"parentId":1,"backendNodeId":7,"nodeType":1,"nodeName":"LABEL","attributes":[]},
+            {"nodeId":8,"parentId":7,"backendNodeId":8,"nodeType":1,"nodeName":"SPAN","attributes":[]},
+            {"nodeId":3,"parentId":7,"backendNodeId":3,"nodeType":1,"nodeName":"INPUT","attributes":["type","checkbox","style","opacity:0"]}
+        ]}));
+        state.ax_override = Some(json!({"nodes":[
+            {"nodeId":"root","backendDOMNodeId":1,"ignored":false,"role":{"value":"RootWebArea"},"name":{"value":"Settings"},"childIds":["label"],"frameId":"main"},
+            {"nodeId":"label","backendDOMNodeId":7,"ignored":false,"role":{"value":"LabelText"},"name":{"value":""},"childIds":["checkbox"],"parentId":"root"},
+            {"nodeId":"checkbox","backendDOMNodeId":3,"ignored":false,"role":{"value":"checkbox"},"name":{"value":"Read"},"parentId":"label"}
+        ]}));
+    }
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let (clicked, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "checkbox Read")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    let state = fixture.state.lock().unwrap();
+    let positions = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|command| command["method"] == "Input.dispatchMouseEvent")
+        .map(|command| {
+            (
+                command["params"]["x"].as_f64().unwrap(),
+                command["params"]["y"].as_f64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(positions, [(50.0, 40.0), (50.0, 40.0)]);
+}
+
+#[tokio::test]
+async fn an_unclassified_click_hit_names_the_missing_hit_not_a_loading_frame() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    fixture.state.lock().unwrap().hit_backend = Some(11428);
+    let (reply, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["reason"], "classification_unavailable", "{reply}");
+    assert_eq!(reply["input_dispatched"], false);
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("node at the click position") && !remedy.contains("frame finishes loading"),
+        "{reply}"
+    );
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+}
+
 pub(super) fn attach_download_reply(
     reply: &mut Value,
     commands: &[Value],
@@ -149,7 +237,9 @@ async fn a_ref_omitted_from_a_new_filter_can_still_be_clicked() {
     assert!(!filtered["state_text"]
         .as_str()
         .unwrap()
-        .contains(&reference));
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().next() == Some(reference.as_str())));
     let request = click(&tab, &filtered, &reference);
     let (clicked, _) = fixture.call(1, request, "allow_30m").await;
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
