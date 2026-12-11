@@ -405,6 +405,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
         object.get("name").and_then(Value::as_str),
         Some(flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE)
     );
+    let ability_tool = object["name"] == flat_tools::ABILITY_USE;
     let mut call = frame;
     call.body = serde_json::to_vec(&Value::Object(object)).map_err(ModuleError::Json)?;
     // Without an accepted bind there is no principal to record the call under.
@@ -445,14 +446,17 @@ pub(super) async fn handle_keyed_tool_request_inner(
             call_records::CallScope::Recorded(scope)
         };
         let origin = origin.clone();
+        let ability_agent =
+            ability_tool.then(|| crate::ability_use::agent(&facts).map(str::to_owned));
         begin_call_record(planes, (ver, channel, epoch, corr), move || {
-            calls.begin_attributed_with_scope(
+            calls.begin_tool(
                 &principal,
                 &call_key,
                 &conversation_key,
                 scope,
                 origin,
                 wall_clock_ms(),
+                ability_agent,
             )
         })
         .await
@@ -463,9 +467,64 @@ pub(super) async fn handle_keyed_tool_request_inner(
         if let Some(refusal) = session_flow_refusal(&facts) {
             return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
         }
+        if ability_tool {
+            if !facts.admits_session_calls() {
+                return send_session_caller_not_admitted(writer, ver, channel, epoch, corr, &facts)
+                    .await;
+            }
+            if !facts.allows_capability(flat_tools::ABILITY_USE_CAPABILITY) {
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "capability_denied",
+                    "capability is outside the effective capability scope",
+                )
+                .await;
+            }
+            if crate::ability_use::agent(&facts).is_none() {
+                return send_tool_response(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    json!({"outcome": "ability_agent_required"}),
+                )
+                .await;
+            }
+        }
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
+        Begin::AbilityReplay(reply, stamp) => {
+            let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
+            if let Some(body) = reply.result() {
+                let result = if let Some(refusal) =
+                    crate::ability_use::check_replay(planes, agent, &body, stamp)
+                {
+                    refusal
+                } else {
+                    body.get("structuredContent").cloned().unwrap_or(body)
+                };
+                return send_tool_response(writer, ver, channel, epoch, corr, result).await;
+            }
+            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
+        }
+        Begin::ReplayRefused => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "call_result_not_retained",
+                "this call key cannot replay a reply outside its original tool and scope",
+            )
+            .await;
+        }
         Begin::Replay(reply) => {
             // A reconnect can change its declared result reader without changing
             // the recorded action. Adapt only the encoding, never execute again.
@@ -1197,6 +1256,61 @@ pub(super) async fn handle_tool_request_enforced(
     }
 }
 
+pub(super) fn admitted_capability<'a>(
+    name: &'a str,
+    planes: &Planes,
+    browser_admitted: bool,
+) -> Option<&'a str> {
+    let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
+        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
+    #[cfg(all(test, target_os = "windows"))]
+    let known_capability = known_capability.or_else(|| {
+        // An opted-in fixture supplies the computer plane in place of the
+        // native identity reader. The catalog and per-row checks still run.
+        (planes
+            .computer
+            .as_ref()
+            .is_ok_and(|plane| plane.wire_dispatch_for_test)
+            && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some()))
+        .then_some(name)
+    });
+    #[cfg(target_os = "linux")]
+    let known_capability = known_capability.or_else(|| {
+        let desktop = if name == flat_tools::COMPUTER_USE {
+            !planes.computer_admitted.is_empty()
+        } else {
+            computer_capability::servable(name).is_some()
+                && !matches!(
+                    planes.computer,
+                    Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews)
+                )
+        };
+        desktop.then_some(name)
+    });
+    #[cfg(windows)]
+    let known_capability = known_capability.or_else(|| {
+        (browser_admitted
+            && planes.enforce_windows_browser_refusals()
+            && windows_withheld::legacy_tool_refusal(name).is_some())
+        .then_some(name)
+    });
+    known_capability
+}
+
+pub(super) fn windows_tool_refusal(
+    planes: &Planes,
+    name: &str,
+    arguments: &Value,
+) -> Option<(&'static str, &'static str)> {
+    #[cfg(windows)]
+    if planes.enforce_windows_browser_refusals() {
+        return windows_withheld::tool_dispatch_refusal(name, arguments)
+            .map(|refusal| (refusal.code, refusal.message));
+    }
+    let _ = (planes, name, arguments);
+    None
+}
+
 pub(super) async fn handle_tool_request_inner(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1336,39 +1450,7 @@ pub(super) async fn handle_tool_request_inner(
     // module's plane the live vault source; planes built for tests get none
     // unless a test installs one.
     let browser_admitted = planes.browser_dispatch_admitted();
-    let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
-        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
-    #[cfg(all(test, target_os = "windows"))]
-    let known_capability = known_capability.or_else(|| {
-        // An opted-in fixture supplies the computer plane in place of the
-        // native identity reader. The catalog and per-row checks still run.
-        (planes
-            .computer
-            .as_ref()
-            .is_ok_and(|plane| plane.wire_dispatch_for_test)
-            && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some()))
-        .then_some(name)
-    });
-    #[cfg(target_os = "linux")]
-    let known_capability = known_capability.or_else(|| {
-        let desktop = if name == flat_tools::COMPUTER_USE {
-            !planes.computer_admitted.is_empty()
-        } else {
-            computer_capability::servable(name).is_some()
-                && !matches!(
-                    planes.computer,
-                    Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews)
-                )
-        };
-        desktop.then_some(name)
-    });
-    #[cfg(windows)]
-    let known_capability = known_capability.or_else(|| {
-        (browser_admitted
-            && planes.enforce_windows_browser_refusals()
-            && windows_withheld::legacy_tool_refusal(name).is_some())
-        .then_some(name)
-    });
+    let known_capability = admitted_capability(name, planes, browser_admitted);
     let Some(capability_name) = known_capability else {
         if matches!(name, flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE) {
             return tool_provider::send_error(
@@ -1443,7 +1525,12 @@ pub(super) async fn handle_tool_request_inner(
     if let Err(error) = tool_provider::check_tool_call(object, planes) {
         return tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await;
     }
-    if !accepted_facts.allows_capability(capability_name) {
+    let scope_capability = if name == flat_tools::ABILITY_USE {
+        flat_tools::ABILITY_USE_CAPABILITY
+    } else {
+        capability_name
+    };
+    if !accepted_facts.allows_capability(scope_capability) {
         return send_route_error(
             writer,
             ver,
@@ -1453,6 +1540,17 @@ pub(super) async fn handle_tool_request_inner(
             "capability_denied",
             "capability is outside the effective capability scope",
         )
+        .await;
+    }
+
+    if name == flat_tools::ABILITY_USE {
+        return Box::pin(crate::ability_use::handle(
+            &frame,
+            writer,
+            &accepted_facts,
+            planes,
+            object.get("arguments"),
+        ))
         .await;
     }
 
@@ -1469,20 +1567,8 @@ pub(super) async fn handle_tool_request_inner(
         .await;
     };
 
-    #[cfg(windows)]
-    if planes.enforce_windows_browser_refusals() {
-        if let Some(refusal) = windows_withheld::tool_dispatch_refusal(name, arguments) {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                refusal.code,
-                refusal.message,
-            )
-            .await;
-        }
+    if let Some((code, message)) = windows_tool_refusal(planes, name, arguments) {
+        return send_route_error(writer, ver, channel, epoch, corr, code, message).await;
     }
 
     let translated = if name == flat_tools::COMPUTER_USE {
@@ -1626,427 +1712,54 @@ pub(super) async fn handle_tool_request_inner(
         )
         .await;
     }
-    let (name, arguments) = match translated.as_ref() {
-        Some(flat_tools::FlatDispatch::Computer {
-            capability,
-            arguments,
-        })
-        | Some(flat_tools::FlatDispatch::Browser {
-            capability,
-            arguments,
-        }) => (capability.as_str(), arguments),
-        Some(flat_tools::FlatDispatch::BrowserKey { arguments, .. }) => (browser::CLICK, arguments),
-        Some(flat_tools::FlatDispatch::Management { .. }) => unreachable!("returned above"),
-        Some(flat_tools::FlatDispatch::UserBrowser { .. }) => unreachable!("returned above"),
-        None => (name, arguments),
+    let dispatch = match translated.as_ref() {
+        Some(dispatch) => crate::ability_runtime::PlaneDispatch::Flat(dispatch),
+        None => crate::ability_runtime::PlaneDispatch::Legacy { name, arguments },
     };
-
-    if accepted_facts.flow_id.is_some() && !accepted_facts.acts_as_agent {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("unattended_flow"),
-        )
-        .await;
-    }
-    if accepted_facts.flow_id.is_some()
-        && matches!(
-            name,
-            "computer.takeover_move"
-                | "computer.takeover_click"
-                | "computer.takeover_drag"
-                | "computer.takeover_scroll"
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("takeover_not_for_flows"),
-        )
-        .await;
-    }
-    if codemode::legacy_run(&accepted_facts)
-        && matches!(
-            name,
-            "computer.takeover_move"
-                | "computer.takeover_click"
-                | "computer.takeover_drag"
-                | "computer.takeover_scroll"
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            agent_run_consent_refusal(),
-        )
-        .await;
-    }
-    if browser_session::CONTROL_TOOLS.contains(&name) {
-        // The admission refusal is a reply of this capability like any other,
-        // so it goes through the same boundary. A refusal returned from above
-        // `finish_reply` is never checked against the declared vocabulary, and
-        // it is the reply a caller on a misconfigured route receives first.
-        let result = match accepted_facts.control_operation_refusal(name) {
-            Some(refusal) => json!({
-                "outcome": "authorization_denied",
-                "reason": refusal.reason_code(),
-                "remedy": accepted_facts.control_refusal_remedy(refusal),
-            }),
-            None => handle_browser_control(name, arguments, &accepted_facts, planes).await,
-        };
-        return match planes.browser.finish_reply(name, result) {
-            Ok(result) => send_tool_response(writer, ver, channel, epoch, corr, result).await,
-            Err(error) => {
-                send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    browser::RESULT_SCHEMA_VIOLATION_CODE,
-                    &format!(
-                        "the capability reply violated its frozen result schema ({error}); the \
-                         operation may already have completed, so do not retry it based on this \
-                         response"
-                    ),
-                )
-                .await
-            }
-        };
-    }
-
-    // Routed by which plane serves the capability, before the browser handler
-    // sees it. The two planes share a request envelope and nothing else, so a
-    // computer capability reaching the browser handler would be reported as an
-    // unknown method -- a refusal that describes the wrong subsystem.
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    if let Some(servable) = computer_capability::servable(name) {
-        let clock = planes.lease_clock.as_ref();
-
-        // Refused unless the release gates admitted it, so serving and
-        // advertising answer to the same authority.
-        //
-        // Withholding a capability from the manifest is not by itself a gate.
-        // Every capability name is fixed in the action vocabulary, which is a
-        // published artifact, so a caller can name one without having seen it
-        // in a manifest -- and before this check such a request was served.
-        //
-        // The code is the same one the browser plane answers for a withheld
-        // tool, because it means the same thing: this build knows the name and
-        // does not serve it. A consumer keys its handling on the code, and two
-        // spellings of one fact would force it to keep a per-plane list.
-        #[cfg(not(target_os = "linux"))]
-        if !planes.computer_admitted.contains(name) {
-            let withheld = CapabilityWithheld::NotAdmitted;
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                withheld.reason_code(),
-                &format!("'{name}' is not served here: {}", withheld.remedy()),
-            )
-            .await;
-        }
-
-        // Distinct from withheld: the capability IS admitted, and this host
-        // could not build the plane that serves it (an audit journal that will
-        // not open, for instance). A caller can do nothing about a build that
-        // withholds; an operator can do something about a host that cannot.
-        let plane = match planes.computer.as_ref() {
-            Ok(plane) => plane,
-            Err(reason) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "computer_plane_unavailable",
-                    &format!("the computer plane could not be built on this host: {reason}"),
-                )
-                .await;
-            }
-        };
-        // Every production request registers its cancellation entry before the
-        // task that reaches here is spawned, so the absent case is a module bug
-        // rather than anything a caller can cause. It is a refusal and not an
-        // `expect` because the invariant lives at a DIFFERENT call site than the
-        // one that depends on it: a second entry point added later would satisfy
-        // the compiler, panic in a spawned task, and leave an indeterminate
-        // audit record instead of saying what was wrong. Refusing also cannot be
-        // mistaken for the other repair: handing out a never-cancels handle here
-        // would make the request uninterruptible and look like success.
-        let Some(cancel) = planes.cancellations.get((channel, epoch, corr)) else {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "request_not_interruptible",
-                "this request was not registered for interruption before dispatch; \
-                 it was refused rather than served without a way to stop it",
-            )
-            .await;
-        };
-        // Every computer capability passes the audit journal's dispatch
-        // commitment before its first input, so an unmarked witness after this
-        // point means nothing was dispatched.
-        call.commit_point_follows();
-        let context = computer_capability::ServeContext {
-            cancel,
-            // The durable agent identity, taken from the accepted bind
-            // rather than from the request: an identity a caller could
-            // choose is a lease granted to whoever asks for it.
-            grantee: &accepted_facts.identity.agent_project_id,
-            identity: cerebellum_core::journal::JournalIdentity {
-                witness: call.dispatch.clone(),
-                principal: accepted_facts
-                    .principal
-                    .as_ref()
-                    .map(|principal| format!("{principal:?}"))
-                    .unwrap_or_default(),
-                conversation_key: accepted_facts.identity.conversation_key.clone(),
-                agent_project_id: accepted_facts.identity.agent_project_id.clone(),
-                session_kind: accepted_facts.identity.session_kind,
-                origin: accepted_facts.identity.origin.clone(),
-                computer_order: None,
-            },
-            management: &planes.management,
-            consent: consent_context(planes, &accepted_facts, writer, channel, epoch),
-            clock,
-            // Wall-clock rather than the lease clock: this stamps a
-            // journal entry a person may later read against other
-            // records, where the lease clock only answers whether one
-            // moment came after another inside this process.
-            now_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_millis() as u64)
-                .unwrap_or_default(),
-        };
-        #[cfg(all(test, target_os = "macos"))]
-        let result = if let Some(scripted) = &planes.computer_for_test {
-            scripted
-                .serve(servable, arguments, context, |_grant| {
-                    computer_capability::native_capture_backend()
-                })
-                .await
-        } else {
-            plane
-                .serve(servable, arguments, context, |_grant| {
-                    computer_capability::native_capture_backend()
-                })
-                .await
-        };
-        #[cfg(not(all(test, target_os = "macos")))]
-        let result = plane
-            .serve(servable, arguments, context, |_grant| {
-                computer_capability::native_capture_backend()
-            })
-            .await;
-        // A call whose route unbound while it waited on a person has nobody
-        // to answer; its reply is dropped rather than sent to a closed route.
-        if planes.routes.get(channel, epoch).is_none() {
-            return Ok(());
-        }
-        return match result {
-            Ok(result) => {
-                // The read's screenshot is thousands of bytes no program can
-                // return, so it also leaves with a handle Broca can resolve.
-                let mut result = result;
-                mint_image_handle(planes, &accepted_facts, &mut result);
-                private_content::send_reply(
-                    planes,
-                    &accepted_facts,
-                    private_content::ReplyPlane::DesktopApp,
-                    writer,
-                    (ver, channel, epoch, corr),
-                    result,
-                )
-                .await
-            }
-            Err(error) => {
-                send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "computer_result_schema_violation",
-                    &format!(
-                        "the capability reply violated its frozen result schema ({error}); the \
-                         operation may already have completed, so do not retry it based on this \
-                         response"
-                    ),
-                )
-                .await
-            }
-        };
-    }
-
-    // ADMISSION AT THE TOP OF THIS FUNCTION ALREADY MADE THIS PARSE TOTAL, and
-    // that is the problem with leaving the branch to something else: the
-    // invariant lives in `dispatchable_tool_with_browser`, a different function
-    // in a different part of this file, and a change there resurrects this arm
-    // for whoever is reading THAT code. So this answers rather than delegating,
-    // and it answers the SAME route-level envelope the admission check sends --
-    // a resurrection then returns the reply the wire already documents instead
-    // of a second spelling nobody tests.
-    //
-    // It used to call `browser::handle_tool`, which re-parsed the name it had
-    // just been told does not parse and could therefore only ever return a
-    // reply BODY of `{"outcome": "unknown_method"}` -- no `context`, which
-    // `reply_schema` makes required, so it would have failed its own schema had
-    // anything validated it. That helper is gone; nothing else called it.
-    if name == browser::fill::FILL_LOGIN {
-        // A fill marks the dispatch commitment before its first CDP command,
-        // so an unmarked witness proves nothing reached the page.
-        call.commit_point_follows();
-        let result = Box::pin(login_fill_consent::serve(
-            planes,
-            &accepted_facts,
-            (channel, epoch, corr),
-            arguments,
-            BROWSER_CONSENT_PARK_LIMIT
-                .try_with(|limit| *limit)
-                .unwrap_or(Duration::from_secs(120)),
-        ))
-        .await;
-        if planes.routes.get(channel, epoch).is_none() {
-            return Ok(());
-        }
-        if TerminalArbiter::current().is_some_and(|terminal| terminal.answered_by_cancel()) {
-            return Ok(());
-        }
-        return match result {
-            Ok(result) => {
-                // A browser screenshot leaves with a handle its bytes resolve
-                // by, so a program can pass it to a model call.
-                let mut result = result;
-                mint_image_handle(planes, &accepted_facts, &mut result);
-                if should_say_no_handle(&result) {
-                    tool_result::image_handle_note(NO_HANDLE_NOTE.to_owned());
-                }
-                private_content::send_reply(
-                    planes,
-                    &accepted_facts,
-                    private_content::ReplyPlane::OwnBrowser,
-                    writer,
-                    (ver, channel, epoch, corr),
-                    result,
-                )
-                .await
-            }
-            Err(error) => {
-                send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    browser::RESULT_SCHEMA_VIOLATION_CODE,
-                    &format!(
-                        "the capability reply violated its frozen result schema ({error}); the \
-                         operation may already have completed, so do not retry it based on this \
-                         response"
-                    ),
-                )
-                .await
-            }
-        };
-    }
-    let Some(capability) = browser::BrowserCapability::parse(name) else {
-        let withheld = CapabilityWithheld::Unknown;
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            withheld.reason_code(),
-            &format!("'{name}' is not served here: {}", withheld.remedy()),
-        )
-        .await;
-    };
-    // These browser capabilities all pass `BrowserPlane::commit` before any
-    // CDP command. `wait_for` has no dispatch commitment, so for it an
-    // unmarked witness proves nothing.
-    if capability != browser::BrowserCapability::WaitFor {
-        call.commit_point_follows();
-    }
-    let serve = Box::pin(serve_browser_with_consent(
-        planes,
-        &accepted_facts,
-        writer,
-        (channel, epoch, corr),
-        capability,
-        arguments,
-        BROWSER_CONSENT_PARK_LIMIT
-            .try_with(|limit| *limit)
-            .unwrap_or(Duration::from_secs(120)),
-    ));
-    let result = match translated.as_ref() {
-        Some(flat_tools::FlatDispatch::BrowserKey { key, .. }) => {
-            browser::keys::PRESS_KEY.scope(*key, serve).await
-        }
-        _ => serve.await,
-    };
-    if planes.routes.get(channel, epoch).is_none() {
-        return Ok(());
-    }
-    // A Cancel already chose this call's reply in its terminal arbiter
-    // (`{"outcome":"cancelled","context":null}` before dispatch, or the
-    // uncertain-dispatch body after it). The call's own cancelled reply from
-    // its site card carries the route's context instead, so sending it would
-    // let scheduling decide which body the caller gets; send nothing.
-    if TerminalArbiter::current().is_some_and(|terminal| terminal.answered_by_cancel()) {
-        return Ok(());
-    }
-    match result {
-        Ok(result) => {
-            // A browser screenshot leaves with a handle its bytes resolve by,
-            // so a program can pass it to a model call.
-            let mut result = result;
-            mint_image_handle(planes, &accepted_facts, &mut result);
-            if should_say_no_handle(&result) {
+    use crate::ability_runtime::{PlaneCall, SeamOutcome};
+    let reply = Box::pin(
+        PlaneCall::direct(planes, &accepted_facts, (channel, epoch, corr), call).dispatch(dispatch),
+    )
+    .await;
+    match reply.outcome {
+        SeamOutcome::Reply {
+            mut value,
+            plane: Some(plane),
+        } => {
+            mint_image_handle(planes, &accepted_facts, &mut value);
+            if matches!(plane, private_content::ReplyPlane::OwnBrowser)
+                && should_say_no_handle(&value)
+            {
                 tool_result::image_handle_note(NO_HANDLE_NOTE.to_owned());
             }
             private_content::send_reply(
                 planes,
                 &accepted_facts,
-                private_content::ReplyPlane::OwnBrowser,
+                plane,
                 writer,
                 (ver, channel, epoch, corr),
-                result,
+                value,
             )
             .await
         }
-        Err(error) => {
+        SeamOutcome::Reply { value, plane: None } => {
+            send_tool_response(writer, ver, channel, epoch, corr, value).await
+        }
+        SeamOutcome::RouteError(error) => {
             send_route_error(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                browser::RESULT_SCHEMA_VIOLATION_CODE,
-                &format!(
-                    "the capability reply violated its frozen result schema ({error}); the \
-                     operation may already have completed, so do not retry it based on this \
-                     response"
-                ),
+                &error.code,
+                &error.message,
             )
             .await
+        }
+        SeamOutcome::Suppressed => Ok(()),
+        SeamOutcome::GuardRefused(_) | SeamOutcome::OutOfReach => {
+            unreachable!("direct dispatch has no invocation guard")
         }
     }
 }
@@ -2077,7 +1790,7 @@ pub async fn handle_browser_consent_deadline_for_test(
 pub(super) async fn serve_browser_with_consent(
     planes: &Planes,
     facts: &AcceptedBindFacts,
-    _writer: &mpsc::Sender<Frame>,
+    conversation_key: &str,
     request: (u16, u32, u64),
     capability: browser::BrowserCapability,
     arguments: &Value,
@@ -2139,6 +1852,28 @@ pub(super) async fn serve_browser_with_consent(
     let (Some(origins), Some(hazards), Some(tier)) = (origins, hazards, tier) else {
         return Ok(reply);
     };
+    let invocation = crate::grant_enforcement::current_invocation();
+    if let Some(guard) = &invocation {
+        if capability != browser::BrowserCapability::Navigate {
+            if let Err(refusal) = planes
+                .browser
+                .check_live_site(&facts.identity, guard, false)
+                .await
+            {
+                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                return Ok(reply);
+            }
+        }
+        // A navigation can request consent for a redirected document, not
+        // just the URL the guest supplied. Never ask about an unpicked site.
+        for origin in &origins {
+            if let Err(refusal) = guard.check_origin(Some(origin)) {
+                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                return Ok(reply);
+            }
+        }
+    }
+    let detached = codemode::active() || (invocation.is_some() && codemode::program());
     let Ok((mut pending, Some(mut question))) = planes
         .management
         .open_in_call_browser_grant(
@@ -2161,7 +1896,13 @@ pub(super) async fn serve_browser_with_consent(
         return planes.browser.finish_reply(capability.name(), reply);
     }
     use cingulate_client::desk::{Ending, InCall, LetGo};
-    let live = match browser_consent::live(facts, planes, request.0, request.1) {
+    let live = match browser_consent::live_for_conversation(
+        facts,
+        planes,
+        request.0,
+        request.1,
+        conversation_key,
+    ) {
         Ok(live) => live,
         Err(ending) => {
             browser_consent::settle_failed(
@@ -2195,7 +1936,7 @@ pub(super) async fn serve_browser_with_consent(
         &mut session,
         cingulate_client::card::CardKind::WebsiteAccessInCall,
         &question,
-        codemode::active(),
+        detached,
         approvals.device_check,
     )
     .await
@@ -2213,17 +1954,26 @@ pub(super) async fn serve_browser_with_consent(
         }
     };
     pending["ask_id"] = json!(id);
-    if codemode::active() {
+    if detached {
         pending["context"] = reply["context"].clone();
         return planes.browser.finish_reply(capability.name(), pending);
     }
     let mut drain = planes.drain_signal.subscribe();
     let mut draining = false;
+    let invocation_ended = async {
+        match &invocation {
+            Some(guard) => {
+                guard.wait_for_refusal().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
     let cancelled = async {
         tokio::select! {
             biased;
             _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Withdraw },
-            _ = cancel.cancelled() => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(&facts.identity.conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
+            _ = cancel.cancelled() => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
+            _ = invocation_ended => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
         }
     };
     let guard = call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
@@ -2233,6 +1983,19 @@ pub(super) async fn serve_browser_with_consent(
     drop(parked);
     match ending {
         InCall::Settled(_) if matches!(settled, management::BrowserGrantSettlement::Granted(_)) => {
+            if let Some(guard) = &invocation {
+                if capability != browser::BrowserCapability::Navigate {
+                    if let Err(refusal) = planes
+                        .browser
+                        .check_live_site(&facts.identity, guard, false)
+                        .await
+                    {
+                        crate::ability_runtime::CommitRefusals::current()
+                            .record_before_input(refusal);
+                        return Ok(reply);
+                    }
+                }
+            }
             if !browser_held::can_resume(arguments) || capability.name() == "browser.click_point" {
                 return Ok(
                     json!({"outcome":"not_started", "detail":{"consent":"approved","ask_id":id}, "remedy":"Approved; call again to run it."}),
@@ -2420,7 +2183,13 @@ pub(super) async fn handle_browser_control(
             } else if let Some(service) = planes.launch_service.clone() {
                 let accepted = accepted.clone();
                 let id = browser_session_id.clone();
+                let invocation = crate::grant_enforcement::current_invocation();
                 match tokio::task::spawn_blocking(move || {
+                    // The launcher can start after waiting in the blocking
+                    // pool. Check the invocation at the point it can launch.
+                    if invocation.is_some_and(|guard| guard.check().is_err()) {
+                        return Err(json!({"outcome":"launch_cancelled"}));
+                    }
                     let holder = accepted
                         .flow_id
                         .as_ref()

@@ -1,0 +1,554 @@
+//! The outer ability tool owns admission, grant lookup, and the reply.
+
+#[cfg(test)]
+mod tests;
+mod values;
+
+use std::sync::Arc;
+
+use cerebellum_ability::package::Package;
+use serde_json::{json, Value};
+use tokio::{sync::mpsc, time::Instant};
+
+use crate::{
+    ability_grants::{
+        card_picks::OfferedPicks,
+        turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
+        AbilityGrants, GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
+    },
+    ability_runtime::{grant_required, refusal, Failure, Progress},
+    cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
+    journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
+    management_dispatch::ability_access::{
+        builtins, package_refusal, pick_refusal, resolve_package,
+    },
+    AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
+};
+
+pub(super) fn is_request(frame: &Frame) -> bool {
+    serde_json::from_slice::<Value>(&frame.body)
+        .is_ok_and(|body| body["name"] == crate::flat_tools::ABILITY_USE)
+}
+
+/// A kept result is not a second invocation, but it still contains data read
+/// under the agent's grant. Never return it after that grant stops covering.
+pub(super) fn check_replay(
+    planes: &Planes,
+    agent: &str,
+    body: &Value,
+    stamp: Option<Stamp>,
+) -> Option<Value> {
+    let body = body.get("structuredContent").unwrap_or(body);
+    let name = body.get("ability")?.as_str()?;
+    let result = (|| {
+        let store = planes
+            .management
+            .ability_grants
+            .as_ref()
+            .ok_or(StoreError::DataHomeUnavailable)?;
+        let current = store.snapshot(agent, name)?;
+        let version = resolve_package(planes, name)
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(AbilityVersion::from_package);
+        Ok::<_, StoreError>(
+            stamp == Some(current.stamp)
+                && version.is_some_and(|version| {
+                    current
+                        .row
+                        .is_some_and(|row| row.covers(&version.reach, version.acts))
+                }),
+        )
+    })();
+    let refusal = match result {
+        Ok(true) => return None,
+        Ok(false) => grant_required(),
+        Err(error) => error.into(),
+    };
+    match refusal {
+        Failure::Reply(reply) => Some(reply),
+        Failure::Stopped => unreachable!("replay refusals carry a reply"),
+    }
+}
+
+pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
+    let head = facts.head_context();
+    let stamp = head.scope.as_ref()?;
+    // Basal runs flows for agents; its bind project is not the agent's identity.
+    // The accepted flow route must delegate to the agent identified by the stamp.
+    let eligible = if facts.flow_id.is_some() {
+        cerebellum_core::identity::flow_carrier_admitted(stamp, &head.principal)
+            && head.acts_as_agent
+    } else {
+        stamp.owner_authorized
+            && cerebellum_core::principal::is_prefrontal(&stamp.owner)
+            && head
+                .principal
+                .as_ref()
+                .is_some_and(cerebellum_core::principal::is_prefrontal)
+            && stamp.attributes.flow_id.is_none()
+    };
+    let agent = stamp.attributes.agent_id.as_deref()?;
+    (eligible
+        && head.agent_project_id_attested
+        && agent == head.identity.agent_project_id
+        && !agent.is_empty())
+    .then_some(agent)
+}
+
+pub(super) async fn handle(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    arguments: Option<&Value>,
+) -> Result<(), ModuleError> {
+    let gate =
+        TerminalArbiter::current().unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
+    let call = Call {
+        frame,
+        writer,
+        facts,
+        planes,
+        gate,
+        deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
+        cancel: planes.cancellations.get((
+            frame.header.channel,
+            frame.header.epoch,
+            frame.header.corr,
+        )),
+    };
+    let mut audit = Audit::default();
+    let started = Instant::now();
+    let result = call.run(arguments, &mut audit).await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(Failure::Reply(body)) => body["outcome"].as_str().expect("typed refusal"),
+        Err(Failure::Stopped) => "stopped",
+    };
+    let recorded = audit
+        .record(&call, outcome, started.elapsed().as_millis())
+        .await;
+    if call.gate.gate.stopped()
+        || planes
+            .routes
+            .get(frame.header.channel, frame.header.epoch)
+            .is_none()
+    {
+        return Ok(());
+    }
+    let mut reply = match result {
+        Ok(reply) if recorded.is_ok() => reply,
+        Ok(_) => json!({"outcome": "journal_unavailable"}),
+        Err(Failure::Stopped) => return Ok(()),
+        Err(Failure::Reply(reply)) => reply,
+    };
+    if let (None, Some(stamp), Some(key)) = (
+        reply.get("outcome"),
+        audit.stamp,
+        crate::call_context::current_call_key(),
+    ) {
+        planes.calls.bind_ability_stamp(
+            crate::journal::call_records::principal_label(facts.principal.as_ref()),
+            key,
+            stamp,
+        );
+    }
+    if reply.get("outcome").is_some() {
+        audit.progress.annotate_failure(&mut reply);
+    }
+    let h = &frame.header;
+    crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+}
+
+struct Call<'a> {
+    frame: &'a Frame,
+    writer: &'a mpsc::Sender<Frame>,
+    facts: &'a AcceptedBindFacts,
+    planes: &'a Planes,
+    gate: Arc<TerminalArbiter>,
+    deadline: Option<Instant>,
+    cancel: Option<CancelHandle>,
+}
+
+impl Call<'_> {
+    async fn run(&self, arguments: Option<&Value>, audit: &mut Audit) -> Result<Value, Failure> {
+        let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
+        let store = self
+            .planes
+            .management
+            .ability_grants
+            .as_ref()
+            .ok_or(StoreError::DataHomeUnavailable)?;
+        store.check_usable()?;
+
+        let version = |name: &str| {
+            resolve_package(self.planes, name)
+                .ok()
+                .flatten()
+                .as_ref()
+                .map(AbilityVersion::from_package)
+        };
+        let publish = |change| self.planes.calls.events.ability_access_changed(change);
+        let choices = CallChoices {
+            planes: self.planes,
+            facts: self.facts,
+            gate: self.gate.clone(),
+        };
+        let settlement = TurnOnSettlement {
+            grants: store,
+            resolve: &version,
+            choices: &choices,
+            publish: &publish,
+        };
+        let live = if self.facts.flow_id.is_none() {
+            crate::consent_drain::live_call(self.frame, self.facts, self.planes).ok()
+        } else {
+            None
+        };
+        if let Some(live) = &live {
+            settlement
+                .drain_before_lookup(
+                    &self.planes.consent_drain,
+                    &self.planes.consent,
+                    live,
+                    Some(&self.planes.calls),
+                )
+                .await
+                .map_err(desk_failure)?;
+        }
+        if self.gate.gate.stopped() {
+            return Err(Failure::Stopped);
+        }
+
+        let request = values::Arguments::parse(arguments)?;
+        let (package, grant) = match store.resolve_named(
+            agent,
+            request.ability,
+            || resolve_package(self.planes, request.ability),
+            |_| Default::default(),
+            publish,
+        )? {
+            NamedResolution::Resolved { ability, grant } => (ability, grant),
+            NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
+                return Err(unknown(store, self.planes, agent)?);
+            }
+            NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
+            NamedResolution::Invalid(error) => return Err(Failure::Reply(package_refusal(error))),
+        };
+        audit.resolved(&package);
+        let manifest = package.manifest();
+        let operation = operations(&package)
+            .iter()
+            .find(|op| op["name"] == request.action)
+            .ok_or_else(|| {
+                Failure::Reply(json!({"outcome": "ability_unknown_action",
+                "detail": {"operations": operation_names(&package)}}))
+            })?;
+        let action = operation["name"]
+            .as_str()
+            .expect("validated operation name");
+        audit.operation = Some(action.to_owned());
+        let prepared = values::prepare(&package, operation, request.input, self.deadline)?;
+
+        let version = AbilityVersion::from_package(&package);
+        let (row, stamp) = match grant
+            .row
+            .filter(|row| row.covers(&version.reach, version.acts))
+        {
+            Some(row) => (Box::new(row), grant.stamp),
+            None if self.facts.flow_id.is_some() => return Err(grant_required()),
+            None => {
+                let live = live
+                    .as_ref()
+                    .ok_or_else(|| desk_failure(Ending::NoCard(NoCard::NoAgentSession)))?;
+                Box::pin(self.turn_on(live, &settlement, &package, &version, agent)).await?
+            }
+        };
+        let guard = InvocationGuard::bind(
+            store,
+            &row,
+            stamp,
+            version.clone(),
+            self.deadline,
+            self.cancel.clone(),
+        )?;
+        crate::grant_enforcement::track_invocation(&guard);
+        let result =
+            Box::pin(self.invoke(prepared, operation, &guard, &mut audit.progress)).await?;
+        values::check_output(&package, action, &result, self.deadline)?;
+        audit.stamp = Some(stamp);
+        Ok(
+            json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
+        )
+    }
+
+    async fn invoke(
+        &self,
+        prepared: values::PreparedInput<'_>,
+        _operation: &Value,
+        guard: &Arc<InvocationGuard>,
+        progress: &mut Progress,
+    ) -> Result<Value, Failure> {
+        match prepared {
+            values::PreparedInput::Native(call) => {
+                let result = self
+                    .planes
+                    .management
+                    .abilities
+                    .read_guarded(
+                        &self.planes.browser,
+                        self.facts,
+                        self.gate.clone(),
+                        call,
+                        guard,
+                        || progress.host_calls += 1,
+                    )
+                    .await;
+                guard.end(match &result {
+                    Ok(Some(_)) => "ok",
+                    Ok(None) => "cancelled",
+                    Err((code, _)) => code,
+                });
+                result
+                    .map_err(|(code, message)| match code {
+                        "ability_grant_required" => grant_required(),
+                        "ability_out_of_reach" => {
+                            Failure::Reply(json!({"outcome": code, "detail": {"kind": "store"}}))
+                        }
+                        "cancelled" => Failure::Stopped,
+                        _ if message.is_empty() => refusal(code),
+                        _ => Failure::Reply(json!({"outcome": code, "message": message})),
+                    })?
+                    .ok_or(Failure::Stopped)
+            }
+            values::PreparedInput::Packaged {
+                input: _input,
+                module: _module,
+            } => {
+                #[cfg(feature = "test-support")]
+                {
+                    // Wire calls always carry their admitted deadline, including
+                    // time already spent on preparation and consent.
+                    let deadline = self.deadline.ok_or_else(|| refusal("ability_deadline"))?;
+                    self.gate.register_packaged_invocation();
+                    crate::ability_runtime::Invocation {
+                        planes: self.planes,
+                        facts: self.facts,
+                        terminal: Arc::clone(&self.gate),
+                        guard: Arc::clone(guard),
+                        cancel: self.cancel.clone(),
+                        deadline,
+                        request: (
+                            self.frame.header.channel,
+                            self.frame.header.epoch,
+                            self.frame.header.corr,
+                        ),
+                        acts: _operation["acts"]
+                            .as_bool()
+                            .expect("validated operation acts"),
+                    }
+                    .run(
+                        _module.to_vec(),
+                        _operation["name"]
+                            .as_str()
+                            .expect("validated operation name")
+                            .to_owned(),
+                        _input,
+                        progress,
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "test-support"))]
+                {
+                    guard.end("ability_unavailable");
+                    Err(refusal("ability_unavailable"))
+                }
+            }
+        }
+    }
+
+    async fn turn_on(
+        &self,
+        live: &crate::cingulate_client::live_call::LiveCall,
+        settlement: &TurnOnSettlement<'_>,
+        package: &Package,
+        version: &AbilityVersion,
+        agent: &str,
+    ) -> Result<(Box<GrantRow>, Stamp), Failure> {
+        let mut session = self
+            .planes
+            .consent
+            .session(live)
+            .await
+            .map_err(|error| desk_failure(Ending::of_refusal(&error)))?;
+        let picks = OfferedPicks::read_attended_miss(
+            &session,
+            self.planes,
+            self.facts,
+            self.gate.clone(),
+            &version.reach,
+            |_| None,
+        )
+        .await
+        .map_err(|error| pick_refusal(error).map_or(Failure::Stopped, Failure::Reply))?;
+        let name = match self.planes.management.ability_fleet_identity() {
+            Some(fleet) => fleet.name(agent).await,
+            None => None,
+        };
+        let filing = settlement
+            .grants
+            .file_turn_on(&mut session, package, picks, name.as_deref())
+            .await
+            .map_err(|error| match error {
+                FilingError::Store(error) => error.into(),
+                FilingError::Desk(ending) => desk_failure(ending),
+            })?;
+
+        let h = &self.frame.header;
+        let context =
+            crate::consent_context(self.planes, self.facts, self.writer, h.channel, h.epoch);
+        let _parked = context
+            .park_guard
+            .as_ref()
+            .map(|guard| guard.park_on_consent());
+        let _park_clock = crate::computer_capability::park_clock();
+        let mut drain = context.drain.clone();
+        let cancelled = async {
+            tokio::select! {
+                biased;
+                _ = drain.wait_for(|draining| *draining) => LetGo::Withdraw,
+                _ = self.gate.watch_reply() => {
+                    if context.route.route_open() && context.route.conversation_open() {
+                        LetGo::Detach
+                    } else {
+                        LetGo::Withdraw
+                    }
+                }
+            }
+        };
+        let answer = settlement
+            .await_filed(&mut session, &filing, context.park_limit, cancelled)
+            .await;
+        if let Some(reply) = answer.denial_reply() {
+            return Err(Failure::Reply(reply));
+        }
+        match answer {
+            CallAnswer::Covered { row, stamp } => Ok((row, stamp)),
+            CallAnswer::Store(error) => Err(error.into()),
+            CallAnswer::Desk(InCall::Pending { ask_id }) => {
+                Err(Failure::Reply(desk::pending_reply(&ask_id)))
+            }
+            CallAnswer::Desk(InCall::Settled(ending)) => Err(desk_failure(ending)),
+            CallAnswer::Desk(InCall::Cancelled | InCall::RouteClosed) => Err(Failure::Stopped),
+            CallAnswer::Denied(_) => unreachable!("denials carry a reply"),
+        }
+    }
+}
+
+fn desk_failure(ending: Ending) -> Failure {
+    match ending {
+        Ending::NoCard(NoCard::CallEnded) => Failure::Stopped,
+        Ending::NoCard(why @ (NoCard::AbilityCardUnsupported | NoCard::AbilityCardBusy)) => {
+            Failure::Reply(json!({"outcome": why.reason(), "remedy": why.remedy()}))
+        }
+        Ending::NoCard(why) => Failure::Reply(json!({
+            "outcome": "consent_unavailable", "detail": {"reason": why.reason()}, "remedy": why.remedy(),
+        })),
+        _ => refusal("consent_unavailable"),
+    }
+}
+
+fn operations(package: &Package) -> &[Value] {
+    package.manifest()["operations"]
+        .as_array()
+        .expect("validated operations")
+}
+
+fn operation_names(package: &Package) -> Vec<&Value> {
+    operations(package)
+        .iter()
+        .map(|operation| &operation["name"])
+        .collect()
+}
+
+fn unknown(store: &AbilityGrants, planes: &Planes, agent: &str) -> Result<Failure, StoreError> {
+    let rows = store.rows_for_agent(agent)?;
+    let mut abilities: Vec<_> = builtins(planes.management.abilities.platform)
+        .map(|package| {
+            let version = AbilityVersion::from_package(&package);
+            let turned_on = rows.iter().any(|row| {
+                row.ability == version.ability && row.covers(&version.reach, version.acts)
+            });
+            json!({"ability": version.ability, "title": package.manifest()["title"],
+            "operations": operation_names(&package), "turned_on": turned_on})
+        })
+        .collect();
+    abilities.sort_by(|a, b| a["ability"].as_str().cmp(&b["ability"].as_str()));
+    Ok(Failure::Reply(
+        json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
+    ))
+}
+
+#[derive(Default)]
+struct Audit {
+    resolved: Option<Value>,
+    operation: Option<String>,
+    progress: Progress,
+    stamp: Option<Stamp>,
+}
+
+impl Audit {
+    fn resolved(&mut self, package: &Package) {
+        self.resolved = Some(json!({
+            "ability": package.manifest()["name"], "version": package.manifest()["version"],
+            "package_digest": package.package_digest(),
+        }));
+    }
+
+    async fn record(
+        &self,
+        call: &Call<'_>,
+        outcome: &str,
+        duration_ms: u128,
+    ) -> Result<(), crate::journal::JournalError> {
+        let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
+        if self.resolved.is_some() {
+            detail["host_calls"] = json!(self.progress.host_calls);
+        }
+        if let Some(operation) = &self.operation {
+            detail["operation"] = json!(operation);
+        }
+        detail["event"] = json!(crate::flat_tools::ABILITY_USE);
+        detail["outcome"] = json!(outcome);
+        detail["duration_ms"] = json!(duration_ms as u64);
+        call.planes
+            .browser
+            .with_ability_journal(|store| {
+                let Some(store) = store else { return Ok(()) };
+                store.commit_policy_event(JournalEntry {
+                    format_version: crate::journal::FORMAT_VERSION.into(),
+                    sequence: 0,
+                    phase: Phase::PolicyEvent,
+                    identity: JournalIdentity {
+                        principal: crate::principal_label(&call.facts.principal),
+                        ..crate::browser::journal_identity(&call.facts.identity)
+                    },
+                    capability: None,
+                    intent_redacted: None,
+                    requested_severity: None,
+                    effective_severity: None,
+                    grant_decision: GrantDecision::not_reached(),
+                    governing_observation: GoverningObservation::observation_not_required(),
+                    action: None,
+                    locator: None,
+                    snapshot_ids: Vec::new(),
+                    outcome: None,
+                    payload: None,
+                    detail: Some(detail),
+                })
+            })
+            .await
+    }
+}

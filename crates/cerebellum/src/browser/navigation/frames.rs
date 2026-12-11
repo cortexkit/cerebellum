@@ -800,6 +800,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     live_origin,
                 });
             }
+            observation.documents = Some(retained_before.into_iter().cloned().collect());
             if subtree.is_none() && !omitted_frames.is_empty() {
                 if let Some(notice) = observation
                     .records
@@ -1370,6 +1371,9 @@ mod tests {
                     &mut clock,
                 )
                 .expect("a silent frame owner must not discard the main document");
+            let documents = observation.documents.as_ref().unwrap();
+            assert_eq!(documents.len(), 1);
+            assert_eq!(documents[0].frame_id, "main");
             assert!(observation.records.iter().any(|r| r.name == "Same frame"));
             assert!(observation
                 .records
@@ -1432,6 +1436,7 @@ mod tests {
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let mut observation = BrowserSnapshotObservation {
+                documents: None,
                 records: Vec::new(),
                 dom_text: None,
                 refs: Vec::new(),
@@ -1942,6 +1947,11 @@ mod tests {
             let observation = driver
                 .snapshot_classified("isolated-fixture", kind, 7, "http://127.0.0.1:9000/", 1000)
                 .unwrap();
+            let documents = observation.documents.as_ref().unwrap();
+            assert_eq!(documents.len(), 3);
+            assert!(documents
+                .iter()
+                .any(|frame| frame.origin == "http://localhost:9001"));
             assert!(observation.records.iter().any(|n| n.name == "Card number"));
             assert!(observation.records.iter().any(|n| n.name == "Pay"));
             assert!(observation.refs.iter().any(|r| r

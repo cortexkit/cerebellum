@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::ability_grants::InvocationGuard;
 use crate::agent_grants::GrantUse;
 #[cfg(any(windows, test))]
 use crate::computer_grants::process_approval::ProcessApprovalUse;
@@ -14,6 +15,7 @@ use crate::CancelHandle;
 pub(crate) struct CallGrants {
     active: std::sync::atomic::AtomicBool,
     rows: Mutex<Vec<GrantUse>>,
+    invocation: Mutex<Option<Arc<InvocationGuard>>>,
     #[cfg(any(windows, test))]
     processes: Mutex<Vec<ProcessApprovalUse>>,
     changed: tokio::sync::Notify,
@@ -34,6 +36,18 @@ impl CallGrants {
                 .any(|row| row.row().id == id)
     }
     pub(crate) fn is_live(&self) -> bool {
+        self.ordinary_grants_live() && self.invocation_live()
+    }
+
+    pub(crate) fn invocation_live(&self) -> bool {
+        self.invocation().is_none_or(|guard| guard.check().is_ok())
+    }
+
+    fn invocation(&self) -> Option<Arc<InvocationGuard>> {
+        self.invocation.lock().unwrap().clone()
+    }
+
+    pub(crate) fn ordinary_grants_live(&self) -> bool {
         #[cfg(any(windows, test))]
         {
             let processes = self.processes.lock().unwrap().clone();
@@ -78,6 +92,37 @@ impl CallGrants {
                 _ = notified => {},
                 _ = checks => return,
             }
+        }
+    }
+}
+
+pub(crate) fn track_invocation(guard: &Arc<InvocationGuard>) {
+    let _ = CALL_GRANTS.try_with(|grants| {
+        *grants.invocation.lock().unwrap() = Some(Arc::clone(guard));
+        // Do not notify `invalidated`: this grant refuses future commits, but
+        // the outer call still owns the refusal reply and its journal record.
+        if let Some(terminal) = crate::TerminalArbiter::current() {
+            terminal.gate.bind_grants(Arc::clone(grants));
+        }
+    });
+}
+
+pub(crate) fn current_invocation() -> Option<Arc<InvocationGuard>> {
+    CALL_GRANTS
+        .try_with(|grants| grants.invocation())
+        .ok()
+        .flatten()
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn inherit<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let grants = CALL_GRANTS.try_with(Arc::clone).ok();
+    async move {
+        match grants {
+            Some(grants) => CALL_GRANTS.scope(grants, future).await,
+            None => future.await,
         }
     }
 }

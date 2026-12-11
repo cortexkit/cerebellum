@@ -1,17 +1,33 @@
 //! The daemon's channel-zero operator confirmation seam.
 //!
 //! The module speaks the wire directly. Only a typed confirmed reply grants
-//! authority; a missing connection or any other reply leaves background mode.
+//! authority; a missing connection or any other reply fails closed.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
 use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
 
-const SUMMARY: &str = "Let agents bring apps to the front and type into them";
+pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(290);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    Declined,
+    Backoff { retry_after_ms: u64 },
+    PresenceUnavailable,
+    SummaryInvalid,
+    NotPermitted,
+    Unsupported,
+    NotConfirmed,
+    Timeout,
+    RouteClosed,
+    NoChannel,
+    Cancelled,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -70,12 +86,13 @@ impl Wire {
         self: &Arc<Self>,
         writer: &mpsc::Sender<Frame>,
         route: (u16, u32),
-    ) -> Result<(), Failure> {
-        let body = serde_json::to_vec(&OperatorConfirmRequest::new(SUMMARY, route.0, route.1))
-            .map_err(|_| Failure::SummaryInvalid)?;
+        summary: &str,
+    ) -> Result<(), Cause> {
+        let body = serde_json::to_vec(&OperatorConfirmRequest::new(summary, route.0, route.1))
+            .map_err(|_| Cause::SummaryInvalid)?;
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, corr, body)
-            .map_err(|_| Failure::PresenceUnavailable)?;
+            .map_err(|_| Cause::RouteClosed)?;
         let cancel = Frame::build(
             FrameType::Cancel,
             crate::control_flags(),
@@ -84,14 +101,14 @@ impl Wire {
             corr,
             Vec::new(),
         )
-        .map_err(|_| Failure::PresenceUnavailable)?;
+        .map_err(|_| Cause::RouteClosed)?;
         // Reserve withdrawal capacity before sending: Drop must not lose a
         // cancellation just because the call's egress queue has filled up.
         let withdrawal = writer
             .clone()
             .reserve_owned()
             .await
-            .map_err(|_| Failure::PresenceUnavailable)?;
+            .map_err(|_| Cause::RouteClosed)?;
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
@@ -103,12 +120,9 @@ impl Wire {
             withdrawal: Some((withdrawal, cancel)),
             sent: false,
         };
-        writer
-            .send(request)
-            .await
-            .map_err(|_| Failure::PresenceUnavailable)?;
+        writer.send(request).await.map_err(|_| Cause::RouteClosed)?;
         guard.sent = true;
-        let frame = receiver.await.map_err(|_| Failure::PresenceUnavailable)?;
+        let frame = receiver.await.map_err(|_| Cause::RouteClosed)?;
         guard.withdrawal = None;
         decode(&frame)
     }
@@ -136,30 +150,32 @@ impl Drop for Withdraw {
     }
 }
 
-fn decode(frame: &Frame) -> Result<(), Failure> {
+fn decode(frame: &Frame) -> Result<(), Cause> {
     if frame.header.ty == FrameType::Response {
         return match serde_json::from_slice::<OperatorConfirmReply>(&frame.body) {
             Ok(reply) if reply.outcome == "confirmed" => Ok(()),
-            _ => Err(Failure::PresenceUnavailable),
+            _ => Err(Cause::NotConfirmed),
         };
     }
-    let error = serde_json::from_slice::<ErrorBody>(&frame.body)
-        .map_err(|_| Failure::PresenceUnavailable)?;
+    let error =
+        serde_json::from_slice::<ErrorBody>(&frame.body).map_err(|_| Cause::PresenceUnavailable)?;
     Err(match error.code.as_str() {
         "operator_declined" => {
             let detail = error.detail.unwrap_or_default();
             if detail["reason"] == "backoff" {
-                Failure::Backoff {
+                Cause::Backoff {
                     retry_after_ms: detail["retry_after_ms"].as_u64().unwrap_or(30_000),
                 }
+            } else if detail["reason"] == "caller_cancelled" {
+                Cause::Cancelled
             } else {
-                Failure::Declined
+                Cause::Declined
             }
         }
-        "operator_summary_invalid" => Failure::SummaryInvalid,
-        "operator_request_not_permitted" | "not_registered" => Failure::NotPermitted,
-        "unsupported_control_frame" => Failure::Unsupported,
-        _ => Failure::PresenceUnavailable,
+        "operator_summary_invalid" => Cause::SummaryInvalid,
+        "operator_request_not_permitted" | "not_registered" => Cause::NotPermitted,
+        "unsupported_control_frame" => Cause::Unsupported,
+        _ => Cause::PresenceUnavailable,
     })
 }
 
@@ -174,16 +190,17 @@ tokio::task_local! {
     pub(crate) static CALL: Call;
 }
 
-pub(super) async fn confirm() -> Result<(), Failure> {
-    let call = CALL
-        .try_with(Clone::clone)
-        .map_err(|_| Failure::Unsupported)?;
+pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Cause> {
+    if summary.chars().count() > 200 || summary.chars().any(char::is_control) {
+        return Err(Cause::SummaryInvalid);
+    }
+    let call = call.ok_or(Cause::NoChannel)?;
     tokio::time::timeout(
-        super::app_use_approval::CONFIRM_LIMIT,
-        call.wire.request(&call.writer, call.route),
+        CONFIRM_LIMIT,
+        call.wire.request(&call.writer, call.route, summary),
     )
     .await
-    .unwrap_or(Err(Failure::PresenceUnavailable))
+    .unwrap_or(Err(Cause::Timeout))
 }
 
 #[cfg(test)]

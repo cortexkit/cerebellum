@@ -21,6 +21,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         no_expiry: enabled,
         secret_use_approval: false,
         card_picks: false,
+        card_presence: false,
     }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {
@@ -580,12 +581,10 @@ async fn a_dead_sessions_report_uses_any_live_call_but_agent_b_cannot_apply_agen
 }
 
 #[tokio::test(start_paused = true)]
-async fn every_generic_120_second_give_up_detaches_including_a_hung_await_and_user_browser_hold() {
+async fn every_legacy_generic_120_second_give_up_detaches_including_a_hung_await_and_user_browser_hold(
+) {
     for enabled in [false, true] {
-        for kind in CardKind::ALL
-            .into_iter()
-            .filter(|kind| *kind != CardKind::SecretUse)
-        {
+        for kind in legacy_card_kinds().filter(|kind| *kind != CardKind::SecretUse) {
             for hangs in [false, true] {
                 let peer = ScriptedCingulate::new();
                 peer.report_features(Some(features(enabled)));
@@ -716,5 +715,71 @@ fn secret_use_raises_the_registry_floor_only_on_its_first_save() {
             .unwrap()
             .get("cingulate-raised"),
         Some(&3)
+    );
+}
+
+#[test]
+fn ability_turn_on_raises_the_registry_floor_without_changing_legacy_save_bytes() {
+    use cerebellum_core::format_floor::read_floors;
+
+    let scratch = Scratch::new("turn-on-floor");
+    let store = scratch.store();
+    assert!(store.load().unwrap().is_empty());
+    assert!(!scratch.floor().exists());
+
+    let mut ordinary = saved_card(CardKind::LoginImport);
+    ordinary.session.owner = "registry-fixture".into();
+    let mut without_lifecycle = ordinary.clone();
+    without_lifecycle.lifecycle = CardLifecycle::default();
+    let mut secret = without_lifecycle.clone();
+    secret.kind = CardKind::SecretUse;
+    let legacy = [
+        (
+            without_lifecycle,
+            "821d0527140489c2c45672bd2c25eda22b558669bdc87dd3c3a8b3c052dcb223",
+        ),
+        (
+            ordinary,
+            "fb02517f1be981876ba49c50c6125c09e749774b1eaaf1f27d82504356b41633",
+        ),
+        (
+            secret.clone(),
+            "6b8dcf2aa9854b4aab89d6949286b51c7ac874c7b1b755639244d4da855805ef",
+        ),
+    ];
+    let check_legacy = || {
+        for (card, hash) in &legacy {
+            store.save(std::slice::from_ref(card)).unwrap();
+            let bytes = std::fs::read(store.path()).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), *hash);
+            assert_eq!(&store.load().unwrap(), std::slice::from_ref(card));
+        }
+    };
+    check_legacy();
+
+    let mut turn_on = saved_card(CardKind::AbilityTurnOn);
+    turn_on.elicitation_id = "el_turn_on".into();
+    let mixed = [secret, turn_on];
+    for cards in [&mixed[1..], mixed.as_slice()] {
+        store.save(cards).unwrap();
+        let current: Value = serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(current["version"], 4);
+        assert_eq!(store.load().unwrap(), cards);
+        assert_eq!(
+            read_floors(&scratch.floor())
+                .unwrap()
+                .get("cingulate-raised"),
+            Some(&4)
+        );
+    }
+
+    // Saving only older card fields writes the older bytes again, but the
+    // recorded floor never falls once this build has written a v4 file.
+    check_legacy();
+    assert_eq!(
+        read_floors(&scratch.floor())
+            .unwrap()
+            .get("cingulate-raised"),
+        Some(&4)
     );
 }

@@ -1064,6 +1064,10 @@ async fn held_handoff_settles_as_interrupted_on_restart() {
 async fn unkeyed_present_is_not_held() {
     let scratch = Scratch::new();
     let (planes, _) = planes(&scratch, true);
+    let records = scratch.0.join("call_records.jsonl");
+    let floor = scratch.0.join("format-floor.json");
+    let records_before = std::fs::read(&records).unwrap();
+    let floor_before = std::fs::read(&floor).unwrap();
     bind(&planes, 9, reserved("prefrontal"), false).await;
     assert_eq!(
         present(&planes, None).await,
@@ -1071,8 +1075,8 @@ async fn unkeyed_present_is_not_held() {
     );
     call(&planes, 9, "browser_use", json!({"action":"resume"})).await;
     assert!(read(&planes, 9, None, None).await.entries.is_empty());
-    assert!(!scratch.0.join("call_records.jsonl").exists());
-    assert!(!scratch.0.join("format-floor.json").exists());
+    assert_eq!(std::fs::read(records).unwrap(), records_before);
+    assert_eq!(std::fs::read(floor).unwrap(), floor_before);
 }
 
 fn scan_leaks(bytes: &[u8]) -> Vec<&'static str> {

@@ -85,6 +85,21 @@ impl Planes {
         )
     }
 
+    /// Build isolated test planes that resolve packaged abilities from `folder`.
+    /// The harness must keep the folder and its entries stable during each load.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_ability_packages(
+        health: Arc<HealthState>,
+        folder: std::path::PathBuf,
+    ) -> Self {
+        let mut planes = Self::new(health);
+        Arc::get_mut(&mut planes.management)
+            .expect("new planes own their management plane")
+            .ability_package_folder = Some(folder);
+        planes
+    }
+
     pub(super) fn short_test_browser_config() -> BrowserConfig {
         BrowserConfig {
             executable_path: None,
@@ -243,13 +258,18 @@ impl Planes {
                 JournalPersistence::Isolated => browser_signed_in::SignedInDomains::default(),
             })
         });
-        let management = ManagementPlane::with_computer_grants(
+        let mut management = ManagementPlane::with_computer_grants(
             Arc::new(management::PlatformResolver::new()),
             computer_grants,
         )
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
+        if journal == JournalPersistence::Durable {
+            management.ability_grants = crate::ability_grants::AbilityGrants::production()
+                .ok()
+                .map(Arc::new);
+        }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),
             None => management,

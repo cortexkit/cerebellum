@@ -293,6 +293,7 @@ pub(super) async fn handle_control_request(
                 && !permissions::bind_admitted(&principal, &target)
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)
+                && !management_dispatch::ability_access::bind_admitted(&principal, &target)
                 && !view_reader
             {
                 return send_principal_denied(
@@ -368,6 +369,12 @@ pub(super) async fn handle_control_request(
             // delegation. Retaining it also lets call records name the scope
             // and lets its owner withdraw calls when the scope is revoked.
             .with_scope(scope);
+            if let Ok(peer) =
+                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
+            {
+                accepted_facts.operator_app = peer.operator_app;
+                accepted_facts.peer_build = peer.peer_build;
+            }
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
             if let Some(head) = head {

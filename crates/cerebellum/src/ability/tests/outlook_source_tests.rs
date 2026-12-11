@@ -492,20 +492,6 @@ async fn outlook_source_missing_running_and_guard_refusals_touch_no_members() {
             ] {
                 assert_refusal(&reserved(&planes, request).await, reason);
             }
-            let before = data.opened.load(Ordering::SeqCst);
-            let setup = body(
-                &reserved(
-                    &planes,
-                    json!({"method":SETUP,"params":{"token":token.as_str()}}),
-                )
-                .await,
-            );
-            assert_eq!(setup, json!({"state":"not_required"}));
-            assert_eq!(
-                data.opened.load(Ordering::SeqCst),
-                before,
-                "setup must not even attach"
-            );
         }
         assert_eq!(data.members.load(Ordering::SeqCst), 0);
         if attach_error.is_some() {
@@ -730,43 +716,16 @@ async fn outlook_source_late_session_drops_on_its_thread_after_deadline_reply() 
     assert_eq!(assert_session_threads(&data, 1).len(), 1);
 }
 
-struct OutlookBinding;
-impl BindingReader for OutlookBinding {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async {
-            Ok(BindingRecord {
-                install_id: "outlook-test".into(),
-                version: "1".into(),
-                _description: Value::Null,
-                entries: Platform::Windows
-                    .tokens()
-                    .iter()
-                    .map(|&token| BindingEntry {
-                        key: token.as_str().into(),
-                        token,
-                        ids: [id("bound").encode().unwrap()].into(),
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
-
 fn outlook_fixture(data: FakeFactory) -> (Planes, Arc<FakeFactory>) {
     let data = Arc::new(data);
     (planes_for(data.clone()), data)
 }
 
 fn planes_for(data: Arc<FakeFactory>) -> Planes {
-    let mut planes = fixture(
+    fixture(
         Arc::new(OutlookSource::new(Some(Arc::new(Factory(data))))),
         Platform::Windows,
-    );
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(OutlookBinding);
-    planes
+    )
 }
 
 fn outlook_call(token: Token, op: &str, args: Value) -> Value {

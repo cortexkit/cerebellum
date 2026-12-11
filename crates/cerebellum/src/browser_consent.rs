@@ -56,6 +56,22 @@ pub(crate) fn live(
     channel: u16,
     epoch: u32,
 ) -> Result<LiveCall, Ending> {
+    live_for_conversation(
+        facts,
+        planes,
+        channel,
+        epoch,
+        &facts.identity.conversation_key,
+    )
+}
+
+pub(crate) fn live_for_conversation(
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    channel: u16,
+    epoch: u32,
+    conversation_key: &str,
+) -> Result<LiveCall, Ending> {
     let stamp = crate::permission_scope::card_stamp(facts);
     if stamp.is_none() {
         return Err(Ending::NoCard(NoCard::NoAgentSession));
@@ -70,7 +86,7 @@ pub(crate) fn live(
             routes: Arc::clone(&planes.routes),
             channel,
             epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
+            conversation_key: conversation_key.to_owned(),
         }),
     )
     .map(|live| {

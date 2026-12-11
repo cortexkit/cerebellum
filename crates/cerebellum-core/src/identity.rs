@@ -305,6 +305,9 @@ impl ControlOperationRefusal {
 pub struct AcceptedBindFacts {
     pub identity: RouteIdentity,
     pub principal: Option<Principal>,
+    /// Operator app and peer build stamped by the daemon on the bind envelope.
+    pub operator_app: Option<subc_protocol::peer::OperatorApp>,
+    pub peer_build: Option<String>,
     /// True only when the project id is daemon-vouched: either the bind's
     /// admission facts carried `agentProjectId` (stamped by the daemon's
     /// configured carrier, never by the caller), or an authorized scope stamp
@@ -375,6 +378,8 @@ impl AcceptedBindFacts {
         Self {
             identity: RouteIdentity::from_accepted_bind(identity, &principal, admission_facts),
             principal,
+            operator_app: None,
+            peer_build: None,
             agent_project_id_attested: admitted_agent_project_id(admission_facts).is_some(),
             acts_as_agent: admitted_agent_project_id(admission_facts).is_some(),
             session_kind_attested: admitted_session_kind(admission_facts).is_some(),
@@ -624,6 +629,8 @@ impl AcceptedBindFacts {
                 origin: self.identity.origin.clone(),
             },
             principal: self.principal.clone(),
+            operator_app: None,
+            peer_build: None,
             agent_project_id_attested: false,
             acts_as_agent: false,
             session_kind_attested: false,

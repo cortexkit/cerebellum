@@ -55,6 +55,7 @@ unset CEREBELLUM_DESK_TESTS
 
 source "$repo_root/scripts/lib/fast-gate-phases.sh"
 source "$repo_root/scripts/lib/desk-test-report.sh"
+source "$repo_root/scripts/lib/test-support-gate.sh"
 if [ "$self_test" -eq 0 ]; then
   # --remote and --vm select the macOS-VM form of --part mac: --remote sends
   # it to the VM from here, --vm executes it inside the VM. Anything else with
@@ -270,9 +271,11 @@ static_logs=()
 phase_failed=0
 not_verified=()
 lib_test_options=()
+lib_tests_configured=0
 for package in "${lib_packages[@]-}"; do
   if [ "$package" = cerebellum ]; then
     configure_lib_tests
+    lib_tests_configured=1
   fi
 done
 release_lock() {
@@ -355,6 +358,17 @@ if [ "${#lib_packages[@]}" -gt 0 ]; then
   record_skipped_tests "$lib_log" "library tests"
 else
   echo "==> SKIP: touched-package --lib tests (no changed package with a library target)"
+fi
+
+# Run the tests behind test-support even when the diff selects no Rust package.
+if [ "$lib_tests_configured" -eq 0 ]; then
+  configure_lib_tests
+fi
+test_support_log="$static_dir/test-support.log"
+run_serial_phase "cerebellum test-support: all-target Clippy and library tests" \
+  run_test_support_checks "$test_support_log" "${lib_test_options[@]+${lib_test_options[@]}}"
+if [ -f "$test_support_log" ]; then
+  record_skipped_tests "$test_support_log" "test-support library tests"
 fi
 
 is_desk_suite() {

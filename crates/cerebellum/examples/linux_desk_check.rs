@@ -14,6 +14,11 @@
 //! Dolphin windows first so the scratch launch cannot reuse their process.
 //! Use `--grab-popup` for the operator-assisted keyboard-grab row. Open a menu
 //! in the scratch editor when the run log prompts, then leave input idle.
+//! On an X11 desktop with a systemd user manager, use `--k3-launch` to run only
+//! the editor launch row and leave the editor running when the probe exits.
+//! Then, in the same login session with the same `XDG_DATA_HOME`, run
+//! `--k3-verify` to check that the original process and scope survived the
+//! restart, clean up the proven editor, and remove the saved launch record.
 
 #[cfg(not(all(target_os = "linux", feature = "desk-probe")))]
 fn main() {
@@ -83,6 +88,7 @@ mod linux {
         session::{self, Environment},
         x11, ProcessGeneration, ProcessGenerationReading,
     };
+    use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
     use subc_protocol::{
         scope::{ScopeAttributes, ScopeKind, ScopeStamp},
@@ -96,6 +102,7 @@ mod linux {
     const CALLER: &str = "linux-desk-check";
     const TIMEOUT: Duration = Duration::from_secs(8);
     const QT_EDITOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    const K3_STATE_FILE: &str = "k3-launch.json";
 
     const REVIEWS: [(&str, Option<&str>, &str); 6] = [
         (
@@ -238,6 +245,20 @@ mod linux {
             Ok(())
         }
 
+        fn k3_state_path(&self) -> PathBuf {
+            self.scratch.with_file_name(K3_STATE_FILE)
+        }
+
+        fn handoff_editor(&mut self) -> Result<()> {
+            let editor = self
+                .editor
+                .as_ref()
+                .ok_or("no verified editor to hand off")?;
+            K3State::new(editor.process).write(&self.scratch, &self.k3_state_path())?;
+            self.editor = None;
+            Ok(())
+        }
+
         fn row(&mut self, number: u8, outcome: Result<String>) -> io::Result<()> {
             match outcome {
                 Ok(evidence) => self.line(format_args!("{number} PASS {evidence}")),
@@ -331,12 +352,7 @@ mod linux {
         }
     }
 
-    async fn check(
-        run: &mut Run,
-        stalls: &Cell<usize>,
-        repeat: Option<usize>,
-        grab_popup: bool,
-    ) -> Result<()> {
+    async fn check(run: &mut Run, stalls: &Cell<usize>, mode: Mode) -> Result<()> {
         let (desktop, logind) = observed(desk_step!(
             "check",
             "resolve logind/AT-SPI session",
@@ -370,14 +386,22 @@ mod linux {
             "initialize Linux app identity reader",
             IdentityReader::new()
         ))?;
-        if let Some(repeat) = repeat {
+        if let Mode::Repeat(repeat) = mode {
             return repeat_keyboard(run, &desktop, &server, &reader, stalls, repeat).await;
         }
-        if grab_popup {
+        if mode == Mode::GrabPopup {
             return keyboard_grab_popup_row(run, &desktop, &server, stalls, plasma).await;
         }
         let probe = Probe::new();
-        launch_rows(run, &probe, &reader, environment, plasma).await?;
+        match mode {
+            Mode::K3Verify => return verify_k3(run),
+            Mode::K3Launch => {
+                return launch_editor_row(run, &probe, &reader, environment, plasma)
+                    .await
+                    .map(drop)
+            }
+            _ => launch_rows(run, &probe, &reader, environment, plasma).await?,
+        }
         run.trace_details()?;
         keyboard_rows(run, &probe, &desktop, &server, &reader, stalls).await
     }
@@ -543,13 +567,15 @@ mod linux {
         Ok(showing)
     }
 
-    async fn launch_rows(
+    type LaunchCandidate = (&'static str, usize, u64, Duration);
+
+    async fn launch_editor_row(
         run: &mut Run,
         probe: &Probe,
         reader: &IdentityReader,
         environment: &Environment,
         plasma: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<LaunchCandidate>> {
         let candidates = if plasma {
             ["org.kde.kate", "org.kde.kwrite", "org.gnome.TextEditor"]
         } else {
@@ -597,7 +623,17 @@ mod linux {
                 Err(format!("no launchable editor; looked_for=[{looked}]").into()),
             )?;
         }
+        Ok(selected)
+    }
 
+    async fn launch_rows(
+        run: &mut Run,
+        probe: &Probe,
+        reader: &IdentityReader,
+        environment: &Environment,
+        plasma: bool,
+    ) -> Result<()> {
+        let selected = launch_editor_row(run, probe, reader, environment, plasma).await?;
         let terminal = if plasma {
             "/usr/bin/konsole"
         } else {
@@ -640,18 +676,28 @@ mod linux {
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or("no launch PID")?;
         let process = generation(pid)?;
-        let unit = format!("app-cerebellum-{pid}-{}.scope", process.start_ticks);
+        scope_evidence(run, process, &scope_unit(process))
+    }
+
+    fn scope_unit(process: ProcessGeneration) -> String {
+        format!(
+            "app-cerebellum-{}-{}.scope",
+            process.pid, process.start_ticks
+        )
+    }
+
+    fn scope_evidence(run: &mut Run, process: ProcessGeneration, unit: &str) -> Result<String> {
+        let pid = process.pid;
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        if !cgroup.lines().any(|line| {
+        let in_scope = cgroup.lines().any(|line| {
             line.strip_prefix("0::")
                 .is_some_and(|path| path.ends_with(&format!("/{unit}")))
-        }) {
-            run.detail(format_args!("/proc/{pid}/cgroup: {cgroup:?}"))?;
-            return Err(format!("PID {pid} is not in {unit}").into());
+        });
+        if in_scope {
+            // Retain the proven child before any further evidence or log writes
+            // can fail. The cleanup descriptor never follows a recycled PID.
+            run.editor = Some(LaunchedEditor::record(process)?);
         }
-        // Retain the proven child before any further evidence or log writes
-        // can fail. The cleanup descriptor never follows a recycled PID.
-        run.editor = Some(LaunchedEditor::record(process)?);
         run.detail(format_args!("/proc/{pid}/cgroup: {cgroup:?}"))?;
         let status = process::Command::new("/usr/bin/systemctl")
             .args([
@@ -661,7 +707,7 @@ mod linux {
                 "--full",
                 "--lines=0",
                 "--",
-                &unit,
+                unit,
             ])
             .env("SYSTEMD_COLORS", "0")
             .output()?;
@@ -670,6 +716,9 @@ mod linux {
             "systemctl --user status {unit}:\n{text}{}",
             String::from_utf8_lossy(&status.stderr)
         ))?;
+        if !in_scope {
+            return Err(format!("PID {pid} is not in {unit}").into());
+        }
         let pid_string = pid.to_string();
         let line = text.lines().find(|line| {
             let trimmed =
@@ -681,9 +730,36 @@ mod linux {
         }
         let line = line.ok_or("systemctl status did not show the PID in the scope")?;
         Ok(format!(
-            "scope={unit} pid={pid} status_line={:?}",
+            "scope={unit} pid={pid} start_ticks={} status_line={:?}",
+            process.start_ticks,
             line.trim()
         ))
+    }
+
+    fn verify_k3(run: &mut Run) -> Result<()> {
+        let path = run.k3_state_path();
+        let outcome = K3State::read(&path).and_then(|state| {
+            state
+                .require_current()
+                .and_then(|process| scope_evidence(run, process, &state.unit))
+                .map_err(|error| {
+                    format!(
+                        "scope={} pid={} start_ticks={}: {error}",
+                        state.unit, state.pid, state.start_ticks
+                    )
+                    .into()
+                })
+        });
+        let logged = run.row(1, outcome);
+        let cleaned = run.cleanup_editor();
+        let removed = match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+        logged?;
+        cleaned?;
+        removed?;
+        Ok(())
     }
 
     fn refused_programs(reader: &IdentityReader, terminal: &str) -> Result<String> {
@@ -768,6 +844,91 @@ mod linux {
                 start_ticks,
             }),
             _ => Err(format!("could not prove the generation of PID {pid}").into()),
+        }
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+    struct K3State {
+        pid: u32,
+        boot_id: [u8; 16],
+        start_ticks: u64,
+        unit: String,
+    }
+
+    impl K3State {
+        fn new(process: ProcessGeneration) -> Self {
+            Self {
+                pid: process.pid,
+                boot_id: process.boot_id,
+                start_ticks: process.start_ticks,
+                unit: scope_unit(process),
+            }
+        }
+
+        fn process(&self) -> ProcessGeneration {
+            ProcessGeneration {
+                pid: self.pid,
+                boot_id: self.boot_id,
+                start_ticks: self.start_ticks,
+            }
+        }
+
+        fn write(&self, scratch: &Path, path: &Path) -> Result<()> {
+            let staged = scratch.join(K3_STATE_FILE);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged)?;
+            let published = (|| -> Result<()> {
+                serde_json::to_writer(&mut file, self)?;
+                file.flush()?;
+                // Publish a complete record without replacing an earlier launch.
+                fs::hard_link(&staged, path).map_err(|error| {
+                    format!("could not publish K3 state at {}: {error}", path.display())
+                })?;
+                Ok(())
+            })();
+            let unstaged = fs::remove_file(staged);
+            published?;
+            if let Err(error) = unstaged {
+                let _ = fs::remove_file(path);
+                return Err(error.into());
+            }
+            Ok(())
+        }
+
+        fn read(path: &Path) -> Result<Self> {
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                format!("could not read K3 state at {}: {error}", path.display())
+            })?;
+            if !metadata.is_file()
+                || metadata.mode() & 0o7777 != 0o600
+                || metadata.uid() != fs::metadata("/proc/self")?.uid()
+                || metadata.len() > 1024
+            {
+                return Err("K3 state must be a small, owned, non-symlink 0600 file".into());
+            }
+            let state: Self = serde_json::from_slice(&fs::read(path)?)?;
+            if state.unit != scope_unit(state.process()) {
+                return Err(
+                    "K3 state has a scope unit that does not match the recorded generation".into(),
+                );
+            }
+            Ok(state)
+        }
+
+        fn require_current(&self) -> Result<ProcessGeneration> {
+            let live = generation(self.pid)?;
+            if live != self.process() {
+                return Err(format!(
+                    "saved generation does not match the live process (live start_ticks={}, same_boot={})",
+                    live.start_ticks,
+                    live.boot_id == self.boot_id
+                )
+                .into());
+            }
+            Ok(live)
         }
     }
 
@@ -1385,18 +1546,33 @@ mod linux {
     const REPEAT_TEXT: &str = "abcdefghijklmnopqrst";
     const REPEAT_LENGTHS: [usize; 3] = [4, 8, REPEAT_TEXT.len()];
 
-    fn repeat_count(mut arguments: impl Iterator<Item = String>) -> Result<Option<usize>> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        Rows,
+        Repeat(usize),
+        GrabPopup,
+        K3Launch,
+        K3Verify,
+    }
+
+    fn parse_mode(mut arguments: impl Iterator<Item = String>) -> Result<Mode> {
         match (
             arguments.next().as_deref(),
             arguments.next(),
             arguments.next(),
         ) {
-            (None, None, None) => Ok(None),
+            (None, None, None) => Ok(Mode::Rows),
+            (Some("--grab-popup"), None, None) => Ok(Mode::GrabPopup),
+            (Some("--k3-launch"), None, None) => Ok(Mode::K3Launch),
+            (Some("--k3-verify"), None, None) => Ok(Mode::K3Verify),
             (Some("--repeat"), Some(count), None) => count
                 .parse::<std::num::NonZeroUsize>()
-                .map(|count| Some(count.get()))
+                .map(|count| Mode::Repeat(count.get()))
                 .map_err(|_| "--repeat requires a positive integer".into()),
-            _ => Err("usage: linux_desk_check [--repeat N]".into()),
+            _ => Err(
+                "usage: linux_desk_check [--repeat N | --grab-popup | --k3-launch | --k3-verify]"
+                    .into(),
+            ),
         }
     }
 
@@ -2652,19 +2828,7 @@ mod linux {
 
     #[tokio::main]
     pub async fn main() {
-        let mut arguments = env::args().skip(1).peekable();
-        let grab_popup = arguments.peek().is_some_and(|arg| arg == "--grab-popup");
-        let parsed = if grab_popup {
-            arguments.next();
-            if arguments.next().is_none() {
-                Ok(None)
-            } else {
-                Err("--grab-popup does not take further arguments".into())
-            }
-        } else {
-            repeat_count(arguments)
-        };
-        let repeat = parsed.unwrap_or_else(|error| {
+        let mode = parse_mode(env::args().skip(1)).unwrap_or_else(|error| {
             eprintln!("linux_desk_check: {error}");
             process::exit(2);
         });
@@ -2678,11 +2842,19 @@ mod linux {
         let trace = run.trace.clone();
         let stalls = Cell::new(0);
         let result = trace
-            .scope(
-                "probe observation",
-                check(&mut run, &stalls, repeat, grab_popup),
-            )
+            .scope("probe observation", check(&mut run, &stalls, mode))
             .await;
+        let result = if mode == Mode::K3Launch && run.failures == 0 {
+            match result.and_then(|()| {
+                run.trace_details()?;
+                run.handoff_editor()
+            }) {
+                Ok(()) => return,
+                Err(error) => Err(error),
+            }
+        } else {
+            result
+        };
         let cleaned = run.cleanup_editor();
         let flushed = run
             .trace_details()
@@ -2897,12 +3069,22 @@ mod linux {
         #[test]
         fn repeat_requires_a_positive_count() {
             let parse =
-                |values: &[&str]| repeat_count(values.iter().map(|value| (*value).to_owned()));
-            assert_eq!(parse(&[]).unwrap(), None);
-            assert_eq!(parse(&["--repeat", "2"]).unwrap(), Some(2));
+                |values: &[&str]| parse_mode(values.iter().map(|value| (*value).to_owned()));
+            assert_eq!(parse(&[]).unwrap(), Mode::Rows);
+            assert_eq!(parse(&["--repeat", "2"]).unwrap(), Mode::Repeat(2));
             assert!(parse(&["--repeat"]).is_err());
             assert!(parse(&["--repeat", "0"]).is_err());
             assert!(parse(&["--repeat", "2", "unused"]).is_err());
+        }
+
+        #[test]
+        fn k3_modes_must_run_separately() {
+            let parse =
+                |values: &[&str]| parse_mode(values.iter().map(|value| (*value).to_owned()));
+            assert_eq!(parse(&["--k3-launch"]).unwrap(), Mode::K3Launch);
+            assert_eq!(parse(&["--k3-verify"]).unwrap(), Mode::K3Verify);
+            assert!(parse(&["--k3-launch", "--k3-verify"]).is_err());
+            assert!(parse(&["--k3-verify", "--repeat", "2"]).is_err());
         }
 
         #[test]
@@ -3119,6 +3301,43 @@ mod linux {
             );
             let answered = route.call("consent.await", request).await.unwrap();
             assert_eq!(answered["answered_choice_id"], "allow_30m");
+        }
+
+        #[test]
+        fn k3_state_round_trip_and_refusal_of_wrong_start_ticks() {
+            let live = generation(process::id()).unwrap();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = env::temp_dir().join(format!("linux-desk-check-k3-{}-{stamp}", live.pid));
+            let scratch = root.join("run");
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+            let path = root.join(K3_STATE_FILE);
+
+            let current = K3State::new(live);
+            current.write(&scratch, &path).unwrap();
+            let loaded = K3State::read(&path).unwrap();
+            assert_eq!(loaded, current);
+            assert_eq!(loaded.require_current().unwrap(), live);
+
+            let stale = K3State::new(ProcessGeneration {
+                start_ticks: live.start_ticks ^ 1,
+                ..live
+            });
+            assert!(stale.write(&scratch, &path).is_err());
+            assert_eq!(K3State::read(&path).unwrap(), current);
+            fs::remove_file(&path).unwrap();
+            stale.write(&scratch, &path).unwrap();
+            let loaded = K3State::read(&path).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+
+            let refused = loaded.require_current().unwrap_err().to_string();
+            assert!(
+                refused.starts_with("saved generation does not match"),
+                "{refused}"
+            );
         }
 
         #[test]

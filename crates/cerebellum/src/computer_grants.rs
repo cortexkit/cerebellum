@@ -774,9 +774,32 @@ impl RouteLiveness for AlwaysOpenRoute {
     }
 }
 
+/// Identity resolved before an ability block enters the computer plane.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedApp {
+    Process(cerebellum_computer::platform::ProcessGrant),
+    Installed {
+        path: std::path::PathBuf,
+        bundle_identity: String,
+        signer: InstalledSigner,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InstalledSigner {
+    pub(crate) signed: bool,
+    pub(crate) ad_hoc: bool,
+    pub(crate) team_id: Option<String>,
+    pub(crate) designated_requirement: Option<String>,
+    pub(crate) apple_anchored: bool,
+}
+
 /// Everything a call needs to ask for a grant and wait for the answer.
+#[derive(Clone)]
 pub struct ConsentContext {
     pub caller: GrantCaller,
+    pub(crate) expected_app: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
+    pub(crate) ability_apps: Option<Vec<crate::ability_grants::AppReach>>,
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
@@ -801,6 +824,38 @@ pub struct ConsentContext {
 }
 
 impl ConsentContext {
+    pub(crate) fn check_expected_app(
+        &self,
+        observed: Option<&ExpectedApp>,
+    ) -> Result<(), ConsentRefusal> {
+        let Some(expected) = &self.expected_app else {
+            return Ok(());
+        };
+        expected.check(observed).map_err(|refusal| {
+            crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+            ConsentRefusal::Unavailable {
+                reason: "app_identity_unreadable",
+                remedy: "the application changed before dispatch; retry",
+            }
+        })
+    }
+
+    pub(crate) fn check_process(
+        &self,
+        observed: Option<&cerebellum_computer::platform::ProcessGrant>,
+    ) -> Result<(), ConsentRefusal> {
+        if self.expected_app.is_none() {
+            return Ok(());
+        }
+        self.check_expected_app(observed.cloned().map(ExpectedApp::Process).as_ref())
+    }
+
+    pub(crate) fn expects_process(&self) -> bool {
+        self.expected_app
+            .as_ref()
+            .is_some_and(|app| matches!(app.expected(), ExpectedApp::Process(_)))
+    }
+
     pub fn new(
         caller: GrantCaller,
         carrier: Option<Arc<dyn QuestionCarrier>>,
@@ -810,6 +865,8 @@ impl ConsentContext {
     ) -> Self {
         Self {
             caller,
+            expected_app: None,
+            ability_apps: None,
             #[cfg(takeover_timed_approval_reviewed)]
             timed_worker_scopes: None,
             approvals: Default::default(),
@@ -1511,6 +1568,17 @@ impl ComputerGrants {
     }
 
     /// Admit one call under an existing grant or a card answered while held.
+    pub(crate) async fn require_process(
+        self: &Arc<Self>,
+        process: &cerebellum_computer::platform::ProcessGrant,
+        need: &GrantNeed,
+        context: &ConsentContext,
+        cancel: &CancelHandle,
+    ) -> Result<GrantAdmission, ConsentRefusal> {
+        context.check_process(Some(process))?;
+        Box::pin(self.require(need, context, cancel)).await
+    }
+
     pub async fn require(
         self: &Arc<Self>,
         need: &GrantNeed,

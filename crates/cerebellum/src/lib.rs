@@ -25,8 +25,11 @@ pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 
 mod ability;
+pub mod ability_grants;
 pub mod ability_helper;
+mod ability_runtime;
 pub mod ability_source;
+mod ability_use;
 mod agent_data;
 pub mod agent_grants;
 pub mod authorization;
@@ -1127,32 +1130,7 @@ pub fn dispatchable_tool(name: &str) -> Option<&str> {
     dispatchable_tool_with_browser(name, false)
 }
 
-/// Whether the management dispatcher has an explicit arm for this operation.
-pub fn dispatchable_management_operation(name: &str) -> bool {
-    name == private_content::QUERY
-        || name == cortexkit_role_tool_display::DISPLAY_READ
-        || name == image_handles::RESOLVE
-        || permissions::is_operation(name)
-        || ability::is_operation(name)
-        || matches!(
-            name,
-            management::OPEN_TARGET
-                | management::WOULD_ASK
-                | management::LIST_APP_GRANTS
-                | management::REVOKE_APP_GRANT
-                | management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::REBIND_PROFILE_ROOT
-                | management::CAPTURE_LOGIN
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REVOKE_ACCESS
-                | management::REVOKE_GRANT
-                | management::LIST_GRANTS
-                | management::SESSION_TURN_ENDED
-        )
-        || (matches!(name, management::PRESENT | management::RESUME)
-            && browser::has_wire_dispatch_route(name))
-}
+pub use management_dispatch::dispatchable_management_operation;
 
 /// The operator's own management operations: the ones served to a caller that
 /// is not admitted to act in a conversation, and served to it outside any
@@ -1298,7 +1276,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     let computer = cfg!(any(target_os = "macos", target_os = "windows"))
         && management::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
-    (browser || computer).then_some(name)
+    (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
 
 /// What this system reports about the permissions the computer plane needs, and
@@ -1961,54 +1939,13 @@ fn consent_context(
     channel: u16,
     epoch: u32,
 ) -> computer_grants::ConsentContext {
-    let carrier: Option<Arc<dyn computer_grants::QuestionCarrier>> = Some(Arc::new(RouteCarrier {
-        desk: Arc::clone(&planes.consent),
-        facts: facts.clone(),
-        route: Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
-            channel,
-            epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
-        }),
-        guard: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
-        call_key: call_context::current_call_key(),
-    }));
-    let mut context = computer_grants::ConsentContext::new(
-        computer_grants::GrantCaller {
-            holder: permission_scope::authorizing_holder(facts),
-            conversation_key: facts.identity.conversation_key.clone(),
-            scope: facts.scope.as_ref().map(scope_watch::ScopeKey::from_stamp),
-            agent_project_id: facts.identity.agent_project_id.clone(),
-            durable_identity_attested: facts.agent_project_id_attested
-                && facts.session_kind_attested
-                && facts.acts_as_agent
-                && !permission_scope::is_worker(facts),
-        },
-        carrier,
-        Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
-            channel,
-            epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
-        }),
-        planes.drain_signal.subscribe(),
-        call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
-    );
-    #[cfg(test)]
-    if let Ok(limit) = COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST.try_with(|limit| *limit) {
-        context.park_limit = limit;
-    }
-    context.unattended = facts.flow_id.is_some();
-    context.agent_run = codemode::legacy_run(facts);
-    context.approvals = planes.approval_settings();
-    #[cfg(takeover_timed_approval_reviewed)]
-    {
-        context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
-    }
-    if context.unattended {
-        context.caller.conversation_key.clear();
-    }
-    context
+    ability_runtime::plane_consent_context(
+        planes,
+        facts,
+        (channel, epoch),
+        call_context::current_call_key(),
+        None,
+    )
 }
 
 /// The binary entry point: read the registration environment and run the module.
@@ -2285,6 +2222,12 @@ fn prepare_module(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
             ))),
+    );
+    planes.management.set_ability_fleet_identity(
+        ability_grants::card_text::FleetIdentity::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        ),
     );
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
@@ -3828,7 +3771,9 @@ async fn handle_route_request(
     if facts.surface == RouteSurface::AgentData {
         return Box::pin(agent_data::handle(&frame, writer, &facts, planes)).await;
     }
-    if facts.surface == RouteSurface::Management {
+    if facts.surface == RouteSurface::Management
+        && !management_dispatch::ability_access::is_phone(facts.principal.as_ref())
+    {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         if body
             .as_ref()
@@ -3913,6 +3858,17 @@ async fn handle_route_request(
         }
         return handle_management_request_observed(frame, writer, &facts, planes, None).await;
     }
+    if let Some(method) = permissions::refused_method(&frame, &facts) {
+        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
+            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
+            .await;
+    }
+    if management_dispatch::ability_access::dispatch_before_session(&frame, &facts) {
+        return Box::pin(handle_management_request_observed(
+            frame, writer, &facts, planes, None,
+        ))
+        .await;
+    }
     if let Err(refusal) = codemode::live_head(planes, &facts) {
         return send_route_error(
             writer,
@@ -3924,11 +3880,6 @@ async fn handle_route_request(
             refusal.message(),
         )
         .await;
-    }
-    if let Some(method) = permissions::refused_method(&frame, &facts) {
-        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
-            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
-            .await;
     }
     // A route of a session that a newer epoch has replaced, whose close has
     // not reached this module yet. Serving it could mint a grant under the
@@ -3952,6 +3903,7 @@ async fn handle_route_request(
     }
 
     let mut provider_operation = false;
+    let mut ability_without_agent = false;
     // Draining can apply a permission, so reject an unsupported tool mode before
     // reading or settling any consent answers for that call.
     if facts.surface == RouteSurface::Tools {
@@ -3959,6 +3911,8 @@ async fn handle_route_request(
             if let Some(name) = request.get("name").and_then(Value::as_str) {
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
+                ability_without_agent =
+                    name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
                 // A run (admitted head) acts in the person's Chrome as its head
                 // does. A codemode route with no admitted head has no head to
                 // act as, so it still cannot.
@@ -3983,7 +3937,7 @@ async fn handle_route_request(
     // Provider operations do not read or mint grants. Resolving their head
     // would make role discovery depend on consent authority and could return a
     // tool-call refusal where the caller expects a provider-operation answer.
-    let worker = if facts.admits_session_calls() && !provider_operation {
+    let worker = if facts.admits_session_calls() && !provider_operation && !ability_without_agent {
         match permission_scope::resolve_worker(&facts, &planes.scopes).await {
             Ok(worker) => worker,
             Err(refusal) => {
@@ -4042,7 +3996,8 @@ async fn dispatch_resolved_route(
         frame.header.epoch,
         frame.header.corr,
     );
-    if !browser_held::resuming() {
+    let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
+    if !ability && !browser_held::resuming() {
         if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
             // A failed drain is retried on a later call; it must not replace this
             // call's ordinary reply with a consent refusal.
@@ -4135,19 +4090,7 @@ async fn send_session_caller_not_admitted(
     corr: u64,
     facts: &AcceptedBindFacts,
 ) -> Result<(), ModuleError> {
-    let label = principal_label(&facts.principal);
-    let body = serde_json::to_vec(&ErrorBody {
-        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
-        message: format!(
-            "principal '{label}' is not admitted to act in a conversation: {}",
-            SESSION_CALLER_NOT_ADMITTED_REMEDY
-        ),
-        detail: Some(json!({
-            "principal": label,
-            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
-        })),
-    })
-    .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&session_caller_error(facts)).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -4159,6 +4102,21 @@ async fn send_session_caller_not_admitted(
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
+}
+
+fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
+    let label = principal_label(&facts.principal);
+    ErrorBody {
+        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
+        message: format!(
+            "principal '{label}' is not admitted to act in a conversation: {}",
+            SESSION_CALLER_NOT_ADMITTED_REMEDY
+        ),
+        detail: Some(json!({
+            "principal": label,
+            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
+        })),
+    }
 }
 
 /// The scope union `image.resolve` and `private_content.query` share, for
@@ -4306,7 +4264,7 @@ fn tool_response_frame(
             binding.as_ref().is_some_and(|(tool, bind)| {
                 matches!(
                     tool.as_str(),
-                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE
+                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE | flat_tools::ABILITY_USE
                 ) && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                     bind.consumer_capabilities(),
                 )

@@ -206,6 +206,7 @@ impl CingulateRoute for ServiceRoute {
             no_expiry: false,
             secret_use_approval: false,
             card_picks: lock(&self.0.state).card_picks,
+            card_presence: false,
         })
     }
     fn call<'a>(

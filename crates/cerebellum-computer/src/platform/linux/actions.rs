@@ -807,10 +807,14 @@ impl AppStateSource for Source {
         };
         self.action_floor(element, true).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
-        post_result(atspi::bounded(
-            Instant::now() + QUERY_LIMIT,
+        let started = Instant::now();
+        let result = post_result(atspi::bounded(
+            started + QUERY_LIMIT,
             open.live.bus.set_text(&token.object, &text),
-        ))
+        ));
+        #[cfg(feature = "test-support")]
+        self.0.record_write_setter_ack_for_test(started.elapsed());
+        result
     }
 
     fn focused_element(

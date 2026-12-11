@@ -445,6 +445,8 @@ pub struct Effects {
     pub root_name_reads: AtomicUsize,
     pub ready: AtomicBool,
     pub text: Mutex<String>,
+    pub text_read_gate_after_post: std::sync::OnceLock<tokio::sync::Semaphore>,
+    pub text_read_held: tokio::sync::Notify,
     pub entry_payment: AtomicBool,
     pub window_payment: AtomicBool,
     pub window_inactive: AtomicBool,
@@ -1086,7 +1088,13 @@ impl Text {
     fn get_n_selections(&self) -> i32 {
         0
     }
-    fn get_text(&self, start: i32, end: i32) -> String {
+    async fn get_text(&self, start: i32, end: i32) -> String {
+        if self.0.posts.load(Ordering::SeqCst) != 0 {
+            if let Some(gate) = self.0.text_read_gate_after_post.get() {
+                self.0.text_read_held.notify_one();
+                let _ = gate.acquire().await;
+            }
+        }
         // Match GtkEditable's treatment of negative offsets.
         let start = usize::try_from(start.max(0)).unwrap();
         let count = usize::try_from(end.max(0)).unwrap().saturating_sub(start);

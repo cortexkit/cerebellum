@@ -4,6 +4,9 @@ use super::*;
 // tests also build one when they regenerate a new pin's check document.
 use cortexkit_role_tool_provider::views::ViewTool;
 
+// The catalog advertises ability_use before an Occipital view is published for it.
+const TOOLS_WITHOUT_PUBLISHED_VIEWS: &[&str] = &[flat_tools::ABILITY_USE];
+
 fn current_definitions() -> Vec<CatalogTool> {
     let browser = browser_tools()
         .into_iter()
@@ -16,6 +19,12 @@ fn current_definitions() -> Vec<CatalogTool> {
         .filter(|name| name != "computer.takeover_click" && name != "computer.takeover_drag")
         .collect::<Vec<_>>();
     definitions(&browser, &computer)
+}
+
+fn current_definitions_requiring_views() -> impl Iterator<Item = CatalogTool> {
+    current_definitions()
+        .into_iter()
+        .filter(|tool| !TOOLS_WITHOUT_PUBLISHED_VIEWS.contains(&tool.name.as_str()))
 }
 
 fn pin(tool: &CatalogTool) -> String {
@@ -45,7 +54,7 @@ fn published_pins_schemas_and_reads_are_kept_byte_for_byte() {
             serde_json::to_vec(&entry["reads"]).unwrap()
         );
     }
-    for tool in current_definitions() {
+    for tool in current_definitions_requiring_views() {
         assert_eq!(served[&pin(&tool)].record_schema, tool_display::schema());
     }
 }
@@ -124,8 +133,8 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
         let view = published().remove(pin).unwrap();
         assert!(view.check_pin(pin).unwrap(), "{pin}");
     }
-    // Every current catalog definition is still one of the published pins.
-    for tool in current_definitions() {
+    // Every current definition that requires a view still has a published pin.
+    for tool in current_definitions_requiring_views() {
         assert!(kept.contains_key(&pin(&tool)));
     }
 }
@@ -282,7 +291,7 @@ fn provider_view_tool_vectors_agree_with_what_views_serve() {
 #[test]
 fn views_embed_exact_template_bytes_and_checked_inputs() {
     let served = published();
-    for tool in current_definitions() {
+    for tool in current_definitions_requiring_views() {
         let check = match tool.name.as_str() {
             flat_tools::BROWSER_USE => {
                 include_str!("../../../resources/tool-views/browser-check.json")
@@ -325,6 +334,25 @@ fn views_embed_exact_template_bytes_and_checked_inputs() {
         assert!(!row.contains("input.text"));
         assert!(!row.contains("input.secret"));
         assert!(!page.contains("input.secret"));
+    }
+}
+
+#[test]
+fn catalog_tools_without_published_views_resolve_to_unknown() {
+    let tools = current_definitions();
+    for &name in TOOLS_WITHOUT_PUBLISHED_VIEWS {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("{name} is missing from the catalog"));
+        let pin = pin(tool);
+        let args = json!({"pins": [&pin]});
+        let reply: ViewsReply =
+            serde_json::from_value(answer(args.as_object().unwrap()).unwrap()).unwrap();
+        assert!(
+            matches!(reply.views[&pin], ViewEntry::Unknown),
+            "{name} should not have a published view"
+        );
     }
 }
 
@@ -423,7 +451,7 @@ fn export_checker_inputs() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tool-views")
         });
     let mut browser_keys = BTreeMap::new();
-    for tool in current_definitions() {
+    for tool in current_definitions_requiring_views() {
         let name = if tool.name == flat_tools::BROWSER_USE {
             "browser"
         } else {
