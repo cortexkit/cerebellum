@@ -103,8 +103,8 @@ Platform availability:
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
 | Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
-| Linux (X11) | Yes | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
-| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Built, reading and pressing only; enabled when its security review key is bound |
+| Linux (X11) | Yes | Built; enabled when its security review key is bound | Yes |
+| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Yes, reading and pressing only |
 
 Where the platforms differ:
 

@@ -57,8 +57,8 @@ screen text.
 | | Agent's browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Linux | Yes | Yes | Yes (X11: full; Wayland: read and press only) |
-| Windows | Yes | Yes | Not yet |
+| Linux | Yes | Not yet | Yes (X11: full; Wayland: read and press only) |
+| Windows | Not yet | Not yet | Not yet |
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
