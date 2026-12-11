@@ -1,13 +1,42 @@
-use x11rb::connection::Connection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
 use super::{
-    bracket_scope, check_request_deadline, pointer_release_active, ButtonCapture, Connection,
-    Error, GrabScope, IoLimit, IoScope, IO_LIMIT, READ_REQUEST_WRITE_GRACE,
+    bracket_scope, check_request_deadline, pointer_release_active, pointer_release_wire,
+    ButtonCapture, Connection, Error, GrabScope, IoLimit, IoScope, IO_LIMIT,
+    READ_REQUEST_WRITE_GRACE,
 };
 
 impl Connection {
+    /// Reserve optional catcher resources under the pre-down deadline, before
+    /// the caller observes the target one last time and commits the down.
+    pub fn prepare_pointer_press(&self, button: u8) -> PreparedPointerPress<'_> {
+        let catcher_id = (|| -> Result<u32, Error> {
+            if pointer_release_active() {
+                return Err(Error::Connection);
+            }
+            check_request_deadline()?;
+            #[cfg(test)]
+            if tests::skip_preparation() {
+                return Err(Error::Unreadable);
+            }
+            // XISelectEvents must not discover the XInput opcode during the
+            // release. Allocating here can also refill a depleted XID range.
+            self.wire
+                .extension_information(xinput::X11_EXTENSION_NAME)?
+                .ok_or(Error::Unreadable)?;
+            check_request_deadline()?;
+            Ok(self.wire.generate_id()?)
+        })()
+        .ok();
+        PreparedPointerPress {
+            connection: self,
+            button,
+            catcher_id,
+        }
+    }
+
     pub fn grab_server(&self) -> Result<ServerGrab<'_>, Error> {
         check_request_deadline()?;
         // Arm cleanup before waiting for the reply: a failed round trip does
@@ -21,20 +50,37 @@ impl Connection {
     /// A refusal before the attempt leaves `debt` empty.
     pub fn post_pointer_press<'a>(
         &'a self,
-        button: u8,
+        prepared: PreparedPointerPress<'a>,
         debt: &mut Option<PointerRelease<'a>>,
     ) -> Result<(), Error> {
-        if debt.is_some() || pointer_release_active() {
+        if debt.is_some() || pointer_release_active() || !std::ptr::eq(self, prepared.connection) {
             return Err(Error::Connection);
         }
         check_request_deadline()?;
         *debt = Some(PointerRelease {
             connection: self,
-            button,
+            button: prepared.button,
+            catcher_id: prepared.catcher_id,
             owed: true,
             allowance_spent: false,
         });
-        self.fake_pointer_button(button, true)
+        self.fake_pointer_button(prepared.button, true)
+    }
+
+    pub(super) fn release_write<T>(
+        &self,
+        send: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let drain =
+            pointer_release_wire().is_some_and(|wire| std::ptr::eq(wire, self.wire.stream()));
+        let _writing = drain.then(|| IoScope::enter(IoLimit::DrainReleaseWrite));
+        let value = send()?;
+        if drain {
+            // x11rb can buffer a request until .reply(). Flush here so read
+            // drain ends before we check the reply under the setup deadline.
+            self.wire.flush()?;
+        }
+        Ok(value)
     }
 
     /// Pair an already posted (or possibly posted) down. If the temporary
@@ -70,12 +116,16 @@ impl Connection {
         // Setup expiry stops new optional requests. In-flight writes and
         // teardown use the hard bound: losing the wire would prevent the up.
         let _finish = IoScope::enter(IoLimit::FinishWrite(cleanup_end));
-        let grab = ServerGrab::arm(self);
+        let grab = debt.catcher_id.map(|_| ServerGrab::arm(self));
         let catcher = {
             let _setup = bracket_scope(setup_end);
-            grab.confirm()
-                .and_then(|()| grab.release_window())
-                .ok()
+            grab.as_ref()
+                .zip(debt.catcher_id)
+                .and_then(|(grab, id)| {
+                    grab.confirm()
+                        .and_then(|()| grab.release_window_with_id(id))
+                        .ok()
+                })
                 .map(|window| {
                     let placed = check_request_deadline()
                         .and_then(|()| self.root_pointer())
@@ -99,11 +149,25 @@ impl Connection {
     }
 }
 
+/// A pre-down reservation bound to one connection and button.
+pub struct PreparedPointerPress<'a> {
+    connection: &'a Connection,
+    button: u8,
+    catcher_id: Option<u32>,
+}
+
+impl PreparedPointerPress<'_> {
+    pub fn button(&self) -> u8 {
+        self.button
+    }
+}
+
 /// A pending button-up bound to the exact connection and button of its down.
 #[must_use = "a down that may have been sent must be paired with an up"]
 pub struct PointerRelease<'a> {
     connection: &'a Connection,
     button: u8,
+    catcher_id: Option<u32>,
     owed: bool,
     allowance_spent: bool,
 }
@@ -152,7 +216,7 @@ impl ServerGrab<'_> {
 
     fn confirm(&self) -> Result<(), Error> {
         check_request_deadline()?;
-        let request = self.x.wire.grab_server()?;
+        let request = self.x.release_write(|| Ok(self.x.wire.grab_server()?))?;
         #[cfg(test)]
         tests::expire_grab_check(self.x);
         self.fence_setup()?;
@@ -173,13 +237,24 @@ impl ServerGrab<'_> {
             // that fence under the setup deadline, not the write allowance.
             // Once its reply is read, the earlier cookies need no new fence.
             check_request_deadline()?;
-            self.x.wire.get_input_focus()?.reply()?;
+            self.x
+                .release_write(|| Ok(self.x.wire.get_input_focus()?))?
+                .reply()?;
             check_request_deadline()?;
         }
         Ok(())
     }
 
     pub fn release_window(&self) -> Result<ReleaseWindow<'_>, Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
+        check_request_deadline()?;
+        let id = self.x.wire.generate_id()?;
+        self.release_window_with_id(id)
+    }
+
+    fn release_window_with_id(&self, id: u32) -> Result<ReleaseWindow<'_>, Error> {
         check_request_deadline()?;
         let x = self.x;
         #[cfg(feature = "x11-test-support")]
@@ -188,42 +263,48 @@ impl ServerGrab<'_> {
         }
         let root = x.root();
         // RandR can resize the root after the connection's setup reply.
-        let geometry = x.wire.get_geometry(root)?.reply()?;
+        let geometry = x
+            .release_write(|| Ok(x.wire.get_geometry(root)?))?
+            .reply()?;
         check_request_deadline()?;
-        let id = x.wire.generate_id()?;
+        let (create, window) = x.release_write(|| {
+            let create = x.wire.create_window(
+                0,
+                id,
+                root,
+                0,
+                0,
+                geometry.width,
+                geometry.height,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .event_mask(xproto::EventMask::BUTTON_RELEASE)
+                    .do_not_propogate_mask(xproto::EventMask::BUTTON_RELEASE),
+            )?;
+            Ok((create, ReleaseWindow { x, id }))
+        })?;
         check_request_deadline()?;
-        let create = x.wire.create_window(
-            0,
-            id,
-            root,
-            0,
-            0,
-            geometry.width,
-            geometry.height,
-            0,
-            xproto::WindowClass::INPUT_ONLY,
-            x11rb::COPY_FROM_PARENT,
-            &xproto::CreateWindowAux::new()
-                .override_redirect(1)
-                .event_mask(xproto::EventMask::BUTTON_RELEASE)
-                .do_not_propogate_mask(xproto::EventMask::BUTTON_RELEASE),
-        )?;
-        let window = ReleaseWindow { x, id };
+        let select = x.release_write(|| {
+            Ok(x.wire.xinput_xi_select_events(
+                id,
+                &[xinput::EventMask {
+                    deviceid: u16::from(xinput::Device::ALL_MASTER),
+                    mask: vec![xinput::XIEventMask::BUTTON_RELEASE],
+                }],
+            )?)
+        })?;
         check_request_deadline()?;
-        let select = x.wire.xinput_xi_select_events(
-            id,
-            &[xinput::EventMask {
-                deviceid: u16::from(xinput::Device::ALL_MASTER),
-                mask: vec![xinput::XIEventMask::BUTTON_RELEASE],
-            }],
-        )?;
+        let map = x.release_write(|| Ok(x.wire.map_window(id)?))?;
         check_request_deadline()?;
-        let map = x.wire.map_window(id)?;
-        check_request_deadline()?;
-        let configure = x.wire.configure_window(
-            id,
-            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-        )?;
+        let configure = x.release_write(|| {
+            Ok(x.wire.configure_window(
+                id,
+                &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+            )?)
+        })?;
         self.fence_setup()?;
         for request in [configure, map, select, create] {
             check_request_deadline()?;
@@ -277,12 +358,15 @@ impl ReleaseWindow<'_> {
 impl Drop for ReleaseWindow<'_> {
     fn drop(&mut self) {
         // Both requests precede UngrabServer, including on unwind paths.
-        if let Ok(cookie) = self.x.wire.unmap_window(self.id) {
-            cookie.ignore_error();
-        }
-        if let Ok(cookie) = self.x.wire.destroy_window(self.id) {
-            cookie.ignore_error();
-        }
+        let _ = self.x.release_write(|| {
+            if let Ok(cookie) = self.x.wire.unmap_window(self.id) {
+                cookie.ignore_error();
+            }
+            if let Ok(cookie) = self.x.wire.destroy_window(self.id) {
+                cookie.ignore_error();
+            }
+            Ok(())
+        });
     }
 }
 
@@ -300,6 +384,88 @@ pub(super) mod tests {
         static DOWN_CHECK: RefCell<Option<Connection>> = const { RefCell::new(None) };
         static EXPIRE_GRAB_CHECK: Cell<bool> = const { Cell::new(false) };
         static STALL_LATE_SETUP_WRITE: Cell<bool> = const { Cell::new(false) };
+        static SMALL_XID_RANGE: Cell<bool> = const { Cell::new(false) };
+        static WATCH_XID_LOOKUP: Cell<bool> = const { Cell::new(false) };
+        static WAITING_FOR_XID_REPLY: Cell<bool> = const { Cell::new(false) };
+        static SAW_XID_LOOKUP: Cell<bool> = const { Cell::new(false) };
+        static SKIP_PREPARATION: Cell<bool> = const { Cell::new(false) };
+        static WRITE_PRESSURE: Cell<WritePressure> = const { Cell::new(WritePressure::Off) };
+        static PRESSURE_REPLY_SEQUENCE: Cell<[u8; 2]> = const { Cell::new([0; 2]) };
+    }
+
+    pub(super) fn skip_preparation() -> bool {
+        SKIP_PREPARATION.replace(false)
+    }
+
+    #[derive(PartialEq, Copy, Clone)]
+    enum WritePressure {
+        Off,
+        Armed,
+        Blocked,
+        Drained,
+    }
+
+    pub(in crate::x11) fn shrink_initial_xid_range(
+        wire: x11rb::rust_connection::RustConnection<super::super::BoundedStream>,
+    ) -> Result<x11rb::rust_connection::RustConnection<super::super::BoundedStream>, Error> {
+        if !SMALL_XID_RANGE.replace(false) {
+            return Ok(wire);
+        }
+        use super::super::{BoundedStream, DefaultStream};
+        use std::os::{fd::AsFd, unix::net::UnixStream};
+        use x11rb::rust_connection::RustConnection;
+        let mut setup = wire.setup().clone();
+        // The real server assigned this bit. Expose just two IDs to x11rb
+        // so the test can force a real refill without churning X resources.
+        setup.resource_id_mask &= setup.resource_id_mask.wrapping_neg();
+        assert_eq!(setup.resource_id_mask, 1);
+        let fd = wire.stream().0.as_fd().try_clone_to_owned().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(UnixStream::from(fd)).unwrap();
+        Ok(RustConnection::for_connected_stream(BoundedStream::from(stream), setup).unwrap())
+    }
+
+    pub(in crate::x11) fn test_release_write(
+        mut bytes: impl Iterator<Item = u8>,
+    ) -> std::io::Result<()> {
+        let opcode = bytes.next();
+        if opcode == Some(xproto::QUERY_EXTENSION_REQUEST)
+            && WATCH_XID_LOOKUP.get()
+            && bytes.skip(7).take(7).eq(b"XC-MISC".iter().copied())
+        {
+            SAW_XID_LOOKUP.set(true);
+            WAITING_FOR_XID_REPLY.set(pointer_release_active());
+        }
+        if opcode == Some(xproto::GET_GEOMETRY_REQUEST)
+            && WRITE_PRESSURE.get() == WritePressure::Armed
+        {
+            let resume = current_deadline().unwrap() + Duration::from_millis(5);
+            std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+            WRITE_PRESSURE.set(WritePressure::Blocked);
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::x11) fn watch_xid_lookup_reply(bytes: &[u8]) {
+        if bytes.len() >= 32 && bytes[0] == 1 && WRITE_PRESSURE.get() == WritePressure::Armed {
+            PRESSURE_REPLY_SEQUENCE.set([bytes[2], bytes[3]]);
+        }
+        if bytes.first() == Some(&1) && WAITING_FOR_XID_REPLY.replace(false) {
+            let resume = current_deadline().unwrap() + Duration::from_millis(5);
+            std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+            STALL_LATE_SETUP_WRITE.set(true);
+        }
+    }
+
+    pub(in crate::x11) fn drain_test_packet(buf: &mut [u8]) -> bool {
+        if WRITE_PRESSURE.get() != WritePressure::Blocked {
+            return false;
+        }
+        buf[..32].fill(0);
+        buf[0] = xproto::NO_EXPOSURE_EVENT;
+        buf[2..4].copy_from_slice(&PRESSURE_REPLY_SEQUENCE.get());
+        WRITE_PRESSURE.set(WritePressure::Drained);
+        true
     }
 
     pub(super) fn expire_grab_check(x: &Connection) {
@@ -312,7 +478,9 @@ pub(super) mod tests {
     }
 
     pub(in crate::x11) fn stall_expired_setup_write() -> bool {
-        check_deadline().is_err() && STALL_LATE_SETUP_WRITE.replace(false)
+        check_deadline().is_err()
+            && (STALL_LATE_SETUP_WRITE.replace(false)
+                || WRITE_PRESSURE.get() == WritePressure::Blocked)
     }
 
     pub(in crate::x11) fn expire_down_check(x: &Connection, down: bool) -> Option<IoScope> {
@@ -352,10 +520,76 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb"]
+    fn xvfb_cold_xid_refill_stays_outside_catcher_setup() {
+        SMALL_XID_RANGE.set(true);
+        let (x, peer) = wires();
+        for _ in 0..2 {
+            x.wire.generate_id().unwrap();
+        }
+        WATCH_XID_LOOKUP.set(true);
+        let mut debt = None;
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
+        assert!(button_down(&peer));
+        let sent = x.release_pointer_button(&mut debt.unwrap(), &mut None);
+        WATCH_XID_LOOKUP.set(false);
+        assert!(
+            SAW_XID_LOOKUP.replace(false),
+            "test did not see the cold XC-MISC query"
+        );
+        assert!(
+            !button_down(&peer),
+            "late XID refill stranded button 1: {sent:?}"
+        );
+        assert!(sent.unwrap().is_some());
+        x.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_expired_setup_drains_input_to_finish_a_started_write() {
+        let (x, peer) = wires();
+        let mut debt = None;
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
+        assert!(button_down(&peer));
+        WRITE_PRESSURE.set(WritePressure::Armed);
+        let sent = x.release_pointer_button(&mut debt.unwrap(), &mut None);
+        let drained = WRITE_PRESSURE.replace(WritePressure::Off) == WritePressure::Drained;
+        assert!(
+            !button_down(&peer),
+            "blocked setup write stranded button 1: {sent:?}"
+        );
+        assert!(drained, "fixture did not drain its test packet");
+        assert_eq!(sent, Ok(None), "setup proof could not wait past its cutoff");
+        x.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_failed_catcher_preparation_keeps_the_fallback_up() {
+        let (x, peer) = wires();
+        SKIP_PREPARATION.set(true);
+        let prepared = x.prepare_pointer_press(1);
+        assert!(prepared.catcher_id.is_none());
+        let mut debt = None;
+        x.post_pointer_press(prepared, &mut debt).unwrap();
+        assert!(button_down(&peer));
+        assert_eq!(
+            x.release_pointer_button(&mut debt.unwrap(), &mut None),
+            Ok(None)
+        );
+        assert!(!button_down(&peer));
+        x.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
     fn xvfb_expired_grab_check_skips_stalled_optional_fence() {
         let (x, peer) = wires();
         let mut debt = None;
-        x.post_pointer_press(1, &mut debt).unwrap();
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
         assert!(button_down(&peer));
         EXPIRE_GRAB_CHECK.set(true);
         let sent = x.release_pointer_button(&mut debt.unwrap(), &mut None);
@@ -378,7 +612,8 @@ pub(super) mod tests {
 
         let (x, peer) = wires();
         let mut debt = None;
-        x.post_pointer_press(1, &mut debt).unwrap();
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
         assert!(button_down(&peer));
         let attempted = Arc::new(Mutex::new(None));
         let slot = attempted.clone();
@@ -407,7 +642,8 @@ pub(super) mod tests {
         let recorder = foreign.button_recorder().unwrap();
         let mut capture = Some(recorder.start(&foreign).unwrap());
         let mut debt = None;
-        x.post_pointer_press(1, &mut debt).unwrap();
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
         assert!(button_down(&peer));
         x.release_pointer_button(&mut debt.unwrap(), &mut capture)
             .unwrap();
@@ -430,12 +666,16 @@ pub(super) mod tests {
         let mut debt = None;
         {
             let _expired = bracket_scope(Instant::now());
-            assert_eq!(x.post_pointer_press(1, &mut debt), Err(Error::Connection));
+            assert_eq!(
+                x.post_pointer_press(x.prepare_pointer_press(1), &mut debt),
+                Err(Error::Connection)
+            );
         }
         assert!(debt.is_none());
         assert!(!button_down(&peer));
 
-        x.post_pointer_press(1, &mut debt).unwrap();
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
         let mut debt = debt.unwrap();
         assert!(button_down(&peer));
         assert_eq!(
@@ -471,7 +711,8 @@ pub(super) mod tests {
     fn xvfb_dropped_pointer_debt_is_recorded_without_sending_input() {
         let (x, peer) = wires();
         let mut debt = None;
-        x.post_pointer_press(1, &mut debt).unwrap();
+        x.post_pointer_press(x.prepare_pointer_press(1), &mut debt)
+            .unwrap();
         drop(debt.unwrap());
         assert_eq!(x.button_probe.lock().unwrap().abandoned_releases, 1);
         assert!(button_down(&peer));
@@ -485,7 +726,10 @@ pub(super) mod tests {
         let (x, peer) = wires();
         DOWN_CHECK.with_borrow_mut(|hook| *hook = Some(peer.reopen_proven().unwrap()));
         let mut debt = None;
-        assert_eq!(x.post_pointer_press(1, &mut debt), Err(Error::Connection));
+        assert_eq!(
+            x.post_pointer_press(x.prepare_pointer_press(1), &mut debt),
+            Err(Error::Connection)
+        );
         assert!(button_down(&peer));
         let mut debt = debt.unwrap();
         assert!(debt.is_owed());

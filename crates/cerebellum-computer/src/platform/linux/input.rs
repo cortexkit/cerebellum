@@ -332,15 +332,18 @@ impl Seat {
         Ok(())
     }
 
-    pub(super) fn pointer_buttons(&self) -> Result<Vec<u32>, &'static str> {
-        let master = self
+    pub(super) fn pointer_master(&self) -> Result<u16, &'static str> {
+        Ok(self
             .observer
             .lock()
             .map_err(|_| UNAVAILABLE)?
             .devices
-            .pointer_master;
+            .pointer_master)
+    }
+
+    pub(super) fn pointer_buttons(&self) -> Result<Vec<u32>, &'static str> {
         self.connection
-            .pointer_buttons(master)
+            .pointer_buttons(self.pointer_master()?)
             .map_err(|_| super::pointer::UNVERIFIABLE)
     }
 
@@ -348,6 +351,7 @@ impl Seat {
         &'a self,
         event: super::pointer::Event,
         inputs: u64,
+        prepared: Option<x11::PreparedPointerPress<'a>>,
         debt: &mut Option<x11::PointerRelease<'a>>,
         capture: &mut Option<ButtonCapture<'_>>,
         commit: impl FnOnce() -> Result<(), &'static str>,
@@ -367,8 +371,11 @@ impl Seat {
                 Echo::exact(RawInput::Motion(point.0.into(), point.1.into()))
             }
             Event::Button(button, true) => {
+                let prepared = prepared
+                    .filter(|press| press.button() == button)
+                    .ok_or(UNVERIFIABLE)?;
                 self.connection
-                    .post_pointer_press(button, debt)
+                    .post_pointer_press(prepared, debt)
                     .map_err(|_| UNVERIFIABLE)?;
                 Echo::exact(RawInput::Button(button.into(), true))
             }

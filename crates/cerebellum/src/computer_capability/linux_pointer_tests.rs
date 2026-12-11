@@ -28,7 +28,8 @@ fn press_record(seat: &Arc<Seat>, target: u32, leaf: u32) -> PointerPress {
 
 fn post_down(x: &x11::Connection, button: u8) -> x11::PointerRelease<'_> {
     let mut debt = None;
-    x.post_pointer_press(button, &mut debt).unwrap();
+    x.post_pointer_press(x.prepare_pointer_press(button), &mut debt)
+        .unwrap();
     debt.unwrap()
 }
 
