@@ -65,8 +65,10 @@ use super::{
 mod estimate;
 mod focus;
 mod late;
+mod snapshot;
 pub(super) use estimate::TypingCosts;
 pub use late::{LateRestore, LateRestoreStatus, X11RestoreDecision, HANDED_OFF_REMEDY};
+use snapshot::{Snapshot, WindowState};
 
 const FRONT_WAIT: Duration = Duration::from_millis(200);
 const SETTLE: Duration = Duration::from_millis(200);
@@ -125,6 +127,9 @@ pub struct Target<'a> {
     pub grant: &'a ProcessGrant,
     pub window: Arc<WindowRecord>,
     pub epoch: EpochCheck,
+    /// A session recheck that uses no other X connection, so it can run
+    /// under the seat's server grab right before a restore request.
+    pub revalidate: EpochCheck,
     none_sequence: Arc<std::sync::OnceLock<u64>>,
 }
 
@@ -134,12 +139,14 @@ impl<'a> Target<'a> {
         grant: &'a ProcessGrant,
         window: Arc<WindowRecord>,
         epoch: EpochCheck,
+        revalidate: EpochCheck,
     ) -> Self {
         Self {
             seat,
             grant,
             window,
             epoch,
+            revalidate,
             none_sequence: Arc::default(),
         }
     }
@@ -557,17 +564,12 @@ fn run_posts(
                             target.seat.restore_checkpoint(
                                 super::restore_fixture::Checkpoint::DownAdmitted,
                             );
-                            if held.deadline.is_some_and(|end| Instant::now() >= end) {
-                                // Not added to `held.keys`: cleanup only
-                                // releases keys this action may hold down.
-                                return Err("fronting_bound_exceeded".into());
-                            }
-                            held.keys.push(code);
                         } else {
                             require_held(&held.keys, code)?;
                         }
                         if held.deadline.is_some_and(|end| Instant::now() >= end) {
-                            // Cleanup can still attempt the up, but cannot confirm it.
+                            // A down is not in `held.keys` yet; an up's key
+                            // stays there for cleanup, which cannot confirm it.
                             return Err("fronting_bound_exceeded".into());
                         }
                         // The write and paired ups use the held-input I/O
@@ -581,6 +583,10 @@ fn run_posts(
                         // Signals after the reply can still go unseen, and a
                         // committed write can run after the cutoff. Matching
                         // ups need neither check.
+                        // A down enters `held.keys` only here, once nothing
+                        // but the write itself is left, so cleanup releases
+                        // only keys whose down may have been written.
+                        let mut recorded = false;
                         let last_check = || -> Result<(), &'static str> {
                             if !down {
                                 return Ok(());
@@ -597,6 +603,8 @@ fn run_posts(
                             if cutoff.is_some_and(|gate| !gate.begin_post(true)) {
                                 return Err("fronting_bound_exceeded");
                             }
+                            held.keys.push(code);
+                            recorded = true;
                             Ok(())
                         };
                         let mut routed = Ok(());
@@ -615,8 +623,10 @@ fn run_posts(
                             })?;
                         let observed = match posted {
                             super::KeyPost::Withheld(reason) => {
-                                // Nothing was sent, so this down holds no key.
-                                held.keys.pop();
+                                // Nothing was written, so this down holds no key.
+                                if recorded {
+                                    held.keys.pop();
+                                }
                                 return Err(reason.into());
                             }
                             super::KeyPost::Sent(observed) => observed,
@@ -908,6 +918,7 @@ pub fn run(
             seat: target.seat.clone(),
             target: target.window.clone(),
             epoch: target.epoch.clone(),
+            revalidate: target.revalidate.clone(),
             previous,
             above,
             above_id,
@@ -949,7 +960,7 @@ pub fn run(
             if target.seat.sample()?.inputs != sample.inputs {
                 return Err(PERSON);
             }
-            let front_history = late::History::before_request(&target, old);
+            let front_history = late::History::before_request(&target, old, previous_id);
             if stopped() || cutoff.closed() || !attempt.hooks.begin_front_attempt(0) {
                 return Err("cancelled");
             }
@@ -1215,6 +1226,8 @@ struct Restore {
     seat: Arc<Seat>,
     target: Arc<WindowRecord>,
     epoch: EpochCheck,
+    /// A session recheck safe to run under the seat's server grab.
+    revalidate: EpochCheck,
     previous: Option<WindowRecord>,
     above: Option<WindowRecord>,
     above_id: Option<u32>,
@@ -1239,8 +1252,19 @@ enum RequestPrevious {
     NotNeeded,
     Skipped(Option<u32>, bool),
     Handoff,
-    Unreadable,
     Failed,
+}
+
+/// What one confirmation snapshot after the return request decided.
+enum Confirmation {
+    Restored,
+    Skipped(Option<u32>, bool),
+    /// Leave confirming the request to the late watch; carries the read
+    /// sequence when the snapshot saw no active window.
+    Handoff(Option<u64>),
+    Failed,
+    Restacked,
+    Wait,
 }
 
 impl Restore {
@@ -1248,28 +1272,11 @@ impl Restore {
         read_active_window(&self.seat.connection, Some(&self.none_sequence))
     }
 
-    fn state(&self) -> Result<(Option<u32>, bool, u64), &'static str> {
-        (self.epoch)()?;
-        self.observe()
-    }
-
-    /// The active window and whether person input arrived, read only on the
-    /// seat's own connection, so it can run under that connection's server
-    /// grab. The session check can use other connections, which a server
-    /// grab would stall until the request deadline.
-    fn observe(&self) -> Result<(Option<u32>, bool, u64), &'static str> {
-        let (now, sequence) = self.read_active().map_err(|_| UNAVAILABLE)?;
-        let input = self.seat.sample()?.inputs != self.sample.inputs;
-        Ok((now, input, sequence))
-    }
-
-    /// Whether X keyboard focus is on `window` or a window inside it. The
-    /// active-window property alone does not move keyboard focus: a window
-    /// manager can publish a window before that window takes focus.
-    fn focus_within(&self, window: u32) -> bool {
-        let x = &self.seat.connection;
-        matches!(x.input_focus(), Ok(Some(focus))
-            if ancestors(x, focus).is_ok_and(|chain| chain.contains(&window)))
+    /// Record a return request refused because its deadline had passed.
+    fn deadline_refusal(&self) {
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::restore_fixture::Checkpoint::RestoreMissedDeadline);
     }
 
     fn request_previous(
@@ -1277,16 +1284,31 @@ impl Restore {
         previous: &WindowRecord,
         permit: &mut dyn FnMut() -> bool,
     ) -> RequestPrevious {
-        let request = self.request_previous_under_grab(previous, permit);
-        #[cfg(feature = "test-support")]
-        if !matches!(request, RequestPrevious::Sent(_)) && Instant::now() >= self.request_end {
-            self.seat
-                .restore_checkpoint(super::restore_fixture::Checkpoint::RestoreMissedDeadline);
+        use RequestPrevious::*;
+        let x = &self.seat.connection;
+        // The session check can use other X connections, which the server
+        // grab would stall: run it first. A grab-safe recheck follows under
+        // the grab, right before the request.
+        if (self.epoch)().is_err() {
+            return Failed;
         }
+        if Instant::now() >= self.request_end {
+            self.deadline_refusal();
+            return Failed;
+        }
+        let _finish = x11::read_cleanup_scope(self.restore_end);
+        let reads = x11::bracket_scope(self.request_end.min(Instant::now() + GRAB_LIMIT));
+        let Ok(grab) = x.grab_server() else {
+            return Failed;
+        };
+        let request = self.request_under_grab(previous, permit);
+        snapshot::release(reads, grab);
         request
     }
 
-    fn request_previous_under_grab(
+    /// Check the previous window and send on the same grab so it cannot be
+    /// unmapped or replaced between the proof and the request.
+    fn request_under_grab(
         &self,
         previous: &WindowRecord,
         permit: &mut dyn FnMut() -> bool,
@@ -1294,54 +1316,112 @@ impl Restore {
         use RequestPrevious::*;
         let x = &self.seat.connection;
         let target = self.target.id;
-        // Check the session before the grab, then everything on this
-        // connection under it.
-        if (self.epoch)().is_err() {
-            return Unreadable;
-        }
-        let _request_io = x11::bracket_scope(self.request_end.min(Instant::now() + GRAB_LIMIT));
-        let Ok(_grab) = x.grab_server() else {
+        let Ok(snapshot) = self.read_snapshot() else {
             return Failed;
         };
-        // Check the previous window and send on the same grab so it cannot
-        // be unmapped or replaced between the proof and the request.
-        match previous.viewable_incarnation() {
-            Ok(false) => return NotNeeded,
-            Ok(true) => {}
-            Err(_) => return Failed,
+        if snapshot.person {
+            return Skipped(snapshot.active, true);
         }
-        match previous.current_incarnation() {
-            Ok(false) => return NotNeeded,
-            Ok(true) => {}
-            Err(_) => return Failed,
+        match snapshot.previous {
+            Some(Ok(state)) if !state.usable() => return NotNeeded,
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return Failed,
         }
-        if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
+        if !snapshot.target.current
+            || snapshot
+                .above
+                .is_some_and(|above| !above.is_ok_and(|w| w.current))
+        {
             return Failed;
         }
-        match self.observe() {
-            Ok((now, true, _)) => return Skipped(now, true),
-            Ok(_) if self.none_sequence.get().is_some() => return Handoff,
-            Ok((now, false, _)) if now != Some(target) => return Skipped(now, false),
-            Err(_) => return Unreadable,
-            _ => {}
+        if self.none_sequence.get().is_some() {
+            return Handoff;
+        }
+        if snapshot.active != Some(target) {
+            return Skipped(snapshot.active, false);
         }
         // Taken under the same grab as the request, so the late watch can
         // tell this request's effects from anything that came before it.
-        let baseline = self
-            .history
-            .get()
-            .copied()
-            .flatten()
-            .and_then(|history| history.sent_baseline(self, previous));
+        // Its input drain is newer than the snapshot's: input it shows
+        // stops the request.
+        let baseline = match self.history.get().copied().flatten() {
+            Some(history) => match history.sent_baseline(self, previous) {
+                Ok(baseline) => Some(baseline),
+                Err(LateRestoreStatus::Person) => return Skipped(snapshot.active, true),
+                Err(_) => return Failed,
+            },
+            None => None,
+        };
+        if (self.revalidate)().is_err() {
+            return Failed;
+        }
+        if !permit() {
+            self.deadline_refusal();
+            return Failed;
+        }
         #[cfg(feature = "desk-probe")]
         let _request = self
             .trace
             .as_ref()
             .map(|trace| trace.phase("restore", "send _NET_ACTIVE_WINDOW for previous window"));
-        if permit() && x.request_active(previous.id, Some(target)).is_ok() {
+        if x.request_active(previous.id, Some(target)).is_ok() {
             Sent(baseline)
         } else {
             Failed
+        }
+    }
+
+    /// Decide from one snapshot after the return request. `restored` needs
+    /// the previous window published, X keyboard focus inside it and the
+    /// target restacked, all in the same snapshot. Stack repair is decided
+    /// from stacking alone and sent under the snapshot's grab.
+    fn confirm(
+        &self,
+        snapshot: &Snapshot,
+        previous: u32,
+        restacked: bool,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> Confirmation {
+        let target = self.target.id;
+        if snapshot.person {
+            return Confirmation::Skipped(snapshot.active, true);
+        }
+        let Some(active) = snapshot.active else {
+            // Window managers can clear the property while switching. Only
+            // the watch can tie this read to its notification.
+            return Confirmation::Handoff(Some(snapshot.sequence));
+        };
+        if active == target {
+            return Confirmation::Wait;
+        }
+        if active != previous {
+            return Confirmation::Skipped(Some(active), false);
+        }
+        if !snapshot
+            .previous
+            .is_some_and(|state| state.is_ok_and(WindowState::usable))
+            || !snapshot.target.current
+            || snapshot
+                .above
+                .is_some_and(|above| !above.is_ok_and(|w| w.current))
+        {
+            return Confirmation::Failed;
+        }
+        let stacked = snapshot.stack_restored(target, self.above_id);
+        if stacked && snapshot.focus_in(previous) {
+            return Confirmation::Restored;
+        }
+        if stacked || restacked {
+            return Confirmation::Wait;
+        }
+        if !permit() || (self.revalidate)().is_err() {
+            // Too late, or no longer safe, to restack within the bound; the
+            // late watch can still finish the return it confirms.
+            return Confirmation::Handoff(None);
+        }
+        match self.seat.connection.request_restack(target, self.above_id) {
+            Ok(()) => Confirmation::Restacked,
+            Err(_) => Confirmation::Failed,
         }
     }
 
@@ -1399,15 +1479,11 @@ impl Restore {
                 x.is_disconnected(),
             )
         };
+        // Observation failed: a failed restore without coverage, never a
+        // claim that the person acted.
         let unreadable = || {
-            if x.is_disconnected() {
-                return failed();
-            }
-            (
-                RestoreStatus::SkippedPerson { now_front: None },
-                false,
-                true,
-            )
+            let (restore, _, _) = failed();
+            (restore, false, true)
         };
         // A fresh wire can identify what was left in front, but cannot replay
         // the hardware input or window destruction events that restore needs.
@@ -1422,20 +1498,34 @@ impl Restore {
                 return failed();
             }
             let observed = {
-                let _settle = (!confirmed).then(|| x11::bracket_scope(self.settle_end));
                 let _read = (!confirmed).then(|| x11::read_cleanup_scope(self.restore_end));
                 #[cfg(feature = "test-support")]
                 if !confirmed {
                     self.seat
                         .restore_checkpoint(super::restore_fixture::Checkpoint::SettleStart);
                 }
-                let observed = self.state();
+                let deadline = if confirmed {
+                    self.restore_end
+                } else {
+                    self.settle_end
+                };
+                let observed = match (self.epoch)() {
+                    Ok(()) => self.with_snapshot(deadline, |snapshot| {
+                        let landed = snapshot.active == Some(target)
+                            && snapshot.focus_in(target)
+                            && snapshot.target.usable();
+                        (snapshot.active, snapshot.person, landed)
+                    }),
+                    Err(_) => None,
+                };
                 #[cfg(feature = "test-support")]
                 if !confirmed {
                     use super::restore_fixture::Checkpoint;
                     match observed {
-                        Ok((None, ..)) => self.seat.restore_checkpoint(Checkpoint::SettleReadNone),
-                        Ok((Some(id), ..)) if id == target => {
+                        Some((None, ..)) => {
+                            self.seat.restore_checkpoint(Checkpoint::SettleReadNone);
+                        }
+                        Some((Some(id), ..)) if id == target => {
                             self.seat.restore_checkpoint(Checkpoint::SettleReadTarget);
                         }
                         _ => {}
@@ -1443,15 +1533,12 @@ impl Restore {
                 }
                 observed
             };
-            let Ok((now, person, _)) = observed else {
+            let Some((now, person, landed)) = observed else {
+                // No consistent snapshot: leave the activation to the late
+                // watch.
+                self.late = self.history.get().is_some();
                 if !self.seat.is_live() {
-                    self.late = self.history.get().is_some();
                     self.late_coverage_lost = true;
-                    return unreadable();
-                }
-                if !confirmed && Instant::now() >= self.settle_end {
-                    self.late = self.history.get().is_some();
-                    return failed();
                 }
                 return unreadable();
             };
@@ -1468,10 +1555,10 @@ impl Restore {
             if now != Some(target) && (confirmed || now.is_some() && now != old) {
                 return skipped(now, false);
             }
-            // A settle read of the target counts only once keyboard focus is
-            // there too; until then keep waiting, and at the settle cutoff
-            // leave the activation to the late watch.
-            if now == Some(target) && (confirmed || self.focus_within(target)) {
+            // A settle read of the target counts only when the same snapshot
+            // shows keyboard focus there too; until then keep waiting, and at
+            // the settle cutoff leave the activation to the late watch.
+            if now == Some(target) && (confirmed || landed) {
                 if !confirmed && Instant::now() >= self.settle_end {
                     self.late = self.history.get().is_some();
                     return failed();
@@ -1489,6 +1576,7 @@ impl Restore {
         let Some(previous) = self.previous.as_ref() else {
             return (RestoreStatus::NotNeeded, false, false);
         };
+        let previous_id = previous.id;
         let end = (Instant::now() + RESTORE_WAIT).min(self.restore_end);
         let request = self.request_previous(previous, permit);
         #[cfg(feature = "desk-probe")]
@@ -1504,10 +1592,11 @@ impl Restore {
                 self.late = self.history.get().is_some_and(Option::is_some);
                 return failed();
             }
-            RequestPrevious::Unreadable => return unreadable(),
             RequestPrevious::Failed => return failed(),
         };
-        let _restack = x11::bracket_scope(end);
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::restore_fixture::Checkpoint::ReturnRequested);
         // A read admitted before the end of the wait may finish its write,
         // so a wait that ends mid-request leaves the observer wire intact
         // for the late watch.
@@ -1519,96 +1608,38 @@ impl Restore {
                 "wait for previous window activation and target stacking",
             )
         });
-        // After the request, only proof of the return reports `restored`.
-        // Anything short of it, other than a different window or person
-        // input, leaves confirming this same request to the late watch.
-        // A read cut off by the end of the confirmation wait is that wait
-        // ending, not a refusal: it hands off like any other unconfirmed
-        // return.
+        // After the request, only one snapshot proving the return reports
+        // `restored`. Anything short of it, other than a different window or
+        // person input, leaves confirming this same request to the late
+        // watch, as does a snapshot that cannot be taken.
         let expired = || Instant::now() >= end;
         let mut restacked = false;
         while !expired() {
-            let Ok((now, person, sequence)) = self.state() else {
-                if expired() {
+            let step = match (self.epoch)() {
+                Ok(()) => self.with_snapshot(end, |snapshot| {
+                    self.confirm(snapshot, previous_id, restacked, permit)
+                }),
+                Err(_) => Some(Confirmation::Failed),
+            };
+            match step {
+                None => break,
+                Some(Confirmation::Restored) => return (RestoreStatus::Restored, false, false),
+                Some(Confirmation::Skipped(now, person)) => return skipped(now, person),
+                Some(Confirmation::Handoff(none)) => {
+                    if let (Some(sent), Some(sequence)) = (sent.as_mut(), none) {
+                        sent.none = Some(sequence);
+                    }
                     break;
                 }
-                return unreadable();
-            };
-            if person {
-                return skipped(now, person);
-            }
-            if now.is_none() {
-                // Window managers can clear the property while switching.
-                // Only the watch can tie this read to its notification.
-                if let Some(sent) = sent.as_mut() {
-                    sent.none = Some(sequence);
-                }
-                self.late = sent.is_some();
-                self.sent = sent;
-                return failed();
-            }
-            if now != old && now != Some(target) {
-                return skipped(now, false);
-            }
-            if now == old {
-                if !previous.current()
-                    || previous.viewable_incarnation() != Ok(true)
-                    || !self.target.current()
-                    || self.above.as_ref().is_some_and(|w| !w.current())
-                {
-                    if expired() {
-                        break;
-                    }
-                    return failed();
-                }
-                let Ok(stack) = x.client_stack() else {
-                    if expired() {
-                        break;
-                    }
-                    return failed();
-                };
-                if let Some(index) = stack.iter().position(|&id| id == target) {
-                    if stack.get(index + 1).copied() == self.above_id
-                        && self.focus_within(previous.id)
-                    {
-                        match self.state() {
-                            Ok((now, false, _)) if now == old => {
-                                return (RestoreStatus::Restored, false, false);
-                            }
-                            Ok((now, person, _)) if person || now.is_some() => {
-                                return skipped(now, person);
-                            }
-                            Ok(_) => {}
-                            Err(_) if expired() => break,
-                            Err(_) => return unreadable(),
-                        }
-                    }
-                }
-                if !restacked {
-                    match self.state() {
-                        Ok((now, person, _)) if person || now.is_some_and(|id| Some(id) != old) => {
-                            return skipped(now, person);
-                        }
-                        Err(_) if expired() => break,
-                        Err(_) => return unreadable(),
-                        _ => {}
-                    }
-                    if !permit() {
-                        // Too late to restack in the bound; the late watch
-                        // can still finish the return it confirms.
-                        break;
-                    }
-                    if x.request_restack(target, self.above_id).is_err() {
-                        if expired() {
-                            break;
-                        }
-                        return failed();
-                    }
+                Some(Confirmation::Failed) if !expired() => return failed(),
+                Some(Confirmation::Failed) => break,
+                Some(Confirmation::Restacked) => {
                     restacked = true;
                     if let Some(sent) = sent.as_mut() {
                         sent.restacked = true;
                     }
                 }
+                Some(Confirmation::Wait) => {}
             }
             std::thread::sleep(POLL);
         }

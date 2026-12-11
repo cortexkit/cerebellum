@@ -58,6 +58,11 @@ tests=(
     native_x11_empty_active_window_restores_from_keyboard_focus
     native_x11_none_after_the_return_request_hands_off
     native_x11_cleanup_never_releases_a_key_it_did_not_post
+    native_x11_cleanup_never_releases_a_down_it_never_wrote
+    native_x11_restore_confirmation_uses_one_consistent_snapshot
+    native_x11_failed_restore_drain_is_not_reported_as_the_person
+    native_x11_person_input_in_the_request_drain_stops_the_return
+    native_x11_session_change_before_the_return_request_stops_it
     native_x11_late_restore_observes_input_in_the_post_send_drain
     native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation

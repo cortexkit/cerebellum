@@ -78,6 +78,18 @@ pub fn before_next_keyboard_state_request(
         .is_none());
 }
 
+/// Run `action` inside the next key post after its last check passed and
+/// before the XTEST request is written.
+pub fn before_next_key_write(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_key_write
+        .replace(Box::new(action))
+        .is_none());
+}
+
 pub fn before_next_observer_sync(connection: &Connection, action: impl FnOnce() + Send + 'static) {
     assert!(connection
         .button_probe
@@ -406,6 +418,7 @@ struct Wm {
     next_target_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     next_previous_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     focus_held_on_next_front: Mutex<Option<u32>>,
+    stack_held_on_next_front: Mutex<Option<u32>>,
 }
 
 impl Desk {
@@ -461,6 +474,7 @@ impl Desk {
             next_target_front: Mutex::new(None),
             next_previous_front: Mutex::new(None),
             focus_held_on_next_front: Mutex::new(None),
+            stack_held_on_next_front: Mutex::new(None),
         });
         wm.publish_stack();
         wm.focus(Some(target));
@@ -580,6 +594,18 @@ impl Desk {
         assert!(self
             .wm
             .focus_held_on_next_front
+            .lock()
+            .unwrap()
+            .replace(id)
+            .is_none());
+    }
+
+    /// The next time the window manager activates `id`, it focuses and
+    /// publishes it without changing the stacking order.
+    pub fn hold_stack_on_next_front(&self, id: u32) {
+        assert!(self
+            .wm
+            .stack_held_on_next_front
             .lock()
             .unwrap()
             .replace(id)
@@ -1044,11 +1070,21 @@ impl Wm {
     }
 
     fn activate(&self, id: u32) {
-        let mut windows = self.windows.lock().unwrap();
-        windows.retain(|&window| window != id);
-        windows.push(id);
-        drop(windows);
-        self.publish_stack();
+        let keep_stack = {
+            let mut held = self.stack_held_on_next_front.lock().unwrap();
+            if *held == Some(id) {
+                held.take().is_some()
+            } else {
+                false
+            }
+        };
+        if !keep_stack {
+            let mut windows = self.windows.lock().unwrap();
+            windows.retain(|&window| window != id);
+            windows.push(id);
+            drop(windows);
+            self.publish_stack();
+        }
         let held = {
             let mut held = self.focus_held_on_next_front.lock().unwrap();
             if *held == Some(id) {

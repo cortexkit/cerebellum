@@ -17,8 +17,15 @@ pub enum Checkpoint {
     /// A down passed every check under the grab and is about to be entered
     /// in the held-key ledger and posted.
     DownAdmitted,
-    /// The synchronous return request failed at or after its deadline.
+    /// The synchronous return request was refused because its deadline
+    /// had passed.
     RestoreMissedDeadline,
+    /// The synchronous return request was sent.
+    ReturnRequested,
+    /// A decision snapshot read X keyboard focus; its other reads follow.
+    SnapshotFocusRead,
+    /// A decision snapshot finished reading, before any decision on it.
+    SnapshotTaken,
 }
 
 type Hook = Box<dyn FnOnce(&Connection) + Send>;

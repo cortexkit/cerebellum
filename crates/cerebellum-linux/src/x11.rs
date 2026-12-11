@@ -62,6 +62,15 @@ pub enum Error {
     Unreadable,
 }
 
+/// Why a key post wrote nothing to the X server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotSent<E> {
+    /// The caller's last check refused the post.
+    Refused(E),
+    /// The I/O deadline had passed before the request was written.
+    Deadline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputDrainError {
     /// The input observer's read-only sync expired before draining any events.
@@ -1259,20 +1268,25 @@ impl Connection {
     }
 
     pub fn post_key(&self, code: u8, down: bool) -> Result<u64, Error> {
-        self.post_key_after(code, down, || Ok::<(), std::convert::Infallible>(()))?
-            .map_err(|never| match never {})
+        match self.post_key_after(code, down, || Ok::<(), std::convert::Infallible>(()))? {
+            Ok(sequence) => Ok(sequence),
+            Err(NotSent::Deadline) => Err(Error::Connection),
+            Err(NotSent::Refused(never)) => match never {},
+        }
     }
 
     /// Post a key once `last_check` passes, running it right before the
-    /// request is written. When it fails nothing is sent and its error is
-    /// returned inside `Ok`.
+    /// request is written. When nothing was written, the reason is returned
+    /// inside `Ok`; an outer error means the write may have been attempted.
     pub fn post_key_after<E>(
         &self,
         code: u8,
         down: bool,
         last_check: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Result<u64, E>, Error> {
-        check_request_deadline()?;
+    ) -> Result<Result<u64, NotSent<E>>, Error> {
+        if check_request_deadline().is_err() {
+            return Ok(Err(NotSent::Deadline));
+        }
         #[cfg(feature = "x11-test-support")]
         {
             let before = self.before_key_post.lock().unwrap().take();
@@ -1281,13 +1295,22 @@ impl Connection {
             }
         }
         if let Err(error) = last_check() {
-            return Ok(Err(error));
+            return Ok(Err(NotSent::Refused(error)));
+        }
+        #[cfg(feature = "x11-test-support")]
+        {
+            let before = self.button_probe.lock().unwrap().before_key_write.take();
+            if let Some(before) = before {
+                before();
+            }
         }
         // When `last_check` fenced the bus, an accessibility change announced
         // after that reply and before the XTEST write below is not seen, so the
         // key still goes in. This is an accepted limit; the gap measured well
         // under a millisecond on test desks.
-        check_request_deadline()?;
+        if check_request_deadline().is_err() {
+            return Ok(Err(NotSent::Deadline));
+        }
         let kind = if down {
             xproto::KEY_PRESS_EVENT
         } else {

@@ -291,7 +291,9 @@ impl Seat {
         );
         let sequence = match self.connection.post_key_after(code, down, last_check)? {
             Ok(sequence) => sequence,
-            Err(reason) => return Ok(KeyPost::Withheld(reason)),
+            Err(x11::NotSent::Refused(reason)) => return Ok(KeyPost::Withheld(reason)),
+            // The deadline passed before the write: nothing was sent.
+            Err(x11::NotSent::Deadline) => return Ok(KeyPost::Withheld(UNAVAILABLE)),
         };
         #[cfg(feature = "desk-probe")]
         drop(sending);

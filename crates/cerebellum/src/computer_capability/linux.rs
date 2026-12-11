@@ -2122,8 +2122,27 @@ impl LinuxDriver {
     fn x11_seat_session(
         &self,
     ) -> Result<(Arc<Seat>, bracket::EpochCheck, Environment), &'static str> {
+        self.x11_seat_checks()
+            .map(|(seat, check, _, environment)| (seat, check, environment))
+    }
+
+    /// The seat with two session checks: a full one that may refresh the
+    /// session over other X connections, and a grab-safe one for use under
+    /// the seat's server grab right before a restore request.
+    fn x11_seat_checks(
+        &self,
+    ) -> Result<
+        (
+            Arc<Seat>,
+            bracket::EpochCheck,
+            bracket::EpochCheck,
+            Environment,
+        ),
+        &'static str,
+    > {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "no_supported_session")?;
         let (seat, epoch, environment) = self.read_x11_seat(&runtime)?;
+        let revalidate = self.grab_safe_session_check(seat.clone(), epoch.clone(), runtime.clone());
         let session = self.session.clone();
         let check: bracket::EpochCheck = Arc::new(move || {
             let (current, locked) = runtime
@@ -2137,7 +2156,48 @@ impl LinuxDriver {
             }
             Ok(())
         });
-        Ok((seat, check, environment))
+        Ok((seat, check, revalidate, environment))
+    }
+
+    /// Recheck the session without any X request, so it can run while the
+    /// seat holds the server grab: the published epoch serial, the retained
+    /// logind session's Active and LockedHint, and the seat's liveness.
+    /// Without a retained logind session only the published serial and
+    /// liveness are checked.
+    fn grab_safe_session_check(
+        &self,
+        seat: Arc<Seat>,
+        epoch: Arc<Epoch>,
+        runtime: tokio::runtime::Handle,
+    ) -> bracket::EpochCheck {
+        let session = self.session.clone();
+        Arc::new(move || {
+            match session.keyboard_epoch.load(AtomicOrdering::Acquire) {
+                KEYBOARD_SESSION_LOCKED => return Err("screen_locked"),
+                serial if serial == epoch.serial => {}
+                _ => return Err("stale_reference"),
+            }
+            if let Some(logind) = &epoch.logind {
+                let limit = Instant::now() + SESSION_READ_LIMIT;
+                let limit = x11::current_deadline()
+                    .map(Instant::from_std)
+                    .map_or(limit, |deadline| limit.min(deadline));
+                let (active, locked) = runtime
+                    .block_on(async { timeout_at(limit, logind.active_and_locked()).await })
+                    .map_err(|_| "no_supported_session")?
+                    .map_err(|_| "no_supported_session")?;
+                if locked {
+                    return Err("screen_locked");
+                }
+                if !active {
+                    return Err("no_supported_session");
+                }
+            }
+            if !seat.is_live() {
+                return Err(input::UNAVAILABLE);
+            }
+            Ok(())
+        })
     }
 
     fn read_x11_seat(
@@ -2369,7 +2429,7 @@ impl LinuxDriver {
         drop(precheck);
         #[cfg(feature = "desk-probe")]
         drop(preflight);
-        let target = bracket::Target::new(&seat, &request.target, window, epoch);
+        let target = bracket::Target::new(&seat, &request.target, window, epoch.clone(), epoch);
         let typing = bracket::Typing {
             plan: &plan,
             interval: character_interval,
@@ -2568,11 +2628,14 @@ impl PlatformDriver for LinuxDriver {
                 read,
             ));
         }
-        let (seat, epoch, _) = self.keyboard_session().map_err(input_preflight)?;
+        if !self.session.fronting_reviewed {
+            return Err(input_preflight("route_not_reviewed"));
+        }
+        let (seat, epoch, revalidate, _) = self.x11_seat_checks().map_err(input_preflight)?;
         let _lane = seat.take(cancelled).map_err(input_preflight)?;
         self.source().verify(target).map_err(input_preflight)?;
         let (window, stack) = Self::bind_window(&seat, target).map_err(input_preflight)?;
-        let target = bracket::Target::new(&seat, target, window, epoch);
+        let target = bracket::Target::new(&seat, target, window, epoch, revalidate);
         Ok(bracket::run(
             target,
             &stack,
@@ -2796,7 +2859,7 @@ impl PlatformDriver for LinuxDriver {
         {
             return Err(fail(pointer::UNVERIFIABLE));
         }
-        let (seat, epoch, _) = self.x11_seat_session().map_err(fail)?;
+        let (seat, epoch, revalidate, _) = self.x11_seat_checks().map_err(fail)?;
         let _lane = seat.take(cancelled).map_err(fail)?;
         let precheck = x11::operation_scope();
         let source = self.source();
@@ -2817,7 +2880,7 @@ impl PlatformDriver for LinuxDriver {
         if !window.matches(&grant) {
             return Err(fail(pointer::UNVERIFIABLE));
         }
-        let target = bracket::Target::new(&seat, &grant, window, epoch);
+        let target = bracket::Target::new(&seat, &grant, window, epoch, revalidate);
         let gesture = pointer::Gesture::plan(
             &seat,
             &action,
