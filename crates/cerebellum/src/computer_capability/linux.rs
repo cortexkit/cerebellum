@@ -187,6 +187,9 @@ type TestReadBracket = dyn Fn(
 enum KeyboardCheckpoint {
     WaitingForSeat,
     BeforeKey,
+    /// The grab-safe session recheck read the retained session, before its
+    /// final published-serial check.
+    SessionRechecked,
 }
 
 #[cfg(test)]
@@ -2172,11 +2175,12 @@ impl LinuxDriver {
     ) -> bracket::EpochCheck {
         let session = self.session.clone();
         Arc::new(move || {
-            match session.keyboard_epoch.load(AtomicOrdering::Acquire) {
-                KEYBOARD_SESSION_LOCKED => return Err("screen_locked"),
-                serial if serial == epoch.serial => {}
-                _ => return Err("stale_reference"),
-            }
+            let published = || match session.keyboard_epoch.load(AtomicOrdering::Acquire) {
+                KEYBOARD_SESSION_LOCKED => Err("screen_locked"),
+                serial if serial == epoch.serial => Ok(()),
+                _ => Err("stale_reference"),
+            };
+            published()?;
             if let Some(logind) = &epoch.logind {
                 let limit = Instant::now() + SESSION_READ_LIMIT;
                 let limit = x11::current_deadline()
@@ -2196,7 +2200,13 @@ impl LinuxDriver {
             if !seat.is_live() {
                 return Err(input::UNAVAILABLE);
             }
-            Ok(())
+            #[cfg(test)]
+            if let Some(checkpoint) = &session.keyboard_checkpoint_for_test {
+                checkpoint(0, KeyboardCheckpoint::SessionRechecked);
+            }
+            // A newer epoch can be published while the retained session is
+            // read; check the serial again last.
+            published()
         })
     }
 

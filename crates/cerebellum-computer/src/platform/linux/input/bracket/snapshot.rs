@@ -76,14 +76,20 @@ impl Restore {
     /// is checked before and after, never in the middle: a deadline landing
     /// mid-request could cut a write and retire the observer wire that the
     /// late watch needs.
-    pub(super) fn with_snapshot<R>(&self, decide: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+    ///
+    /// A failure still reports the sequence of a `None` active-window read
+    /// it made before failing, so a handoff keeps that evidence.
+    pub(super) fn with_snapshot<R>(
+        &self,
+        decide: impl FnOnce(&Snapshot) -> R,
+    ) -> Result<R, Option<u64>> {
         let x = &self.seat.connection;
         // A read admitted before the deadline may finish writing its request,
         // so a deadline that lands mid-request leaves the wire usable.
         let _finish = x11::read_cleanup_scope(self.restore_end);
         let reads = x11::bracket_scope(Instant::now() + GRAB_LIMIT);
-        let grab = x.grab_server().ok()?;
-        let decided = self.read_snapshot().ok().map(|snapshot| decide(&snapshot));
+        let grab = x.grab_server().map_err(|_| None)?;
+        let decided = self.read_snapshot().map(|snapshot| decide(&snapshot));
         release(reads, grab);
         decided
     }
@@ -92,9 +98,16 @@ impl Restore {
     /// on the seat connection, and nothing here uses another connection.
     /// The input drain runs last, so it covers input up to every other
     /// read.
-    pub(super) fn read_snapshot(&self) -> Result<Snapshot, &'static str> {
+    /// On failure, returns the sequence of a `None` active-window read that
+    /// came before the failing read.
+    pub(super) fn read_snapshot(&self) -> Result<Snapshot, Option<u64>> {
+        let (active, sequence) = self.read_active().map_err(|_| None)?;
+        let none = active.is_none().then_some(sequence);
+        self.read_rest(active, sequence).map_err(|_| none)
+    }
+
+    fn read_rest(&self, active: Option<u32>, sequence: u64) -> Result<Snapshot, &'static str> {
         let x = &self.seat.connection;
-        let (active, sequence) = self.read_active().map_err(|_| UNAVAILABLE)?;
         let focus = match x.input_focus().map_err(|_| UNAVAILABLE)? {
             Some(focus) => ancestors(x, focus)?,
             None => Vec::new(),

@@ -458,6 +458,10 @@ fn run_posts(
                     })();
                     check_before_grab()?;
                     let (reads, last_reply) = verified?;
+                    #[cfg(feature = "test-support")]
+                    target
+                        .seat
+                        .restore_checkpoint(super::restore_fixture::Checkpoint::BeforeKeyboardGrab);
                     let end = Instant::now() + GRAB_LIMIT;
                     let grab_deadline = admission.map_or(end, |limit| end.min(limit));
                     let _grab_io = x11::bracket_scope(grab_deadline);
@@ -1302,7 +1306,8 @@ impl Restore {
         let _finish = x11::read_cleanup_scope(self.restore_end);
         let reads = x11::bracket_scope(Instant::now() + GRAB_LIMIT);
         let Ok(grab) = x.grab_server() else {
-            return Failed;
+            // Nothing was decided: leave the activation to the late watch.
+            return Handoff;
         };
         let request = self.request_under_grab(previous, permit);
         snapshot::release(reads, grab);
@@ -1320,7 +1325,8 @@ impl Restore {
         let x = &self.seat.connection;
         let target = self.target.id;
         let Ok(snapshot) = self.read_snapshot() else {
-            return Failed;
+            // No consistent evidence: leave the activation to the late watch.
+            return Handoff;
         };
         if snapshot.person {
             return Skipped(snapshot.active, true);
@@ -1342,6 +1348,12 @@ impl Restore {
         }
         if snapshot.active != Some(target) {
             return Skipped(snapshot.active, false);
+        }
+        if !snapshot.focus_in(target) || !snapshot.target.viewable {
+            // The target is still published but no longer holds keyboard
+            // focus, or is no longer viewable: a switch may be under way.
+            // Only the late watch can tell where it ends.
+            return Handoff;
         }
         // Taken under the same grab as the request, so the late watch can
         // tell this request's effects from anything that came before it.
@@ -1383,6 +1395,7 @@ impl Restore {
         snapshot: &Snapshot,
         previous: u32,
         restacked: bool,
+        end: Instant,
         permit: &mut dyn FnMut() -> bool,
     ) -> Confirmation {
         let target = self.target.id;
@@ -1412,12 +1425,26 @@ impl Restore {
         }
         let stacked = snapshot.stack_restored(target, self.above_id);
         if stacked && snapshot.focus_in(previous) {
+            if (self.revalidate)().is_err() {
+                // The proof is on a session that is no longer current.
+                return Confirmation::Failed;
+            }
+            if Instant::now() >= end {
+                // The proof came after the confirmation wait ended.
+                return Confirmation::Handoff(None);
+            }
             return Confirmation::Restored;
         }
         if stacked || restacked {
             return Confirmation::Wait;
         }
-        if !permit() || (self.revalidate)().is_err() {
+        let revalidated = (self.revalidate)().is_ok();
+        #[cfg(feature = "test-support")]
+        self.seat
+            .restore_checkpoint(super::restore_fixture::Checkpoint::RestackRevalidated);
+        // The deadline check comes after the recheck, so time spent in the
+        // recheck cannot carry a restack past the deadline.
+        if !revalidated || !permit() {
             // Too late, or no longer safe, to restack within the bound; the
             // late watch can still finish the return it confirms.
             return Confirmation::Handoff(None);
@@ -1508,12 +1535,14 @@ impl Restore {
                         .restore_checkpoint(super::restore_fixture::Checkpoint::SettleStart);
                 }
                 let observed = match (self.epoch)() {
-                    Ok(()) => self.with_snapshot(|snapshot| {
-                        let landed = snapshot.active == Some(target)
-                            && snapshot.focus_in(target)
-                            && snapshot.target.usable();
-                        (snapshot.active, snapshot.person, landed)
-                    }),
+                    Ok(()) => self
+                        .with_snapshot(|snapshot| {
+                            let landed = snapshot.active == Some(target)
+                                && snapshot.focus_in(target)
+                                && snapshot.target.usable();
+                            (snapshot.active, snapshot.person, landed)
+                        })
+                        .ok(),
                     Err(_) => None,
                 };
                 #[cfg(feature = "test-support")]
@@ -1615,9 +1644,20 @@ impl Restore {
         while !expired() {
             let step = match (self.epoch)() {
                 Ok(()) => self.with_snapshot(|snapshot| {
-                    self.confirm(snapshot, previous_id, restacked, permit)
+                    self.confirm(snapshot, previous_id, restacked, end, permit)
                 }),
-                Err(_) => Some(Confirmation::Failed),
+                Err(_) => Ok(Confirmation::Failed),
+            };
+            let step = match step {
+                Ok(step) => Some(step),
+                Err(none) => {
+                    // The snapshot failed after reading no active window:
+                    // keep that read for the late watch.
+                    if let (Some(sent), Some(sequence)) = (sent.as_mut(), none) {
+                        sent.none.get_or_insert(sequence);
+                    }
+                    None
+                }
             };
             match step {
                 None => break,
@@ -1625,7 +1665,7 @@ impl Restore {
                 Some(Confirmation::Skipped(now, person)) => return skipped(now, person),
                 Some(Confirmation::Handoff(none)) => {
                     if let (Some(sent), Some(sequence)) = (sent.as_mut(), none) {
-                        sent.none = Some(sequence);
+                        sent.none.get_or_insert(sequence);
                     }
                     break;
                 }

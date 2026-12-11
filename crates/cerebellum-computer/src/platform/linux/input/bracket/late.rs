@@ -408,8 +408,10 @@ impl Restore {
                     {
                         return Err(Stale);
                     }
-                    if restore_end.is_none() || will_restack {
+                    if restore_end.is_none() || will_restack || !needs_restack {
                         // Grab-safe: no request on another X connection.
+                        // It also runs before reporting `restored`, so the
+                        // proof is from the session still in use.
                         (self.revalidate)().map_err(|_| Coverage)?;
                     }
                     if restore_end.is_none() {

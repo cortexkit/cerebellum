@@ -63,6 +63,14 @@ tests=(
     native_x11_failed_restore_drain_is_not_reported_as_the_person
     native_x11_person_input_in_the_request_drain_stops_the_return
     native_x11_session_change_before_the_return_request_stops_it
+    native_x11_return_request_needs_keyboard_focus_on_the_target
+    native_x11_failed_return_request_snapshot_hands_off
+    native_x11_none_before_a_failed_confirmation_snapshot_reaches_the_watch
+    native_x11_restored_needs_the_confirmation_wait_still_open
+    native_x11_restack_rechecks_the_session_before_its_deadline
+    native_x11_grab_safe_session_recheck_rereads_the_published_serial
+    native_x11_restored_rechecks_the_session_first
+    native_x11_late_restored_rechecks_the_session_first
     native_x11_late_restore_observes_input_in_the_post_send_drain
     native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation

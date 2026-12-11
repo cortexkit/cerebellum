@@ -419,6 +419,7 @@ struct Wm {
     next_previous_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     focus_held_on_next_front: Mutex<Option<u32>>,
     stack_held_on_next_front: Mutex<Option<u32>>,
+    restacks: AtomicU64,
 }
 
 impl Desk {
@@ -475,6 +476,7 @@ impl Desk {
             next_previous_front: Mutex::new(None),
             focus_held_on_next_front: Mutex::new(None),
             stack_held_on_next_front: Mutex::new(None),
+            restacks: AtomicU64::new(0),
         });
         wm.publish_stack();
         wm.focus(Some(target));
@@ -514,6 +516,7 @@ impl Desk {
                             worker.activate(id);
                         }
                     } else if message.type_ == worker.restack {
+                        worker.restacks.fetch_add(1, Ordering::Relaxed);
                         let above = message.data.as_data32()[1];
                         let mut windows = worker.windows.lock().unwrap();
                         windows.retain(|&window| window != id);
@@ -547,6 +550,23 @@ impl Desk {
 
     pub fn focus_core_only(&self, id: u32) {
         self.wm.focus_core(id);
+    }
+
+    /// Send a keyboard focus change without waiting for the server: it is
+    /// queued while another client holds the server grab. Returns once the
+    /// request is written.
+    pub fn send_focus_core_only(&self, id: u32) {
+        let _ = self
+            .wm
+            .x
+            .set_input_focus(x::InputFocus::PARENT, id, x11rb::CURRENT_TIME)
+            .unwrap();
+        self.wm.x.flush().unwrap();
+    }
+
+    /// The `_NET_RESTACK_WINDOW` requests the window manager has received.
+    pub fn restack_requests(&self) -> u64 {
+        self.wm.restacks.load(Ordering::Relaxed)
     }
 
     pub fn publish_active_only(&self, id: u32) {

@@ -26,6 +26,11 @@ pub enum Checkpoint {
     SnapshotFocusRead,
     /// A decision snapshot finished reading, before any decision on it.
     SnapshotTaken,
+    /// The synchronous confirmation rechecked the session before a restack.
+    RestackRevalidated,
+    /// A typing unit's last pre-grab checks passed; the server grab and its
+    /// deadline come next.
+    BeforeKeyboardGrab,
 }
 
 type Hook = Box<dyn FnOnce(&Connection) + Send>;
