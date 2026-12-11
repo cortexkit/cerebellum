@@ -29,6 +29,8 @@ mod relay;
 mod transport;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_check;
 
 /// Check whether this build can enable the native-messaging bridge.
 pub fn check_build_gate() -> io::Result<()> {
