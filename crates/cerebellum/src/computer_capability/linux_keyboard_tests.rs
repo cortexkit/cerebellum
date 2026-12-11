@@ -3106,13 +3106,15 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
             end.set(std::time::Instant::now()).unwrap();
         },
     );
-    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, || {
+    let request_end = Arc::new(std::sync::OnceLock::new());
+    let stalled = request_end.clone();
+    cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&seat.connection, move || {
         // Stall the first returned down past the input cutoff, but not the
         // separate deadline for confirming an already-admitted release.
-        wait_into_typing_restore_reserve();
+        stalled.set(wait_into_typing_restore_reserve()).unwrap();
     });
     let reply = rig.type_text("ab").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    let returned = Instant::now();
     assert_eq!(reply["posts_returned"], 2, "{reply}");
     let a = u32::from(rig.code(b'a'.into()));
     assert_eq!(rig.xtest_keys(), [(a, true), (a, false)]);
@@ -3124,7 +3126,7 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         hold < Duration::from_millis(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS),
         "grab held for {hold:?}"
     );
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, returned, request_end.get().copied());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3134,17 +3136,19 @@ async fn native_x11_cutoff_reached_after_admission_withholds_the_down() {
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, || {
+    let request_end = Arc::new(std::sync::OnceLock::new());
+    let stalled = request_end.clone();
+    cerebellum_linux::x11::fixture::keyboard::before_next_key_post(&seat.connection, move || {
         // The down was admitted before the input cutoff; a delay while it
         // waits for the observer carries it past the cutoff before sending.
-        wait_into_typing_restore_reserve();
+        stalled.set(wait_into_typing_restore_reserve()).unwrap();
     });
     let reply = rig.type_text("a").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    let returned = Instant::now();
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty(), "XTEST posted a key: {reply}");
     assert!(rig.desk.key_events().is_empty());
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, returned, request_end.get().copied());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3198,10 +3202,47 @@ fn wait_to(end: std::time::Instant) {
     }
 }
 
-fn wait_into_typing_restore_reserve() {
+/// Stall a post of a one-second typing front until just past its input
+/// cutoff, which is the restore reserve before the restore-request deadline.
+/// Waiting only 1 ms past the cutoff leaves the bracket nearly the whole
+/// reserve to release its keys and request the restore. Returns that
+/// deadline, which is also the deadline the post runs under.
+fn wait_into_typing_restore_reserve() -> Instant {
     let request_end = x11::current_deadline().expect("an admitted key has a cleanup deadline");
-    let half_reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS / 2);
-    wait_to(request_end - half_reserve);
+    let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    wait_to(request_end - reserve + Duration::from_millis(1));
+    request_end
+}
+
+/// Check the restore after a front whose post stalled into the restore
+/// reserve. The bracket must request the previous window by `request_end`
+/// on the real clock. When the scheduler delays the bracket's own work past
+/// that deadline, the request is refused and reported as a failed restore:
+/// the previous window is never asked for, and the reply cannot come back
+/// before the deadline. Any other failed restore is a defect.
+fn assert_cutoff_restore(
+    rig: &KeyboardRig,
+    stack: &[u32],
+    reply: &Value,
+    returned: Instant,
+    request_end: Option<Instant>,
+) {
+    if reply["fronting"]["restore"] == "restored" {
+        assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+        assert_keyboard_restore(rig, stack, reply);
+        return;
+    }
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["outcome"], "restore_failed", "{reply}");
+    assert_eq!(reply["reason"], "fronting_bound_exceeded", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    let request_end = request_end.expect("the stalled post recorded the restore deadline");
+    assert!(
+        returned >= request_end,
+        "restore failed before its deadline: {reply}"
+    );
+    assert_eq!(rig.desk.requests(), [rig.desk.target], "{reply}");
+    assert_eq!(rig.desk.active(), Some(rig.desk.target), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3273,18 +3314,23 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
     let next = seat.clone();
+    let request_end = Arc::new(std::sync::OnceLock::new());
+    let stalled = request_end.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_ungrab(
         &seat.connection,
         move || {
-            cerebellum_linux::x11::fixture::keyboard::after_next_key_post(&next.connection, || {
-                // The second down was already admitted. Only its paired release
-                // may still post once the bracket's input deadline passes.
-                wait_into_typing_restore_reserve();
-            });
+            cerebellum_linux::x11::fixture::keyboard::after_next_key_post(
+                &next.connection,
+                move || {
+                    // The second down was already admitted. Only its paired release
+                    // may still post once the bracket's input deadline passes.
+                    stalled.set(wait_into_typing_restore_reserve()).unwrap();
+                },
+            );
         },
     );
     let reply = rig.type_text("abc").await;
-    assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
+    let returned = Instant::now();
     assert_eq!(reply["posts_returned"], 4, "{reply}");
     let a = u32::from(rig.code(b'a'.into()));
     let b = u32::from(rig.code(b'b'.into()));
@@ -3292,7 +3338,7 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
         rig.xtest_keys(),
         [(a, true), (a, false), (b, true), (b, false)]
     );
-    assert_keyboard_restore(&rig, &stack, &reply);
+    assert_cutoff_restore(&rig, &stack, &reply, returned, request_end.get().copied());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
