@@ -97,6 +97,31 @@ test("only a download matching the dispatched click's navigation leaves the inte
   }
 });
 
+test("a download event without webNavigation is reported, but empty CDP acknowledgements are not evidence", async () => {
+  for (const observed of [true, false]) {
+    const f = await setup();
+    new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    const epoch = (await f.fresh()).interaction_epoch;
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === release.method) {
+        if (observed && params.type === release.params.type) {
+          f.chrome.debugger.onEvent.emit(target, "Page.downloadWillBegin", {
+            frameId: "root", url: "https://example.com/attachments/report", suggestedFilename: "report.txt",
+          });
+        }
+        return {};
+      }
+      return send(target, method, params);
+    };
+    const clicked = await f.run(f.input(epoch));
+    assert.deepEqual(clicked.results, [{ result: {} }, { result: {} }]);
+    assert.equal(clicked.interaction_epoch, epoch);
+    assert.deepEqual(clicked.download, observed ? { suggested_filename: "report.txt" } : undefined);
+    assert.equal(clicked.download_observation, observed ? "event_only" : "no_signal");
+  }
+});
+
 test("a person's key press between the agent's plans still counts", async () => {
   const { f, epoch } = await focusedField();
   f.chrome.input(2, { type: "keydown" });

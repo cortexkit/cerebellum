@@ -197,7 +197,8 @@ def assert_windows_stdio(path, pid):
 
 def print_evidence(root):
     for name in ("browser.stderr", "listener.log", "host-step", "server-step",
-                 "windows-stdio.json", "parent-refusal.json", "handshake-failure.json"):
+                 "windows-stdio.json", "parent-refusal.json", "handshake-failure.json",
+                 "attachment-response"):
         path = root / name
         try:
             with path.open("rb") as file:
@@ -210,7 +211,7 @@ def print_evidence(root):
 
 
 @contextlib.contextmanager
-def download_site():
+def download_site(root):
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/":
@@ -230,6 +231,8 @@ def download_site():
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            if self.path == "/attachment":
+                (root / "attachment-response").write_text("Fixture served the attachment response.\n", encoding="utf-8")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -317,7 +320,7 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with registration(host, env, manifest), \
             (root / "listener.log").open("wb") as log, \
-            (contextlib.nullcontext() if WINDOWS else download_site()) as download_url:
+            (contextlib.nullcontext() if WINDOWS else download_site(root)) as download_url:
         if download_url:
             listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = download_url
         if not WINDOWS and method == "cdp":

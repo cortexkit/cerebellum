@@ -216,11 +216,18 @@ export class Agent {
   settleClickNavigation(state, completed) {
     const click = state.clickObservation;
     delete state.clickObservation;
-    if (!click?.navigationUrl) return;
-    if (!completed || click.committed || click.navigationUrl !== click.download?.url) {
-      this.epochs.bump(state.tabId, click.webFrame);
+    if (!click) return;
+    const matchesNavigation = click.navigationUrl && click.navigationUrl === click.download?.url;
+    state.downloadObservation = !completed ? "input_unconfirmed" : click.committed ? "document_committed"
+      : matchesNavigation ? "matched_navigation" : click.navigationUrl ? "navigation_without_match"
+        : click.download ? "event_only" : "no_signal";
+    if (!completed || click.committed || (click.navigationUrl && !matchesNavigation)) {
+      if (click.navigationUrl) this.epochs.bump(state.tabId, click.webFrame);
       return;
     }
+    // A Chrome download event on the released button's session and frame
+    // is positive evidence even when Chrome sent no navigation notification.
+    if (!click.download) return;
     const basename = typeof click.download.filename === "string" && click.download.filename.split(/[\\/]/).at(-1);
     state.download = basename && !/[\u0000-\u001f\u007f]/.test(basename) ? { suggested_filename: basename.slice(0, 240) } : {};
   }
@@ -249,6 +256,7 @@ export class Agent {
   async observeClickRelease(state, target, scope) {
     // These are extension-owned commands, not part of the caller vocabulary.
     // Page.enable gates Page.downloadWillBegin on the exact debugger session.
+    state.downloadObservation = "not_enabled";
     try {
       const frame = scope?.frame.frame_id ?? (await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply")).frameTree?.frame?.id;
       const webFrame = scope ? scope.frame.web_navigation_frame_id : 0;
@@ -463,7 +471,11 @@ export class Agent {
     try {
       return await this.runCommands(state);
     } catch (error) {
-      if (error instanceof Refusal && state.input) error.detail.input_dispatched = true;
+      this.settleClickNavigation(state, false);
+      if (error instanceof Refusal) {
+        if (state.input) error.detail.input_dispatched = true;
+        if (state.downloadObservation) error.detail.download_observation = state.downloadObservation;
+      }
       throw error;
     } finally {
       this.settleClickNavigation(state, false);
@@ -489,12 +501,12 @@ export class Agent {
     if (hasInput && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
       const reason = !baseline ? "baseline_missing" : !Number.isSafeInteger(state.plan.interaction_epoch) ? "plan_epoch_missing" : "epoch_mismatch";
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, continuity: baseline?.continuity });
-      if (this.epochs.record(state.tabId).coverageLost) throw observerUnavailable();
+      if (this.epochs.record(state.tabId).coverageLost) throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
       throw new Refusal("fresh_read_required");
     }
     if (hasInput && (!Number.isSafeInteger(state.plan.observer_continuity) || state.plan.observer_continuity !== baseline.continuity || state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity)) {
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason: "observer_unavailable", planContinuity: state.plan.observer_continuity, baselineContinuity: baseline.continuity, continuity: this.epochs.record(state.tabId).continuity });
-      throw observerUnavailable();
+      throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
     }
     for (const planned of state.plan.commands) {
       this.settleClickNavigation(state, true);
@@ -591,11 +603,13 @@ export class Agent {
     // leaves the adapter. A refused input never creates a new read baseline.
     let epoch;
     let covered = true;
+    let observerProblem;
     try { epoch = await this.epochs.sample(state.tabId, "post_plan", metadataOnly); } catch (error) {
       readFailure = diagnosticReason(error);
       probeReadDiagnostic("sample_failed", { tabId: state.tabId, stage: "post_plan", reason: readFailure });
       if (hasInput) throw error;
       covered = false;
+      observerProblem = error.detail?.observer_problem;
       epoch = this.epochs.record(state.tabId).epoch;
     }
     await this.guard(state);
@@ -618,10 +632,12 @@ export class Agent {
     if (hasInput && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
     await this.guard(state);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };
+    if (observerProblem) result.observer_problem = observerProblem;
     const cause = this.epochs.record(state.tabId).cause;
     if (cause) result.interaction_cause = cause;
     if (frameMappings) result.frame_mappings = frameMappings;
     if (state.download) result.download = state.download;
+    if (state.downloadObservation) result.download_observation = state.downloadObservation;
     if (this.popupFlags.delete(state.tabId)) result.popup_activated_briefly = true;
     return result;
   }

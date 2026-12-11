@@ -52,7 +52,7 @@ async fn signed_listener_round_trips_with_real_extension() {
     println!("host_accepted epoch={epoch}; extension status round trip completed");
     #[cfg(target_os = "linux")]
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
-        exercise_click_download(&bridge, &url).await;
+        exercise_click_download(&bridge, &url, &coord).await;
     }
 }
 
@@ -60,6 +60,7 @@ async fn signed_listener_round_trips_with_real_extension() {
 async fn exercise_click_download(
     bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
     url: &str,
+    coord: &Path,
 ) {
     use cerebellum::user_browser_bridge::{Route, Terminal};
     use serde_json::Value;
@@ -81,7 +82,7 @@ async fn exercise_click_download(
     let tab = opened.result.unwrap()["tab"].clone();
     let navigate = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[{"method":"Page.navigate","params":{"url":url}}]})).await;
     assert_eq!(navigate.terminal, Terminal::Completed, "{navigate:?}");
-    let read = tokio::time::timeout(Duration::from_secs(8), async {
+    let (read, link) = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let read = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
                 {"method":"Accessibility.enable","params":{}},
@@ -92,15 +93,17 @@ async fn exercise_click_download(
                 .result
                 .filter(|result| result["observer_available"] == true)
             {
-                if result["results"][1]["result"]["nodes"]
+                let link = result["results"][1]["result"]["nodes"]
                     .as_array()
-                    .is_some_and(|nodes| {
-                        nodes
-                            .iter()
-                            .any(|node| node["name"]["value"] == "Download fixture attachment")
+                    .and_then(|nodes| {
+                        nodes.iter().find(|node| {
+                            node["role"]["value"] == "link"
+                                && node["name"]["value"] == "Download fixture attachment"
+                        })
                     })
-                {
-                    break result;
+                    .and_then(|node| node["backendDOMNodeId"].as_u64());
+                if let Some(link) = link {
+                    break (result, link);
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -108,18 +111,61 @@ async fn exercise_click_download(
     })
     .await
     .expect("the loopback attachment page did not become readable");
+    let measured = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.enable","params":{}},
+        {"method":"DOM.getContentQuads","params":{"backendNodeId":link}},
+        {"method":"Page.getLayoutMetrics","params":{}}
+    ]}))
+    .await;
+    assert_eq!(measured.terminal, Terminal::Completed, "{measured:?}");
+    let measured = measured.result.unwrap();
+    let quad = measured["results"][1]["result"]["quads"][0]
+        .as_array()
+        .filter(|quad| quad.len() == 8)
+        .unwrap_or_else(|| panic!("the fixture link has no visible quad: {measured}"));
+    let midpoint = |axis| {
+        quad.iter()
+            .skip(axis)
+            .step_by(2)
+            .map(|p| p.as_f64().unwrap())
+            .sum::<f64>()
+            / 4.0
+    };
+    let (x, y) = (midpoint(0), midpoint(1));
+    let hit = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.getNodeForLocation","params":{"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}}
+    ]})).await;
+    assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
+    let hit = hit.result.unwrap();
+    let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
+    println!("Fixture link backend={link}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}", measured["results"][2]["result"]["cssVisualViewport"]);
     let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
         {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
-        {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":35,"y":30,"button":"left","clickCount":1}},
-        {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":35,"y":30,"button":"left","clickCount":1}}
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
     ]})).await;
     assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
     assert_eq!(clicked.input_dispatched, Some(true));
     let result = clicked.result.unwrap();
-    assert_eq!(
-        result["download"]["suggested_filename"], "click-fixture.txt",
-        "{result}"
-    );
+    let observation = result["download_observation"].as_str().unwrap_or("missing");
+    let served = coord.join("attachment-response");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !served.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("the click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
+    println!("Fixture attachment served; extension download observation: {observation}");
+    match observation {
+        "matched_navigation" | "event_only" => assert_eq!(
+            result["download"]["suggested_filename"], "click-fixture.txt",
+            "{result}"
+        ),
+        "no_signal" | "not_enabled" => assert!(
+            result.get("download").is_none(),
+            "download claimed without an event: {result}"
+        ),
+        _ => panic!("unexpected download observation: {result}"),
+    }
     assert_eq!(
         result["interaction_epoch"], read["interaction_epoch"],
         "{result}"

@@ -36,9 +36,7 @@ async fn input_inner(
     let snapshot = context
         .target()
         .snapshot(context.route, tab, context.connection, args)?;
-    if !current.observer_available || snapshot.observer_continuity != current.observer_continuity {
-        return Err(observer_unavailable());
-    }
+    current.check_observer(Some(snapshot.observer_continuity))?;
     bind_observer_continuity(snapshot.observer_continuity);
     if snapshot.document != current.committed || snapshot.interaction != current.interaction {
         return Err(read_again(false));
@@ -338,31 +336,31 @@ async fn input_inner(
         position
     } else {
         input_document(context, tab, &snapshot, false).await?;
-        let quad = context
-            .cdp_frame(
-                tab,
-                Some(snapshot.interaction),
-                &frame,
-                vec![
-                    // The Chrome DevTools Protocol scrolls the node without page-supplied JavaScript or
-                    // activating its tab. Measure in the same attachment after
-                    // scrolling, not against the snapshot's old page position.
-                    command(
-                        "DOM.scrollIntoViewIfNeeded",
-                        json!({"backendNodeId":identity.backend_node_id}),
-                    ),
-                    command("Page.getLayoutMetrics", json!({})),
-                    command(
-                        "DOM.getContentQuads",
-                        json!({"backendNodeId":identity.backend_node_id}),
-                    ),
-                ],
-            )
-            .await?;
-        Some(quad_center(
-            &quad.results[2],
-            &quad.results[1]["cssVisualViewport"],
-        )?)
+        let checkable = matches!(
+            classification.effective_input_type.as_deref(),
+            Some("checkbox" | "radio")
+        );
+        let backend = identity.backend_node_id;
+        let label = checkable
+            .then(|| crate::browser::navigation::checkable_label_from_capture(dom_object, backend))
+            .flatten();
+        let measure = |backend| ref_click_position(context, tab, &snapshot, &frame, backend);
+        if let Some(label) = label {
+            // Measure the label, but keep the input's identity and authorization.
+            // The final hit must still classify to that same control.
+            match measure(label).await {
+                Ok(position) => Some(position),
+                Err(reply)
+                    if reply["reason"] == "no_geometry"
+                        || reply["detail"]["message"] == "Could not compute content quads." =>
+                {
+                    Some(measure(backend).await?)
+                }
+                Err(reply) => return Err(reply),
+            }
+        } else {
+            Some(measure(backend).await?)
+        }
     };
     let mut steps = Vec::new();
     if native_option {
@@ -620,8 +618,8 @@ async fn input_inner(
         }
         reply
     })?;
-    if !landed.observer_available {
-        let mut reply = prior_input(observer_unavailable(), dispatched);
+    if let Err(refusal) = landed.check_observer(None) {
+        let mut reply = prior_input(refusal, dispatched);
         if dispatched && landed.committed.loader_id != current.committed.loader_id {
             Box::pin(settle::readback(
                 context,
@@ -706,4 +704,31 @@ async fn input_inner(
         .await;
     }
     Ok(reply)
+}
+
+async fn ref_click_position(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    frame: &FrameDocument,
+    backend: u64,
+) -> Result<(f64, f64), Value> {
+    // Measure after scrolling in the same attachment; the snapshot's old
+    // geometry does not describe the point where Chrome will send input.
+    let quad = context
+        .cdp_frame(
+            tab,
+            Some(snapshot.interaction),
+            frame,
+            vec![
+                command(
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({"backendNodeId":backend}),
+                ),
+                command("Page.getLayoutMetrics", json!({})),
+                command("DOM.getContentQuads", json!({"backendNodeId":backend})),
+            ],
+        )
+        .await?;
+    quad_center(&quad.results[2], &quad.results[1]["cssVisualViewport"])
 }

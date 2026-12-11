@@ -6,7 +6,9 @@
 // with EXTENSION_REVISION in crates/cerebellum/src/user_browser/revision.rs,
 // whenever a plan, reply or refusal shape changes, or when an extension fix
 // must reach the person's Chrome. Revision 8 runs native option selection in
-// an isolated world; revision 9 observes downloads triggered by clicks.
+// an isolated world; revision 9 observes downloads triggered by clicks;
+// revision 10 diagnoses observer failures and retries a dropped sample;
+// revision 11 adds bounded page settlement.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 11;

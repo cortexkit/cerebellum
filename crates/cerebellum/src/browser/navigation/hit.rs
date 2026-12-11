@@ -1,5 +1,15 @@
 use super::*;
 
+/// A native checkbox/radio can be visually hidden even though its backend
+/// node is live. Resolve its associated label in the control's own document.
+pub(crate) fn checkable_label_from_capture(
+    capture: &Map<String, Value>,
+    backend: u64,
+) -> Option<u64> {
+    let nodes = parse_flattened_dom_nodes(capture).ok()?;
+    DomClassificationBatch::new(&nodes).checkable_label(backend)
+}
+
 pub(crate) struct ClickHit {
     passive_descendant: bool,
     pub description: String,

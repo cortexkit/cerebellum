@@ -289,6 +289,8 @@ struct PlanReply {
     results: Vec<CommandResult>,
     interaction_epoch: u64,
     observer_available: bool,
+    #[serde(default)]
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     connection_epoch: u64,
     #[serde(default)]
@@ -299,6 +301,8 @@ struct PlanReply {
     interaction_cause: Option<String>,
     #[serde(default)]
     download: Option<DownloadStarted>,
+    #[serde(default, rename = "download_observation")]
+    _download_observation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -748,7 +752,14 @@ fn classification_failure(
         format!("frame_url_scheme={scheme}; node_resolved_in_capture={resolved}; cause={cause}");
     let mut reply = refusal("classification_unavailable");
     reply["detail"] = json!({"step":step,"problem":problem});
-    reply["remedy"] = json!(format!("Classification failed at {step}: {problem}. No further input was sent. Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."));
+    let advice = if step == CLICK_HIT_CLASSIFICATION_STEP && node_resolved == Some(false) {
+        "The node at the click position was not in the live DOM capture. Take a fresh snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
+    } else {
+        "Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."
+    };
+    reply["remedy"] = json!(format!(
+        "Classification failed at {step}: {problem}. No further input was sent. {advice}"
+    ));
     reply
 }
 
@@ -903,12 +914,6 @@ fn protocol_field_error(step: &str, field: &str) -> Value {
 /// `step` when it does not match.
 fn decode<T: serde::de::DeserializeOwned>(step: &str, raw: Value) -> Result<T, Value> {
     serde_json::from_value(raw).map_err(|error| protocol_error(step, Some(&error)))
-}
-
-fn observer_unavailable() -> Value {
-    let mut reply = refusal("observer_unavailable");
-    reply["remedy"] = json!("The interaction observer is unavailable; take a fresh read after the page commits. If it stays unavailable, restore extension access or reload the page.");
-    reply
 }
 
 fn read_again(input_dispatched: bool) -> Value {
@@ -1379,12 +1384,22 @@ async fn invoke(
                 if let Some(remedy) = detail["remedy"].as_str() {
                     reply["remedy"] = json!(remedy);
                 }
+                if reply["reason"] == "observer_unavailable" {
+                    if let Ok(problem) = serde_json::from_value(detail["observer_problem"].clone())
+                    {
+                        reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
+                    }
+                }
             }
             _ => reply["reason"] = json!(reason),
         }
     }
     if let Some(remedy) = outcome.remedy {
-        reply["remedy"] = json!(remedy);
+        let why = reply["remedy"]
+            .as_str()
+            .filter(|_| reply["reason"] == "observer_unavailable");
+        reply["remedy"] =
+            json!(why.map_or_else(|| remedy.to_string(), |why| format!("{remedy} {why}")));
     }
     if reply["reason"] == "state_changed_by_person" {
         reply["remedy"] = json!("read again");
@@ -1397,6 +1412,7 @@ struct Plan {
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     popup: bool,
     download: Option<DownloadStarted>,
@@ -1496,14 +1512,14 @@ async fn plan(
         return Err(read_again(dispatched));
     }
     let navigates = methods.iter().any(|method| method == "Page.navigate");
-    if interaction.is_some() && !reply.observer_available && !navigates {
-        return Err(prior_input(observer_unavailable(), dispatched));
-    }
-    if !navigates
-        && interaction.is_some()
-        && observer_continuity.is_some_and(|expected| expected != reply.observer_continuity)
-    {
-        return Err(prior_input(observer_unavailable(), dispatched));
+    if !navigates && interaction.is_some() {
+        observer::require(
+            reply.observer_available,
+            reply.observer_continuity,
+            observer_continuity,
+            reply.observer_problem,
+        )
+        .map_err(|reply| prior_input(reply, dispatched))?;
     }
     let interaction_cause = recognized_cause(reply.interaction_cause);
     if !navigates && interaction.is_some_and(|expected| expected != reply.interaction_epoch) {
@@ -1520,6 +1536,7 @@ async fn plan(
         interaction: reply.interaction_epoch,
         interaction_cause,
         observer_available: reply.observer_available,
+        observer_problem: reply.observer_problem,
         observer_continuity: reply.observer_continuity,
         popup: reply.popup_activated_briefly,
         download: reply.download,
@@ -1574,8 +1591,20 @@ struct Document {
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     unreadable_frames: BTreeMap<String, FrameReadFailure>,
+}
+
+impl Document {
+    fn check_observer(&self, continuity: Option<u64>) -> Result<(), Value> {
+        observer::require(
+            self.observer_available,
+            self.observer_continuity,
+            continuity,
+            self.observer_problem,
+        )
+    }
 }
 
 async fn document(
@@ -1624,6 +1653,7 @@ async fn document(
         interaction: plan.interaction,
         interaction_cause: plan.interaction_cause,
         observer_available: plan.observer_available,
+        observer_problem: plan.observer_problem,
         observer_continuity: plan.observer_continuity,
         unreadable_frames,
     })
@@ -2783,8 +2813,8 @@ async fn serve_inner(
     let created_blank = action == "navigate"
         && current.committed.url == "about:blank"
         && target.state().unobserved_blank.contains(tab);
-    if !current.observer_available && !created_blank {
-        return Err(observer_unavailable());
+    if !created_blank {
+        current.check_observer(None)?;
     }
     if matches!(action, "snapshot" | "screenshot" | "navigate") {
         let site = if action == "navigate" {
@@ -2803,11 +2833,7 @@ async fn serve_inner(
             return navigate(&context, tab, args, &current, &once).await;
         }
         let observed = context.document(tab).await?;
-        if !observed.observer_available
-            || observed.observer_continuity != current.observer_continuity
-        {
-            return Err(observer_unavailable());
-        }
+        observed.check_observer(Some(current.observer_continuity))?;
         if observed.committed != current.committed || observed.interaction != current.interaction {
             return Err(read_again(false));
         }
@@ -2867,12 +2893,9 @@ async fn navigate(
     // An openerless agent-created blank document may not have an observer
     // before an HTTP document commits. Only explicit initial navigation may lack
     // observation; reference input and handed tabs never receive this exception.
-    if !created_blank
-        && (!current.observer_available
-            || !observed.observer_available
-            || current.observer_continuity != observed.observer_continuity)
-    {
-        return Err(observer_unavailable());
+    if !created_blank {
+        current.check_observer(None)?;
+        observed.check_observer(Some(current.observer_continuity))?;
     }
     if !created_blank
         && (current.committed != observed.committed || current.interaction != observed.interaction)
@@ -2957,7 +2980,7 @@ async fn navigate(
         reply["observer_available"] = json!(false);
         reply["remedy"] = json!("The page changed; take a snapshot before acting.");
         if args["read_page"] == true {
-            reply["read_page"] = observer_unavailable();
+            reply["read_page"] = observer::unavailable(landed.observer_problem);
         }
         return Ok(reply);
     }
@@ -3021,10 +3044,7 @@ fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
 
 async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<(), Value> {
     let observed = context.document(tab).await?;
-    if !observed.observer_available || observed.observer_continuity != expected.observer_continuity
-    {
-        return Err(observer_unavailable());
-    }
+    observed.check_observer(Some(expected.observer_continuity))?;
     if observed.committed != expected.committed
         || observed.interaction != expected.interaction
         || observed.frames.len() != expected.frames.len()
@@ -3601,10 +3621,7 @@ async fn capture_attempt(
             })
     });
     let observed = context.document(tab).await?;
-    if !observed.observer_available || observed.observer_continuity != document.observer_continuity
-    {
-        return Err(observer_unavailable());
-    }
+    observed.check_observer(Some(document.observer_continuity))?;
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
     }
@@ -4034,9 +4051,7 @@ async fn scroll(
             .target()
             .latest_read(context.route, tab, context.connection)?,
     };
-    if !current.observer_available || snapshot.observer_continuity != current.observer_continuity {
-        return Err(observer_unavailable());
-    }
+    current.check_observer(Some(snapshot.observer_continuity))?;
     bind_observer_continuity(snapshot.observer_continuity);
     if snapshot.document != current.committed {
         return Err(document_moved(
@@ -4187,10 +4202,9 @@ async fn input_document(
         .document(tab)
         .await
         .map_err(|reply| prior_input(reply, dispatched))?;
-    if !observed.observer_available || observed.observer_continuity != snapshot.observer_continuity
-    {
-        return Err(prior_input(observer_unavailable(), dispatched));
-    }
+    observed
+        .check_observer(Some(snapshot.observer_continuity))
+        .map_err(|reply| prior_input(reply, dispatched))?;
     if observed.interaction != snapshot.interaction {
         return Err(epoch_moved(
             dispatched,
@@ -4426,6 +4440,7 @@ mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
 mod input;
+mod observer;
 mod screenshot;
 mod settle;
 mod typing;
@@ -4486,6 +4501,8 @@ fn check_screenshot_viewport(expected: &Value, live: &Value) -> Result<(), Value
     Err(reply)
 }
 
+const CLICK_HIT_CLASSIFICATION_STEP: &str = "verify_click_position.classify_flattened_document";
+
 async fn verify_click_position(
     context: &Context<'_>,
     tab: &str,
@@ -4544,7 +4561,7 @@ async fn verify_click_position(
         &identity,
         frame,
         snapshot.interaction,
-        "verify_click_position.classify_flattened_document",
+        CLICK_HIT_CLASSIFICATION_STEP,
     )?;
     if record.activation_target_identity == expected.activation_target_identity {
         return Ok(());
@@ -4579,7 +4596,13 @@ fn dispatched_outcome(mut reply: Value) -> Value {
         // A refusal promises that nothing ran. Once input was sent, failed
         // observation cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
-        reply["remedy"] = json!("Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.");
+        let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
+        let remedy = if reply["reason"] == "observer_unavailable" {
+            format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())
+        } else {
+            warning.into()
+        };
+        reply["remedy"] = json!(remedy);
     }
     reply
 }
