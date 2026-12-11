@@ -284,10 +284,12 @@ impl PreparedPointerPress<'_> {
 ///
 /// Xorg sends this client's core XTEST pointer input through the master of
 /// a core grab the client holds, and otherwise through its ClientPointer.
-/// The guard is held by every grab probe on the connection, and by a down
-/// or fallback up from reading the ClientPointer until the event is sent,
-/// so the master read is the one the event uses. A busy guard refuses; it
-/// never waits.
+/// The guard is held by every grab probe on the connection (including the
+/// keyboard passive-key batch), and by a down, the first owed up or a
+/// fallback up from reading the ClientPointer until the event is sent, so
+/// the master read is the one the event uses. A busy guard refuses a probe,
+/// a down or a fallback; it never waits. The first owed up still goes out
+/// without the guard, unchecked.
 pub(super) struct PointerRoute<'a>(&'a std::sync::atomic::AtomicBool);
 
 impl<'a> PointerRoute<'a> {
