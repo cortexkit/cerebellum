@@ -7,7 +7,7 @@ Browser and Computer Use lets agents use a web browser and the desktop apps on y
 - **Gives each agent a browser of its own.** It starts your installed Chrome with a separate profile for each agent, so a sign-in you set up there stays there and never mixes with your own browsing. The agent can open pages, read them, take screenshots, scroll, click and type.
 - **Works in your own Chrome when you ask it to.** With the CortexKit Chrome extension installed, you hand a tab to an agent and take it back. The agent sees only the tabs you hand over and the tabs it opens itself.
 - **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
-- **Takes over the mouse when you allow it.** For the few things that need the real pointer, an agent can move, click, drag and scroll, and it stops as soon as you touch the mouse or keyboard.
+- **Takes over the mouse when you allow it.** For the few things that need the real pointer, an agent can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and an agent can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
 
@@ -45,7 +45,7 @@ If you click or type in a tab the agent is working in, the agent has to read the
 
 ### Install the Chrome extension
 
-The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release includes it as `ck-cerebellum-extension-<platform>.zip`.
+The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
 
 1. Unzip the extension into a folder you will keep.
 2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
@@ -72,7 +72,7 @@ An app card asks to **Allow access to** the app, for reading and acting inside i
 
 Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
-A takeover stops the moment you touch the mouse or keyboard, and nothing is sent if you used them in the last second. Any button it was holding is released.
+Once a takeover sees you touch the mouse or keyboard, it sends nothing further, and nothing is sent if you used them in the last second. It then tries to release any button it was holding; on Linux X11 that release can fail (see below), and the result is reported as unknown.
 
 ### Hand a sign-in to the agent
 
@@ -91,7 +91,7 @@ If you set `/computer_use/app_use` to `foreground`, agents bring apps to the fro
 ### Stop an agent
 
 - **Stop the agent's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the agent reads again before retrying.
-- **Touch the mouse or keyboard** to stop a takeover at once.
+- **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
 - **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Agent** group.
 - **Revoke an approval** in the CortexKit apps. Agents can also give up their own site approvals.
 
@@ -103,8 +103,8 @@ Platform availability:
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
 | Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
-| Linux (X11) | Yes | Built; enabled when its security review key is bound | Yes |
-| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Yes, reading and pressing only |
+| Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
+| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 
 Where the platforms differ:
 
@@ -112,7 +112,7 @@ Where the platforms differ:
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Desktop apps on Linux (X11)** can read, press, write into fields, type and send shortcuts, and take over the mouse. Typing and shortcuts can bring a background app forward; returning to the previous window is conditional. Pressing at a screen position isn't supported.
+- **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The agent's cursor and preview**, which show where an agent is working, are shown on macOS only.
 - **Locked screen.** On macOS and Linux, desktop actions are refused while the screen is locked. The agent's own browser keeps working.
@@ -131,9 +131,9 @@ If logind leaves `Display` empty, the user manager may supply a display only if 
 
 When X11 typing brings an app forward, no new key down is committed after +950 ms from the front request. A committed down's write uses the 1 s I/O bound and can complete after the commit cutoff. These deadlines do not guarantee delivery or a maximum time holding the X server grab. If a later down is refused, earlier taps or modifiers may already have posted. Cleanup attempts matching releases and a checked ungrab; release or restore can remain unconfirmed, and the previous window may not be restored.
 
-Cleanup releases are the one exception to the focus checks. When typing stops partway, cerebellum still releases every key the action pressed and is holding, even if another window now has the keyboard focus, because a key release types nothing and a key left held would be worse. A key whose press was never written is not released.
+Cleanup releases are the one exception to the focus checks. When typing stops partway, cerebellum still tries to release every key the action may have pressed, even if another window now has the keyboard focus, because a key left held would be worse. A release doesn't type a character but can still reach that window, and it isn't always confirmed. A key whose press is known never to have been written is not released.
 
-The switch back to the previous window is reported as restored only when one consistent reading of the X server, taken while it is briefly frozen, shows the previous window active and holding the keyboard focus. Otherwise cerebellum keeps watching for a short time and switches back later only on the same proof; the reply then says the switch back may still finish after it. A program running as you that moves the keyboard focus directly, without the window manager, isn't detected.
+The switch back to the previous window is reported as restored only when one consistent reading of the X server, taken while it is briefly frozen, shows the previous window active and holding the keyboard focus. Otherwise cerebellum keeps watching for a short time and switches back later only on the same proof; the reply then says the switch back may still finish after it. The window manager can refuse, and the watch can end without switching. A program running as you that moves the keyboard focus directly, without the window manager, can be missed by these checks.
 
 ### What it stores, and where
 
@@ -186,9 +186,9 @@ This includes an agent's own shell commands, which run as you. On Windows and Li
 **Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
 
 - If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.
-- A small window is placed under the pointer so a button release can't land in the wrong window. If that window can't be placed, the release is still sent so no button stays held, and the result is reported as unknown.
+- Cerebellum tries to place a small window under the pointer so a button release can't land in the wrong window. If it can't, it still tries the release, without that window and without holding the display, so another program can redirect it. If it sees that the mouse it pressed with has changed, it doesn't send the release. In these cases a button can stay held, and the result is reported as unknown.
 
-After an unknown result, the agent reads the screen again before it retries.
+After an unknown result, the agent is told to read the screen again before it retries.
 
 ## Settings
 
@@ -271,7 +271,7 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 - `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
-- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It ships only on platforms where "Your Chrome" is available. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.
 
 ## Troubleshooting

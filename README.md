@@ -57,11 +57,18 @@ screen text.
 | | Agent's browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Linux | Yes | Not yet | Yes (X11: full; Wayland: read and press only) |
+| Linux | Yes | Not yet | Partly (see below) |
 | Windows | Not yet | Not yet | Not yet |
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
+
+On Linux, an agent can list and open apps, read an app's contents, press
+buttons and other controls, write into fields, and wait for a change. On X11 it
+can also take pictures of an app's windows, type and send keys, and, with your
+approval each time, move, click, drag and scroll the real mouse. On Wayland it
+can't take pictures, type or use the mouse. On both, clicking or scrolling at a
+position on the screen, and pictures of the whole screen, are not available.
 
 ### What other programs on your computer can do
 
@@ -88,18 +95,23 @@ come from X11 itself:
 - If another program has grabbed the mouse, a click can reach that program
   instead of the app. Cerebellum usually reports the result as unknown, but it
   can't detect this every time.
-- Cerebellum places a small window under the pointer so a button release can't
-  land on the wrong window. If it can't place that window, it still sends the
-  release, so no button stays held, and reports the result as unknown.
+- Cerebellum tries to place a small window under the pointer so a button
+  release can't land on the wrong window. If it can't, it still tries to send
+  the release, without that window and without holding the display, so another
+  program can redirect it. If cerebellum sees that the mouse it pressed with
+  has changed, it doesn't send the release at all. In these cases a button can
+  stay held, and cerebellum reports the result as unknown.
 
-After an unknown result, the agent reads the screen again before it retries.
+After an unknown result, the agent is told to read the screen again before it
+retries.
 
 ### Typing on Linux (X11)
 
 Before each key, cerebellum checks that the field is not a password or payment
-field, that no other program holds the keyboard, and that the key will go to
-the app. It stops at once when you start typing or clicking yourself. These
-limits remain:
+field, that no other program holds the keyboard, and that the key is headed for
+the app. Once it sees you typing or clicking yourself, it presses no further
+keys; input that arrives in the moment between its last check and a key can
+still miss that check. These limits remain:
 
 - **A field that changes without telling anyone.** If an app turns its focused
   field into a password or payment field in the few milliseconds before a key,
@@ -118,15 +130,18 @@ limits remain:
   reach any X11 program already has over the keys you type yourself.
 - **Switching your window back after a late switch.** If the window manager
   brings the app forward after cerebellum has given up waiting, cerebellum
-  switches your window back once, when it can prove you haven't typed or
-  clicked since. It can't see a program running as you that moves the
-  keyboard to a third window directly, without going through the window
-  manager. Such a program could type into your apps anyway.
+  watches for a short time and asks once to switch your window back, only when
+  its checks show you haven't typed or clicked since and your window is still
+  there. The window manager can refuse, and the watch can end without asking.
+  Its checks can miss a program running as you that moves the keyboard to a
+  third window directly, without going through the window manager. Such a
+  program could type into your apps anyway.
 - **Releasing keys after a stop.** When cerebellum stops partway through
-  typing, it still releases every key the agent was holding down, even if
-  another window now has the keyboard. A key release types nothing, and a key
-  left held down would be worse. Only keys the agent pressed are released this
-  way.
+  typing, it tries to release every key the action may have pressed, even if
+  another window now has the keyboard, because a key left held down would be
+  worse. A key release doesn't type a character, but it may still reach that
+  other window, and cerebellum can't always confirm that every key is up. Keys
+  it knows it never pressed are not released.
 
 This matters because an agent's own shell commands run as you. On Windows and
 Linux, treat anything an agent can run as able to reach the agent's browser
