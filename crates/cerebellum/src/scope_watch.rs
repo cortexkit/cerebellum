@@ -544,8 +544,9 @@ impl ScopeRevocation {
     /// On an advance, any watcher of a lower epoch of the same `(owner, ref)`
     /// stops holding its conversations: they are returned here to be ended
     /// now, rather than after that watcher's next answer.
-    /// Binds without conversation authority still carry an epoch, not a key
-    /// whose state can be revoked.
+    /// A bind that doesn't admit session calls passes no `conversation_key`:
+    /// its epoch still counts, but it names no conversation whose browser,
+    /// grants or images could be revoked.
     pub fn note_bind(&self, stamp: &ScopeStamp, conversation_key: Option<&str>) -> BindEpoch {
         // Both registers learn the epoch here: the screenshot fence under the
         // exact owner spelling, the lifecycle register below under the legacy
@@ -741,8 +742,9 @@ impl ScopeRevocation {
         }
     }
 
-    /// Linearize the final capture read against a local end or rollover. A
-    /// missing negative observation here is not a positive liveness answer.
+    /// Order the final capture read against a local end or rollover. Finding
+    /// no recorded end here doesn't prove the capture is live; only the
+    /// daemon's Live answer does.
     pub(crate) fn with_current_capture_epochs<'a, T>(
         &self,
         keys: impl IntoIterator<Item = &'a ScopeKey>,

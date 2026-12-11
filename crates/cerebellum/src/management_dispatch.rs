@@ -160,7 +160,8 @@ async fn send_unknown_method(
 }
 
 /// Whether `frame` asks for `image.resolve` from a caller other than
-/// `reserved:broca`. Only the model-call broker may fetch screenshot bytes,
+/// `reserved:broca`. Only Broca, which makes the model calls that use
+/// screenshots, may fetch screenshot bytes,
 /// and the refusal must come before anything else the route would do first,
 /// such as a worker route's parent lookup or the request's own validation.
 pub(super) fn refuses_image_resolve(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
@@ -1897,7 +1898,8 @@ async fn handle_session_turn_ended(
 /// Only `reserved:broca` reaches it: [`refuses_image_resolve`] turns every other
 /// caller away before any preflight or request validation runs.
 ///
-/// A handle that is unknown, expired, outside the caller's union or whose
+/// A handle that is unknown, expired, outside the union of scope refs the
+/// caller may read, or whose
 /// stamped epoch is not confirmed live gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
