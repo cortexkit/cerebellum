@@ -78,6 +78,18 @@ pub fn before_next_keyboard_state_request(
         .is_none());
 }
 
+/// Run `action` inside the next key post after its last check passed and
+/// before the XTEST request is written.
+pub fn before_next_key_write(connection: &Connection, action: impl FnOnce() + Send + 'static) {
+    assert!(connection
+        .button_probe
+        .lock()
+        .unwrap()
+        .before_key_write
+        .replace(Box::new(action))
+        .is_none());
+}
+
 pub fn before_next_observer_sync(connection: &Connection, action: impl FnOnce() + Send + 'static) {
     assert!(connection
         .button_probe
@@ -406,6 +418,8 @@ struct Wm {
     next_target_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     next_previous_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     focus_held_on_next_front: Mutex<Option<u32>>,
+    stack_held_on_next_front: Mutex<Option<u32>>,
+    restacks: AtomicU64,
 }
 
 impl Desk {
@@ -461,6 +475,8 @@ impl Desk {
             next_target_front: Mutex::new(None),
             next_previous_front: Mutex::new(None),
             focus_held_on_next_front: Mutex::new(None),
+            stack_held_on_next_front: Mutex::new(None),
+            restacks: AtomicU64::new(0),
         });
         wm.publish_stack();
         wm.focus(Some(target));
@@ -500,6 +516,7 @@ impl Desk {
                             worker.activate(id);
                         }
                     } else if message.type_ == worker.restack {
+                        worker.restacks.fetch_add(1, Ordering::Relaxed);
                         let above = message.data.as_data32()[1];
                         let mut windows = worker.windows.lock().unwrap();
                         windows.retain(|&window| window != id);
@@ -533,6 +550,23 @@ impl Desk {
 
     pub fn focus_core_only(&self, id: u32) {
         self.wm.focus_core(id);
+    }
+
+    /// Send a keyboard focus change without waiting for the server: it is
+    /// queued while another client holds the server grab. Returns once the
+    /// request is written.
+    pub fn send_focus_core_only(&self, id: u32) {
+        let _ = self
+            .wm
+            .x
+            .set_input_focus(x::InputFocus::PARENT, id, x11rb::CURRENT_TIME)
+            .unwrap();
+        self.wm.x.flush().unwrap();
+    }
+
+    /// The `_NET_RESTACK_WINDOW` requests the window manager has received.
+    pub fn restack_requests(&self) -> u64 {
+        self.wm.restacks.load(Ordering::Relaxed)
     }
 
     pub fn publish_active_only(&self, id: u32) {
@@ -580,6 +614,18 @@ impl Desk {
         assert!(self
             .wm
             .focus_held_on_next_front
+            .lock()
+            .unwrap()
+            .replace(id)
+            .is_none());
+    }
+
+    /// The next time the window manager activates `id`, it focuses and
+    /// publishes it without changing the stacking order.
+    pub fn hold_stack_on_next_front(&self, id: u32) {
+        assert!(self
+            .wm
+            .stack_held_on_next_front
             .lock()
             .unwrap()
             .replace(id)
@@ -1044,11 +1090,21 @@ impl Wm {
     }
 
     fn activate(&self, id: u32) {
-        let mut windows = self.windows.lock().unwrap();
-        windows.retain(|&window| window != id);
-        windows.push(id);
-        drop(windows);
-        self.publish_stack();
+        let keep_stack = {
+            let mut held = self.stack_held_on_next_front.lock().unwrap();
+            if *held == Some(id) {
+                held.take().is_some()
+            } else {
+                false
+            }
+        };
+        if !keep_stack {
+            let mut windows = self.windows.lock().unwrap();
+            windows.retain(|&window| window != id);
+            windows.push(id);
+            drop(windows);
+            self.publish_stack();
+        }
         let held = {
             let mut held = self.focus_held_on_next_front.lock().unwrap();
             if *held == Some(id) {
