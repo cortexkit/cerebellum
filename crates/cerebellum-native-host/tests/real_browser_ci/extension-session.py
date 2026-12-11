@@ -71,9 +71,9 @@ def registration(host, env, manifest):
         yield
 
 
-def cdp_install(command, response, extension, *, linux_pid=None):
+def cdp_pipe(command, response):
     replies = queue.Queue()
-    install_id = 1 if linux_pid is None else 2
+    last_id = 0
 
     def read_replies():
         buf = b""
@@ -84,13 +84,15 @@ def cdp_install(command, response, extension, *, linux_pid=None):
                 reply = json.loads(frame)
                 if "id" in reply:
                     replies.put(reply)
-                if reply.get("id") == install_id:
-                    return
         replies.put(None)
 
     threading.Thread(target=read_replies, daemon=True).start()
-    def call(request_id, method, params, timeout):
-        request = {"id": request_id, "method": method, "params": params}
+    def call(method, params, *, timeout=5, session_id=None):
+        nonlocal last_id
+        last_id += 1
+        request = {"id": last_id, "method": method, "params": params}
+        if session_id is not None:
+            request["sessionId"] = session_id
         command.write(json.dumps(request).encode() + b"\x00")
         command.flush()
         try:
@@ -99,20 +101,10 @@ def cdp_install(command, response, extension, *, linux_pid=None):
             raise RuntimeError(f"CDP pipe did not answer {method}") from error
         if reply is None:
             raise RuntimeError(f"Chrome closed the CDP pipe during {method}")
-        assert reply.get("id") == request_id and "result" in reply, reply
+        assert reply.get("id") == last_id and "result" in reply, (method, reply)
         return reply["result"]
 
-    try:
-        if linux_pid is not None:
-            version = call(1, "Browser.getVersion", {}, 15)
-            print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
-        installed = call(install_id, "Extensions.loadUnpacked", {"path": str(extension)}, 20)
-    except (OSError, RuntimeError, AssertionError):
-        if linux_pid is not None:
-            report_linux_pipe(linux_pid, command, response)
-        raise
-    assert installed.get("id") == EXTENSION_ID, installed
-    print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+    return call
 
 
 def report_linux_pipe(pid, command, response):
@@ -215,9 +207,30 @@ def download_site(root):
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/":
-                body = (b"<!doctype html><title>Download fixture</title>"
-                        b"<a style='position:absolute;inset:0 auto auto 0;padding:20px' "
-                        b"href='/attachment'>Download fixture attachment</a>")
+                body = b"""<!doctype html><title>Download fixture</title>
+<a id="attachment" style="position:absolute;inset:0 auto auto 0;padding:20px"
+   href="/attachment">Download fixture attachment</a>
+<script>
+(() => {
+  const link = document.getElementById("attachment");
+  const events = [];
+  for (const type of ["pointerdown", "mousedown", "click"]) {
+    document.addEventListener(type, event => {
+      events.push({ type, isTrusted: event.isTrusted, onLink: event.composedPath().includes(link),
+        target: event.target.localName, clientX: event.clientX, clientY: event.clientY,
+        screenX: event.screenX, screenY: event.screenY,
+        button: event.button, buttons: event.buttons, userActivation: navigator.userActivation.isActive,
+        focused: document.hasFocus(), visibility: document.visibilityState });
+    }, { capture: true, passive: true });
+  }
+  window.__ckFixtureInput = () => ({ events, linkRect: link.getBoundingClientRect().toJSON(),
+    viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY,
+      visualWidth: visualViewport.width, visualHeight: visualViewport.height,
+      visualScale: visualViewport.scale, visualX: visualViewport.offsetLeft,
+      visualY: visualViewport.offsetTop },
+    devicePixelRatio, focused: document.hasFocus(), visibility: document.visibilityState });
+})();
+</script>"""
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
             elif self.path == "/attachment":
@@ -244,12 +257,34 @@ def download_site(root):
             worker.join()
 
 
-def exercise(browser, method, root, env, profile, extension, listener):
+def attachment_input_readback(call, download_url):
+    # Use the launcher's CDP pipe, not the extension port. Attach only after
+    # input has ended so the diagnostic cannot affect focus.
+    targets = call("Target.getTargets", {})["targetInfos"]
+    pages = [target for target in targets if target["type"] == "page" and target["url"] == download_url]
+    assert len(pages) == 1, f"expected one attachment fixture page, found {len(pages)}"
+    session = call("Target.attachToTarget", {"targetId": pages[0]["targetId"], "flatten": True})["sessionId"]
+    try:
+        evaluation = call("Runtime.evaluate", {"expression": "window.__ckFixtureInput()", "returnByValue": True}, session_id=session)
+        assert "exceptionDetails" not in evaluation, evaluation
+        observation = evaluation["result"]["value"]
+        print(f"Fixture DOM input readback: {json.dumps(observation, sort_keys=True)}", flush=True)
+        return observation
+    finally:
+        call("Target.detachFromTarget", {"sessionId": session})
+
+
+def exercise(browser, method, root, env, profile, extension, listener, download_url):
     args = [str(browser), f"--user-data-dir={profile}"]
     with contextlib.ExitStack() as stack:
         child_ends = []
+        pipe = None
         if method == "cdp":
-            args.extend(("--remote-debugging-pipe", "--enable-unsafe-extension-debugging"))
+            args.append("--enable-unsafe-extension-debugging")
+        else:
+            args.append(f"--load-extension={extension}")
+        if method == "cdp" or download_url:
+            args.append("--remote-debugging-pipe")
             command_read, command_write = os.pipe()
             response_read, response_write = os.pipe()
             child_in = stack.enter_context(os.fdopen(command_read, "rb"))
@@ -257,16 +292,29 @@ def exercise(browser, method, root, env, profile, extension, listener):
             command = stack.enter_context(os.fdopen(command_write, "wb"))
             response = stack.enter_context(os.fdopen(response_read, "rb"))
             child_ends = [child_in.fileno(), child_out.fileno()]
-        else:
-            args.append(f"--load-extension={extension}")
+            pipe = child_in, child_out, command, response
         stderr = stack.enter_context((root / "browser.stderr").open("wb"))
         launch = windows_browser if WINDOWS else posix_browser
         pid, exited = stack.enter_context(launch(args, env, stderr, child_ends))
         print(f"Started {browser} PID {pid}; extension install method: {method}", flush=True)
-        if method == "cdp":
+        call = None
+        if pipe is not None:
+            child_in, child_out, command, response = pipe
             child_in.close()
             child_out.close()
-            cdp_install(command, response, extension, linux_pid=None if WINDOWS else pid)
+            call = cdp_pipe(command, response)
+            try:
+                if not WINDOWS:
+                    version = call("Browser.getVersion", {}, timeout=15)
+                    print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
+                if method == "cdp":
+                    installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
+                    assert installed.get("id") == EXTENSION_ID, installed
+                    print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+            except (OSError, RuntimeError, AssertionError):
+                if not WINDOWS:
+                    report_linux_pipe(pid, command, response)
+                raise
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
@@ -277,6 +325,18 @@ def exercise(browser, method, root, env, profile, extension, listener):
             return listener.poll() is not None
 
         wait_for("host_accepted and extension status", finished, exited, 45)
+        if download_url:
+            assert call is not None, "the download fixture needs the launcher's CDP pipe"
+            try:
+                observation = attachment_input_readback(call, download_url)
+            except (OSError, RuntimeError, AssertionError, KeyError) as error:
+                if listener.returncode == 0:
+                    raise
+                print(f"Fixture DOM input readback failed after listener failure: {error}", flush=True)
+            else:
+                if listener.returncode == 0:
+                    link_events = [event["type"] for event in observation["events"] if event["onLink"] and event["isTrusted"]]
+                    assert link_events == ["pointerdown", "mousedown", "click"], observation
         assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
@@ -336,7 +396,7 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
             try:
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
-                exercise(browser, method, root, browser_env, profile, extension, child)
+                exercise(browser, method, root, browser_env, profile, extension, child, download_url)
             finally:
                 if child.poll() is None:
                     child.kill()

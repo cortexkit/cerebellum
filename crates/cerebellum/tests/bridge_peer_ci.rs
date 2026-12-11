@@ -138,7 +138,7 @@ async fn exercise_click_download(
     assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
     let hit = hit.result.unwrap();
     let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
-    println!("Fixture link backend={link}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}", measured["results"][2]["result"]["cssVisualViewport"]);
+    println!("Fixture link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"]);
     let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
         {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
         {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
