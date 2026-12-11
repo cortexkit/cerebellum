@@ -337,7 +337,7 @@ fn render_with_presentation(
             tree.filtered_lines(0, 0, input.filters, &mut lines);
             lines
         }
-        None if unfolded => {
+        None if unfolded && tree.modal_roots.is_empty() => {
             let mut lines = Vec::new();
             let mut entries = tree.entries(&tree.kids[0]);
             entries.sort_by_key(|entry| tree.class[*entry]);
@@ -371,7 +371,8 @@ fn render_with_presentation(
         header.push_str(&one_line(&notice.name));
     }
     let filter_matched = input.filters.narrows() && !lines.is_empty();
-    let mut rendered = if !unfolded && input.zoom.is_none() && !input.filters.narrows() {
+    let outline = !unfolded || !tree.modal_roots.is_empty();
+    let mut rendered = if outline && input.zoom.is_none() && !input.filters.narrows() {
         fit_outline(header, lines, &tree, input.max_bytes)
     } else {
         fit(header, header_refs, lines, &tree, input.max_bytes)
@@ -665,6 +666,7 @@ struct Tree<'a> {
     parent: Vec<Option<usize>>,
     /// Children after collapsing.
     kids: Vec<Vec<usize>>,
+    modal_roots: Vec<usize>,
     by_ref: HashMap<&'a str, usize>,
     facts: &'a HashMap<String, NodeFacts>,
     class: Vec<u8>,
@@ -727,6 +729,7 @@ impl<'a> Tree<'a> {
             children,
             parent,
             kids: Vec::new(),
+            modal_roots: Vec::new(),
             by_ref,
             facts,
             class: Vec::new(),
@@ -735,6 +738,7 @@ impl<'a> Tree<'a> {
             wrapper_kids: std::cell::OnceCell::new(),
         };
         tree.collapse();
+        tree.promote_modals();
         tree.classify();
         tree
     }
@@ -749,6 +753,33 @@ impl<'a> Tree<'a> {
 
     fn facts(&self, node: usize) -> Option<&'a NodeFacts> {
         self.facts.get(self.reference(node)?)
+    }
+
+    fn is_modal(&self, node: usize) -> bool {
+        matches!(self.role(node), "dialog" | "alertdialog")
+            && self.facts(node).is_some_and(|facts| {
+                facts.states.iter().any(|state| state == "modal")
+            })
+    }
+
+    fn promote_modals(&mut self) {
+        // Use Chrome's accessibility modal state, which also covers a native dialog in
+        // the top layer. Do not unfold a merely non-modal dialog role.
+        let mut stack: Vec<_> = self.kids[0].iter().rev().map(|&node| (0, node)).collect();
+        while let Some((parent, node)) = stack.pop() {
+            if self.is_modal(node) {
+                self.modal_roots.push(node);
+                self.kids[parent].retain(|&kid| kid != node);
+                if let Some(owner) = self.parent[node] {
+                    self.children[owner].retain(|&kid| kid != node);
+                }
+                self.parent[node] = Some(0);
+            } else {
+                stack.extend(self.kids[node].iter().rev().map(|&kid| (node, kid)));
+            }
+        }
+        self.kids[0].splice(..0, self.modal_roots.iter().copied());
+        self.children[0].splice(..0, self.modal_roots.iter().copied());
     }
 
     fn is_landmark(&self, node: usize) -> bool {
@@ -1628,10 +1659,17 @@ impl<'a> Tree<'a> {
     }
 
     fn outline_lines(&self) -> Vec<Line> {
-        let mut entries = self.entries(&self.kids[0]);
+        let mut entries = self.entries(&self.kids[0][self.modal_roots.len()..]);
         // Main content first, chrome last; document order within each.
         entries.sort_by_key(|entry| self.class[*entry]);
         let mut out = Vec::new();
+        for &modal in &self.modal_roots {
+            let start = out.len();
+            self.full_lines(modal, 0, &mut out);
+            for line in &mut out[start..] {
+                line.class = CONTENT;
+            }
+        }
         self.emit_level(&entries, 0, 0, TOP_LOOSE_BYTES, &mut out);
         out
     }
@@ -3014,6 +3052,49 @@ mod tests {
             zoom: None,
             max_bytes: 65_536,
         })
+    }
+
+    #[test]
+    fn modal_outline_precedes_the_page_and_unfolds_repeated_controls() {
+        let mut records = vec![
+            record(0, "RootWebArea", "Settings", Some("e1")),
+            record(1, "main", "Settings", Some("e2")),
+            record(2, "heading", "Background settings", Some("e3")),
+            record(2, "alertdialog", "Confirm", Some("e4")),
+            record(3, "StaticText", "Review every choice", Some("e5")),
+        ];
+        for id in 6..36 {
+            records.push(record(3, "button", "Remove item", Some(&format!("e{id}"))));
+        }
+        let facts = HashMap::from([(
+            "e4".into(),
+            NodeFacts {
+                states: vec!["modal".into()],
+                ..NodeFacts::default()
+            },
+        )]);
+        let rendered = render_plain(&records, &facts);
+        assert!(body(&rendered).starts_with("e4 alertdialog (modal) Confirm\n"));
+        assert!(rendered.text.contains("Review every choice"));
+        assert!(rendered.text.contains("e35 button Remove item"));
+        assert!(rendered.text.contains("Background settings"));
+        assert_eq!(rendered.text.matches("e4 alertdialog").count(), 1);
+
+        let filtered = render(&RenderInput {
+            records: &records,
+            facts: &facts,
+            page_url: "https://example.com/",
+            snapshot_id: "s1",
+            zoom: None,
+            max_bytes: 4096,
+            filters: &Filters {
+                roles: vec!["button".into()],
+                text: None,
+            },
+        });
+        assert!(filtered.text.contains("e35 button Remove item"));
+        assert!(!filtered.text.contains("Review every choice"));
+        assert!(!filtered.text.contains("Background settings"));
     }
 
     #[test]
