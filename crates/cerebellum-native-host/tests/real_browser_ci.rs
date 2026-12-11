@@ -17,10 +17,6 @@ mod release_sessions;
 mod windows;
 
 const READY_LIMIT: Duration = Duration::from_secs(15);
-#[cfg(windows)]
-const CHECK_LIMIT: Duration = Duration::from_millis(500);
-#[cfg(windows)]
-const SEQUENCE_LIMIT: Duration = Duration::from_secs(2);
 
 // Use another RFC 8032 vector's public key for the parent predicates. This
 // selects the native image rules without the signed-test-parent fallback.
@@ -123,25 +119,4 @@ fn sign_copy(source: &Path, destination: &Path, role: &str) {
         output.status.success(),
         "fixture signing failed: {output:?}"
     );
-}
-
-#[cfg(windows)]
-fn assert_budget(checks: [Duration; 4], step1_limit: Duration) {
-    let named_checks = [
-        ("step 1 parent", step1_limit),
-        ("step 2 peer", CHECK_LIMIT),
-        ("step 3 peer", CHECK_LIMIT),
-        ("step 3 parent", CHECK_LIMIT),
-    ]
-    .into_iter()
-    .zip(checks);
-    for ((name, limit), elapsed) in named_checks.clone() {
-        println!("{name}: {elapsed:?} (limit {limit:?})");
-    }
-    let sum: Duration = checks.into_iter().sum();
-    println!("four checks: {sum:?} (limit {SEQUENCE_LIMIT:?})");
-    for ((name, limit), elapsed) in named_checks {
-        assert!(elapsed <= limit, "{name} took {elapsed:?}");
-    }
-    assert!(sum <= SEQUENCE_LIMIT, "four checks took {sum:?}");
 }
