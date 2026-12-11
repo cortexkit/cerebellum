@@ -307,8 +307,10 @@ impl ToolProviderSubject for Subject {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn tool_provider_role_conforms_on_production_handler() {
-    let root = live_daemon_directory(0);
-    let planes = Subject.spawn(&root).await.unwrap();
+    // Opening the provider writes the journal header, so keep the catalog
+    // preflight out of the empty work directory required by the suite.
+    let catalog_root = live_daemon_directory(0);
+    let planes = Subject.spawn(&catalog_root).await.unwrap();
     let route = Subject
         .route(&planes, &Subject.plain_stamp())
         .await
@@ -324,6 +326,8 @@ async fn tool_provider_role_conforms_on_production_handler() {
         .unwrap()
         .contains(&json!("fill_login")));
     drop((route, planes));
+    let _ = fs::remove_dir_all(catalog_root);
+    let root = live_daemon_directory(0);
     let report = run_suite(&Subject, &root).await.unwrap();
     let report_text = report.render();
     println!("{report_text}");

@@ -2330,10 +2330,14 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
         ),
         wall_clock_ms(),
     ));
-    assert!(!path.exists());
-    assert!(
-        !floor_path.exists(),
-        "starting the build must not close rollback"
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"format\":\"call-records\",\"version\":2}\n"
+    );
+    assert_eq!(
+        read_floors(&floor_path).unwrap().get("call-records"),
+        Some(&2),
+        "starting the build must remain compatible with a v2 reader"
     );
     let facts = planes.routes.get(4, 1).unwrap();
     let principal = journal::call_records::principal_label(facts.principal.as_ref());
@@ -2416,8 +2420,11 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
     };
     let mut planes = cingulate.planes(&fixture);
     planes.calls = Arc::new(store());
-    // Merely opening capture-capable planes does not write new state.
-    assert!(!path.exists());
+    // Opening the store initializes only the ordinary header, no call rows.
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"format\":\"call-records\",\"version\":2}\n"
+    );
     let (tx, mut rx) = mpsc::channel(8);
     assert_eq!(
         capture_initial_reply(&planes, &tx, &mut rx, 345, ollama_capture_params()).await["outcome"],

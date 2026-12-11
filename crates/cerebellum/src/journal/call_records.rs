@@ -834,7 +834,6 @@ struct Inner {
     /// Why the durable file cannot be used, if it cannot. Keyed calls are then
     /// refused rather than run unprotected.
     broken: Option<CallRecordError>,
-    header_written: bool,
     /// The header actually written, not the highest version this build reads.
     /// It increases only when a record needs newer fields, and never decreases.
     file_version: u64,
@@ -944,7 +943,6 @@ impl CallRecords {
             storage: Box::new(InMemoryCallRecordStorage::new()),
             inner: Mutex::new(Inner {
                 broken: Some(error),
-                header_written: false,
                 file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
@@ -968,6 +966,8 @@ impl CallRecords {
     ///
     /// Apart from truncating a torn tail, files with headers 1 or 2 stay
     /// unchanged until a record is written.
+    /// If there is no header, write an ordinary version 2 header now so the
+    /// first keyed call appends rather than creating the journal.
     /// Ordinary writes keep version 2 (migrating v1 as before), which builds
     /// with version 2 readers can still read. Present requires reader 3 and
     /// capture requires reader 4. Saving that minimum reader in the format
@@ -1004,9 +1004,16 @@ impl CallRecords {
                 Ok((end != 0).then_some((version, records)))
             }
         });
-        let (records, existed, file_version) = match loaded {
-            Ok(Some((version, records))) => (records, true, version),
-            Ok(None) => (Vec::new(), false, ORDINARY_CALL_RECORD_VERSION),
+        let opened = loaded.and_then(|loaded| match loaded {
+            Some((version, records)) => Ok((records, true, version)),
+            None => {
+                let version = ORDINARY_CALL_RECORD_VERSION;
+                storage.replace(&header(version), version)?;
+                Ok((Vec::new(), false, version))
+            }
+        });
+        let (records, existed, file_version) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 let mut broken = Self::broken(error, events);
                 broken.storage = storage;
@@ -1015,7 +1022,6 @@ impl CallRecords {
         };
         let mut inner = Inner {
             broken: None,
-            header_written: existed,
             file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
@@ -1179,7 +1185,6 @@ impl CallRecords {
             bytes.extend(line(record)?);
         }
         self.storage.replace(&bytes, version)?;
-        inner.header_written = true;
         inner.file_version = version;
         inner.appended_since_compaction = 0;
         Ok(())
@@ -1192,14 +1197,6 @@ impl CallRecords {
         now_ms: u64,
     ) -> Result<(), CallRecordError> {
         let version = inner.file_version.max(record.required_version());
-        if !inner.header_written {
-            let mut bytes = header(version);
-            bytes.extend(line(record)?);
-            self.storage.replace(&bytes, version)?;
-            inner.header_written = true;
-            inner.file_version = version;
-            return Ok(());
-        }
         // Upgrade only for fields the incoming record needs. An unnecessary
         // version 3 header would record minimum reader 3 in the format floor,
         // making staging reject an otherwise compatible version 2 build just
@@ -1925,11 +1922,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_store_writes_its_header_on_open_and_appends_the_first_call() {
+        #[derive(Clone, Default)]
+        struct RecordingStorage {
+            file: InMemoryCallRecordStorage,
+            writes: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+
+        impl CallRecordStorage for RecordingStorage {
+            fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+                self.file.load()
+            }
+
+            fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("append", version));
+                self.file.append(bytes, version)
+            }
+
+            fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("replace", version));
+                self.file.replace(bytes, version)
+            }
+        }
+
+        let storage = RecordingStorage::default();
+        let records = CallRecords::open(Box::new(storage.clone()), 0);
+        assert_eq!(*storage.writes.lock().unwrap(), [("replace", 2)]);
+        assert_eq!(
+            storage.file.contents().as_deref(),
+            Some(b"{\"format\":\"call-records\",\"version\":2}\n".as_slice())
+        );
+        let _ticket = executed(records.begin("reserved:prefrontal", "a", "c", 10));
+        assert_eq!(
+            *storage.writes.lock().unwrap(),
+            [("replace", 2), ("append", 2)]
+        );
+    }
+
+    #[test]
     fn an_empty_journal_does_not_activate_the_capture_format() {
         let storage = InMemoryCallRecordStorage::new();
         storage.replace(b"", 2).unwrap();
         let records = CallRecords::open(Box::new(storage.clone()), 0);
-        assert_eq!(storage.contents().unwrap(), b"");
+        assert_eq!(
+            storage.contents().unwrap(),
+            b"{\"format\":\"call-records\",\"version\":2}\n"
+        );
         let _ticket = executed(records.begin("reserved:prefrontal", "pf:ordinary", "c", 10));
         let written = String::from_utf8(storage.contents().unwrap()).unwrap();
         assert_eq!(

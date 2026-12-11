@@ -2999,7 +2999,8 @@ mod terminal_suffix_tests {
             if self
                 .writes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 1
+                == 2
+            // The header and admission are already written.
             {
                 let _ = self.blocked.lock().unwrap().take().unwrap().send(());
                 let _ = self.release.lock().unwrap().recv();
