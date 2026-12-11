@@ -5,9 +5,8 @@ use std::{
     path::Path,
 };
 
-use super::{invalid, PackageError, PackageReason::*, MAX_MANIFEST_BYTES};
+use super::{invalid, PackageError, PackageReason::*, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES};
 
-const MAX_DIRECTORY_BYTES: u64 = 10 * 1024 * 1024;
 const MANIFEST: &str = "ability.json";
 const MODULE: &str = "module.wasm";
 
@@ -27,14 +26,14 @@ pub(super) fn read(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), PackageError> {
     let manifest_size = regular(present(fs::symlink_metadata(&manifest))?)?;
     let module_size = regular(present(fs::symlink_metadata(&module))?)?;
     if manifest_size > MAX_MANIFEST_BYTES
-        || manifest_size.saturating_add(module_size) > MAX_DIRECTORY_BYTES
+        || manifest_size.saturating_add(module_size) > MAX_PACKAGE_BYTES
     {
         return Err(invalid("", TooLarge));
     }
 
     // Files can grow after the metadata check, so cap the reads themselves.
     let manifest = read_at_most(&manifest, MAX_MANIFEST_BYTES)?;
-    let module = read_at_most(&module, MAX_DIRECTORY_BYTES - manifest.len() as u64)?;
+    let module = read_at_most(&module, MAX_PACKAGE_BYTES - manifest.len() as u64)?;
     Ok((manifest, module))
 }
 

@@ -16,6 +16,7 @@ use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 pub use builtin::builtin_manifest;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 const BUILTIN_NAMES: [&str; 5] = [
     "@cortexkit/ability-calendar",
@@ -46,7 +47,7 @@ impl Package {
         self.operation_schemas.get(name)
     }
 
-    /// The hashed module bytes for a directory package, or `None` for a built-in.
+    /// The hashed module bytes, or `None` for a built-in.
     pub fn module_bytes(&self) -> Option<&[u8]> {
         self.module.as_deref()
     }
@@ -192,6 +193,14 @@ pub fn load_dir(path: impl AsRef<Path>) -> Result<Package, PackageError> {
     parse(&manifest, Some(module), Some(path))
 }
 
+/// Load a package from `ability.json` and module bytes without reading a directory.
+///
+/// The returned package owns the exact module bytes used for its digest. This
+/// does not validate WebAssembly or check the manifest against a catalog entry.
+pub fn load_bytes(manifest: &[u8], module: Vec<u8>) -> Result<Package, PackageError> {
+    parse(manifest, Some(module), None)
+}
+
 /// Parse compiled-in manifest bytes, with no associated module.
 pub fn parse_builtin(manifest: &[u8]) -> Result<Package, PackageError> {
     parse(manifest, None, None)
@@ -204,7 +213,11 @@ fn parse(
 ) -> Result<Package, PackageError> {
     use PackageReason::*;
 
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+    let manifest_len = bytes.len() as u64;
+    let module_len = module.as_ref().map_or(0, Vec::len) as u64;
+    if manifest_len > MAX_MANIFEST_BYTES
+        || manifest_len.saturating_add(module_len) > MAX_PACKAGE_BYTES
+    {
         return Err(invalid("", TooLarge));
     }
     scan::check(bytes)?;
@@ -212,10 +225,10 @@ fn parse(
     // beyond it is refused at the root before we can check individual schema depths.
     let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;
     let (name, operation_schemas) = members::check(&manifest)?;
+    if module.is_some() && BUILTIN_NAMES.contains(&name) {
+        return Err(invalid("/name", BuiltinName));
+    }
     if let Some(dir) = dir {
-        if BUILTIN_NAMES.contains(&name) {
-            return Err(invalid("/name", BuiltinName));
-        }
         let (scope, leaf) = name.split_once('/').expect("checked package name");
         if dir.file_name().and_then(|part| part.to_str()) != Some(leaf)
             || dir

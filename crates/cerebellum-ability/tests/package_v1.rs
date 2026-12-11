@@ -295,3 +295,110 @@ fn symlinked_module_is_refused_even_when_its_target_is_regular() {
     std::os::unix::fs::symlink(&target, &module).unwrap();
     refusal(&dir, "", "entry_link");
 }
+
+mod bytes {
+    use super::{
+        fs, load_dir, package_path, pad_module, sample, subdirs, Expected, Path, PathBuf,
+        MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, VALID, VECTORS,
+    };
+    use cerebellum_ability::package::{load_bytes, PackageError, PackageReason};
+
+    fn samples() -> impl Iterator<Item = (PathBuf, Expected)> {
+        subdirs(Path::new(VECTORS)).map(|sample| {
+            let record = sample.join("expected.json");
+            let expected = serde_json::from_slice(&fs::read(&record).unwrap())
+                .unwrap_or_else(|err| panic!("read {}: {err}", record.display()));
+            (package_path(&sample), expected)
+        })
+    }
+
+    fn members(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+        (
+            fs::read(dir.join("ability.json")).unwrap(),
+            fs::read(dir.join("module.wasm")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn valid_samples_match_recorded_digests_and_directory_module_bytes() {
+        for (dir, expected) in samples() {
+            let Expected::Valid {
+                package_digest,
+                reach_digest,
+            } = expected
+            else {
+                continue;
+            };
+            let (manifest, module) = members(&dir);
+            let from_bytes = load_bytes(&manifest, module)
+                .unwrap_or_else(|err| panic!("load bytes from {}: {err}", dir.display()));
+            let from_dir = load_dir(&dir).unwrap();
+            assert_eq!(
+                from_bytes.package_digest(),
+                package_digest,
+                "{}",
+                dir.display()
+            );
+            assert_eq!(from_bytes.reach_digest(), reach_digest, "{}", dir.display());
+            assert_eq!(
+                from_bytes.module_bytes(),
+                from_dir.module_bytes(),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn non_directory_refusals_match_recorded_and_directory_errors() {
+        for (dir, expected) in samples() {
+            let Expected::Refusal { field, reason } = expected else {
+                continue;
+            };
+            if matches!(
+                reason.as_str(),
+                "entry_extra" | "entry_link" | "entry_missing" | "name_mismatch"
+            ) {
+                continue;
+            }
+            let (manifest, module) = members(&dir);
+            let error = load_bytes(&manifest, module)
+                .expect_err(&format!("bytes from {} should be refused", dir.display()));
+            assert_eq!(
+                (error.field.as_str(), error.reason.as_str()),
+                (field.as_str(), reason.as_str()),
+                "{}",
+                dir.display()
+            );
+            assert_eq!(error, load_dir(&dir).unwrap_err(), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn byte_limits_match_the_inclusive_directory_limits() {
+        let (mut manifest, module) = members(&sample(VALID));
+        let module_limit = MAX_PACKAGE_BYTES - manifest.len();
+        load_bytes(&manifest, pad_module(&module, module_limit)).expect("exactly 10 MiB loads");
+        let too_large = PackageError {
+            field: String::new(),
+            reason: PackageReason::TooLarge,
+        };
+        assert_eq!(
+            load_bytes(&manifest, pad_module(&module, module_limit + 1)).err(),
+            Some(too_large.clone())
+        );
+
+        manifest.resize(MAX_MANIFEST_BYTES, b' ');
+        load_bytes(&manifest, module.clone()).expect("exactly 64 KiB of manifest loads");
+        manifest.push(b' ');
+        assert_eq!(load_bytes(&manifest, module).err(), Some(too_large));
+    }
+
+    #[test]
+    fn module_bytes_are_kept_without_validating_wasm() {
+        let manifest = fs::read(sample(VALID).join("ability.json")).unwrap();
+        let not_wasm = b"not a Wasm module";
+        let package = load_bytes(&manifest, not_wasm.to_vec()).unwrap();
+        assert_eq!(package.module_bytes(), Some(not_wasm.as_slice()));
+    }
+}
