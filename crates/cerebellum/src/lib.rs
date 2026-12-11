@@ -1447,8 +1447,9 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
 /// [`scope_watch::ScopeRevocation::note_closed`]).
 ///
 /// A definitive end revokes the scope (see [`scope_watch::classify`]). While
-/// unresolved, the watcher rechecks if an approval still needs revocation or
-/// no route is bound and a browser, consent or held call belongs to the scope.
+/// unresolved, images and approvals keep the watch alive even when other
+/// routes remain bound. Browsers, consent and held calls also keep the watch
+/// alive when their scope has no bound route.
 async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_watch::ScopeKey) {
     let mut drain = planes.drain_signal.subscribe();
     let closed_again = planes.scopes.closed_again(&key);
@@ -1461,6 +1462,18 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let answer = planes.scopes.describe(&writer, &key).await;
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
+        let mut capture_keys = if ended {
+            planes.scopes.end_capture_epoch(&key)
+        } else {
+            planes.scopes.epoch_conversations(&key)
+        };
+        capture_keys.extend(planes.scopes.conversations(&key));
+        if ended {
+            capture_keys.extend(planes.routes.conversations_under_scope(&key));
+            for conversation_key in &capture_keys {
+                planes.image_handles.end_conversation(conversation_key);
+            }
+        }
         #[cfg(any(windows, test))]
         if ended {
             planes
@@ -1506,7 +1519,6 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             conversations.extend(planes.routes.conversations_under_scope(&key));
             let _ = planes.consent.forget_session(&session);
             revoke_scope(&planes, &conversations).await;
-            planes.scopes.forget_ended(&key);
             return;
         }
         let browser_open = planes
@@ -1530,6 +1542,9 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let approval_needs_cleanup =
             approval_needs_cleanup || scope_watch::has_live_timed_takeover(&planes, &key);
         if !approval_needs_cleanup
+            && !planes
+                .image_handles
+                .holds_for_any(&capture_keys, wall_clock_ms())
             && ((!browser_open
                 && !consent_waiting
                 && !held_waiting
@@ -1673,9 +1688,9 @@ async fn scope_epoch_admits_bind(
             return Ok(true); // Let route.bind refuse it without tracking an epoch.
         }
         Some(cerebellum_core::identity::runner_conversation_key(&stamp))
-    } else if cerebellum_core::principal::admits_session_calls(&principal)
-        || cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal)
-    {
+    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+        cerebellum_core::identity::flow_conversation_key(&stamp)
+    } else if cerebellum_core::principal::admits_session_calls(&principal) {
         Some(identity.session)
     } else {
         // Check the stamped epoch, but an observer or broker route's label
@@ -1815,9 +1830,6 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
 /// and a kill happens only under the existing kill rules.
 async fn revoke_scope(planes: &Planes, conversations: &std::collections::BTreeSet<String>) {
     for conversation_key in conversations {
-        // An open linked run can still carry handles under the head's key.
-        // A definitive scope end retires them without waiting for its Goodbye.
-        planes.image_handles.end_conversation(conversation_key);
         planes
             .management
             .end_browser_conversation(conversation_key)
@@ -4149,20 +4161,6 @@ fn wall_clock_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Value) {
-    let Some(scope_ref) = private_content::capture_scope(facts) else {
-        return;
-    };
-    let capture = image_handles::Capture {
-        scope_ref,
-        conversation_key: facts.identity.conversation_key.clone(),
-        now_ms: wall_clock_ms(),
-    };
-    if let Some(handle) = planes.image_handles.mint(reply, &capture) {
-        reply["image_handle"] = json!(handle);
-    }
-}
-
 /// The line the model reads when its screenshot has no handle: the bytes were
 /// returned, but a resolve has to send them back in one frame and they are
 /// larger than that frame allows. The image itself is never re-encoded for
@@ -4170,7 +4168,7 @@ fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Val
 const NO_HANDLE_NOTE: &str =
     "This screenshot is too large to be resolved by handle; take a viewport screenshot instead.";
 
-/// Whether `reply` carries a screenshot that `mint_image_handle` left without
+/// Whether `reply` carries a screenshot that minting left without
 /// one only because it is over the size limit. A reply that got a handle, or
 /// that has no image at all, is not this.
 fn should_say_no_handle(reply: &Value) -> bool {
@@ -4186,29 +4184,37 @@ fn should_say_no_handle(reply: &Value) -> bool {
         })
 }
 
-/// `mint_image_handle` with an explicit capture scope, for the wire fixtures:
-/// they mint a handle for a scope they choose instead of a bound route.
+/// Mint through the production path for wire fixtures. Reuse the bind's stamp
+/// when it names the capture scope, so a fixture cannot lose the real epoch.
 pub fn mint_image_handle_for_test(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     scope_ref: &str,
     reply: Value,
 ) -> Value {
-    // Mint through the production path, with the capture scope the fixture
-    // chose, so a fixture cannot testify to a handle production would not mint.
-    let facts = facts.clone().with_scope(Some(
-        subc_protocol::scope::ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "prefrontal".to_owned(),
-            },
-            scope_ref,
-            1,
-            subc_protocol::scope::ScopeKind::Head,
-        )
-        .with_owner_authorized(true),
-    ));
+    let fixture_facts;
+    let facts = if facts
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| stamp.scope_ref == scope_ref)
+    {
+        facts
+    } else {
+        fixture_facts = facts.clone().with_scope(Some(
+            subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".to_owned(),
+                },
+                scope_ref,
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_owner_authorized(true),
+        ));
+        &fixture_facts
+    };
     let mut reply = reply;
-    mint_image_handle(planes, &facts, &mut reply);
+    image_handles::mint_reply(planes, facts, &mut reply, || true);
     reply
 }
 

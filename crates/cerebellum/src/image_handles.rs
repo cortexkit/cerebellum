@@ -12,7 +12,7 @@
 //! belongs to no scope anyone could name. A capture on an unstamped route
 //! omits the field, and the resolve call then refuses with `image_unavailable`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -121,6 +121,52 @@ pub(crate) struct Capture {
     pub(crate) scope_ref: String,
     pub(crate) conversation_key: String,
     pub(crate) now_ms: u64,
+}
+
+pub(crate) fn mint_reply(
+    planes: &crate::Planes,
+    facts: &crate::AcceptedBindFacts,
+    reply: &mut Value,
+    route_live: impl Fn() -> bool,
+) {
+    mint_reply_with(planes, facts, reply, route_live, ImageHandles::mint);
+}
+
+fn mint_reply_with(
+    planes: &crate::Planes,
+    facts: &crate::AcceptedBindFacts,
+    reply: &mut Value,
+    route_live: impl Fn() -> bool,
+    mint: impl FnOnce(&ImageHandles, &Value, &Capture) -> Option<String>,
+) {
+    let live = || {
+        route_live()
+            && [facts.scope.as_ref(), facts.head_context().scope.as_ref()]
+                .into_iter()
+                .flatten()
+                .all(|stamp| !planes.scopes.capture_epoch_ended(stamp))
+    };
+    if reply.get("image").is_none() || !live() {
+        return;
+    }
+    let Some(scope_ref) = crate::private_content::capture_scope(facts) else {
+        return;
+    };
+    let capture = Capture {
+        scope_ref,
+        conversation_key: facts.identity.conversation_key.clone(),
+        now_ms: crate::wall_clock_ms(),
+    };
+    if let Some(handle) = mint(&planes.image_handles, reply, &capture) {
+        // A scope end marks the epoch before dropping its handles. If it
+        // raced with this insert, do not publish the handle. Remove this one
+        // entry in case the purge ran before the insert.
+        if live() {
+            reply["image_handle"] = json!(handle);
+        } else {
+            planes.image_handles.lock().remove(&handle);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -319,6 +365,18 @@ impl ImageHandles {
     /// conversation's last route closes.
     pub(crate) fn end_conversation(&self, conversation: &str) {
         self.lock().end_conversation(conversation);
+    }
+
+    pub(crate) fn holds_for_any(&self, conversations: &BTreeSet<String>, now_ms: u64) -> bool {
+        if conversations.is_empty() {
+            return false;
+        }
+        let mut state = self.lock();
+        state.expire(now_ms);
+        state
+            .entries
+            .values()
+            .any(|entry| conversations.contains(&entry.conversation_key))
     }
 
     /// How many handles the store holds.

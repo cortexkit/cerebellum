@@ -1419,7 +1419,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             .record("fixture", "default", "https://example.com")
             .unwrap();
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        mint_image_handle(&planes, &capture_facts, &mut image);
+        crate::image_handles::mint_reply(&planes, &capture_facts, &mut image, || true);
         let handle = image["image_handle"]
             .as_str()
             .expect("minted handle")

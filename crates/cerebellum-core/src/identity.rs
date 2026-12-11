@@ -2,8 +2,8 @@
 //!
 //! Cerebellum consumes identity from the daemon-accepted bind facts. It does not
 //! inspect tool request bodies for identity and it does not mint identity:
-//! - **conversation-key** is the authorized head scope and epoch for runner tool
-//!   routes, and the wire session id from `BindIdentity::session` otherwise.
+//! - **conversation-key** is derived from the stamp for runner and flow routes,
+//!   and uses `BindIdentity::session` on legacy routes.
 //! - **agentProjectId** and **sessionKind** are stamped admission facts.
 //! - **principal** is the daemon-stamped bind fact.
 //! - **effective capability scope** is the admitted capability scope.
@@ -414,6 +414,8 @@ impl AcceptedBindFacts {
             .filter(|stamp| flow_carrier_admitted(stamp, &self.principal))
         {
             self.flow_id = stamp.attributes.flow_id.clone();
+            self.identity.conversation_key = flow_conversation_key(stamp)
+                .expect("an admitted flow carrier has a stamped flow id");
             // On a flow route, bind admission facts identify the carrier (Basal),
             // so discard them. Only the scope stamp's `agent_id` names the owner.
             self.identity.agent_project_id.clear();
@@ -721,6 +723,19 @@ pub fn runner_head_scope_admitted(
 /// ref but advances the epoch, so conversation-local state needs both.
 pub fn runner_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> String {
     format!("prefrontal-head:{}:{}", stamp.scope_ref, stamp.scope_epoch)
+}
+
+/// A flow's browser session belongs to its own stamped scope and epoch, not an
+/// opener-supplied label. Length-prefix the opaque flow ID to keep it distinct
+/// from the scope ref even when either string contains a colon.
+pub fn flow_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Option<String> {
+    let flow_id = stamp.attributes.flow_id.as_ref()?;
+    Some(format!(
+        "prefrontal-flow:{}:{}:{flow_id}:{}",
+        stamp.scope_epoch,
+        flow_id.len(),
+        stamp.scope_ref
+    ))
 }
 
 /// Check that `flow_id` is present, `owner_authorized` is true, the stamp owner

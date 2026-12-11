@@ -368,6 +368,8 @@ struct Watched {
 struct EpochSeen {
     epoch: u64,
     conversations: BTreeSet<String>,
+    /// Blocks a late screenshot from filing bytes after definitive retirement.
+    capture_ended_through: Option<u64>,
     #[cfg(takeover_timed_approval_reviewed)]
     timed_ended_through: Option<u64>,
 }
@@ -519,7 +521,9 @@ impl ScopeRevocation {
         } else {
             BindEpoch::Current
         };
-        if let Some(conversation_key) = conversation_key {
+        if let Some(conversation_key) =
+            conversation_key.filter(|_| seen.capture_ended_through < Some(stamp.scope_epoch))
+        {
             seen.conversations.insert(conversation_key.to_string());
         }
         verdict
@@ -608,29 +612,38 @@ impl ScopeRevocation {
             .unwrap_or_default()
     }
 
-    /// After `key`'s session ended definitively and its conversations were
-    /// revoked, forget the conversations its epoch noted: they protect nothing
-    /// more. The epoch itself stays, so a late bind of that or a lower epoch
-    /// is still refused as stale and cannot revive the ended session.
-    pub fn forget_ended(&self, key: &ScopeKey) {
-        let (owner, scope_ref, _) = key.projection();
+    /// Mark a definitive end before any asynchronous cleanup. Take the keys
+    /// recorded at bind, even those no current watcher or head route carries.
+    pub(crate) fn end_capture_epoch(&self, key: &ScopeKey) -> BTreeSet<String> {
+        let (owner, scope_ref, epoch) = key.projection();
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(seen) = epochs
-            .get_mut(&(owner, scope_ref.to_owned()))
-            .filter(|seen| seen.epoch == key.scope_epoch)
-        {
-            seen.conversations.clear();
+        let seen = epochs.entry((owner, scope_ref.to_owned())).or_default();
+        seen.capture_ended_through = seen.capture_ended_through.max(Some(epoch));
+        if seen.epoch == epoch {
+            std::mem::take(&mut seen.conversations)
+        } else {
+            BTreeSet::new()
         }
     }
 
-    /// The conversations the highest epoch of `stamp`'s `(owner, ref)` noted.
-    #[cfg(test)]
-    pub(crate) fn epoch_conversations(&self, stamp: &ScopeStamp) -> BTreeSet<String> {
-        let owner = ScopeKey::from_stamp(stamp).projection().0;
+    pub(crate) fn capture_epoch_ended(&self, stamp: &ScopeStamp) -> bool {
+        let key = ScopeKey::from_stamp(stamp);
+        let (owner, scope_ref, epoch) = key.projection();
         self.epochs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(owner, stamp.scope_ref.clone()))
+            .get(&(owner, scope_ref.to_owned()))
+            .is_some_and(|seen| seen.epoch > epoch || seen.capture_ended_through >= Some(epoch))
+    }
+
+    /// All admitted conversation keys recorded for this exact epoch.
+    pub(crate) fn epoch_conversations(&self, key: &ScopeKey) -> BTreeSet<String> {
+        let (owner, scope_ref, epoch) = key.projection();
+        self.epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(owner, scope_ref.to_owned()))
+            .filter(|seen| seen.epoch == epoch)
             .map(|seen| seen.conversations.clone())
             .unwrap_or_default()
     }
@@ -743,14 +756,19 @@ mod tests {
             scope_epoch: 1,
             ..ScopeKey::from_stamp(&stamp)
         };
-        scopes.forget_ended(&older);
+        scopes.end_capture_epoch(&older);
+        let current = ScopeKey::from_stamp(&stamp);
         assert_eq!(
-            scopes.epoch_conversations(&stamp).len(),
+            scopes.epoch_conversations(&current).len(),
             2,
             "an older epoch's end leaves the current epoch's conversations"
         );
-        scopes.forget_ended(&ScopeKey::from_stamp(&stamp));
-        assert!(scopes.epoch_conversations(&stamp).is_empty());
+        assert_eq!(
+            scopes.end_capture_epoch(&current),
+            BTreeSet::from(["first".into(), "second".into()])
+        );
+        assert!(scopes.epoch_conversations(&current).is_empty());
+        assert!(scopes.capture_epoch_ended(&stamp));
         let mut late = stamp.clone();
         late.scope_epoch = 1;
         assert_eq!(

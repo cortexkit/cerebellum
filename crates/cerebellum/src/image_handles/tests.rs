@@ -6,8 +6,8 @@
 //! route table and the mark store.
 
 use crate::image_handles::{
-    Capture, ImageHandles, IMAGE_HANDLE_MAX_BYTES, LIFETIME, MAX_RESOLVE_BODY_BYTES,
-    PER_SCOPE_LIMIT,
+    mint_reply, mint_reply_with, Capture, ImageHandles, IMAGE_HANDLE_MAX_BYTES, LIFETIME,
+    MAX_RESOLVE_BODY_BYTES, PER_SCOPE_LIMIT,
 };
 use crate::{wall_clock_ms, Planes};
 use serde_json::{json, Value};
@@ -253,7 +253,7 @@ fn a_capture_reply_carries_a_handle_its_bytes_resolve_by() {
         .with_owner_authorized(true),
     ));
     let (mut reply, bytes) = png(5, 32);
-    crate::mint_image_handle(&planes, &facts, &mut reply);
+    mint_reply(&planes, &facts, &mut reply, || true);
     let handle = reply["image_handle"].as_str().unwrap().to_owned();
     let answer = planes
         .image_handles
@@ -286,7 +286,7 @@ fn a_capture_on_an_unstamped_route_mints_no_handle() {
     assert!(crate::private_content::capture_scope(&facts).is_none());
     let mut reply = json!({"image": {"mime": "image/png", "data_b64": "AAECAw=="}});
     let before = reply.clone();
-    crate::mint_image_handle(&planes, &facts, &mut reply);
+    mint_reply(&planes, &facts, &mut reply, || true);
     assert_eq!(reply, before);
     assert_eq!(planes.image_handles.held(), 0);
 }
@@ -333,6 +333,165 @@ fn ending_a_conversation_drops_its_handles() {
         .resolve(&kept, &["scope"], wall_clock_ms())
         .is_some());
     assert_eq!(planes.image_handles.held(), 1);
+}
+
+fn linked_capture() -> (
+    Planes,
+    crate::AcceptedBindFacts,
+    subc_protocol::scope::ScopeStamp,
+) {
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(cerebellum_core::health::HealthState::default()),
+        None,
+        crate::JournalPersistence::Isolated,
+    );
+    let reserved = |module_id: &str| Principal::Reserved {
+        module_id: module_id.into(),
+    };
+    let head_stamp = ScopeStamp::new(reserved("prefrontal"), "image-head", 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some("image-agent".into())));
+    let tool_facts = |module| {
+        crate::AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "image-session"),
+            Some(reserved(module)),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
+    };
+    let head = tool_facts("thalamus-harness").with_scope(Some(head_stamp.clone()));
+    planes
+        .scopes
+        .note_bind(&head_stamp, Some(&head.identity.conversation_key));
+    let run = tool_facts("basal")
+        .with_scope(Some(ScopeStamp::new(
+            reserved("prefrontal"),
+            "image-run",
+            1,
+            ScopeKind::Ephemeral,
+        )))
+        .with_codemode_head(&head);
+    (planes, run, head_stamp)
+}
+
+fn advance_head_and_purge(planes: &Planes, mut head: subc_protocol::scope::ScopeStamp) {
+    head.scope_epoch += 1;
+    let crate::scope_watch::BindEpoch::Advanced {
+        ended_conversations,
+    } = planes.scopes.note_bind(&head, None)
+    else {
+        panic!("the head's epoch must advance");
+    };
+    for key in ended_conversations {
+        planes.image_handles.end_conversation(&key);
+    }
+}
+
+#[test]
+fn late_screenshot_does_not_publish_a_handle_minted_before_the_purge() {
+    let (planes, run, head) = linked_capture();
+    let (mut reply, _) = png(5, 32);
+    mint_reply_with(
+        &planes,
+        &run,
+        &mut reply,
+        || true,
+        |store, reply, capture| {
+            let handle = store.mint(reply, capture);
+            assert_eq!(store.held(), 1);
+            advance_head_and_purge(&planes, head);
+            assert_eq!(store.held(), 0);
+            handle
+        },
+    );
+    assert!(
+        reply.get("image_handle").is_none(),
+        "a reply must not publish the purged handle"
+    );
+}
+
+#[test]
+fn late_screenshot_discards_a_handle_minted_after_the_purge() {
+    let (planes, run, head) = linked_capture();
+    let (mut reply, _) = png(5, 32);
+    mint_reply_with(
+        &planes,
+        &run,
+        &mut reply,
+        || true,
+        |store, reply, capture| {
+            advance_head_and_purge(&planes, head);
+            let handle = store.mint(reply, capture);
+            assert_eq!(store.held(), 1);
+            handle
+        },
+    );
+    assert_eq!(
+        planes.image_handles.held(),
+        0,
+        "an insert racing after the purge left bytes in the store"
+    );
+    assert!(reply.get("image_handle").is_none());
+}
+
+#[tokio::test]
+async fn screenshot_completion_after_definitive_head_end_mints_no_handle() {
+    use subc_protocol::{Frame, FrameType};
+
+    let (planes, run, head) = linked_capture();
+    let key = crate::scope_watch::ScopeKey::from_stamp(&head);
+    assert!(planes
+        .scopes
+        .note_closed(&key, &run.identity.conversation_key));
+    let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
+    let watcher = tokio::spawn(crate::watch_scope(planes.clone(), writer.clone(), key));
+    let (deliver_image, image) = tokio::sync::oneshot::channel();
+    let complete = {
+        let planes = planes.clone();
+        tokio::spawn(async move {
+            let mut reply = image.await.unwrap();
+            mint_reply(&planes, &run, &mut reply, || true);
+            reply
+        })
+    };
+    let question = tokio::time::timeout(crate::test_support::HANG_GUARD, outgoing.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        question.header.corr,
+        serde_json::to_vec(&json!({
+            "op":"scope.describe", "status":"ended", "scope_epoch":1,
+            "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::handle_frame_for_test(answer, &writer, &planes)
+        .await
+        .unwrap();
+    tokio::time::timeout(crate::test_support::HANG_GUARD, watcher)
+        .await
+        .unwrap()
+        .unwrap();
+    let (reply, _) = png(5, 32);
+    deliver_image.send(reply).unwrap();
+    let reply = complete.await.unwrap();
+    assert!(
+        reply.get("image_handle").is_none(),
+        "an image awaited before head end was published afterward"
+    );
+    assert_eq!(planes.image_handles.held(), 0);
 }
 
 /// The published limit: 4 MiB minus a 64 KiB allowance, which is the model-call broker's

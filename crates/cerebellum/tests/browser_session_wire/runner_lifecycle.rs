@@ -8,6 +8,9 @@ const ALIAS: u16 = 14;
 const BROKER: u16 = 15;
 const CHAT: &str = "prefrontal-head:s-1:4";
 const RUN_SCOPE: &str = "fixture-run";
+const RELAY: u16 = 16;
+const FLOW: u16 = 17;
+const RELAY_CHAT: &str = "relay-chat";
 
 async fn bind(
     planes: &Planes,
@@ -58,27 +61,40 @@ async fn runner_browser() -> Planes {
         cerebellum::JournalPersistence::Isolated,
     );
     planes.launch_service = Some(Arc::new(RecordingLauncher::default()));
-    let stamp = scope_stamp(4, true).with_attributes(
-        ScopeAttributes::new()
-            .with_agent_id(Some("test-project".into()))
-            .with_delegates(true),
-    );
+    planes.scopes = Arc::new(cerebellum::scope_watch::ScopeRevocation::with_intervals(
+        Duration::from_millis(25),
+        HANG_GUARD,
+    ));
     bind(
         &planes,
         HEAD,
         "thalamus-harness",
         "raw-runner-session",
-        Some(stamp),
+        Some(chat_stamp()),
         CallMode::Classic,
         tools(),
     )
     .await;
+    launch_on(&planes, HEAD).await;
+    assert!(planes.sessions.has_open_session(CHAT));
+    planes
+}
+
+fn chat_stamp() -> ScopeStamp {
+    scope_stamp(4, true).with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some("test-project".into()))
+            .with_delegates(true),
+    )
+}
+
+async fn launch_on(planes: &Planes, channel: u16) {
     let (writer, mut output) = mpsc::channel(8);
     let launched = exchange(
-        &planes,
+        planes,
         &writer,
         &mut output,
-        request_on(HEAD, 3, "browser_use", json!({"action":"launch"})),
+        request_on(channel, 3, "browser_use", json!({"action":"launch"})),
     )
     .await;
     assert_eq!(
@@ -87,8 +103,6 @@ async fn runner_browser() -> Planes {
         "{}",
         body(&launched)
     );
-    assert!(planes.sessions.has_open_session(CHAT));
-    planes
 }
 
 async fn bind_raw_alias(planes: &Planes) {
@@ -190,9 +204,7 @@ async fn unadmitted_scoped_alias_cannot_register_a_chat_for_epoch_teardown() {
     );
 }
 
-#[tokio::test]
-async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
-    let planes = runner_browser().await;
+async fn bind_run(planes: &Planes) {
     let owner = reserved("prefrontal");
     let run = ScopeStamp::new(owner.clone(), RUN_SCOPE, 1, ScopeKind::Ephemeral)
         .with_owner_authorized(true)
@@ -204,7 +216,7 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         .with_parent(Some(ScopeParent::new(owner, "s-1", 4)))
         .with_parent_state(Some(ParentState::Linked));
     bind(
-        &planes,
+        planes,
         RUN,
         "basal",
         "raw-run-session",
@@ -222,6 +234,12 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
             .conversation_key,
         CHAT
     );
+}
+
+#[tokio::test]
+async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
+    let planes = runner_browser().await;
+    bind_run(&planes).await;
     let handle = capture(&planes, RUN, RUN_SCOPE);
     bind(
         &planes,
@@ -279,4 +297,157 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         "the old screenshot was still resolvable"
     );
     assert_eq!(body(&after)["outcome"], "image_unavailable");
+}
+
+async fn bind_mixed_head(planes: &Planes) {
+    // The run must first choose the runner's conversation, not the relay's.
+    bind_run(planes).await;
+    bind(
+        planes,
+        RELAY,
+        "prefrontal",
+        RELAY_CHAT,
+        Some(chat_stamp()),
+        CallMode::Classic,
+        tools(),
+    )
+    .await;
+    launch_on(planes, RELAY).await;
+    assert!(planes.sessions.has_open_session(RELAY_CHAT));
+}
+
+#[tokio::test]
+async fn live_head_watch_continues_while_a_closed_runner_key_has_images() {
+    let planes = runner_browser().await;
+    bind_mixed_head(&planes).await;
+    let _handle = capture(&planes, RUN, RUN_SCOPE);
+    let (writer, mut output) = mpsc::channel(8);
+    cerebellum::handle_frame_for_test(goodbye(HEAD), &writer, &planes)
+        .await
+        .unwrap();
+    let first = next_describe(&mut output).await;
+    answer_describe(
+        &planes,
+        &writer,
+        &first,
+        FrameType::Response,
+        describe_answer("live", Some(4), true, true),
+    )
+    .await;
+    assert!(planes.routes.accepted_bind_for_test(RELAY, 3).is_some());
+    assert_eq!(planes.image_handle_store().held(), 1);
+    let second = tokio::time::timeout(Duration::from_secs(2), next_describe(&mut output))
+        .await
+        .expect("the live answer must not stop observation while the runner image is held");
+    answer_describe(
+        &planes,
+        &writer,
+        &second,
+        FrameType::Response,
+        describe_answer("ended", Some(4), true, true),
+    )
+    .await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(CHAT) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(planes.image_handle_store().held(), 0);
+}
+
+#[tokio::test]
+async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
+    let planes = runner_browser().await;
+    bind_mixed_head(&planes).await;
+    let (writer, mut output) = mpsc::channel(8);
+    cerebellum::handle_frame_for_test(goodbye(HEAD), &writer, &planes)
+        .await
+        .unwrap();
+    let first = next_describe(&mut output).await;
+    answer_describe(
+        &planes,
+        &writer,
+        &first,
+        FrameType::Response,
+        describe_answer("live", Some(4), true, true),
+    )
+    .await;
+    let key = cerebellum::scope_watch::ScopeKey::from_stamp(&chat_stamp());
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.scopes.is_watching(&key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the relay is open and there are no images to keep the first watch alive");
+
+    // Supply a capture to the store under the still-bound run's conversation
+    // after the first watcher has dropped its closed-key set.
+    let handle = capture(&planes, RUN, RUN_SCOPE);
+    cerebellum::handle_frame_for_test(goodbye(RELAY), &writer, &planes)
+        .await
+        .unwrap();
+    let second = next_describe(&mut output).await;
+    assert_eq!(planes.image_handle_store().held(), 1);
+    answer_describe(
+        &planes,
+        &writer,
+        &second,
+        FrameType::Response,
+        describe_answer("ended", Some(4), true, true),
+    )
+    .await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(RELAY_CHAT) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the definitive watcher completed its relay teardown");
+    assert!(planes.routes.accepted_bind_for_test(RUN, 3).is_some());
+    assert!(
+        planes
+            .image_handle_store()
+            .resolve(&handle, &[RUN_SCOPE], cerebellum::wall_clock_ms_for_test())
+            .is_none(),
+        "the ended epoch left a historical runner-key image resolvable"
+    );
+}
+
+#[tokio::test]
+async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
+    let planes = runner_browser().await;
+    let handle = capture(&planes, HEAD, "s-1");
+    for epoch in [1, 2] {
+        let stamp = ScopeStamp::new(
+            reserved("prefrontal"),
+            "fixture-flow-scope",
+            epoch,
+            ScopeKind::Ephemeral,
+        )
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_flow_id(Some("fixture-flow".into())));
+        bind(
+            &planes,
+            FLOW,
+            "basal",
+            CHAT,
+            Some(stamp),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+    }
+    assert!(
+        planes
+            .image_handle_store()
+            .resolve(&handle, &["s-1"], cerebellum::wall_clock_ms_for_test())
+            .is_some(),
+        "the flow's epoch change purged the live runner's image"
+    );
+    let flow = planes.routes.accepted_bind_for_test(FLOW, 3).unwrap();
+    assert!(flow.admits_session_calls());
+    assert_ne!(flow.identity.conversation_key, CHAT);
 }
