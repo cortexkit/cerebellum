@@ -71,9 +71,22 @@ impl Key {
             | Self::PageDown
             | Self::Backspace
             | Self::Delete => {}
-            // Chrome clears a search input on Escape. Leave Escape available
-            // on other controls, where it may be needed to close a popup.
-            Self::Escape if record.effective_input_type.as_deref() == Some("search") => {}
+            // Chrome can clear a search input on Escape or write a value through
+            // an open picker. We know the control, not whether its picker is open.
+            Self::Escape
+                if record.native_select
+                    || matches!(
+                        record.effective_input_type.as_deref(),
+                        Some(
+                            "search"
+                                | "date"
+                                | "time"
+                                | "month"
+                                | "week"
+                                | "datetime-local"
+                                | "color"
+                        )
+                    ) => {}
             Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => return None,
         }
         crate::classification::type_field_reason(record)
@@ -217,11 +230,57 @@ mod tests {
     }
 
     #[test]
-    fn escape_still_accepts_ordinary_search_and_sensitive_non_search_controls() {
+    fn escape_refuses_sensitive_input_pickers_before_focus() {
+        for kind in ["month", "date", "time", "week", "datetime-local", "color"] {
+            let input = field("input", &["type", kind, "autocomplete", "cc-exp"]);
+            assert_eq!(
+                Key::Escape.field_refusal(&input),
+                Some("payment_field"),
+                "{kind}"
+            );
+            assert!(
+                !Key::Escape.matches_classification(&input, &input),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_refuses_a_sensitive_select_before_focus() {
+        let select = field(
+            "select",
+            &["autocomplete", "cc-exp-month", "role", "textbox"],
+        );
+        assert_eq!(Key::Escape.field_refusal(&select), Some("payment_field"));
+        assert!(!Key::Escape.matches_classification(&select, &select));
+    }
+
+    #[test]
+    fn native_select_tag_does_not_change_the_frozen_click_record() {
+        let select = field("select", &["autocomplete", "cc-exp-month"]);
+        assert!(select.native_select);
+        let without_tag = select.clone().with_native_select(false);
+        assert_eq!(
+            select.canonical_bytes().unwrap(),
+            without_tag.canonical_bytes().unwrap()
+        );
+        assert_eq!(select.fingerprint(), without_tag.fingerprint());
+        assert_eq!(select, without_tag);
+    }
+
+    #[test]
+    fn escape_still_accepts_ordinary_pickers_and_sensitive_non_picker_controls() {
         for control in [
             field("input", &["type", "search", "value", "example"]),
+            field("input", &["type", "month"]),
+            field("select", &[]),
             field("input", &["type", "number", "autocomplete", "cc-exp-month"]),
-            field("select", &["autocomplete", "cc-exp-month"]),
+            field("input", &["type", "text", "autocomplete", "one-time-code"]),
+            field("input", &["type", "tel", "autocomplete", "cc-number"]),
+            field(
+                "textarea",
+                &["autocomplete", "cc-number", "role", "combobox"],
+            ),
         ] {
             assert_eq!(Key::Escape.field_refusal(&control), None, "{control:?}");
             assert!(Key::Escape.matches_classification(&control, &control));

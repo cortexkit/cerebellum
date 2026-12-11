@@ -304,6 +304,9 @@ pub struct NonTypeClassificationRecord {
     // Key-only activation metadata is not part of the frozen click record.
     #[serde(skip)]
     pub(crate) implicit_submit: Option<Result<ImplicitSubmit, ClassificationError>>,
+    /// Native select tag from the DOM capture, used only for key safety.
+    #[serde(skip)]
+    pub(crate) native_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +367,11 @@ pub struct AssociatedFormControl {
 }
 
 impl NonTypeClassificationRecord {
+    pub(crate) fn with_native_select(mut self, native_select: bool) -> Self {
+        self.native_select = native_select;
+        self
+    }
+
     /// Whether this record describes a field that may receive a credential.
     ///
     /// This direct-field predicate covers password inputs and the three
@@ -827,6 +835,7 @@ pub fn classify_non_type(
         financial,
         login_field: None,
         implicit_submit: None,
+        native_select: false,
     };
     record.validate().map_err(|error| match error {
         ClassificationError::CanonicalRecordOutOfBounds => error,
