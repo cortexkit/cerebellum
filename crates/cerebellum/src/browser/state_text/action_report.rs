@@ -1,4 +1,6 @@
-use super::{render_with_presentation, Line, RenderInput, RenderedState, Tree};
+use super::{
+    render_with_presentation, AxRecord, Line, NodeFacts, RenderInput, RenderedState, Tree,
+};
 use cerebellum_computer::app_state::render::MAX_DIFF_BYTES;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -19,6 +21,21 @@ pub(crate) struct Outline {
 }
 
 impl Outline {
+    pub(crate) fn capture(
+        records: &[AxRecord],
+        facts: &HashMap<String, NodeFacts>,
+        loader: &str,
+        incomplete: bool,
+    ) -> Arc<Self> {
+        // The outline uses the same masking even when a prior snapshot
+        // exposed its records in a different mode.
+        Arc::new(Self {
+            loader: loader.to_owned(),
+            lines: Tree::build(records, facts).outline_lines(),
+            incomplete,
+        })
+    }
+
     pub(crate) fn refs(&self) -> impl Iterator<Item = &str> {
         self.lines
             .iter()
@@ -41,13 +58,12 @@ pub(crate) fn render(
     incomplete: bool,
     comparison_incomplete: bool,
 ) -> (RenderedState, Arc<Outline>) {
-    // Both sides use the same masked outline. In particular, do not diff raw
-    // accessibility values or render a previous ref's secret as a removal.
-    let after = Arc::new(Outline {
-        loader: loader.to_owned(),
-        lines: Tree::build(input.records, input.facts).outline_lines(),
-        incomplete: incomplete || comparison_incomplete,
-    });
+    let after = Outline::capture(
+        input.records,
+        input.facts,
+        loader,
+        incomplete || comparison_incomplete,
+    );
     let rendered = READBACK
         .try_with(|read| {
             let replacement = read.navigated

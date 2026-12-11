@@ -1,6 +1,29 @@
 use super::*;
 
 #[tokio::test]
+async fn user_click_masks_numeric_payment_field_changes() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let mut before = ax();
+    before["nodes"][2]["role"]["value"] = json!("spinbutton");
+    before["nodes"][2]["value"] = json!({"value":"111111"});
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.payment = true;
+        state.ax_override = Some(before.clone());
+    }
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    before["nodes"][2]["value"]["value"] = json!("222222");
+    fixture.state.lock().unwrap().ax_override = Some(before);
+    let click = json!({"browser":"user","action":"click","tab":tab,"snapshot_id":page["snapshot_id"],"ref":reference(&page,"Go"),"intent":"update payment form display","severity":{"tier":2,"credential":false,"financial":false}});
+    let (reply, _) = fixture.call(1, click, "allow_30m").await;
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    let report = reply["state_text"].as_str().unwrap();
+    assert!(!report.contains("222222"), "{report}");
+    assert!(!report.contains("111111"), "{report}");
+}
+
+#[tokio::test]
 async fn user_click_reports_checkbox_changes_and_masks_field_values() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;

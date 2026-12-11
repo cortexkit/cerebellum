@@ -3370,6 +3370,19 @@ impl BrowserPlane {
         }
         let mut ax_refs_withheld = false;
         let mut filter_matched = false;
+        if matches!(mode, SnapshotKind::Ax | SnapshotKind::DomFull)
+            && zoom.is_none()
+            && !records.is_empty()
+        {
+            context.action_outline = Some(state_text::action_report::Outline::capture(
+                &records,
+                &facts,
+                source_document
+                    .as_ref()
+                    .map_or("", |document| document.loader_id.as_str()),
+                content_incomplete || refs_truncated,
+            ));
+        }
         let (content, encoded_truncated, schema, prior_cut) = match mode {
             SnapshotKind::Actionable => {
                 let (rendered, outline) = state_text::action_report::render(

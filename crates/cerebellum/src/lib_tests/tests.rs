@@ -4173,11 +4173,25 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     ));
     for role in configured["provides"].as_array_mut().unwrap() {
         if let Some(tools) = role["tools"].as_array_mut() {
-            for tool in tools
-                .iter_mut()
-                .filter(|tool| tool["name"] == "browser_use")
-            {
-                restore_browser_definition_before_readback(tool);
+            for tool in tools {
+                match tool["name"].as_str() {
+                    Some("browser_use") => restore_browser_definition_before_readback(tool),
+                    Some(crate::browser::SNAPSHOT) => {
+                        assert!(tool["schema"]["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("wait")
+                            .is_some());
+                    }
+                    Some(crate::browser::SCREENSHOT) => {
+                        tool["description"] = json!("Capture the current visual viewport as PNG base64; max_bytes guards context size but does not reduce vision-token cost because vision APIs may downscale independently.");
+                        let properties = tool["schema"]["properties"].as_object_mut().unwrap();
+                        for field in ["wait", "region", "snapshot_id"] {
+                            assert!(properties.remove(field).is_some());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

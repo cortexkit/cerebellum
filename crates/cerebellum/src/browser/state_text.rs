@@ -472,11 +472,11 @@ fn is_actionable(role: &str) -> bool {
     )
 }
 
-/// Text-entry fields (`textbox`, `searchbox`, `combobox`): their value is
-/// what a person typed, so it prints only for a field known not to hold a
-/// credential or payment detail.
+/// Text-entry fields include numeric inputs exposed as a `spinbutton`.
+/// Their values print only for a field known not to hold a credential or
+/// payment detail.
 fn is_text_field(role: &str) -> bool {
-    matches!(role, "textbox" | "searchbox" | "combobox")
+    matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
 }
 
 /// The parts of a table. A filtered match inside a table keeps the existing
@@ -497,13 +497,10 @@ fn is_table_part(role: &str) -> bool {
     )
 }
 
-/// Controls whose value is a number or a position (a slider's level, a
-/// progress bar's percentage); their value always prints.
+/// Controls whose numeric value describes a position or level rather than
+/// text entered into a field.
 fn is_value_control(role: &str) -> bool {
-    matches!(
-        role,
-        "slider" | "spinbutton" | "progressbar" | "meter" | "scrollbar"
-    )
+    matches!(role, "slider" | "progressbar" | "meter" | "scrollbar")
 }
 
 pub(super) const CONTENT: u8 = 0;
@@ -981,7 +978,7 @@ impl<'a> Tree<'a> {
             value
                 .filter(|_| facts.and_then(|facts| facts.credential) == Some(false))
                 .map(one_line)
-        } else if is_value_control(role) {
+        } else if is_value_control(role) && facts.and_then(|facts| facts.credential) != Some(true) {
             value.map(one_line)
         } else {
             None
