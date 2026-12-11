@@ -34,6 +34,18 @@ where
         self.resolve_target_name_holding(target, None).await
     }
 
+    pub(super) async fn resolve_expected_target_name(
+        &self,
+        target: &str,
+        consent: &ConsentContext,
+    ) -> Result<String, Value> {
+        let name = self.resolve_target_name(target).await;
+        if name.is_err() && consent.expects_process() {
+            let _ = consent.check_process(None);
+        }
+        name
+    }
+
     /// [`Self::resolve_target_name`] with the listing query holding `hold`, a
     /// blocking-worker permit, until the query really ends.
     pub(crate) async fn resolve_target_name_holding(

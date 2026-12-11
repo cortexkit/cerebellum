@@ -419,11 +419,20 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     trace_atspi_daemon_for_test: bool,
     #[cfg(test)]
+    pub(super) write_timing_for_test: Option<Arc<std::sync::Mutex<WriteTimingForTest>>>,
+    #[cfg(test)]
     scope_for_test: Option<Arc<ScopePlacer>>,
     #[cfg(test)]
     launch_discovery_for_test: Option<Arc<LaunchDiscoveryForTest>>,
     #[cfg(test)]
     launch_spawns_for_test: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct WriteTimingForTest {
+    pub(super) setter_ack: Option<Duration>,
+    pub(super) settle: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -667,7 +676,7 @@ impl LinuxSession {
         };
         let admission = management
             .computer_grants()
-            .require(&need, consent, cancel)
+            .require_process(&grant, &need, consent, cancel)
             .await
             .map_err(AppRefusal::Consent)?;
         self.verify_bound(&grant)
@@ -786,6 +795,8 @@ impl LinuxSession {
             daemon_readings: None,
             #[cfg(test)]
             trace_atspi_daemon_for_test: false,
+            #[cfg(test)]
+            write_timing_for_test: None,
             #[cfg(test)]
             scope_for_test: None,
             #[cfg(test)]
@@ -1832,6 +1843,13 @@ enum LinuxRefusal {
 }
 
 impl semantic::Session for LinuxSession {
+    #[cfg(test)]
+    fn record_write_setter_ack_for_test(&self, elapsed: Duration) {
+        if let Some(timing) = &self.write_timing_for_test {
+            timing.lock().unwrap().setter_ack = Some(elapsed);
+        }
+    }
+
     fn frontmost_pid(&self) -> Option<u32> {
         let latch = self.epoch.try_lock().ok()?;
         let (epoch, locked) = latch.as_ref()?;

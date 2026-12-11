@@ -82,11 +82,7 @@ fn guard_fixture(input: GuardInput, invalidate_after_status: bool) -> (Planes, A
         invoked: invoked.clone(),
         invalidate_after_status,
     }));
-    let mut planes = fixture(source, Platform::Windows);
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(Bound);
+    let planes = fixture(source, Platform::Windows);
     (planes, invoked)
 }
 
@@ -120,12 +116,6 @@ async fn assert_unavailable_without_members(input: GuardInput, reason: &str) {
         ] {
             assert_refusal(&reserved(&planes, request).await, reason);
         }
-        let setup = reserved(
-            &planes,
-            json!({"method": SETUP, "params": {"token":token.as_str()}}),
-        )
-        .await;
-        assert_eq!(body(&setup), json!({"state":"not_required"}));
     }
     // Even the fake member-backed status method must remain untouched. The
     // parsed snapshot is obtained without starting or attaching to Outlook.

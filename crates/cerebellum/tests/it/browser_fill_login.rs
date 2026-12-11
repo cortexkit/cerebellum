@@ -565,6 +565,7 @@ impl OwnedBrowserProcess for Process {
         let page = self.page.lock();
         let dom = page.dom();
         let mut observation = BrowserSnapshotObservation {
+            documents: None,
             records: vec![],
             dom_text: Some(String::new()),
             refs: vec![],

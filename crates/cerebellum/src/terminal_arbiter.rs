@@ -61,15 +61,16 @@ impl DispatchGate {
     }
 
     pub fn begin_mutation(&self) -> bool {
-        if self
-            .1
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|grants| !grants.is_live())
-        {
-            self.stop();
-            return false;
+        let grants = self.1.lock().unwrap().clone();
+        if let Some(grants) = grants {
+            if !grants.ordinary_grants_live() {
+                self.stop();
+                return false;
+            }
+            if !grants.invocation_live() {
+                // The caller must still deliver the ability's refusal.
+                return false;
+            }
         }
         use std::sync::atomic::Ordering::SeqCst;
         if self
@@ -1339,6 +1340,8 @@ pub struct TerminalArbiter {
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
     changed: tokio::sync::Notify,
+    #[cfg(feature = "test-support")]
+    packaged_invocation: std::sync::atomic::AtomicBool,
     consent_desk: std::sync::Mutex<Option<Arc<crate::cingulate_client::desk::ConsentDesk>>>,
     /// The agent whose cursor badge this call drew, if it drew one. Only
     /// computer calls draw badges, so a cancel that finds one here cancelled a
@@ -1374,6 +1377,8 @@ impl TerminalArbiter {
             }),
             request,
             changed: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
             cursor_agent: std::sync::Mutex::new(None),
             late_fronting_recorder: std::sync::Mutex::new(None),
@@ -1384,6 +1389,21 @@ impl TerminalArbiter {
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn register_packaged_invocation(&self) {
+        self.packaged_invocation
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn packaged_invocation(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self
+            .packaged_invocation
+            .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(feature = "test-support"))]
+        false
     }
 
     /// Give a direct plane fixture the restore owner supplied by production
@@ -1856,14 +1876,36 @@ pub(crate) async fn run_arbitrated_route(
     let request = request_id(&terminal.request);
     let mut drain = planes.drain_signal.subscribe();
     let mut finished = false;
+    // The sandbox stops at the admitted deadline. Give it time to settle
+    // in-flight work and journal the refusal before falling back to our reply.
+    #[cfg(feature = "test-support")]
+    const PACKAGED_DEADLINE_FALLBACK: Duration =
+        Duration::from_millis(crate::ability_runtime::INFLIGHT_GRACE.as_millis() as u64 + 500);
+    #[cfg(feature = "test-support")]
+    let mut stop_at = envelope_end;
+    #[cfg(not(feature = "test-support"))]
+    let stop_at = envelope_end;
+    let cancel_cause = || {
+        if planes.routes.get(request.0, request.1).is_none() {
+            TerminalCause::RouteClosed
+        } else {
+            TerminalCause::Cancelled
+        }
+    };
     loop {
         if terminal.state.lock().unwrap().chosen.is_some() {
             break;
         }
         tokio::select! {
             biased;
+            _ = cancellation.handle.cancelled(), if terminal.packaged_invocation() => {
+                terminal.stop(cancel_cause());
+            },
             out = outgoing.recv() => if let Some(out) = out {
                 if terminal_frame(&out, request) {
+                    if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                        terminal.stop(cancel_cause());
+                    }
                     if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); }
                 } else {
                     if !matches!(tokio::time::timeout_at(envelope_end.min(connection_end), send(&writer, out)).await, Ok(Ok(()))) {
@@ -1875,6 +1917,9 @@ pub(crate) async fn run_arbitrated_route(
             result = &mut job => {
                 finished = true;
                 let _ = result;
+                if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                    terminal.stop(cancel_cause());
+                }
                 while let Ok(out) = outgoing.try_recv() {
                     if terminal_frame(&out, request) { if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); } }
                     else { let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await; }
@@ -1882,11 +1927,16 @@ pub(crate) async fn run_arbitrated_route(
                 break;
             },
             _ = terminal.changed.notified() => {},
-            _ = tokio::time::sleep_until(envelope_end) => { terminal.stop(TerminalCause::Deadline); },
+            _ = tokio::time::sleep_until(stop_at) => {
+                #[cfg(feature = "test-support")]
+                if stop_at == envelope_end && terminal.packaged_invocation() {
+                    stop_at = envelope_end + PACKAGED_DEADLINE_FALLBACK;
+                    continue;
+                }
+                terminal.stop(TerminalCause::Deadline);
+            },
             _ = cancellation.handle.cancelled() => {
-                terminal.stop(if planes.routes.get(request.0, request.1).is_none() {
-                    TerminalCause::RouteClosed
-                } else { TerminalCause::Cancelled });
+                terminal.stop(cancel_cause());
             },
             _ = async { while !*drain.borrow_and_update() { if drain.changed().await.is_err() { break; } } } => {
                 terminal.stop(TerminalCause::Draining);

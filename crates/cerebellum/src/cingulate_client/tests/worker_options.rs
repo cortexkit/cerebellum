@@ -1,9 +1,9 @@
-//! Exact worker option sets for all card families, including single-use cards.
+//! Exact worker option sets for the original card families, including single-use cards.
 
 use super::*;
 
 #[test]
-fn generic_worker_card_kinds_have_only_thirty_minute_or_single_use_options() {
+fn legacy_generic_worker_card_kinds_have_only_thirty_minute_or_single_use_options() {
     let facts = crate::tests::management_bound_planes(1, 1)
         .routes
         .get(1, 1)
@@ -31,8 +31,8 @@ fn generic_worker_card_kinds_have_only_thirty_minute_or_single_use_options() {
         (CardKind::StuckProfileClearance, vec!["clear", "keep"]),
         (CardKind::UserBrowserSite, vec!["allow_30m", "deny"]),
     ];
-    assert_eq!(cards.len(), CardKind::ALL.len());
-    assert_eq!(expected.len(), CardKind::ALL.len() - 1);
+    assert_eq!(cards.len(), legacy_card_kinds().count());
+    assert_eq!(expected.len(), legacy_card_kinds().count() - 1);
     for (kind, _, body, deadline) in cards
         .into_iter()
         .filter(|(kind, ..)| *kind != CardKind::SecretUse)

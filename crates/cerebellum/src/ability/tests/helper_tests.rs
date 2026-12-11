@@ -1,4 +1,8 @@
 use super::*;
+use crate::ability_grants::{
+    card_picks::{OfferedPicks, Target},
+    Reach,
+};
 use crate::{ability::helper::Helpers, ability_helper::*, terminal_arbiter::TerminalCause};
 use std::{
     collections::VecDeque,
@@ -12,6 +16,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{advance, Duration, Instant},
 };
+
+#[path = "helper_tests/offers.rs"]
+mod offers;
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -28,6 +35,8 @@ struct Config {
     status: PermissionStatus,
     prompting: bool,
     hang: bool,
+    hang_after_proceed: bool,
+    setup_status: Option<PermissionStatus>,
     fault: Fault,
     result: Value,
     choice_replies: VecDeque<Option<Value>>,
@@ -42,6 +51,8 @@ impl Default for Config {
             status: PermissionStatus::Granted,
             prompting: false,
             hang: false,
+            hang_after_proceed: false,
+            setup_status: None,
             fault: Fault::None,
             result: json!({"items":[]}),
             choice_replies: VecDeque::new(),
@@ -187,10 +198,10 @@ impl FakeChannel {
             }),
             "proceed" => {
                 self.fake.request_apis.fetch_add(1, Ordering::SeqCst);
-                if !config.hang {
-                    self.reply(Reply::Setup {
-                        status: config.status,
-                    });
+                if !config.hang && !config.hang_after_proceed {
+                    let status = config.setup_status.unwrap_or(config.status);
+                    self.fake.config.lock().unwrap().status = status;
+                    self.reply(Reply::Setup { status });
                 }
             }
             "choices" => {
@@ -262,18 +273,42 @@ impl AsyncWrite for FakeChannel {
 }
 
 fn fixture_helper(config: Config) -> (Planes, Arc<Fake>) {
+    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
+    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
+    let fake = install_helper(abilities, config);
+    (planes, fake)
+}
+
+fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
     let fake = Arc::new(Fake {
         config: Mutex::new(config),
         ..Default::default()
     });
-    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
-    abilities.binding = Arc::new(Bound);
     abilities.helpers = Some(Helpers::new(
         "same-commit".into(),
         Arc::new(FakeLauncher(fake.clone())),
     ));
-    (planes, fake)
+    fake
+}
+
+impl AbilityPlane {
+    pub(crate) fn for_access_setup_tests(unavailable: bool) -> Self {
+        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
+        install_helper(
+            &mut abilities,
+            Config {
+                status: if unavailable {
+                    PermissionStatus::SourceMissing
+                } else {
+                    PermissionStatus::Undecided
+                },
+                prompting: true,
+                setup_status: Some(PermissionStatus::Denied),
+                ..Config::default()
+            },
+        );
+        abilities
+    }
 }
 
 fn setup_request(token: Token) -> Value {

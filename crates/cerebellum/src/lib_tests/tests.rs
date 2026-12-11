@@ -999,6 +999,125 @@ fn open_grant_frame(corr: u64) -> Frame {
     .unwrap()
 }
 
+#[derive(Default)]
+struct BrowserApprovalRegistry(std::sync::Mutex<Vec<cingulate_client::desk::RaisedCard>>);
+
+impl cingulate_client::desk::RegistryStore for BrowserApprovalRegistry {
+    fn load(&self) -> Result<Vec<cingulate_client::desk::RaisedCard>, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn save(&self, cards: &[cingulate_client::desk::RaisedCard]) -> Result<(), String> {
+        *self.0.lock().unwrap() = cards.to_vec();
+        Ok(())
+    }
+}
+
+fn asked_ahead_device_check_planes(service: &Arc<cingulate_client::ScriptedCingulate>) -> Planes {
+    let mut planes = open_grant_planes();
+    planes.management = Arc::new(
+        ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(
+            agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+        )),
+    );
+    let planes = planes.with_cingulate(
+        Arc::new(service.clone()),
+        Arc::new(BrowserApprovalRegistry::default()),
+    );
+    planes.approvals.write().unwrap().device_check = true;
+    planes
+}
+
+async fn asked_ahead_device_check_call(planes: &Planes) -> Value {
+    let (writer, mut rx) = mpsc::channel(8);
+    handle_frame(open_grant_frame(71), &writer, planes)
+        .await
+        .unwrap();
+    serde_json::from_slice(&next_frame(&mut rx).await.body).unwrap()
+}
+
+#[tokio::test]
+async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profile_access() {
+    use cingulate_client::features::CingulateFeatures;
+    use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_DETACH, CONSENT_REQUEST};
+    use cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new().accept_execution_reports();
+    service.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        ..Default::default()
+    }));
+    let planes = asked_ahead_device_check_planes(&service);
+
+    service
+        .then(
+            CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_checked"})),
+        )
+        .then(
+            CONSENT_DETACH,
+            Reply::Result(json!({"elicitation_id":"el_checked","state":"pending","detached":true})),
+        );
+    let reply = asked_ahead_device_check_call(&planes).await;
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let calls = service.calls();
+    let request = &calls
+        .iter()
+        .find(|(method, _)| method == CONSENT_REQUEST)
+        .unwrap()
+        .1;
+
+    service
+        .then(
+            CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
+            "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+        )
+        .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
+    computer_grants::tests::drain_call(&planes, 4, 1).await;
+    let store = planes.management.agent_grants();
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].browser_target,
+        Some(agent_grants::BrowserTarget::AgentProfile)
+    );
+    assert_eq!(rows[0].card_ref.as_deref(), Some("el_checked"));
+    assert_eq!(
+        request["require_presence"], true,
+        "card that minted AgentProfile access: {request}"
+    );
+}
+
+#[tokio::test]
+async fn asked_ahead_device_check_without_support_sends_no_card_or_grant() {
+    use cingulate_client::desk::NoCard;
+    use cingulate_client::wire::CONSENT_REQUEST;
+    use cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new();
+    service.report_features(None);
+    service.then(CONSENT_REQUEST, Reply::Refused("not_put_to_anyone"));
+    let planes = asked_ahead_device_check_planes(&service);
+
+    let reply = asked_ahead_device_check_call(&planes).await;
+    assert!(!service
+        .methods()
+        .iter()
+        .any(|method| method == CONSENT_REQUEST));
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        NoCard::DeviceCheckUnsupported.remedy().unwrap(),
+        "{reply}"
+    );
+    assert!(reply.get("ask_id").is_none(), "{reply}");
+    let store = planes.management.agent_grants();
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+    assert_eq!(planes.management.browser_grant_count().await, 0);
+}
+
 /// One `browser.open_grant` through the production frame dispatcher: the
 /// caller's immediate reply, and a synthetic inspection of the question
 /// received by the consent service.
@@ -3887,6 +4006,12 @@ fn struck_gates_remain_recorded_and_are_not_evaluated() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
+    let retired = [
+        ("ability.describe", "Describe declared personal-data abilities, their schemas and current source availability."),
+        ("ability.scope_choices", "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
+        ("ability.setup", "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
+        ("ability.call", "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
+    ];
     let historical = |mut manifest: Value| {
         // The fleet display name rides every current HELLO; the pinned
         // digests below predate it. Remove exactly that addition so they
@@ -3912,6 +4037,58 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             + 1;
         assert_eq!(provides.remove(index), "doctor/v1");
         assert!(!provides.iter().any(|capability| capability == "doctor/v1"));
+        // The historical manifests also predate the ability settings surface.
+        let before = provides.len();
+        provides
+            .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
+        assert_eq!(before - provides.len(), 2);
+        let mut removed = 0;
+        let mut removed_tools = 0;
+        for role in manifest["provides"].as_array_mut().unwrap() {
+            if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
+                let before = tools.len();
+                tools.retain(|tool| tool["name"] != "ability_use");
+                removed_tools += before - tools.len();
+            }
+            if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                assert!(operations
+                    .iter()
+                    .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
+                // Put back exactly the retired operations for the historical pins.
+                if operations
+                    .first()
+                    .is_some_and(|op| op["name"] == cortexkit_role_tool_display::DISPLAY_READ)
+                {
+                    operations.splice(
+                        1..1,
+                        retired.map(|(name, description)| {
+                            serde_json::to_value(subc_protocol::manifest::ManagementOperation {
+                                name: name.into(),
+                                kind: subc_protocol::manifest::ManagementOperationKind::Query,
+                                description: Some(description.into()),
+                            })
+                            .unwrap()
+                        }),
+                    );
+                }
+                let before = operations.len();
+                operations.retain(|op| {
+                    !matches!(
+                        op["name"].as_str(),
+                        Some(
+                            "ability_access.choices"
+                                | "ability_access.grant"
+                                | "ability_access.revoke"
+                                | "ability_access.get"
+                                | "ability_access.list"
+                        )
+                    )
+                });
+                removed += before - operations.len();
+            }
+        }
+        assert_eq!(removed, 5);
+        assert_eq!(removed_tools, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;
@@ -4158,11 +4335,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     for role in legacy["provides"].as_array_mut().unwrap() {
         if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
             let before = operations.len();
-            operations.retain(|operation| {
-                !operation["name"]
-                    .as_str()
-                    .is_some_and(ability::is_operation)
-            });
+            operations
+                .retain(|operation| !retired.iter().any(|(name, _)| operation["name"] == *name));
             removed_operations += before - operations.len();
         }
     }
@@ -4235,6 +4409,29 @@ fn hello_manifest_declares_no_map_an_older_daemon_does_not_know() {
         let manifest =
             serialize_manifest_with_computer_plane_configured("cerebellum", &context, &surface);
         let keys: Vec<&String> = manifest.as_object().unwrap().keys().collect();
+        let tool_role = manifest["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|role| role["role"] == "tool_provider")
+            .unwrap();
+        let tools = tool_role["tools"].as_array().unwrap();
+        let ability = tools
+            .iter()
+            .find(|tool| tool["name"] == "ability_use")
+            .unwrap();
+        assert_eq!(
+            *ability,
+            serde_json::to_value(flat_tools::ability_tool()).unwrap()
+        );
+        assert_eq!(ability["execution_mode"], "unfenceable");
+        let provides = manifest["capabilities"]["provides"].as_array().unwrap();
+        assert!(provides.contains(&json!("flow-scopes/v1")));
+        assert!(!provides.contains(&json!("ability.use/v1")));
+        assert!(!manifest["flow_operations"].as_array().is_some_and(|ops| {
+            ops.iter()
+                .any(|op| op == "ability_use" || op["name"] == "ability_use")
+        }));
         assert!(keys.iter().any(|key| *key == "provides"), "{keys:?}");
         for newer in ["operation_payload", "role_declarations"] {
             assert!(

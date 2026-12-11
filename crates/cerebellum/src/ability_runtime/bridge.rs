@@ -1,0 +1,570 @@
+use std::{future, sync::Arc, time::Duration};
+
+use cerebellum_ability_host::{
+    CallHandler, CallKind, Cancel, InvokeError, Module, Outcome, ReplySlot, TrapKind,
+};
+use serde_json::Value;
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::ability_runtime) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
+}
+
+use super::{
+    inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind},
+    own_browser::{self, BrowserRun, OwnBrowser},
+    plane::{CommitFacts, BLOCK_COMMIT},
+    reply::packaged::{self, Answer, Ending, Vocabulary},
+    request, Failure, PlaneCall, Progress, SeamOutcome,
+};
+use crate::{
+    ability_grants::InvocationGuard, AcceptedBindFacts, CancelHandle, Planes, TerminalArbiter,
+};
+
+pub(crate) const INFLIGHT_GRACE: Duration = Duration::from_secs(2);
+
+struct Slot(Option<ReplySlot>);
+
+impl Slot {
+    fn abort(mut self, code: &'static str) {
+        self.0.take().expect("unused slot").abort(code);
+    }
+
+    fn send(mut self, bytes: Vec<u8>) {
+        self.0.take().expect("unused slot").send(bytes);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // A disappearing receiver, or a task unwinding, still answers the
+        // sandbox explicitly rather than reporting ability_reply_dropped.
+        if let Some(slot) = self.0.take() {
+            slot.abort("ability_suppressed");
+        }
+    }
+}
+
+struct Request {
+    kind: CallKind,
+    bytes: Vec<u8>,
+    slot: Slot,
+}
+
+struct Handler(mpsc::UnboundedSender<Request>);
+
+impl CallHandler for Handler {
+    fn call(&self, kind: CallKind, bytes: Vec<u8>, slot: ReplySlot) {
+        let request = Request {
+            kind,
+            bytes,
+            slot: Slot(Some(slot)),
+        };
+        if let Err(mpsc::error::SendError(request)) = self.0.send(request) {
+            request.slot.abort("ability_suppressed");
+        }
+    }
+}
+
+pub(crate) struct Invocation<'a> {
+    pub(crate) planes: &'a Planes,
+    pub(crate) facts: &'a AcceptedBindFacts,
+    pub(crate) terminal: Arc<TerminalArbiter>,
+    pub(crate) guard: Arc<InvocationGuard>,
+    pub(crate) cancel: Option<CancelHandle>,
+    pub(crate) deadline: Instant,
+    pub(crate) request: (u16, u32, u64),
+    pub(crate) acts: bool,
+}
+
+impl Invocation<'_> {
+    pub(crate) async fn run(
+        self,
+        module: Vec<u8>,
+        action: String,
+        input: Value,
+        progress: &mut Progress,
+    ) -> Result<Value, Failure> {
+        self.guard.check()?;
+        let browser = BrowserRun::new(self.planes, self.facts.identity.clone())?;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let cancel = Cancel::new();
+        let sandbox_cancel = cancel.clone();
+        let guard = Arc::clone(&self.guard);
+        let deadline = self.deadline.into_std();
+        let mut sandbox = tokio::task::spawn_blocking(move || {
+            let Ok(module) = Module::load(&module) else {
+                guard.end("ability_module_invalid");
+                return None;
+            };
+            let input = serde_json::to_vec(&input).expect("JSON values serialize");
+            let outcome =
+                module.invoke(&action, &input, deadline, &sandbox_cancel, &Handler(sender));
+            guard.end(match &outcome.result {
+                Ok(_) => "ok",
+                Err(error) => error.code(),
+            });
+            Some(outcome)
+        });
+
+        let cancelled = async {
+            match &self.cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let mut stopped = false;
+        let mut requests_open = true;
+        let mut pending: Option<Pending> = None;
+        let mut ending = None;
+        let mut marks = InvocationMarks::default();
+
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled, if !stopped => {
+                    stopped = true;
+                    cancel.cancel();
+                    self.guard.end("cancelled");
+                }
+                outcome = &mut sandbox => break outcome,
+                refusal = self.guard.wait_for_refusal(), if pending.as_ref().is_some_and(|job| job.slot.is_some()) => {
+                    let job = pending.as_mut().expect("in-flight call");
+                    ending = Some(abort(&self.guard, job.slot.take().expect("unused slot"), refusal.into()));
+                }
+                finished = Pending::join(&mut pending), if pending.is_some() => {
+                    let mut job = pending.take().expect("in-flight call");
+                    let result = finished.unwrap_or_else(|_| BlockReply {
+                         dispatched: job.commit.mutation_committed(),
+                        answer: Answer::error("internal_failure", "the inner call worker did not finish"),
+                        delivered: None,
+                    });
+                     job.record_reply_progress(progress, result.dispatched);
+                    if let Some(slot) = job.slot.take() {
+                        ending = complete_slot(&self.guard, slot, result.answer);
+                         if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
+                             marks.delivered(self.planes, &identity, plane, &value);
+                         }
+                         #[cfg(test)]
+                         if ending.is_none() {
+                             let _ = AFTER_BLOCK_REPLY.try_with(|after_reply| after_reply());
+                         }
+                    }
+                }
+                request = requests.recv(), if requests_open && pending.is_none() => {
+                    match request {
+                        Some(request) => match self.start(request, &browser.0) {
+                            Ok(job) => pending = Some(job),
+                            Err((slot, reason)) => ending = Some(abort(&self.guard, slot, reason)),
+                        },
+                        None => requests_open = false,
+                    }
+                }
+            }
+        };
+
+        // Protect commits even if the sandbox thread panicked. Drain queued
+        // slots before waiting for a worker that may not be able to return.
+        self.guard.end("ability_suppressed");
+        requests.close();
+        while let Ok(request) = requests.try_recv() {
+            request.slot.abort("ability_suppressed");
+        }
+        let grace_expired = match pending {
+            Some(job) => job.finish(progress).await,
+            None => false,
+        };
+        browser.finish(&self.terminal, grace_expired).await;
+        marks.finish(self.planes, self.facts, ()).await;
+
+        if let Ok(Some(outcome)) = &outcome {
+            progress.host_calls = outcome.host_calls;
+        }
+        if stopped
+            || self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
+            || self.terminal.gate.stopped()
+        {
+            return Err(Failure::Stopped);
+        }
+        match outcome {
+            Ok(Some(Outcome {
+                result: Ok(bytes), ..
+            })) => packaged::envelope(&bytes),
+            Ok(Some(Outcome {
+                result: Err(error), ..
+            })) => Err(packaged::failed(error, ending, &self.guard)),
+            Ok(None) => Err(super::refusal("ability_module_invalid")),
+            Err(_) => Err(packaged::failed(
+                InvokeError::Trapped {
+                    kind: TrapKind::Runtime,
+                },
+                ending,
+                &self.guard,
+            )),
+        }
+    }
+
+    fn start(
+        &self,
+        request: Request,
+        browser: &Arc<OwnBrowser>,
+    ) -> Result<Pending, (Slot, Ending)> {
+        let Request { kind, bytes, slot } = request;
+        let prepared = self.guard.check().map_err(Ending::from).and_then(|()| {
+            let args: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Ending::invalid("arguments", "invalid_json"))?;
+            let acting = match kind {
+                CallKind::Computer => request::acting(Kind::Computer, &args, self.acts)?,
+                CallKind::Browser => request::acting(Kind::OwnBrowser, &args, self.acts)?,
+                CallKind::Store => false,
+            };
+            Ok((args, acting))
+        });
+        let (args, acting) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => return Err((slot, reason)),
+        };
+
+        let planes = self.planes.clone();
+        let browser = Arc::clone(browser);
+        let mut facts = self.facts.clone();
+        let conversation_key = facts.identity.conversation_key.clone();
+        if matches!(kind, CallKind::Browser) {
+            facts.identity = browser.identity.clone();
+        }
+        facts.identity.witness = facts.identity.witness.linked();
+        let commit = Arc::new(CommitFacts::default());
+        let terminal = Arc::clone(&self.terminal);
+        let guard = Arc::clone(&self.guard);
+        let request_key = self.request;
+        let route_guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
+        let worker_holder = crate::permission_scope::WORKER_HOLDER
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let browser_park_limit = crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT
+            .try_with(|limit| *limit)
+            .unwrap_or(Duration::from_secs(120));
+        #[cfg(test)]
+        let computer_park_limit = crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
+            .try_with(|limit| *limit)
+            .ok();
+        let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
+            Arc::clone(&terminal),
+            BLOCK_COMMIT.scope(
+                Arc::clone(&commit),
+                crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
+                    match kind {
+                        CallKind::Store => BlockReply::answer(
+                            Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
+                        ),
+                        CallKind::Computer | CallKind::Browser => {
+                            let kind = if matches!(kind, CallKind::Computer) {
+                                Kind::Computer
+                            } else {
+                                Kind::OwnBrowser
+                            };
+                            let observation = crate::tool_dispatch::CallObservation::new();
+                            let call = PlaneCall {
+                                conversation_key: &conversation_key,
+                                ..PlaneCall::direct(&planes, &facts, request_key, &observation)
+                            };
+                            if matches!(kind, Kind::OwnBrowser) {
+                                crate::codemode::CALL_MODE
+                                    .scope(
+                                        facts.call_mode.clone(),
+                                        crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(
+                                            browser_park_limit,
+                                            crate::permission_scope::WORKER_HOLDER.scope(
+                                                worker_holder,
+                                                Box::pin(plane(
+                                                    call, &guard, kind, &args, &browser,
+                                                )),
+                                            ),
+                                        ),
+                                    )
+                                    .await
+                            } else {
+                                let block = Box::pin(plane(call, &guard, kind, &args, &browser));
+                                #[cfg(test)]
+                                if let Some(limit) = computer_park_limit {
+                                    return crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
+                                        .scope(limit, block)
+                                        .await;
+                                }
+                                block.await
+                            }
+                        }
+                    }
+                }),
+            ),
+        ));
+        Ok(Pending {
+            slot: Some(slot),
+            task: match route_guard {
+                Some(route_guard) => {
+                    tokio::spawn(crate::call_context::ROUTE_GUARD.scope(route_guard, job))
+                }
+                None => tokio::spawn(job),
+            },
+            acting,
+            commit,
+        })
+    }
+}
+
+fn abort(guard: &InvocationGuard, slot: Slot, ending: Ending) -> Ending {
+    guard.end(ending.code);
+    slot.abort(ending.code);
+    ending
+}
+
+fn complete_slot(guard: &InvocationGuard, slot: Slot, answer: Answer) -> Option<Ending> {
+    let bytes = guard
+        .check()
+        .map_err(Ending::from)
+        .and_then(|()| match answer {
+            Answer::Abort(ending) => Err(ending),
+            reply => reply.bytes(),
+        });
+    match bytes {
+        Ok(bytes) => {
+            slot.send(bytes);
+            None
+        }
+        Err(ending) => Some(abort(guard, slot, ending)),
+    }
+}
+
+struct BlockReply {
+    dispatched: bool,
+    answer: Answer,
+    delivered: Option<(
+        crate::RouteIdentity,
+        crate::private_content::ReplyPlane,
+        Value,
+    )>,
+}
+
+impl BlockReply {
+    fn answer(answer: Answer) -> Self {
+        Self {
+            dispatched: false,
+            answer,
+            delivered: None,
+        }
+    }
+}
+
+struct Pending {
+    slot: Option<Slot>,
+    task: JoinHandle<BlockReply>,
+    acting: bool,
+    commit: Arc<CommitFacts>,
+}
+
+impl Pending {
+    fn record_reply_progress(&self, progress: &mut Progress, dispatched: bool) {
+        progress.acted |= self.acting
+            && if self.slot.is_some() {
+                dispatched
+            } else {
+                self.commit.mutation_committed()
+            };
+    }
+
+    async fn join(pending: &mut Option<Self>) -> Result<BlockReply, tokio::task::JoinError> {
+        (&mut pending.as_mut().expect("in-flight call").task).await
+    }
+
+    async fn finish(mut self, progress: &mut Progress) -> bool {
+        if let Some(slot) = self.slot.take() {
+            slot.abort("ability_suppressed");
+        }
+        let grace_expired = tokio::time::timeout(INFLIGHT_GRACE, &mut self.task)
+            .await
+            .is_err();
+        // The journal can commit before the final target and lifetime checks.
+        // Only a mutation that crossed its last guard counts for a still-held slot.
+        progress.acted |= self.acting && self.commit.mutation_committed();
+        grace_expired
+    }
+}
+
+async fn plane(
+    call: PlaneCall<'_>,
+    guard: &Arc<InvocationGuard>,
+    kind: Kind,
+    args: &Value,
+    browser: &Arc<OwnBrowser>,
+) -> BlockReply {
+    let reach = match kind {
+        Kind::Computer => "app",
+        Kind::OwnBrowser => "site",
+    };
+    let answer = match AdmittedBlock::admit(call.planes, call.facts, kind, args) {
+        Ok(block) if matches!(kind, Kind::OwnBrowser) => {
+            let inner = own_browser::inner_call(&call, guard);
+            if let Err(answer) = Box::pin(browser.prepare(&inner, guard, &block)).await {
+                return BlockReply::answer(answer);
+            }
+            let mut reply = Box::pin(block.dispatch(inner, guard, None)).await;
+            Box::pin(browser.check_action_reply(guard, &block, &mut reply.result)).await;
+            if own_browser::inner_call(&call, guard).suppressed(true) {
+                reply.result.outcome = SeamOutcome::Suppressed;
+            }
+            return plane_reply(reply, Vocabulary::Browser, reach);
+        }
+        Ok(mut block) => {
+            let crate::flat_tools::FlatDispatch::Computer {
+                capability,
+                arguments,
+            } = block.translated_mut()
+            else {
+                return BlockReply::answer(Answer::Abort(Ending::from_code(
+                    "ability_action_not_allowed",
+                )));
+            };
+            let Ok(plane) = &call.planes.computer else {
+                return BlockReply::answer(Answer::error(
+                    "computer_plane_unavailable",
+                    "the computer plane could not be built on this host",
+                ));
+            };
+            let Some(servable) = crate::computer_capability::servable(capability) else {
+                return BlockReply::answer(Answer::Abort(Ending::from_code(
+                    "ability_action_not_allowed",
+                )));
+            };
+            let capability_id = servable.capability().capability_id();
+            let vocabulary = Vocabulary::Computer(capability_id);
+            let picks = guard.reach().apps().unwrap_or_default();
+            #[cfg(all(test, target_os = "macos"))]
+            let resolution = if let Some(scripted) = &call.planes.computer_for_test {
+                scripted
+                    .ability_app_target(
+                        &call.planes.management,
+                        call.conversation_key,
+                        servable.capability(),
+                        arguments,
+                        picks,
+                    )
+                    .await
+            } else {
+                plane
+                    .ability_app_target(
+                        &call.planes.management,
+                        call.conversation_key,
+                        servable.capability(),
+                        arguments,
+                        picks,
+                    )
+                    .await
+            };
+            #[cfg(not(all(test, target_os = "macos")))]
+            let resolution = plane
+                .ability_app_target(
+                    &call.planes.management,
+                    call.conversation_key,
+                    servable.capability(),
+                    arguments,
+                    picks,
+                )
+                .await;
+            use crate::computer_capability::ability_reach::ReachTarget;
+            let expected = match resolution {
+                Ok(ReachTarget::Ready(expected)) => expected,
+                Ok(ReachTarget::Invalid(value)) => {
+                    return BlockReply::answer(packaged::seam(
+                        SeamOutcome::Reply { value, plane: None },
+                        vocabulary,
+                        reach,
+                    ))
+                }
+                Err(_) => return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach))),
+            };
+            let reply = Box::pin(block.dispatch(call, guard, expected)).await;
+            return plane_reply(reply, vocabulary, reach);
+        }
+        Err(AdmissionRefusal::ActionNotAllowed) => {
+            Answer::Abort(Ending::from_code("ability_action_not_allowed"))
+        }
+        Err(AdmissionRefusal::Invalid(invalid)) => {
+            Answer::Abort(Ending::invalid(&invalid.field, invalid.reason))
+        }
+        Err(AdmissionRefusal::Seam(outcome)) => {
+            let vocabulary = match kind {
+                Kind::Computer => Vocabulary::Computer("computer.read_state"),
+                Kind::OwnBrowser => Vocabulary::Browser,
+            };
+            packaged::seam(outcome, vocabulary, reach)
+        }
+    };
+    BlockReply::answer(answer)
+}
+
+#[cfg(test)]
+pub(super) async fn browser_block_for_test(
+    call: PlaneCall<'_>,
+    guard: &Arc<InvocationGuard>,
+    args: &Value,
+    browser: &Arc<OwnBrowser>,
+) -> (Answer, bool, bool) {
+    let reply = Box::pin(plane(call, guard, Kind::OwnBrowser, args, browser)).await;
+    (reply.answer, reply.dispatched, reply.delivered.is_some())
+}
+
+fn plane_reply(
+    reply: super::inner::InnerReply,
+    vocabulary: Vocabulary<'_>,
+    reach: &str,
+) -> BlockReply {
+    let delivered = match &reply.result.outcome {
+        SeamOutcome::Reply {
+            value,
+            plane: Some(plane),
+        } => Some((reply.identity, *plane, value.clone())),
+        _ => None,
+    };
+    BlockReply {
+        dispatched: reply.result.dispatched,
+        answer: packaged::seam(reply.result.outcome, vocabulary, reach),
+        delivered,
+    }
+}
+
+async fn store(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    terminal: Arc<TerminalArbiter>,
+    guard: &InvocationGuard,
+    args: &Value,
+) -> Answer {
+    let call = match request::store(args) {
+        Ok(call) => call,
+        Err(reason) => return Answer::Abort(reason),
+    };
+    match planes
+        .management
+        .abilities
+        .read_guarded(&planes.browser, facts, terminal, call, guard, || {})
+        .await
+    {
+        Ok(Some(reply)) => Answer::Ok(reply),
+        Ok(None) => Answer::Abort(Ending::from_code("ability_suppressed")),
+        Err((code, message)) => match code {
+            "ability_out_of_reach" => Answer::Abort(Ending::out_of_reach("store")),
+            "ability_args_invalid" => Answer::Abort(Ending::invalid("cursor", "invalid_value")),
+            "ability_request_invalid" => Answer::Abort(Ending::invalid("scope", "invalid_value")),
+            "ability_grant_required"
+            | "ability_grants_unavailable"
+            | "ability_deadline"
+            | "cancelled" => Answer::Abort(Ending::from_code(code)),
+            _ => Answer::error(code, message),
+        },
+    }
+}

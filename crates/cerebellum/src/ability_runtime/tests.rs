@@ -1,0 +1,595 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use serde_json::json;
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+use subc_protocol::{BindIdentity, Principal, RouteTarget};
+
+use super::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind};
+use super::plane::{InnerChecks, SeamResult};
+use super::{PlaneCall, SeamOutcome};
+use crate::ability_grants::{
+    turn_on::AbilityVersion, AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, Picks, Reach,
+};
+use crate::computer_grants::ExpectedApp;
+use crate::private_content::{PrivateContent, ReplyPlane};
+use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
+
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+mod app_consent;
+#[cfg(feature = "test-support")]
+mod own_browser;
+
+const REQUEST: (u16, u32, u64) = (7, 1, 25);
+const OUTER: &str = "fixture-conversation";
+const DERIVED: &str = "fixture-conversation/ability/example";
+const TARGET: &str = "fixture-ability-scope";
+const PARENT: &str = "fixture-head";
+const ORIGIN: &str = "https://example.com";
+const UNPICKED_SITE: &str = "https://example.net";
+
+fn facts(observation: &CallObservation) -> AcceptedBindFacts {
+    let principal = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    let mut facts = AcceptedBindFacts::from_bind(
+        &BindIdentity::new("fixture-ability-agent", OUTER),
+        Some(principal.clone()),
+        None,
+        None,
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(Some(
+        ScopeStamp::new(principal.clone(), TARGET, 1, ScopeKind::Ephemeral)
+            .with_owner_authorized(true)
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some("fixture-ability-agent".into()))
+                    .with_delegates(true),
+            )
+            .with_parent(Some(ScopeParent::new(principal, PARENT, 1))),
+    ));
+    facts.identity.witness = observation.dispatch.clone();
+    facts.effective_capability_scope = Some(vec![crate::flat_tools::ABILITY_USE_CAPABILITY.into()]);
+    facts
+}
+
+pub(super) fn guard() -> Arc<InvocationGuard> {
+    guard_with_store().0
+}
+
+pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
+    let store = Arc::new(AbilityGrants::in_memory());
+    (bind_site_guard(&store, None), store)
+}
+
+fn bind_site_guard(
+    store: &Arc<AbilityGrants>,
+    deadline: Option<tokio::time::Instant>,
+) -> Arc<InvocationGuard> {
+    let row = GrantRow {
+        agent_id: "fixture-ability-agent".into(),
+        ability: "@fixture/read-test".into(),
+        reach: Reach {
+            apps: vec![],
+            sites: vec![ORIGIN.into(), UNPICKED_SITE.into()],
+            stores: vec![],
+        },
+        reach_digest: "sha256:test".into(),
+        acts_allowed: true,
+        picks: Picks {
+            apps: vec![],
+            sites: vec![ORIGIN.into()],
+            stores: Default::default(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: None,
+    };
+    let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
+    store
+        .compare_and_write(row.clone(), snapshot().stamp)
+        .unwrap()
+        .unwrap();
+    let version = AbilityVersion {
+        ability: row.ability.clone(),
+        reach: row.reach.clone(),
+        reach_digest: row.reach_digest.clone(),
+        acts: row.acts_allowed,
+    };
+    InvocationGuard::bind(store, &row, snapshot().stamp, version, deadline, None).unwrap()
+}
+
+fn planes() -> Planes {
+    Planes::new(Arc::new(HealthState::new())).with_synthetic_browser_dispatch()
+}
+
+#[tokio::test]
+async fn only_the_direct_computer_carrier_takes_late_reply_custody() {
+    let planes = planes();
+    let observation = CallObservation::new();
+    let facts = facts(&observation);
+    let guard = guard();
+    let expected_app = ExpectedApp::Process(cerebellum_computer::platform::ProcessGrant {
+        pid: 7,
+        bundle_identity: "fixture.app".into(),
+        process_generation_evidence: "fixture-generation".into(),
+    });
+    crate::call_context::CALL_KEY
+        .scope("outer-key".into(), async {
+            let direct = PlaneCall::direct(&planes, &facts, REQUEST, &observation);
+            let direct_consent = direct.computer_consent();
+            assert_eq!(
+                direct_consent.carrier.unwrap().requester_ref().as_deref(),
+                Some("outer-key")
+            );
+            assert!(direct_consent.expected_app.is_none());
+
+            let inner = PlaneCall {
+                inner: Some(InnerChecks {
+                    guard: &guard,
+                    expected_app: Some(expected_app.clone()),
+                }),
+                ..direct
+            };
+            let inner_consent = inner.computer_consent();
+            assert_eq!(inner_consent.carrier.unwrap().requester_ref(), None);
+            let app = inner_consent.expected_app.unwrap();
+            assert_eq!(app.check(Some(&expected_app)), Ok(()));
+            assert_eq!(
+                app.check(None),
+                Err(crate::ability_grants::invocation::CommitRefused::OutOfReach)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusal() {
+    let planes = planes();
+    let observation = CallObservation::new();
+    let facts = facts(&observation);
+    assert!(!facts.allows_capability(crate::flat_tools::BROWSER_USE));
+    let block = AdmittedBlock::admit(
+        &planes,
+        &facts,
+        Kind::OwnBrowser,
+        &json!({"action":"snapshot"}),
+    )
+    .unwrap();
+    let mut derived = facts.clone();
+    derived.identity.conversation_key = DERIVED.into();
+    let call = || PlaneCall {
+        conversation_key: OUTER,
+        ..PlaneCall::direct(&planes, &derived, REQUEST, &observation)
+    };
+    let guard = guard();
+    let unbound = block.dispatch(call(), &guard, None).await;
+    assert!(!unbound.result.dispatched);
+    assert!(matches!(unbound.result.outcome, SeamOutcome::Suppressed));
+
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let refused = block.dispatch(call(), &guard, None).await;
+    assert!(!refused.result.dispatched);
+    assert!(matches!(refused.result.outcome, SeamOutcome::Reply { .. }));
+    assert_eq!(refused.identity.conversation_key, DERIVED);
+
+    guard.end("fixture-ended");
+    let ended = block.dispatch(call(), &guard, None).await;
+    assert!(!ended.result.dispatched);
+    assert!(matches!(
+        ended.result.outcome,
+        SeamOutcome::GuardRefused(GuardRefusal::Ended("fixture-ended"))
+    ));
+}
+
+#[test]
+fn inner_admission_keeps_catalog_and_translation_refusals() {
+    let observation = CallObservation::new();
+    let facts = facts(&observation);
+    let disabled = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        crate::JournalPersistence::Isolated,
+    );
+    assert!(matches!(
+        AdmittedBlock::admit(&disabled, &facts, Kind::OwnBrowser, &json!({"action":"snapshot"})),
+        Err(AdmissionRefusal::Seam(SeamOutcome::RouteError(error))) if error.code == "tool_disabled"
+    ));
+    let planes = planes();
+    assert!(matches!(
+        AdmittedBlock::admit(&planes, &facts, Kind::OwnBrowser, &json!({"action":"press_key"})),
+        Err(AdmissionRefusal::Invalid(error)) if error.field == "key" && error.reason == "missing_field"
+    ));
+    assert!(matches!(
+        AdmittedBlock::admit(
+            &planes,
+            &facts,
+            Kind::OwnBrowser,
+            &json!({"browser":"user","action":"snapshot"})
+        ),
+        Err(AdmissionRefusal::ActionNotAllowed)
+    ));
+}
+
+#[tokio::test]
+async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end() {
+    for (desktop, browser, guest_error, sources) in [
+        (true, false, false, json!(["desktop_app"])),
+        (false, true, false, json!(["signed_in_site"])),
+        (true, true, false, json!(["desktop_app", "signed_in_site"])),
+        (true, false, true, json!(["desktop_app"])),
+    ] {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "ability-marks-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let _scratch = Scratch(directory.clone());
+        let path = directory.join("marks.json");
+        let mut planes = planes();
+        planes.private_content = Arc::new(PrivateContent::open(path.clone()));
+        planes
+            .private_content
+            .set_write_deadline(std::time::Duration::from_secs(5));
+        let writes = Arc::new(AtomicUsize::new(0));
+        *planes.private_content.write_hook.lock().unwrap() = Some(Arc::new({
+            let writes = Arc::clone(&writes);
+            move || {
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let facts = facts(&CallObservation::new());
+        let mut browser_identity = facts.identity.clone();
+        browser_identity.conversation_key = DERIVED.into();
+        browser_identity.profile_disposition =
+            cerebellum_core::identity::ProfileDisposition::Disposable;
+        let profile = crate::browser_signed_in::SignedInDomains::profile_name(&browser_identity);
+        planes
+            .signed_in
+            .initialize_profile(
+                &browser_identity.agent_project_id,
+                &profile,
+                "signed-in-fixture",
+                true,
+            )
+            .unwrap();
+        planes
+            .signed_in
+            .record(&browser_identity.agent_project_id, &profile, ORIGIN)
+            .unwrap();
+        let snapshot = json!({"outcome":"ok","state_text":"fixture page"});
+
+        let mut marks = InvocationMarks::default();
+        if desktop {
+            marks.delivered(
+                &planes,
+                &facts.identity,
+                ReplyPlane::DesktopApp,
+                &json!({"outcome":"ok","state_text":"fixture app"}),
+            );
+        }
+        if browser {
+            marks.delivered(
+                &planes,
+                &browser_identity,
+                ReplyPlane::OwnBrowser,
+                &snapshot,
+            );
+            marks.delivered(
+                &planes,
+                &browser_identity,
+                ReplyPlane::OwnBrowser,
+                &snapshot,
+            );
+        } else {
+            // Evidence on the derived profile does not mark a read served by
+            // another profile for the same agent project.
+            let mut other_profile = browser_identity.clone();
+            other_profile.conversation_key = OUTER.into();
+            let profile = crate::browser_signed_in::SignedInDomains::profile_name(&other_profile);
+            planes
+                .signed_in
+                .initialize_profile(
+                    &other_profile.agent_project_id,
+                    &profile,
+                    "clean-fixture",
+                    true,
+                )
+                .unwrap();
+            marks.delivered(&planes, &other_profile, ReplyPlane::OwnBrowser, &snapshot);
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+        let result = if guest_error {
+            Err("guest failure")
+        } else {
+            Ok("guest success")
+        };
+        assert_eq!(marks.finish(&planes, &facts, result).await, result);
+
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(path.is_file());
+        for scope in [TARGET, PARENT] {
+            assert_eq!(
+                planes
+                    .private_content
+                    .answer(&[scope], crate::wall_clock_ms()),
+                json!({"private_content":true,"sources":sources})
+            );
+        }
+        assert_eq!(
+            planes
+                .private_content
+                .answer(&[DERIVED, OUTER], crate::wall_clock_ms())["private_content"],
+            false
+        );
+    }
+}
+
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn browser_read_then_refusal_reports_dispatch_per_block() {
+    let mut planes = planes();
+    let observation = CallObservation::new();
+    let facts = facts(&observation);
+    let guard = guard();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let mut derived = facts.clone();
+    derived.identity.conversation_key = DERIVED.into();
+    ready_browser(&mut planes, &derived.identity).await;
+    let snapshot = AdmittedBlock::admit(
+        &planes,
+        &facts,
+        Kind::OwnBrowser,
+        &json!({"action":"snapshot"}),
+    )
+    .unwrap();
+    let click = AdmittedBlock::admit(
+        &planes,
+        &facts,
+        Kind::OwnBrowser,
+        &json!({"action":"click"}),
+    )
+    .unwrap();
+    let cancel = crate::CancelHandle::pending();
+    crate::grant_enforcement::scope(cancel, async {
+        let call = |facts| PlaneCall {
+            conversation_key: OUTER,
+            ..PlaneCall::direct(&planes, facts, REQUEST, &observation)
+        };
+        let mut read_facts = derived.clone();
+        read_facts.identity.witness = derived.identity.witness.linked();
+        let read = snapshot.dispatch(call(&read_facts), &guard, None).await;
+        assert!(read.result.dispatched);
+        let SeamOutcome::Reply { value, plane: Some(ReplyPlane::OwnBrowser) } = read.result.outcome else {
+            panic!("expected a browser reply, got {:?}", read.result.outcome);
+        };
+        assert_eq!(value["outcome"], "ok");
+        assert!(value["state_text"].as_str().unwrap().contains("Fixture page"));
+
+        derived.identity.witness = derived.identity.witness.linked();
+        let action = click.dispatch(call(&derived), &guard, None).await;
+        assert!(!action.result.dispatched);
+        assert!(matches!(action.result.outcome, SeamOutcome::Reply { value, .. } if value["outcome"] == "invalid_request"));
+        assert!(observation.dispatch.committed());
+    }).await;
+}
+
+#[tokio::test]
+async fn blocking_input_check_can_prove_no_input_after_the_journal_commit() {
+    let (result, outer_committed) = commit_then_fail_in_browser_worker("https://example.net").await;
+    assert!(matches!(result.outcome, SeamOutcome::OutOfReach));
+    assert!(!result.dispatched);
+    assert!(outer_committed);
+}
+
+#[tokio::test]
+async fn an_ordinary_browser_error_after_commit_still_reports_possible_dispatch() {
+    let (result, outer_committed) = commit_then_fail_in_browser_worker(ORIGIN).await;
+    assert!(
+        matches!(result.outcome, SeamOutcome::RouteError(error) if error.code == "fixture_worker_error")
+    );
+    assert!(result.dispatched);
+    assert!(outer_committed);
+}
+
+async fn commit_then_fail_in_browser_worker(origin: &'static str) -> (SeamResult, bool) {
+    let planes = planes();
+    let observation = CallObservation::new();
+    let mut facts = facts(&observation);
+    facts.identity.witness = observation.dispatch.linked();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let guard = guard();
+    let call = PlaneCall {
+        inner: Some(InnerChecks {
+            guard: &guard,
+            expected_app: None,
+        }),
+        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation)
+    };
+    let result = call
+        .dispatch_with(async {
+            facts.identity.witness.mark_committed();
+            let refusals = super::CommitRefusals::current();
+            let guard = Arc::clone(&guard);
+            tokio::task::spawn_blocking(move || {
+                if let Err(refusal) = guard.check_origin(Some(origin)) {
+                    refusals.record_before_input(refusal);
+                    return SeamOutcome::Reply {
+                        value: json!({"outcome": "authorization_denied", "reason": refusal.code()}),
+                        plane: Some(ReplyPlane::OwnBrowser),
+                    };
+                }
+                SeamOutcome::error(
+                    "fixture_worker_error",
+                    "an error after the last input check",
+                )
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    (result, observation.dispatch.committed())
+}
+
+async fn ready_browser(planes: &mut Planes, identity: &crate::RouteIdentity) {
+    use crate::authorization::{ActionGrant, GrantStore, Severity};
+    use crate::browser_session::LaunchSlot;
+
+    let key = &identity.conversation_key;
+    assert!(matches!(
+        planes.sessions.acquire_launch_slot(key),
+        LaunchSlot::Acquired { .. }
+    ));
+    planes
+        .sessions
+        .establish_ready(
+            key,
+            identity.profile_disposition,
+            &Planes::short_test_browser_config(),
+            planes.lease_clock.as_ref(),
+            Box::new(ReadOnlyBrowser),
+            Box::new(ReadOnlyBrowser),
+        )
+        .unwrap();
+    planes.browser = Arc::new(
+        crate::browser::BrowserPlane::with_session_gate(
+            planes.sessions.clone(),
+            planes.lease_clock.clone(),
+            1000,
+        )
+        .with_grants_installed(GrantStore::new([ActionGrant::for_conversation(
+            "fixture",
+            1,
+            key.clone(),
+            Severity::new(1, false, false),
+            [ORIGIN],
+        )]))
+        .with_in_memory_journal(crate::journal::JournalConfig {
+            journal_retention_bytes: 1_000_000,
+            journal_max_entry_bytes: 64_000,
+        }),
+    );
+    planes.browser.open_context(identity.clone()).await.unwrap();
+}
+
+struct ReadOnlyBrowser;
+
+impl crate::browser_session::SessionCleanup for ReadOnlyBrowser {
+    fn after_reap(
+        &mut self,
+    ) -> Result<crate::browser_session::SessionCleanupOutcome, crate::browser_session::CleanupStage>
+    {
+        Ok(crate::browser_session::SessionCleanupOutcome::Complete)
+    }
+}
+
+impl crate::browser_session::OwnedBrowserProcess for ReadOnlyBrowser {
+    fn generation_matches(&self) -> bool {
+        true
+    }
+    fn request_graceful_termination(
+        &mut self,
+    ) -> Result<(), crate::browser_session::ProcessControlFailure> {
+        Ok(())
+    }
+    fn wait_for_exit(
+        &mut self,
+        _: std::time::Duration,
+    ) -> Result<bool, crate::browser_session::ProcessControlFailure> {
+        Ok(true)
+    }
+    fn force_terminate(&mut self) -> Result<(), crate::browser_session::ProcessControlFailure> {
+        Ok(())
+    }
+    fn wait_until_reaped(&mut self) -> Result<(), crate::browser_session::ProcessControlFailure> {
+        Ok(())
+    }
+
+    fn committed_document(
+        &mut self,
+        _: &str,
+        _: u64,
+    ) -> Result<
+        crate::snapshot_store::CommittedDocument,
+        crate::browser_session::NavigationDriveError,
+    > {
+        let mut document = crate::snapshot_store::CommittedDocument::new(
+            "https://example.com/",
+            1,
+            "fixture-loader",
+        );
+        document.security_origin = ORIGIN.into();
+        Ok(document)
+    }
+
+    fn snapshot_classified(
+        &mut self,
+        _: &str,
+        _: crate::snapshot_store::SnapshotKind,
+        _: u64,
+        _: &str,
+        _: u64,
+    ) -> Result<
+        crate::browser::navigation::BrowserSnapshotObservation,
+        crate::browser_session::NavigationDriveError,
+    > {
+        Ok(crate::browser::navigation::BrowserSnapshotObservation {
+            documents: Some(vec![crate::snapshot_store::FrameDocument {
+                network: Default::default(),
+                navigation_revision: 0,
+                frame_id: "fixture-main".into(),
+                parent_id: None,
+                session_id: "fixture-session".into(),
+                loader_id: "fixture-loader".into(),
+                url: "https://example.com/".into(),
+                origin: ORIGIN.into(),
+            }]),
+            records: vec![crate::snapshot_store::AxRecord {
+                depth: 0,
+                role: "StaticText".into(),
+                name: "Fixture page".into(),
+                value: None,
+                reference: None,
+            }],
+            dom_text: None,
+            refs: Vec::new(),
+            ax_truncated: false,
+            refs_truncated: false,
+            facts: Default::default(),
+        })
+    }
+}
+
+#[test]
+fn inner_replies_strip_host_fields_at_every_level() {
+    let mut reply = json!({
+        "outcome": "ok",
+        "image": {"data_b64": "inline"},
+        "image_handle": "handle",
+        "browser_session_id": "host-only",
+        "read_page": {"state_text": "page", "image": "nested"},
+        "steps": [{"image_handle": "nested", "browser_session_id": "host-only", "value": "text"}],
+    });
+    super::inner::strip_host_fields(&mut reply);
+    assert_eq!(
+        reply,
+        json!({
+            "outcome": "ok",
+            "read_page": {"state_text": "page"},
+            "steps": [{"value": "text"}],
+        })
+    );
+}

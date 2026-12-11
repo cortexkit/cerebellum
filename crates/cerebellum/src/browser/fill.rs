@@ -1999,6 +1999,7 @@ mod tests {
     fn identity_mask_clears_ax_names_values_and_inner_text_for_any_role() {
         let identity = BackendNodeIdentity::new("target", "frame", 1).unwrap();
         let mut observation = crate::browser::navigation::BrowserSnapshotObservation {
+            documents: None,
             records: vec![
                 AxRecord {
                     depth: 0,

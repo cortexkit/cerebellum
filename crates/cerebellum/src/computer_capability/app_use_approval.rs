@@ -7,10 +7,25 @@ use cerebellum_core::config::AppUse;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::operator_confirm::{self, Failure};
+use super::operator_confirm::{self, Cause, Failure, CONFIRM_LIMIT};
 
-pub(super) const CONFIRM_LIMIT: Duration = Duration::from_secs(290);
+pub(super) const SUMMARY: &str = "Let agents bring apps to the front and type into them";
 const DECLINE_HOLD: Duration = Duration::from_secs(30);
+
+fn app_use_failure(cause: Cause) -> Failure {
+    match cause {
+        // The daemon reports withdrawal as a decline. App use keeps treating
+        // that reply as a decline, distinct from the tool call's own Cancel.
+        Cause::Declined | Cause::Cancelled => Failure::Declined,
+        Cause::Backoff { retry_after_ms } => Failure::Backoff { retry_after_ms },
+        Cause::PresenceUnavailable | Cause::NotConfirmed | Cause::Timeout | Cause::RouteClosed => {
+            Failure::PresenceUnavailable
+        }
+        Cause::SummaryInvalid => Failure::SummaryInvalid,
+        Cause::NotPermitted => Failure::NotPermitted,
+        Cause::Unsupported | Cause::NoChannel => Failure::Unsupported,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Approval {
@@ -128,7 +143,12 @@ impl Approval {
                 _ = cancel.cancelled() => Err(Failure::Cancelled),
                 _ = async { if !*stopped.borrow_and_update() { let _ = stopped.changed().await; } } => Err(Failure::SettingChanged),
                 _ = tokio::time::sleep_until(end) => Err(Failure::TimeLimit { remaining_ms: 0 }),
-                result = operator_confirm::confirm() => result,
+                result = async {
+                    let call = operator_confirm::CALL.try_with(Clone::clone).ok();
+                    operator_confirm::confirm(call.as_ref(), SUMMARY)
+                        .await
+                        .map_err(app_use_failure)
+                } => result,
             };
             guard.finish(result)
         } else {

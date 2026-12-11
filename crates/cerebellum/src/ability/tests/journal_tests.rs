@@ -33,7 +33,7 @@ async fn fault(planes: &Planes, point: &str, count: usize) {
 }
 
 #[tokio::test]
-async fn entries_pin_the_fixed_policy_shape_identity_binding_and_counts() {
+async fn entries_pin_the_reader_policy_shape_identity_and_counts() {
     let (planes, _) = setup(
         Data {
             items: vec![item(Token::Calendar, "item-secret", "bound")],
@@ -63,18 +63,28 @@ async fn entries_pin_the_fixed_policy_shape_identity_binding_and_counts() {
     assert_eq!(
         row["detail"],
         json!({
-            "event":CALL, "token":Token::Calendar.as_str(), "op":"events.list",
-            "key":format!("{}-first", Token::Calendar.as_str()),
-            "flow_id":"flow-test", "run_id":null, "install_id":"install", "install_version":"1",
-            "bound_count":1, "bound_ids":["bound"], "outcome":"ok", "item_count":1
+            "event":"ability.store_read", "token":Token::Calendar.as_str(), "operation":"events.list",
+            "bound_count":1, "outcome":"ok", "item_count":1
         })
     );
-    reserved(&planes, json!({"method":SCOPE_CHOICES,"params":{"token":Token::Calendar.as_str(),"key":"calendar"}})).await;
+    let choices = planes
+        .management
+        .abilities
+        .offer_choices(
+            &planes.browser,
+            &facts("prefrontal"),
+            Arc::new(TerminalArbiter::new(request(json!({})))),
+            Token::Calendar,
+            PickRequest::Grant,
+        )
+        .await
+        .unwrap();
+    assert_eq!(choices.len(), 1);
     let rows = entries(&planes).await;
     assert_eq!(
         rows[1]["detail"],
         json!({
-            "event":SCOPE_CHOICES, "token":Token::Calendar.as_str(), "op":null, "key":"calendar",
+            "event":"ability.scope_choices", "token":Token::Calendar.as_str(), "op":null, "key":"calendar",
             "flow_id":null,"run_id":null,"install_id":null,"install_version":null,
             "bound_count":null,"bound_ids":null,"outcome":"ok","item_count":1
         })
@@ -85,63 +95,12 @@ async fn entries_pin_the_fixed_policy_shape_identity_binding_and_counts() {
     assert_eq!(active(&planes).await, 0);
 }
 
-struct ExactBinding(Vec<String>);
-impl BindingReader for ExactBinding {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async move {
-            Ok(BindingRecord {
-                install_id: "selected-install".into(),
-                version: "9.8.7".into(),
-                _description: Value::Null,
-                entries: Platform::MacOs
-                    .tokens()
-                    .iter()
-                    .map(|&token| BindingEntry {
-                        key: format!("{}-first", token.as_str()),
-                        token,
-                        ids: self.0.iter().cloned().collect(),
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
-
-#[tokio::test]
-async fn bound_ids_are_mac_container_only_and_never_exceed_sixteen_kib() {
-    let ids: Vec<_> = (0..64)
-        .map(|i| format!("{i:02}{}", "x".repeat(2046)))
-        .collect();
-    let (mut planes, _) = setup(
-        Data {
-            containers: ids.iter().cloned().collect(),
-            ..Default::default()
-        },
-        Platform::MacOs,
-    );
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(ExactBinding(ids.clone()));
-    let mut request = list(Token::Calendar, 100);
-    request["params"]["scope"]["calendar"] = json!(ids);
-    assert_eq!(body(&reserved(&planes, request).await)["items"], json!([]));
-    let rows = entries(&planes).await;
-    assert_eq!(rows[0]["detail"]["bound_count"], 64);
-    assert!(rows[0]["detail"]["bound_ids"].is_null());
-    assert_eq!(rows[0]["detail"]["install_id"], "selected-install");
-    assert_eq!(rows[0]["detail"]["install_version"], "9.8.7");
-    assert_eq!(active(&planes).await, 0);
-}
-
 #[tokio::test]
 async fn planted_content_and_private_container_ids_never_reach_entries() {
     const MARKER: &str = "PLANTED-PRIVATE-MARKER";
     for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
         for &token in platform.tokens() {
-            let private_bound =
-                platform != Platform::MacOs || matches!(token, Token::Messages | Token::Mail);
-            let id = if private_bound { MARKER } else { "bound" };
+            let id = MARKER;
             let mut value = item(token, MARKER, id);
             match &mut value {
                 Item::Event(v) => {
@@ -166,7 +125,7 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
                 Item::MailSummary(v) => v.subject = Some(MARKER.into()),
                 _ => unreachable!(),
             }
-            let (mut planes, _) = setup(
+            let (planes, _) = setup(
                 Data {
                     items: vec![value],
                     containers: [id.to_owned()].into(),
@@ -180,10 +139,6 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
                 },
                 platform,
             );
-            Arc::get_mut(&mut planes.management)
-                .unwrap()
-                .abilities
-                .binding = Arc::new(ExactBinding(vec![id.into()]));
             let mut request = list(token, 100);
             request["params"]["scope"][token.info().scope_key] = json!([id]);
             if matches!(token, Token::Messages | Token::Mail) {
@@ -206,14 +161,8 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
             let export = planes.browser.journal_export_for_test().await;
             assert!(!export.contains(MARKER), "{platform:?} {token:?}: {export}");
             let rows = entries(&planes).await;
-            assert_eq!(
-                rows[0]["detail"]["bound_ids"],
-                if private_bound {
-                    Value::Null
-                } else {
-                    json!(["bound"])
-                }
-            );
+            assert_eq!(rows[0]["detail"]["bound_count"], 1);
+            assert!(rows[0]["detail"].get("bound_ids").is_none());
         }
     }
 }
@@ -353,58 +302,6 @@ async fn stop_after_reservation_starts_no_source_and_commits_stopped() {
 }
 
 #[tokio::test]
-async fn non_mac_setup_commits_under_one_lock_while_a_read_holds_the_other_reservation() {
-    for platform in [Platform::Windows, Platform::Linux] {
-        let block = Arc::new(Block::default());
-        let release = Release(block.clone());
-        let (mut planes, source) = setup(
-            Data {
-                block: Some(block.clone()),
-                ..Default::default()
-            },
-            platform,
-        );
-        let peak = Arc::new(AtomicUsize::new(0));
-        let seen = peak.clone();
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .after_reserve = Some(Arc::new(move |count| {
-            seen.fetch_max(count, Ordering::SeqCst);
-        }));
-        let route = flow();
-        let run = exchange(&planes, &route, list(Token::Calendar, 100));
-        tokio::pin!(run);
-        tokio::select! {biased; _=&mut run=>panic!("read did not park"), _=block.started.notified()=>{} }
-        assert_eq!(active(&planes).await, 1);
-        let calls = source.calls.load(Ordering::SeqCst);
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            exchange(
-                &planes,
-                &facts("prefrontal"),
-                json!({"method":SETUP,"params":{"token":Token::Calendar.as_str()}}),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(body(&reply), json!({"state":"not_required"}));
-        assert_eq!(peak.load(Ordering::SeqCst), 2);
-        assert_eq!(active(&planes).await, 1);
-        assert_eq!(source.calls.load(Ordering::SeqCst), calls);
-        let rows = entries(&planes).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0]["detail"],
-            json!({"event":SETUP,"token":Token::Calendar.as_str(),"op":null,"key":null,"flow_id":null,"run_id":null,"install_id":null,"install_version":null,"bound_count":null,"bound_ids":null,"outcome":"not_required","item_count":null})
-        );
-        drop(release);
-        assert_eq!(body(&run.await)["items"], json!([]));
-        assert_eq!(active(&planes).await, 0);
-    }
-}
-
-#[tokio::test]
 async fn no_journal_mode_serves_without_writing() {
     let (mut planes, source) = setup(Data::default(), Platform::MacOs);
     planes.browser = Arc::new(crate::browser::BrowserPlane::default());
@@ -507,103 +404,6 @@ async fn a_timed_out_read_commits_before_its_quarantined_worker_finishes() {
 }
 
 #[tokio::test]
-async fn non_mac_setup_recovers_its_own_failed_commit_without_a_source_call() {
-    for platform in [Platform::Windows, Platform::Linux] {
-        let (planes, source) = setup(Data::default(), platform);
-        let setup = json!({"method":SETUP,"params":{"token":Token::Calendar.as_str()}});
-        fault(&planes, "commit_rejection", 1).await;
-        assert_refusal(
-            &reserved(&planes, setup.clone()).await,
-            "journal_unavailable",
-        );
-        assert_eq!(active(&planes).await, 1);
-        fault(&planes, "recover_policy_event", 1).await;
-        assert_refusal(
-            &reserved(&planes, setup.clone()).await,
-            "journal_unavailable",
-        );
-        assert_eq!(active(&planes).await, 1);
-        assert_eq!(
-            body(&reserved(&planes, setup).await),
-            json!({"state":"not_required"})
-        );
-        assert_eq!(active(&planes).await, 0);
-        assert_eq!(entries(&planes).await.len(), 2);
-        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test]
-async fn mac_setup_records_its_state_and_calls_carry_the_stamped_run_id() {
-    struct Granted;
-    impl StatusSource for Granted {
-        fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-            Ok(tokens
-                .iter()
-                .map(|&t| {
-                    (
-                        t,
-                        Availability {
-                            unavailable_reason: None,
-                        },
-                    )
-                })
-                .collect())
-        }
-        fn setup(&self, _: Token) -> Result<Value, Refusal> {
-            Ok(json!({"state":"granted"}))
-        }
-    }
-    let planes = fixture(Arc::new(Granted), Platform::MacOs);
-    let reply = reserved(
-        &planes,
-        json!({"method":SETUP,"params":{"token":Token::Calendar.as_str()}}),
-    )
-    .await;
-    assert_eq!(body(&reply), json!({"state":"granted"}));
-    let rows = entries(&planes).await;
-    assert_eq!(rows[0]["detail"]["outcome"], "granted");
-    assert_eq!(rows[0]["detail"].as_object().unwrap().len(), 12);
-    for key in [
-        "op",
-        "key",
-        "flow_id",
-        "run_id",
-        "install_id",
-        "install_version",
-        "bound_count",
-        "bound_ids",
-        "item_count",
-    ] {
-        assert!(rows[0]["detail"][key].is_null(), "{key}");
-    }
-    let (planes, _) = setup(
-        Data {
-            items: vec![item(Token::Calendar, "one", "bound")],
-            ..Default::default()
-        },
-        Platform::MacOs,
-    );
-    let route = facts("basal").with_scope(Some(stamp(
-        ScopeKind::Ephemeral,
-        ScopeAttributes::new()
-            .with_flow_id(Some("flow-test".into()))
-            .with_run_id(Some("run-test".into())),
-    )));
-    let reply = exchange(
-        &planes,
-        &route,
-        call(Token::Calendar, "events.get", json!({"id":"one"})),
-    )
-    .await;
-    assert!(body(&reply)["item"].is_object());
-    let rows = entries(&planes).await;
-    assert_eq!(rows[0]["detail"]["run_id"], "run-test");
-    assert_eq!(rows[0]["detail"]["item_count"], 1);
-    assert_eq!(active(&planes).await, 0);
-}
-
-#[tokio::test]
 async fn source_refusals_record_only_the_code_and_no_item_count() {
     for refusal in [
         Refusal::Unavailable("permission_missing"),
@@ -638,11 +438,7 @@ async fn source_refusals_record_only_the_code_and_no_item_count() {
                 Err(self.0)
             }
         }
-        let mut planes = fixture(Arc::new(Failed(refusal)), Platform::MacOs);
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .binding = Arc::new(Bound);
+        let planes = fixture(Arc::new(Failed(refusal)), Platform::MacOs);
         assert_refusal(
             &reserved(&planes, list(Token::Calendar, 100)).await,
             refusal.wire().0,
@@ -656,26 +452,11 @@ async fn source_refusals_record_only_the_code_and_no_item_count() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unsupported_os_refuses_after_binding_before_the_busy_unit_and_describe_omits_its_tokens() {
-    struct CountedBinding {
-        bound: Bound,
-        calls: AtomicUsize,
-    }
-    impl BindingReader for CountedBinding {
-        fn read<'a>(&'a self, flow_id: &'a str) -> BindingRead<'a> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.bound.read(flow_id)
-        }
-    }
+async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens() {
     let source = Arc::new(FakeStatus::default());
-    let binding = Arc::new(CountedBinding {
-        bound: Bound,
-        calls: AtomicUsize::new(0),
-    });
     let mut planes = fixture(source.clone(), Platform::MacOs);
     let management = Arc::get_mut(&mut planes.management).unwrap();
     management.abilities = AbilityPlane::new(Platform::MacOs, source.clone(), false);
-    management.abilities.binding = binding.clone();
     let unit = planes
         .management
         .abilities
@@ -702,10 +483,6 @@ async fn unsupported_os_refuses_after_binding_before_the_busy_unit_and_describe_
         }
     }
     assert_eq!(started.elapsed(), std::time::Duration::ZERO);
-    assert_eq!(binding.calls.load(Ordering::SeqCst), 2);
-    let mut outside = list(Token::Calendar, 100);
-    outside["params"]["key"] = json!("not-bound");
-    assert_refusal(&reserved(&planes, outside).await, "ability_out_of_scope");
     assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     assert!(entries(&planes).await.is_empty());
     assert_eq!(active(&planes).await, 0);

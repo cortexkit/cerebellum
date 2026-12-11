@@ -1,9 +1,6 @@
 use super::*;
-use crate::ability::{
-    binding::{BindingEntry, BindingRead, BindingReader, BindingRecord},
-    eds::{
-        self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
-    },
+use crate::ability::eds::{
+    self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
 };
 use cerebellum_ability::events::occurrence_id;
 use std::collections::BTreeMap;
@@ -95,38 +92,12 @@ impl Client for FakeClient {
     }
 }
 
-struct EdsBinding;
-impl BindingReader for EdsBinding {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async {
-            Ok(BindingRecord {
-                install_id: "eds-fixture".into(),
-                version: "1".into(),
-                _description: Value::Null,
-                entries: Platform::Linux
-                    .tokens()
-                    .iter()
-                    .map(|&token| BindingEntry {
-                        key: token.as_str().into(),
-                        token,
-                        ids: ["bound".into(), "other".into()].into(),
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
-
 fn eds_fixture(data: FakeData) -> (Planes, Arc<Mutex<Vec<String>>>) {
     let calls = data.calls.clone();
-    let mut planes = fixture(
+    let planes = fixture(
         Arc::new(EdsSource::new(Some(Arc::new(data)))),
         Platform::Linux,
     );
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(EdsBinding);
     (planes, calls)
 }
 fn source(token: Token, uid: &str) -> EdsContainer {
@@ -140,6 +111,59 @@ fn source(token: Token, uid: &str) -> EdsContainer {
             Token::Contacts => Kind::AddressBook,
             _ => unreachable!(),
         },
+    }
+}
+
+#[tokio::test]
+async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
+    use crate::ability_grants::{card_picks::OfferedPicks, Reach};
+
+    let token = Token::Calendar;
+    let (planes, _) = eds_fixture(FakeData {
+        sources: [("b", "Home"), ("a", "Office")]
+            .into_iter()
+            .map(|(uid, account)| EdsContainer {
+                label: "Work".into(),
+                account: Some(account.into()),
+                ..source(token, uid)
+            })
+            .collect(),
+        ..FakeData::default()
+    });
+    let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
+    let offer = OfferedPicks::read(
+        &planes,
+        &facts("prefrontal"),
+        gate,
+        &Reach {
+            apps: vec![],
+            sites: vec![],
+            stores: vec![token.as_str().into()],
+        },
+        PickRequest::DesktopChoices,
+        |_| None,
+    )
+    .await
+    .unwrap();
+    let choices = &offer.card_picks.sections[0].options;
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("s34e302470c06ca14f65be677", "Work · Home"),
+            ("sad04f41261c34b6750b0fb49", "Work · Office")
+        ]
+    );
+    for (choice, source) in choices.iter().zip(["b", "a"]) {
+        assert_eq!(
+            offer.target("calendar", &choice.id),
+            Some(&crate::ability_grants::card_picks::Target::Store {
+                token,
+                id: source.into()
+            })
+        );
     }
 }
 

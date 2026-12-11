@@ -294,6 +294,10 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
             .encode()
             .unwrap();
+        if tool.name == "ability_use" {
+            assert!(matches!(reply.views[&pin], ViewEntry::Unknown));
+            continue;
+        }
         let ViewEntry::Manifest(view) = &reply.views[&pin] else {
             panic!("catalog pin has no view: {pin}");
         };
@@ -342,13 +346,23 @@ async fn catalog_matches_hello_and_digest_is_stable() {
     let full: CatalogAnswer = serde_json::from_slice(&first.body).unwrap();
     #[cfg(target_os = "linux")]
     {
-        // The browser-only catalog's wire bytes and digest before selectors.
+        // Remove only the new entry from the historical browser-only catalog.
+        let mut legacy = body(&first);
+        let tools = legacy["tools"].as_array_mut().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.pop().unwrap()["name"], "ability_use");
+        legacy["generation"] = json!("");
+        legacy["catalog_digest"] = json!("");
+        let historical =
+            cerebellum::manifest::sha256_hex(&cerebellum::manifest::canonical_json_bytes(&legacy));
+        legacy["generation"] = json!(historical);
+        legacy["catalog_digest"] = json!(historical);
         assert_eq!(
-            cerebellum::manifest::sha256_hex(&first.body),
+            cerebellum::manifest::sha256_hex(&serde_json::to_vec(&legacy).unwrap()),
             "078e53e0bf1cb6544e2272ac1fc2f177f23b12ad08c2cfc5dfa160181ad8a51f"
         );
         assert_eq!(
-            full.catalog_digest,
+            historical,
             "475ecf331aa83ae555a4e4f2b9c494d35ced756ebbc150de27f9e2fbe3a31675"
         );
         assert_eq!(catalog(&planes, json!({})).await.body, first.body);
@@ -365,7 +379,12 @@ async fn catalog_matches_hello_and_digest_is_stable() {
     let tools = hello["provides"][0]["tools"].as_array().unwrap();
     let flat: Vec<_> = tools
         .iter()
-        .filter(|tool| matches!(tool["name"].as_str(), Some("browser_use" | "computer_use")))
+        .filter(|tool| {
+            matches!(
+                tool["name"].as_str(),
+                Some("browser_use" | "computer_use" | "ability_use")
+            )
+        })
         .collect();
     assert_eq!(flat.len(), full.tools.len());
     for tool in &full.tools {
@@ -385,7 +404,7 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         assert_eq!(tool.semantics, 1);
         let max_ms = match tool.name.as_str() {
             "computer_use" => cerebellum::budgets::COMPUTER_REPLY_MAX_MS,
-            "browser_use" => cerebellum::budgets::BROWSER_REPLY_MAX_MS,
+            "browser_use" | "ability_use" => cerebellum::budgets::BROWSER_REPLY_MAX_MS,
             _ => panic!("unexpected catalog tool: {}", tool.name),
         };
         assert_eq!(tool.reply.as_ref().unwrap().max_ms, max_ms);
@@ -433,9 +452,9 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     #[cfg(any(target_os = "macos", windows))]
-    assert_eq!(names, ["computer_use", "browser_use"]);
+    assert_eq!(names, ["computer_use", "browser_use", "ability_use"]);
     #[cfg(not(any(target_os = "macos", windows)))]
-    assert_eq!(names, ["browser_use"]);
+    assert_eq!(names, ["browser_use", "ability_use"]);
     let reversed: Vec<_> = names.iter().rev().collect();
     let all_direct = catalog(
         &planes,
@@ -467,7 +486,10 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
         ["browser.use/v1"]
     );
 
-    let browser = entries.last().unwrap();
+    let browser = entries
+        .iter()
+        .find(|entry| entry["name"] == "browser_use")
+        .unwrap();
     let tools_only = catalog(&planes, json!({"params":{"tools":["browser_use"]}})).await;
     assert_eq!(
         tools_only.header.ty,
