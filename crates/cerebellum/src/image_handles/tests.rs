@@ -6,9 +6,10 @@
 //! route table and the mark store.
 
 use crate::image_handles::{
-    mint_reply, mint_reply_with, Capture, ImageHandles, IMAGE_HANDLE_MAX_BYTES, LIFETIME,
-    MAX_RESOLVE_BODY_BYTES, PER_SCOPE_LIMIT,
+    mint_reply, Capture, ImageHandles, IMAGE_HANDLE_MAX_BYTES, LIFETIME, MAX_RESOLVE_BODY_BYTES,
+    PER_SCOPE_LIMIT,
 };
+use crate::scope_watch::ScopeKey;
 use crate::{wall_clock_ms, Planes};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -23,7 +24,14 @@ fn png(seed: u8, length: usize) -> (Value, Vec<u8>) {
 
 fn capture(scope: &str, now_ms: u64) -> Capture {
     Capture {
-        scope_ref: scope.to_owned(),
+        scope: ScopeKey {
+            owner: subc_protocol::Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            scope_ref: scope.into(),
+            scope_epoch: 1,
+        },
+        borrowed_head: None,
         conversation_key: "conversation".to_owned(),
         now_ms,
     }
@@ -72,7 +80,7 @@ fn a_resolved_handle_returns_exactly_the_reply_bytes_and_their_digest() {
     let store = ImageHandles::default();
     let (reply, bytes) = png(9, 300);
     let handle = store.mint(&reply, &capture("scope", 1_000)).unwrap();
-    let answer = store.resolve(&handle, &["scope"], 1_000).unwrap();
+    let answer = store.resolve_for_test(&handle, &["scope"], 1_000).unwrap();
     let (head, image) = split_resolve(&answer.body);
     assert_eq!(
         head,
@@ -88,10 +96,10 @@ fn a_handle_resolves_for_fifteen_minutes_and_not_a_millisecond_longer() {
     let handle = store.mint(&reply, &capture("scope", 5_000)).unwrap();
     let lifetime = LIFETIME.as_millis() as u64;
     assert!(store
-        .resolve(&handle, &["scope"], 5_000 + lifetime - 1)
+        .resolve_for_test(&handle, &["scope"], 5_000 + lifetime - 1)
         .is_some());
     assert!(store
-        .resolve(&handle, &["scope"], 5_000 + lifetime)
+        .resolve_for_test(&handle, &["scope"], 5_000 + lifetime)
         .is_none());
 }
 
@@ -105,11 +113,15 @@ fn resolving_never_extends_a_handle() {
     let lifetime = LIFETIME.as_millis() as u64;
     for elapsed in [1 + lifetime / 4, 1 + lifetime / 2, lifetime] {
         assert!(
-            store.resolve(&handle, &["scope"], elapsed).is_some(),
+            store
+                .resolve_for_test(&handle, &["scope"], elapsed)
+                .is_some(),
             "at {elapsed}"
         );
     }
-    assert!(store.resolve(&handle, &["scope"], lifetime + 1).is_none());
+    assert!(store
+        .resolve_for_test(&handle, &["scope"], lifetime + 1)
+        .is_none());
 }
 
 #[test]
@@ -121,14 +133,14 @@ fn a_scope_keeps_its_eight_newest_handles() {
         handles.push(store.mint(&reply, &capture("scope", 0)).unwrap());
     }
     for (index, handle) in handles.iter().enumerate() {
-        let resolved = store.resolve(handle, &["scope"], 0).is_some();
+        let resolved = store.resolve_for_test(handle, &["scope"], 0).is_some();
         assert_eq!(resolved, index >= 2, "handle {index}");
     }
     // The cap counts one scope's handles; other scopes keep their own.
     let (reply, _) = png(7, 8);
     store.mint(&reply, &capture("other-scope", 0));
     for handle in &handles[2..] {
-        assert!(store.resolve(handle, &["scope"], 0).is_some());
+        assert!(store.resolve_for_test(handle, &["scope"], 0).is_some());
     }
 }
 
@@ -157,7 +169,9 @@ fn the_oldest_handles_go_first_when_the_bytes_cap_is_reached() {
     );
     for (index, handle) in handles.iter().enumerate() {
         let scope = format!("scope-{index}");
-        let resolved = store.resolve(handle, &[scope.as_str()], 0).is_some();
+        let resolved = store
+            .resolve_for_test(handle, &[scope.as_str()], 0)
+            .is_some();
         assert_eq!(
             resolved,
             index >= handles.len() - surviving,
@@ -167,7 +181,7 @@ fn the_oldest_handles_go_first_when_the_bytes_cap_is_reached() {
     // The newest handle always survives, so eviction never empties the store.
     let newest = format!("scope-{}", handles.len() - 1);
     assert!(store
-        .resolve(handles.last().unwrap(), &[newest.as_str()], 0)
+        .resolve_for_test(handles.last().unwrap(), &[newest.as_str()], 0)
         .is_some());
 }
 
@@ -181,14 +195,14 @@ fn unknown_expired_and_other_scope_handles_are_one_answer() {
     assert!(other != handle);
     for candidate in [
         // Never minted.
-        store.resolve(&other, &["scope"], 0),
+        store.resolve_for_test(&other, &["scope"], 0),
         // Minted, but this union does not name its scope.
-        store.resolve(&handle, &["elsewhere"], 0),
+        store.resolve_for_test(&handle, &["elsewhere"], 0),
         // Minted and in scope, but past its 15 minutes.
-        store.resolve(&handle, &["scope"], lifetime),
+        store.resolve_for_test(&handle, &["scope"], lifetime),
         // Not a handle this module could have minted.
-        store.resolve("ihnot-a-handle", &["scope"], 0),
-        store.resolve("", &["scope"], 0),
+        store.resolve_for_test("ihnot-a-handle", &["scope"], 0),
+        store.resolve_for_test("", &["scope"], 0),
     ] {
         assert!(candidate.is_none(), "a refusal must not resolve");
     }
@@ -215,7 +229,7 @@ fn a_jpeg_read_state_image_mints_a_jpeg_handle() {
     let store = ImageHandles::default();
     let reply = json!({"outcome": "completed", "image": {"image_id": "image-1", "mime": "image/jpeg", "data_b64": "AAECAw=="}});
     let handle = store.mint(&reply, &capture("scope", 0)).unwrap();
-    let answer = store.resolve(&handle, &["scope"], 0).unwrap();
+    let answer = store.resolve_for_test(&handle, &["scope"], 0).unwrap();
     let (head, image) = split_resolve(&answer.body);
     assert_eq!(head["content_type"], "image/jpeg");
     assert_eq!(image, [0u8, 1, 2, 3]);
@@ -253,11 +267,11 @@ fn a_capture_reply_carries_a_handle_its_bytes_resolve_by() {
         .with_owner_authorized(true),
     ));
     let (mut reply, bytes) = png(5, 32);
-    mint_reply(&planes, &facts, &mut reply, || true);
+    mint_reply(&planes, &facts, &mut reply);
     let handle = reply["image_handle"].as_str().unwrap().to_owned();
     let answer = planes
         .image_handles
-        .resolve(&handle, &["head-scope"], wall_clock_ms());
+        .resolve_for_test(&handle, &["head-scope"], wall_clock_ms());
     let answer = answer.unwrap();
     let (_, image) = split_resolve(&answer.body);
     assert_eq!(image, bytes.as_slice());
@@ -283,10 +297,9 @@ fn a_capture_on_an_unstamped_route_mints_no_handle() {
             module_id: "cerebellum".to_owned(),
         },
     );
-    assert!(crate::private_content::capture_scope(&facts).is_none());
     let mut reply = json!({"image": {"mime": "image/png", "data_b64": "AAECAw=="}});
     let before = reply.clone();
-    mint_reply(&planes, &facts, &mut reply, || true);
+    mint_reply(&planes, &facts, &mut reply);
     assert_eq!(reply, before);
     assert_eq!(planes.image_handles.held(), 0);
 }
@@ -306,9 +319,8 @@ fn ending_a_conversation_drops_its_handles() {
         .mint(
             &reply,
             &Capture {
-                scope_ref: "scope".to_owned(),
                 conversation_key: "another-conversation".to_owned(),
-                now_ms: wall_clock_ms(),
+                ..capture("scope", wall_clock_ms())
             },
         )
         .unwrap();
@@ -317,20 +329,19 @@ fn ending_a_conversation_drops_its_handles() {
         .mint(
             &reply,
             &Capture {
-                scope_ref: "scope".to_owned(),
                 conversation_key: "conversation".to_owned(),
-                now_ms: wall_clock_ms(),
+                ..capture("scope", wall_clock_ms())
             },
         )
         .unwrap();
     planes.image_handles.end_conversation("conversation");
     assert!(planes
         .image_handles
-        .resolve(&dropped, &["scope"], wall_clock_ms())
+        .resolve_for_test(&dropped, &["scope"], wall_clock_ms())
         .is_none());
     assert!(planes
         .image_handles
-        .resolve(&kept, &["scope"], wall_clock_ms())
+        .resolve_for_test(&kept, &["scope"], wall_clock_ms())
         .is_some());
     assert_eq!(planes.image_handles.held(), 1);
 }
@@ -380,118 +391,31 @@ fn linked_capture() -> (
     (planes, run, head_stamp)
 }
 
-fn advance_head_and_purge(planes: &Planes, mut head: subc_protocol::scope::ScopeStamp) {
-    head.scope_epoch += 1;
-    let crate::scope_watch::BindEpoch::Advanced {
-        ended_conversations,
-    } = planes.scopes.note_bind(&head, None)
-    else {
-        panic!("the head's epoch must advance");
-    };
-    for key in ended_conversations {
-        planes.image_handles.end_conversation(&key);
-    }
-}
-
-#[test]
-fn late_screenshot_does_not_publish_a_handle_minted_before_the_purge() {
+#[tokio::test]
+async fn capture_minted_after_ended_head_cannot_resolve_without_purge() {
     let (planes, run, head) = linked_capture();
+    planes
+        .scopes
+        .record_capture_end(&ScopeKey::from_stamp(&head));
     let (mut reply, _) = png(5, 32);
-    mint_reply_with(
-        &planes,
-        &run,
-        &mut reply,
-        || true,
-        |store, reply, capture| {
-            let handle = store.mint(reply, capture);
-            assert_eq!(store.held(), 1);
-            advance_head_and_purge(&planes, head);
-            assert_eq!(store.held(), 0);
-            handle
-        },
-    );
+    mint_reply(&planes, &run, &mut reply);
+    let handle = reply["image_handle"].as_str().unwrap();
+    let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    assert!(planes
+        .image_handles
+        .resolve_live(handle, &["image-run"], &planes.scopes, None)
+        .await
+        .is_none());
     assert!(
-        reply.get("image_handle").is_none(),
-        "a reply must not publish the purged handle"
-    );
-}
-
-#[test]
-fn late_screenshot_discards_a_handle_minted_after_the_purge() {
-    let (planes, run, head) = linked_capture();
-    let (mut reply, _) = png(5, 32);
-    mint_reply_with(
-        &planes,
-        &run,
-        &mut reply,
-        || true,
-        |store, reply, capture| {
-            advance_head_and_purge(&planes, head);
-            let handle = store.mint(reply, capture);
-            assert_eq!(store.held(), 1);
-            handle
-        },
+        outgoing.try_recv().is_err(),
+        "a known dead head must not trigger a describe"
     );
     assert_eq!(
         planes.image_handles.held(),
-        0,
-        "an insert racing after the purge left bytes in the store"
+        1,
+        "refusal must not rely on freeing memory"
     );
-    assert!(reply.get("image_handle").is_none());
-}
-
-#[tokio::test]
-async fn screenshot_completion_after_definitive_head_end_mints_no_handle() {
-    use subc_protocol::{Frame, FrameType};
-
-    let (planes, run, head) = linked_capture();
-    let key = crate::scope_watch::ScopeKey::from_stamp(&head);
-    assert!(planes
-        .scopes
-        .note_closed(&key, &run.identity.conversation_key));
-    let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
-    let watcher = tokio::spawn(crate::watch_scope(planes.clone(), writer.clone(), key));
-    let (deliver_image, image) = tokio::sync::oneshot::channel();
-    let complete = {
-        let planes = planes.clone();
-        tokio::spawn(async move {
-            let mut reply = image.await.unwrap();
-            mint_reply(&planes, &run, &mut reply, || true);
-            reply
-        })
-    };
-    let question = tokio::time::timeout(crate::test_support::HANG_GUARD, outgoing.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let answer = Frame::build(
-        FrameType::Response,
-        crate::control_flags(),
-        0,
-        0,
-        question.header.corr,
-        serde_json::to_vec(&json!({
-            "op":"scope.describe", "status":"ended", "scope_epoch":1,
-            "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    crate::handle_frame_for_test(answer, &writer, &planes)
-        .await
-        .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, watcher)
-        .await
-        .unwrap()
-        .unwrap();
-    let (reply, _) = png(5, 32);
-    deliver_image.send(reply).unwrap();
-    let reply = complete.await.unwrap();
-    assert!(
-        reply.get("image_handle").is_none(),
-        "an image awaited before head end was published afterward"
-    );
-    assert_eq!(planes.image_handles.held(), 0);
 }
 
 /// The published limit: 4 MiB minus a 64 KiB allowance, which is the model-call broker's
@@ -513,7 +437,7 @@ fn the_largest_resolvable_image_fits_one_reply_frame() {
     let handle = store
         .mint(&reply, &capture("scope", 100))
         .expect("the largest allowed image mints");
-    let answer = store.resolve(&handle, &["scope"], 100).unwrap();
+    let answer = store.resolve_for_test(&handle, &["scope"], 100).unwrap();
     assert!(
         answer.body.len() <= MAX_RESOLVE_BODY_BYTES,
         "a resolve body of {} bytes leaves no room for the frame header",

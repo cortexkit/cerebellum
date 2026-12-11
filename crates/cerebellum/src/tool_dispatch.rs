@@ -1695,7 +1695,7 @@ pub(super) async fn handle_tool_request_inner(
             arguments,
         )
         .await;
-        mint_route_image(planes, &accepted_facts, (channel, epoch), &mut result);
+        image_handles::mint_reply(planes, &accepted_facts, &mut result);
         if should_say_no_handle(&result) {
             tool_result::image_handle_note(NO_HANDLE_NOTE.to_owned());
         }
@@ -1726,7 +1726,7 @@ pub(super) async fn handle_tool_request_inner(
             mut value,
             plane: Some(plane),
         } => {
-            mint_route_image(planes, &accepted_facts, (channel, epoch), &mut value);
+            image_handles::mint_reply(planes, &accepted_facts, &mut value);
             if matches!(plane, private_content::ReplyPlane::OwnBrowser)
                 && should_say_no_handle(&value)
             {
@@ -1762,17 +1762,6 @@ pub(super) async fn handle_tool_request_inner(
             unreachable!("direct dispatch has no invocation guard")
         }
     }
-}
-
-fn mint_route_image(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    (channel, epoch): (u16, u32),
-    reply: &mut Value,
-) {
-    image_handles::mint_reply(planes, facts, reply, || {
-        planes.routes.get(channel, epoch).is_some() && codemode::live_head(planes, facts).is_ok()
-    });
 }
 
 tokio::task_local! {

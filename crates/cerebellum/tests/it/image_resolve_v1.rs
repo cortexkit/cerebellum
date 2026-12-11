@@ -220,6 +220,7 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
         JournalPersistence::Isolated,
     );
     let (writer, mut output) = tokio::sync::mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
     // A status call binds the fixture's tool route.
     handle_tool_request_for_test_with_planes(
         Frame::build(
@@ -301,6 +302,36 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
     handle_frame_for_test(request.clone(), &writer, &planes)
         .await
         .unwrap();
+    let describe = output.recv().await.unwrap();
+    assert_eq!(
+        (describe.header.ty, describe.header.channel),
+        (FrameType::Request, 0)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&describe.body).unwrap(),
+        json!({
+            "op":"scope.describe", "owner":{"kind":"reserved","module_id":"prefrontal"}, "ref":CAPTURE_SCOPE
+        })
+    );
+    handle_frame_for_test(
+        Frame::build(
+            FrameType::Response,
+            cerebellum::control_flags(),
+            0,
+            0,
+            describe.header.corr,
+            serde_json::to_vec(&json!({
+                "op":"scope.describe", "status":"live", "scope_epoch":1,
+                "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+        &writer,
+        &planes,
+    )
+    .await
+    .unwrap();
     let reply = output.recv().await.unwrap();
     assert!(
         reply.header.flags.is_binary(),
@@ -473,7 +504,7 @@ async fn closing_the_conversations_last_route_drops_its_handles() {
     );
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &[CAPTURE_SCOPE],
             cerebellum::wall_clock_ms_for_test()
@@ -754,7 +785,7 @@ async fn a_runs_handle_resolves_through_its_head() {
     // The handle itself resolves only when the run's scope is in the union.
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["head-scope", "run-scope"],
             cerebellum::wall_clock_ms_for_test()
@@ -762,7 +793,7 @@ async fn a_runs_handle_resolves_through_its_head() {
         .is_some());
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["head-scope"],
             cerebellum::wall_clock_ms_for_test()

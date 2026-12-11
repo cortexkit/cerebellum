@@ -368,7 +368,7 @@ struct Watched {
 struct EpochSeen {
     epoch: u64,
     conversations: BTreeSet<String>,
-    /// Blocks a late screenshot from filing bytes after definitive retirement.
+    /// The latest epoch definitively ended, used when resolving a capture.
     capture_ended_through: Option<u64>,
     #[cfg(takeover_timed_approval_reviewed)]
     timed_ended_through: Option<u64>,
@@ -521,9 +521,7 @@ impl ScopeRevocation {
         } else {
             BindEpoch::Current
         };
-        if let Some(conversation_key) =
-            conversation_key.filter(|_| seen.capture_ended_through < Some(stamp.scope_epoch))
-        {
+        if let Some(conversation_key) = conversation_key {
             seen.conversations.insert(conversation_key.to_string());
         }
         verdict
@@ -612,28 +610,74 @@ impl ScopeRevocation {
             .unwrap_or_default()
     }
 
-    /// Mark a definitive end before any asynchronous cleanup. Take the keys
-    /// recorded at bind, even those no current watcher or head route carries.
-    pub(crate) fn end_capture_epoch(&self, key: &ScopeKey) -> BTreeSet<String> {
+    /// Record a definitive end without clearing conversation keys. A new bind
+    /// may still need them to revoke older browser sessions and grants.
+    pub(crate) fn record_capture_end(&self, key: &ScopeKey) {
         let (owner, scope_ref, epoch) = key.projection();
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
         let seen = epochs.entry((owner, scope_ref.to_owned())).or_default();
         seen.capture_ended_through = seen.capture_ended_through.max(Some(epoch));
-        if seen.epoch == epoch {
-            std::mem::take(&mut seen.conversations)
-        } else {
-            BTreeSet::new()
+    }
+
+    /// After ordinary browser and grant revocation, release this epoch's keys.
+    pub(crate) fn forget_ended(&self, key: &ScopeKey) {
+        let (owner, scope_ref, epoch) = key.projection();
+        if let Some(seen) = self
+            .epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&(owner, scope_ref.to_owned()))
+            .filter(|seen| seen.epoch == epoch)
+        {
+            seen.conversations.clear();
         }
     }
 
-    pub(crate) fn capture_epoch_ended(&self, stamp: &ScopeStamp) -> bool {
-        let key = ScopeKey::from_stamp(stamp);
-        let (owner, scope_ref, epoch) = key.projection();
-        self.epochs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(owner, scope_ref.to_owned()))
-            .is_some_and(|seen| seen.epoch > epoch || seen.capture_ended_through >= Some(epoch))
+    /// Linearize the final capture read against a local end or rollover. A
+    /// missing negative observation here is not a positive liveness answer.
+    pub(crate) fn with_current_capture_epochs<'a, T>(
+        &self,
+        keys: impl IntoIterator<Item = &'a ScopeKey>,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+        if keys.into_iter().any(|key| {
+            let (owner, scope_ref, epoch) = key.projection();
+            epochs
+                .get(&(owner, scope_ref.to_owned()))
+                .is_some_and(|seen| seen.epoch > epoch || seen.capture_ended_through >= Some(epoch))
+        }) {
+            return None;
+        }
+        Some(read())
+    }
+
+    /// Require a fresh positive answer. A route may be left behind when a scope
+    /// closes, so neither the route table nor a previous Live answer suffices.
+    pub(crate) async fn describe_live_capture(
+        &self,
+        key: &ScopeKey,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
+        if self.with_current_capture_epochs([key], || ()).is_none() {
+            return false;
+        }
+        let budget = deadline.map_or(self.describe_timeout, |end| {
+            self.describe_timeout
+                .min(end.saturating_duration_since(tokio::time::Instant::now()))
+        });
+        if budget.is_zero() {
+            return false;
+        }
+        let request = scope_describe_request(key);
+        let answer =
+            DescribeAnswer::from_control(self.control.request_connected(&request, budget).await);
+        if classify(answer.as_ref(), key.scope_epoch) == ScopeVerdict::Ended {
+            self.record_capture_end(key);
+        }
+        answer.is_some_and(|answer| {
+            answer.status == ScopeStatus::Live && answer.scope_epoch == Some(key.scope_epoch)
+        })
     }
 
     /// All admitted conversation keys recorded for this exact epoch.
@@ -659,15 +703,19 @@ impl ScopeRevocation {
         writer: &mpsc::Sender<Frame>,
         key: &ScopeKey,
     ) -> Option<DescribeAnswer> {
-        let request = ModuleControlRequestFromModule::ScopeDescribe {
-            owner: cerebellum_core::principal::read_legacy_scope_owner(&key.owner),
-            scope_ref: key.scope_ref.clone(),
-        };
+        let request = scope_describe_request(key);
         DescribeAnswer::from_control(
             self.control
                 .request(writer, &request, self.describe_timeout)
                 .await,
         )
+    }
+}
+
+fn scope_describe_request(key: &ScopeKey) -> ModuleControlRequestFromModule {
+    ModuleControlRequestFromModule::ScopeDescribe {
+        owner: cerebellum_core::principal::read_legacy_scope_owner(&key.owner),
+        scope_ref: key.scope_ref.clone(),
     }
 }
 
@@ -756,19 +804,23 @@ mod tests {
             scope_epoch: 1,
             ..ScopeKey::from_stamp(&stamp)
         };
-        scopes.end_capture_epoch(&older);
+        scopes.record_capture_end(&older);
         let current = ScopeKey::from_stamp(&stamp);
         assert_eq!(
             scopes.epoch_conversations(&current).len(),
             2,
             "an older epoch's end leaves the current epoch's conversations"
         );
+        scopes.record_capture_end(&current);
         assert_eq!(
-            scopes.end_capture_epoch(&current),
+            scopes.epoch_conversations(&current),
             BTreeSet::from(["first".into(), "second".into()])
         );
+        assert!(scopes
+            .with_current_capture_epochs([&current], || ())
+            .is_none());
+        scopes.forget_ended(&current);
         assert!(scopes.epoch_conversations(&current).is_empty());
-        assert!(scopes.capture_epoch_ended(&stamp));
         let mut late = stamp.clone();
         late.scope_epoch = 1;
         assert_eq!(
@@ -781,6 +833,30 @@ mod tests {
             BindEpoch::Advanced {
                 ended_conversations: BTreeSet::new()
             }
+        );
+    }
+
+    #[test]
+    fn image_end_does_not_consume_keys_needed_by_concurrent_rollover() {
+        let scopes = ScopeRevocation::default();
+        let mut stamp = crate::computer_grants::tests::stamp("ended-scope");
+        assert_eq!(
+            scopes.note_bind(&stamp, Some("old-chat")),
+            BindEpoch::Current
+        );
+        let ended = ScopeKey::from_stamp(&stamp);
+        scopes.record_capture_end(&ended);
+        stamp.scope_epoch += 1;
+        assert_eq!(
+            scopes.note_bind(&stamp, Some("new-chat")),
+            BindEpoch::Advanced {
+                ended_conversations: BTreeSet::from(["old-chat".into()]),
+            }
+        );
+        scopes.forget_ended(&ended);
+        assert_eq!(
+            scopes.epoch_conversations(&ScopeKey::from_stamp(&stamp)),
+            BTreeSet::from(["new-chat".into()])
         );
     }
 
