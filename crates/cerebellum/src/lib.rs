@@ -1463,7 +1463,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
         if ended {
-            planes.scopes.record_capture_end(&key);
+            planes.scopes.record_watched_end(&key);
         }
         let mut capture_keys = planes.scopes.epoch_conversations(&key);
         capture_keys.extend(planes.scopes.conversations(&key));
@@ -1516,6 +1516,10 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             // A route under the scope whose close has not reached this module
             // yet belongs to the ended session too.
             conversations.extend(planes.routes.conversations_under_scope(&key));
+            // So does a conversation known only to this epoch's history, such
+            // as a runner whose earlier watcher stopped while the scope lived:
+            // forget_ended below clears it, so it must be revoked now.
+            conversations.extend(planes.scopes.epoch_conversations(&key));
             let _ = planes.consent.forget_session(&session);
             revoke_scope(&planes, &conversations).await;
             planes.scopes.forget_ended(&key);
@@ -1617,6 +1621,11 @@ async fn watch_run_scope_holds(
     let closed_again = planes.scopes.closed_again(&key);
     while planes.calls.has_pending_scope(&held_scope_identity(&key)) {
         let answer = planes.scopes.describe(&writer, &key).await;
+        if scope_watch::classify(answer.as_ref(), key.scope_epoch)
+            == scope_watch::ScopeVerdict::Ended
+        {
+            planes.scopes.record_watched_end(&key);
+        }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
             break;
@@ -1700,6 +1709,8 @@ async fn scope_epoch_admits_bind(
     // Runs borrow the resolved head route's conversation. A run being replaced
     // must not revoke the head conversation's grants or browser.
     if stamp.attributes.run_id.is_some() {
+        // A higher run epoch retires the run's older screenshots at once.
+        planes.scopes.note_capture_epoch(&stamp);
         if planes.routes.run_head(&stamp).ok().is_some_and(|head| {
             head.scope
                 .as_ref()

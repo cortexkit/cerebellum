@@ -204,9 +204,9 @@ async fn unadmitted_scoped_alias_cannot_register_a_chat_for_epoch_teardown() {
     );
 }
 
-async fn bind_run(planes: &Planes) {
+fn run_stamp(epoch: u64) -> ScopeStamp {
     let owner = reserved("prefrontal");
-    let run = ScopeStamp::new(owner.clone(), RUN_SCOPE, 1, ScopeKind::Ephemeral)
+    ScopeStamp::new(owner.clone(), RUN_SCOPE, epoch, ScopeKind::Ephemeral)
         .with_owner_authorized(true)
         .with_attributes(
             ScopeAttributes::new()
@@ -214,13 +214,27 @@ async fn bind_run(planes: &Planes) {
                 .with_run_id(Some(RUN_SCOPE.into())),
         )
         .with_parent(Some(ScopeParent::new(owner, "s-1", 4)))
-        .with_parent_state(Some(ParentState::Linked));
+        .with_parent_state(Some(ParentState::Linked))
+}
+
+/// A `live` describe answer carrying the daemon's stamp for exactly `stamp`.
+fn live_as(stamp: &ScopeStamp) -> Value {
+    let mut answer = describe_answer("live", Some(stamp.scope_epoch), true, true);
+    answer["scope"] = json!(stamp);
+    answer
+}
+
+async fn bind_run(planes: &Planes) {
+    bind_run_at(planes, RUN, 1).await;
+}
+
+async fn bind_run_at(planes: &Planes, channel: u16, epoch: u64) {
     bind(
         planes,
-        RUN,
+        channel,
         "basal",
         "raw-run-session",
-        Some(run),
+        Some(run_stamp(epoch)),
         CallMode::Codemode,
         tools(),
     )
@@ -228,7 +242,7 @@ async fn bind_run(planes: &Planes) {
     assert_eq!(
         planes
             .routes
-            .accepted_bind_for_test(RUN, 3)
+            .accepted_bind_for_test(channel, 3)
             .unwrap()
             .identity
             .conversation_key,
@@ -372,18 +386,16 @@ async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
             &writer,
             &run,
             FrameType::Response,
-            describe_answer("live", Some(1), true, true),
+            live_as(&run_stamp(1)),
         )
         .await;
         let head = describe_scope(&mut output, "s-1").await;
-        answer_describe(
-            &planes,
-            &writer,
-            &head,
-            FrameType::Response,
-            describe_answer(status, Some(4), true, true),
-        )
-        .await;
+        let head_answer = if binary {
+            live_as(&chat_stamp())
+        } else {
+            describe_answer(status, Some(4), true, true)
+        };
+        answer_describe(&planes, &writer, &head, FrameType::Response, head_answer).await;
         let reply = consent_frame(&mut output).await;
         assert_eq!(reply.header.flags.is_binary(), binary);
         if !binary {
@@ -472,7 +484,7 @@ async fn an_epoch_advance_during_describe_cannot_authorize_the_old_handle() {
         &writer,
         &query,
         FrameType::Response,
-        describe_answer("live", Some(4), true, true),
+        live_as(&chat_stamp()),
     )
     .await;
     let reply = consent_frame(&mut output).await;
@@ -492,14 +504,14 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
     cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
         .await
         .unwrap();
-    for (scope, epoch) in [(RUN_SCOPE, 1), ("s-1", 4)] {
-        let query = describe_scope(&mut output, scope).await;
+    for stamp in [run_stamp(1), chat_stamp()] {
+        let query = describe_scope(&mut output, &stamp.scope_ref).await;
         answer_describe(
             &planes,
             &writer,
             &query,
             FrameType::Response,
-            describe_answer("live", Some(epoch), true, true),
+            live_as(&stamp),
         )
         .await;
     }
@@ -613,6 +625,12 @@ async fn live_head_watch_continues_while_a_closed_runner_key_has_images() {
 async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     let planes = runner_browser().await;
     bind_mixed_head(&planes).await;
+    // The runner's chat holds a browser and an open grant question; neither
+    // may outlive the scope's end just because its own watcher stopped early.
+    let question = planes
+        .management
+        .browser_grant_question_for_test(CHAT, vec!["https://example.com".into()], vec![])
+        .await;
     let (writer, mut output) = mpsc::channel(8);
     cerebellum::handle_frame_for_test(goodbye(HEAD), &writer, &planes)
         .await
@@ -634,6 +652,16 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     })
     .await
     .expect("the relay is open and there are no images to keep the first watch alive");
+    assert!(
+        planes.sessions.has_open_session(CHAT),
+        "a live answer must leave the runner's browser open"
+    );
+    assert!(
+        planes
+            .management
+            .browser_grant_question_open(&question.ask_id)
+            .await
+    );
 
     // Supply a capture to the store under the still-bound run's conversation
     // after the first watcher has dropped its closed-key set.
@@ -652,12 +680,28 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     )
     .await;
     tokio::time::timeout(HANG_GUARD, async {
-        while planes.sessions.has_open_session(RELAY_CHAT) {
+        while planes.sessions.has_open_session(RELAY_CHAT) || planes.sessions.has_open_session(CHAT)
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the definitive watcher completed its relay teardown");
+    .expect("the definitive watcher closed the relay's and the earlier runner's browsers");
+    assert!(
+        !planes
+            .management
+            .browser_grant_question_open(&question.ask_id)
+            .await,
+        "the earlier runner's grant question survived its scope's end"
+    );
+    assert!(
+        !planes
+            .management
+            .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
+            .await,
+        "a late answer to the ended runner's question still granted"
+    );
+    assert_eq!(planes.management.browser_grant_count().await, 0);
     assert!(planes.routes.accepted_bind_for_test(RUN, 3).is_some());
     assert!(
         planes
@@ -702,4 +746,119 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     let flow = planes.routes.accepted_bind_for_test(FLOW, 3).unwrap();
     assert!(flow.admits_session_calls());
     assert_ne!(flow.identity.conversation_key, CHAT);
+}
+
+/// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed
+/// until their periodic sweep ends it. The stamp's own `expires_at_ms` decides.
+#[tokio::test]
+async fn a_live_answer_whose_stamp_has_expired_refuses_a_held_handle() {
+    let planes = runner_browser().await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    let past = cerebellum::wall_clock_ms_for_test() - 1;
+    for (expires_at_ms, binary) in [(None, true), (Some(past), false)] {
+        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+            .await
+            .unwrap();
+        let query = describe_scope(&mut output, "s-1").await;
+        let mut stamp = chat_stamp();
+        stamp.expires_at_ms = expires_at_ms;
+        answer_describe(
+            &planes,
+            &writer,
+            &query,
+            FrameType::Response,
+            live_as(&stamp),
+        )
+        .await;
+        let reply = consent_frame(&mut output).await;
+        assert_eq!(reply.header.flags.is_binary(), binary, "{expires_at_ms:?}");
+    }
+    assert_eq!(planes.image_handle_store().held(), 1);
+}
+
+/// A `live` answer must carry the daemon's stamp for exactly the captured
+/// scope: no stamp, or one naming another owner spelling, ref or epoch,
+/// confirms nothing.
+#[tokio::test]
+async fn a_live_answer_without_the_exact_stamp_refuses_a_held_handle() {
+    let planes = runner_browser().await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    let mut legacy_owner = chat_stamp();
+    legacy_owner.owner = reserved("prefrontal-core");
+    let mut other_ref = chat_stamp();
+    other_ref.scope_ref = "s-2".into();
+    let mut other_epoch = live_as(&chat_stamp());
+    other_epoch["scope"]["scope_epoch"] = json!(5);
+    for answer in [
+        describe_answer("live", Some(4), true, true),
+        live_as(&legacy_owner),
+        live_as(&other_ref),
+        other_epoch,
+    ] {
+        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+            .await
+            .unwrap();
+        let query = describe_scope(&mut output, "s-1").await;
+        answer_describe(
+            &planes,
+            &writer,
+            &query,
+            FrameType::Response,
+            answer.clone(),
+        )
+        .await;
+        let reply = consent_frame(&mut output).await;
+        assert!(!reply.header.flags.is_binary(), "{answer}");
+        assert_eq!(body(&reply)["outcome"], "image_unavailable", "{answer}");
+    }
+    assert_eq!(planes.image_handle_store().held(), 1);
+}
+
+/// A run bound again at a higher epoch ends the earlier run session here at
+/// once: a resolve of the earlier run's screenshot whose describe already read
+/// `live` must not return the bytes once the new run's bind is recorded.
+#[tokio::test]
+async fn a_run_bind_at_a_higher_epoch_refuses_an_in_flight_resolve_of_the_old_run() {
+    const NEXT_RUN: u16 = 18;
+    let planes = runner_browser().await;
+    bind_run(&planes).await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, RUN, RUN_SCOPE);
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+        .await
+        .unwrap();
+    let run = describe_scope(&mut output, RUN_SCOPE).await;
+    answer_describe(
+        &planes,
+        &writer,
+        &run,
+        FrameType::Response,
+        live_as(&run_stamp(1)),
+    )
+    .await;
+    let head = describe_scope(&mut output, "s-1").await;
+    bind_run_at(&planes, NEXT_RUN, 2).await;
+    answer_describe(
+        &planes,
+        &writer,
+        &head,
+        FrameType::Response,
+        live_as(&chat_stamp()),
+    )
+    .await;
+    let reply = consent_frame(&mut output).await;
+    assert!(
+        !reply.header.flags.is_binary(),
+        "the replaced run's screenshot resolved after the new run bound"
+    );
+    assert_eq!(body(&reply)["outcome"], "image_unavailable");
+    assert_eq!(planes.image_handle_store().held(), 1);
 }

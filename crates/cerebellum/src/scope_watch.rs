@@ -368,10 +368,58 @@ struct Watched {
 struct EpochSeen {
     epoch: u64,
     conversations: BTreeSet<String>,
-    /// The latest epoch definitively ended, used when resolving a capture.
-    capture_ended_through: Option<u64>,
     #[cfg(takeover_timed_approval_reviewed)]
     timed_ended_through: Option<u64>,
+}
+
+/// What this module has seen of one `(exact owner, ref)` for screenshot
+/// resolves: the highest epoch bound and the latest epoch known to have ended.
+#[derive(Debug, Default)]
+struct CaptureSeen {
+    epoch: u64,
+    ended_through: Option<u64>,
+}
+
+/// The key of the screenshot fence: the owner exactly as the stamp spelled it,
+/// and the ref. Unlike [`ScopeKey`]'s equality, the retired `prefrontal-core`
+/// spelling is not read as `prefrontal` here, because releasing bytes is a
+/// live authorization and must name the scope the daemon stamped.
+fn capture_fence_key(owner: &Principal, scope_ref: &str) -> (String, String) {
+    (
+        crate::journal::call_records::principal_label(Some(owner)),
+        scope_ref.to_owned(),
+    )
+}
+
+/// Whether a `scope.describe` answer confirms that exactly `key` is live now.
+///
+/// The answer must be `live` at the key's epoch and carry the daemon's stamp
+/// naming the same owner (same spelling), ref and epoch. A stamp whose
+/// `expires_at_ms` has passed is refused even though the daemon still reads it
+/// as live: daemons before 0.61.4 answer `live` for an expired scope until
+/// their periodic sweep retires it.
+pub(crate) fn confirms_live_capture(
+    answer: Option<ControlAnswer>,
+    key: &ScopeKey,
+    now_ms: u64,
+) -> bool {
+    let Some(ControlAnswer::Response(body)) = answer else {
+        return false;
+    };
+    let Ok(ModuleControlResponseToModule::ScopeDescribe {
+        status: ScopeStatus::Live,
+        scope_epoch: Some(epoch),
+        scope: Some(stamp),
+        ..
+    }) = serde_json::from_value(body)
+    else {
+        return false;
+    };
+    epoch == key.scope_epoch
+        && stamp.owner == key.owner
+        && stamp.scope_ref == key.scope_ref
+        && stamp.scope_epoch == key.scope_epoch
+        && stamp.expires_at_ms.is_none_or(|expires| expires > now_ms)
 }
 
 /// What a stamped bind says about its session's epoch.
@@ -401,6 +449,12 @@ pub struct ScopeRevocation {
     /// lets the bind itself notice, so a new session never serves under what a
     /// person allowed the old one.
     epochs: Mutex<HashMap<(String, String), EpochSeen>>,
+    /// The screenshot fence, keyed by [`capture_fence_key`]. It is separate
+    /// from `epochs` because the two read owners differently: browser and
+    /// grant lifecycle matches the retired `prefrontal-core` spelling to
+    /// `prefrontal` so an old record still finds its session, while releasing
+    /// screenshot bytes is a live authorization and uses the exact spelling.
+    captures: Mutex<HashMap<(String, String), CaptureSeen>>,
     /// How long an unresolved scope waits before it is asked about again.
     /// [`SCOPE_RECHECK_INTERVAL`] in production; tests shorten it.
     pub recheck_interval: Duration,
@@ -453,6 +507,7 @@ impl Default for ScopeRevocation {
             control: ControlRequests::default(),
             watched: Mutex::new(HashMap::new()),
             epochs: Mutex::new(HashMap::new()),
+            captures: Mutex::new(HashMap::new()),
             recheck_interval: SCOPE_RECHECK_INTERVAL,
             describe_timeout: SCOPE_DESCRIBE_TIMEOUT,
         }
@@ -483,6 +538,10 @@ impl ScopeRevocation {
     /// Binds without conversation authority still carry an epoch, not a key
     /// whose state can be revoked.
     pub fn note_bind(&self, stamp: &ScopeStamp, conversation_key: Option<&str>) -> BindEpoch {
+        // Both registers learn the epoch here: the screenshot fence under the
+        // exact owner spelling, the lifecycle register below under the legacy
+        // projection.
+        self.note_capture_epoch(stamp);
         let owner = ScopeKey::from_stamp(stamp).projection().0;
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
         let seen = epochs
@@ -610,13 +669,37 @@ impl ScopeRevocation {
             .unwrap_or_default()
     }
 
-    /// Record a definitive end without clearing conversation keys. A new bind
-    /// may still need them to revoke older browser sessions and grants.
+    /// Record in the screenshot fence that `stamp`'s epoch has been bound, so
+    /// a screenshot of any lower epoch of the same exact `(owner, ref)` no
+    /// longer resolves. Run binds call this alone: they borrow their head's
+    /// conversation, so the lifecycle register must not end anything for them.
+    pub(crate) fn note_capture_epoch(&self, stamp: &ScopeStamp) {
+        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = captures
+            .entry(capture_fence_key(&stamp.owner, &stamp.scope_ref))
+            .or_default();
+        seen.epoch = seen.epoch.max(stamp.scope_epoch);
+    }
+
+    /// Record a definitive end of exactly `key` (its owner as spelled) in the
+    /// screenshot fence, without clearing conversation keys: a new bind may
+    /// still need them to revoke older browser sessions and grants.
     pub(crate) fn record_capture_end(&self, key: &ScopeKey) {
-        let (owner, scope_ref, epoch) = key.projection();
-        let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
-        let seen = epochs.entry((owner, scope_ref.to_owned())).or_default();
-        seen.capture_ended_through = seen.capture_ended_through.max(Some(epoch));
+        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = captures
+            .entry(capture_fence_key(&key.owner, &key.scope_ref))
+            .or_default();
+        seen.ended_through = seen.ended_through.max(Some(key.scope_epoch));
+    }
+
+    /// Record a definitive end a watcher read. A watcher asks the daemon under
+    /// the current owner spelling (see [`scope_describe_request`]), so the end
+    /// is recorded for that owner, which is the scope the answer is about.
+    pub(crate) fn record_watched_end(&self, key: &ScopeKey) {
+        self.record_capture_end(&ScopeKey {
+            owner: cerebellum_core::principal::read_legacy_scope_owner(&key.owner),
+            ..key.clone()
+        });
     }
 
     /// After ordinary browser and grant revocation, release this epoch's keys.
@@ -640,12 +723,13 @@ impl ScopeRevocation {
         keys: impl IntoIterator<Item = &'a ScopeKey>,
         read: impl FnOnce() -> T,
     ) -> Option<T> {
-        let epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+        let captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
         if keys.into_iter().any(|key| {
-            let (owner, scope_ref, epoch) = key.projection();
-            epochs
-                .get(&(owner, scope_ref.to_owned()))
-                .is_some_and(|seen| seen.epoch > epoch || seen.capture_ended_through >= Some(epoch))
+            captures
+                .get(&capture_fence_key(&key.owner, &key.scope_ref))
+                .is_some_and(|seen| {
+                    seen.epoch > key.scope_epoch || seen.ended_through >= Some(key.scope_epoch)
+                })
         }) {
             return None;
         }
@@ -669,15 +753,17 @@ impl ScopeRevocation {
         if budget.is_zero() {
             return false;
         }
-        let request = scope_describe_request(key);
-        let answer =
-            DescribeAnswer::from_control(self.control.request_connected(&request, budget).await);
+        // Ask about the owner exactly as the capture's stamp spelled it.
+        let request = ModuleControlRequestFromModule::ScopeDescribe {
+            owner: key.owner.clone(),
+            scope_ref: key.scope_ref.clone(),
+        };
+        let reply = self.control.request_connected(&request, budget).await;
+        let answer = DescribeAnswer::from_control(reply.clone());
         if classify(answer.as_ref(), key.scope_epoch) == ScopeVerdict::Ended {
             self.record_capture_end(key);
         }
-        answer.is_some_and(|answer| {
-            answer.status == ScopeStatus::Live && answer.scope_epoch == Some(key.scope_epoch)
-        })
+        confirms_live_capture(reply, key, crate::wall_clock_ms())
     }
 
     /// All admitted conversation keys recorded for this exact epoch.
@@ -877,6 +963,166 @@ mod tests {
         assert_eq!(
             scopes.finish(&key),
             BTreeSet::from(["another-conversation".into()])
+        );
+    }
+
+    fn reserved(module_id: &str) -> Principal {
+        Principal::Reserved {
+            module_id: module_id.into(),
+        }
+    }
+
+    fn capture_key(owner: &str, scope_ref: &str, scope_epoch: u64) -> ScopeKey {
+        ScopeKey {
+            owner: reserved(owner),
+            scope_ref: scope_ref.into(),
+            scope_epoch,
+        }
+    }
+
+    fn live_with(scope_epoch: u64, scope: Option<ScopeStamp>) -> Option<ControlAnswer> {
+        Some(ControlAnswer::Response(serde_json::json!({
+            "op":"scope.describe", "status":"live", "scope_epoch":scope_epoch,
+            "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+            "scope":scope,
+        })))
+    }
+
+    #[test]
+    fn a_capture_is_confirmed_only_by_its_exact_unexpired_live_stamp() {
+        use subc_protocol::scope::ScopeKind;
+        let stamp = |owner: &str, scope_ref: &str, epoch: u64, expires: Option<u64>| {
+            let mut stamp = ScopeStamp::new(reserved(owner), scope_ref, epoch, ScopeKind::Head);
+            stamp.expires_at_ms = expires;
+            stamp
+        };
+        let now = 1_000;
+        let key = capture_key("prefrontal", "head", 7);
+        let ended = Some(ControlAnswer::Response(serde_json::json!({
+            "op":"scope.describe", "status":"ended", "scope_epoch":7,
+            "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+        })));
+        let cases = [
+            (
+                live_with(7, Some(stamp("prefrontal", "head", 7, None))),
+                true,
+            ),
+            (
+                live_with(7, Some(stamp("prefrontal", "head", 7, Some(now + 1)))),
+                true,
+            ),
+            // Expired by the stamp's own deadline, though still read as live.
+            (
+                live_with(7, Some(stamp("prefrontal", "head", 7, Some(now)))),
+                false,
+            ),
+            (
+                live_with(7, Some(stamp("prefrontal", "head", 7, Some(now - 1)))),
+                false,
+            ),
+            (live_with(7, None), false),
+            (
+                live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
+                false,
+            ),
+            (
+                live_with(7, Some(stamp("prefrontal", "other", 7, None))),
+                false,
+            ),
+            (
+                live_with(7, Some(stamp("prefrontal", "head", 8, None))),
+                false,
+            ),
+            (
+                live_with(8, Some(stamp("prefrontal", "head", 7, None))),
+                false,
+            ),
+            (ended, false),
+            (
+                Some(ControlAnswer::Error(serde_json::json!({"code":"x"}))),
+                false,
+            ),
+            (None, false),
+        ];
+        for (answer, confirmed) in cases {
+            assert_eq!(
+                confirms_live_capture(answer.clone(), &key, now),
+                confirmed,
+                "{answer:?}"
+            );
+        }
+        // A capture stamped with the retired spelling is confirmed only by a
+        // stamp spelled the same way.
+        assert!(confirms_live_capture(
+            live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
+            &capture_key("prefrontal-core", "head", 7),
+            now
+        ));
+    }
+
+    #[test]
+    fn the_capture_fence_reads_owners_as_spelled() {
+        use subc_protocol::scope::ScopeKind;
+        let scopes = ScopeRevocation::default();
+        let current = capture_key("prefrontal", "head", 1);
+        let legacy = capture_key("prefrontal-core", "head", 1);
+        scopes.note_capture_epoch(&ScopeStamp::new(
+            reserved("prefrontal"),
+            "head",
+            2,
+            ScopeKind::Head,
+        ));
+        assert!(scopes
+            .with_current_capture_epochs([&current], || ())
+            .is_none());
+        assert!(scopes
+            .with_current_capture_epochs([&legacy], || ())
+            .is_some());
+        scopes.record_capture_end(&legacy);
+        assert!(scopes
+            .with_current_capture_epochs([&legacy], || ())
+            .is_none());
+        // A watcher asked under the current spelling, so its end is recorded
+        // for that owner only.
+        scopes.record_watched_end(&capture_key("prefrontal-core", "next", 3));
+        assert!(scopes
+            .with_current_capture_epochs([&capture_key("prefrontal", "next", 3)], || ())
+            .is_none());
+        assert!(scopes
+            .with_current_capture_epochs([&capture_key("prefrontal-core", "next", 3)], || ())
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_capture_is_described_under_its_owner_as_spelled() {
+        use subc_protocol::scope::ScopeKind;
+        let scopes = ScopeRevocation::default();
+        let (writer, mut sent) = mpsc::channel::<Frame>(4);
+        assert!(scopes.control.connect(&writer));
+        let key = capture_key("prefrontal-core", "head", 7);
+        let respond = async {
+            let frame = sent.recv().await.unwrap();
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body["owner"]["module_id"], "prefrontal-core");
+            let Some(ControlAnswer::Response(answer)) = live_with(
+                7,
+                Some(ScopeStamp::new(
+                    reserved("prefrontal"),
+                    "head",
+                    7,
+                    ScopeKind::Head,
+                )),
+            ) else {
+                unreachable!()
+            };
+            assert!(scopes
+                .control
+                .deliver(frame.header.corr, ControlAnswer::Response(answer)));
+        };
+        let (live, ()) = tokio::join!(scopes.describe_live_capture(&key, None), respond);
+        assert!(
+            !live,
+            "the current owner's live row confirmed a legacy capture"
         );
     }
 

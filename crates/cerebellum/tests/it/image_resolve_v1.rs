@@ -323,6 +323,7 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
             serde_json::to_vec(&json!({
                 "op":"scope.describe", "status":"live", "scope_epoch":1,
                 "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                "scope": head_stamp(),
             }))
             .unwrap(),
         )
@@ -624,6 +625,54 @@ async fn a_non_broca_caller_cannot_resolve_a_handle() {
         !body.to_string().contains(&handle),
         "the refusal names the handle it refused: {body}"
     );
+}
+
+/// A first-party caller other than `reserved:broca` can bind a management
+/// route, but `image.resolve` refuses it before looking at the handle, as
+/// `private_content.query` does.
+#[tokio::test]
+async fn a_first_party_management_caller_other_than_broca_cannot_resolve() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (fixture, mut fixture_output) = tokio::sync::mpsc::channel(4);
+    bind_tool_route(&planes, &fixture).await;
+    fixture_output.recv().await.unwrap();
+    let handle = held_reply(&planes, CAPTURE_SCOPE)["image_handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    assert!(planes.scopes.control.connect(&writer));
+    bind_management(
+        &planes,
+        &writer,
+        Principal::Direct,
+        "direct-conversation",
+        Some(head_stamp()),
+    )
+    .await;
+    let bound = output.recv().await.unwrap();
+    assert_eq!(bound.header.ty, FrameType::Response, "the direct bind");
+    assert!(planes.routes.accepted_bind_for_test(10, 1).is_some());
+    let (ty, body) = management(
+        &planes,
+        22,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": handle, "scope_ref": CAPTURE_SCOPE},
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
+    assert!(
+        output.try_recv().is_err(),
+        "a refused caller still made the module ask the daemon about the scope"
+    );
+    assert_eq!(planes.scopes.control.outstanding(), 0);
 }
 
 /// `reserved:broca` on its management route may call the two operations it
