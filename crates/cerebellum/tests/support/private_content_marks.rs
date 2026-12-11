@@ -185,6 +185,11 @@ person_metadata_test!(
     "open_grant",
     json!({"browser":"user","outcome":"ok","origin":"https://requested.example"})
 );
+person_metadata_test!(
+    person_action_report_kind_does_not_mark,
+    "click",
+    json!({"browser":"user","outcome":"ok","input_dispatched":true,"state_report":"diff"})
+);
 
 macro_rules! person_content_test {
     ($name:ident, $action:literal, $payload:expr) => {
@@ -218,6 +223,12 @@ person_content_test!(
     person_snapshot_marks,
     "snapshot",
     json!({"browser":"user","outcome":"ok","state_text":"private page"})
+);
+person_content_test!(
+    person_action_report_text_marks,
+    "click",
+    json!({"browser":"user","outcome":"ok","input_dispatched":true,
+        "state_report":"diff","state_text":"+ heading private page text"})
 );
 person_content_test!(
     person_screenshot_marks,

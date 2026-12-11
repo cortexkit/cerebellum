@@ -790,6 +790,8 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "tabs.[].claim",
     "tabs.[].interaction_epoch",
     "snapshot_id",
+    // Closed enum describing the report's shape, not its page text.
+    "state_report",
     "wait",
     "truncated",
     "refs_truncated",

@@ -445,7 +445,7 @@ fn is_wrapper(role: &str) -> bool {
     )
 }
 
-fn is_actionable(role: &str) -> bool {
+pub(crate) fn is_actionable(role: &str) -> bool {
     matches!(
         role,
         "link"
@@ -475,7 +475,7 @@ fn is_actionable(role: &str) -> bool {
 /// Text-entry fields include numeric inputs exposed as a `spinbutton`.
 /// Their values print only for a field known not to hold a credential or
 /// payment detail.
-fn is_text_field(role: &str) -> bool {
+pub(crate) fn is_text_field(role: &str) -> bool {
     matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
 }
 
@@ -501,6 +501,28 @@ fn is_table_part(role: &str) -> bool {
 /// text entered into a field.
 fn is_value_control(role: &str) -> bool {
     matches!(role, "slider" | "progressbar" | "meter" | "scrollbar")
+}
+
+/// Share the value disclosure rules across outlines, action reports and the
+/// flat accessibility view. A numeric role cannot override a sensitive DOM
+/// verdict, and an editable numeric field needs a non-sensitive verdict.
+pub(crate) fn printable_value(
+    role: &str,
+    value: Option<&str>,
+    facts: Option<&NodeFacts>,
+) -> Option<String> {
+    let credential = facts.and_then(|facts| facts.credential);
+    if role == "link" {
+        facts
+            .and_then(|facts| facts.url.as_deref())
+            .and_then(short_url)
+    } else if (is_text_field(role) && credential == Some(false))
+        || (is_value_control(role) && credential != Some(true))
+    {
+        value.map(one_line)
+    } else {
+        None
+    }
 }
 
 pub(super) const CONTENT: u8 = 0;
@@ -964,25 +986,11 @@ impl<'a> Tree<'a> {
     }
 
     fn shown_value(&self, node: usize) -> Option<String> {
-        let role = self.role(node);
-        let facts = self.facts(node);
-        let value = self.records[node].and_then(|record| record.value.as_deref());
-        if role == "link" {
-            facts
-                .and_then(|facts| facts.url.as_deref())
-                .and_then(short_url)
-        } else if is_text_field(role) {
-            // Reveal a field's value only when its DOM facts establish that it
-            // is neither a credential nor a payment field. Text filtering uses
-            // the same redaction so it cannot confirm a hidden value.
-            value
-                .filter(|_| facts.and_then(|facts| facts.credential) == Some(false))
-                .map(one_line)
-        } else if is_value_control(role) && facts.and_then(|facts| facts.credential) != Some(true) {
-            value.map(one_line)
-        } else {
-            None
-        }
+        printable_value(
+            self.role(node),
+            self.records[node].and_then(|record| record.value.as_deref()),
+            self.facts(node),
+        )
     }
 
     fn name_chars(&self, node: usize) -> usize {

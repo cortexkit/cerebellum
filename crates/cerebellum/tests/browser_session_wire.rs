@@ -258,6 +258,28 @@ fn first_ref(snapshot: &Value) -> String {
         .unwrap_or_else(|| panic!("no ref in state_text: {snapshot}"))
 }
 
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+fn assert_click_readback(before: &Value, clicked: &Value) {
+    assert_eq!(clicked["state_report"], "diff", "{clicked}");
+    let text = clicked["state_text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no readback: {clicked}"));
+    assert!(
+        text.lines()
+            .any(|line| line == "+ heading Click probe after"),
+        "{clicked}"
+    );
+    assert!(!text.contains("Click probe before"), "{clicked}");
+    let id = clicked["snapshot_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no readback snapshot id: {clicked}"));
+    assert!(
+        cerebellum::snapshot_store::valid_snapshot_id(id),
+        "{clicked}"
+    );
+    assert_ne!(clicked["snapshot_id"], before["snapshot_id"]);
+}
+
 fn snapshot_observation(
     clicked: bool,
     hazardous: bool,
@@ -1436,9 +1458,10 @@ async fn wire_snapshot_mints_the_ref_that_wire_click_dispatches() {
     .await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&before, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 
     let after = invoke(&planes, 32, "browser.snapshot", json!({"mode": "ax"})).await;
@@ -1500,9 +1523,10 @@ async fn wire_click_dispatches_a_ref_read_from_the_page_text() {
     .await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&snapshot, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 }
 
@@ -1633,7 +1657,11 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
         ["snapshot"],
-        "a refused click dispatched input"
+        "a refused click dispatched input or read back the page"
+    );
+    assert!(
+        refused.get("state_report").is_none() && refused.get("state_text").is_none(),
+        "{refused}"
     );
 
     // Both the source and the declared landing origin must be authorized.
@@ -1645,13 +1673,23 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         landing["detail"]["attempted_origin"],
         "http://127.0.0.1:8080"
     );
+    assert_eq!(
+        launcher.effects.lock().unwrap().as_slice(),
+        ["snapshot"],
+        "{landing}"
+    );
+    assert!(
+        landing.get("state_report").is_none() && landing.get("state_text").is_none(),
+        "{landing}"
+    );
     open_grant_and_allow(&planes, 65, landing["detail"]["grant_request"].clone()).await;
     let clicked = invoke_existing(&planes, 66, "browser.click", click).await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&snapshot, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 }
 
