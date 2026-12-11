@@ -2,7 +2,8 @@
 //!
 //! Cerebellum consumes identity from the daemon-accepted bind facts. It does not
 //! inspect tool request bodies for identity and it does not mint identity:
-//! - **conversation-key** is the wire session id from `BindIdentity::session`.
+//! - **conversation-key** is the authorized head scope and epoch for runner tool
+//!   routes, and the wire session id from `BindIdentity::session` otherwise.
 //! - **agentProjectId** and **sessionKind** are stamped admission facts.
 //! - **principal** is the daemon-stamped bind fact.
 //! - **effective capability scope** is the admitted capability scope.
@@ -115,7 +116,7 @@ impl ProfileResolution {
 /// disposition used by capability policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteIdentity {
-    /// The wire session-id (conversation-key), read verbatim from the bind.
+    /// The conversation key, read from the accepted route identity.
     pub conversation_key: String,
     /// The durable profile owner, read verbatim from accepted bind facts.
     /// Empty when no agent project was admitted.
@@ -417,9 +418,17 @@ impl AcceptedBindFacts {
             self.acts_as_agent = false;
             self.control_operations.clear();
         }
+        if let Some(stamp) = scope.as_ref().filter(|stamp| {
+            self.surface == RouteSurface::Tools
+                && runner_head_scope_admitted(stamp, &self.principal)
+        }) {
+            // The runner supplies BindIdentity::session. Using it here would
+            // let one chat select another chat's browser or permissions.
+            self.identity.conversation_key = runner_conversation_key(stamp);
+        }
         if let Some(stamp) = scope
             .as_ref()
-            .filter(|stamp| scope_admission_eligible(stamp, &self.principal))
+            .filter(|stamp| scope_admission_eligible(stamp, &self.principal, self.surface))
         {
             if let Some(agent) = stamp
                 .attributes
@@ -487,8 +496,9 @@ impl AcceptedBindFacts {
         principal: &Option<Principal>,
         scope: Option<&subc_protocol::scope::ScopeStamp>,
         facts: Option<&Value>,
+        surface: RouteSurface,
     ) -> Option<AdmissionFactsRefusal> {
-        let stamp = scope.filter(|stamp| scope_admission_eligible(stamp, principal))?;
+        let stamp = scope.filter(|stamp| scope_admission_eligible(stamp, principal, surface))?;
         let agent = stamp.attributes.agent_id.as_deref()?;
         if admitted_agent_project_id(facts).is_some_and(|fact| fact != agent) {
             return Some(AdmissionFactsRefusal::ScopeFactsConflict {
@@ -555,13 +565,23 @@ impl AcceptedBindFacts {
 
     /// Whether this route's opener may make calls in a conversation's name.
     ///
-    /// Requires an admitted flow/run carrier context or the daemon-stamped
-    /// session-caller principal. A conversation key or raw identity attribute
-    /// alone never admits a caller to act in that conversation.
+    /// Requires an admitted flow/run carrier context, an authorized runner head
+    /// stamp, or the orchestrator's principal. A caller-supplied conversation
+    /// key or raw identity attribute never admits a caller to act in it.
     pub fn admits_session_calls(&self) -> bool {
         self.codemode_head.is_some()
             || self.flow_id.is_some()
+            || self.is_runner_head_route()
             || crate::principal::admits_session_calls(&self.principal)
+    }
+
+    /// Whether this route was opened by the runner of an authorized head.
+    pub fn is_runner_head_route(&self) -> bool {
+        self.surface == RouteSurface::Tools
+            && self
+                .scope
+                .as_ref()
+                .is_some_and(|stamp| runner_head_scope_admitted(stamp, &self.principal))
     }
 
     /// Borrow only an already-admitted head, never identity supplied by Basal.
@@ -656,14 +676,44 @@ pub fn codemode_carrier_candidate(
 fn scope_admission_eligible(
     stamp: &subc_protocol::scope::ScopeStamp,
     principal: &Option<Principal>,
+    surface: RouteSurface,
 ) -> bool {
     flow_carrier_admitted(stamp, principal)
+        || (surface == RouteSurface::Tools && runner_head_scope_admitted(stamp, principal))
         || (stamp.owner_authorized
             && crate::principal::is_prefrontal(&stamp.owner)
             && principal
                 .as_ref()
                 .is_some_and(crate::principal::is_prefrontal)
             && stamp.attributes.flow_id.is_none())
+}
+
+/// The daemon has checked that the scope owner named this route's runner as a
+/// carrier. Only a local Prefrontal head with an agent can lend that identity;
+/// workers, runs and flows have separate authorities.
+pub fn runner_head_scope_admitted(
+    stamp: &subc_protocol::scope::ScopeStamp,
+    principal: &Option<Principal>,
+) -> bool {
+    stamp.owner_authorized
+        && crate::principal::is_prefrontal(&stamp.owner)
+        && stamp.kind == subc_protocol::scope::ScopeKind::Head
+        && stamp.attributes.flow_id.is_none()
+        && stamp.attributes.run_id.is_none()
+        && stamp
+            .attributes
+            .agent_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+        && principal
+            .as_ref()
+            .is_some_and(crate::principal::is_session_runner)
+}
+
+/// A runner's admitted head ref belongs to the agent. A new chat keeps that
+/// ref but advances the epoch, so conversation-local state needs both.
+pub fn runner_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> String {
+    format!("prefrontal-head:{}:{}", stamp.scope_ref, stamp.scope_epoch)
 }
 
 /// Check that `flow_id` is present, `owner_authorized` is true, the stamp owner
@@ -1893,5 +1943,122 @@ mod tests {
             module_id: "aft".to_string()
         }))
         .admits_session_calls());
+    }
+
+    fn runner_head_stamp() -> subc_protocol::scope::ScopeStamp {
+        let mut stamp = prefrontal_admission_stamp(Principal::Reserved {
+            module_id: "prefrontal".into(),
+        });
+        stamp.scope_ref = "runner-chat".into();
+        stamp
+    }
+
+    fn scoped_tool_facts(
+        module_id: &str,
+        stamp: subc_protocol::scope::ScopeStamp,
+    ) -> AcceptedBindFacts {
+        AcceptedBindFacts::from_bind(
+            &bind_identity("unattested-runner-session"),
+            Some(Principal::Reserved {
+                module_id: module_id.into(),
+            }),
+            None,
+            None,
+            &tool_route(),
+        )
+        .with_scope(Some(stamp))
+    }
+
+    fn assert_runner_head_admitted(module_id: &str) {
+        let accepted = scoped_tool_facts(module_id, runner_head_stamp());
+        assert!(accepted.admits_session_calls(), "{module_id}");
+        assert!(accepted.agent_project_id_attested);
+        assert!(accepted.session_kind_attested);
+        assert!(accepted.acts_as_agent);
+        assert_eq!(accepted.identity.agent_project_id, "pj-agent");
+        assert_eq!(
+            accepted.identity.conversation_key,
+            "prefrontal-head:runner-chat:1"
+        );
+        assert_eq!(accepted.identity.session_kind, SessionKind::Primary);
+        assert_eq!(
+            accepted.identity.profile_disposition,
+            ProfileDisposition::Durable
+        );
+        assert_eq!(
+            accepted.control_operations,
+            ["browser.launch", "browser.status", "browser.close"]
+        );
+        assert!(accepted.allows_control_operation("browser.status"));
+        assert!(!accepted.allows_control_operation("browser.capture_login"));
+    }
+
+    #[test]
+    fn runner_scope_admits_broca_head() {
+        assert_runner_head_admitted("broca");
+    }
+
+    #[test]
+    fn runner_scope_admits_thalamus_harness_head() {
+        assert_runner_head_admitted("thalamus-harness");
+        assert!(
+            !crate::principal::trust_for_principal(&Some(Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            }))
+            .is_first_party()
+        );
+    }
+
+    fn assert_runner_scope_refused(module_id: &str, stamp: subc_protocol::scope::ScopeStamp) {
+        let accepted = scoped_tool_facts(module_id, stamp);
+        assert!(!accepted.admits_session_calls(), "{accepted:?}");
+        assert!(!accepted.agent_project_id_attested);
+        assert!(!accepted.session_kind_attested);
+        assert!(!accepted.acts_as_agent);
+        assert!(!accepted.allows_control_operation("browser.status"));
+        // Check the admitted control case too: a blanket denial is not the rule.
+        assert_runner_head_admitted("broca");
+    }
+
+    #[test]
+    fn runner_scope_refuses_worker() {
+        let mut stamp = runner_head_stamp();
+        stamp.kind = subc_protocol::scope::ScopeKind::Worker;
+        assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn runner_scope_refuses_another_first_party_module() {
+        for module_id in ["aft", "striatum"] {
+            assert_runner_scope_refused(module_id, runner_head_stamp());
+        }
+    }
+
+    #[test]
+    fn runner_scope_refuses_unauthorized_owner() {
+        assert_runner_scope_refused("broca", runner_head_stamp().with_owner_authorized(false));
+    }
+
+    #[test]
+    fn runner_scope_refuses_non_prefrontal_owner() {
+        let mut stamp = runner_head_stamp();
+        stamp.owner = Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        };
+        assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn runner_scope_refuses_flow_stamp() {
+        let mut stamp = runner_head_stamp();
+        stamp.attributes.flow_id = Some("flow".into());
+        assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn runner_scope_refuses_run_stamp() {
+        let mut stamp = runner_head_stamp();
+        stamp.attributes.run_id = Some("run".into());
+        assert_runner_scope_refused("broca", stamp);
     }
 }

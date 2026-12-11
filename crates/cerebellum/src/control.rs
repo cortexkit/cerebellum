@@ -209,6 +209,42 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
+            let surface = RouteSurface::from_target(&target);
+            let runner_head = if surface == RouteSurface::Tools
+                && principal
+                    .as_ref()
+                    .is_some_and(cerebellum_core::principal::is_session_runner)
+            {
+                if scope
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker)
+                {
+                    return send_route_error(
+                        writer,
+                        frame.header.ver,
+                        0,
+                        0,
+                        frame.header.corr,
+                        SESSION_CALLER_NOT_ADMITTED,
+                        "a runner's worker scope is not served browser, computer or ability tools",
+                    )
+                    .await;
+                }
+                if !scope.as_ref().is_some_and(|stamp| {
+                    cerebellum_core::identity::runner_head_scope_admitted(stamp, &principal)
+                }) {
+                    return send_principal_denied(
+                        writer,
+                        frame.header.ver,
+                        frame.header.corr,
+                        &principal,
+                    )
+                    .await;
+                }
+                true
+            } else {
+                false
+            };
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
@@ -218,6 +254,7 @@ pub(super) async fn handle_control_request(
             // First-party binds are admitted without it, and they are the busiest
             // binders, so they must not drive catalog re-reads.
             let view_reader = !trust.is_first_party()
+                && !runner_head
                 && route_bindings
                     .display
                     .admits_view_reader(principal.as_ref(), &target)
@@ -231,6 +268,7 @@ pub(super) async fn handle_control_request(
             }
             if private_content::is_broca(&principal)
                 && !private_content::bind_admitted(&principal, &target)
+                && !runner_head
             {
                 return send_principal_denied(
                     writer,
@@ -247,6 +285,7 @@ pub(super) async fn handle_control_request(
                 cerebellum_core::identity::codemode_carrier_candidate(stamp, &principal, &mode)
             });
             if !trust.is_first_party()
+                && !runner_head
                 && !run_candidate
                 && !scope.as_ref().is_some_and(|stamp| {
                     cerebellum_core::identity::flow_carrier_admitted(stamp, &principal)
@@ -274,6 +313,7 @@ pub(super) async fn handle_control_request(
                         &principal,
                         scope.as_ref(),
                         admission_facts.as_ref(),
+                        surface,
                     )
                 })
             {

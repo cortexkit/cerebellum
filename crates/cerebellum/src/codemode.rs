@@ -302,14 +302,14 @@ pub(crate) fn live_head(
     if facts.codemode_head.is_none() {
         return Ok(None);
     }
-    let head = planes
-        .routes
-        .run_head(facts.scope.as_ref().expect("admitted run stamp"))?;
-    if head.identity.conversation_key != facts.identity.conversation_key
-        || head
-            .scope
-            .as_ref()
-            .is_some_and(|stamp| planes.scopes.is_superseded(stamp))
+    let head = planes.routes.run_head_in_conversation(
+        facts.scope.as_ref().expect("admitted run stamp"),
+        Some(&facts.identity.conversation_key),
+    )?;
+    if head
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| planes.scopes.is_superseded(stamp))
     {
         return Err(ParentRefusal::NoLiveHead);
     }
@@ -318,9 +318,10 @@ pub(crate) fn live_head(
 
 /// The route whose claims, snapshots, element refs and quarantine a request on
 /// (`channel`, `epoch`) uses in the person's own Chrome. Direct admitted head
-/// calls and that head's runs share a retained session alias. Other scopes keep
-/// their inbound route key; neither conversation identity nor relay origin
-/// confers access to a head's tabs.
+/// calls (relay or runner) and that head's runs share a retained alias. The
+/// person lends tabs to the agent, so this custody survives a chat epoch
+/// change, unlike the agent's own browser session. Other scopes keep their
+/// inbound route key; conversation identity alone confers no tab access.
 pub(crate) fn user_browser_route(
     planes: &crate::Planes,
     channel: u16,
@@ -368,10 +369,8 @@ fn admitted_head_scope(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
             && cerebellum_core::principal::is_prefrontal(&stamp.owner)
             && stamp.attributes.run_id.is_none()
             && stamp.attributes.flow_id.is_none()
-            && facts
-                .principal
-                .as_ref()
-                .is_some_and(cerebellum_core::principal::is_prefrontal)
+            && (cerebellum_core::principal::admits_session_calls(&facts.principal)
+                || facts.is_runner_head_route())
             && facts.agent_project_id_attested
             && facts.session_kind_attested
             && stamp.attributes.agent_id.as_deref()
@@ -418,12 +417,26 @@ impl RouteBindings {
             })
     }
     pub(crate) fn run_head(&self, run: &ScopeStamp) -> Result<AcceptedBindFacts, ParentRefusal> {
+        self.run_head_in_conversation(run, None)
+    }
+
+    fn run_head_in_conversation(
+        &self,
+        run: &ScopeStamp,
+        conversation_key: Option<&str>,
+    ) -> Result<AcceptedBindFacts, ParentRefusal> {
         let heads = self.head_routes(run)?;
-        let head = &heads.first().ok_or(ParentRefusal::NoLiveHead)?.facts;
+        // A relay and a runner can be open under the same head but use
+        // different conversation keys. A live run must not change its key.
+        let head = heads
+            .into_iter()
+            .map(|head| head.facts)
+            .find(|head| conversation_key.is_none_or(|key| key == head.identity.conversation_key))
+            .ok_or(ParentRefusal::NoLiveHead)?;
         if run.attributes.agent_id.as_deref() != Some(head.identity.agent_project_id.as_str()) {
             return Err(ParentRefusal::AgentMismatch);
         }
-        Ok(head.clone())
+        Ok(head)
     }
 
     /// Every bound route of the run's linked, admitted head, of any surface,
@@ -453,8 +466,8 @@ impl RouteBindings {
                 facts: facts.clone(),
             })
             .collect::<Vec<_>>();
-        // A head may have both management and tool routes. Choose consistently;
-        // they name the same head context, not whichever hash entry happens first.
+        // A head may have several routes. Choose consistently at run bind,
+        // not whichever hash entry happens first.
         heads.sort_by_key(|head| head.route);
         heads
     }
@@ -462,3 +475,77 @@ impl RouteBindings {
 
 #[cfg(test)]
 mod prefrontal_alias_tests;
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use subc_protocol::scope::ScopeAttributes;
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    #[test]
+    fn run_borrows_a_runner_head_and_survives_one_route_closing() {
+        let owner = Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        let agent = ScopeAttributes::new()
+            .with_agent_id(Some("agent".into()))
+            .with_delegates(true);
+        let stamp = ScopeStamp::new(owner.clone(), "chat", 7, ScopeKind::Head)
+            .with_owner_authorized(true)
+            .with_attributes(agent.clone());
+        let head = AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "chat"),
+            Some(Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            }),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
+        .with_scope(Some(stamp.clone()));
+        let routes = RouteBindings::default();
+        routes.insert(10, 1, head.clone());
+        routes.insert(9, 1, head.clone());
+        let mut run = ScopeStamp::new(owner.clone(), "run", 1, ScopeKind::Ephemeral)
+            .with_attributes(agent.with_run_id(Some("run".into())))
+            .with_parent(Some(ScopeParent::new(owner, "chat", 7)))
+            .with_parent_state(Some(ParentState::Linked));
+        assert_eq!(routes.run_head(&run), Ok(head.clone()));
+        let relay = AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "relay-chat"),
+            Some(stamp.owner.clone()),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
+        .with_scope(Some(stamp));
+        routes.insert(8, 1, relay.clone());
+        assert_eq!(routes.run_head(&run), Ok(relay));
+        let admitted_conversation = Some(head.identity.conversation_key.as_str());
+        assert_eq!(
+            routes.run_head_in_conversation(&run, admitted_conversation),
+            Ok(head.clone())
+        );
+        routes.remove(9, 1);
+        assert_eq!(
+            routes.run_head_in_conversation(&run, admitted_conversation),
+            Ok(head.clone())
+        );
+        routes.remove(8, 1);
+        run.attributes.agent_id = Some("other-agent".into());
+        assert_eq!(routes.run_head(&run), Err(ParentRefusal::AgentMismatch));
+        run.attributes.agent_id = Some("agent".into());
+        run.parent.as_mut().unwrap().scope_epoch += 1;
+        assert_eq!(routes.run_head(&run), Err(ParentRefusal::NoLiveHead));
+        run.parent.as_mut().unwrap().scope_epoch -= 1;
+        run.parent_state = None;
+        assert_eq!(routes.run_head(&run), Err(ParentRefusal::NotLinked));
+        run.parent_state = Some(ParentState::Linked);
+        routes.remove(10, 1);
+        assert_eq!(routes.run_head(&run), Err(ParentRefusal::NoLiveHead));
+    }
+}

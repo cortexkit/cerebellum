@@ -1678,11 +1678,25 @@ async fn scope_epoch_admits_bind(
 ) -> Result<bool, ModuleError> {
     let Ok(ModuleControlRequest::RouteBind {
         identity,
+        principal,
+        target,
         scope: Some(stamp),
         ..
     }) = serde_json::from_slice::<ModuleControlRequest>(&frame.body)
     else {
         return Ok(true);
+    };
+    let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
+        && principal
+            .as_ref()
+            .is_some_and(cerebellum_core::principal::is_session_runner)
+    {
+        if !cerebellum_core::identity::runner_head_scope_admitted(&stamp, &principal) {
+            return Ok(true); // Let route.bind refuse it without tracking an epoch.
+        }
+        cerebellum_core::identity::runner_conversation_key(&stamp)
+    } else {
+        identity.session
     };
     // Runs borrow the resolved head route's conversation. A run being replaced
     // must not revoke the head conversation's grants or browser.
@@ -1707,7 +1721,7 @@ async fn scope_epoch_admits_bind(
         }
         return Ok(true);
     }
-    match planes.scopes.note_bind(&stamp, &identity.session) {
+    match planes.scopes.note_bind(&stamp, &conversation_key) {
         scope_watch::BindEpoch::Current => Ok(true),
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
@@ -1735,6 +1749,7 @@ async fn scope_epoch_admits_bind(
                     .end_browser_conversation(conversation_key)
                     .await;
                 planes.management.end_conversation(conversation_key);
+                planes.image_handles.end_conversation(conversation_key);
                 forget_conversation_cards(planes, conversation_key);
                 if let Some(config) = planes.browser_config.as_ref() {
                     if let Some(finish) = planes.sessions.begin_teardown_route(
@@ -3871,7 +3886,7 @@ async fn handle_route_request(
         }
         return Box::pin(handle_keyed_tool_request_inner(frame, writer, planes)).await;
     }
-    if private_content::is_broca(&facts.principal) {
+    if private_content::is_broca(&facts.principal) && !facts.is_runner_head_route() {
         // The broker's privacy decision must not queue behind a browser action or
         // consent drain. Its management route has no other authority.
         let request: Option<Value> = serde_json::from_slice(&frame.body).ok();
@@ -4109,26 +4124,9 @@ pub async fn resume_browser_handoff_for_test(planes: &Planes, identity: &RouteId
     resume_browser_handoff(planes, identity).await
 }
 
-/// Refuse a call that would act in a conversation, made by a caller not
-/// admitted to act in one.
-///
-/// Cerebellum's standing permissions (site grants, app grants, the takeover
-/// grant) are keyed on the conversation a person gave them in. A route names
-/// its conversation at bind, and every first-party module may open a route
-/// under any conversation, so the key alone would let other first-party modules
-/// or a `direct` plugin reuse a permission the person gave someone else,
-/// without being asked. Only the supervising module carries sessions to
-/// cerebellum; everyone else is refused here.
-///
-/// Why at dispatch rather than at bind: a bind says who opened the route and
-/// under which conversation, not which call will follow, and the operator's
-/// own operations (see `is_operator_operation`) are legitimately served to
-/// `direct` desk tools on routes that name a conversation. Refusing the bind
-/// would refuse those too. So the bind is kept and every request is checked
-/// against the daemon-stamped principal, at the one point in each surface's
-/// handler where the request's name is known and nothing has yet read a grant,
-/// asked a person or reserved a journal entry. The check reads only the
-/// principal, so no fact a caller supplies can satisfy it.
+/// A bind's conversation string alone cannot authorize use of another chat's
+/// permissions. Session admission reads only daemon-stamped facts, while the
+/// operator's own operations may still run outside a conversation.
 async fn send_session_caller_not_admitted(
     writer: &mpsc::Sender<Frame>,
     ver: u8,

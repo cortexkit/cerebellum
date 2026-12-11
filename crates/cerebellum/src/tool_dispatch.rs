@@ -439,11 +439,14 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .scope
             .as_ref()
             .map(call_records::ScopeIdentity::from_stamp);
-        // Stored on a new record only; the record is still found by the
-        // route's principal and the call key alone.
+        let scope = if facts.is_runner_head_route() {
+            call_records::CallScope::Required(scope.expect("admitted runner has a head stamp"))
+        } else {
+            call_records::CallScope::Recorded(scope)
+        };
         let origin = origin.clone();
         begin_call_record(planes, (ver, channel, epoch, corr), move || {
-            calls.begin_attributed(
+            calls.begin_attributed_with_scope(
                 &principal,
                 &call_key,
                 &conversation_key,
@@ -563,6 +566,18 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 "a call with this call_key started and no reply was recorded (the module \
                  restarted or the route closed first); it may or may not have run, and it is \
                  not run again",
+            )
+            .await;
+        }
+        Begin::ScopeMismatch => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "unknown_call",
+                "no call record with this call_key belongs to this scope",
             )
             .await;
         }
