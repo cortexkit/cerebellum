@@ -1,12 +1,11 @@
 //! Real-browser proofs for the checks made on the Chrome install and on the
 //! agent profile before Chrome starts.
 
+use std::time::Duration;
+
 use super::*;
 
-fn preferences(profile: &Path) -> Value {
-    let path = profile.join(r"Default\Preferences");
-    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
-}
+mod preferences;
 
 #[tokio::test]
 #[ignore = "requires native Chrome copied into a test-owned protected machine root"]
@@ -51,18 +50,55 @@ async fn windows_browser_real_agent_profile_keeps_password_saving_off() {
         "primary",
     );
     let session = fixture.launch("durable").await;
-    let profile = profile_path(&fixture.intent(1, LifecycleState::Dispatched));
+    let path =
+        profile_path(&fixture.intent(1, LifecycleState::Dispatched)).join(r"Default\Preferences");
+    let chrome = fixture
+        .trace
+        .live_process
+        .lock()
+        .unwrap()
+        .upgrade()
+        .expect("the launched session owns the Chrome root process");
+
+    // CDP readiness does not mean Chrome has committed its batched pref write.
+    // Closing immediately can terminate the job before that write reaches disk.
+    let rewritten = preferences::wait_for_rewrite(&path, Duration::from_secs(20)).await;
+    if rewritten.is_none() {
+        let metadata = fs::metadata(&path);
+        let current = preferences::read(&path);
+        let credentials_enable_service = current
+            .as_ref()
+            .map(|prefs| prefs.get("credentials_enable_service"));
+        let password_manager_enabled = current
+            .as_ref()
+            .map(|prefs| prefs.pointer("/profile/password_manager_enabled"));
+        report_failure(
+            "waiting for Chrome to rewrite Preferences before close timed out",
+            format_args!(
+                "mtime={:?}, size={:?}, credentials_enable_service={credentials_enable_service:?}, \
+                 profile.password_manager_enabled={password_manager_enabled:?}, Chrome pid={}, \
+                 still running={:?}",
+                metadata.as_ref().map(|file| file.modified()),
+                metadata.as_ref().map(|file| file.len()),
+                chrome.pid(),
+                chrome.wait(0).map(|exit| exit.is_none()),
+            ),
+        );
+    }
+    drop(chrome);
     fixture.close(&session, 1).await;
-    let saved = preferences(&profile);
+    assert!(
+        rewritten.is_some(),
+        "Chrome did not rewrite Preferences before close"
+    );
+    let saved = preferences::read(&path).unwrap();
     assert_eq!(saved["credentials_enable_service"], false, "{saved}");
     assert_eq!(
         saved["profile"]["password_manager_enabled"], false,
         "{saved}"
     );
-    // Chrome rewrote the file at shutdown, so the values are what Chrome kept,
-    // not only what the launcher wrote before starting it.
     assert!(
-        saved.as_object().unwrap().len() > 2,
+        preferences::was_rewritten(&saved),
         "Chrome did not rewrite Preferences: {saved}"
     );
     assert!(
