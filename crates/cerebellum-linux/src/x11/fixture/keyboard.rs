@@ -405,6 +405,7 @@ struct Wm {
     windows: Mutex<Vec<u32>>,
     next_target_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     next_previous_front: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    focus_held_on_next_front: Mutex<Option<u32>>,
 }
 
 impl Desk {
@@ -459,6 +460,7 @@ impl Desk {
             windows: Mutex::new(vec![third, previous, target]),
             next_target_front: Mutex::new(None),
             next_previous_front: Mutex::new(None),
+            focus_held_on_next_front: Mutex::new(None),
         });
         wm.publish_stack();
         wm.focus(Some(target));
@@ -570,6 +572,23 @@ impl Desk {
             .unwrap()
             .replace(Box::new(action))
             .is_none());
+    }
+
+    /// The next time the window manager activates `id`, it raises and
+    /// publishes it but leaves X keyboard focus where it is.
+    pub fn hold_focus_on_next_front(&self, id: u32) {
+        assert!(self
+            .wm
+            .focus_held_on_next_front
+            .lock()
+            .unwrap()
+            .replace(id)
+            .is_none());
+    }
+
+    /// Publish no active window while keyboard focus stays where it is.
+    pub fn clear_active_property(&self) {
+        self.wm.set_active_property(None);
     }
 
     pub fn on_next_previous_front(&self, action: impl FnOnce() + Send + 'static) {
@@ -1030,7 +1049,21 @@ impl Wm {
         windows.push(id);
         drop(windows);
         self.publish_stack();
-        self.focus(Some(id));
+        let held = {
+            let mut held = self.focus_held_on_next_front.lock().unwrap();
+            if *held == Some(id) {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if held.is_some() {
+            // Like a window manager waiting on WM_TAKE_FOCUS: the window is
+            // raised and published active, but keyboard focus stays put.
+            self.set_active_property(Some(id));
+        } else {
+            self.focus(Some(id));
+        }
     }
 }
 

@@ -6,6 +6,10 @@ use crate::platform::linux::input::{ActiveChanges, EndpointFocus};
 use cerebellum_linux::x11;
 use std::time::{Duration, Instant};
 
+/// The remedy for a restore handed to the late watch after the target was
+/// confirmed in front or the return request was already sent.
+pub const HANDED_OFF_REMEDY: &str = "The switch back may still finish after this reply, so check which window is in front before sending more keys.";
+
 pub struct X11RestoreDecision {
     pub outcome: RestoreOutcome,
     pub late: bool,
@@ -39,7 +43,34 @@ pub(super) struct History {
     focus: CoreTransition,
 }
 
+/// The observer's state just before the synchronous return request, so the
+/// late watch can keep confirming that return after the reply.
+#[derive(Clone, Copy)]
+pub(super) struct SentBaseline {
+    changes: u64,
+    focus: CoreTransition,
+    /// The sequence of a `None` active-window read seen after the request.
+    pub(super) none: Option<u64>,
+    pub(super) restacked: bool,
+}
+
 impl History {
+    /// Capture the state the return request starts from. Call it under the
+    /// server grab that also sends the request.
+    pub(super) fn sent_baseline(
+        self,
+        restore: &Restore,
+        previous: &WindowRecord,
+    ) -> Option<SentBaseline> {
+        let observed = self.changes_after(restore, previous, false, false).ok()?;
+        Some(SentBaseline {
+            changes: observed.active.count,
+            focus: observed.focus.reversed(),
+            none: None,
+            restacked: false,
+        })
+    }
+
     pub(super) fn before_request(target: &Target<'_>, previous: Option<u32>) -> Option<Self> {
         let previous = previous?;
         let seat = target.seat;
@@ -250,6 +281,16 @@ impl Restore {
         let mut focus = history.focus;
         let mut restore_end = None;
         let mut restacked = false;
+        if let Some(sent) = self.sent {
+            // The synchronous path already asked for the previous window but
+            // could not confirm the return. Keep confirming that one request
+            // from the state it was sent in; never send a second.
+            transition = ActivationTransition::new(target, previous.id, sent.changes);
+            earlier_none = sent.none;
+            focus = sent.focus;
+            restore_end = Some(end);
+            restacked = sent.restacked;
+        }
         loop {
             let until = restore_end.unwrap_or(end);
             if stopped() {
@@ -369,7 +410,9 @@ impl Restore {
             || "the previous window".to_owned(),
             |label| format!("\"{label}\""),
         );
-        if self.late && !confirmed {
+        if self.late && self.sent.is_some() {
+            HANDED_OFF_REMEDY.to_owned()
+        } else if self.late && !confirmed {
             format!(
                 "Watch for {target}: it may come forward late; switch back to {previous} if needed"
             )

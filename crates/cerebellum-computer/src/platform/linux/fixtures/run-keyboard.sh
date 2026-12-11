@@ -53,6 +53,11 @@ tests=(
     native_x11_keyboard_clear_before_grab_never_restores_synchronously
     native_x11_sync_restore_refuses_unmapped_previous_window
     native_x11_sync_restore_discloses_unreadable_previous_window
+    native_x11_sync_restore_requires_keyboard_focus_on_the_previous_window
+    native_x11_settle_target_read_requires_keyboard_focus_on_the_target
+    native_x11_empty_active_window_restores_from_keyboard_focus
+    native_x11_none_after_the_return_request_hands_off
+    native_x11_cleanup_never_releases_a_key_it_did_not_post
     native_x11_late_restore_observes_input_in_the_post_send_drain
     native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation

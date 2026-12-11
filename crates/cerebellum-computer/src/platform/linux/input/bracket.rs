@@ -58,15 +58,15 @@ use crate::platform::{
 
 use super::super::{actions::FocusProofError, ClassifiedFocus};
 use super::{
-    active, keyboard, read_active_window, Sample, Seat, SeatGuard, WindowRecord, FOCUS, PERSON,
-    UNAVAILABLE,
+    active, ancestors, keyboard, read_active_window, Sample, Seat, SeatGuard, WindowRecord, FOCUS,
+    PERSON, UNAVAILABLE,
 };
 
 mod estimate;
 mod focus;
 mod late;
 pub(super) use estimate::TypingCosts;
-pub use late::{LateRestore, LateRestoreStatus, X11RestoreDecision};
+pub use late::{LateRestore, LateRestoreStatus, X11RestoreDecision, HANDED_OFF_REMEDY};
 
 const FRONT_WAIT: Duration = Duration::from_millis(200);
 const SETTLE: Duration = Duration::from_millis(200);
@@ -279,11 +279,18 @@ fn run_posts(
         deadline: front_held_deadline,
     };
     let stop = || stopped() || cutoff.is_some_and(CutoffGate::closed);
+    let input_cutoff = || {
+        #[cfg(feature = "test-support")]
+        target
+            .seat
+            .restore_checkpoint(super::restore_fixture::Checkpoint::InputCutoff);
+        "fronting_bound_exceeded"
+    };
     let check = || {
         if stopped() {
             Err("cancelled")
         } else if stop() {
-            Err("fronting_bound_exceeded")
+            Err(input_cutoff())
         } else {
             Ok(())
         }
@@ -424,7 +431,7 @@ fn run_posts(
                             let reason = if retry {
                                 focus::UNREADABLE
                             } else {
-                                "fronting_bound_exceeded"
+                                input_cutoff()
                             };
                             return Err(reason.into());
                         }
@@ -546,6 +553,15 @@ fn run_posts(
                                 return Err("fronting_bound_exceeded".into());
                             }
                             report.generation_verifications += 1;
+                            #[cfg(feature = "test-support")]
+                            target.seat.restore_checkpoint(
+                                super::restore_fixture::Checkpoint::DownAdmitted,
+                            );
+                            if held.deadline.is_some_and(|end| Instant::now() >= end) {
+                                // Not added to `held.keys`: cleanup only
+                                // releases keys this action may hold down.
+                                return Err("fronting_bound_exceeded".into());
+                            }
                             held.keys.push(code);
                         } else {
                             require_held(&held.keys, code)?;
@@ -789,16 +805,20 @@ pub fn run(
             return Ok(());
         }
         let old = target.read_active()?;
-        let previous = old.map(|id| target.seat.record(id)).transpose()?;
+        let previous_id = match old {
+            Some(id) => Some(id),
+            None => focused_client(&target, stack)?,
+        };
+        let previous = previous_id.map(|id| target.seat.record(id)).transpose()?;
         let above_id = stack
             .iter()
             .position(|id| *id == target.window.id)
             .and_then(|index| stack.get(index + 1).copied());
         let above = above_id
-            .filter(|id| Some(*id) != old)
+            .filter(|id| Some(*id) != previous_id)
             .map(|id| target.seat.record(id))
             .transpose()?;
-        let previous_pid = old
+        let previous_pid = previous_id
             .map(|id| x.owner_pid(id).ok().flatten().ok_or(FOCUS))
             .transpose()?;
         output.previous_frontmost = previous_pid;
@@ -900,6 +920,7 @@ pub fn run(
             late: false,
             late_coverage_lost: false,
             none_sequence: target.none_sequence.clone(),
+            sent: None,
             #[cfg(feature = "desk-probe")]
             trace: trace.clone(),
         };
@@ -1077,6 +1098,31 @@ pub fn run(
     output
 }
 
+/// The managed window that keeps keyboard focus while no active window is
+/// published. An empty `_NET_ACTIVE_WINDOW` can be a window manager's
+/// transition, not proof that fronting displaces nothing. `None` only when
+/// focus is on no window, PointerRoot, the root, or already in the target.
+fn focused_client(target: &Target<'_>, stack: &[u32]) -> Result<Option<u32>, &'static str> {
+    let x = &target.seat.connection;
+    let Some(focus) = x.input_focus().map_err(|_| FOCUS)? else {
+        return Ok(None);
+    };
+    if focus == x.root() {
+        return Ok(None);
+    }
+    let chain = ancestors(x, focus)?;
+    if chain.contains(&target.window.id) {
+        return Ok(None);
+    }
+    stack
+        .iter()
+        .rev()
+        .copied()
+        .find(|id| chain.contains(id))
+        .map(Some)
+        .ok_or(FOCUS)
+}
+
 /// Unwinding closes the call's gate. Only the hooked obligation can restore.
 struct Attempt<'a> {
     hooks: &'a mut dyn FrontedDispatchHooks,
@@ -1181,12 +1227,15 @@ struct Restore {
     late: bool,
     late_coverage_lost: bool,
     none_sequence: Arc<std::sync::OnceLock<u64>>,
+    /// Set once the synchronous return request was sent and its return
+    /// could not be confirmed, so the late watch confirms that request.
+    sent: Option<late::SentBaseline>,
     #[cfg(feature = "desk-probe")]
     trace: Option<cerebellum_linux::desk_trace::Timeline>,
 }
 
 enum RequestPrevious {
-    Sent,
+    Sent(Option<late::SentBaseline>),
     NotNeeded,
     Skipped(Option<u32>, bool),
     Handoff,
@@ -1199,14 +1248,37 @@ impl Restore {
         read_active_window(&self.seat.connection, Some(&self.none_sequence))
     }
 
-    fn state(&self) -> Result<(Option<u32>, bool), &'static str> {
+    fn state(&self) -> Result<(Option<u32>, bool, u64), &'static str> {
         (self.epoch)()?;
-        let (now, _) = self.read_active().map_err(|_| UNAVAILABLE)?;
+        let (now, sequence) = self.read_active().map_err(|_| UNAVAILABLE)?;
         let input = self.seat.sample()?.inputs != self.sample.inputs;
-        Ok((now, input))
+        Ok((now, input, sequence))
+    }
+
+    /// Whether X keyboard focus is on `window` or a window inside it. The
+    /// active-window property alone does not move keyboard focus: a window
+    /// manager can publish a window before that window takes focus.
+    fn focus_within(&self, window: u32) -> bool {
+        let x = &self.seat.connection;
+        matches!(x.input_focus(), Ok(Some(focus))
+            if ancestors(x, focus).is_ok_and(|chain| chain.contains(&window)))
     }
 
     fn request_previous(
+        &self,
+        previous: &WindowRecord,
+        permit: &mut dyn FnMut() -> bool,
+    ) -> RequestPrevious {
+        let request = self.request_previous_under_grab(previous, permit);
+        #[cfg(feature = "test-support")]
+        if !matches!(request, RequestPrevious::Sent(_)) && Instant::now() >= self.request_end {
+            self.seat
+                .restore_checkpoint(super::restore_fixture::Checkpoint::RestoreMissedDeadline);
+        }
+        request
+    }
+
+    fn request_previous_under_grab(
         &self,
         previous: &WindowRecord,
         permit: &mut dyn FnMut() -> bool,
@@ -1234,19 +1306,27 @@ impl Restore {
             return Failed;
         }
         match self.state() {
-            Ok((now, true)) => return Skipped(now, true),
+            Ok((now, true, _)) => return Skipped(now, true),
             Ok(_) if self.none_sequence.get().is_some() => return Handoff,
-            Ok((now, false)) if now != Some(target) => return Skipped(now, false),
+            Ok((now, false, _)) if now != Some(target) => return Skipped(now, false),
             Err(_) => return Unreadable,
             _ => {}
         }
+        // Taken under the same grab as the request, so the late watch can
+        // tell this request's effects from anything that came before it.
+        let baseline = self
+            .history
+            .get()
+            .copied()
+            .flatten()
+            .and_then(|history| history.sent_baseline(self, previous));
         #[cfg(feature = "desk-probe")]
         let _request = self
             .trace
             .as_ref()
             .map(|trace| trace.phase("restore", "send _NET_ACTIVE_WINDOW for previous window"));
         if permit() && x.request_active(previous.id, Some(target)).is_ok() {
-            Sent
+            Sent(baseline)
         } else {
             Failed
         }
@@ -1341,8 +1421,8 @@ impl Restore {
                 if !confirmed {
                     use super::restore_fixture::Checkpoint;
                     match observed {
-                        Ok((None, _)) => self.seat.restore_checkpoint(Checkpoint::SettleReadNone),
-                        Ok((Some(id), _)) if id == target => {
+                        Ok((None, ..)) => self.seat.restore_checkpoint(Checkpoint::SettleReadNone),
+                        Ok((Some(id), ..)) if id == target => {
                             self.seat.restore_checkpoint(Checkpoint::SettleReadTarget);
                         }
                         _ => {}
@@ -1350,7 +1430,7 @@ impl Restore {
                 }
                 observed
             };
-            let Ok((now, person)) = observed else {
+            let Ok((now, person, _)) = observed else {
                 if !self.seat.is_live() {
                     self.late = self.history.get().is_some();
                     self.late_coverage_lost = true;
@@ -1375,7 +1455,10 @@ impl Restore {
             if now != Some(target) && (confirmed || now.is_some() && now != old) {
                 return skipped(now, false);
             }
-            if now == Some(target) {
+            // A settle read of the target counts only once keyboard focus is
+            // there too; until then keep waiting, and at the settle cutoff
+            // leave the activation to the late watch.
+            if now == Some(target) && (confirmed || self.focus_within(target)) {
                 if !confirmed && Instant::now() >= self.settle_end {
                     self.late = self.history.get().is_some();
                     return failed();
@@ -1400,8 +1483,8 @@ impl Restore {
         if x.is_disconnected() {
             return failed();
         }
-        match request {
-            RequestPrevious::Sent => {}
+        let mut sent = match request {
+            RequestPrevious::Sent(baseline) => baseline,
             RequestPrevious::NotNeeded => return (RestoreStatus::NotNeeded, false, false),
             RequestPrevious::Skipped(now, person) => return skipped(now, person),
             RequestPrevious::Handoff => {
@@ -1410,7 +1493,7 @@ impl Restore {
             }
             RequestPrevious::Unreadable => return unreadable(),
             RequestPrevious::Failed => return failed(),
-        }
+        };
         let _restack = x11::bracket_scope(end);
         #[cfg(feature = "desk-probe")]
         let _confirmation = self.trace.as_ref().map(|trace| {
@@ -1419,13 +1502,36 @@ impl Restore {
                 "wait for previous window activation and target stacking",
             )
         });
+        // After the request, only proof of the return reports `restored`.
+        // Anything short of it, other than a different window or person
+        // input, leaves confirming this same request to the late watch.
+        // A read cut off by the end of the confirmation wait is that wait
+        // ending, not a refusal: it hands off like any other unconfirmed
+        // return.
+        let expired = || Instant::now() >= end;
         let mut restacked = false;
-        while Instant::now() < end {
-            let Ok((now, person)) = self.state() else {
+        while !expired() {
+            let Ok((now, person, sequence)) = self.state() else {
+                if expired() {
+                    break;
+                }
                 return unreadable();
             };
-            if person || (now != old && now != Some(target)) {
+            if person {
                 return skipped(now, person);
+            }
+            if now.is_none() {
+                // Window managers can clear the property while switching.
+                // Only the watch can tie this read to its notification.
+                if let Some(sent) = sent.as_mut() {
+                    sent.none = Some(sequence);
+                }
+                self.late = sent.is_some();
+                self.sent = sent;
+                return failed();
+            }
+            if now != old && now != Some(target) {
+                return skipped(now, false);
             }
             if now == old {
                 if !previous.current()
@@ -1433,30 +1539,64 @@ impl Restore {
                     || !self.target.current()
                     || self.above.as_ref().is_some_and(|w| !w.current())
                 {
+                    if expired() {
+                        break;
+                    }
                     return failed();
                 }
                 let Ok(stack) = x.client_stack() else {
+                    if expired() {
+                        break;
+                    }
                     return failed();
                 };
                 if let Some(index) = stack.iter().position(|&id| id == target) {
-                    if stack.get(index + 1).copied() == self.above_id {
-                        return (RestoreStatus::Restored, false, false);
+                    if stack.get(index + 1).copied() == self.above_id
+                        && self.focus_within(previous.id)
+                    {
+                        match self.state() {
+                            Ok((now, false, _)) if now == old => {
+                                return (RestoreStatus::Restored, false, false);
+                            }
+                            Ok((now, person, _)) if person || now.is_some() => {
+                                return skipped(now, person);
+                            }
+                            Ok(_) => {}
+                            Err(_) if expired() => break,
+                            Err(_) => return unreadable(),
+                        }
                     }
                 }
                 if !restacked {
                     match self.state() {
-                        Ok((now, person)) if person || now != old => return skipped(now, person),
+                        Ok((now, person, _)) if person || now.is_some_and(|id| Some(id) != old) => {
+                            return skipped(now, person);
+                        }
+                        Err(_) if expired() => break,
                         Err(_) => return unreadable(),
                         _ => {}
                     }
-                    if !permit() || x.request_restack(target, self.above_id).is_err() {
+                    if !permit() {
+                        // Too late to restack in the bound; the late watch
+                        // can still finish the return it confirms.
+                        break;
+                    }
+                    if x.request_restack(target, self.above_id).is_err() {
+                        if expired() {
+                            break;
+                        }
                         return failed();
                     }
                     restacked = true;
+                    if let Some(sent) = sent.as_mut() {
+                        sent.restacked = true;
+                    }
                 }
             }
             std::thread::sleep(POLL);
         }
+        self.late = sent.is_some();
+        self.sent = sent;
         failed()
     }
 }

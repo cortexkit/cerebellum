@@ -11,6 +11,14 @@ pub enum Checkpoint {
     SettleReadTarget,
     WatchStart,
     RestoreSent,
+    /// A typing unit refused to start or continue because the input cutoff
+    /// was reached or its next tap no longer fits before it.
+    InputCutoff,
+    /// A down passed every check under the grab and is about to be entered
+    /// in the held-key ledger and posted.
+    DownAdmitted,
+    /// The synchronous return request failed at or after its deadline.
+    RestoreMissedDeadline,
 }
 
 type Hook = Box<dyn FnOnce(&Connection) + Send>;

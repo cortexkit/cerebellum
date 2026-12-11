@@ -1060,10 +1060,11 @@ impl RestoreCell {
                     && inner.front_confirmed
                     && !decided.input_coverage_unavailable
                 {
-                    if let Some(fronted) = object.get_mut("target_fronted") {
-                        *fronted = json!(true);
-                    }
-                    "Restore cleanup is still running after this reply.".to_owned()
+                    // `target_fronted` stays false: the previous window was
+                    // not put back within the bound. `fronting.fronted`
+                    // still reports the confirmed front.
+                    cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY
+                        .to_owned()
                 } else {
                     inner.x11_remedy.clone().unwrap_or(remedy)
                 }
