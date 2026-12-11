@@ -19,6 +19,7 @@ pub(in crate::x11) struct Probe {
     pub(in crate::x11) after_grab: Option<Hook>,
     pub(in crate::x11) after_map: Option<MapHook>,
     pub(in crate::x11) before_release: Option<MapHook>,
+    pub(in crate::x11) release_fault: Option<ReleaseFault>,
     pub(in crate::x11) abandoned_releases: usize,
     pub(in crate::x11) fail_catcher: bool,
     pub(in crate::x11) before_keyboard_grab: Option<Hook>,
@@ -32,6 +33,20 @@ pub(in crate::x11) struct Probe {
     #[cfg(debug_assertions)]
     pub(in crate::x11) omit_record: bool,
     sample: Option<Sample>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::x11) enum ReleaseFault {
+    Withhold,
+    LoseReply,
+}
+
+pub fn withhold_next_release(connection: &Connection) {
+    connection.button_probe.lock().unwrap().release_fault = Some(ReleaseFault::Withhold);
+}
+
+pub fn lose_next_release_reply(connection: &Connection) {
+    connection.button_probe.lock().unwrap().release_fault = Some(ReleaseFault::LoseReply);
 }
 
 #[derive(Default)]

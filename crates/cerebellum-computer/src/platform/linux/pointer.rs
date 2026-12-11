@@ -789,40 +789,47 @@ impl Held<'_> {
         let Some(mut debt) = self.debt.take() else {
             return HeldStateDisposition::NoneHeld;
         };
-        let all_up = || {
-            if self.deadline.is_some_and(|end| Instant::now() >= end) {
-                return false;
-            }
-            let _verify = self
-                .deadline
-                .map_or_else(x11::operation_scope, x11::bracket_scope);
-            self.seat
-                .connection
-                .all_master_pointer_buttons()
-                .is_ok_and(|masters| {
-                    masters
-                        .iter()
-                        .all(|(_, mask)| mask.iter().all(|&word| word == 0))
-                })
+        // A queued down may not show in the button mask yet. Send its up
+        // if no release transaction began; otherwise read before trying I/O.
+        let posted = !debt.allowance_spent()
+            && press
+                .release_with_capture(&mut debt, &mut self.capture, self.deadline)
+                .is_ok();
+        if !debt.allowance_spent() || self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return HeldStateDisposition::Unknown;
+        }
+        let verify = self
+            .deadline
+            .map_or_else(x11::operation_scope, x11::bracket_scope);
+        let x = &self.seat.connection;
+        let Ok(masters) = x.all_master_pointer_buttons() else {
+            return HeldStateDisposition::Unknown;
         };
-        // A grab can queue a press that has not changed the button state yet.
-        // Pair it unless the debt records that its up was sent.
-        if !debt.is_owed() {
-            return if all_up() {
-                HeldStateDisposition::NoneHeld
+        drop(verify);
+        if masters
+            .iter()
+            .all(|(_, mask)| mask.iter().all(|&word| word == 0))
+        {
+            return if posted {
+                HeldStateDisposition::Released { posts_returned: 1 }
             } else {
-                HeldStateDisposition::Unknown
+                HeldStateDisposition::NoneHeld
             };
         }
-        if press
-            .release_with_capture(&mut debt, &mut self.capture, self.deadline)
-            .is_ok()
-            && all_up()
+        let button = debt.button();
+        let index = usize::from(button) / 32;
+        let bit = 1_u32 << (button % 32);
+        if debt.is_owed()
+            && masters
+                .iter()
+                .any(|(_, mask)| mask.get(index).is_some_and(|word| word & bit != 0))
         {
-            HeldStateDisposition::Released { posts_returned: 1 }
-        } else {
-            HeldStateDisposition::Unknown
+            // The first up was ambiguous and its button is still down. Send
+            // one uncontained up (no grab or catcher) with the short I/O limit.
+            let _tight = x11::tight_scope();
+            let _ = x.post_pointer_button(button, false);
         }
+        HeldStateDisposition::Unknown
     }
 }
 
@@ -836,6 +843,115 @@ impl Drop for Held<'_> {
 mod tests {
     use super::*;
     use cerebellum_linux::x11::fixture::button;
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn native_x11_ambiguous_up_proved_up_does_not_retry() {
+        check_spent_release(true, true);
+    }
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn native_x11_ambiguous_up_proved_down_gets_only_an_uncontained_up() {
+        check_spent_release(false, true);
+    }
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn native_x11_ambiguous_up_unreadable_does_not_retry() {
+        check_spent_release(false, false);
+    }
+
+    fn check_spent_release(up_sent: bool, verification_open: bool) {
+        let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
+        let x = &seat.connection;
+        let peer = x.reopen_proven().unwrap();
+        let owner = x11::fixture::keyboard::PeerWindow::open(&display, Some(x.root()));
+        let target = Arc::new(seat.record(owner.window).unwrap());
+        let press = PointerPress::new(target.clone(), target).unwrap();
+        x.post_pointer_motion((45, 45)).unwrap();
+        let sample = seat.sample().unwrap();
+        let mut held = Held {
+            seat: &seat,
+            press: Some((LEFT, press)),
+            debt: None,
+            capture: None,
+            deadline: None,
+        };
+        seat.post_pointer(
+            Event::Button(LEFT, true),
+            sample.inputs,
+            &mut held.debt,
+            &mut held.capture,
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner.button_events(), [(owner.window, LEFT, true)]);
+        let all_up = || {
+            peer.all_master_pointer_buttons()
+                .unwrap()
+                .iter()
+                .all(|(_, mask)| mask.iter().all(|&word| word == 0))
+        };
+        assert!(!all_up());
+
+        button::start_recording(x);
+        if up_sent {
+            button::lose_next_release_reply(x);
+        } else {
+            button::withhold_next_release(x);
+        }
+        let posted = seat.post_pointer(
+            Event::Button(LEFT, false),
+            sample.inputs,
+            &mut held.debt,
+            &mut held.capture,
+            || Ok(()),
+        );
+        assert_eq!(posted.err(), Some(RELEASE_OUTCOME_UNKNOWN));
+        assert_eq!(all_up(), up_sent);
+
+        if !verification_open {
+            held.deadline = Some(Instant::now());
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let retried = Arc::new(AtomicBool::new(false));
+        let saw_retry = retried.clone();
+        button::before_next_button_release(x, move |_| saw_retry.store(true, Ordering::Release));
+        let outcome = held.release();
+        let trace = button::finish_recording(x);
+        assert_eq!(
+            all_up(),
+            up_sent || verification_open,
+            "independent master button state after ledger cleanup"
+        );
+        assert_eq!(
+            trace.grabs.len(),
+            1,
+            "ledger reopened the release allowance"
+        );
+        assert_eq!(
+            retried.load(Ordering::Acquire),
+            !up_sent && verification_open,
+            "only a proved-down button gets another up"
+        );
+        assert_eq!(
+            outcome,
+            if up_sent {
+                HeldStateDisposition::NoneHeld
+            } else {
+                HeldStateDisposition::Unknown
+            }
+        );
+        if !up_sent && !verification_open {
+            // The test owns this private server and intentionally left the hold in place.
+            x.post_pointer_button(LEFT, false).unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]

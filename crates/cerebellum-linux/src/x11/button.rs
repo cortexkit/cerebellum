@@ -32,6 +32,7 @@ impl Connection {
             connection: self,
             button,
             owed: true,
+            allowance_spent: false,
         });
         self.fake_pointer_button(button, true)
     }
@@ -44,10 +45,22 @@ impl Connection {
         debt: &mut PointerRelease<'_>,
         capture: &mut Option<ButtonCapture<'_>>,
     ) -> Result<Option<u32>, Error> {
-        if !debt.owed || !std::ptr::eq(self, debt.connection) || pointer_release_active() {
+        if debt.allowance_spent || !std::ptr::eq(self, debt.connection) || pointer_release_active()
+        {
             return Err(Error::Connection);
         }
-        let _release = IoScope::enter(IoLimit::PointerRelease);
+        debt.allowance_spent = true;
+        // A capture controlled by another connection cannot prove this release.
+        // Drop it after the transaction so it cannot write during the grab.
+        let _foreign_capture = if capture
+            .as_ref()
+            .is_some_and(|capture| !capture.controlled_by(self))
+        {
+            capture.take()
+        } else {
+            None
+        };
+        let _release = IoScope::enter(IoLimit::PointerRelease(self.wire.stream()));
         // Give the up and teardown their own time even if trying to contain
         // the up uses the entire setup allowance. The armed grab stays on
         // this wire until after the up, even if its check did not come back.
@@ -92,6 +105,7 @@ pub struct PointerRelease<'a> {
     connection: &'a Connection,
     button: u8,
     owed: bool,
+    allowance_spent: bool,
 }
 
 impl PointerRelease<'_> {
@@ -101,6 +115,10 @@ impl PointerRelease<'_> {
 
     pub fn is_owed(&self) -> bool {
         self.owed
+    }
+
+    pub fn allowance_spent(&self) -> bool {
+        self.allowance_spent
     }
 }
 
@@ -134,13 +152,29 @@ impl ServerGrab<'_> {
 
     fn confirm(&self) -> Result<(), Error> {
         check_request_deadline()?;
-        self.x.wire.grab_server()?.check()?;
+        let request = self.x.wire.grab_server()?;
+        #[cfg(test)]
+        tests::expire_grab_check(self.x);
+        self.fence_setup()?;
+        request.check()?;
         #[cfg(feature = "x11-test-support")]
         {
             let hook = self.x.button_probe.lock().unwrap().after_grab.take();
             if let Some(hook) = hook {
                 hook();
             }
+        }
+        Ok(())
+    }
+
+    fn fence_setup(&self) -> Result<(), Error> {
+        if pointer_release_active() {
+            // x11rb's void-cookie check can send a new sync request. Admit
+            // that fence under the setup deadline, not the write allowance.
+            // Once its reply is read, the earlier cookies need no new fence.
+            check_request_deadline()?;
+            self.x.wire.get_input_focus()?.reply()?;
+            check_request_deadline()?;
         }
         Ok(())
     }
@@ -186,15 +220,15 @@ impl ServerGrab<'_> {
         check_request_deadline()?;
         let map = x.wire.map_window(id)?;
         check_request_deadline()?;
-        x.wire
-            .configure_window(
-                id,
-                &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-            )?
-            .check()?;
-        map.check()?;
-        select.check()?;
-        create.check()?;
+        let configure = x.wire.configure_window(
+            id,
+            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+        )?;
+        self.fence_setup()?;
+        for request in [configure, map, select, create] {
+            check_request_deadline()?;
+            request.check()?;
+        }
         #[cfg(feature = "x11-test-support")]
         {
             let hook = {
@@ -257,13 +291,28 @@ pub(super) mod tests {
     use super::*;
     use crate::x11::{check_deadline, current_deadline, ProvenX11Server};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         path::Path,
         time::{Duration, Instant},
     };
 
     thread_local! {
         static DOWN_CHECK: RefCell<Option<Connection>> = const { RefCell::new(None) };
+        static EXPIRE_GRAB_CHECK: Cell<bool> = const { Cell::new(false) };
+        static STALL_LATE_SETUP_WRITE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn expire_grab_check(x: &Connection) {
+        if EXPIRE_GRAB_CHECK.replace(false) {
+            x.wire.flush().unwrap();
+            let resume = current_deadline().unwrap() + Duration::from_millis(5);
+            std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+            STALL_LATE_SETUP_WRITE.set(true);
+        }
+    }
+
+    pub(in crate::x11) fn stall_expired_setup_write() -> bool {
+        check_deadline().is_err() && STALL_LATE_SETUP_WRITE.replace(false)
     }
 
     pub(in crate::x11) fn expire_down_check(x: &Connection, down: bool) -> Option<IoScope> {
@@ -303,6 +352,79 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "requires isolated Xvfb"]
+    fn xvfb_expired_grab_check_skips_stalled_optional_fence() {
+        let (x, peer) = wires();
+        let mut debt = None;
+        x.post_pointer_press(1, &mut debt).unwrap();
+        assert!(button_down(&peer));
+        EXPIRE_GRAB_CHECK.set(true);
+        let sent = x.release_pointer_button(&mut debt.unwrap(), &mut None);
+        let fence_skipped = STALL_LATE_SETUP_WRITE.replace(false);
+        assert!(
+            !button_down(&peer),
+            "optional fence stranded button 1: {sent:?}"
+        );
+        assert!(fence_skipped);
+        assert_eq!(sent, Ok(None));
+        x.check().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "x11-test-support")]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_release_allowance_cannot_post_key_or_relative_motion() {
+        use crate::x11::fixture::button::before_next_button_release;
+        use std::sync::{Arc, Mutex};
+
+        let (x, peer) = wires();
+        let mut debt = None;
+        x.post_pointer_press(1, &mut debt).unwrap();
+        assert!(button_down(&peer));
+        let attempted = Arc::new(Mutex::new(None));
+        let slot = attempted.clone();
+        before_next_button_release(&x, move |x| {
+            *slot.lock().unwrap() = Some((x.post_key(38, true), x.post_relative_marker()));
+        });
+        x.release_pointer_button(&mut debt.unwrap(), &mut None)
+            .unwrap();
+        assert!(!button_down(&peer));
+        assert_eq!(
+            peer.keymap_pressed().unwrap()[38 / 8] & (1 << (38 % 8)),
+            0,
+            "the owed-release allowance posted a key down"
+        );
+        assert_eq!(
+            attempted.lock().unwrap().take(),
+            Some((Err(Error::Connection), Err(Error::Connection)))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb with RECORD"]
+    fn xvfb_release_allowance_refuses_foreign_writes_and_discards_foreign_capture() {
+        let (x, peer) = wires();
+        let foreign = x.reopen_proven().unwrap();
+        let recorder = foreign.button_recorder().unwrap();
+        let mut capture = Some(recorder.start(&foreign).unwrap());
+        let mut debt = None;
+        x.post_pointer_press(1, &mut debt).unwrap();
+        assert!(button_down(&peer));
+        x.release_pointer_button(&mut debt.unwrap(), &mut capture)
+            .unwrap();
+        assert!(capture.is_none());
+        assert!(!button_down(&peer));
+        foreign
+            .check()
+            .expect("foreign capture cleanup should run after the grab");
+
+        let _release = IoScope::enter(IoLimit::PointerRelease(x.wire.stream()));
+        assert_eq!(foreign.check(), Err(Error::Connection));
+        assert!(foreign.is_disconnected());
+        x.check().expect("the owning wire must be unaffected");
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
     fn xvfb_release_debt_is_wire_bound_single_use_and_cannot_nest() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -321,7 +443,7 @@ pub(super) mod tests {
             Err(Error::Connection)
         );
         {
-            let _outer_release = IoScope::enter(IoLimit::PointerRelease);
+            let _outer_release = IoScope::enter(IoLimit::PointerRelease(x.wire.stream()));
             let expired = Instant::now();
             let _limit = bracket_scope(expired);
             assert_eq!(

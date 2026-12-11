@@ -139,7 +139,7 @@ enum IoLimit {
     Tight,
     ReadCleanup(Instant),
     FinishWrite(Instant),
-    PointerRelease,
+    PointerRelease(*const BoundedStream),
 }
 
 thread_local! {
@@ -211,7 +211,7 @@ fn active_io_limits(active: &[IoLimit]) -> &[IoLimit] {
     // or make it inherit an expired posting deadline.
     match active
         .iter()
-        .rposition(|scope| *scope == IoLimit::PointerRelease)
+        .rposition(|scope| matches!(scope, IoLimit::PointerRelease(_)))
     {
         Some(release) => &active[release + 1..],
         None => active,
@@ -245,13 +245,27 @@ fn finish_write_deadline() -> Option<Instant> {
 }
 
 fn pointer_release_active() -> bool {
-    IO_LIMITS.with_borrow(|active| active.contains(&IoLimit::PointerRelease))
+    pointer_release_wire().is_some()
 }
 
-fn poll_deadline(mode: PollMode, started: Instant, grabbed: bool) -> Instant {
+fn pointer_release_wire() -> Option<*const BoundedStream> {
+    IO_LIMITS.with_borrow(|active| {
+        active.iter().rev().find_map(|scope| match scope {
+            IoLimit::PointerRelease(wire) => Some(*wire),
+            _ => None,
+        })
+    })
+}
+
+fn poll_deadline(
+    mode: PollMode,
+    started: Instant,
+    grabbed: bool,
+    stream: *const BoundedStream,
+) -> Instant {
     let (deadline, tight) = io_limits();
     let finish = mode.writable().then(finish_write_deadline).flatten();
-    if let Some(end) = finish.filter(|_| pointer_release_active()) {
+    if let Some(end) = finish.filter(|_| pointer_release_wire() == Some(stream)) {
         // Closing the wire would leave the button held. Let the owed release
         // finish writes up to its hard bound rather than cut the grab short.
         return end;
@@ -325,7 +339,18 @@ fn check_request_deadline() -> Result<(), Error> {
 }
 
 impl BoundedStream {
+    fn check_release_writer(&self) -> io::Result<()> {
+        if pointer_release_wire().is_some_and(|wire| !std::ptr::eq(wire, self)) {
+            // x11rb may have allocated a sequence for the refused request.
+            // Do not write it or let the foreign wire reuse that history.
+            self.shut_down();
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn check_write_deadline(&self) -> io::Result<()> {
+        self.check_release_writer()?;
         match finish_write_deadline() {
             Some(end) => check_deadline_at(Some(end))
                 .inspect_err(|error| self.shut_down_on_io_failure(error)),
@@ -335,7 +360,7 @@ impl BoundedStream {
 
     fn wait_ready(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
-        let deadline = poll_deadline(mode, started, self.1.load(Ordering::Acquire) != 0);
+        let deadline = poll_deadline(mode, started, self.1.load(Ordering::Acquire) != 0, self);
         let mut fd = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: (if mode.readable() { libc::POLLIN } else { 0 })
@@ -395,7 +420,19 @@ impl BoundedStream {
 
 impl Stream for BoundedStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
-        self.wait_ready(mode).map_err(|error| {
+        if mode.writable() {
+            self.check_release_writer()?;
+        }
+        #[cfg(test)]
+        let stalled = mode.writable() && button::tests::stall_expired_setup_write();
+        #[cfg(not(test))]
+        let stalled = false;
+        let result = if stalled {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            self.wait_ready(mode)
+        };
+        result.map_err(|error| {
             // A stalled reply does not damage the request stream. Let the
             // grab guard attempt a checked ungrab before closing the socket.
             if error.kind() == io::ErrorKind::TimedOut && !mode.writable() {
@@ -934,6 +971,9 @@ impl Connection {
     }
 
     pub fn post_relative_marker(&self) -> Result<(), Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
         // XTEST FakeInput uses detail=1 for relative core pointer motion.
         self.wire
             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, x11rb::NONE, 0, 0, 0)?
@@ -1046,6 +1086,14 @@ impl Connection {
                 hook(self);
             }
         }
+        #[cfg(feature = "x11-test-support")]
+        let fault = (!down)
+            .then(|| self.button_probe.lock().unwrap().release_fault.take())
+            .flatten();
+        #[cfg(feature = "x11-test-support")]
+        if fault == Some(fixture::button::ReleaseFault::Withhold) {
+            return Err(Error::Connection);
+        }
         let kind = if down {
             xproto::BUTTON_PRESS_EVENT
         } else {
@@ -1055,6 +1103,16 @@ impl Connection {
             .wire
             .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?;
         {
+            #[cfg(feature = "x11-test-support")]
+            let _lost_reply = if fault == Some(fixture::button::ReleaseFault::LoseReply) {
+                // Ensure the up is sent and the check has no new write to do.
+                let fence = self.wire.get_input_focus()?;
+                self.wire.flush()?;
+                fence.discard_reply_and_errors();
+                Some(bracket_scope(Instant::now()))
+            } else {
+                None
+            };
             #[cfg(test)]
             let _expiry = button::tests::expire_down_check(self, down);
             request.check()?;
@@ -1327,7 +1385,7 @@ impl Connection {
         down: bool,
         last_check: impl FnOnce() -> Result<(), E>,
     ) -> Result<Result<u64, NotSent<E>>, Error> {
-        if check_request_deadline().is_err() {
+        if pointer_release_active() || check_request_deadline().is_err() {
             return Ok(Err(NotSent::Deadline));
         }
         #[cfg(feature = "x11-test-support")]
@@ -1549,6 +1607,7 @@ impl Connection {
     }
 
     pub fn all_master_pointer_buttons(&self) -> Result<Vec<(u16, Vec<u32>)>, Error> {
+        check_request_deadline()?;
         let devices = self
             .wire
             .xinput_xi_query_device(xinput::Device::ALL_MASTER)?
@@ -2585,22 +2644,39 @@ mod tests {
     #[test]
     fn only_owed_release_writes_can_outlast_the_grab_poll_cap() {
         let start = Instant::now();
+        let stream = std::ptr::null();
         let hard = start + IO_LIMIT + READ_REQUEST_WRITE_GRACE + IO_LIMIT;
         let ordinary_cap = start + IO_LIMIT;
         let _outer_bound = bracket_scope(hard);
         let _other_finish = IoScope::enter(IoLimit::FinishWrite(hard));
-        assert_eq!(poll_deadline(PollMode::Writable, start, true), ordinary_cap);
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, stream),
+            ordinary_cap
+        );
 
-        let _release = IoScope::enter(IoLimit::PointerRelease);
+        let _release = IoScope::enter(IoLimit::PointerRelease(stream));
         let _hard_bound = bracket_scope(hard);
-        assert_eq!(poll_deadline(PollMode::Writable, start, true), ordinary_cap);
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, stream),
+            ordinary_cap
+        );
 
         let _finish = IoScope::enter(IoLimit::FinishWrite(hard));
-        assert_eq!(poll_deadline(PollMode::Readable, start, true), ordinary_cap);
+        assert_eq!(
+            poll_deadline(PollMode::Readable, start, true, stream),
+            ordinary_cap
+        );
         let setup_cutoff = start + Duration::from_millis(5);
         let _setup = bracket_scope(setup_cutoff);
-        assert_eq!(poll_deadline(PollMode::Readable, start, true), setup_cutoff);
-        assert_eq!(poll_deadline(PollMode::Writable, start, true), hard);
+        assert_eq!(
+            poll_deadline(PollMode::Readable, start, true, stream),
+            setup_cutoff
+        );
+        assert_eq!(poll_deadline(PollMode::Writable, start, true, stream), hard);
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, std::ptr::dangling()),
+            ordinary_cap
+        );
     }
 
     thread_local! {
