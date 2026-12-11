@@ -54,8 +54,11 @@ exactly as for `private_content.query`:
   gets the route error `principal_denied` with
   "reserved:broca may call only private_content.query and image.resolve"
   (`crates/cerebellum/src/lib.rs`, `handle_route_request`).
-- On a management route, any caller that is not `reserved:broca` never reaches
-  the operation; its route refused the bind.
+- On a management route, any other caller gets the route error
+  `principal_denied` with "image resolves need reserved:broca" before its
+  request is read (`crates/cerebellum/src/management_dispatch.rs`,
+  `handle_image_resolve`). A caller whose management bind was refused never
+  reaches the operation at all.
 
 A route error is an `Error` frame carrying `{"code","message"}` and no
 `detail` (`crates/cerebellum/src/wire.rs`, `build_error_frame`). It is not the
@@ -139,12 +142,13 @@ carrying exactly this body:
 (Key order on the wire is alphabetical — `context`, `detail`, `outcome`,
 `session`. The goldens pin the exact bytes.)
 
-Unknown handles, expired handles and handles captured under a scope outside the
-caller's union all get this one body, byte for byte. Refusals are JSON in a
-`Response` frame, never an `Error` frame. Distinguish a malformed request from a
-handle that does not resolve by body shape, not frame type. `detail.field` is always
-`handle`; there is no reason code, because a reason code would say which of the
-three happened. A caller with the reply bytes cannot tell them apart, and a
+Unknown handles, expired handles, handles captured under a scope outside the
+caller's union and handles whose scope the daemon does not confirm live all get
+this one body, byte for byte. Refusals are JSON in a `Response` frame, never an
+`Error` frame. Distinguish a malformed request from a handle that does not
+resolve by body shape, not frame type. `detail.field` is always `handle`; there
+is no reason code, because a reason code would say which of these happened. A
+caller with the reply bytes cannot tell them apart, and a
 handle that does not resolve tells it nothing about whether one does.
 
 A malformed request is refused the same way `private_content.query` refuses one:
@@ -172,6 +176,17 @@ What a handle reaches, and for how long:
 - **Fifteen minutes from capture.** A handle resolves until its capture time
   plus 15 minutes (`crates/cerebellum/src/image_handles.rs`, `LIFETIME`).
   Resolving never extends that.
+- **A live scope, decided at the describe read.** Each resolve asks the daemon
+  (`scope.describe`, under the capture stamp's owner exactly as spelled, with
+  no alias for a retired owner name) whether the capture's scope, and for a
+  codemode run its borrowed head's scope, is live at the stamped epoch. The
+  answer counts only when it is `live` at that epoch, carries the daemon's
+  stamp naming the same owner, ref and epoch, and that stamp's `expires_at_ms`,
+  when present, is still in the future. A scope end or epoch advance this
+  module has already recorded also refuses, before and after the describe.
+  A resolve is decided at its describe read. A resolve whose describe saw Live
+  may finish after an end that raced it. A resolve that describes after the
+  end never returns bytes.
 - **Eight per scope, 64 MiB in all.** One scope holds at most 8 handles and the
   store at most 64 MiB of screenshot bytes; reaching either cap evicts the
   oldest handle first (`PER_SCOPE_LIMIT`, `TOTAL_BYTES_LIMIT`). An evicted

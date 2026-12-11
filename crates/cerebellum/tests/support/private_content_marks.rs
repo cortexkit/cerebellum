@@ -1477,6 +1477,9 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
                     scope_watch::ControlAnswer::Response(json!({
                         "op":"scope.describe", "status":"live", "scope_epoch":1,
                         "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                        "scope": ScopeStamp::new(
+                            principal("prefrontal").unwrap(), scope_ref, 1, ScopeKind::Head,
+                        ),
                     }))
                 ));
             }

@@ -253,7 +253,7 @@ pub(super) async fn handle_management_request_observed(
         return private_content::handle(&frame, writer, facts, planes, object).await;
     }
     if method == image_handles::RESOLVE {
-        return handle_image_resolve(&frame, writer, planes, object).await;
+        return handle_image_resolve(&frame, writer, facts, planes, object).await;
     }
     if method == cortexkit_role_tool_display::DISPLAY_READ {
         let params = object.get("params").cloned().unwrap_or(Value::Null);
@@ -1873,6 +1873,7 @@ async fn handle_session_turn_ended(
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
     planes: &Planes,
     request: &serde_json::Map<String, Value>,
 ) -> Result<(), ModuleError> {
@@ -1882,6 +1883,20 @@ async fn handle_image_resolve(
         frame.header.epoch,
         frame.header.corr,
     );
+    // Other first-party callers can bind a management route too; only the
+    // model-call broker may fetch screenshot bytes, as for private content.
+    if !private_content::is_broca(&facts.principal) {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "principal_denied",
+            "image resolves need reserved:broca",
+        )
+        .await;
+    }
     let params = request.get("params").and_then(Value::as_object);
     let parsed = (|| {
         let params = params.ok_or(("params", "wrong_type"))?;
