@@ -59,7 +59,7 @@ cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host", optional = true }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
-cortexkit-bus-client = "=0.5.1"
+cortexkit-bus-client = "=0.5.5"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
@@ -68,7 +68,7 @@ cortexkit-paths = "=0.1.2"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
 subc-protocol = { workspace = true }
-subc-client-rs = "=0.47.2"
+subc-client-rs = "=0.49.3"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
@@ -84,7 +84,7 @@ zeroize = "=1.9.1"
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
 cortexkit-role-tool-provider = "=0.15.34"
-cortexkit-role-tool-display = "=0.1.16"
+cortexkit-role-tool-display = "=0.1.17"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -118,13 +118,13 @@ async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-tool-provider-conformance = "=0.15.38"
 cortexkit-role-tool-provider = { version = "=0.15.34", features = ["test-vectors"] }
-cortexkit-role-tool-display = { version = "=0.1.16", features = ["test-vectors"] }
+cortexkit-role-tool-display = { version = "=0.1.17", features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The in-process daemon the live tests boot moved out of subc-core when the
 # publishable daemon package was split off; the harness follows the code.
 subc-daemon = { workspace = true, features = ["test-support"] }
-# The settings docs test compares the schema with the module page headings.
-subc-config = "=0.1.23"
+# Check settings presets and compare the schema with the module page headings.
+subc-config = "=0.2.1"
 # The in-process daemon the live tests boot emits tracing events and installs
 # no subscriber of its own; without one here, every daemon-side line is
 # discarded before it exists. Both crates are already in the graph via subc-daemon.
