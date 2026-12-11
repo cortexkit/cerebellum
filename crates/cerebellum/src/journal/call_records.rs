@@ -1191,6 +1191,23 @@ impl CallRecords {
         record: &CallRecord,
         now_ms: u64,
     ) -> Result<(), CallRecordError> {
+        if let Some(error) = &inner.broken {
+            return Err(error.clone());
+        }
+        self.write_record(inner, record, now_ms)
+            .inspect_err(|error| {
+                // A failed append can leave part of a line. No further writes
+                // are safe until reopening has checked and trimmed the tail.
+                inner.broken = Some(error.clone());
+            })
+    }
+
+    fn write_record(
+        &self,
+        inner: &mut Inner,
+        record: &CallRecord,
+        now_ms: u64,
+    ) -> Result<(), CallRecordError> {
         let version = inner.file_version.max(record.required_version());
         if !inner.header_written {
             let mut bytes = header(version);
@@ -1340,8 +1357,8 @@ impl CallRecords {
     /// the frame only within its settlement budget; a late write preserves the
     /// same terminal reply while a retry may still find the call in flight.
     ///
-    /// A failed write leaves `started` on disk, which a later start reads as
-    /// `unknown`: never re-run, only less informative.
+    /// A failed write stops keyed admissions until the journal is reopened.
+    /// If only `started` reached disk, reopening reads the key as `unknown`.
     pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -1521,6 +1538,89 @@ mod tests {
             Begin::Execute(ticket) => ticket,
             other => panic!("expected to execute, got {other:?}"),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PartialAppendStorage {
+        storage: InMemoryCallRecordStorage,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CallRecordStorage for PartialAppendStorage {
+        fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+            self.storage.load()
+        }
+
+        fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                self.storage.append(&bytes[..bytes.len() / 2], version)?;
+                Err(CallRecordError::WriteFailed("partial append".into()))
+            } else {
+                self.storage.append(bytes, version)
+            }
+        }
+
+        fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            self.storage.replace(bytes, version)
+        }
+    }
+
+    #[test]
+    fn a_partial_admission_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let _earlier = executed(live.begin("direct", "earlier", "c", 1_000));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        let error = CallRecordError::WriteFailed("partial append".into());
+        assert!(matches!(
+            live.begin("direct", "failed", "c", 1_001),
+            Begin::Unavailable(ref actual) if *actual == error
+        ));
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_002);
+        assert!(
+            matches!(next, Begin::Unavailable(ref actual) if *actual == error),
+            "{next:?}"
+        );
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_001));
+    }
+
+    #[test]
+    fn a_partial_settlement_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let ticket = executed(live.begin("direct", "running", "c", 1_001));
+        let other = executed(live.begin("direct", "also-running", "c", 1_002));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        live.settle(
+            ticket,
+            Settlement::from_reply(&reply(json!({"outcome":"ok"})), ran()),
+            1_003,
+        );
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_004);
+        assert!(
+            matches!(next, Begin::Unavailable(CallRecordError::WriteFailed(ref error)) if error == "partial append"),
+            "{next:?}"
+        );
+        live.settle_unknown(other, 1_005);
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        assert!(matches!(
+            reopened.begin("direct", "running", "c", 2_001),
+            Begin::OutcomeUnknown
+        ));
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_002));
     }
 
     #[test]

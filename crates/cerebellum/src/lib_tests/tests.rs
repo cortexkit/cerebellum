@@ -999,6 +999,125 @@ fn open_grant_frame(corr: u64) -> Frame {
     .unwrap()
 }
 
+#[derive(Default)]
+struct BrowserApprovalRegistry(std::sync::Mutex<Vec<cingulate_client::desk::RaisedCard>>);
+
+impl cingulate_client::desk::RegistryStore for BrowserApprovalRegistry {
+    fn load(&self) -> Result<Vec<cingulate_client::desk::RaisedCard>, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn save(&self, cards: &[cingulate_client::desk::RaisedCard]) -> Result<(), String> {
+        *self.0.lock().unwrap() = cards.to_vec();
+        Ok(())
+    }
+}
+
+fn asked_ahead_device_check_planes(service: &Arc<cingulate_client::ScriptedCingulate>) -> Planes {
+    let mut planes = open_grant_planes();
+    planes.management = Arc::new(
+        ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(
+            agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+        )),
+    );
+    let planes = planes.with_cingulate(
+        Arc::new(service.clone()),
+        Arc::new(BrowserApprovalRegistry::default()),
+    );
+    planes.approvals.write().unwrap().device_check = true;
+    planes
+}
+
+async fn asked_ahead_device_check_call(planes: &Planes) -> Value {
+    let (writer, mut rx) = mpsc::channel(8);
+    handle_frame(open_grant_frame(71), &writer, planes)
+        .await
+        .unwrap();
+    serde_json::from_slice(&next_frame(&mut rx).await.body).unwrap()
+}
+
+#[tokio::test]
+async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profile_access() {
+    use cingulate_client::features::CingulateFeatures;
+    use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_DETACH, CONSENT_REQUEST};
+    use cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new().accept_execution_reports();
+    service.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        ..Default::default()
+    }));
+    let planes = asked_ahead_device_check_planes(&service);
+
+    service
+        .then(
+            CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_checked"})),
+        )
+        .then(
+            CONSENT_DETACH,
+            Reply::Result(json!({"elicitation_id":"el_checked","state":"pending","detached":true})),
+        );
+    let reply = asked_ahead_device_check_call(&planes).await;
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let calls = service.calls();
+    let request = &calls
+        .iter()
+        .find(|(method, _)| method == CONSENT_REQUEST)
+        .unwrap()
+        .1;
+
+    service
+        .then(
+            CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
+            "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+        )
+        .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
+    computer_grants::tests::drain_call(&planes, 4, 1).await;
+    let store = planes.management.agent_grants();
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].browser_target,
+        Some(agent_grants::BrowserTarget::AgentProfile)
+    );
+    assert_eq!(rows[0].card_ref.as_deref(), Some("el_checked"));
+    assert_eq!(
+        request["require_presence"], true,
+        "card that minted AgentProfile access: {request}"
+    );
+}
+
+#[tokio::test]
+async fn asked_ahead_device_check_without_support_sends_no_card_or_grant() {
+    use cingulate_client::desk::NoCard;
+    use cingulate_client::wire::CONSENT_REQUEST;
+    use cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new();
+    service.report_features(None);
+    service.then(CONSENT_REQUEST, Reply::Refused("not_put_to_anyone"));
+    let planes = asked_ahead_device_check_planes(&service);
+
+    let reply = asked_ahead_device_check_call(&planes).await;
+    assert!(!service
+        .methods()
+        .iter()
+        .any(|method| method == CONSENT_REQUEST));
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        NoCard::DeviceCheckUnsupported.remedy().unwrap(),
+        "{reply}"
+    );
+    assert!(reply.get("ask_id").is_none(), "{reply}");
+    let store = planes.management.agent_grants();
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+    assert_eq!(planes.management.browser_grant_count().await, 0);
+}
+
 /// One `browser.open_grant` through the production frame dispatcher: the
 /// caller's immediate reply, and a synthetic inspection of the question
 /// received by the consent service.

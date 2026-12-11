@@ -1071,9 +1071,10 @@ pub(super) async fn handle_management_request_observed(
     };
 
     if let Some(mut question) = question {
+        let approvals = planes.approval_settings();
         if let Err(error) = question.bind_holder_for_website_approval(
             permission_scope::minting_holder(facts),
-            planes.approval_settings().browser_all_sites,
+            approvals.browser_all_sites,
         ) {
             error.apply_to_reply(&mut reply);
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
@@ -1093,7 +1094,7 @@ pub(super) async fn handle_management_request_observed(
                 settlement,
                 &question,
                 true,
-                false,
+                settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,
             )
             .await
         }
