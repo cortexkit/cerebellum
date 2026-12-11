@@ -551,7 +551,8 @@ export class Agent {
         if (checkPaint) {
           this.epochs.endAction(state.actionWindow);
           // The waiting plan ran before Rust's live hit and classification
-          // checks. Here a missing witness refuses rather than waiting on a stale point.
+          // checks. Here, if the frame has not painted yet, refuse rather than
+          // wait, because the point Rust checked would be stale by then.
           await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), false);
           if (scope) await state.frames.resolve(command);
           paintedFrames.add(paintKey);

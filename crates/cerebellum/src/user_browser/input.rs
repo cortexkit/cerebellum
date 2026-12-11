@@ -734,8 +734,9 @@ async fn ref_click_position(
     frame: &FrameDocument,
     backend: u64,
 ) -> Result<(f64, f64), Value> {
-    // Measure after scrolling in the same attachment; the snapshot's old
-    // geometry does not describe the point where Chrome will send input.
+    // Measure after scrolling, through the same debugger session that will
+    // send the input; the snapshot's old geometry does not describe the point
+    // where Chrome will send it.
     let quad = context
         .cdp_frame(
             tab,
