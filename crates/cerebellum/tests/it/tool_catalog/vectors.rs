@@ -19,6 +19,7 @@ fn checksums(dir: &Path) -> String {
         names,
         [
             "README.md",
+            "browser-and-computer-direct.json",
             "browser-direct.json",
             "digest-only.json",
             "empty-direct.json",
@@ -135,6 +136,11 @@ async fn capture(dir: &Path, write: bool) {
             json!({"preset":"example"}),
             FrameType::Error,
         ),
+        (
+            "browser-and-computer-direct",
+            json!({"params":params(&["browser_use", "computer_use"])}),
+            FrameType::Response,
+        ),
     ] {
         let request = request_frame(9, json!({"name":"tool.catalog","arguments":arguments}));
         let reply = exchange_frame(&planes, request.clone()).await;
@@ -155,6 +161,15 @@ async fn capture(dir: &Path, write: bool) {
     let refusal = body(&replies[3].2);
     assert_eq!(refusal["code"], "invalid_request");
     assert_eq!(refusal["detail"]["field"], "preset");
+    let both = body(&replies[4].2);
+    let mut names: Vec<_> = both["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["browser_use", "computer_use"]);
 
     for (name, request, reply) in replies {
         let path = dir.join(format!("{name}.json"));

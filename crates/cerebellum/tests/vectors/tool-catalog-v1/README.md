@@ -11,6 +11,7 @@ not a release catalog. No desktop or browser is opened.
 | --- | --- | --- |
 | `empty-direct.json` | Select `browser_use`, `computer_use`, and `ability_use` with `direct: []`. | A catalog with no direct tools. |
 | `browser-direct.json` | Select the same tools with `direct: ["browser_use"]`. | A catalog with only `browser_use` and its capability guide. |
+| `browser-and-computer-direct.json` | Select the same tools with `direct: ["browser_use", "computer_use"]`. | A catalog with both tools and their capability guides. `computer_use` lists only the fixture's stand-in action. |
 | `digest-only.json` | Repeat the browser-only selection with `digest_only: true`. | Only `generation` and `catalog_digest` from that selection. |
 | `preset-refused.json` | Ask for a named `preset`. | An `Error` frame with `invalid_request` for `preset`. |
 
