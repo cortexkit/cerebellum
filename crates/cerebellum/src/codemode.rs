@@ -322,8 +322,9 @@ pub(crate) fn live_head(
 }
 
 /// The route whose claims, snapshots, element refs and quarantine a request on
-/// (`channel`, `epoch`) uses in the person's own Chrome. Direct admitted head
-/// calls (relay or runner) and that head's runs share a retained alias. The
+/// (`channel`, `epoch`) uses in the person's own Chrome. A head's direct calls
+/// (relay or runner) and its codemode runs all use one route key, kept for the
+/// Alfonso's head scope, so they see the same handed-over tabs. The
 /// person lends tabs to the agent, so this custody survives a chat epoch
 /// change, unlike the agent's own browser session. Other scopes keep their
 /// inbound route key; conversation identity alone confers no tab access.

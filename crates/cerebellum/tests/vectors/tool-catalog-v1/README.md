@@ -40,7 +40,9 @@ digest pins, ask the provider that will serve the call.
     `list_apps`, and `wait`; `CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION`
     affects `press_element`, `press_point`, and `write_text`; `open_app` needs
     both. `CEREBELLUM_INPUT_REVIEW_REVISION`, `CEREBELLUM_ATTENDANCE_CONTRACT_OWNER`,
-    and `CEREBELLUM_ATTENDANCE_CONTRACT_REVISION` affect `type` and `keys`.
+    and `CEREBELLUM_ATTENDANCE_CONTRACT_REVISION` affect `type` and `keys`. The
+    last two name the module that owns the attendance schema the input dispatch
+    gate reads, and that schema's revision.
     `CEREBELLUM_GLOBAL_DISPATCH_REVIEW_REVISION` and
     `CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION` affect the `takeover_*` rows.
     `CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION` also affects click
