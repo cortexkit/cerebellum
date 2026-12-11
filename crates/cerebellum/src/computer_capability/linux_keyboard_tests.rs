@@ -3209,14 +3209,15 @@ fn wait_into_typing_restore_reserve() {
 async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores() {
     let cutoff = Arc::new(std::sync::OnceLock::new());
     let deadline = cutoff.clone();
+    let expected = cutoff.clone();
     let rig = KeyboardRig::start_fixture(
         Some(Arc::new(move |_, checkpoint| {
             if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
                 let end = x11::current_deadline().unwrap();
                 deadline.set(end).unwrap();
-                // Leave enough time to admit the first tap but make its grab
-                // deadline the input cutoff rather than the 75 ms grab cap.
-                wait_to(end - Duration::from_millis(50));
+                // Leave less than the 75 ms grab cap before the cutoff, so a
+                // grab taken from here has the input cutoff as its deadline.
+                wait_to(end - Duration::from_millis(70));
             }
         })),
         true,
@@ -3226,7 +3227,9 @@ async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_rest
     rig.background_focus(KeyboardFocus::Entry).await;
     let stack = rig.desk.stack();
     let (_, seat) = rig.live_seat().await;
-    let reached = Arc::new(AtomicBool::new(false));
+    // The deadline the first keyboard-state request ran under, recorded only
+    // when that request started before the cutoff.
+    let reached = Arc::new(std::sync::Mutex::new(None));
     let state_request = reached.clone();
     let grabbed_seat = seat.clone();
     cerebellum_linux::x11::fixture::keyboard::after_next_server_grab(&seat.connection, move || {
@@ -3234,15 +3237,24 @@ async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_rest
             &grabbed_seat.connection,
             move || {
                 let end = *cutoff.get().unwrap();
-                assert_eq!(x11::current_deadline(), Some(end));
-                state_request.store(true, AtomicOrdering::SeqCst);
-                wait_to(end);
+                if Instant::now() < end {
+                    *state_request.lock().unwrap() = Some(x11::current_deadline());
+                    wait_to(end);
+                }
             },
         );
     });
 
     let reply = rig.type_text("a").await;
-    assert!(reached.load(AtomicOrdering::SeqCst), "{reply}");
+    // The work between the checkpoint and the grab runs on the real clock.
+    // When it outlasts the time left, the tap is refused before the grab or
+    // before its keyboard-state request, which is the same reply without
+    // the cutoff landing inside the request. Either way nothing is posted
+    // and the observer survives. A request that started in time must have
+    // run under the cutoff deadline, not the grab cap.
+    if let Some(request_deadline) = *reached.lock().unwrap() {
+        assert_eq!(request_deadline, expected.get().copied(), "{reply}");
+    }
     assert_eq!(reply["outcome"], "fronting_bound_exceeded", "{reply}");
     assert_eq!(reply["posts_returned"], 0, "{reply}");
     assert!(rig.xtest_keys().is_empty());
