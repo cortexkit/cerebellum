@@ -835,6 +835,78 @@ mod tests {
     use cerebellum_linux::x11::fixture::button;
 
     #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn native_x11_posting_cutoff_during_release_grab_still_sends_up() {
+        let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
+        let x = &seat.connection;
+        let peer = x.reopen_proven().unwrap();
+        let owner = x11::fixture::keyboard::PeerWindow::open(&display, Some(x.root()));
+        let target = Arc::new(seat.record(owner.window).unwrap());
+        let press = PointerPress::new(target.clone(), target).unwrap();
+        x.post_pointer_motion((45, 45)).unwrap();
+        let before = seat.sample().unwrap();
+        let mut capture = None;
+        seat.post_pointer(
+            Event::Button(LEFT, true),
+            before.inputs,
+            None,
+            &mut capture,
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner.button_events(), [(owner.window, LEFT, true)]);
+        assert!(buttons_match(&seat, Some(LEFT)).unwrap());
+
+        let cutoff = Instant::now() + Duration::from_millis(30);
+        button::after_next_server_grab(x, move || {
+            std::thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() >= cutoff);
+        });
+        button::before_next_button_release(x, |x| {
+            assert!(x11::current_deadline().is_some_and(|end| Instant::now() < end));
+            assert_eq!(
+                x.post_pointer_button(LEFT, true),
+                Err(x11::Error::Connection)
+            );
+            assert_eq!(x.post_pointer_motion((46, 46)), Err(x11::Error::Connection));
+        });
+        let posted = {
+            let _posting = x11::bracket_scope(cutoff);
+            let posted = seat.post_pointer(
+                Event::Button(LEFT, false),
+                before.inputs,
+                Some(&press),
+                &mut capture,
+                || Ok(()),
+            );
+            assert_eq!(
+                x.post_pointer_button(LEFT, true),
+                Err(x11::Error::Connection)
+            );
+            posted
+        };
+        let masters = peer.all_master_pointer_buttons().unwrap();
+        assert!(!masters.is_empty());
+        assert!(
+            masters
+                .iter()
+                .all(|(_, mask)| mask.iter().all(|&word| word == 0)),
+            "owed up did not clear the server's hold: post_error={:?}, buttons={masters:?}",
+            posted.as_ref().err()
+        );
+        assert!(
+            posted.unwrap().is_err(),
+            "late attribution must not be accepted"
+        );
+        x.check()
+            .expect("the release grab must unwind on the retained wire");
+    }
+
+    #[test]
     #[ignore = "requires the hosted GTK 4 fixture and private Xvfb/Openbox"]
     fn native_x11_gtk4_release_receipt() {
         // GTK 4.14's accessibility API reports a zero screen origin. Measure

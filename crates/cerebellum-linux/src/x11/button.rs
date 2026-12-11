@@ -2,28 +2,56 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
-use super::{check_request_deadline, Connection, Error, GrabScope};
+use super::{
+    bracket_scope, check_request_deadline, ButtonCapture, Connection, Error, GrabScope, IoLimit,
+    IoScope, IO_LIMIT, READ_REQUEST_WRITE_GRACE,
+};
 
 impl Connection {
     pub fn grab_server(&self) -> Result<ServerGrab<'_>, Error> {
         check_request_deadline()?;
-        let grab = ServerGrab {
-            x: self,
-            _scope: self.grab_scope(),
-            #[cfg(feature = "x11-test-support")]
-            started: std::time::Instant::now(),
-        };
         // Arm cleanup before waiting for the reply: a failed round trip does
         // not say whether the server already processed GrabServer.
-        self.wire.grab_server()?.check()?;
-        #[cfg(feature = "x11-test-support")]
-        {
-            let hook = self.button_probe.lock().unwrap().after_grab.take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        let grab = ServerGrab::arm(self);
+        grab.confirm()?;
         Ok(grab)
+    }
+
+    /// Pair an already posted (or possibly posted) down. If the temporary
+    /// window for trapping misrouted releases cannot be placed, send the up
+    /// anyway and return no catcher ID.
+    pub fn release_pointer_button(
+        &self,
+        button: u8,
+        capture: &mut Option<ButtonCapture<'_>>,
+    ) -> Result<Option<u32>, Error> {
+        let _release = IoScope::enter(IoLimit::PointerRelease);
+        // Give the up and teardown their own time even if trying to contain
+        // the up uses the entire setup allowance. The armed grab stays on
+        // this wire until after the up, even if its check did not come back.
+        let setup_end = std::time::Instant::now() + IO_LIMIT;
+        let finish_end = setup_end + READ_REQUEST_WRITE_GRACE;
+        let _cleanup = bracket_scope(finish_end + IO_LIMIT);
+        let grab = ServerGrab::arm(self);
+        let catcher = {
+            let _setup = bracket_scope(setup_end);
+            let _finish = IoScope::enter(IoLimit::FinishWrite(finish_end));
+            grab.confirm()
+                .and_then(|()| grab.release_window())
+                .ok()
+                .filter(|window| {
+                    self.root_pointer()
+                        .is_ok_and(|(_, child)| child == window.id())
+                })
+        };
+        self.post_pointer_button(button, false)?;
+        if capture
+            .as_mut()
+            .is_some_and(|capture| capture.stop().is_err())
+        {
+            *capture = None;
+        }
+        Ok(catcher.map(|window| window.id()))
     }
 }
 
@@ -35,6 +63,27 @@ pub struct ServerGrab<'a> {
 }
 
 impl ServerGrab<'_> {
+    fn arm(x: &Connection) -> ServerGrab<'_> {
+        ServerGrab {
+            x,
+            _scope: x.grab_scope(),
+            #[cfg(feature = "x11-test-support")]
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn confirm(&self) -> Result<(), Error> {
+        self.x.wire.grab_server()?.check()?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let hook = self.x.button_probe.lock().unwrap().after_grab.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        Ok(())
+    }
+
     pub fn release_window(&self) -> Result<ReleaseWindow<'_>, Error> {
         check_request_deadline()?;
         let x = self.x;
