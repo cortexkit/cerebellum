@@ -590,7 +590,7 @@ fn answer(service: &ScriptedCingulate, decision: &str) -> Value {
         .find(|(method, _)| method == wire::CONSENT_REQUEST)
         .expect("card request");
     assert_eq!(request["require_presence"], true);
-    assert_eq!(request["title"], "Let this Alfonso use Calendar?");
+    assert_eq!(request["title"], "Allow Calendar?");
     json!({"elicitation_id": ASK, "state": "answered", "answered_choice_id": decision,
         "picks_digest": request["picks_digest"], "presence": "verified",
         "selections": {"calendar": [request["card_picks"]["sections"][0]["options"][1]["id"]]}})

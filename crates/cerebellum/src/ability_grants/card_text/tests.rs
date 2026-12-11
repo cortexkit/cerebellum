@@ -39,10 +39,7 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
         (Some(b"invalid".as_slice()), "b"),
     ] {
         let name = read_name(&Entorhinal(reply), agent).await;
-        assert_eq!(
-            title("Calendar", name.as_deref()),
-            "Let this Alfonso use Calendar?"
-        );
+        assert_eq!(title("Calendar", name.as_deref()), "Allow Calendar?");
         assert_eq!(
             summary("Calendar", name.as_deref()),
             "Turn on Calendar for this Alfonso"
@@ -65,7 +62,7 @@ fn publisher_and_authority_lines_have_exact_wording() {
         ]
     );
     assert_eq!((ALLOW, DECLINE), ("Allow", "Decline"));
-    assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already open. Turn it on on the Alfonso's settings page, or ask again after it expires.");
+    assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page.");
 }
 
 #[test]
