@@ -506,7 +506,9 @@ impl Fixture {
                             id: message.id,
                             epoch,
                             body: MessageBody::Dispatched {
-                                input_dispatched: input,
+                                input_dispatched: native_select::dispatch_acknowledgement(
+                                    &command, input,
+                                ),
                             },
                         });
                         let body = match result {
@@ -884,7 +886,7 @@ fn execute(
     {
         return Err("frame_ambiguous".into());
     }
-    let input = native_selection
+    let mut input = native_selection
         || commands.iter().any(|command| {
             command["method"].as_str().unwrap().starts_with("Input.")
                 || command["method"] == "DOM.focus"
@@ -940,16 +942,12 @@ fn execute(
     let mut dom_enabled = false;
     for command in commands {
         let method = command["method"].as_str().unwrap();
-        let failure = match &state.fail_method {
-            Some((failing, code, message)) if *failing == method => {
-                Some(json!({"code":code,"message":message}))
-            }
-            // Chrome refuses a flattened document before DOM.enable.
-            _ if method == "DOM.getFlattenedDocument" && !dom_enabled => {
-                Some(json!({"code":-32000,"message":"DOM agent hasn't been enabled"}))
-            }
-            _ => None,
-        };
+        let failure = native_select::configured_cdp_failure(method, &state.fail_method, &mut input)
+            .or_else(|| {
+                // Chrome refuses a flattened document before DOM.enable.
+                (method == "DOM.getFlattenedDocument" && !dom_enabled)
+                    .then(|| json!({"code":-32000,"message":"DOM agent hasn't been enabled"}))
+            });
         if let Some(error) = failure {
             state.fail_method = None;
             // The extension stops a plan at its first CDP error.

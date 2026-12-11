@@ -1,5 +1,32 @@
 use super::*;
 
+pub(super) fn dispatch_acknowledgement(plan: &Value, input: bool) -> bool {
+    // The extension acknowledges the native selection plan before it sends
+    // any CDP commands. Only the extension's final reply can confirm input.
+    input
+        && !plan["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|step| step["method"] == input::NATIVE_SELECT_METHOD)
+}
+
+pub(super) fn configured_cdp_failure(
+    method: &str,
+    failure: &Option<(&'static str, i64, String)>,
+    input: &mut bool,
+) -> Option<Value> {
+    let (failing, code, message) = failure.as_ref()?;
+    if method == input::NATIVE_SELECT_METHOD
+        && matches!(*failing, "Page.createIsolatedWorld" | "DOM.resolveNode")
+    {
+        *input = false;
+    } else if *failing != method {
+        return None;
+    }
+    Some(json!({"code":code,"message":message}))
+}
+
 pub(super) fn runtime_result(inputs: &mut Vec<String>, reverted: bool) -> Value {
     inputs.push(input::NATIVE_SELECT_METHOD.into());
     let value = if reverted {
@@ -80,17 +107,44 @@ async fn reverted_native_option_reports_attempted_input_without_success() {
 }
 
 #[tokio::test]
-async fn native_option_command_error_does_not_promise_that_selection_never_ran() {
-    let fixture = fixture();
-    let (_, _, args) = prepare(&fixture).await;
-    fixture.state.lock().unwrap().fail_method = Some((
-        input::NATIVE_SELECT_METHOD,
-        -32000,
-        "Chrome debugger command failed".into(),
-    ));
-    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+async fn native_option_preparation_error_is_refused_without_dispatch() {
+    for method in ["Page.createIsolatedWorld", "DOM.resolveNode"] {
+        let (fixture, reply) = selection_with_cdp_error(method).await;
+        assert_eq!(reply["outcome"], "refused", "{method}: {reply}");
+        assert_eq!(reply["reason"], "cdp_error", "{method}: {reply}");
+        assert_eq!(reply["input_dispatched"], false, "{method}: {reply}");
+        assert_selection_journal(&fixture, "refused", false).await;
+    }
+}
+
+#[tokio::test]
+async fn native_option_error_after_dispatch_keeps_the_result_unknown() {
+    let (fixture, reply) = selection_with_cdp_error(input::NATIVE_SELECT_METHOD).await;
     assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
     assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_selection_journal(&fixture, "outcome_unknown", true).await;
+}
+
+async fn selection_with_cdp_error(method: &'static str) -> (Fixture, Value) {
+    let fixture = fixture();
+    let (_, _, args) = prepare(&fixture).await;
+    fixture.state.lock().unwrap().fail_method =
+        Some((method, -32000, "Chrome debugger command failed".into()));
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    (fixture, reply)
+}
+
+async fn assert_selection_journal(fixture: &Fixture, outcome: &str, dispatched: bool) {
+    let journal = fixture.planes.browser.journal_export_for_test().await;
+    let settlement = journal
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|row| row["detail"].clone())
+        .find(|detail| detail["browser"] == "user" && detail["action"] == "click")
+        .expect("click settlement was journaled");
+    assert_eq!(settlement["outcome"], outcome, "{settlement}");
+    assert_eq!(settlement["input_dispatched"], dispatched, "{settlement}");
 }
 
 #[tokio::test]
