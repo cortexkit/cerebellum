@@ -259,6 +259,23 @@ export CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION="app-use-fronting-review/v2@c
 # refusal.
 export CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION="takeover-pointer-fronting-review/v2@c1b894e8"
 
+# Linux desktop control (X11 sessions; Wayland reads and presses only). Each
+# key admits its own rows and was minted by SUBC after source review; the v2
+# re-mints are recorded in subconscious
+# .cortexkit/internal-docs/audits/2026-12-11-linux-key-remint-v2.md.
+#   - app identity: which installed program a running process is, from the
+#     package manager's record and the program file;
+#   - semantic: reading and pressing through the accessibility bus, bound to
+#     the proven session and server;
+#   - X11 capture: pictures of one application's windows;
+#   - X11 takeover: agent mouse gestures, with every pressed button released.
+# The README's Platforms section states what other programs on the same
+# account can still do; these keys depend on that text shipping with them.
+export CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION="linux-app-identity-review/v2@91b90fc2"
+export CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION="linux-semantic-review/v2@91b90fc2"
+export CEREBELLUM_LINUX_X11_CAPTURE_REVIEW_REVISION="linux-x11-capture-review/v2@6e416910"
+export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/v2@49e38318"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
