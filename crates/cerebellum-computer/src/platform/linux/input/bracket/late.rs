@@ -1,6 +1,6 @@
 //! Window-bound cleanup of a target that the window manager may activate after the reply.
 
-use super::{Restore, Target, WindowRecord, POLL, RESTORE_WAIT};
+use super::{Restore, Target, WindowRecord, WindowState, POLL, RESTORE_WAIT};
 use crate::dispatch::RestoreOutcome;
 use crate::platform::linux::input::{ActiveChanges, EndpointFocus};
 use cerebellum_linux::x11;
@@ -41,6 +41,11 @@ pub(super) struct History {
     target_requests: u64,
     previous_requests: u64,
     focus: CoreTransition,
+    /// No active window was published when the front was requested; the
+    /// previous window came from X keyboard focus instead.
+    initial_none: bool,
+    /// The sequence of the active-window read taken with this history.
+    sequence: u64,
 }
 
 /// The observer's state just before the synchronous return request, so the
@@ -61,9 +66,9 @@ impl History {
         self,
         restore: &Restore,
         previous: &WindowRecord,
-    ) -> Option<SentBaseline> {
-        let observed = self.changes_after(restore, previous, false, false).ok()?;
-        Some(SentBaseline {
+    ) -> Result<SentBaseline, LateRestoreStatus> {
+        let observed = self.changes_after(restore, previous, false, false)?;
+        Ok(SentBaseline {
             changes: observed.active.count,
             focus: observed.focus.reversed(),
             none: None,
@@ -71,7 +76,14 @@ impl History {
         })
     }
 
-    pub(super) fn before_request(target: &Target<'_>, previous: Option<u32>) -> Option<Self> {
+    /// `initial` is the active window read when the bracket began, `None`
+    /// when the previous window came from X keyboard focus. The history is
+    /// only usable while that reading still holds.
+    pub(super) fn before_request(
+        target: &Target<'_>,
+        initial: Option<u32>,
+        previous: Option<u32>,
+    ) -> Option<Self> {
         let previous = previous?;
         let seat = target.seat;
         seat.connection.watch_active_window().ok()?;
@@ -82,7 +94,9 @@ impl History {
         seat.connection.watch_core_focus(previous).ok()?;
         seat.connection.watch_core_focus(target.window.id).ok()?;
         seat.consume(&mut observer, None, None).ok()?;
-        if target.read_active().ok()? != Some(previous) {
+        let (active, sequence) =
+            super::read_active_window(&seat.connection, Some(&target.none_sequence)).ok()?;
+        if active != initial || initial.is_some_and(|id| id != previous) {
             return None;
         }
         let target = observer.watches.get(&target.window.id)?;
@@ -96,6 +110,8 @@ impl History {
                 from: previous.focus,
                 to: target.focus,
             },
+            initial_none: initial.is_none(),
+            sequence,
         })
     }
 
@@ -205,6 +221,8 @@ struct ActivationTransition {
     to: u32,
     baseline: u64,
     saw_no_active: bool,
+    /// No active window was published at the baseline.
+    starts_empty: bool,
 }
 
 impl ActivationTransition {
@@ -214,6 +232,7 @@ impl ActivationTransition {
             to,
             baseline,
             saw_no_active: false,
+            starts_empty: false,
         }
     }
 
@@ -225,6 +244,8 @@ impl ActivationTransition {
     ) -> Result<bool, LateRestoreStatus> {
         let changes = notifications.count.wrapping_sub(self.baseline);
         match active {
+            // Still the empty property the front started from.
+            None if self.starts_empty && changes == 0 => Ok(false),
             // Some window managers publish None during FocusOut. Accept it
             // only if the read can be tied to a single notification.
             None if one_before_read(changes, notifications.last_two, read_sequence) => {
@@ -277,7 +298,14 @@ impl Restore {
         let x = &self.seat.connection;
         let target = self.target.id;
         let mut transition = ActivationTransition::new(previous.id, target, 0);
-        let mut earlier_none = self.none_sequence.get().copied();
+        transition.starts_empty = history.initial_none;
+        // A None read before the history was taken is the empty property
+        // the front started from, not a transition to prove.
+        let mut earlier_none = self
+            .none_sequence
+            .get()
+            .copied()
+            .filter(|&sequence| !(history.initial_none && sequence <= history.sequence));
         let mut focus = history.focus;
         let mut restore_end = None;
         let mut restacked = false;
@@ -326,68 +354,111 @@ impl Restore {
                 // The session check can use other X connections, which the
                 // server grab below would stall: check it first.
                 (self.epoch)().map_err(|_| Coverage)?;
-                let _grab_scope = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
-                let _grab = x.grab_server().map_err(|_| Coverage)?;
-                let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
-                if active != Some(expected)
-                    || previous.viewable_incarnation() != Ok(true)
-                    || self.target.viewable_incarnation() != Ok(true)
-                {
-                    return Err(Stale);
-                }
-                let needs_restack = if restore_end.is_some() {
-                    let stack = x.client_stack().map_err(|_| Coverage)?;
-                    let index = stack.iter().position(|&id| id == target).ok_or(Stale)?;
-                    stack.get(index + 1).copied() != self.above_id
-                } else {
-                    false
-                };
-                let will_restack = needs_restack && !restacked;
-                if will_restack
-                    && self
-                        .above
-                        .as_ref()
-                        .is_some_and(|above| above.viewable_incarnation() != Ok(true))
-                {
-                    return Err(Stale);
-                }
-                let final_observed = match history.changes_after(
-                    self,
-                    previous,
-                    restore_end.is_some(),
-                    will_restack,
-                ) {
-                    Err(Person) if restore_end.is_some() => return Ok(SentWithInputObserved),
-                    result => result?,
-                };
-                if final_observed.active.count != observed.active.count
-                    || !focus.landed(final_observed.focus, read_sequence)?
-                    || stopped()
-                {
-                    return Err(Stale);
-                }
-                if restore_end.is_none() {
-                    x.request_active(previous.id, Some(target))
-                        .map_err(|_| WmRefused)?;
-                    #[cfg(feature = "test-support")]
-                    self.seat
-                        .restore_checkpoint(super::super::restore_fixture::Checkpoint::RestoreSent);
-                    match history.changes_after(self, previous, true, false) {
-                        Err(Person) => return Ok(SentWithInputObserved),
-                        result => {
-                            result?;
-                        }
+                let _finish = x11::read_cleanup_scope(end);
+                let reads = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
+                let grab = x.grab_server().map_err(|_| Coverage)?;
+                let decided = (|| -> Result<Option<LateRestoreStatus>, LateRestoreStatus> {
+                    // Every fact below comes from one snapshot under this grab.
+                    let snapshot = self.read_snapshot().map_err(|_| Coverage)?;
+                    let read_sequence = snapshot.sequence;
+                    let landing = if restore_end.is_some() {
+                        previous.id
+                    } else {
+                        target
+                    };
+                    if snapshot.active != Some(expected)
+                        || !snapshot.focus_in(landing)
+                        || !snapshot
+                            .previous
+                            .is_some_and(|state| state.is_ok_and(WindowState::usable))
+                        || !snapshot.target.usable()
+                    {
+                        return Err(Stale);
                     }
-                    restore_end = Some(end.min(Instant::now() + RESTORE_WAIT));
-                    transition =
-                        ActivationTransition::new(target, previous.id, final_observed.active.count);
-                    focus = final_observed.focus.reversed();
-                } else if !needs_restack {
-                    return Ok(Restored);
-                } else if will_restack {
-                    x.request_restack(target, self.above_id)
-                        .map_err(|_| WmRefused)?;
-                    restacked = true;
+                    let needs_restack = if restore_end.is_some() {
+                        if !snapshot.stack.contains(&target) {
+                            return Err(Stale);
+                        }
+                        !snapshot.stack_restored(target, self.above_id)
+                    } else {
+                        false
+                    };
+                    let will_restack = needs_restack && !restacked;
+                    if will_restack
+                        && snapshot
+                            .above
+                            .is_some_and(|above| !above.is_ok_and(WindowState::usable))
+                    {
+                        return Err(Stale);
+                    }
+                    let final_observed = match history.changes_after(
+                        self,
+                        previous,
+                        restore_end.is_some(),
+                        will_restack,
+                    ) {
+                        Err(Person) if restore_end.is_some() => {
+                            return Ok(Some(SentWithInputObserved))
+                        }
+                        result => result?,
+                    };
+                    if final_observed.active.count != observed.active.count
+                        || !focus.landed(final_observed.focus, read_sequence)?
+                        || stopped()
+                    {
+                        return Err(Stale);
+                    }
+                    if restore_end.is_none() || will_restack || !needs_restack {
+                        // Grab-safe: no request on another X connection.
+                        // It also runs before reporting `restored`, so the
+                        // proof is from the session still in use.
+                        (self.revalidate)().map_err(|_| Coverage)?;
+                    }
+                    if restore_end.is_none() {
+                        x.request_active(previous.id, Some(target))
+                            .map_err(|_| WmRefused)?;
+                        #[cfg(feature = "test-support")]
+                        self.seat.restore_checkpoint(
+                            super::super::restore_fixture::Checkpoint::RestoreSent,
+                        );
+                        match history.changes_after(self, previous, true, false) {
+                            Err(Person) => return Ok(Some(SentWithInputObserved)),
+                            result => {
+                                result?;
+                            }
+                        }
+                        restore_end = Some(end.min(Instant::now() + RESTORE_WAIT));
+                        transition = ActivationTransition::new(
+                            target,
+                            previous.id,
+                            final_observed.active.count,
+                        );
+                        focus = final_observed.focus.reversed();
+                    } else if !needs_restack {
+                        // The session recheck above can take time: a watch
+                        // cancelled or past its bound meanwhile must not
+                        // record a success.
+                        #[cfg(feature = "test-support")]
+                        self.seat.restore_checkpoint(
+                            super::super::restore_fixture::Checkpoint::LateRestoreRevalidated,
+                        );
+                        if stopped() {
+                            return Err(Stale);
+                        }
+                        if Instant::now() >= until {
+                            return Err(WmRefused);
+                        }
+                        return Ok(Some(Restored));
+                    } else if will_restack {
+                        x.request_restack(target, self.above_id)
+                            .map_err(|_| WmRefused)?;
+                        restacked = true;
+                    }
+                    Ok(None)
+                })();
+                super::snapshot::release(reads, grab);
+                if let Some(status) = decided? {
+                    return Ok(status);
                 }
             }
             drop(_lane);
