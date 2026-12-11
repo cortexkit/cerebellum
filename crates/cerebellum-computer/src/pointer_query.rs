@@ -94,6 +94,8 @@ pub fn answer_request(
 pub struct Client {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     replies: Mutex<mpsc::Receiver<Result<Reply, &'static str>>>,
+    #[cfg(test)]
+    frozen_now: Option<Instant>,
 }
 
 impl Client {
@@ -106,6 +108,8 @@ impl Client {
         Self {
             writer,
             replies: Mutex::new(replies),
+            #[cfg(test)]
+            frozen_now: None,
         }
     }
 
@@ -133,12 +137,20 @@ impl Client {
         })
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.frozen_now {
+            return now;
+        }
+        Instant::now()
+    }
+
     fn request<T: Serialize>(
         &self,
         timeout: Duration,
         request: impl FnOnce(u64) -> T,
     ) -> Result<Option<u32>, &'static str> {
-        let deadline = Instant::now() + timeout;
+        let deadline = self.now() + timeout;
         let replies = self
             .replies
             .try_lock()
@@ -155,7 +167,7 @@ impl Client {
             .write_all(&bytes)
             .map_err(|_| "mouse-down recipient helper request write failed")?;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.now());
             let reply = replies
                 .recv_timeout(remaining)
                 .map_err(|error| match error {
@@ -167,12 +179,12 @@ impl Client {
                     }
                 })??;
             if reply.pointer_query_id != id {
-                if Instant::now() >= deadline {
+                if self.now() >= deadline {
                     return Err("mouse-down recipient helper reply timed out");
                 }
                 continue;
             }
-            if Instant::now() >= deadline {
+            if self.now() >= deadline {
                 return Err("mouse-down recipient helper reply timed out");
             }
             if reply.window == Some(0) {
@@ -221,6 +233,17 @@ pub fn window_at_until(point: [f64; 2], deadline: Instant) -> Result<Option<u32>
 mod tests {
     use super::*;
 
+    fn client_with_frozen_clock(
+        writer: impl Write + Send + 'static,
+        replies: mpsc::Receiver<Result<Reply, &'static str>>,
+    ) -> Client {
+        let mut client = Client::new(Arc::new(Mutex::new(Box::new(writer))), replies);
+        // The writer queues replies before the client starts receiving them.
+        // Freeze the deadline clock so a pause can't turn protocol checks into timeout checks.
+        client.frozen_now = Some(Instant::now());
+        client
+    }
+
     #[test]
     fn readiness_barrier_sends_no_hit_test_or_drawing_and_matches_its_id() {
         struct ReadyAnswer(mpsc::Sender<Result<Reply, &'static str>>);
@@ -258,7 +281,7 @@ mod tests {
             }
         }
         let (tx, rx) = mpsc::channel();
-        let client = Client::new(Arc::new(Mutex::new(Box::new(ReadyAnswer(tx)))), rx);
+        let client = client_with_frozen_clock(ReadyAnswer(tx), rx);
         assert_eq!(client.wait_ready(QUERY_TIMEOUT), Ok(()));
     }
 
@@ -346,7 +369,7 @@ mod tests {
     #[test]
     fn stale_reply_is_discarded_instead_of_authorizing_the_next_query() {
         let (tx, rx) = mpsc::channel();
-        let client = Client::new(Arc::new(Mutex::new(Box::new(Answer(tx)))), rx);
+        let client = client_with_frozen_clock(Answer(tx), rx);
         for _ in 0..2 {
             assert_eq!(client.window_at([10.0, 20.0], QUERY_TIMEOUT), Ok(Some(42)));
         }
