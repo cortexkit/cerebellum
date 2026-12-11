@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use subc_control::{ClientControlRequest, ClientControlResponse};
+use subc_control::{CatalogState, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
     ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -1561,14 +1561,14 @@ async fn send_control_request(
         .expect("real subc connection remains open")
 }
 
-/// Poll the daemon catalog until cerebellum registers.
+/// Poll until cerebellum registers, not just until its installed entry appears.
 ///
 /// The bound is wall-clock rather than an iteration count.  An iteration count
 /// silently encodes an assumption about how long one poll takes, and this test
 /// spawns a real daemon and a real module process while the rest of the
 /// workspace suite competes for the same cores -- exactly when a poll is
 /// slowest.  A generous wall-clock deadline costs nothing on an idle machine
-/// (the loop returns as soon as the module appears) and still fails a genuinely
+/// (the loop returns as soon as the module registers) and still fails a genuinely
 /// unregistrable module, just later.
 async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlResponse {
     let deadline = std::time::Instant::now() + HANG_GUARD;
@@ -1587,7 +1587,9 @@ async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlRes
         assert_eq!(frame.header.ty, FrameType::Response);
         let response: ClientControlResponse = serde_json::from_slice(&frame.body).unwrap();
         if let ClientControlResponse::CatalogList { modules, .. } = &response {
-            if modules.iter().any(|module| module.module_id == MODULE_ID) {
+            if modules.iter().any(|module| {
+                module.module_id == MODULE_ID && module.state == Some(CatalogState::Running)
+            }) {
                 return response;
             }
         }

@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use subc_control::{ClientControlRequest, ClientControlResponse, ConsumerIdentity};
+use subc_control::{CatalogState, ClientControlRequest, ClientControlResponse, ConsumerIdentity};
 use subc_protocol::scope::{ScopeAttributes, ScopeCarrier, ScopeKind, ScopeRecord, ScopeSelector};
 use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
 use subc_protocol::{
@@ -402,9 +402,12 @@ impl Fixture {
                 if let ClientControlResponse::CatalogList { modules, .. } =
                     serde_json::from_slice(&frame.body).unwrap()
                 {
-                    if let Some(entry) =
-                        modules.iter().find(|entry| entry.module_id == "cerebellum")
-                    {
+                    // The catalog can list the installation before the module can accept binds.
+                    if let Some(entry) = modules.iter().find(|entry| {
+                        entry.module_id == "cerebellum"
+                            && entry.state == Some(CatalogState::Running)
+                            && entry.ready
+                    }) {
                         let tools = entry
                             .roles
                             .iter()
@@ -428,7 +431,7 @@ impl Fixture {
             }
         })
         .await
-        .expect("supervised cerebellum registers");
+        .expect("supervised cerebellum is ready for route binds");
         if let Some((_, bus)) = &bus {
             bus.wait_for_drain(STARTUP).await;
         }

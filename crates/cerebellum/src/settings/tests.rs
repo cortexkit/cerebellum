@@ -29,31 +29,64 @@ fn defaults(status: ConfigStatus) -> ConfigView {
 #[test]
 fn managed_settings_schema_passes_canonical_validation() {
     let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
-    Schema::new(declaration.schema).unwrap().digest().unwrap();
+    subc_config::Schema::new(declaration.schema)
+        .unwrap()
+        .digest()
+        .unwrap();
+}
+
+#[test]
+fn settings_schema_refuses_a_looser_locked_safety_preset() {
+    let mut declaration = schema_declaration();
+    let presets =
+        &mut declaration["properties"]["browser"]["properties"]["website_approval"]["x-ck-safety"];
+    assert_eq!(presets["locked"]["value"], "each_site");
+    presets["locked"]["value"] = json!("all_sites");
+    let refusal = subc_config::Schema::new(declaration).unwrap_err();
+    assert_eq!(refusal.code, subc_config::RefusalCode::SchemaInvalid);
+    assert_eq!(refusal.path, BROWSER_WEBSITE_APPROVAL);
 }
 
 #[test]
 fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
     let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
     let schema = Schema::new(declaration.schema).unwrap();
-    for (group, name, order, default) in [
+    for (group, name, order, default, presets) in [
         (
             "browser",
             "website_approval",
             json!(["all_sites", "each_site"]),
             json!("each_site"),
+            json!({
+                "open": {"value": "all_sites", "line": "One approval covers every website"},
+                "balanced": {"value": "each_site", "line": "Each new website asks you"},
+                "careful": {"value": "each_site", "line": "Each new website asks you"},
+                "locked": {"value": "each_site", "line": "Each new website asks you"},
+            }),
         ),
         (
             "user_browser",
             "website_approval",
             json!(["all_sites", "each_site"]),
             json!("each_site"),
+            json!({
+                "open": {"value": "all_sites", "line": "One approval covers every website in tabs you hand over"},
+                "balanced": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+                "careful": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+                "locked": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+            }),
         ),
         (
             "computer_use",
             "app_approval",
             json!(["signed_apps", "each_app"]),
             json!("each_app"),
+            json!({
+                "open": {"value": "signed_apps", "line": "Signed apps don't ask"},
+                "balanced": {"value": "each_app", "line": "Each new app asks you"},
+                "careful": {"value": "each_app", "line": "Each new app asks you"},
+                "locked": {"value": "each_app", "line": "Each new app asks you"},
+            }),
         ),
         #[cfg(takeover_timed_approval_reviewed)]
         (
@@ -61,12 +94,24 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             "takeover_approval",
             json!(["timed", "each_action"]),
             json!("each_action"),
+            json!({
+                "open": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "balanced": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "careful": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "locked": {"value": "each_action", "line": "Each use of your mouse asks you"},
+            }),
         ),
         (
             "approvals",
             "device_check",
             json!([false, true]),
             json!(false),
+            json!({
+                "open": {"value": false, "line": "Approve with a tap"},
+                "balanced": {"value": false, "line": "Approve with a tap"},
+                "careful": {"value": true, "line": "Approve with Face ID or Touch ID"},
+                "locked": {"value": true, "line": "Approve with Face ID or Touch ID"},
+            }),
         ),
     ] {
         let leaf = &schema.normalized()["properties"][group]["properties"][name];
@@ -75,7 +120,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
         assert_eq!(leaf["x-ck-level"], "simple");
         assert_eq!(leaf["x-ck-apply"], "live");
         assert_eq!(leaf["default"], default);
-        assert!(leaf.get("x-ck-safety").is_none());
+        assert_eq!(leaf["x-ck-safety"], presets, "{group}.{name}");
 
         for value in order.as_array().unwrap() {
             let text = json!({group: {name: value}}).to_string();
@@ -575,7 +620,6 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
 #[test]
 fn agent_cursor_is_macos_only() {
     let declaration = schema_declaration();
-    // subc-config 0.1.23 accepts the platforms hint.
     let schema = Schema::new(declaration.clone()).unwrap();
     assert_eq!(
         declaration["properties"]["computer_use"]["properties"]["agent_cursor"]["x-ck-platforms"],
