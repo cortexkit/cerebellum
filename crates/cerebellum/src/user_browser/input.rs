@@ -1,6 +1,8 @@
 use super::*;
 use crate::browser::keys::Key;
 
+pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
+
 pub(super) async fn input(
     context: &Context<'_>,
     tab: &str,
@@ -365,8 +367,8 @@ async fn input_inner(
     let mut steps = Vec::new();
     if native_option {
         steps.push(command(
-            "Runtime.callFunctionOn",
-            json!({"functionDeclaration":functions::CHOOSE_OPTION,"returnByValue":true}),
+            NATIVE_SELECT_METHOD,
+            json!({"backendNodeId":identity.backend_node_id}),
         ));
     } else if keyboard {
         steps.push(command(
@@ -473,9 +475,9 @@ async fn input_inner(
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
-        let commands = if (action == "type" || native_option)
-            && step["method"] == "Runtime.callFunctionOn"
-        {
+        let commands = if native_option {
+            vec![step]
+        } else if action == "type" && step["method"] == "Runtime.callFunctionOn" {
             if args["clear_first"] != true
                 && matches!(
                     classification.effective_input_type.as_deref(),
