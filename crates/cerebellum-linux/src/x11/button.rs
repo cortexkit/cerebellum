@@ -55,6 +55,10 @@ impl Connection {
     /// client without a ClientPointer the first master pointer and keeps
     /// it; QueryPointer is a core request that goes through PickPointer.
     fn resolve_client_pointer(&self) -> Result<u16, Error> {
+        #[cfg(test)]
+        if tests::fail_client_pointer() {
+            return Err(Error::Unreadable);
+        }
         if let Some(master) = self.client_pointer()? {
             return Ok(master);
         }
@@ -70,6 +74,20 @@ impl Connection {
             .xinput_xi_get_client_pointer(x11rb::NONE)?
             .reply()?;
         Ok(reply.set.then_some(reply.deviceid))
+    }
+
+    /// Whether a read inside the release setup shows this client's
+    /// ClientPointer unset or naming a master other than `master`.
+    fn client_pointer_moved(&self, master: Option<u16>) -> bool {
+        let Some(master) = master else {
+            return false;
+        };
+        let read = check_request_deadline()
+            .and_then(|()| {
+                self.release_write(|| Ok(self.wire.xinput_xi_get_client_pointer(x11rb::NONE)?))
+            })
+            .and_then(|request| Ok(request.reply()?));
+        read.is_ok_and(|reply| !reply.set || reply.deviceid != master)
     }
 
     pub fn grab_server(&self) -> Result<ServerGrab<'_>, Error> {
@@ -91,10 +109,12 @@ impl Connection {
         if debt.is_some() || pointer_release_active() || !std::ptr::eq(self, prepared.connection) {
             return Err(Error::Connection);
         }
-        if prepared.route.is_none() {
+        check_request_deadline()?;
+        if prepared.route.is_none() || prepared.posting_master.is_none() {
+            // Without the master the down would use, neither its up nor a
+            // fallback could be checked against a moved ClientPointer.
             return Err(Error::Unreadable);
         }
-        check_request_deadline()?;
         *debt = Some(PointerRelease {
             connection: self,
             button: prepared.button,
@@ -149,6 +169,11 @@ impl Connection {
     /// Pair an already posted (or possibly posted) down. If the temporary
     /// window for trapping misrouted releases cannot be placed, send the up
     /// anyway and return no catcher ID.
+    ///
+    /// If this client's ClientPointer is known to have moved away from the
+    /// master the down went through, send nothing: the up would release the
+    /// other master and leave the down held. The debt stays owed and the
+    /// result is an error, so the caller reports the release as unknown.
     pub fn release_pointer_button(
         &self,
         debt: &mut PointerRelease<'_>,
@@ -179,19 +204,28 @@ impl Connection {
         // Setup expiry stops new optional requests. In-flight writes and
         // teardown use the hard bound: losing the wire would prevent the up.
         let _finish = IoScope::enter(IoLimit::FinishWrite(cleanup_end));
+        // Hold the route through the up so no grab probe on this connection
+        // can redirect it. A busy route only skips the master check below.
+        let route = PointerRoute::try_enter(self);
         // Without a reserved catcher ID, nothing can contain the up, so no
         // server grab is taken either: the owed up goes out uncontained and
         // ungrabbed, and the caller gets no catcher ID.
         let grab = debt.catcher_id.map(|_| ServerGrab::arm(self));
-        let catcher = {
+        let (moved, catcher) = {
             let _setup = bracket_scope(setup_end);
-            grab.as_ref()
+            let confirmed = grab.as_ref().is_some_and(|grab| grab.confirm().is_ok());
+            // With a confirmed grab, no other client can move the
+            // ClientPointer between this read and the up. Without one, a
+            // move in that interval is part of the documented same-user X
+            // client residual. A failed or late read is not a known move:
+            // the owed up still goes out, as a missed setup cutoff never
+            // withholds it.
+            let moved = route.is_some() && self.client_pointer_moved(debt.posting_master);
+            let catcher = grab
+                .as_ref()
+                .filter(|_| confirmed && !moved)
                 .zip(debt.catcher_id)
-                .and_then(|(grab, id)| {
-                    grab.confirm()
-                        .and_then(|()| grab.release_window_with_id(id))
-                        .ok()
-                })
+                .and_then(|(grab, id)| grab.release_window_with_id(id).ok())
                 .map(|window| {
                     let placed = check_request_deadline()
                         .and_then(|()| self.root_pointer())
@@ -204,8 +238,12 @@ impl Connection {
                         })
                         .unwrap_or(false);
                     (window, placed)
-                })
+                });
+            (moved, catcher)
         };
+        if moved {
+            return Err(Error::Unreadable);
+        }
         // A mapped but unverified window must be removed before the fallback
         // up, and its teardown must not run under the shorter setup deadline.
         let catcher = catcher.and_then(|(window, placed)| placed.then_some(window));
@@ -246,10 +284,12 @@ impl PreparedPointerPress<'_> {
 ///
 /// Xorg sends this client's core XTEST pointer input through the master of
 /// a core grab the client holds, and otherwise through its ClientPointer.
-/// The guard is held by every grab probe on the connection, and by a down
-/// or fallback up from reading the ClientPointer until the event is sent,
-/// so the master read is the one the event uses. A busy guard refuses; it
-/// never waits.
+/// The guard is held by every grab probe on the connection (including the
+/// keyboard passive-key batch), and by a down, the first owed up or a
+/// fallback up from reading the ClientPointer until the event is sent, so
+/// the master read is the one the event uses. A busy guard refuses a probe,
+/// a down or a fallback; it never waits. The first owed up still goes out
+/// without the guard, unchecked.
 pub(super) struct PointerRoute<'a>(&'a std::sync::atomic::AtomicBool);
 
 impl<'a> PointerRoute<'a> {
@@ -504,6 +544,11 @@ pub(super) mod tests {
         static WRITE_PRESSURE: Cell<WritePressure> = const { Cell::new(WritePressure::Off) };
         static PRESSURE_REPLY_SEQUENCE: Cell<[u8; 2]> = const { Cell::new([0; 2]) };
         static EXPIRE_CATCHER_REPLY: Cell<bool> = const { Cell::new(false) };
+        static FAIL_CLIENT_POINTER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn fail_client_pointer() -> bool {
+        FAIL_CLIENT_POINTER.replace(false)
     }
 
     pub(super) fn expire_catcher_reply(matched: bool) {
@@ -670,6 +715,29 @@ pub(super) mod tests {
         assert!(x.release_pointer_button(&mut debt, &mut None).is_err());
         assert!(debt.is_owed() && debt.allowance_spent());
         assert_eq!(masters_holding_button_1(&peer), [master]);
+        let keyboard_master = x
+            .wire
+            .xinput_xi_query_device(xinput::Device::ALL_MASTER)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos
+            .into_iter()
+            .find(|info| info.type_ == xinput::DeviceType::MASTER_KEYBOARD)
+            .unwrap()
+            .deviceid;
+        // XKB requests need the extension negotiated on this wire first.
+        {
+            use x11rb::protocol::xkb::ConnectionExt as _;
+            assert!(
+                x.wire
+                    .xkb_use_extension(1, 0)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .supported
+            );
+        }
 
         let refuse_all = |holder: &str| {
             assert_eq!(
@@ -689,6 +757,15 @@ pub(super) mod tests {
                 "down ran while {holder} held the route"
             );
             assert!(second.is_none());
+            let keyboard = x.grab_keyboard_server().unwrap();
+            let mods = keyboard.read_grab_mods(keyboard_master).unwrap();
+            assert_eq!(
+                keyboard.probe_passive_key(x.root(), 38, (keyboard_master, keyboard_master), &mods),
+                Err(Error::Unreadable),
+                "passive key probe ran while {holder} held the route"
+            );
+            keyboard.finish().unwrap();
+            assert!(!x.is_disconnected());
             for (id, mask) in peer.all_master_pointer_buttons().unwrap() {
                 let expected = if id == master { 1 << 1 } else { 0 };
                 assert_eq!(
@@ -752,6 +829,71 @@ pub(super) mod tests {
         x.post_owed_fallback_release(&debt).unwrap();
         assert!(!button_down(&peer));
         x.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_unreadable_posting_master_refuses_the_down() {
+        let (x, peer) = wires();
+        FAIL_CLIENT_POINTER.set(true);
+        let prepared = x.prepare_pointer_press(1);
+        assert!(!FAIL_CLIENT_POINTER.replace(false));
+        assert_eq!(prepared.posting_master(), None);
+        let mut debt = None;
+        assert_eq!(
+            x.post_pointer_press(prepared, &mut debt),
+            Err(Error::Unreadable)
+        );
+        assert!(debt.is_none(), "a refused down left a debt");
+        assert!(!button_down(&peer), "a refused down reached X");
+        x.check().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "x11-test-support")]
+    #[ignore = "requires isolated Xvfb with XI2"]
+    fn xvfb_ungrabbed_first_up_never_follows_a_moved_client_pointer() {
+        use crate::x11::fixture::button::{
+            client_pointer, client_pointer_anchor, second_pointer, set_client_pointer,
+        };
+
+        let (x, peer) = wires();
+        let other = peer.reopen_proven().unwrap();
+        let added = second_pointer(&other);
+        SKIP_PREPARATION.set(true);
+        let prepared = x.prepare_pointer_press(1);
+        assert!(prepared.catcher_id.is_none());
+        let master = prepared.posting_master().unwrap();
+        let mut debt = None;
+        x.post_pointer_press(prepared, &mut debt).unwrap();
+        let mut debt = debt.unwrap();
+        other.post_pointer_button(1, true).unwrap();
+        let anchor = client_pointer_anchor(&x);
+        set_client_pointer(&peer, anchor, added);
+        assert_eq!(client_pointer(&peer, anchor), Some(added));
+        let mut held = masters_holding_button_1(&peer);
+        held.sort_unstable();
+        let mut expected = vec![master, added];
+        expected.sort_unstable();
+        assert_eq!(held, expected);
+
+        let sent = x.release_pointer_button(&mut debt, &mut None);
+        let mut after = masters_holding_button_1(&peer);
+        after.sort_unstable();
+        assert_eq!(
+            after, expected,
+            "the first up released a different master: {sent:?}"
+        );
+        assert_eq!(sent, Err(Error::Unreadable));
+        assert!(debt.is_owed() && debt.allowance_spent());
+        assert_eq!(x.post_owed_fallback_release(&debt), Err(Error::Unreadable));
+        assert_eq!(masters_holding_button_1(&peer).len(), 2);
+
+        // The test owns this private server and releases both holds itself.
+        set_client_pointer(&peer, anchor, master);
+        x.post_pointer_button(1, false).unwrap();
+        other.post_pointer_button(1, false).unwrap();
+        assert!(!button_down(&peer));
     }
 
     #[test]
