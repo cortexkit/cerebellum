@@ -1,6 +1,7 @@
-//! Fixed DOM functions admitted by the extension's SHA-256 allowlist.
-//! Whitespace is part of each digest. Never interpolate page or typed text into
-//! a declaration; CDP parameters carry object identities and text separately.
+//! Fixed DOM functions pinned by the extension protocol. Native option
+//! selection runs in an isolated world, not in caller Runtime plans.
+//! Never interpolate page or typed text into a declaration; CDP parameters
+//! carry object identities and text separately. Whitespace is part of each digest.
 
 pub(super) const SELECT: &str = "function() { if (typeof this.select === 'function') { this.select(); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } }";
 pub(super) const APPEND_CARET: &str = "function() { if (typeof this.setSelectionRange === 'function') { const end = this.value.length; this.setSelectionRange(end, end); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); range.collapse(false); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } return true; }";

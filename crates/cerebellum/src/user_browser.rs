@@ -1266,7 +1266,7 @@ async fn invoke(
         if command["commands"].as_array().is_some_and(|commands| {
             commands
                 .iter()
-                .any(|command| command["params"]["functionDeclaration"] == functions::CHOOSE_OPTION)
+                .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
         }) {
             (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
         } else {
@@ -1385,6 +1385,7 @@ async fn plan(
                 method.starts_with("Input.")
                     || method == "DOM.focus"
                     || method == "Runtime.callFunctionOn"
+                    || method == input::NATIVE_SELECT_METHOD
                     || method == "Emulation.setFocusEmulationEnabled"
                     // A click scrolls its target into view only to measure
                     // it, before any input. For a scroll action, scrolling
@@ -1430,7 +1431,10 @@ async fn plan(
             CommandResult::Error(failure) => {
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
-                refusal["input_dispatched"] = json!(dispatched);
+                // The extension prepares and invokes native selection in one
+                // command. Its error alone does not say whether selection ran.
+                refusal["input_dispatched"] =
+                    json!(dispatched || methods[index] == input::NATIVE_SELECT_METHOD);
                 return Err(refusal);
             }
         }

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn runtime_result(inputs: &mut Vec<String>, reverted: bool) -> Value {
-    inputs.push("Runtime.callFunctionOn".into());
+    inputs.push(input::NATIVE_SELECT_METHOD.into());
     let value = if reverted {
         json!({"selectionConfirmed":false,"value":"ios","selectedIndex":0})
     } else {
@@ -46,7 +46,15 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
     assert_eq!(reply["value"], "mac");
     assert_eq!(reply["selectedIndex"], 1);
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, ["Runtime.callFunctionOn"]);
+    assert_eq!(state.inputs, [input::NATIVE_SELECT_METHOD]);
+    let selection = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .find(|step| step["method"] == input::NATIVE_SELECT_METHOD)
+        .unwrap();
+    assert_eq!(selection["frame_id"], "main");
+    assert_eq!(selection["params"], json!({"backendNodeId":4}));
     assert!(!state
         .commands
         .iter()
@@ -67,8 +75,22 @@ async fn reverted_native_option_reports_attempted_input_without_success() {
     assert!(reply.get("selectedIndex").is_none(), "{reply}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["Runtime.callFunctionOn"]
+        [input::NATIVE_SELECT_METHOD]
     );
+}
+
+#[tokio::test]
+async fn native_option_command_error_does_not_promise_that_selection_never_ran() {
+    let fixture = fixture();
+    let (_, _, args) = prepare(&fixture).await;
+    fixture.state.lock().unwrap().fail_method = Some((
+        input::NATIVE_SELECT_METHOD,
+        -32000,
+        "Chrome debugger command failed".into(),
+    ));
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
 }
 
 #[tokio::test]
@@ -123,6 +145,18 @@ async fn native_option_still_checks_snapshot_person_and_click_tier() {
 }
 
 #[tokio::test]
+async fn revision_seven_refuses_native_selection_before_dispatch() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().extension_revision = Some(Some(7));
+    let (_, _, args) = prepare(&fixture).await;
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 8);
+    assert!(reply["remedy"].as_str().unwrap().contains("reload"));
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+}
+
+#[tokio::test]
 async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
     for revision in [4, 6] {
         let fixture = fixture();
@@ -130,7 +164,7 @@ async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
         let (_, _, args) = prepare(&fixture).await;
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-        assert_eq!(reply["detail"]["required_revision"], 7);
+        assert_eq!(reply["detail"]["required_revision"], 8);
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
 }

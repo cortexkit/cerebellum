@@ -16,15 +16,18 @@ const READ_METHODS = new Set([
 // quad and hit-test queries only observe the page, so they are listed there.
 // Unlisted methods count as mutations. Runtime.callFunctionOn is exempt only
 // for the exact native focus-check function documented as HAS_FOCUS in PROTOCOL.md.
-// CHOOSE_OPTION remains input: like a mouse click, changing selected and firing
-// events requires the interaction epoch recorded by the last page read.
 const INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded"]);
+export const NATIVE_SELECT_METHOD = "Extension.chooseNativeOption";
 
 export function classifyCommand(command) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the extension together");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command", "provide integer ms from 0 to 2000");
     return "wait";
+  }
+  if (command.method === NATIVE_SELECT_METHOD) {
+    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) throw new Refusal("invalid_command", "provide a native option backend node id in a verified frame");
+    return "input";
   }
   const objectId = command.params.objectId;
   const validObjectId = typeof objectId === "string" && objectId.length > 0 || objectId && typeof objectId === "object" && Number.isInteger(objectId.$result) && objectId.$result >= 0 && Array.isArray(objectId.path) && Object.keys(objectId).every(key => ["$result", "path"].includes(key));
