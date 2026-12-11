@@ -73,6 +73,9 @@ impl Key {
             | Self::Delete => {}
             // Chrome can clear a search input on Escape or write a value through
             // an open picker. We know the control, not whether its picker is open.
+            // The page's own script could still swap the element between the last
+            // check and the key event, but a page can write its own fields anyway;
+            // this guard only stops the agent from changing them.
             Self::Escape
                 if record.native_select
                     || matches!(
