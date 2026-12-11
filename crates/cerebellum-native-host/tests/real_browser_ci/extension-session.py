@@ -220,7 +220,8 @@ def download_site(root):
   const tick = () => { rafTicks++; requestAnimationFrame(tick); };
   requestAnimationFrame(tick);
   const state = () => ({ focused: document.hasFocus(), visibility: document.visibilityState,
-    wasDiscarded: document.wasDiscarded, rafTicks, at: performance.now() });
+    wasDiscarded: document.wasDiscarded, rafTicks, at: performance.now(),
+    paints: performance.getEntriesByType("paint").map(({name, startTime}) => ({name, startTime})) });
   for (const [target, names] of [[window, ["focus", "blur"]], [document, ["visibilitychange", "freeze", "resume"]]]) {
     for (const type of names) target.addEventListener(type, () => lifecycle.push({ type, ...state() }));
   }
@@ -408,11 +409,12 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
     chrome.debugger.onEvent.removeListener(prior.listener);
   }
   const original = chrome.debugger.sendCommand;
-  const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[]};
+  const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[], paint:[]};
+  let root, paintContext;
   const send = (target, method, params) => original.call(chrome.debugger, target, method, params);
   trace.listener = (source, method, params) => {
     if (source.tabId === tab.id && !source.sessionId && method === "Page.lifecycleEvent") {
-      trace.lifecycle.push({name:params.name, timestamp:params.timestamp, loaderId:params.loaderId});
+      trace.lifecycle.push({name:params.name, timestamp:params.timestamp, frameId:params.frameId, loaderId:params.loaderId});
     }
   };
   const sample = async (target, phase) => {
@@ -428,6 +430,42 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
   };
   const wrapped = async (target, method, params) => {
     if (target.tabId !== tab.id || target.sessionId) return send(target, method, params);
+    if (method === "Page.getFrameTree") {
+      const result = await send(target, method, params);
+      const {id: frameId, loaderId} = result.frameTree.frame;
+      root = {frameId, loaderId};
+      trace.paint.push({step:"frame_tree", ...root});
+      return result;
+    }
+    if (method === "Page.createIsolatedWorld" && params.worldName === "cerebellum-input-paint") {
+      paintContext = undefined;
+      const entry = {step:"isolated_world", ...root, frameId:params.frameId};
+      trace.paint.push(entry);
+      try {
+        const result = await send(target, method, params);
+        paintContext = entry.contextId = result.executionContextId;
+        return result;
+      } catch (error) {
+        entry.error = String(error);
+        throw error;
+      }
+    }
+    if (method === "Runtime.evaluate" && paintContext !== undefined && params.contextId === paintContext) {
+      const started = performance.now();
+      const entry = {step:params.awaitPromise ? "preflight" : "actuation", ...root, contextId:paintContext};
+      trace.paint.push(entry);
+      try {
+        const result = await send(target, method, params);
+        entry.painted = result.result?.value;
+        entry.exception = result.exceptionDetails?.exception?.description ?? result.exceptionDetails?.text;
+        return result;
+      } catch (error) {
+        entry.error = String(error);
+        throw error;
+      } finally {
+        entry.elapsedMs = Math.round(performance.now() - started);
+      }
+    }
     if (method === "Emulation.setFocusEmulationEnabled" && params?.enabled === true) {
       const current = await chrome.tabs.get(tab.id);
       if (current.url !== url) throw Error("fixture tab navigated before trace");
@@ -484,7 +522,7 @@ class DownloadInputTrace:
         # Collect the window state and input observations even without an attachment request.
         try:
             self.observe_windows(case, "after")
-            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle}) => ({active,samples,lifecycle}))(globalThis.__ckFixtureTrace)")
+            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle,paint}) => ({active,samples,lifecycle,paint}))(globalThis.__ckFixtureTrace)")
             self.details[case]["attached input trace"] = trace
             observed = attachment_input_readback(self.call, self.url + case)
             self.details[case]["DOM input readback"] = observed
@@ -613,6 +651,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             if trace:
                 assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+                trace.dump()
         except Exception:
             if trace:
                 trace.dump()

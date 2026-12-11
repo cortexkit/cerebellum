@@ -225,6 +225,8 @@ fn unpainted_download_case(
     {
         return false;
     }
+    // Let the launcher collect the failed active control before this assertion.
+    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
     assert_eq!(
         case, "background",
         "the active control must draw: {outcome:?}"
@@ -232,7 +234,6 @@ fn unpainted_download_case(
     assert_eq!(outcome.terminal, Terminal::Refused, "{outcome:?}");
     assert_eq!(outcome.input_dispatched, Some(false), "{outcome:?}");
     assert!(!coord.join(format!("attachment-response-{case}")).exists());
-    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
     true
 }
 
