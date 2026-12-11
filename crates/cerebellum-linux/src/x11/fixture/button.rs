@@ -118,6 +118,10 @@ pub fn fail_next_catcher(connection: &Connection) {
     connection.button_probe.lock().unwrap().fail_catcher = true;
 }
 
+pub fn move_during_next_release(connection: &Connection, point: (i16, i16)) {
+    before_next_button_release(connection, move |x| x.fake_pointer_motion(point).unwrap());
+}
+
 #[cfg(debug_assertions)]
 pub fn omit_record_extension(connection: &Connection) {
     connection.button_probe.lock().unwrap().omit_record = true;

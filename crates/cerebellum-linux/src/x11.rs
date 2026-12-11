@@ -139,6 +139,7 @@ enum IoLimit {
     Tight,
     ReadCleanup(Instant),
     FinishWrite(Instant),
+    PointerRelease,
 }
 
 thread_local! {
@@ -205,13 +206,26 @@ impl Drop for IoScope {
     }
 }
 
+fn active_io_limits(active: &[IoLimit]) -> &[IoLimit] {
+    // An owed up has its own bounds. No enclosing scope can change them
+    // or make it inherit an expired posting deadline.
+    match active
+        .iter()
+        .rposition(|scope| *scope == IoLimit::PointerRelease)
+    {
+        Some(release) => &active[release + 1..],
+        None => active,
+    }
+}
+
 fn io_limits() -> (Option<Instant>, bool) {
     IO_LIMITS.with_borrow(|active| {
+        let active = active_io_limits(active);
         let deadline = active
             .iter()
             .filter_map(|scope| match scope {
                 IoLimit::Deadline(deadline) => Some(*deadline),
-                IoLimit::Tight | IoLimit::ReadCleanup(_) | IoLimit::FinishWrite(_) => None,
+                _ => None,
             })
             .min();
         (deadline, active.contains(&IoLimit::Tight))
@@ -220,7 +234,7 @@ fn io_limits() -> (Option<Instant>, bool) {
 
 fn finish_write_deadline() -> Option<Instant> {
     IO_LIMITS.with_borrow(|active| {
-        active
+        active_io_limits(active)
             .iter()
             .filter_map(|scope| match scope {
                 IoLimit::FinishWrite(end) => Some(*end),
@@ -228,6 +242,10 @@ fn finish_write_deadline() -> Option<Instant> {
             })
             .min()
     })
+}
+
+fn pointer_release_active() -> bool {
+    IO_LIMITS.with_borrow(|active| active.contains(&IoLimit::PointerRelease))
 }
 
 // GrabServer belongs to the wire, so callers on another thread must not
@@ -783,7 +801,7 @@ impl Connection {
         send: impl FnOnce() -> Result<T, ConnectionError>,
     ) -> Result<T, ConnectionError> {
         let cleanup_end = IO_LIMITS.with_borrow(|active| {
-            active
+            active_io_limits(active)
                 .iter()
                 .filter_map(|scope| match scope {
                     IoLimit::ReadCleanup(end) => Some(*end),
@@ -985,6 +1003,13 @@ impl Connection {
     }
 
     pub fn post_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
+        self.fake_pointer_motion(point)
+    }
+
+    fn fake_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
         self.wire
             .xtest_fake_input(
                 xproto::MOTION_NOTIFY_EVENT,
@@ -1000,6 +1025,9 @@ impl Connection {
     }
 
     pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
+        if down && pointer_release_active() {
+            return Err(Error::Connection);
+        }
         check_request_deadline()?;
         #[cfg(feature = "x11-test-support")]
         if !down {
@@ -1494,6 +1522,7 @@ impl Connection {
     }
 
     pub fn pointer_buttons(&self, master: u16) -> Result<Vec<u32>, Error> {
+        check_request_deadline()?;
         let pointer = self
             .wire
             .xinput_xi_query_pointer(self.root(), master)?
@@ -1974,16 +2003,17 @@ impl Connection {
             .get_window_attributes(window)?
             .reply()?
             .your_event_mask;
-        self.wire
-            .change_window_attributes(
-                window,
-                &xproto::ChangeWindowAttributesAux::new().event_mask(
-                    previous
-                        | xproto::EventMask::STRUCTURE_NOTIFY
-                        | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                ),
-            )?
-            .check()?;
+        let request = self.wire.change_window_attributes(
+            window,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(
+                previous
+                    | xproto::EventMask::STRUCTURE_NOTIFY
+                    | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            ),
+        )?;
+        #[cfg(test)]
+        let _expiry = tests::expire_watch_check(self, window);
+        self.check_watch_change(request.check())?;
         let mut watch = Watch {
             connection: self,
             window,
@@ -1992,10 +2022,24 @@ impl Connection {
         };
         if self.shape {
             let previous = self.wire.shape_input_selected(window)?.reply()?.enabled;
-            self.wire.shape_select_input(window, true)?.check()?;
+            let request = self.wire.shape_select_input(window, true)?;
+            self.check_watch_change(request.check())?;
             watch.previous_shape = Some(previous);
         }
         Ok(watch)
+    }
+
+    fn check_watch_change(&self, result: Result<(), ReplyError>) -> Result<(), Error> {
+        result
+            .inspect_err(|error| {
+                if matches!(error, ReplyError::ConnectionError(_)) {
+                    // A failed check can follow an installed event mask. The
+                    // capture deadline can also block rollback on this wire.
+                    // Retire it rather than let another capture inherit the mask.
+                    self.disconnect();
+                }
+            })
+            .map_err(Error::from)
     }
 
     pub fn damage(&self, client: u32) -> Result<Damage<'_>, Error> {
@@ -2522,6 +2566,78 @@ pub fn encode_bgra_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static WATCH_CHECK: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn expire_watch_check(x: &Connection, window: u32) -> Option<IoScope> {
+        let peer = WATCH_CHECK.with_borrow_mut(Option::take)?;
+        // Send a later reply-producing request so checking the change has
+        // nothing left to write. Do not read its reply on the watched wire.
+        let fence = x.wire.get_input_focus().unwrap();
+        x.wire.flush().unwrap();
+        let needed = xproto::EventMask::STRUCTURE_NOTIFY | xproto::EventMask::SUBSTRUCTURE_NOTIFY;
+        let end = Instant::now() + IO_LIMIT;
+        loop {
+            let mask = peer
+                .wire
+                .get_window_attributes(window)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .all_event_masks;
+            if mask.contains(needed) {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "server never installed the subscription"
+            );
+        }
+        let expiry = bracket_scope(Instant::now());
+        fence.discard_reply_and_errors();
+        Some(expiry)
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_expired_watch_check_does_not_leave_a_subscription_on_a_live_wire() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY");
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
+        let peer = Connection::open_proven(&server).unwrap();
+        let root = x.root();
+        let original = xproto::EventMask::PROPERTY_CHANGE;
+        x.wire
+            .change_window_attributes(
+                root,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(original),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        WATCH_CHECK.with_borrow_mut(|hook| *hook = Some(peer));
+        assert!(matches!(x.watch(root), Err(Error::Connection)));
+
+        if x.is_disconnected() {
+            assert!(x.check().is_err());
+        } else {
+            let mask = x
+                .wire
+                .get_window_attributes(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask;
+            assert_eq!(
+                mask, original,
+                "an expired check leaked the subscription onto the persistent wire"
+            );
+        }
+    }
 
     #[test]
     fn stalled_grab_reply_checks_ungrab_and_disconnects_if_unconfirmed() {

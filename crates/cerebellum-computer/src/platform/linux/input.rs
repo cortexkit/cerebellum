@@ -375,7 +375,7 @@ impl Seat {
             Event::Button(button, false) => {
                 let catcher = release
                     .ok_or(UNVERIFIABLE)?
-                    .post_release(button, capture, None)
+                    .post_release(button, capture)
                     .map_err(|_| RELEASE_OUTCOME_UNKNOWN)?;
                 Echo {
                     release_catcher: catcher,
@@ -741,31 +741,11 @@ impl PointerPress {
         &self,
         button: u8,
         capture: &mut Option<ButtonCapture<'_>>,
-        cleanup_deadline: Option<Instant>,
     ) -> Result<Option<u32>, Error> {
-        let mut cleanup = cleanup_deadline.map(|end| bracket::cleanup_scope(Some(end)));
-        let x = &self.target.seat.connection;
-        let grab = x.grab_server().ok();
-        let catcher = grab
-            .as_ref()
-            .and_then(|grab| grab.release_window().ok())
-            .filter(|window| {
-                x.root_pointer()
-                    .is_ok_and(|(_, child)| child == window.id())
-            });
-        // Even without a verified catcher, clear the hold: leaving the button
-        // down would turn the person's next pointer movements into drags.
-        if cleanup_deadline.is_some_and(|end| Instant::now() >= end) {
-            drop(cleanup.replace(x11::tight_scope()));
-        }
-        x.post_pointer_button(button, false)?;
-        if capture
-            .as_mut()
-            .is_some_and(|capture| capture.stop().is_err())
-        {
-            *capture = None;
-        }
-        Ok(catcher.map(|window| window.id()))
+        self.target
+            .seat
+            .connection
+            .release_pointer_button(button, capture)
     }
 
     pub fn release(&self, button: u8) -> Result<(), Error> {
@@ -789,7 +769,7 @@ impl PointerPress {
             }
         };
         observe(&mut observer, None);
-        self.post_release(button, capture, deadline)?;
+        self.post_release(button, capture)?;
         observe(
             &mut observer,
             Some(Echo::exact(RawInput::Button(button.into(), false))),

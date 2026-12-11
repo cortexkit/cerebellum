@@ -848,7 +848,7 @@ fn native_x11_release_contains_pointer_motion_and_unwinds() {
 
     let _ = catcher.trace();
     // Move after the catcher was checked but before FakeInput sends the up.
-    button::before_next_button_release(x, move |x| x.post_pointer_motion(end).unwrap());
+    button::move_during_next_release(x, end);
     button::start_recording(x);
     press.release(1).unwrap();
     let trace = catcher.trace();
