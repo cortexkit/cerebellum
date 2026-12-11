@@ -344,11 +344,11 @@ impl Seat {
             .map_err(|_| super::pointer::UNVERIFIABLE)
     }
 
-    pub(super) fn post_pointer(
-        &self,
+    pub(super) fn post_pointer<'a>(
+        &'a self,
         event: super::pointer::Event,
         inputs: u64,
-        release: Option<&PointerPress>,
+        debt: &mut Option<x11::PointerRelease<'a>>,
         capture: &mut Option<ButtonCapture<'_>>,
         commit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Result<Observation, &'static str>, &'static str> {
@@ -368,14 +368,18 @@ impl Seat {
             }
             Event::Button(button, true) => {
                 self.connection
-                    .post_pointer_button(button, true)
+                    .post_pointer_press(button, debt)
                     .map_err(|_| UNVERIFIABLE)?;
                 Echo::exact(RawInput::Button(button.into(), true))
             }
             Event::Button(button, false) => {
-                let catcher = release
-                    .ok_or(UNVERIFIABLE)?
-                    .post_release(button, capture)
+                let owed = debt
+                    .as_mut()
+                    .filter(|owed| owed.button() == button)
+                    .ok_or(UNVERIFIABLE)?;
+                let catcher = self
+                    .connection
+                    .release_pointer_button(owed, capture)
                     .map_err(|_| RELEASE_OUTCOME_UNKNOWN)?;
                 Echo {
                     release_catcher: catcher,
@@ -737,24 +741,13 @@ impl PointerPress {
         })
     }
 
-    fn post_release(
-        &self,
-        button: u8,
-        capture: &mut Option<ButtonCapture<'_>>,
-    ) -> Result<Option<u32>, Error> {
-        self.target
-            .seat
-            .connection
-            .release_pointer_button(button, capture)
-    }
-
-    pub fn release(&self, button: u8) -> Result<(), Error> {
-        self.release_with_capture(button, &mut None, None)
+    pub fn release(&self, debt: &mut x11::PointerRelease<'_>) -> Result<(), Error> {
+        self.release_with_capture(debt, &mut None, None)
     }
 
     pub(super) fn release_with_capture(
         &self,
-        button: u8,
+        debt: &mut x11::PointerRelease<'_>,
         capture: &mut Option<ButtonCapture<'_>>,
         deadline: Option<Instant>,
     ) -> Result<(), Error> {
@@ -769,10 +762,10 @@ impl PointerPress {
             }
         };
         observe(&mut observer, None);
-        self.post_release(button, capture)?;
+        seat.connection.release_pointer_button(debt, capture)?;
         observe(
             &mut observer,
-            Some(Echo::exact(RawInput::Button(button.into(), false))),
+            Some(Echo::exact(RawInput::Button(debt.button().into(), false))),
         );
         Ok(())
     }

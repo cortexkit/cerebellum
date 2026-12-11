@@ -46,7 +46,7 @@ mod record;
 pub(crate) mod server;
 #[cfg(feature = "desk-probe")]
 mod write_trace;
-pub use button::{ReleaseWindow, ServerGrab};
+pub use button::{PointerRelease, ReleaseWindow, ServerGrab};
 pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
 pub use server::ProvenX11Server;
@@ -248,6 +248,23 @@ fn pointer_release_active() -> bool {
     IO_LIMITS.with_borrow(|active| active.contains(&IoLimit::PointerRelease))
 }
 
+fn poll_deadline(mode: PollMode, started: Instant, grabbed: bool) -> Instant {
+    let (deadline, tight) = io_limits();
+    let finish = mode.writable().then(finish_write_deadline).flatten();
+    if let Some(end) = finish.filter(|_| pointer_release_active()) {
+        // Closing the wire would leave the button held. Let the owed release
+        // finish writes up to its hard bound rather than cut the grab short.
+        return end;
+    }
+    let deadline = finish.or(deadline);
+    let tight_end = started + IO_LIMIT;
+    match deadline {
+        Some(end) if tight || grabbed => end.min(tight_end),
+        Some(end) => end,
+        None => tight_end,
+    }
+}
+
 // GrabServer belongs to the wire, so callers on another thread must not
 // lengthen its I/O limit while the grab is armed.
 struct GrabScope<'a>(&'a AtomicUsize, usize);
@@ -318,18 +335,7 @@ impl BoundedStream {
 
     fn wait_ready(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
-        let (deadline, tight) = io_limits();
-        let deadline = if mode.writable() {
-            finish_write_deadline().or(deadline)
-        } else {
-            deadline
-        };
-        let tight_end = started + IO_LIMIT;
-        let deadline = match deadline {
-            Some(end) if tight || self.1.load(Ordering::Acquire) != 0 => end.min(tight_end),
-            Some(end) => end,
-            None => tight_end,
-        };
+        let deadline = poll_deadline(mode, started, self.1.load(Ordering::Acquire) != 0);
         let mut fd = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: (if mode.readable() { libc::POLLIN } else { 0 })
@@ -1025,10 +1031,14 @@ impl Connection {
     }
 
     pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
-        if down && pointer_release_active() {
+        if pointer_release_active() {
             return Err(Error::Connection);
         }
         check_request_deadline()?;
+        self.fake_pointer_button(button, down)
+    }
+
+    fn fake_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
         #[cfg(feature = "x11-test-support")]
         if !down {
             let hook = self.button_probe.lock().unwrap().before_release.take();
@@ -1041,9 +1051,14 @@ impl Connection {
         } else {
             xproto::BUTTON_RELEASE_EVENT
         };
-        self.wire
-            .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?
-            .check()?;
+        let request = self
+            .wire
+            .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?;
+        {
+            #[cfg(test)]
+            let _expiry = button::tests::expire_down_check(self, down);
+            request.check()?;
+        }
         #[cfg(feature = "x11-test-support")]
         if down {
             let hook = self.after_button_press.lock().unwrap().take();
@@ -2566,6 +2581,27 @@ pub fn encode_bgra_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_owed_release_writes_can_outlast_the_grab_poll_cap() {
+        let start = Instant::now();
+        let hard = start + IO_LIMIT + READ_REQUEST_WRITE_GRACE + IO_LIMIT;
+        let ordinary_cap = start + IO_LIMIT;
+        let _outer_bound = bracket_scope(hard);
+        let _other_finish = IoScope::enter(IoLimit::FinishWrite(hard));
+        assert_eq!(poll_deadline(PollMode::Writable, start, true), ordinary_cap);
+
+        let _release = IoScope::enter(IoLimit::PointerRelease);
+        let _hard_bound = bracket_scope(hard);
+        assert_eq!(poll_deadline(PollMode::Writable, start, true), ordinary_cap);
+
+        let _finish = IoScope::enter(IoLimit::FinishWrite(hard));
+        assert_eq!(poll_deadline(PollMode::Readable, start, true), ordinary_cap);
+        let setup_cutoff = start + Duration::from_millis(5);
+        let _setup = bracket_scope(setup_cutoff);
+        assert_eq!(poll_deadline(PollMode::Readable, start, true), setup_cutoff);
+        assert_eq!(poll_deadline(PollMode::Writable, start, true), hard);
+    }
 
     thread_local! {
         static WATCH_CHECK: RefCell<Option<Connection>> = const { RefCell::new(None) };

@@ -517,7 +517,7 @@ impl Posting<'_> {
         let mut held = Held {
             seat,
             press: None,
-            release_attempted: false,
+            debt: None,
             capture: None,
             deadline: cutoff.and_then(CutoffGate::deadline),
         };
@@ -645,7 +645,7 @@ impl Posting<'_> {
                 let observed = seat.post_pointer(
                     event,
                     baseline.inputs,
-                    release.as_ref(),
+                    &mut held.debt,
                     &mut held.capture,
                     || {
                         stop()?;
@@ -658,13 +658,13 @@ impl Posting<'_> {
                         Ok(())
                     },
                 )?;
-                held.release_attempted = up;
                 last_post = Some(Instant::now());
                 report.posts_returned += 1;
                 report.generation_verifications += 1;
                 if up {
                     if buttons_match(seat, None) == Ok(true) {
                         held.press = None;
+                        held.debt = None;
                     } else {
                         return Err(
                             if observed.as_ref().is_ok_and(|event| event.caught_release) {
@@ -772,7 +772,7 @@ fn buttons_match(seat: &Seat, held: Option<u8>) -> Result<bool, &'static str> {
 struct Held<'a> {
     seat: &'a Seat,
     press: Option<(u8, PointerPress)>,
-    release_attempted: bool,
+    debt: Option<x11::PointerRelease<'a>>,
     capture: Option<cerebellum_linux::x11::ButtonCapture<'a>>,
     deadline: Option<Instant>,
 }
@@ -783,7 +783,10 @@ impl Held<'_> {
     }
 
     fn release(&mut self) -> HeldStateDisposition {
-        let Some((button, press)) = self.press.take() else {
+        let Some((_, press)) = self.press.take() else {
+            return HeldStateDisposition::NoneHeld;
+        };
+        let Some(mut debt) = self.debt.take() else {
             return HeldStateDisposition::NoneHeld;
         };
         let all_up = || {
@@ -803,8 +806,8 @@ impl Held<'_> {
                 })
         };
         // A grab can queue a press that has not changed the button state yet.
-        // Pair it unless the release was already confirmed sent.
-        if self.release_attempted {
+        // Pair it unless the debt records that its up was sent.
+        if !debt.is_owed() {
             return if all_up() {
                 HeldStateDisposition::NoneHeld
             } else {
@@ -812,7 +815,7 @@ impl Held<'_> {
             };
         }
         if press
-            .release_with_capture(button, &mut self.capture, self.deadline)
+            .release_with_capture(&mut debt, &mut self.capture, self.deadline)
             .is_ok()
             && all_up()
         {
@@ -836,6 +839,61 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
+    fn native_x11_expired_catcher_setup_still_sends_up_on_the_live_wire() {
+        let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY").unwrap();
+        let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
+        let x = &seat.connection;
+        let peer = x.reopen_proven().unwrap();
+        let owner = x11::fixture::keyboard::PeerWindow::open(&display, Some(x.root()));
+        x.post_pointer_motion((45, 45)).unwrap();
+        let before = seat.sample().unwrap();
+        let mut capture = None;
+        let mut debt = None;
+        seat.post_pointer(
+            Event::Button(LEFT, true),
+            before.inputs,
+            &mut debt,
+            &mut capture,
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner.button_events(), [(owner.window, LEFT, true)]);
+        assert!(buttons_match(&seat, Some(LEFT)).unwrap());
+
+        button::after_next_release_window_map(x, |_| {
+            let setup_end = x11::current_deadline().unwrap();
+            let resume = setup_end + Duration::from_millis(12);
+            std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() >= resume);
+            assert!(Instant::now() < setup_end + Duration::from_millis(75));
+        });
+        let posted = seat.post_pointer(
+            Event::Button(LEFT, false),
+            before.inputs,
+            &mut debt,
+            &mut capture,
+            || Ok(()),
+        );
+        let masters = peer.all_master_pointer_buttons().unwrap();
+        assert!(
+            masters
+                .iter()
+                .all(|(_, mask)| mask.iter().all(|&word| word == 0)),
+            "setup expiry left a button held: post_error={:?}, buttons={masters:?}",
+            posted.as_ref().err()
+        );
+        let observed = posted.unwrap().unwrap();
+        assert!(observed.catcher.is_none());
+        assert_eq!(owner.button_events(), [(owner.window, LEFT, false)]);
+        x.check()
+            .expect("expired catcher setup must not retire the seat wire");
+    }
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
     fn native_x11_posting_cutoff_during_release_grab_still_sends_up() {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
@@ -844,15 +902,14 @@ mod tests {
         let x = &seat.connection;
         let peer = x.reopen_proven().unwrap();
         let owner = x11::fixture::keyboard::PeerWindow::open(&display, Some(x.root()));
-        let target = Arc::new(seat.record(owner.window).unwrap());
-        let press = PointerPress::new(target.clone(), target).unwrap();
         x.post_pointer_motion((45, 45)).unwrap();
         let before = seat.sample().unwrap();
         let mut capture = None;
+        let mut debt = None;
         seat.post_pointer(
             Event::Button(LEFT, true),
             before.inputs,
-            None,
+            &mut debt,
             &mut capture,
             || Ok(()),
         )
@@ -872,6 +929,10 @@ mod tests {
                 x.post_pointer_button(LEFT, true),
                 Err(x11::Error::Connection)
             );
+            assert_eq!(
+                x.post_pointer_button(LEFT, false),
+                Err(x11::Error::Connection)
+            );
             assert_eq!(x.post_pointer_motion((46, 46)), Err(x11::Error::Connection));
         });
         let posted = {
@@ -879,7 +940,7 @@ mod tests {
             let posted = seat.post_pointer(
                 Event::Button(LEFT, false),
                 before.inputs,
-                Some(&press),
+                &mut debt,
                 &mut capture,
                 || Ok(()),
             );
@@ -954,11 +1015,12 @@ mod tests {
                 Ok(capture) => (Some(capture), None),
                 Err(error) => (None, Some(error)),
             };
+            let mut debt = None;
             let down = seat
                 .post_pointer(
                     Event::Button(LEFT, true),
                     before.inputs,
-                    None,
+                    &mut debt,
                     &mut capture,
                     || Ok(()),
                 )
@@ -978,7 +1040,7 @@ mod tests {
                 seat.post_pointer(
                     Event::Motion(end),
                     before.inputs,
-                    None,
+                    &mut debt,
                     &mut capture,
                     || Ok(()),
                 )
@@ -991,7 +1053,7 @@ mod tests {
                 .post_pointer(
                     Event::Button(LEFT, false),
                     before.inputs,
-                    Some(&press),
+                    &mut debt,
                     &mut capture,
                     || Ok(()),
                 )
