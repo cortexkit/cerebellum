@@ -1258,7 +1258,7 @@ async fn invoke(
     cancel: &CancelHandle,
     action: &str,
     mut command: Value,
-) -> Result<Value, Value> {
+) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
     // An outdated refusal names the revision this operation needs.
@@ -1299,7 +1299,7 @@ async fn invoke(
         if action == "status" {
             result["extension_revision"] = json!(revision);
         }
-        return Ok(result);
+        return Ok((result, outcome.input_dispatched));
     }
     // A current extension encodes every refusal as JSON carrying its
     // revision, so a refusal without one (or with another) comes from an
@@ -1412,15 +1412,24 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
-    let raw = invoke(bridge, route, cancel, "cdp", command).await?;
-    let reply: PlanReply = decode("cdp_reply", raw)?;
+    let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command).await?;
+    // The extension prepares and sends native selection in one step. If the
+    // step fails, only its final reply can confirm that no input was sent.
+    let mut dispatched = input_acknowledged != Some(false)
+        && methods
+            .iter()
+            .any(|method| method == input::NATIVE_SELECT_METHOD);
+    let reply: PlanReply =
+        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, dispatched))?;
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
     let mut results = Vec::new();
-    let mut dispatched = false;
     if reply.results.len() > count {
-        return Err(protocol_field_error("cdp_reply", "results"));
+        return Err(prior_input(
+            protocol_field_error("cdp_reply", "results"),
+            dispatched,
+        ));
     }
     for (index, result) in reply.results.into_iter().enumerate() {
         match result {
@@ -1431,10 +1440,7 @@ async fn plan(
             CommandResult::Error(failure) => {
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
-                // The extension prepares and invokes native selection in one
-                // command. Its error alone does not say whether selection ran.
-                refusal["input_dispatched"] =
-                    json!(dispatched || methods[index] == input::NATIVE_SELECT_METHOD);
+                refusal["input_dispatched"] = json!(dispatched);
                 return Err(refusal);
             }
         }
@@ -2543,7 +2549,7 @@ async fn serve_inner(
         key: request_key(action, args),
     };
     if action == "status" {
-        let mut raw = invoke(bridge, route, &context.cancel, "status", json!({})).await?;
+        let (mut raw, _) = invoke(bridge, route, &context.cancel, "status", json!({})).await?;
         let running = raw
             .as_object_mut()
             .and_then(|raw| raw.remove("extension_revision"));
@@ -2637,7 +2643,7 @@ async fn serve_inner(
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
-        let raw = invoke(bridge, route, &context.cancel, action, command.clone()).await?;
+        let (raw, _) = invoke(bridge, route, &context.cancel, action, command.clone()).await?;
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
             return Err(read_again(false));

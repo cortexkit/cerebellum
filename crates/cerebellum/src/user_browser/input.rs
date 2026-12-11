@@ -310,7 +310,7 @@ async fn input_inner(
                 InputCheck::PreDispatch,
             )
             .await?;
-            let raw = invoke(
+            let (raw, _) = invoke(
                 context.bridge(),
                 context.route,
                 &context.cancel,
