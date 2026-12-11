@@ -69,18 +69,19 @@ impl Snapshot {
 impl Restore {
     /// Take the server grab, read a snapshot and run `decide` on it before
     /// the grab is released, so any request `decide` sends acts on the state
-    /// it saw. `None` when the grab or a read fails, including at `deadline`
-    /// or the grab cap; callers hand off to the late watch.
-    pub(super) fn with_snapshot<R>(
-        &self,
-        deadline: Instant,
-        decide: impl FnOnce(&Snapshot) -> R,
-    ) -> Option<R> {
+    /// it saw. `None` when the grab or a read fails, including at the grab
+    /// cap; callers hand off to the late watch.
+    ///
+    /// The reads are bounded by the grab cap only. A caller's own deadline
+    /// is checked before and after, never in the middle: a deadline landing
+    /// mid-request could cut a write and retire the observer wire that the
+    /// late watch needs.
+    pub(super) fn with_snapshot<R>(&self, decide: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let x = &self.seat.connection;
         // A read admitted before the deadline may finish writing its request,
         // so a deadline that lands mid-request leaves the wire usable.
         let _finish = x11::read_cleanup_scope(self.restore_end);
-        let reads = x11::bracket_scope(deadline.min(Instant::now() + GRAB_LIMIT));
+        let reads = x11::bracket_scope(Instant::now() + GRAB_LIMIT);
         let grab = x.grab_server().ok()?;
         let decided = self.read_snapshot().ok().map(|snapshot| decide(&snapshot));
         release(reads, grab);

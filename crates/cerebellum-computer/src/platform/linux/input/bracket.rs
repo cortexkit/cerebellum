@@ -1296,8 +1296,11 @@ impl Restore {
             self.deadline_refusal();
             return Failed;
         }
+        // The reads are bounded by the grab cap only; the request deadline
+        // is enforced before the grab and by `permit` right before the
+        // send, never by cutting a read mid-request.
         let _finish = x11::read_cleanup_scope(self.restore_end);
-        let reads = x11::bracket_scope(self.request_end.min(Instant::now() + GRAB_LIMIT));
+        let reads = x11::bracket_scope(Instant::now() + GRAB_LIMIT);
         let Ok(grab) = x.grab_server() else {
             return Failed;
         };
@@ -1504,13 +1507,8 @@ impl Restore {
                     self.seat
                         .restore_checkpoint(super::restore_fixture::Checkpoint::SettleStart);
                 }
-                let deadline = if confirmed {
-                    self.restore_end
-                } else {
-                    self.settle_end
-                };
                 let observed = match (self.epoch)() {
-                    Ok(()) => self.with_snapshot(deadline, |snapshot| {
+                    Ok(()) => self.with_snapshot(|snapshot| {
                         let landed = snapshot.active == Some(target)
                             && snapshot.focus_in(target)
                             && snapshot.target.usable();
@@ -1616,7 +1614,7 @@ impl Restore {
         let mut restacked = false;
         while !expired() {
             let step = match (self.epoch)() {
-                Ok(()) => self.with_snapshot(end, |snapshot| {
+                Ok(()) => self.with_snapshot(|snapshot| {
                     self.confirm(snapshot, previous_id, restacked, permit)
                 }),
                 Err(_) => Some(Confirmation::Failed),
