@@ -71,6 +71,8 @@ tests=(
     native_x11_grab_safe_session_recheck_rereads_the_published_serial
     native_x11_restored_rechecks_the_session_first
     native_x11_late_restored_rechecks_the_session_first
+    native_x11_unreadable_previous_record_in_the_request_snapshot_hands_off
+    native_x11_late_restored_checks_cancellation_after_the_session_recheck
     native_x11_late_restore_observes_input_in_the_post_send_drain
     native_x11_last_holder_releases_window_selection_after_drain_deadline
     native_x11_background_field_receives_keys_only_after_activation

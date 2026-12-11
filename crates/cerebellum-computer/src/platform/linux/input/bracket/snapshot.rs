@@ -24,6 +24,10 @@ impl WindowState {
     }
 
     fn read(window: &WindowRecord) -> Result<Self, &'static str> {
+        #[cfg(feature = "test-support")]
+        if window.seat.window_read_fails(window.id) {
+            return Err(UNAVAILABLE);
+        }
         Ok(Self {
             viewable: window.viewable_incarnation().map_err(|_| UNAVAILABLE)?,
             current: window.current_incarnation()?,

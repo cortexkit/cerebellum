@@ -1059,6 +1059,56 @@ async fn native_x11_late_restored_rechecks_the_session_first() {
     assert!(replaced.load(AtomicOrdering::SeqCst));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_unreadable_previous_record_in_the_request_snapshot_hands_off() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let arm = armed.clone();
+    let hook_seat = seat.clone();
+    let previous = rig.desk.previous;
+    // The first snapshot is the decision's; the second is the return
+    // request's. Fail only its read of the previous window's record.
+    at_nth(&seat, Checkpoint::SnapshotFocusRead, 2, move |_| {
+        restore_fixture::fail_next_window_read(&hook_seat, previous);
+        arm.store(true, AtomicOrdering::SeqCst);
+    });
+    let reply = rig.type_text("a").await;
+    assert!(armed.load(AtomicOrdering::SeqCst), "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    assert_eq!(reply["remedy"], HANDED_OFF, "{reply}");
+    assert!(seat.is_live(), "{reply}");
+    rig.late_cleanup("restored").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(rig.desk.active(), Some(rig.desk.previous));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_late_restored_checks_cancellation_after_the_session_recheck() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let desk = &rig.desk;
+    desk.hold_focus_on_next_front(desk.previous);
+    let (_, seat) = rig.live_seat().await;
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["remedy"], HANDED_OFF, "{reply}");
+    let cancellations = rig.wire.cancellations.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = cancelled.clone();
+    // The watch is cancelled while its session recheck runs, after its
+    // final snapshot already proved the return.
+    restore_fixture::at(&seat, Checkpoint::LateRestoreRevalidated, move |_| {
+        cancellations.cancel_route(7, 1);
+        cancel.store(true, AtomicOrdering::SeqCst);
+    });
+    desk.focus_core_only(desk.previous);
+    rig.late_cleanup("skipped_stale").await;
+    assert!(cancelled.load(AtomicOrdering::SeqCst));
+}
+
 async fn blocked_activation_with_none(rig: &KeyboardRig) -> std::sync::mpsc::Sender<()> {
     let release = block_target_after_none(rig, false, false).await;
     assert_blocked_at_none(rig, rig.type_text("a").await);

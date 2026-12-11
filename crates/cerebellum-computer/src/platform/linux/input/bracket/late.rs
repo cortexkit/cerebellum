@@ -435,6 +435,19 @@ impl Restore {
                         );
                         focus = final_observed.focus.reversed();
                     } else if !needs_restack {
+                        // The session recheck above can take time: a watch
+                        // cancelled or past its bound meanwhile must not
+                        // record a success.
+                        #[cfg(feature = "test-support")]
+                        self.seat.restore_checkpoint(
+                            super::super::restore_fixture::Checkpoint::LateRestoreRevalidated,
+                        );
+                        if stopped() {
+                            return Err(Stale);
+                        }
+                        if Instant::now() >= until {
+                            return Err(WmRefused);
+                        }
                         return Ok(Some(Restored));
                     } else if will_restack {
                         x.request_restack(target, self.above_id)

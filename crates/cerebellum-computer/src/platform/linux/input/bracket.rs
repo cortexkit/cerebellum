@@ -1331,16 +1331,21 @@ impl Restore {
         if snapshot.person {
             return Skipped(snapshot.active, true);
         }
+        // A read error on the previous window or the upper neighbour can be
+        // transient and leaves the X connection usable: hand off, as for a snapshot
+        // that could not be read at all.
         match snapshot.previous {
             Some(Ok(state)) if !state.usable() => return NotNeeded,
             Some(Ok(_)) => {}
-            Some(Err(_)) | None => return Failed,
+            Some(Err(_)) => return Handoff,
+            None => return Failed,
         }
-        if !snapshot.target.current
-            || snapshot
-                .above
-                .is_some_and(|above| !above.is_ok_and(|w| w.current))
-        {
+        match snapshot.above {
+            Some(Err(_)) => return Handoff,
+            Some(Ok(above)) if !above.current => return Failed,
+            _ => {}
+        }
+        if !snapshot.target.current {
             return Failed;
         }
         if self.none_sequence.get().is_some() {
