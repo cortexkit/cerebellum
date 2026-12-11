@@ -612,6 +612,13 @@ impl Posting<'_> {
                         );
                     }
                 }
+                let prepared = match event {
+                    Event::Button(button, true) => {
+                        stop()?;
+                        Some(x.prepare_pointer_press(button))
+                    }
+                    _ => None,
+                };
                 let leaf = check(point, event, held.button(), report.posts_returned != 0)?;
                 if matches!(event, Event::Motion(_)) && x.pointer_position().ok() == Some(point) {
                     continue;
@@ -645,6 +652,7 @@ impl Posting<'_> {
                 let observed = seat.post_pointer(
                     event,
                     baseline.inputs,
+                    prepared,
                     &mut held.debt,
                     &mut held.capture,
                     || {
@@ -820,9 +828,11 @@ impl Held<'_> {
         let index = usize::from(button) / 32;
         let bit = 1_u32 << (button % 32);
         if debt.is_owed()
-            && masters
-                .iter()
-                .any(|(_, mask)| mask.get(index).is_some_and(|word| word & bit != 0))
+            && self.seat.pointer_master().is_ok_and(|posting_master| {
+                masters.iter().any(|(master, mask)| {
+                    *master == posting_master && mask.get(index).is_some_and(|word| word & bit != 0)
+                })
+            })
         {
             // The first up was ambiguous and its button is still down. Send
             // one uncontained up (no grab or catcher) with the short I/O limit.
@@ -847,25 +857,36 @@ mod tests {
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_proved_up_does_not_retry() {
-        check_spent_release(true, true);
+        check_spent_release(true, true, false);
     }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_proved_down_gets_only_an_uncontained_up() {
-        check_spent_release(false, true);
+        check_spent_release(false, true, false);
     }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn native_x11_ambiguous_up_unreadable_does_not_retry() {
-        check_spent_release(false, false);
+        check_spent_release(false, false, false);
     }
 
-    fn check_spent_release(up_sent: bool, verification_open: bool) {
+    #[test]
+    #[ignore = "requires a private Xvfb display with XI2"]
+    fn native_x11_ambiguous_up_ignores_button_on_another_master() {
+        check_spent_release(true, true, true);
+    }
+
+    fn check_spent_release(up_sent: bool, verification_open: bool, other_master: bool) {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
         let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
+        let other = other_master.then(|| {
+            let x = x11::Connection::open_proven(&server).unwrap();
+            let master = button::second_pointer(&x);
+            (x, master)
+        });
         let seat = Arc::new(Seat::open_proven(&server).unwrap());
         let x = &seat.connection;
         let peer = x.reopen_proven().unwrap();
@@ -884,6 +905,7 @@ mod tests {
         seat.post_pointer(
             Event::Button(LEFT, true),
             sample.inputs,
+            Some(x.prepare_pointer_press(LEFT)),
             &mut held.debt,
             &mut held.capture,
             || Ok(()),
@@ -908,12 +930,22 @@ mod tests {
         let posted = seat.post_pointer(
             Event::Button(LEFT, false),
             sample.inputs,
+            None,
             &mut held.debt,
             &mut held.capture,
             || Ok(()),
         );
         assert_eq!(posted.err(), Some(RELEASE_OUTCOME_UNKNOWN));
         assert_eq!(all_up(), up_sent);
+
+        if let Some((x, other)) = &other {
+            x.post_pointer_button(LEFT, true).unwrap();
+            let buttons = peer.all_master_pointer_buttons().unwrap();
+            assert!(buttons.len() >= 2);
+            for (id, mask) in buttons {
+                assert_eq!(mask[0] & (1 << LEFT) != 0, id == *other, "master {id}");
+            }
+        }
 
         if !verification_open {
             held.deadline = Some(Instant::now());
@@ -925,11 +957,6 @@ mod tests {
         let outcome = held.release();
         let trace = button::finish_recording(x);
         assert_eq!(
-            all_up(),
-            up_sent || verification_open,
-            "independent master button state after ledger cleanup"
-        );
-        assert_eq!(
             trace.grabs.len(),
             1,
             "ledger reopened the release allowance"
@@ -937,11 +964,16 @@ mod tests {
         assert_eq!(
             retried.load(Ordering::Acquire),
             !up_sent && verification_open,
-            "only a proved-down button gets another up"
+            "only the seat's proved-down button gets another up"
+        );
+        assert_eq!(
+            all_up(),
+            (up_sent || verification_open) && !other_master,
+            "independent master button state after ledger cleanup"
         );
         assert_eq!(
             outcome,
-            if up_sent {
+            if up_sent && !other_master {
                 HeldStateDisposition::NoneHeld
             } else {
                 HeldStateDisposition::Unknown
@@ -950,6 +982,10 @@ mod tests {
         if !up_sent && !verification_open {
             // The test owns this private server and intentionally left the hold in place.
             x.post_pointer_button(LEFT, false).unwrap();
+        }
+        if let Some((x, _)) = other {
+            x.post_pointer_button(LEFT, false).unwrap();
+            assert!(all_up());
         }
     }
 
@@ -970,6 +1006,7 @@ mod tests {
         seat.post_pointer(
             Event::Button(LEFT, true),
             before.inputs,
+            Some(x.prepare_pointer_press(LEFT)),
             &mut debt,
             &mut capture,
             || Ok(()),
@@ -989,6 +1026,7 @@ mod tests {
         let posted = seat.post_pointer(
             Event::Button(LEFT, false),
             before.inputs,
+            None,
             &mut debt,
             &mut capture,
             || Ok(()),
@@ -1025,6 +1063,7 @@ mod tests {
         seat.post_pointer(
             Event::Button(LEFT, true),
             before.inputs,
+            Some(x.prepare_pointer_press(LEFT)),
             &mut debt,
             &mut capture,
             || Ok(()),
@@ -1056,6 +1095,7 @@ mod tests {
             let posted = seat.post_pointer(
                 Event::Button(LEFT, false),
                 before.inputs,
+                None,
                 &mut debt,
                 &mut capture,
                 || Ok(()),
@@ -1136,6 +1176,7 @@ mod tests {
                 .post_pointer(
                     Event::Button(LEFT, true),
                     before.inputs,
+                    Some(x.prepare_pointer_press(LEFT)),
                     &mut debt,
                     &mut capture,
                     || Ok(()),
@@ -1156,6 +1197,7 @@ mod tests {
                 seat.post_pointer(
                     Event::Motion(end),
                     before.inputs,
+                    None,
                     &mut debt,
                     &mut capture,
                     || Ok(()),
@@ -1169,6 +1211,7 @@ mod tests {
                 .post_pointer(
                     Event::Button(LEFT, false),
                     before.inputs,
+                    None,
                     &mut debt,
                     &mut capture,
                     || Ok(()),

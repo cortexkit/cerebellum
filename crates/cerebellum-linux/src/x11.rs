@@ -46,7 +46,7 @@ mod record;
 pub(crate) mod server;
 #[cfg(feature = "desk-probe")]
 mod write_trace;
-pub use button::{PointerRelease, ReleaseWindow, ServerGrab};
+pub use button::{PointerRelease, PreparedPointerPress, ReleaseWindow, ServerGrab};
 pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
 pub use server::ProvenX11Server;
@@ -140,6 +140,7 @@ enum IoLimit {
     ReadCleanup(Instant),
     FinishWrite(Instant),
     PointerRelease(*const BoundedStream),
+    DrainReleaseWrite,
 }
 
 thread_local! {
@@ -447,8 +448,27 @@ impl Stream for BoundedStream {
         // x11rb only enqueues the packets already read in this batch if its
         // nonblocking reader stops with WouldBlock. A blocking caller will
         // still get TimedOut from poll when it waits for an unread reply.
-        check_deadline().map_err(|_| io::ErrorKind::WouldBlock)?;
+        // A nonblocking drain can make room for an admitted write. Only a
+        // send or flush on the connection releasing the press can use the
+        // write deadline for that drain.
+        let draining = pointer_release_wire().is_some_and(|wire| std::ptr::eq(wire, self))
+            && IO_LIMITS.with_borrow(|active| {
+                active_io_limits(active).contains(&IoLimit::DrainReleaseWrite)
+            });
+        let deadline = draining
+            .then(finish_write_deadline)
+            .flatten()
+            .or_else(current_deadline);
+        check_deadline_at(deadline).map_err(|_| io::ErrorKind::WouldBlock)?;
+        #[cfg(test)]
+        if button::tests::drain_test_packet(buf) {
+            return Ok(32);
+        }
         let result = self.0.read(buf, fds);
+        #[cfg(test)]
+        if let Ok(n) = result {
+            button::tests::watch_xid_lookup_reply(&buf[..n]);
+        }
         match result {
             Ok(0) if !buf.is_empty() => self.shut_down(),
             Err(ref error) => self.shut_down_on_io_failure(error),
@@ -459,6 +479,8 @@ impl Stream for BoundedStream {
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         self.check_write_deadline()?;
+        #[cfg(test)]
+        button::tests::test_release_write(buf.iter().copied())?;
         #[cfg(feature = "desk-probe")]
         let started = write_trace::start(self);
         let result = self
@@ -476,6 +498,8 @@ impl Stream for BoundedStream {
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
         self.check_write_deadline()?;
+        #[cfg(test)]
+        button::tests::test_release_write(buf.iter().flat_map(|slice| slice.iter().copied()))?;
         #[cfg(feature = "desk-probe")]
         let started = write_trace::start(self);
         let result = self
@@ -680,6 +704,8 @@ impl Connection {
             )
             .map_err(|_| Error::Connection)
         )?;
+        #[cfg(test)]
+        let wire = button::tests::shrink_initial_xid_range(wire)?;
         Ok((wire, screen))
     }
 
@@ -986,7 +1012,9 @@ impl Connection {
     }
 
     pub fn root_pointer(&self) -> Result<((i16, i16), u32), Error> {
-        let reply = self.wire.query_pointer(self.root())?.reply()?;
+        let reply = self
+            .release_write(|| Ok(self.wire.query_pointer(self.root())?))?
+            .reply()?;
         if !reply.same_screen || reply.root != self.root() {
             return Err(Error::Unreadable);
         }

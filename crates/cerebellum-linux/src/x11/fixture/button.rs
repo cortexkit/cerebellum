@@ -11,6 +11,38 @@ use x11rb::rust_connection::RustConnection;
 
 use super::Connection;
 
+/// Assign the fixture client its own master pointer on a private X server.
+pub fn second_pointer(connection: &Connection) -> u16 {
+    let wire = &connection.wire;
+    wire.xinput_xi_query_version(2, 0).unwrap().reply().unwrap();
+    wire.xinput_xi_change_hierarchy(&[xinput::HierarchyChange {
+        len: 3,
+        data: xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
+            send_core: true,
+            enable: true,
+            name: b"Test".to_vec(),
+        }),
+    }])
+    .unwrap()
+    .check()
+    .unwrap();
+    let master = wire
+        .xinput_xi_query_device(xinput::Device::ALL_MASTER)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .infos
+        .into_iter()
+        .find(|info| info.name == b"Test pointer")
+        .unwrap()
+        .deviceid;
+    wire.xinput_xi_set_client_pointer(x11rb::NONE, master)
+        .unwrap()
+        .check()
+        .unwrap();
+    master
+}
+
 type Hook = Box<dyn FnOnce() + Send>;
 type MapHook = Box<dyn FnOnce(&Connection) + Send>;
 
