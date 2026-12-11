@@ -131,6 +131,10 @@ If logind leaves `Display` empty, the user manager may supply a display only if 
 
 When X11 typing brings an app forward, no new key down is committed after +950 ms from the front request. A committed down's write uses the 1 s I/O bound and can complete after the commit cutoff. These deadlines do not guarantee delivery or a maximum time holding the X server grab. If a later down is refused, earlier taps or modifiers may already have posted. Cleanup attempts matching releases and a checked ungrab; release or restore can remain unconfirmed, and the previous window may not be restored.
 
+Cleanup releases are the one exception to the focus checks. When typing stops partway, cerebellum still releases every key the action pressed and is holding, even if another window now has the keyboard focus, because a key release types nothing and a key left held would be worse. A key whose press was never written is not released.
+
+The switch back to the previous window is reported as restored only when one consistent reading of the X server, taken while it is briefly frozen, shows the previous window active and holding the keyboard focus. Otherwise cerebellum keeps watching for a short time and switches back later only on the same proof; the reply then says the switch back may still finish after it. A program running as you that moves the keyboard focus directly, without the window manager, isn't detected.
+
 ### What it stores, and where
 
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
