@@ -1,8 +1,10 @@
 use serde_json::{json, Value};
 
-use crate::ability_grants::{GuardRefusal, StoreError};
+use crate::{
+    ability_catalog::wording::{refusal_text, TURN_ON_REMEDY},
+    ability_grants::{GuardRefusal, StoreError},
+};
 
-const GRANT_REMEDY: &str = "Turn on this ability for this Alfonso on the Alfonso's settings page.";
 const ACTED_REMEDY: &str = "Earlier steps may already have run; check before calling again.";
 
 #[derive(Debug)]
@@ -28,11 +30,14 @@ impl From<GuardRefusal> for Failure {
 }
 
 pub(crate) fn refusal(outcome: &str) -> Failure {
-    Failure::Reply(json!({"outcome": outcome}))
+    Failure::Reply(match refusal_text(outcome) {
+        Some(text) => json!({"outcome": outcome, "message": text.message, "remedy": text.remedy}),
+        None => json!({"outcome": outcome}),
+    })
 }
 
 pub(crate) fn grant_required() -> Failure {
-    Failure::Reply(json!({"outcome": "ability_grant_required", "remedy": GRANT_REMEDY}))
+    Failure::Reply(json!({"outcome": "ability_grant_required", "remedy": TURN_ON_REMEDY}))
 }
 
 #[derive(Default)]

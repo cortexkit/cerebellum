@@ -10,6 +10,7 @@ use cerebellum_ability::{page::ScopeChoice, Token};
 
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
+    ability_catalog::wording::{acts_sentence, audit_sentence},
     computer_capability::cursor::agent_names::Names,
     login_capture::vault::{ClaustrumVault, CookieVault},
 };
@@ -107,14 +108,10 @@ pub fn summary(ability_title: &str, name: Option<&str>) -> String {
 
 pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
     let mut lines = vec![format!("{publisher_scope} · version {version}")];
-    if publisher_scope != "@cortexkit" {
-        lines.push("Not audited by CortexKit.".into());
+    if let Some(sentence) = audit_sentence(publisher_scope) {
+        lines.push(sentence.into());
     }
-    lines.push(if acts {
-        "It can read, and press, fill and type.".into()
-    } else {
-        "It can read.".into()
-    });
+    lines.push(acts_sentence(acts).into());
     lines
 }
 

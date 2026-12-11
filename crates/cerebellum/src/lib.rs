@@ -25,6 +25,7 @@ pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 
 mod ability;
+mod ability_catalog;
 pub mod ability_grants;
 pub mod ability_helper;
 mod ability_runtime;

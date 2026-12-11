@@ -1,0 +1,37 @@
+[
+  {
+    "outcome": "ability_host_unavailable",
+    "message": "Installed abilities aren't available in this build of Browser and Computer Use.",
+    "remedy": "Use a built-in ability, or update Browser and Computer Use."
+  },
+  {
+    "outcome": "ability_version_revoked",
+    "message": "The publisher withdrew this version.",
+    "remedy": "Remove it, or install a fixed version from the Catalog page."
+  },
+  {
+    "outcome": "ability_off",
+    "message": "This ability is off for this Alfonso.",
+    "remedy": "Turn on this ability for this Alfonso on the Alfonso's settings page."
+  },
+  {
+    "outcome": "platform_unlisted",
+    "message": "The publisher doesn't list support for this computer's platform.",
+    "remedy": "Use this ability on a computer that it supports."
+  },
+  {
+    "outcome": "reach_unenforceable",
+    "message": "Browser and Computer Use can't enforce this ability's access limits on this computer.",
+    "remedy": "Use this ability on a computer where Browser and Computer Use can enforce its access limits."
+  },
+  {
+    "outcome": "ability_copy_invalid",
+    "message": "The local copy of this ability is missing or didn't pass verification.",
+    "remedy": "Remove the ability and reinstall it from the Catalog page."
+  },
+  {
+    "outcome": "ability_module_invalid",
+    "message": "Browser and Computer Use couldn't load this ability's module.",
+    "remedy": "Install a fixed version from the Catalog page, or use another ability."
+  }
+]
