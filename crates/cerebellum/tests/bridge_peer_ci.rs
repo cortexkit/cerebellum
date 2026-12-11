@@ -129,7 +129,10 @@ async fn exercise_click_download(
     .await
     .expect("the loopback attachment page did not become readable");
     fs::write(coord.join(format!("trace-{case}-ready")), []).unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    // The launcher gives the active fixture two bounded first-paint waits,
+    // with a window resize between them if Chrome did not draw on its own.
+    let arm_timeout = Duration::from_secs(if case == "active" { 30 } else { 8 });
+    tokio::time::timeout(arm_timeout, async {
         while !coord.join(format!("trace-{case}-go")).exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

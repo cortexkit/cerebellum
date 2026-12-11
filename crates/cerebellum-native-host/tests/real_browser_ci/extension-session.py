@@ -279,12 +279,13 @@ def fixture_target(call, kind, url):
     return targets[0]
 
 
-def attach_target(call, target):
-    return call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+def attach_target(call, target, *, timeout=5):
+    return call("Target.attachToTarget", {"targetId": target, "flatten": True}, timeout=timeout)["sessionId"]
 
 
-def evaluate(call, session, expression):
-    evaluation = call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True}, session_id=session)
+def evaluate(call, session, expression, *, timeout=5):
+    evaluation = call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True},
+                      session_id=session, timeout=timeout)
     assert "exceptionDetails" not in evaluation, evaluation
     return evaluation["result"]["value"]
 
@@ -296,6 +297,41 @@ def attachment_input_readback(call, download_url):
         return evaluate(call, session, "window.__ckFixtureInput()")
     finally:
         call("Target.detachFromTarget", {"sessionId": session})
+
+
+def wait_for_active_paint(call, target):
+    def painted(sample):
+        return sample["visibility"] == "visible" and any(paint["name"] == "first-paint" for paint in sample["paints"])
+
+    def poll(session):
+        deadline = time.monotonic() + 5
+        while True:
+            sample = evaluate(call, session, "window.__ckFixtureState()", timeout=1)
+            remaining = deadline - time.monotonic()
+            if painted(sample) or remaining <= 0:
+                return sample
+            time.sleep(min(0.05, remaining))
+
+    started = time.monotonic()
+    session = attach_target(call, target, timeout=1)
+    try:
+        sample = poll(session)
+        path = "passive"
+        if not painted(sample):
+            # Chrome under the X virtual framebuffer can select a tab without
+            # drawing it. Resize only the fixture window and still require first-paint.
+            window = call("Browser.getWindowForTarget", {"targetId": target}, timeout=1)
+            call("Browser.setWindowBounds", {"windowId": window["windowId"],
+                                            "bounds": {"width": window["bounds"]["width"] + 1}}, timeout=1)
+            path = "nudged"
+            sample = poll(session)
+        elapsed = time.monotonic() - started
+        if not painted(sample):
+            raise RuntimeError(f"test Chrome never drew the active fixture page after {elapsed:.2f} s "
+                               f"(including a fixture resize): {sample}")
+        print(f"Fixture active first paint: {path} after {elapsed:.2f} s; RAF ticks: {sample['rafTicks']}", flush=True)
+    finally:
+        call("Target.detachFromTarget", {"sessionId": session}, timeout=1)
 
 
 def x11_input_windows(pid):
@@ -509,12 +545,15 @@ class DownloadInputTrace:
 
     def arm(self, case):
         url = self.url + case
-        fixture_target(self.call, "page", url)
+        target = fixture_target(self.call, "page", url)
         if self.worker is None:
             target = fixture_target(self.call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
             self.worker = attach_target(self.call, target)
         status = evaluate(self.call, self.worker, f"{ARM_INPUT_TRACE}({json.dumps(url)}, {json.dumps(case == 'active')})")
         assert status["active"] == (case == "active"), (case, status)
+        if case == "active":
+            # The listener waits at trace-active-ready with its debugger detached.
+            wait_for_active_paint(self.call, target)
         self.observe_windows(case, "before")
         (self.root / f"trace-{case}-go").touch(exist_ok=False)
 
