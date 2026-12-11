@@ -59,7 +59,7 @@ cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host", optional = true }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
-cortexkit-bus-client = "=0.5.1"
+cortexkit-bus-client = "=0.5.5"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }

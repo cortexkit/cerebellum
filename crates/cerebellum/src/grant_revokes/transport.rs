@@ -1,10 +1,9 @@
 #[cfg(not(test))]
 use std::{path::PathBuf, sync::Arc};
 
-use async_nats::jetstream::{self, consumer::pull};
 #[cfg(not(test))]
 use cortexkit_bus_client::{BusClient, BusClientOptions, EventDelivery, EventItem, EventReader};
-use cortexkit_bus_naming::{AccountNames, EventSubject};
+use cortexkit_bus_naming::EventSubject;
 use sha2::{Digest, Sha256};
 #[cfg(not(test))]
 use subc_client_rs::{consumer::ConsumerOptions, SubcConsumer};
@@ -14,6 +13,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(test))]
 const DURABLE: &str = "m_cerebellum_revokes";
 const IN_EVENT: &str = "grant_revoke";
 const OUT_EVENT: &str = "grant_revoke_applied";
@@ -49,12 +49,7 @@ impl Transport for Bus {
                 .await
                 .map_err(|_| ())?;
             let events = client.event_reader(DURABLE).await.map_err(|_| ())?;
-            let names = AccountNames::derive(client.acct()).map_err(|_| ())?;
-            Ok(Box::new(Subscription {
-                client,
-                events,
-                names,
-            }) as Box<dyn Reader>)
+            Ok(Box::new(Subscription { client, events }) as Box<dyn Reader>)
         })
     }
 }
@@ -63,20 +58,19 @@ impl Transport for Bus {
 struct Subscription {
     client: BusClient,
     events: EventReader,
-    names: AccountNames,
 }
 
 #[cfg(not(test))]
 impl Reader for Subscription {
     fn empty(&mut self) -> BusFuture<'_, bool> {
         Box::pin(async {
-            // Replace this probe with EventReader::pending() once the pinned
-            // bus client exposes the fresh counts and filter.
-            probe_empty(
-                &jetstream::new(self.client.connection().client()),
-                &self.names,
-            )
-            .await
+            // ckbus provisions this durable with the literal revoke subject.
+            // The counts rely on that filter; each delivery is checked again.
+            self.events
+                .pending()
+                .await
+                .map(|pending| pending.is_drained())
+                .map_err(|_| ())
         })
     }
 
@@ -105,27 +99,6 @@ impl Reader for Subscription {
             .await
         })
     }
-}
-
-async fn probe_empty(bus: &jetstream::Context, names: &AccountNames) -> BusResult<bool> {
-    let subject = names
-        .event_subject_with_reader("cingulate", IN_EVENT, 1, "cerebellum")
-        .map_err(|_| ())?;
-    let consumer = bus
-        .get_consumer_from_stream::<pull::Config, _, _>(DURABLE, &names.streams().event)
-        .await
-        .map_err(|_| ())?;
-    let info = consumer.cached_info();
-    let config = &info.config;
-    let filters = config
-        .filter_subjects
-        .iter()
-        .map(String::as_str)
-        .chain((!config.filter_subject.is_empty()).then_some(config.filter_subject.as_str()));
-    if !filters.eq([subject.as_str()]) {
-        return Err(());
-    }
-    Ok(info.num_pending == 0 && info.num_ack_pending == 0)
 }
 
 struct ConfirmationEvent {

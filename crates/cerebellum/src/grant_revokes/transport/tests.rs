@@ -3,6 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use async_nats::jetstream;
+use cortexkit_bus_naming::AccountNames;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -13,11 +15,8 @@ use super::*;
 
 const IN_SUBJECT: &str = "ck.box_test.event.cingulate.grant_revoke.v1.cerebellum";
 const OUT_SUBJECT: &str = "ck.box_test.event.cerebellum.grant_revoke_applied.v1.cingulate";
-const INFO_SUBJECT: &str = "$JS.API.CONSUMER.INFO.CK_BOX_TEST_EVENT.m_cerebellum_revokes";
-
-// Serve the small JetStream request/response subset this adapter uses. The
-// tests skip daemon credential issuance and use a local NATS connection, but
-// the consumer-info request and publish receipt use the real async-nats codec.
+// Serve the confirmation publish receipt over the real async-nats codec,
+// without requiring daemon credentials for this loopback connection.
 async fn wire(
     mut reply: impl FnMut(&str, &[u8], &[u8]) -> Value + Send + 'static,
 ) -> (jetstream::Context, tokio::task::JoinHandle<()>) {
@@ -80,34 +79,6 @@ async fn wire(
         .await
         .unwrap();
     (jetstream::new(client), task)
-}
-
-#[tokio::test]
-async fn probe_checks_fresh_pending_ack_pending_and_exact_filters() {
-    let mut step = 0;
-    let (bus, server) = wire(move |subject, _, _| {
-        assert_eq!(subject, INFO_SUBJECT);
-        let (pending, ack_pending, filter) = match step {
-            0 => (1, 0, IN_SUBJECT),
-            1 => (0, 1, IN_SUBJECT),
-            2 => (0, 0, IN_SUBJECT),
-            3 => (0, 0, "ck.box_test.event.cingulate.>"),
-            4 => return json!({"error":{"code":404,"err_code":10014,"description":"consumer not found"}}),
-            _ => panic!("unexpected info request"),
-        };
-        step += 1;
-        json!({
-            "stream_name":"CK_BOX_TEST_EVENT", "name":"m_cerebellum_revokes", "created":"2026-01-01T00:00:00Z",
-            "config":{"durable_name":"m_cerebellum_revokes","deliver_policy":"all","ack_policy":"explicit","replay_policy":"instant","filter_subject":filter},
-            "delivered":{"consumer_seq":0,"stream_seq":0},"ack_floor":{"consumer_seq":0,"stream_seq":0},
-            "num_pending":pending,"num_ack_pending":ack_pending,"num_redelivered":0,"num_waiting":0
-        })
-    }).await;
-    let names = AccountNames::derive("box_test").unwrap();
-    for expected in [Ok(false), Ok(false), Ok(true), Err(()), Err(())] {
-        assert_eq!(probe_empty(&bus, &names).await, expected);
-    }
-    server.abort();
 }
 
 #[tokio::test]
