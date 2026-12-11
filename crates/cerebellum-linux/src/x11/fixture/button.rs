@@ -43,23 +43,66 @@ pub fn second_pointer(connection: &Connection) -> u16 {
     master
 }
 
+/// Remove a master pointer and its keyboard, floating their slaves. X
+/// clears the ClientPointer of every client that was using that master.
+pub fn remove_master(connection: &Connection, master: u16) {
+    connection
+        .wire
+        .xinput_xi_change_hierarchy(&[xinput::HierarchyChange {
+            len: 3,
+            data: xinput::HierarchyChangeData::RemoveMaster(
+                xinput::HierarchyChangeDataRemoveMaster {
+                    deviceid: master,
+                    return_mode: xinput::ChangeMode::FLOAT,
+                    return_pointer: 0,
+                    return_keyboard: 0,
+                },
+            ),
+        }])
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 /// A window owned by the client whose pointer the fixture will change.
 pub fn client_pointer_anchor(connection: &Connection) -> u32 {
     let wire = &connection.wire;
     let window = wire.generate_id().unwrap();
     wire.create_window(
-        0, window, connection.root(), 0, 0, 1, 1, 0,
-        x::WindowClass::INPUT_ONLY, x11rb::COPY_FROM_PARENT, &x::CreateWindowAux::new(),
-    ).unwrap().check().unwrap();
+        0,
+        window,
+        connection.root(),
+        0,
+        0,
+        1,
+        1,
+        0,
+        x::WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &x::CreateWindowAux::new(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
     window
 }
 
 pub fn set_client_pointer(connection: &Connection, window: u32, master: u16) {
-    connection.wire.xinput_xi_set_client_pointer(window, master).unwrap().check().unwrap();
+    connection
+        .wire
+        .xinput_xi_set_client_pointer(window, master)
+        .unwrap()
+        .check()
+        .unwrap();
 }
 
 pub fn client_pointer(connection: &Connection, window: u32) -> Option<u16> {
-    let reply = connection.wire.xinput_xi_get_client_pointer(window).unwrap().reply().unwrap();
+    let reply = connection
+        .wire
+        .xinput_xi_get_client_pointer(window)
+        .unwrap()
+        .reply()
+        .unwrap();
     reply.set.then_some(reply.deviceid)
 }
 

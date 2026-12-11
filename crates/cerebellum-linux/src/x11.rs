@@ -642,6 +642,9 @@ pub struct Connection {
     facilities: Facilities,
     shape: bool,
     probe_focus: std::sync::Mutex<Vec<(u64, xproto::NotifyMode)>>,
+    /// Set while a core grab probe, a pointer down or a fallback up uses
+    /// this client's pointer routing; see `button::PointerRoute`.
+    pointer_route: AtomicBool,
     #[cfg(feature = "x11-test-support")]
     read_count: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "x11-test-support")]
@@ -807,6 +810,7 @@ impl Connection {
             facilities,
             shape,
             probe_focus: Default::default(),
+            pointer_route: AtomicBool::new(false),
             #[cfg(feature = "x11-test-support")]
             read_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "x11-test-support")]
@@ -853,6 +857,11 @@ impl Connection {
         ungrab: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         check_request_deadline()?;
+        // Xorg routes this client's core XTEST pointer input through the
+        // master of any core grab the client holds, keyboard grabs included
+        // (PickPointer). Keep every grab probe apart from a pointer down or
+        // fallback up that relies on the client's ClientPointer instead.
+        let _route = button::PointerRoute::try_enter(self).ok_or(Error::Unreadable)?;
         let _grab = self.grab_scope();
         checked_grab_probe(grab, ungrab, || self.disconnect())
     }

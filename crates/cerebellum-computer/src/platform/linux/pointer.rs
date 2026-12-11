@@ -828,16 +828,18 @@ impl Held<'_> {
         let index = usize::from(button) / 32;
         let bit = 1_u32 << (button % 32);
         if debt.is_owed()
-            && self.seat.pointer_master().is_ok_and(|posting_master| {
+            && debt.posting_master().is_some_and(|posting_master| {
                 masters.iter().any(|(master, mask)| {
                     *master == posting_master && mask.get(index).is_some_and(|word| word & bit != 0)
                 })
             })
         {
-            // The first up was ambiguous and its button is still down. Send
-            // one uncontained up (no grab or catcher) with the short I/O limit.
+            // The first up was ambiguous and its button is still down on the
+            // master the down went through. Send one uncontained up (no grab
+            // or catcher) with the short I/O limit, and only while this
+            // client's ClientPointer still routes core input to that master.
             let _tight = x11::tight_scope();
-            let _ = x.post_pointer_button(button, false);
+            let _ = x.post_owed_fallback_release(&debt);
         }
         HeldStateDisposition::Unknown
     }
@@ -884,7 +886,12 @@ mod tests {
         check_spent_release(false, true, true, true);
     }
 
-    fn check_spent_release(up_sent: bool, verification_open: bool, other_master: bool, changed_client_pointer: bool) {
+    fn check_spent_release(
+        up_sent: bool,
+        verification_open: bool,
+        other_master: bool,
+        changed_client_pointer: bool,
+    ) {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
         let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
@@ -958,7 +965,8 @@ mod tests {
             let buttons = peer.all_master_pointer_buttons().unwrap();
             assert!(buttons.len() >= 2);
             for (id, mask) in buttons {
-                let expected_down = id == *other || original.is_some_and(|(_, master)| id == master);
+                let expected_down =
+                    id == *other || original.is_some_and(|(_, master)| id == master);
                 assert_eq!(mask[0] & (1 << LEFT) != 0, expected_down, "master {id}");
             }
         }
@@ -975,7 +983,8 @@ mod tests {
         let trace = button::finish_recording(x);
         if changed_client_pointer {
             assert_eq!(
-                peer.all_master_pointer_buttons().unwrap(), before_retry,
+                peer.all_master_pointer_buttons().unwrap(),
+                before_retry,
                 "the retry released a different master instead of leaving both holds alone"
             );
         }
