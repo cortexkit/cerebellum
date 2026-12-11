@@ -202,6 +202,10 @@ impl KeyboardGrab<'_> {
         ) {
             return Err(Error::Unreadable);
         }
+        // An activated passive core key grab would decide which master this
+        // client's core XTEST pointer input reaches, like any grab probe.
+        let _route =
+            crate::x11::button::PointerRoute::try_enter(self.x).ok_or(Error::Unreadable)?;
         let acquired = self
             .passive_batch(window, key, devices, &master_masks, &legacy_masks)
             .inspect_err(|_| self.x.disconnect())?;

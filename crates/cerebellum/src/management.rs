@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_computer::app_state::session::AppStateSessions;
@@ -22,6 +22,7 @@ use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolut
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::ability_grants::card_text::FleetIdentity;
 use crate::authorization::{
     ActionGrant, GrantStore, HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE,
     OBSERVE,
@@ -78,12 +79,13 @@ pub const LIST_GRANTS: &str = "grants.list";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 23] = [
+pub const OPERATIONS: [&str; 24] = [
     cortexkit_role_tool_display::DISPLAY_READ,
-    crate::ability::DESCRIBE,
-    crate::ability::SCOPE_CHOICES,
-    crate::ability::SETUP,
-    crate::ability::CALL,
+    crate::management_dispatch::ability_access::CHOICES,
+    crate::management_dispatch::ability_access::GRANT,
+    crate::management_dispatch::ability_access::REVOKE,
+    crate::management_dispatch::ability_access::GET,
+    crate::management_dispatch::ability_access::LIST,
     WOULD_ASK,
     OPEN_TARGET,
     LIST_APP_GRANTS,
@@ -466,6 +468,12 @@ impl TargetResolver for PlatformResolver {
 /// The state a management route needs.
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
+    pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) ability_package_folder: Option<std::path::PathBuf>,
+    ability_fleet_identity: OnceLock<FleetIdentity>,
+    #[cfg(test)]
+    pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
     /// The computer plane's app and takeover grants, and the questions out
     /// for them.
@@ -763,6 +771,15 @@ impl ClearSettlement {
 }
 
 impl ManagementPlane {
+    /// Publish the daemon-backed identity source after the plane is shared.
+    pub(crate) fn set_ability_fleet_identity(&self, identity: FleetIdentity) {
+        let _ = self.ability_fleet_identity.set(identity);
+    }
+
+    pub(crate) fn ability_fleet_identity(&self) -> Option<&FleetIdentity> {
+        self.ability_fleet_identity.get()
+    }
+
     pub fn with_agent_grants(mut self, grants: Arc<crate::agent_grants::AgentGrants>) -> Self {
         self.unified_grants = Some(Arc::clone(&grants));
         self.computer_grants =
@@ -799,6 +816,12 @@ impl ManagementPlane {
         let signed_in_domains = Arc::new(crate::browser_signed_in::SignedInDomains::default());
         Self {
             abilities: crate::ability::AbilityPlane::default(),
+            ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+            #[cfg(feature = "test-support")]
+            ability_package_folder: None,
+            ability_fleet_identity: OnceLock::new(),
+            #[cfg(test)]
+            ability_access_fixture: Default::default(),
             unified_grants: None,
             computer_grants,
             app_state_sessions: Arc::new(AppStateSessions::new()),
@@ -1034,6 +1057,10 @@ impl ManagementPlane {
         self.resolver.process_for_pid(pid)
     }
 
+    pub(crate) fn target_resolver(&self) -> Arc<dyn TargetResolver> {
+        self.resolver.clone()
+    }
+
     /// Resolve an application and hold its app grant, asking the person and
     /// waiting for the answer when it is not held.
     ///
@@ -1046,19 +1073,27 @@ impl ManagementPlane {
         consent: &ConsentContext,
         cancel: &CancelHandle,
     ) -> Result<(ProcessGrant, crate::computer_grants::GrantAdmission), AppRefusal> {
-        let grant = self
-            .resolve_process(bundle_identity)
-            .map_err(AppRefusal::Resolution)?;
+        let resolve = || {
+            let result = self.resolve_process(bundle_identity);
+            if let Err(reply) = &result {
+                if consent.expects_process() || reply["outcome"] != "not_running" {
+                    consent.check_process(None).map_err(AppRefusal::Consent)?;
+                }
+            }
+            result.map_err(AppRefusal::Resolution)
+        };
+        let grant = resolve()?;
         let need = self.app_need(bundle_identity, &grant, self.application_name(&grant));
         let admission = self
             .computer_grants
-            .require(&need, consent, cancel)
+            .require_process(&grant, &need, consent, cancel)
             .await
             .map_err(AppRefusal::Consent)?;
         let grant = if admission.waited {
-            let current = self
-                .resolve_process(bundle_identity)
-                .map_err(AppRefusal::Resolution)?;
+            let current = resolve()?;
+            consent
+                .check_process(Some(&current))
+                .map_err(AppRefusal::Consent)?;
             // A different process may answer to the name after the wait. The
             // grant is then checked against it too, so a process that did not
             // satisfy the signature the person approved does not act under

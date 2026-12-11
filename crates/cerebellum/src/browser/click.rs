@@ -264,6 +264,21 @@ impl BrowserPlane {
                     reference: reference.to_string(),
                 });
             };
+            let origin = record
+                .frame_document
+                .as_ref()
+                .map(|frame| frame.origin.clone())
+                .unwrap_or_else(|| snapshot.source_origin.clone());
+            if let Some(guard) = crate::grant_enforcement::current_invocation() {
+                if let Err(error) = ability_reach::check_input_site(
+                    &guard,
+                    &origin,
+                    &crate::ability_runtime::CommitRefusals::current(),
+                ) {
+                    context.snapshots.unpin(snapshot_id);
+                    return Err(error);
+                }
+            }
             let Some(backend_identity) = record.backend_identity.clone() else {
                 context.snapshots.unpin(snapshot_id);
                 return Err(BrowserError::ElementIntercepted);
@@ -272,11 +287,7 @@ impl BrowserPlane {
                 backend_identity,
                 record.classification.clone().map(|record| *record),
                 snapshot.document_epoch,
-                record
-                    .frame_document
-                    .as_ref()
-                    .map(|frame| frame.origin.clone())
-                    .unwrap_or_else(|| snapshot.source_origin.clone()),
+                origin,
                 snapshot.source_document.clone(),
                 record.frame_document.clone(),
             )
@@ -411,6 +422,8 @@ impl BrowserPlane {
         let route_key = identity.conversation_key.clone();
         let expected_classification = classification.ok();
         let origin = source_origin;
+        let invocation = crate::grant_enforcement::current_invocation();
+        let refusals = crate::ability_runtime::CommitRefusals::current();
         let driven = tokio::task::spawn_blocking(move || {
             // Lock order: this callback runs inside the driver call, while the
             // session's driver lock is held, and it takes the browser state
@@ -436,6 +449,15 @@ impl BrowserPlane {
             // Checked on this operation immediately before input, so the
             // document the click lands in is the one the snapshot read.
             let live = session_operation.committed_document(&route_key, deadline_ms);
+            if let Some(guard) = &invocation {
+                if let Err(refusal) = ability_reach::check_committed_site(guard, live.as_ref().ok())
+                {
+                    return (
+                        session_operation,
+                        Err(ability_reach::refuse_site(&refusals, refusal)),
+                    );
+                }
+            }
             if let Err(error) = check_snapshot_document(source_document.as_ref(), live) {
                 return (session_operation, Err(error));
             }
@@ -451,6 +473,12 @@ impl BrowserPlane {
                         )
                     }
                 }
+            }
+            if let Some(guard) = &invocation {
+                if let Err(error) = ability_reach::check_input_site(guard, &origin, &refusals) {
+                    return (session_operation, Err(error));
+                }
+                refusals.record_mutation_commit();
             }
             let result = if let Some(key) = key {
                 let target = keys::KeyTarget {

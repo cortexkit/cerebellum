@@ -916,6 +916,7 @@ fn desktop_reply_is_content_free(reply: &Value) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum ReplyPlane {
     PersonBrowser,
     // Linux does not enable desktop-app access in production, but tests still
@@ -1010,6 +1011,17 @@ pub(crate) async fn mark_delivered(
     plane: ReplyPlane,
     delivered: &Value,
 ) {
+    if let Some(source) = classify_delivered(planes, &facts.identity, plane, delivered) {
+        write_delivery_marks(planes, facts, &[source]).await;
+    }
+}
+
+pub(crate) fn classify_delivered(
+    planes: &Planes,
+    identity: &cerebellum_core::identity::RouteIdentity,
+    plane: ReplyPlane,
+    delivered: &Value,
+) -> Option<Source> {
     let delivered = delivered.get("result").unwrap_or(delivered);
     let reply = delivered.get("structuredContent").unwrap_or(delivered);
     let content = carries_content(reply)
@@ -1022,7 +1034,7 @@ pub(crate) async fn mark_delivered(
                         && part["data"].as_str().is_some_and(|data| !data.is_empty())
                 })
             });
-    let source = match plane {
+    match plane {
         ReplyPlane::PersonBrowser => content.then_some(Source::PersonBrowser),
         // The production computer plane delivers replies that violate their
         // schema unchanged, and app text appears in many fields (app lists,
@@ -1032,36 +1044,44 @@ pub(crate) async fn mark_delivered(
             (content || !desktop_reply_is_content_free(reply)).then_some(Source::DesktopApp)
         }
         ReplyPlane::OwnBrowser => {
-            let profile = crate::browser_signed_in::SignedInDomains::profile_name(&facts.identity);
+            let profile = crate::browser_signed_in::SignedInDomains::profile_name(identity);
             (content
                 && planes
                     .signed_in
-                    .has_login_evidence(&facts.identity.agent_project_id, &profile))
+                    .has_login_evidence(&identity.agent_project_id, &profile))
             .then_some(Source::SignedInSite)
         }
         ReplyPlane::OwnBrowserReplay => content.then_some(Source::SignedInSite),
-    };
-    if let Some(source) = source {
-        let now = crate::wall_clock_ms();
-        let mut pending = None;
-        for target in mark_targets(facts) {
-            let agent = facts
-                .scope
-                .as_ref()
-                .filter(|stamp| stamp.scope_ref == target.0)
-                .and_then(|stamp| stamp.attributes.agent_id.clone())
-                .or_else(|| agent_marks::bound_agent(planes, &target.0));
-            if let Some(failures) =
-                planes
-                    .private_content
-                    .record_agent(&[target], &[source], now, agent.as_deref())
-            {
-                pending = Some(failures);
-            }
+    }
+}
+
+pub(crate) async fn write_delivery_marks(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    sources: &[Source],
+) {
+    if sources.is_empty() {
+        return;
+    }
+    let now = crate::wall_clock_ms();
+    let mut pending = None;
+    for target in mark_targets(facts) {
+        let agent = facts
+            .scope
+            .as_ref()
+            .filter(|stamp| stamp.scope_ref == target.0)
+            .and_then(|stamp| stamp.attributes.agent_id.clone())
+            .or_else(|| agent_marks::bound_agent(planes, &target.0));
+        if let Some(failures) =
+            planes
+                .private_content
+                .record_agent(&[target], sources, now, agent.as_deref())
+        {
+            pending = Some(failures);
         }
-        if let Some(failures) = pending {
-            planes.private_content.write(failures, now).await;
-        }
+    }
+    if let Some(failures) = pending {
+        planes.private_content.write(failures, now).await;
     }
 }
 

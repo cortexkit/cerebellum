@@ -18,8 +18,8 @@ pub(crate) const EXTENSION_REVISION: u64 = 9;
 /// The oldest revision whose replies existing actions still decode.
 pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 
-/// The oldest revision that admits the function that verifies native option selection.
-pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 7;
+/// The oldest revision that handles native option selection in an isolated world.
+pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 
 const EXTENSION_OUTDATED_REMEDY: &str = "The CortexKit Chrome extension is out of date. Ask the person to reload it in chrome://extensions, then retry.";
 const EXTENSION_NEWER_REMEDY: &str = "The CortexKit Chrome extension is newer than this cerebellum. Ask the person to load the extension copy installed with this cerebellum and reload it in chrome://extensions, or update cerebellum, then retry.";

@@ -3,7 +3,7 @@
 //! already exist.
 
 use super::*;
-use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, GrantNeed};
+use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
 use cerebellum_computer::app_state::source::OpenAppError;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
@@ -18,16 +18,29 @@ mod windows;
 struct BundleCode {
     source: Arc<dyn AppStateSource>,
     app: InstalledApp,
+    expected: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
+    refusals: crate::ability_runtime::CommitRefusals,
 }
 
 impl AppCode for BundleCode {
     fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
-        let signature =
-            self.source
-                .bundle_signature(&self.app)
-                .map_err(|_| AppIdentityUnreadable::Failed {
-                    detail: "bundle signature unavailable".into(),
-                })?;
+        let observed = super::ability_reach::installed_identity(self.source.as_ref(), &self.app);
+        if let Some(expected) = &self.expected {
+            expected.check(observed.as_ref()).map_err(|refusal| {
+                self.refusals.record_before_input(refusal);
+                AppIdentityUnreadable::Failed {
+                    detail: "the application changed before launch".into(),
+                }
+            })?;
+        }
+        let Some(ExpectedApp::Installed {
+            signer: signature, ..
+        }) = observed
+        else {
+            return Err(AppIdentityUnreadable::Failed {
+                detail: "bundle signature unavailable".into(),
+            });
+        };
         // Launching an untrusted build is itself acting in it. An ad-hoc seal
         // identifies bytes but no signer, so it cannot authorize this launch.
         if !signature.signed || signature.ad_hoc {
@@ -46,7 +59,11 @@ impl AppCode for BundleCode {
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         self.identity()?;
-        Ok(self.source.bundle_satisfies(&self.app, requirement))
+        let satisfies = self.source.bundle_satisfies(&self.app, requirement);
+        if self.expected.is_some() {
+            self.identity()?;
+        }
+        Ok(satisfies)
     }
 }
 
@@ -69,6 +86,9 @@ where
         };
         #[cfg(target_os = "linux")]
         if let Some(session) = &self.linux_session {
+            if let Err(refusal) = context.consent.check_expected_app(None) {
+                return refusal.reply(None);
+            }
             return Box::pin(self.serve_linux_open_app(session, request, context)).await;
         }
         let source = self.app_state_source.clone();
@@ -104,6 +124,7 @@ where
         let ResolvedInstalled { app, running } = match resolved {
             Ok(resolved) => resolved,
             Err(mut reply) => {
+                let _ = context.consent.check_expected_app(None);
                 if !listed.complete && reply["outcome"] == "no_installed_app_named" {
                     #[cfg(target_os = "windows")]
                     let remedy =
@@ -139,6 +160,8 @@ where
         let code = Arc::new(BundleCode {
             source: self.app_state_source.clone(),
             app: app.clone(),
+            expected: context.consent.expected_app.clone(),
+            refusals: crate::ability_runtime::CommitRefusals::current(),
         });
         // Validate even when a conversation already holds a grant. The grant's
         // requirement is then checked against these on-disk bytes by require.
@@ -181,7 +204,20 @@ where
         if let Some(locked) = self.locked_after_wait(admission.waited, &admission) {
             return locked;
         }
-        // Consent can take minutes; never launch replaced bytes under its answer.
+        // Consent can take minutes; a different copy or signer must not inherit it.
+        if context.consent.expected_app.is_some() {
+            let current = super::ability_reach::matching_installed(
+                self.app_state_source.clone(),
+                request.target.clone(),
+            )
+            .await;
+            if let Err(refusal) = context
+                .consent
+                .check_expected_app(current.as_ref().map(|(_, app)| app))
+            {
+                return refusal.reply(None);
+            }
+        }
         if !context
             .management
             .computer_grants()
@@ -237,6 +273,10 @@ where
         let attempted = Arc::new(AtomicBool::new(false));
         let launch_started = attempted.clone();
         let launch_work = work.clone();
+        let expected = context.consent.expected_app.clone();
+        let refusals = crate::ability_runtime::CommitRefusals::current();
+        let launch_cancel = context.cancel.clone();
+        let target = request.target.clone();
         #[cfg(windows)]
         let background =
             self.fronting_admission(&context.consent, false).mode == AppUse::Background;
@@ -248,6 +288,21 @@ where
             let foreground =
                 (background && launching.windows_entry.is_some()).then(windows::sample);
             let launch = || {
+                if let Some(expected) = &expected {
+                    // Re-resolve on the launch worker: the selected path or
+                    // its signer can change while the worker is queued. Reach
+                    // names the publisher's app, not one build of it.
+                    let observed =
+                        super::ability_reach::resolve_installed_identity(source.as_ref(), &target);
+                    let observed = observed.as_ref().map(|(_, app)| app);
+                    if let Err(refusal) = expected.check(observed) {
+                        refusals.record_before_input(refusal);
+                        return Err(OpenAppError::RunningChanged);
+                    }
+                    if launch_cancel.is_cancelled() || launch_work.stopped() {
+                        return Err(OpenAppError::Failed);
+                    }
+                }
                 if let Some(url) = url.as_deref() {
                     // Consent can outlive a bundle update. Re-read the declarations
                     // immediately before dispatch, just as the signer is rechecked.

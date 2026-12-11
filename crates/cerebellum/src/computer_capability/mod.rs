@@ -108,6 +108,7 @@ pub(crate) fn late_fronting_journal_failures() -> u64 {
 mod action_effects;
 mod wait_reply;
 use wait_reply::*;
+pub(crate) mod ability_reach;
 mod app_use;
 mod app_use_approval;
 pub mod cursor;
@@ -529,19 +530,7 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             cancel: self.cancel.clone(),
             identity: self.identity.clone(),
             management: self.management,
-            consent: ConsentContext {
-                caller: self.consent.caller.clone(),
-                #[cfg(takeover_timed_approval_reviewed)]
-                timed_worker_scopes: self.consent.timed_worker_scopes.clone(),
-                unattended: self.consent.unattended,
-                agent_run: self.consent.agent_run,
-                carrier: self.consent.carrier.clone(),
-                route: self.consent.route.clone(),
-                drain: self.consent.drain.clone(),
-                park_guard: self.consent.park_guard.clone(),
-                park_limit: self.consent.park_limit,
-                approvals: self.consent.approvals,
-            },
+            consent: self.consent.clone(),
             clock: self.clock,
             now_ms: self.now_ms,
         }
@@ -1150,7 +1139,8 @@ where
             std::time::Duration::from_millis(budget),
             Some(lease),
             Some(Arc::new(permits)),
-        );
+        )
+        .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
         // A locked screen hides application interfaces and cannot admit a new
@@ -1475,9 +1465,10 @@ where
             let mut token = AuditToken::new(self.audit.clone(), work.gate());
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
+                if !work.process_live(&grant) { return None; }
                 let _scope =
                     cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
-                token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
+                Some(token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
                     #[cfg(all(test, windows))]
                     if let Some(source) = windows_app_state {
                         let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone());
@@ -1490,16 +1481,16 @@ where
                     wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                         cancel.is_cancelled()
                     })
-                })
+                }))
             })
             .await
             {
-                Ok(Ok(result)) => {
+                Ok(Some(Ok(result))) => {
                     let mut reply = wait_wire_reply(result);
                     admission.decorate(&mut reply);
                     reply
                 }
-                Ok(Err(_)) | Err(_) => {
+                _ => {
                     wait_indeterminate_reply(None, json!({"reason": "polling_task_unavailable"}))
                 }
             }
@@ -1575,7 +1566,10 @@ where
         };
         let view = parse_state_view(arguments.as_object().expect("parsed object"))
             .expect("validated view");
-        parsed.target = match self.resolve_target_name(&parsed.target).await {
+        parsed.target = match self
+            .resolve_expected_target_name(&parsed.target, &context.consent)
+            .await
+        {
             Ok(bundle_identity) => bundle_identity,
             Err(refusal) => return unposted(refusal),
         };
@@ -2054,7 +2048,7 @@ where
         // blocking worker starts; the worker commits and finalizes it through
         // the token, so no audit lock is held across platform work.
         // Also refuses once the badge was ended after it was scheduled.
-        let badge_gate = element_actions::BadgeGate::new(work.gate(), watch);
+        let badge_gate = element_actions::BadgeGate::new(work.gate_for(&grant), watch);
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
             let selection = replacement.clone();
@@ -2466,7 +2460,7 @@ where
         };
         let source = self.app_state_source.clone();
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
-        let listed = tokio::task::spawn_blocking(move || {
+        let mut listed = tokio::task::spawn_blocking(move || {
             let start = std::time::Instant::now();
             let mut running = source.running_apps()?;
             let mut installed = source
@@ -2486,6 +2480,12 @@ where
         })
         .await
         .unwrap_or(Err(AppStateReadError::Unreadable));
+        if let (Some(picks), Ok((running, installed))) =
+            (&context.consent.ability_apps, &mut listed)
+        {
+            self.filter_ability_apps(context.management, picks, running, installed)
+                .await;
+        }
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {
@@ -2992,33 +2992,8 @@ pub(crate) fn served_request_fields(
     }
 }
 
-/// Parse a request for a served capability and keep only the verdict, so a
-/// test can hold every served parser to the fields it declares without
-/// reaching into each parser's result type.
 #[cfg(test)]
-pub(crate) fn parse_served_request(
-    capability: ComputerCapability,
-    arguments: &Value,
-) -> Result<(), Value> {
-    match capability {
-        ComputerCapability::ReadState => parse_read_state_request(arguments).map(|_| ()),
-        ComputerCapability::OpenApp => open_app::parse_request(arguments).map(|_| ()),
-        ComputerCapability::ListApps => parse_list_apps_request(arguments).map(|_| ()),
-        ComputerCapability::Wait => parse_wait_request(arguments).map(|_| ()),
-        ComputerCapability::PressElement => {
-            element_actions::parse_press_element(arguments).map(|_| ())
-        }
-        ComputerCapability::PressPoint => element_actions::parse_press_point(arguments).map(|_| ()),
-        ComputerCapability::WriteText => element_actions::parse_write_text(arguments).map(|_| ()),
-        ComputerCapability::TakeoverMove
-        | ComputerCapability::TakeoverClick
-        | ComputerCapability::TakeoverDrag
-        | ComputerCapability::TakeoverScroll => {
-            takeover::parse_request(capability, arguments).map(|_| ())
-        }
-        _ => parse_synthetic_request(capability, arguments).map(|_| ()),
-    }
-}
+pub(crate) use ability_reach::parse_served_request;
 
 fn parse_wait_request(arguments: &Value) -> Result<ParsedWait, Value> {
     let Some(object) = arguments.as_object() else {

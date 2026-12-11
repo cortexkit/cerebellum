@@ -59,6 +59,22 @@ fn rig(
     )
 }
 
+fn rig_with_write_timing(
+    kind: SessionKind,
+    accessibility: AccessibilityBus,
+    timing: Arc<std::sync::Mutex<WriteTimingForTest>>,
+) -> crate::Planes {
+    rig_with(
+        kind,
+        accessibility,
+        false,
+        Environment::new(),
+        false,
+        |session| session.write_timing_for_test = Some(timing),
+    )
+    .0
+}
+
 fn rig_with(
     kind: SessionKind,
     accessibility: AccessibilityBus,
@@ -845,7 +861,8 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
         let other = bus.app("Unrelated Editor").await;
         // The two fixture connections share this test's PID, but only the editor is active.
         other.effects.window_inactive.store(true, Ordering::SeqCst);
-        let (planes, _) = rig(kind, bus.selected.clone(), false);
+        let timing = Arc::default();
+        let planes = rig_with_write_timing(kind, bus.selected.clone(), Arc::clone(&timing));
         let listed = wire(&planes, "list_apps", json!({})).await;
         assert_eq!(listed["outcome"], "completed", "{listed}");
         assert!(listed.to_string().contains("Semantic Editor"), "{listed}");
@@ -885,7 +902,12 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
             json!({"element_id": entry, "text":"Hello 🦀", "write_mode":"replace_value"}),
         )
         .await;
-        assert_eq!(written["effect_status"], "effect_observed", "{written}");
+        let WriteTimingForTest { setter_ack, settle } = *timing.lock().unwrap();
+        assert_eq!(
+            written["effect_status"], "effect_observed",
+            "{kind:?} write: {} fixture posts; setter acknowledgement {setter_ack:?}; settle loop {settle:?}; reply {written}",
+            editor.effects.posts.load(Ordering::SeqCst),
+        );
         assert_eq!(*editor.effects.text.lock().unwrap(), "Hello 🦀");
         assert!(other.effects.text.lock().unwrap().is_empty());
         let pressed = wire(&planes, "press_element", json!({"element_id":button})).await;
@@ -942,6 +964,59 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
         assert_eq!(changed["reason"], "secure_field_focused", "{changed}");
         assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn linux_semantic_write_is_indeterminate_when_readback_is_held() {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let timing = Arc::default();
+    let planes = rig_with_write_timing(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        Arc::clone(&timing),
+    );
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let entry = element(&read, "Message");
+    let gate = editor
+        .effects
+        .text_read_gate_after_post
+        .get_or_init(|| tokio::sync::Semaphore::new(0));
+    let written = wire(
+        &planes,
+        "write_text",
+        json!({"element_id":entry,"text":"Hello 🦀","write_mode":"replace_value"}),
+    )
+    .await;
+    // Keep the post-write read blocked until the call gives up confirming it.
+    gate.close();
+    tokio::time::timeout(
+        crate::test_support::HANG_GUARD,
+        editor.effects.text_read_held.notified(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the write never reached the fixture's held readback: {written}"));
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 1, "{written}");
+    assert_eq!(
+        *editor.effects.text.lock().unwrap(),
+        "Hello 🦀",
+        "{written}"
+    );
+    assert_eq!(written["outcome"], "delivery_unconfirmed", "{written}");
+    assert_eq!(
+        written["effect_status"], "effect_indeterminate",
+        "{written}"
+    );
+    assert_eq!(written["reason"], "readback_mismatch", "{written}");
+    let timing = timing.lock().unwrap();
+    assert!(timing.setter_ack.is_some(), "{written}");
+    assert!(timing.settle.is_some(), "{written}");
 }
 
 #[tokio::test]

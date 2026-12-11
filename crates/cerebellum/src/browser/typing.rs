@@ -91,6 +91,18 @@ impl BrowserPlane {
                     .ok_or_else(|| BrowserError::RefNotFound {
                         reference: reference.into(),
                     })?;
+                let origin = record
+                    .frame_document
+                    .as_ref()
+                    .map(|frame| frame.origin.clone())
+                    .unwrap_or_else(|| snapshot.source_origin.clone());
+                if let Some(guard) = crate::grant_enforcement::current_invocation() {
+                    ability_reach::check_input_site(
+                        &guard,
+                        &origin,
+                        &crate::ability_runtime::CommitRefusals::current(),
+                    )?;
+                }
                 let classification = record
                     .classification
                     .as_ref()
@@ -109,11 +121,6 @@ impl BrowserPlane {
                             .unwrap_or_else(|| "none".into()),
                     });
                 }
-                let origin = record
-                    .frame_document
-                    .as_ref()
-                    .map(|frame| frame.origin.clone())
-                    .unwrap_or_else(|| snapshot.source_origin.clone());
                 Ok((
                     TypeDispatch {
                         identity: record
@@ -216,17 +223,42 @@ impl BrowserPlane {
         let route_key = identity.conversation_key.clone();
         let text = text.to_owned();
         let characters = text.chars().count();
+        let invocation = crate::grant_enforcement::current_invocation();
+        let refusals = crate::ability_runtime::CommitRefusals::current();
         let (operation, result) = tokio::task::spawn_blocking(move || {
+            if let Some(guard) = &invocation {
+                let check = (|| {
+                    let live = operation.committed_document(&route_key, deadline_ms);
+                    ability_reach::check_committed_site(guard, live.as_ref().ok())
+                        .map_err(|refusal| ability_reach::refuse_site(&refusals, refusal))?;
+                    check_type_document(dispatch.document.as_ref(), live)?;
+                    if let Some(frame) = &dispatch.frame {
+                        if !matches!(
+                            operation.prepare_frame(&route_key, frame, deadline_ms),
+                            Ok(true)
+                        ) {
+                            return Err(BrowserError::StaleSnapshot {
+                                reason_code: "frame_document_changed",
+                            });
+                        }
+                    }
+                    ability_reach::check_input_site(guard, &origin, &refusals)
+                })();
+                if let Err(error) = check {
+                    return (operation, Err(error));
+                }
+                refusals.record_mutation_commit();
+            }
             let result =
                 operation.type_classified(&route_key, &dispatch, &text, clear_first, deadline_ms);
-            (operation, result)
+            (operation, Ok(result))
         })
         .await
         .map_err(|_| BrowserError::Internal {
             reason_code: JournalReasonCode::InternalFailure,
         })?;
         operation.finish();
-        let result = result.map_err(|_| BrowserError::TypeNotReady {
+        let result = result?.map_err(|_| BrowserError::TypeNotReady {
             reason_code: "type_attachment_not_ready",
         })?;
         let response = result.to_value();

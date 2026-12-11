@@ -734,6 +734,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         no_expiry: true,
         secret_use_approval: true,
         card_picks: false,
+        card_presence: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")

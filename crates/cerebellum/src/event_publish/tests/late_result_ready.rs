@@ -48,6 +48,11 @@ async fn late_result_ready_matches_packaged_samples() {
                 .as_bytes(),
             "{case}"
         );
+        assert!(actual
+            .kind
+            .access_notice_headers(&actual.id, &actual.bytes)
+            .unwrap()
+            .is_none());
     }
     assert_eq!(fake.writes.lock().unwrap().len(), 3);
 }

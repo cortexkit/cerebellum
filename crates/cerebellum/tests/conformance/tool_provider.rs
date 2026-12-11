@@ -286,6 +286,17 @@ impl ToolProviderSubject for Subject {
     fn quick_call(&self) -> CallSpec {
         ("browser_use".into(), json!({"action":"status"}))
     }
+    fn tool_result_v1_calls(&self) -> Vec<CallSpec> {
+        vec![
+            self.quick_call(),
+            (
+                "ability_use".into(),
+                json!({
+                    "ability":"@cortexkit/ability-calendar", "action":"calendars.list", "input":{}
+                }),
+            ),
+        ]
+    }
     fn slow_call(&self) -> Option<CallSpec> {
         None
     }
@@ -307,8 +318,10 @@ impl ToolProviderSubject for Subject {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn tool_provider_role_conforms_on_production_handler() {
-    let root = live_daemon_directory(0);
-    let planes = Subject.spawn(&root).await.unwrap();
+    // Opening the provider writes the journal header, so keep the catalog
+    // preflight out of the empty work directory required by the suite.
+    let catalog_root = live_daemon_directory(0);
+    let planes = Subject.spawn(&catalog_root).await.unwrap();
     let route = Subject
         .route(&planes, &Subject.plain_stamp())
         .await
@@ -324,10 +337,12 @@ async fn tool_provider_role_conforms_on_production_handler() {
         .unwrap()
         .contains(&json!("fill_login")));
     drop((route, planes));
+    let _ = fs::remove_dir_all(catalog_root);
+    let root = live_daemon_directory(0);
     let report = run_suite(&Subject, &root).await.unwrap();
     let report_text = report.render();
     println!("{report_text}");
-    // Both tools serve every known mode, so no production tool can be a
+    // The tools serve every known mode, so no production tool can be a
     // restricted-mode probe. Unknown bind modes have separate handler tests.
     assert!(report_text.contains("SKIP call_mode_matches_catalog"));
     assert!(report_text.contains("PASS tool_result_v1_valid"));
@@ -450,16 +465,16 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     assert_eq!(response.header.ty, FrameType::Response);
     let answer: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&response.body).unwrap();
-    let flat = tools
-        .iter()
-        .find(|tool| tool.name == "browser_use")
-        .unwrap();
-    assert_eq!(answer.tools.len(), 1);
-    assert_eq!(answer.tools[0].description, flat.description);
-    assert_eq!(
-        serde_json::to_vec(&answer.tools[0].input_schema).unwrap(),
-        serde_json::to_vec(&flat.schema).unwrap()
-    );
+    assert_eq!(answer.tools.len(), 2);
+    for name in ["browser_use", "ability_use"] {
+        let flat = tools.iter().find(|tool| tool.name == name).unwrap();
+        let definition = answer.tools.iter().find(|tool| tool.name == name).unwrap();
+        assert_eq!(definition.description, flat.description);
+        assert_eq!(
+            serde_json::to_vec(&definition.input_schema).unwrap(),
+            serde_json::to_vec(&flat.schema).unwrap()
+        );
+    }
     drop(client);
     daemon.stop();
 }

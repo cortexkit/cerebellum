@@ -1366,6 +1366,7 @@ fn snapshot_observation(records: Vec<AxRecord>) -> BrowserSnapshotObservation {
         })
         .collect();
     BrowserSnapshotObservation {
+        documents: None,
         records,
         dom_text: None,
         refs,

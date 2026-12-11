@@ -1,0 +1,48 @@
+# Ability access v1
+
+The desktop and phone raise their call timeouts to **at least 300 seconds**
+for `ability_access.choices` and `ability_access.grant`. Choices may wait for
+source setup and complete listings. A grant may wait up to 290 seconds for the
+operator's computer check.
+
+## Management calls
+
+In `management/`, the `.request.json` and `.reply.json` files contain exact
+frame bodies, without the frame header. The final newline is not sent on the
+wire. `SHA256SUMS` hashes the complete files, including their final newline.
+
+| Request | Successful replies |
+| --- | --- |
+| `choices` | `choices.ungranted` has no `picks`; `choices.granted` returns the saved pick. `choices.calendar-disappeared` has `picks: {}` because the only picked calendar is gone, even though another calendar still lists. |
+| `grant` | `grant` confirms the choice and returns `granted`. Submit the `reach_digest` and option ID from `choices` without modifying them. |
+| `get` | `get.none` before grant and after revoke; `get.granted` after grant. |
+| `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. |
+| `revoke` | `revoke` returns `none`. |
+
+Each `list` row and successful `choices` reply includes the ability's manifest
+`title`, exactly as it appears in `target.label` on the confirmation card shown
+when turning on the ability. Both also include the package `version` and an
+`acts` boolean that is true if any operation can act. `list` reports package
+and grant information without reading personal stores or checking setup.
+`get` still returns only `state` in its result.
+
+Each section in a successful `choices` reply includes `item_noun`, a lowercase
+singular noun with no article. Use it to name a list that still needs a choice,
+for example, “Choose at least one calendar first.” The Cingulate card's
+`card_picks` sections carry the same `item_noun` from the same table, so the
+greyed Allow reads “Choose at least one calendar first.” The noun is display
+only and is not part of `picks_digest`.
+
+The parameter and pick refusals have request and reply files with the same
+stem. `missing_ability` gives `ability_unknown` when there was no grant and
+`ability_not_installed` when removal clears a saved grant. `retired_method`
+gives an `unknown_method` error frame. The other refusal replies reuse the
+normal request: `get` with an unauthorized caller, `list` with an unusable
+grants store, or `choices` with source or setup problems. All confirmation
+refusals use the normal `grant` request. In particular, `cancelled.reply.json`
+records a confirmation withdrawn while `grant` is still live;
+`request_cancelled.reply.json` records cancellation of `grant` itself.
+
+`ability-turn-on.json` is the Cingulate card request, not a management call.
+`ability_access_changed.json` shows the grant and revoke event notices, with
+their message IDs masked.

@@ -1,6 +1,7 @@
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, Refusal } from "./errors.mjs";
-import { classifyCommand, resolveParams, verifyRuntime } from "./commands.mjs";
+import { classifyCommand, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
+import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
@@ -496,7 +497,7 @@ export class Agent {
     }
     for (const planned of state.plan.commands) {
       this.settleClickNavigation(state, true);
-      const command = { ...planned, params: resolveParams(planned.params, results) };
+      let command = { ...planned, params: resolveParams(planned.params, results) };
       await this.guard(state);
       const kind = classifyCommand(command);
       const scope = command.frame_id ? await state.frames.resolve(command, kind === "read" && !hasInput) : null;
@@ -514,6 +515,17 @@ export class Agent {
         }
       }
       try {
+        if (command.method === NATIVE_SELECT_METHOD) {
+          // Use Chrome's own DOM setters and getters, not the page's wrappers.
+          // The caller cannot supply a context, object id or function.
+          await state.frames.send(target, "Runtime.enable");
+          const { executionContextId } = await state.frames.send(target, "Page.createIsolatedWorld", { frameId: scope.frame.frame_id, worldName: "cerebellum-native-selection" });
+          if (!Number.isSafeInteger(executionContextId) || executionContextId <= 0) throw new Error("Isolated world unavailable");
+          const { object } = await state.frames.send(target, "DOM.resolveNode", { backendNodeId: command.params.backendNodeId, executionContextId });
+          if (typeof object?.objectId !== "string" || !object.objectId) throw new Error("Native option unavailable");
+          await state.frames.resolve(command);
+          command = { ...command, method: "Runtime.callFunctionOn", params: { objectId: object.objectId, functionDeclaration: CHOOSE_OPTION, returnByValue: true } };
+        }
         const discharged = releaseDischarged(command);
         const pressed = discharged && state.held?.get(discharged);
         const click = discharged?.startsWith("mouse:") && pressed && pressed.target.sessionId === target.sessionId && pressed.params.x === command.params.x && pressed.params.y === command.params.y

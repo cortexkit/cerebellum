@@ -84,9 +84,9 @@ Every `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
 `EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding
-anything else. Revision 7 pins the `CHOOSE_OPTION` function that checks whether
-the selection persists after page event handlers run. Native option selection
-requires revision 7; other operations still accept revision 4. A missing or
+anything else. Revision 8 runs native option selection and confirmation in an
+isolated world so it reads the browser's selection, not page-supplied properties.
+Native option selection requires revision 8; other operations still accept revision 4. A missing or
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Raise both
@@ -250,6 +250,13 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
+- `Extension.chooseNativeOption` (frame-scoped input, described below)
+
+`Extension.chooseNativeOption` requires a verified frame scope and exactly
+`params:{backendNodeId:<positive integer>}`. The extension creates an isolated
+world in that frame and resolves the option node there. After checking the input
+epoch, it runs the fixed `CHOOSE_OPTION` function on the isolated node and returns
+the CDP function result. The caller cannot supply a world, object ID or function.
 
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
@@ -300,9 +307,10 @@ by this contract and cannot be sent unchanged.
 resolving to one), a string `functionDeclaration`, and `returnByValue:true`, with
 no other parameters. SHA-256 is computed over the exact UTF-8 declaration, without
 whitespace normalization. The digest must occur in `RUNTIME_FUNCTION_SHA256` in
-`runtime-functions.mjs` and in the list below. A test compares the executable and
-documented lists, independently hashes all four declarations, and refuses a
-one-byte change. The browser adapter uses the matching declarations in
+`runtime-functions.mjs` and in the JSON list below. A test compares the
+executable and documented lists, hashes the declarations independently, and
+refuses a one-byte change. The extension's internal `CHOOSE_OPTION` function is
+not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
 `crates/cerebellum/src/user_browser/functions.rs`. All admitted function calls are
 conservatively modifying steps and require a fresh input baseline.
 
@@ -318,8 +326,7 @@ conservatively modifying steps and require a fresh input baseline.
 [
   "5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689",
   "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7",
-  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe",
-  "eae97f8d3f26c34bb4a39b2e00f70260a5600ffa934904ac9d423862bf7cc738"
+  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe"
 ]
 ```
 <!-- /runtime-function-sha256 -->

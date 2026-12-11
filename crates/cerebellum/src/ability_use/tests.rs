@@ -1,0 +1,62 @@
+use super::*;
+
+#[cfg(feature = "test-support")]
+mod packaged;
+
+#[test]
+fn guest_error_has_a_host_code_and_caps_each_guest_string_by_character() {
+    let Failure::Reply(reply) =
+        crate::ability_runtime::guest_failed(&"é".repeat(257), &"🙂".repeat(300))
+    else {
+        panic!("expected a refusal")
+    };
+    assert_eq!(
+        reply,
+        json!({"outcome": "ability_failed", "detail": {
+            "code": "é".repeat(256), "message": "🙂".repeat(256),
+        }})
+    );
+}
+
+#[test]
+fn expired_input_and_output_validation_use_the_ability_deadline_code() {
+    use cerebellum_ability::{
+        package::{builtin_manifest, parse_builtin},
+        Token,
+    };
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let operation = &operations(&package)[0];
+    let deadline = Some(Instant::now());
+    assert!(
+        matches!(values::prepare(&package, operation, &json!({}), deadline),
+        Err(Failure::Reply(body)) if body["outcome"] == "ability_deadline")
+    );
+    assert!(
+        matches!(values::check_output(&package, "calendars.list", &json!({"items":[]}), deadline),
+        Err(Failure::Reply(body)) if body["outcome"] == "ability_deadline")
+    );
+    assert!(
+        matches!(values::check_output(&package, "calendars.list", &json!({"items":false}), None),
+        Err(Failure::Reply(body)) if body["outcome"] == "ability_output_invalid" && body["detail"]["schema"] == "output")
+    );
+}
+
+#[test]
+fn packaged_input_fills_top_level_defaults_and_checks_the_window_without_overflow() {
+    let schema = json!({"x-maxWindowMs":10,"properties":{"limit":{"default":3}}});
+    let input = json!({"from_ms":0,"to_ms":10});
+    assert_eq!(
+        values::prepare_packaged(&schema, &input).unwrap(),
+        json!({"from_ms":0,"to_ms":10,"limit":3})
+    );
+    assert!(
+        values::prepare_packaged(&schema, &json!({"from_ms":i64::MIN,"to_ms":i64::MAX})).is_err()
+    );
+    assert!(values::prepare_packaged(&schema, &json!({"from_ms":4,"to_ms":4})).is_err());
+    assert_eq!(
+        values::prepare_packaged(&schema, &json!({"from_ms":0,"to_ms":11}))
+            .unwrap_err()
+            .field,
+        "from_ms/to_ms"
+    );
+}

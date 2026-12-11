@@ -118,6 +118,10 @@ impl Drop for Context<'_> {
 }
 
 impl ButtonCapture<'_> {
+    pub(super) fn controlled_by(&self, connection: &Connection) -> bool {
+        std::ptr::eq(self.context.control, connection)
+    }
+
     pub fn stop(&mut self) -> Result<(), Error> {
         self.context.stop()
     }

@@ -332,6 +332,8 @@ pub enum CallRecordError {
     /// Written by a newer build: this one does not read it and must not
     /// overwrite it.
     UnknownVersion(u64),
+    /// The minimum reader version could not be recorded before writing.
+    FormatFloorFailed(String),
     WriteFailed(String),
 }
 
@@ -341,7 +343,7 @@ impl CallRecordError {
             Self::Unreadable(_) => "call_records_unreadable",
             Self::Corrupt(_) => "call_records_corrupt",
             Self::UnknownVersion(_) => "call_records_version_unknown",
-            Self::WriteFailed(_) => "call_records_write_failed",
+            Self::FormatFloorFailed(_) | Self::WriteFailed(_) => "call_records_write_failed",
         }
     }
 }
@@ -355,7 +357,7 @@ impl std::fmt::Display for CallRecordError {
                 formatter,
                 "call records are version {found}; this build reads version {CALL_RECORD_VERSION}"
             ),
-            Self::WriteFailed(detail) => {
+            Self::FormatFloorFailed(detail) | Self::WriteFailed(detail) => {
                 write!(formatter, "call records could not be written: {detail}")
             }
         }
@@ -458,7 +460,7 @@ impl FilesystemCallRecordStorage {
                 CALL_RECORD_FORMAT.name,
                 version,
             ))
-            .map_err(|error| CallRecordError::WriteFailed(error.to_string()))
+            .map_err(|error| CallRecordError::FormatFloorFailed(error.to_string()))
     }
 
     fn directory(&self) -> PathBuf {
@@ -727,8 +729,13 @@ pub enum Begin {
     InFlight,
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
+    AbilityReplay(CachedReply, Option<crate::ability_grants::Stamp>),
+    /// The key is already in use, but its ability reply is scoped to its caller.
+    ReplayRefused,
     /// The first call replied, and its body is no longer held.
-    NotRetained { outcome: Option<String> },
+    NotRetained {
+        outcome: Option<String>,
+    },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
     /// No record can be written, so the call is not run: it could not be
@@ -800,6 +807,8 @@ type Key = (String, String);
 
 #[derive(Debug)]
 struct Entry {
+    ability_agent: Option<Option<String>>,
+    ability_stamp: Option<crate::ability_grants::Stamp>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -824,7 +833,12 @@ impl Entry {
             outcome: self.record.outcome.clone(),
             refusal_reason: self.record.refusal_reason.clone(),
             ask_id: self.ask_id.clone(),
-            reply: self.reply.clone(),
+            // Withdraw has its own admission and does not check ability grants.
+            reply: self
+                .ability_agent
+                .is_none()
+                .then(|| self.reply.clone())
+                .flatten(),
         }
     }
 }
@@ -834,7 +848,6 @@ struct Inner {
     /// Why the durable file cannot be used, if it cannot. Keyed calls are then
     /// refused rather than run unprotected.
     broken: Option<CallRecordError>,
-    header_written: bool,
     /// The header actually written, not the highest version this build reads.
     /// It increases only when a record needs newer fields, and never decreases.
     file_version: u64,
@@ -918,6 +931,18 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
 }
 
 impl CallRecords {
+    pub(crate) fn bind_ability_stamp(
+        &self,
+        principal: String,
+        key: String,
+        stamp: crate::ability_grants::Stamp,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            if entry.ability_agent.is_some() && entry.record.state == CallState::Started {
+                entry.ability_stamp = Some(stamp);
+            }
+        }
+    }
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -944,7 +969,6 @@ impl CallRecords {
             storage: Box::new(InMemoryCallRecordStorage::new()),
             inner: Mutex::new(Inner {
                 broken: Some(error),
-                header_written: false,
                 file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
@@ -968,6 +992,8 @@ impl CallRecords {
     ///
     /// Apart from truncating a torn tail, files with headers 1 or 2 stay
     /// unchanged until a record is written.
+    /// If there is no header, write an ordinary version 2 header now so the
+    /// first keyed call appends rather than creating the journal.
     /// Ordinary writes keep version 2 (migrating v1 as before), which builds
     /// with version 2 readers can still read. Present requires reader 3 and
     /// capture requires reader 4. Saving that minimum reader in the format
@@ -1004,9 +1030,16 @@ impl CallRecords {
                 Ok((end != 0).then_some((version, records)))
             }
         });
-        let (records, existed, file_version) = match loaded {
-            Ok(Some((version, records))) => (records, true, version),
-            Ok(None) => (Vec::new(), false, ORDINARY_CALL_RECORD_VERSION),
+        let opened = loaded.and_then(|loaded| match loaded {
+            Some((version, records)) => Ok((records, true, version)),
+            None => {
+                let version = ORDINARY_CALL_RECORD_VERSION;
+                storage.replace(&header(version), version)?;
+                Ok((Vec::new(), false, version))
+            }
+        });
+        let (records, existed, file_version) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 let mut broken = Self::broken(error, events);
                 broken.storage = storage;
@@ -1015,7 +1048,6 @@ impl CallRecords {
         };
         let mut inner = Inner {
             broken: None,
-            header_written: existed,
             file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
@@ -1037,6 +1069,8 @@ impl CallRecords {
             inner.entries.insert(
                 key,
                 Entry {
+                    ability_agent: None,
+                    ability_stamp: None,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1140,6 +1174,19 @@ impl CallRecords {
         dropped
     }
 
+    fn check_journal_write(
+        inner: &mut Inner,
+        result: Result<(), CallRecordError>,
+    ) -> Result<(), CallRecordError> {
+        result.inspect_err(|error| {
+            // Raising the floor happens before touching the journal. A journal
+            // write failure, by contrast, can leave a partial row on disk.
+            if !matches!(error, CallRecordError::FormatFloorFailed(_)) {
+                inner.broken = Some(error.clone());
+            }
+        })
+    }
+
     /// Rewrite the file as one line per kept record.
     fn compact(&self, inner: &mut Inner, version: u64) -> Result<(), CallRecordError> {
         self.compact_with(inner, version, None)
@@ -1178,8 +1225,7 @@ impl CallRecords {
         for record in records {
             bytes.extend(line(record)?);
         }
-        self.storage.replace(&bytes, version)?;
-        inner.header_written = true;
+        Self::check_journal_write(inner, self.storage.replace(&bytes, version))?;
         inner.file_version = version;
         inner.appended_since_compaction = 0;
         Ok(())
@@ -1191,15 +1237,10 @@ impl CallRecords {
         record: &CallRecord,
         now_ms: u64,
     ) -> Result<(), CallRecordError> {
-        let version = inner.file_version.max(record.required_version());
-        if !inner.header_written {
-            let mut bytes = header(version);
-            bytes.extend(line(record)?);
-            self.storage.replace(&bytes, version)?;
-            inner.header_written = true;
-            inner.file_version = version;
-            return Ok(());
+        if let Some(error) = &inner.broken {
+            return Err(error.clone());
         }
+        let version = inner.file_version.max(record.required_version());
         // Upgrade only for fields the incoming record needs. An unnecessary
         // version 3 header would record minimum reader 3 in the format floor,
         // making staging reject an otherwise compatible version 2 build just
@@ -1207,7 +1248,8 @@ impl CallRecords {
         if inner.file_version < version {
             self.compact(inner, version)?;
         }
-        self.storage.append(&line(record)?, inner.file_version)?;
+        let bytes = line(record)?;
+        Self::check_journal_write(inner, self.storage.append(&bytes, version))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
             let key: Key = (record.principal.clone(), record.call_key.clone());
@@ -1280,6 +1322,30 @@ impl CallRecords {
         origin: CallOriginRecord,
         now_ms: u64,
     ) -> Begin {
+        self.begin_tool(
+            principal,
+            call_key,
+            conversation_key,
+            scope,
+            origin,
+            now_ms,
+            None,
+        )
+    }
+
+    /// `ability_agent` is present for ability calls, even if they had no
+    /// attested agent. Cached ability replies never cross tools or scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_tool(
+        &self,
+        principal: &str,
+        call_key: &str,
+        conversation_key: &str,
+        scope: Option<ScopeIdentity>,
+        origin: CallOriginRecord,
+        now_ms: u64,
+        ability_agent: Option<Option<String>>,
+    ) -> Begin {
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1287,11 +1353,22 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
+            if (ability_agent.is_some() || entry.ability_agent.is_some())
+                && (!matches!(&ability_agent, Some(Some(_)))
+                    || entry.ability_agent != ability_agent
+                    || entry.record.scope != scope
+                    || entry.conversation_key != conversation_key)
+            {
+                return Begin::ReplayRefused;
+            }
             return match entry.record.state {
                 CallState::Started => Begin::InFlight,
                 CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
                 CallState::Replied | CallState::Refused | CallState::Asked | CallState::Unknown => {
                     match &entry.reply {
+                        Some(reply) if ability_agent.is_some() => {
+                            Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
+                        }
                         Some(reply) => Begin::Replay(reply.clone()),
                         None => Begin::NotRetained {
                             outcome: entry.record.outcome.clone(),
@@ -1318,6 +1395,8 @@ impl CallRecords {
             return Begin::Unavailable(error);
         }
         let entry = Entry {
+            ability_agent,
+            ability_stamp: None,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1340,8 +1419,8 @@ impl CallRecords {
     /// the frame only within its settlement budget; a late write preserves the
     /// same terminal reply while a retry may still find the call in flight.
     ///
-    /// A failed write leaves `started` on disk, which a later start reads as
-    /// `unknown`: never re-run, only less informative.
+    /// A failed journal write stops keyed admissions until the store is reopened.
+    /// If only `started` reached disk, reopening reads the key as `unknown`.
     pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -1521,6 +1600,89 @@ mod tests {
             Begin::Execute(ticket) => ticket,
             other => panic!("expected to execute, got {other:?}"),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PartialAppendStorage {
+        storage: InMemoryCallRecordStorage,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CallRecordStorage for PartialAppendStorage {
+        fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+            self.storage.load()
+        }
+
+        fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                self.storage.append(&bytes[..bytes.len() / 2], version)?;
+                Err(CallRecordError::WriteFailed("partial append".into()))
+            } else {
+                self.storage.append(bytes, version)
+            }
+        }
+
+        fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            self.storage.replace(bytes, version)
+        }
+    }
+
+    #[test]
+    fn a_partial_admission_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let _earlier = executed(live.begin("direct", "earlier", "c", 1_000));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        let error = CallRecordError::WriteFailed("partial append".into());
+        assert!(matches!(
+            live.begin("direct", "failed", "c", 1_001),
+            Begin::Unavailable(ref actual) if *actual == error
+        ));
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_002);
+        assert!(
+            matches!(next, Begin::Unavailable(ref actual) if *actual == error),
+            "{next:?}"
+        );
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_001));
+    }
+
+    #[test]
+    fn a_partial_settlement_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let ticket = executed(live.begin("direct", "running", "c", 1_001));
+        let other = executed(live.begin("direct", "also-running", "c", 1_002));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        live.settle(
+            ticket,
+            Settlement::from_reply(&reply(json!({"outcome":"ok"})), ran()),
+            1_003,
+        );
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_004);
+        assert!(
+            matches!(next, Begin::Unavailable(CallRecordError::WriteFailed(ref error)) if error == "partial append"),
+            "{next:?}"
+        );
+        live.settle_unknown(other, 1_005);
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        assert!(matches!(
+            reopened.begin("direct", "running", "c", 2_001),
+            Begin::OutcomeUnknown
+        ));
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_002));
     }
 
     #[test]
@@ -1925,11 +2087,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_store_writes_its_header_on_open_and_appends_the_first_call() {
+        #[derive(Clone, Default)]
+        struct RecordingStorage {
+            file: InMemoryCallRecordStorage,
+            writes: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+
+        impl CallRecordStorage for RecordingStorage {
+            fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+                self.file.load()
+            }
+
+            fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("append", version));
+                self.file.append(bytes, version)
+            }
+
+            fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("replace", version));
+                self.file.replace(bytes, version)
+            }
+        }
+
+        let storage = RecordingStorage::default();
+        let records = CallRecords::open(Box::new(storage.clone()), 0);
+        assert_eq!(*storage.writes.lock().unwrap(), [("replace", 2)]);
+        assert_eq!(
+            storage.file.contents().as_deref(),
+            Some(b"{\"format\":\"call-records\",\"version\":2}\n".as_slice())
+        );
+        let _ticket = executed(records.begin("reserved:prefrontal", "a", "c", 10));
+        assert_eq!(
+            *storage.writes.lock().unwrap(),
+            [("replace", 2), ("append", 2)]
+        );
+    }
+
+    #[test]
     fn an_empty_journal_does_not_activate_the_capture_format() {
         let storage = InMemoryCallRecordStorage::new();
         storage.replace(b"", 2).unwrap();
         let records = CallRecords::open(Box::new(storage.clone()), 0);
-        assert_eq!(storage.contents().unwrap(), b"");
+        assert_eq!(
+            storage.contents().unwrap(),
+            b"{\"format\":\"call-records\",\"version\":2}\n"
+        );
         let _ticket = executed(records.begin("reserved:prefrontal", "pf:ordinary", "c", 10));
         let written = String::from_utf8(storage.contents().unwrap()).unwrap();
         assert_eq!(

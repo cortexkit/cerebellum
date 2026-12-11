@@ -624,7 +624,11 @@ pub(crate) async fn admit_session_app(
     let same_process = |grant: &ProcessGrant| {
         grant.pid == pid && grant.process_generation_evidence == process_generation
     };
-    let Ok(grant) = management.resolve_process(bundle_identity) else {
+    let resolved = management.resolve_process(bundle_identity);
+    if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
+        return SessionAdmission::Refused(refusal.reply(None));
+    }
+    let Ok(grant) = resolved else {
         return SessionAdmission::Gone;
     };
     if !same_process(&grant) {
@@ -643,7 +647,7 @@ pub(crate) async fn admit_session_app(
     let need = management.app_need(bundle_identity, &grant, management.application_name(&grant));
     let admission = match management
         .computer_grants()
-        .require(&need, consent, cancel)
+        .require_process(&grant, &need, consent, cancel)
         .await
     {
         Ok(admission) => admission,
@@ -660,7 +664,11 @@ pub(crate) async fn admit_session_app(
         }
     };
     let grant = if admission.waited {
-        match management.resolve_process(bundle_identity) {
+        let current = management.resolve_process(bundle_identity);
+        if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
+            return SessionAdmission::Refused(refusal.reply(None));
+        }
+        match current {
             Ok(grant) if same_process(&grant) => grant,
             _ => return SessionAdmission::Gone,
         }
@@ -1314,6 +1322,9 @@ pub(crate) fn write_blocking<R, T, S>(
     handle: &ElementHandle,
     request: &ParsedWriteText,
     readback_bound: Duration,
+    #[cfg(all(test, target_os = "linux"))] timing: Option<
+        &std::sync::Mutex<super::linux::WriteTimingForTest>,
+    >,
 ) -> Value
 where
     R: Redactor,
@@ -1427,7 +1438,8 @@ where
         return reply;
     }
     journal.effects.sample(source, grant);
-    let deadline = Instant::now() + readback_bound;
+    let settle_started = Instant::now();
+    let deadline = settle_started + readback_bound;
     let confirmed = written.is_ok()
         && loop {
             journal.effects.sample(source, grant);
@@ -1440,6 +1452,10 @@ where
             }
             std::thread::sleep(SETTLE_POLL.min(deadline - now));
         };
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(timing) = timing {
+        timing.lock().unwrap().settle = written.is_ok().then(|| settle_started.elapsed());
+    }
     #[cfg(windows)]
     if matches!(written, Err(ElementActionError::Gone)) {
         let reply = windows_background::apply(background_change, journal, stale_element_reply());
@@ -2287,6 +2303,7 @@ where
             process_generation_evidence: generation,
         };
         if let Some(refusal) = self.check_element_target(target, &binding).await {
+            let _ = consent.check_process(None);
             return PressDone::alone(refusal);
         }
         let (grant, admission) = match self
@@ -2484,6 +2501,7 @@ where
             .check_element_target(parsed.target.clone(), &binding)
             .await
         {
+            let _ = consent.check_process(None);
             return refusal;
         }
         let (grant, admission) = match self
@@ -2607,10 +2625,15 @@ where
             admission.decorate(&mut refusal);
             return refusal;
         }
-        let gate = BadgeGate::new(work.gate(), watch);
+        let gate = BadgeGate::new(work.gate_for(&grant), watch);
         let audit = AuditToken::new(self.audit.clone(), gate.clone());
         // The write's own row records any front this call made.
         super::fronting::action_row_started();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = self
+            .linux_session
+            .as_ref()
+            .and_then(|session| session.write_timing_for_test.clone());
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
         let mut reply = tokio::task::spawn_blocking(move || {
@@ -2639,6 +2662,8 @@ where
                     &handle,
                     &parsed,
                     settle,
+                    #[cfg(all(test, target_os = "linux"))]
+                    timing.as_deref(),
                 )
             });
             let mut reply = if gate.refused_for_end() {
@@ -3131,7 +3156,7 @@ where
                 .unwrap_or_else(|_| audit_unavailable_reply(false)),
             );
         }
-        let gate = BadgeGate::new(work.gate(), watch);
+        let gate = BadgeGate::new(work.gate_for(&grant), watch);
         // The press's own row records any front this call made.
         super::fronting::action_row_started();
         if needs_front {

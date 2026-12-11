@@ -1,0 +1,116 @@
+use std::collections::BTreeMap;
+
+use super::{AppReach, GrantRow, Picks, Reach};
+
+/// Dispatch authority for a covering row, projected onto the current version.
+#[derive(Debug, Eq, PartialEq)]
+pub struct AllowedReach {
+    apps: Vec<AppReach>,
+    sites: Vec<String>,
+    stores: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutOfReach;
+
+impl OutOfReach {
+    pub const fn code(self) -> &'static str {
+        "ability_out_of_reach"
+    }
+}
+
+impl AllowedReach {
+    pub fn apps(&self) -> Result<&[AppReach], OutOfReach> {
+        nonempty(&self.apps)
+    }
+
+    pub fn sites(&self) -> Result<&[String], OutOfReach> {
+        nonempty(&self.sites)
+    }
+
+    pub fn store_ids(&self, token: &str) -> Result<&[String], OutOfReach> {
+        nonempty(self.stores.get(token).ok_or(OutOfReach)?)
+    }
+}
+
+fn nonempty<T>(values: &[T]) -> Result<&[T], OutOfReach> {
+    if values.is_empty() {
+        Err(OutOfReach)
+    } else {
+        Ok(values)
+    }
+}
+
+impl GrantRow {
+    /// Compare the full reach, not the picks. A narrower version can still be
+    /// covered even though its reach digest changed.
+    /// `acts` is true if any operation in the current version acts.
+    pub fn covers(&self, current: &Reach, acts: bool) -> bool {
+        (self.acts_allowed || !acts)
+            && current.apps.iter().all(|app| self.reach.apps.contains(app))
+            && current
+                .sites
+                .iter()
+                .all(|site| self.reach.sites.contains(site))
+            && current
+                .stores
+                .iter()
+                .all(|token| self.reach.stores.contains(token))
+    }
+
+    /// Return the old picks still offered by the new reach and fresh listings.
+    /// This does not confer authority, even when the row no longer covers.
+    pub fn preselected_picks(
+        &self,
+        current: &Reach,
+        mut store_id_is_listed: impl FnMut(&str, &str) -> bool,
+    ) -> Picks {
+        let AllowedReach {
+            apps,
+            sites,
+            mut stores,
+        } = self.picked_reach(current);
+        stores.retain(|token, ids| {
+            ids.retain(|id| store_id_is_listed(token, id));
+            !ids.is_empty()
+        });
+        Picks {
+            apps: apps.into_iter().map(|app| app.title).collect(),
+            sites,
+            stores,
+        }
+    }
+
+    pub fn allowed_reach(&self, current: &Reach, acts: bool) -> Option<AllowedReach> {
+        self.covers(current, acts)
+            .then(|| self.picked_reach(current))
+    }
+
+    fn picked_reach(&self, current: &Reach) -> AllowedReach {
+        AllowedReach {
+            apps: current
+                .apps
+                .iter()
+                .filter(|app| self.picks.apps.contains(&app.title) && self.reach.apps.contains(app))
+                .cloned()
+                .collect(),
+            sites: current
+                .sites
+                .iter()
+                .filter(|site| self.picks.sites.contains(site) && self.reach.sites.contains(site))
+                .cloned()
+                .collect(),
+            stores: self
+                .picks
+                .stores
+                .iter()
+                .filter(|(token, ids)| {
+                    !ids.is_empty()
+                        && self.reach.stores.contains(token)
+                        && current.stores.contains(token)
+                })
+                .map(|(token, ids)| (token.clone(), ids.clone()))
+                .collect(),
+        }
+    }
+}

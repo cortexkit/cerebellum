@@ -1,0 +1,36 @@
+{
+  "format": "ck-ability/1",
+  "name": "@acme/ability-window",
+  "version": "1.0.0",
+  "title": "Test window",
+  "platforms": ["linux"],
+  "reach": {"apps": [], "sites": [], "stores": ["cap/calendar.read@1"]},
+  "operations": [
+    {
+      "name": "echo",
+      "title": "Echo window",
+      "summary": "Return the prepared window.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "properties": {
+          "from_ms": {"type": "integer"},
+          "to_ms": {"type": "integer"},
+          "limit": {"type": "integer", "default": 3}
+        },
+        "required": ["from_ms", "to_ms"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "from_ms": {"type": "integer"},
+          "to_ms": {"type": "integer"},
+          "limit": {"type": "integer"}
+        },
+        "required": ["from_ms", "to_ms", "limit"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -17,7 +17,7 @@ mod service;
 mod service_tests;
 pub use service::ConnectionMetadata;
 mod typing;
-pub use capture::SnapshotTimings;
+pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
 use classification_index::{classify_refs, CountedNodes, DomClassificationBatch, DomIndexes};
 
 use std::cmp;
@@ -97,23 +97,6 @@ use cerebellum_core::vision::max_vision_width_px;
 pub use cerebellum_core::vision::VISION_LONG_EDGE_PX;
 #[cfg(test)]
 use cerebellum_core::vision::{VISION_PATCH_PX, VISION_TOKEN_CAP};
-
-/// Page data extracted by the session-owned CDP driver.
-///
-/// The caller retains this separately from the driver so the pipe and request
-/// correlator remain owned by the browser session rather than by snapshot state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserSnapshotObservation {
-    pub records: Vec<AxRecord>,
-    pub dom_text: Option<String>,
-    pub refs: Vec<RefRecord>,
-    pub ax_truncated: bool,
-    pub refs_truncated: bool,
-    /// What the page text prints beside an element's role and name (its
-    /// states, a link's URL, whether a field holds a credential), keyed by
-    /// ref. Empty for an observation that carries none.
-    pub facts: HashMap<String, NodeFacts>,
-}
 
 /// Browser-reported image bytes and geometry bracketing one visual viewport capture.
 #[derive(Debug, Clone, PartialEq)]
@@ -4036,7 +4019,7 @@ fn classify_indexed(
             preceding_text_inputs: context.indexes.preceding_text_inputs[target_index],
         });
     }
-    Ok(record)
+    Ok(record.with_native_select(node.local_name == "select"))
 }
 
 struct DomClassificationContext<'a> {
@@ -4959,6 +4942,7 @@ where
 
     Ok(BrowserSnapshotObservation {
         records,
+        documents: None,
         dom_text: None,
         refs,
         ax_truncated,

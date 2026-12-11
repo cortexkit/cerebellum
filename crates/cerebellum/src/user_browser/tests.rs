@@ -508,7 +508,9 @@ impl Fixture {
                             id: message.id,
                             epoch,
                             body: MessageBody::Dispatched {
-                                input_dispatched: input,
+                                input_dispatched: native_select::dispatch_acknowledgement(
+                                    &command, input,
+                                ),
                             },
                         });
                         let body = match result {
@@ -859,11 +861,10 @@ fn execute(
         "https://ungranted.example/secret".into()
     };
     let commands = command["commands"].as_array().unwrap();
-    if matches!(state.extension_revision, Some(Some(4..=6)))
-        && commands
-            .iter()
-            .any(|command| command["params"]["functionDeclaration"] == functions::CHOOSE_OPTION)
-    {
+    let native_selection = commands
+        .iter()
+        .any(|command| command["method"] == input::NATIVE_SELECT_METHOD);
+    if native_selection && matches!(state.extension_revision, Some(Some(4..=7))) {
         return Err("unsupported_cdp_method".into());
     }
     if state.moving_child
@@ -887,26 +888,28 @@ fn execute(
     {
         return Err("frame_ambiguous".into());
     }
-    let input = commands.iter().any(|command| {
-        command["method"].as_str().unwrap().starts_with("Input.")
-            || command["method"] == "DOM.focus"
-    });
+    let mut input = native_selection
+        || commands.iter().any(|command| {
+            command["method"].as_str().unwrap().starts_with("Input.")
+                || command["method"] == "DOM.focus"
+        });
     if input && state.human_before_input {
         tab.interaction += 1;
         state.human_before_input = false;
     }
-    let modifying = commands.iter().any(|step| {
-        step["method"].as_str().is_some_and(|method| {
-            method.starts_with("Input.")
-                || matches!(
-                    method,
-                    "DOM.focus"
-                        | "DOM.scrollIntoViewIfNeeded"
-                        | "Runtime.callFunctionOn"
-                        | "Emulation.setFocusEmulationEnabled"
-                )
-        })
-    });
+    let modifying = native_selection
+        || commands.iter().any(|step| {
+            step["method"].as_str().is_some_and(|method| {
+                method.starts_with("Input.")
+                    || matches!(
+                        method,
+                        "DOM.focus"
+                            | "DOM.scrollIntoViewIfNeeded"
+                            | "Runtime.callFunctionOn"
+                            | "Emulation.setFocusEmulationEnabled"
+                    )
+            })
+        });
     if modifying && command["observer_continuity"].as_u64() != Some(state.observer_continuity) {
         return Err("observer_unavailable".into());
     }
@@ -941,16 +944,12 @@ fn execute(
     let mut dom_enabled = false;
     for command in commands {
         let method = command["method"].as_str().unwrap();
-        let failure = match &state.fail_method {
-            Some((failing, code, message)) if *failing == method => {
-                Some(json!({"code":code,"message":message}))
-            }
-            // Chrome refuses a flattened document before DOM.enable.
-            _ if method == "DOM.getFlattenedDocument" && !dom_enabled => {
-                Some(json!({"code":-32000,"message":"DOM agent hasn't been enabled"}))
-            }
-            _ => None,
-        };
+        let failure = native_select::configured_cdp_failure(method, &state.fail_method, &mut input)
+            .or_else(|| {
+                // Chrome refuses a flattened document before DOM.enable.
+                (method == "DOM.getFlattenedDocument" && !dom_enabled)
+                    .then(|| json!({"code":-32000,"message":"DOM agent hasn't been enabled"}))
+            });
         if let Some(error) = failure {
             state.fail_method = None;
             // The extension stops a plan at its first CDP error.
@@ -1143,29 +1142,28 @@ fn execute(
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
                 json!({"object":{"objectId":"typed-node"}})
             }
+            input::NATIVE_SELECT_METHOD => {
+                native_select::runtime_result(&mut state.inputs, state.option_reverted)
+            }
             "Runtime.callFunctionOn" => {
                 let declaration = command["params"]["functionDeclaration"].as_str().unwrap();
-                if declaration == functions::CHOOSE_OPTION {
-                    native_select::runtime_result(&mut state.inputs, state.option_reverted)
-                } else {
-                    if declaration == functions::SELECT {
-                        state.typed_selected = true;
-                    } else if declaration == functions::APPEND_CARET {
-                        state.typed_selected = false;
-                        state.typed_caret = state.typed_value.len();
-                    }
-                    let focused = state
-                        .type_focused_backend
-                        .is_none_or(|backend| backend == state.type_resolved_backend);
-                    if declaration == functions::HAS_FOCUS {
-                        if state.type_focus_checks_before_mutation > 0 {
-                            state.type_focus_checks_before_mutation -= 1;
-                        } else if let Some(dom) = state.type_dom_after_focus_check.take() {
-                            state.dom_override = Some(dom);
-                        }
-                    }
-                    json!({"result":{"value":declaration != functions::HAS_FOCUS || focused}})
+                if declaration == functions::SELECT {
+                    state.typed_selected = true;
+                } else if declaration == functions::APPEND_CARET {
+                    state.typed_selected = false;
+                    state.typed_caret = state.typed_value.len();
                 }
+                let focused = state
+                    .type_focused_backend
+                    .is_none_or(|backend| backend == state.type_resolved_backend);
+                if declaration == functions::HAS_FOCUS {
+                    if state.type_focus_checks_before_mutation > 0 {
+                        state.type_focus_checks_before_mutation -= 1;
+                    } else if let Some(dom) = state.type_dom_after_focus_check.take() {
+                        state.dom_override = Some(dom);
+                    }
+                }
+                json!({"result":{"value":declaration != functions::HAS_FOCUS || focused}})
             }
             "Input.insertText" => {
                 state.inputs.push(method.into());
