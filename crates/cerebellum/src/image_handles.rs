@@ -343,7 +343,14 @@ impl ImageHandles {
         scopes
             .with_current_capture_epochs(keys, || {
                 self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
-                    (entry.scope == source && entry.borrowed_head == head).then(|| resolved(entry))
+                    // Exact owner spelling: `ScopeKey`'s own equality reads the
+                    // retired `prefrontal-core` as `prefrontal`.
+                    let same_head = match (&entry.borrowed_head, &head) {
+                        (Some(held), Some(described)) => held.is_exactly(described),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    (entry.scope.is_exactly(&source) && same_head).then(|| resolved(entry))
                 })
                 .flatten()
             })

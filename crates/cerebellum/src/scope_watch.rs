@@ -350,6 +350,15 @@ impl ScopeKey {
     pub fn names(&self, stamp: &ScopeStamp) -> bool {
         self == &Self::from_stamp(stamp)
     }
+
+    /// Whether `other` names the same scope with the owner spelled the same
+    /// way, unlike `==`, which reads the retired `prefrontal-core` spelling as
+    /// `prefrontal` for lifecycle matching.
+    pub(crate) fn is_exactly(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.scope_ref == other.scope_ref
+            && self.scope_epoch == other.scope_epoch
+    }
 }
 
 #[derive(Debug, Default)]
@@ -695,11 +704,27 @@ impl ScopeRevocation {
     /// Record a definitive end a watcher read. A watcher asks the daemon under
     /// the current owner spelling (see [`scope_describe_request`]), so the end
     /// is recorded for that owner, which is the scope the answer is about.
-    pub(crate) fn record_watched_end(&self, key: &ScopeKey) {
-        self.record_capture_end(&ScopeKey {
-            owner: cerebellum_core::principal::read_legacy_scope_owner(&key.owner),
-            ..key.clone()
-        });
+    ///
+    /// The epoch the daemon reported counts too, not only the watched one: an
+    /// `ended` answer at a higher epoch ends every epoch up to it, and a
+    /// `live` answer at a higher epoch ends every epoch below it. Either can
+    /// name a newer session whose screenshot a resolve is still checking.
+    pub(crate) fn record_watched_end(&self, key: &ScopeKey, answer: Option<&DescribeAnswer>) {
+        let owner = cerebellum_core::principal::read_legacy_scope_owner(&key.owner);
+        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = captures
+            .entry(capture_fence_key(&owner, &key.scope_ref))
+            .or_default();
+        seen.ended_through = seen.ended_through.max(Some(key.scope_epoch));
+        let reported =
+            answer.and_then(|answer| answer.scope_epoch.map(|epoch| (answer.status, epoch)));
+        match reported {
+            Some((ScopeStatus::Ended, epoch)) => {
+                seen.ended_through = seen.ended_through.max(Some(epoch));
+            }
+            Some((ScopeStatus::Live, epoch)) => seen.epoch = seen.epoch.max(epoch),
+            _ => {}
+        }
     }
 
     /// After ordinary browser and grant revocation, release this epoch's keys.
@@ -1084,7 +1109,7 @@ mod tests {
             .is_none());
         // A watcher asked under the current spelling, so its end is recorded
         // for that owner only.
-        scopes.record_watched_end(&capture_key("prefrontal-core", "next", 3));
+        scopes.record_watched_end(&capture_key("prefrontal-core", "next", 3), None);
         assert!(scopes
             .with_current_capture_epochs([&capture_key("prefrontal", "next", 3)], || ())
             .is_none());

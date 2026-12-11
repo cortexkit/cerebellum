@@ -15,7 +15,7 @@ use cerebellum::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
 
@@ -673,6 +673,86 @@ async fn a_first_party_management_caller_other_than_broca_cannot_resolve() {
         "a refused caller still made the module ask the daemon about the scope"
     );
     assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+/// The orchestrator's worker-stamped management route is refused before the
+/// worker preflight would ask the daemon about the worker's parent head.
+#[tokio::test]
+async fn a_worker_stamped_management_route_is_refused_before_any_describe() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    assert!(planes.scopes.control.connect(&writer));
+    let prefrontal = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    let worker = ScopeStamp::new(prefrontal.clone(), "worker-scope", 1, ScopeKind::Worker)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some("worker-agent".into())))
+        .with_parent(Some(ScopeParent::new(prefrontal.clone(), CAPTURE_SCOPE, 1)));
+    bind_management(
+        &planes,
+        &writer,
+        prefrontal,
+        "worker-conversation",
+        Some(worker),
+    )
+    .await;
+    let bound = output.recv().await.unwrap();
+    assert_eq!(bound.header.ty, FrameType::Response, "the worker bind");
+    let (ty, body) = management(
+        &planes,
+        23,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": "worker-scope"},
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
+    assert!(
+        output.try_recv().is_err(),
+        "the refused resolve still asked the daemon about the worker's parent"
+    );
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+/// A non-Broca caller's `image.resolve` is refused for its caller even when
+/// the request would also fail validation, so the refusal never depends on
+/// how the request was written.
+#[tokio::test]
+async fn a_non_broca_resolve_with_an_extra_field_is_refused_for_its_caller() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    bind_management(
+        &planes,
+        &writer,
+        Principal::Direct,
+        "direct-conversation",
+        Some(head_stamp()),
+    )
+    .await;
+    assert_eq!(output.recv().await.unwrap().header.ty, FrameType::Response);
+    let (ty, body) = management(
+        &planes,
+        24,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": CAPTURE_SCOPE},
+            "extra": true,
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
 }
 
 /// `reserved:broca` on its management route may call the two operations it

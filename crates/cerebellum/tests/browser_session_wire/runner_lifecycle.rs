@@ -625,8 +625,25 @@ async fn live_head_watch_continues_while_a_closed_runner_key_has_images() {
 async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     let planes = runner_browser().await;
     bind_mixed_head(&planes).await;
-    // The runner's chat holds a browser and an open grant question; neither
-    // may outlive the scope's end just because its own watcher stopped early.
+    // The runner's chat holds a browser, a live browser grant and an open grant
+    // question; none may outlive the scope's end just because its own watcher
+    // stopped early.
+    planes
+        .management
+        .install_conversation_browser_grant_for_test(ActionGrant::new(
+            "runner-chat-grant",
+            1,
+            CHAT,
+            Severity::new(OBSERVE, false, false),
+            ["https://granted.example"],
+        ))
+        .await;
+    assert!(
+        planes
+            .management
+            .holds_conversation_browser_grant_for_test(CHAT)
+            .await
+    );
     let question = planes
         .management
         .browser_grant_question_for_test(CHAT, vec!["https://example.com".into()], vec![])
@@ -662,6 +679,13 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
             .browser_grant_question_open(&question.ask_id)
             .await
     );
+    assert!(
+        planes
+            .management
+            .holds_conversation_browser_grant_for_test(CHAT)
+            .await,
+        "a live answer must leave the runner's grant in place"
+    );
 
     // Supply a capture to the store under the still-bound run's conversation
     // after the first watcher has dropped its closed-key set.
@@ -690,6 +714,13 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         !planes
             .management
+            .holds_conversation_browser_grant_for_test(CHAT)
+            .await,
+        "the earlier runner's browser grant survived its scope's end"
+    );
+    assert!(
+        !planes
+            .management
             .browser_grant_question_open(&question.ask_id)
             .await,
         "the earlier runner's grant question survived its scope's end"
@@ -701,7 +732,6 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
             .await,
         "a late answer to the ended runner's question still granted"
     );
-    assert_eq!(planes.management.browser_grant_count().await, 0);
     assert!(planes.routes.accepted_bind_for_test(RUN, 3).is_some());
     assert!(
         planes

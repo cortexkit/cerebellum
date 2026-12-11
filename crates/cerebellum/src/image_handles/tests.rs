@@ -500,3 +500,52 @@ fn the_contract_document_quotes_the_mint_limit() {
     assert!(doc.contains("4,194,304") && doc.contains("65,536"));
     assert!(doc.contains("MAX_REFERENCE_IMAGE_BYTES"));
 }
+
+/// The bytes are released only if the entry still names exactly the scope the
+/// daemon confirmed. An entry whose owner is now spelled the retired way is a
+/// different scope, even though lifecycle matching reads the two as one.
+#[tokio::test]
+async fn the_final_read_compares_the_owner_as_spelled() {
+    let store = ImageHandles::default();
+    let scopes = crate::scope_watch::ScopeRevocation::default();
+    let (reply, _) = png(9, 16);
+    let handle = store
+        .mint(&reply, &capture("exact-scope", wall_clock_ms()))
+        .unwrap();
+    let (writer, mut sent) = tokio::sync::mpsc::channel(4);
+    assert!(scopes.control.connect(&writer));
+    let respond = async {
+        let frame = sent.recv().await.unwrap();
+        // While the describe is outstanding, the held entry changes owner
+        // spelling; only a handle collision could do this in production.
+        store.lock().entries.get_mut(&handle).unwrap().scope.owner =
+            subc_protocol::Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            };
+        let stamp = subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            "exact-scope",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        assert!(scopes.control.deliver(
+            frame.header.corr,
+            crate::scope_watch::ControlAnswer::Response(json!({
+                "op":"scope.describe", "status":"live", "scope_epoch":1,
+                "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                "scope": stamp,
+            }))
+        ));
+    };
+    let (resolved, ()) = tokio::join!(
+        store.resolve_live(&handle, &["exact-scope"], &scopes, None),
+        respond
+    );
+    assert!(
+        resolved.is_none(),
+        "the bytes of a differently spelled owner's scope were released"
+    );
+    assert_eq!(store.held(), 1);
+}

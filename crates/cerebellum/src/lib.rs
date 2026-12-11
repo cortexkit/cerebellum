@@ -1463,7 +1463,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
         if ended {
-            planes.scopes.record_watched_end(&key);
+            planes.scopes.record_watched_end(&key, answer.as_ref());
         }
         let mut capture_keys = planes.scopes.epoch_conversations(&key);
         capture_keys.extend(planes.scopes.conversations(&key));
@@ -1624,7 +1624,7 @@ async fn watch_run_scope_holds(
         if scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended
         {
-            planes.scopes.record_watched_end(&key);
+            planes.scopes.record_watched_end(&key, answer.as_ref());
         }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
@@ -3772,6 +3772,11 @@ async fn handle_route_request(
         )
         .await;
     };
+    if facts.surface == RouteSurface::Management
+        && management_dispatch::refuses_image_resolve(&frame, &facts)
+    {
+        return management_dispatch::deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
     if facts
         .scope
         .as_ref()

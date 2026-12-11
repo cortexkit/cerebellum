@@ -159,6 +159,32 @@ async fn send_unknown_method(
     .await
 }
 
+/// Whether `frame` asks for `image.resolve` from a caller other than
+/// `reserved:broca`. Only the model-call broker may fetch screenshot bytes,
+/// and the refusal must come before anything else the route would do first,
+/// such as a worker route's parent lookup or the request's own validation.
+pub(super) fn refuses_image_resolve(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
+    !private_content::is_broca(&facts.principal)
+        && serde_json::from_slice::<Value>(&frame.body)
+            .is_ok_and(|body| body["method"] == image_handles::RESOLVE)
+}
+
+pub(super) async fn deny_image_resolve(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "principal_denied",
+        "image resolves need reserved:broca",
+    )
+    .await
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -188,6 +214,9 @@ pub(super) async fn handle_management_request_observed(
             .await;
     };
     let method = object.get("method").and_then(Value::as_str);
+    if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
+        return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
     // Older clients may still send origin with a retired ability request.
     // Report the retired method rather than rejecting its request fields.
     if let Some(
@@ -253,7 +282,7 @@ pub(super) async fn handle_management_request_observed(
         return private_content::handle(&frame, writer, facts, planes, object).await;
     }
     if method == image_handles::RESOLVE {
-        return handle_image_resolve(&frame, writer, facts, planes, object).await;
+        return handle_image_resolve(&frame, writer, planes, object).await;
     }
     if method == cortexkit_role_tool_display::DISPLAY_READ {
         let params = object.get("params").cloned().unwrap_or(Value::Null);
@@ -1865,15 +1894,14 @@ async fn handle_session_turn_ended(
 ///
 /// The model-call broker fetches screenshots a codemode program passes by
 /// handle, since the bytes are too large for the program result.
-/// Only `reserved:broca` on a management surface reaches it, checked by the
-/// route dispatcher before this runs.
+/// Only `reserved:broca` reaches it: [`refuses_image_resolve`] turns every other
+/// caller away before any preflight or request validation runs.
 ///
 /// A handle that is unknown, expired, outside the caller's union or whose
 /// stamped epoch is not confirmed live gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
     planes: &Planes,
     request: &serde_json::Map<String, Value>,
 ) -> Result<(), ModuleError> {
@@ -1883,20 +1911,6 @@ async fn handle_image_resolve(
         frame.header.epoch,
         frame.header.corr,
     );
-    // Other first-party callers can bind a management route too; only the
-    // model-call broker may fetch screenshot bytes, as for private content.
-    if !private_content::is_broca(&facts.principal) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "principal_denied",
-            "image resolves need reserved:broca",
-        )
-        .await;
-    }
     let params = request.get("params").and_then(Value::as_object);
     let parsed = (|| {
         let params = params.ok_or(("params", "wrong_type"))?;

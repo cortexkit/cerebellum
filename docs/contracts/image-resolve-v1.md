@@ -55,10 +55,12 @@ exactly as for `private_content.query`:
   "reserved:broca may call only private_content.query and image.resolve"
   (`crates/cerebellum/src/lib.rs`, `handle_route_request`).
 - On a management route, any other caller gets the route error
-  `principal_denied` with "image resolves need reserved:broca" before its
-  request is read (`crates/cerebellum/src/management_dispatch.rs`,
-  `handle_image_resolve`). A caller whose management bind was refused never
-  reaches the operation at all.
+  `principal_denied` with "image resolves need reserved:broca" as soon as the
+  method is read, before any other check on the route: before a worker
+  route's parent lookup and before the request's own fields are validated
+  (`crates/cerebellum/src/management_dispatch.rs`, `refuses_image_resolve`).
+  A caller whose management bind was refused never reaches the operation at
+  all.
 
 A route error is an `Error` frame carrying `{"code","message"}` and no
 `detail` (`crates/cerebellum/src/wire.rs`, `build_error_frame`). It is not the

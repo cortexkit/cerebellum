@@ -1706,6 +1706,26 @@ impl ManagementPlane {
         self.browser_grants.lock().await.current_grants().count()
     }
 
+    /// Install a conversation's browser grant directly, as a person's earlier
+    /// "this site for 30 minutes" answer would have. For test fixtures.
+    #[doc(hidden)]
+    pub async fn install_conversation_browser_grant_for_test(&self, grant: ActionGrant) {
+        assert!(
+            self.browser_grants.lock().await.replace(grant).is_ok(),
+            "the fixture grant installs"
+        );
+    }
+
+    /// Whether `conversation_key` holds a current browser grant. For tests.
+    #[doc(hidden)]
+    pub async fn holds_conversation_browser_grant_for_test(&self, conversation_key: &str) -> bool {
+        self.browser_grants
+            .lock()
+            .await
+            .current_grants()
+            .any(|grant| grant.conversation_key == conversation_key)
+    }
+
     /// Whether the browser grant question `ask_id` is still open, so that an
     /// answer arriving now would still be applied.
     pub async fn browser_grant_question_open(&self, ask_id: &str) -> bool {
