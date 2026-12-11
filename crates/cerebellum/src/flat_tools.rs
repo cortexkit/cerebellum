@@ -5,6 +5,26 @@ use subc_protocol::manifest::{ExecutionMode, Tool};
 
 pub const COMPUTER_USE: &str = "computer_use";
 pub const BROWSER_USE: &str = "browser_use";
+pub const ABILITY_USE: &str = "ability_use";
+pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
+
+pub fn ability_tool() -> Tool {
+    Tool {
+        name: ABILITY_USE.into(),
+        description: Some("Run an operation of an ability the person turned on for you. Each ability does a multi-step job in one call. Name the ability, the action and its input.".into()),
+        execution_mode: ExecutionMode::Unfenceable,
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "ability": {"type": "string"},
+                "action": {"type": "string"},
+                "input": {"type": "object"}
+            },
+            "required": ["ability", "action", "input"],
+            "additionalProperties": false
+        }),
+    }
+}
 
 // Both descriptions point to the `codemode-automation` guide, which agents
 // fetch with their `knowhow` tool; the agent runtime serves it, not this

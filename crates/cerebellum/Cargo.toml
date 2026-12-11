@@ -20,6 +20,9 @@ desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cer
 # cerebellum-macos rejects the feature in signing-attested release builds.
 chrome-for-testing-parent-probe = ["cerebellum-macos/chrome-for-testing-parent-probe"]
 bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities"]
+# Lets tests load packaged abilities from a folder. The host crate joins the
+# normal build when packaged abilities run in production.
+test-support = ["dep:cerebellum-ability-host"]
 
 [[bin]]
 name = "ck-cerebellum"
@@ -50,12 +53,15 @@ name = "cerebellum"
 path = "src/lib.rs"
 
 [dependencies]
+async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-ability-host = { path = "../cerebellum-ability-host", optional = true }
 base64 = "0.22"
 cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-client = "=0.5.1"
 cortexkit-bus-nats = "=0.5.10"
+cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
 cortexkit-paths = "=0.1.2"
@@ -77,7 +83,7 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.30"
+cortexkit-role-tool-provider = "=0.15.34"
 cortexkit-role-tool-display = "=0.1.16"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
@@ -92,7 +98,6 @@ signal-hook = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 cerebellum-macos = { path = "../cerebellum-macos" }
 avatar = { package = "cortexkit-avatar", version = "=0.3.1" }
@@ -111,8 +116,8 @@ cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.34"
-cortexkit-role-tool-provider = { version = "=0.15.30", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.38"
+cortexkit-role-tool-provider = { version = "=0.15.34", features = ["test-vectors"] }
 cortexkit-role-tool-display = { version = "=0.1.16", features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The in-process daemon the live tests boot moved out of subc-core when the

@@ -1,40 +1,31 @@
-//! Management-only personal-data ability admission, bindings and descriptions.
+//! Internal readers and pick listings for personal-data abilities.
 
 use std::sync::Arc;
 
 use cerebellum_ability::{
     cursor::CursorContext,
-    schema::token_schemas,
     tokens::{Platform, Token},
-    validate_args, validate_scope, BoundScope, ValidatedArgs,
+    validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
-use serde_json::{json, Map, Value};
-use subc_protocol::{call_mode::CallMode, scope::ScopeKind, Frame, Principal};
+use serde_json::{json, Value};
 
 use crate::{
-    ability_source::{QueueError, Source, SourceUnit, SourceUnits, UnitKind, UnitStatus},
+    ability_grants::{
+        card_picks::{PickError, PickRequest},
+        GuardRefusal, InvocationGuard,
+    },
+    ability_source::{QueueError, Source, SourceUnits, UnitKind},
     browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
-    AcceptedBindFacts, ModuleError, Planes,
+    AcceptedBindFacts,
 };
 
-mod binding;
 mod eds;
 mod helper;
 mod journal;
 mod outlook;
 mod serving;
-use binding::{BindingReader, UnavailableBindingReader};
-
-pub(crate) const DESCRIBE: &str = "ability.describe";
-pub(crate) const SCOPE_CHOICES: &str = "ability.scope_choices";
-pub(crate) const SETUP: &str = "ability.setup";
-pub(crate) const CALL: &str = "ability.call";
-pub(crate) const OPERATIONS: [&str; 4] = [DESCRIBE, SCOPE_CHOICES, SETUP, CALL];
-
-pub(crate) fn is_operation(method: &str) -> bool {
-    OPERATIONS.contains(&method)
-}
+use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
 pub(crate) const fn platform() -> Platform {
     if cfg!(target_os = "macos") {
@@ -95,15 +86,11 @@ trait StatusSource: Send + Sync + 'static {
 
     /// Thread-affine adapters override this to keep preflight and the read in
     /// one session, owned entirely by the request's blocking closure.
-    fn request(&self, request: serving::ReadRequest) -> Result<Option<Value>, Refusal> {
+    fn request(&self, request: ReadRequest) -> ReadResult {
         serving::read_inner(self, request)
     }
 
     fn choices(&self, _token: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
-        Err(Refusal::SourceFailed)
-    }
-
-    fn setup(&self, _token: Token) -> Result<Value, Refusal> {
         Err(Refusal::SourceFailed)
     }
 
@@ -148,8 +135,8 @@ impl StatusSource for UnavailableSource {
 
 struct StatusAdapter(Arc<dyn StatusSource>);
 impl Source for StatusAdapter {
-    type Request = serving::ReadRequest;
-    type Reply = Option<Value>;
+    type Request = ReadRequest;
+    type Reply = Option<ReadReply>;
     type Status = Vec<(Token, Availability)>;
     type Error = Refusal;
 
@@ -163,16 +150,40 @@ impl Source for StatusAdapter {
 }
 
 pub(crate) struct AbilityPlane {
-    platform: Platform,
+    pub(crate) platform: Platform,
     macos_14_or_newer: bool,
     units: SourceUnits,
     source: Arc<StatusAdapter>,
-    binding: Arc<dyn BindingReader>,
     pending: Vec<(UnitKind, tokio::sync::Mutex<Option<u64>>)>,
-    setup_pending: tokio::sync::Mutex<Option<u64>>,
     helpers: Option<helper::Helpers>,
     #[cfg(test)]
     after_reserve: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+pub(crate) struct StoreCall<'a> {
+    token: Token,
+    op: &'a str,
+    args: ValidatedArgs,
+    scope: Option<&'a Value>,
+}
+
+impl<'a> StoreCall<'a> {
+    /// Validate arguments without consulting a source or a grant. The tool can
+    /// report the schema problem before asking the person to turn the ability on.
+    pub(crate) fn prepare(
+        token: Token,
+        op: &'a str,
+        args: &Value,
+        scope: Option<&'a Value>,
+    ) -> Result<Self, (&'static str, ValidationError)> {
+        Ok(Self {
+            token,
+            op,
+            args: validate_args(token, op, args)
+                .map_err(|error| ("ability_request_invalid", error))?,
+            scope,
+        })
+    }
 }
 
 impl Default for AbilityPlane {
@@ -199,119 +210,20 @@ impl AbilityPlane {
             macos_14_or_newer,
             units: SourceUnits::new(platform),
             source: Arc::new(StatusAdapter(source)),
-            binding: Arc::new(UnavailableBindingReader),
             pending: UnitKind::for_platform(platform)
                 .iter()
                 .map(|&kind| (kind, tokio::sync::Mutex::new(None)))
                 .collect(),
-            setup_pending: tokio::sync::Mutex::new(None),
             helpers: None,
             #[cfg(test)]
             after_reserve: None,
         }
     }
 
-    async fn describe(&self, gate: Arc<TerminalArbiter>) -> Value {
-        let mut checks = tokio::task::JoinSet::new();
-        for unit in self.units.iter() {
-            let unit: SourceUnit = unit.clone();
-            let source = self.source.clone();
-            let gate = gate.clone();
-            let tokens = if unit.kind() == UnitKind::Pim && !self.macos_14_or_newer {
-                &[Token::Contacts][..]
-            } else {
-                unit.kind().tokens()
-            };
-            let helper = self
-                .helpers
-                .as_ref()
-                .map(|helpers| helpers.for_unit(unit.kind()));
-            checks.spawn(async move {
-                if let Some(helper) = helper {
-                    helper::describe(&unit, &helper, gate, tokens).await
-                } else {
-                    unit.status_for_tokens(source, gate, tokens).await
-                }
-            });
-        }
-        let mut statuses = Vec::new();
-        while let Some(result) = checks.join_next().await {
-            if let Ok(UnitStatus::Responsive(values)) = result {
-                statuses.extend(values);
-            }
-        }
-        let tokens: Vec<_> = token_schemas(self.platform)
-            .into_iter()
-            .map(|schema| {
-                let availability = if self.os_unsupported(schema.token) {
-                    Availability::unavailable("os_unsupported")
-                } else {
-                    statuses
-                        .iter()
-                        .find(|(token, _)| *token == schema.token)
-                        .map(|(_, availability)| *availability)
-                        .unwrap_or(Availability::unavailable("source_unresponsive"))
-                };
-                let mut entry =
-                    serde_json::to_value(schema).expect("static token schema serializes");
-                entry["available"] = json!(availability.unavailable_reason.is_none());
-                if let Some(reason) = availability.unavailable_reason {
-                    entry["unavailable_reason"] = json!(reason);
-                }
-                entry
-            })
-            .collect();
-        json!({"tokens": tokens})
-    }
-
     fn os_unsupported(&self, token: Token) -> bool {
         self.platform == Platform::MacOs
             && !self.macos_14_or_newer
             && matches!(token, Token::Calendar | Token::Reminders)
-    }
-
-    async fn call(
-        &self,
-        facts: &AcceptedBindFacts,
-        params: &Map<String, Value>,
-        token: Token,
-        gate: Arc<TerminalArbiter>,
-        browser: &BrowserPlane,
-    ) -> Result<Option<Value>, Refusal> {
-        let op = params["op"].as_str().expect("validated op type");
-        if token.operation(op).is_none() {
-            return Err(Refusal::OpUnknown);
-        }
-        let scope = validate_scope(token, &params["scope"]).map_err(|_| Refusal::ScopeInvalid)?;
-        let args = validate_args(token, op, &params["args"]).map_err(|_| Refusal::ArgsInvalid)?;
-        if let Some(cursor) = args.cursor() {
-            CursorContext::for_call(token, op, &args, &scope)
-                .and_then(|context| context.validate(cursor))
-                .map_err(|_| Refusal::ArgsInvalid)?;
-        }
-        check_message_scope(token, op, &args, &scope)?;
-        let key = params["key"].as_str().expect("validated key type");
-        let Some(install) = binding::authorize(
-            self.binding.as_ref(),
-            facts.flow_id.as_deref().expect("admitted flow"),
-            key,
-            &scope,
-            &gate,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        self.journaled(
-            browser,
-            facts,
-            CALL,
-            params,
-            token,
-            gate,
-            Some((op.to_owned(), args, scope, install)),
-        )
-        .await
     }
 
     fn reserve(
@@ -340,49 +252,122 @@ impl AbilityPlane {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn journaled(
+    pub(crate) async fn read_guarded(
         &self,
         browser: &BrowserPlane,
         facts: &AcceptedBindFacts,
-        method: &str,
-        params: &Map<String, Value>,
+        gate: Arc<TerminalArbiter>,
+        call: StoreCall<'_>,
+        guard: &InvocationGuard,
+        on_commit: impl FnOnce(),
+    ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        let StoreCall {
+            token,
+            op,
+            args,
+            scope,
+        } = call;
+        let ids = guard
+            .reach()
+            .store_ids(token.as_str())
+            .map_err(|error| Refusal::UseRefused(error.code()).wire())?;
+        let picked = validate_scope(token, &json!({token.info().scope_key: ids}))
+            .map_err(|_| Refusal::ScopeInvalid.wire())?;
+        let scope = match scope {
+            None => picked,
+            Some(scope) => {
+                let scope = validate_scope(token, scope)
+                    .map_err(|_| ("ability_request_invalid", Refusal::ScopeInvalid.wire().1))?;
+                if !scope.is_subset_of(&picked) {
+                    return Err(Refusal::UseRefused("ability_out_of_reach").wire());
+                }
+                scope
+            }
+        };
+        if let Some(cursor) = args.cursor() {
+            CursorContext::for_call(token, op, &args, &scope)
+                .and_then(|context| context.validate(cursor))
+                .map_err(|_| Refusal::ArgsInvalid.wire())?;
+        }
+        check_message_scope(token, op, &args, &scope)
+            .map_err(|_| Refusal::UseRefused("ability_out_of_reach").wire())?;
+        if !self.platform.tokens().contains(&token) {
+            return Err(Refusal::TokenUnknown.wire());
+        }
+        if self.os_unsupported(token) {
+            return Err(Refusal::Unavailable("os_unsupported").wire());
+        }
+        let detail = journal::read_detail(token, op, &scope);
+        let operation = ReadOperation::Call {
+            op: op.to_owned(),
+            args,
+            scope,
+        };
+        self.journaled_read(browser, facts, detail, token, gate, operation, || {
+            guard
+                .check()
+                .map_err(GuardRefusal::code)
+                .map_err(Refusal::UseRefused)?;
+            on_commit();
+            Ok(())
+        })
+        .await
+        .map(|result| result.map(wire_read))
+        .map_err(Refusal::wire)
+    }
+
+    pub(crate) async fn offer_choices(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        token: Token,
+        request: PickRequest,
+    ) -> Result<Vec<ScopeChoice>, PickError> {
+        if !self.platform.tokens().contains(&token) {
+            return Err(PickError::unavailable(
+                token.as_str(),
+                "ability_token_unknown",
+            ));
+        }
+        if self.os_unsupported(token) {
+            return Err(PickError::unavailable(token.as_str(), "os_unsupported"));
+        }
+        let detail = journal::choices_detail(token);
+        let result = self
+            .journaled_read(
+                browser,
+                facts,
+                detail,
+                token,
+                gate.clone(),
+                ReadOperation::OfferChoices(request),
+                || Ok(()),
+            )
+            .await;
+        if gate.gate.stopped() {
+            return Err(PickError::Stopped);
+        }
+        match result {
+            Ok(Some(ReadReply::OfferChoices(choices))) => Ok(choices),
+            Ok(Some(ReadReply::Wire(_))) => unreachable!("offer choices return internal records"),
+            Ok(None) => Err(PickError::Stopped),
+            Err(Refusal::OfferSetupDeclined) => Err(PickError::SetupDeclined),
+            Err(refusal) => Err(PickError::unavailable(token.as_str(), refusal.wire().0)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn journaled_read(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        detail: Value,
         token: Token,
         gate: Arc<TerminalArbiter>,
-        call: Option<(String, ValidatedArgs, BoundScope, binding::Install)>,
-    ) -> Result<Option<Value>, Refusal> {
-        if self.os_unsupported(token) {
-            return Err(Refusal::Unavailable("os_unsupported"));
-        }
-        let detail = journal::detail(
-            facts,
-            self.platform,
-            method,
-            token,
-            params,
-            call.as_ref().map(|(_, _, scope, install)| (scope, install)),
-        );
-        if method == SETUP && self.platform != Platform::MacOs {
-            let mut pending = self.setup_pending.lock().await;
-            return browser
-                .with_ability_journal(|store| {
-                    if gate.gate.stopped() {
-                        return Ok(None);
-                    }
-                    let mut store = store;
-                    let reservation =
-                        self.reserve(store.as_deref_mut(), &mut pending, facts, detail)?;
-                    let result = if gate.gate.stopped() {
-                        Ok(None)
-                    } else {
-                        Ok(Some(json!({"state":"not_required"})))
-                    };
-                    reservation.commit(store, &mut pending, &result)?;
-                    Ok(result.expect("setup cannot refuse"))
-                })
-                .await
-                .map_err(|_| Refusal::JournalUnavailable);
-        }
+        operation: ReadOperation,
+        commit: impl FnOnce() -> Result<(), Refusal>,
+    ) -> ReadResult {
         let unit = self.units.for_token(token).expect("declared token unit");
         let lease = match unit.arrive(gate.clone()).map(|ticket| ticket.wait()) {
             Ok(wait) => wait.await,
@@ -412,15 +397,19 @@ impl AbilityPlane {
                 let Some(reservation) = reservation else {
                     return Ok(None);
                 };
-                let proof = reservation.proof();
-                let request = match call {
-                    Some((op, args, scope, _)) => {
-                        serving::ReadRequest::call(proof, token, &op, args, scope, gate)
-                    }
-                    None if method == SETUP => serving::ReadRequest::setup(proof, token, gate),
-                    None => serving::ReadRequest::choices(proof, token, params, gate),
+                let result = if gate.gate.stopped() {
+                    Ok(None)
+                } else if let Err(refusal) = commit() {
+                    Err(refusal)
+                } else {
+                    let request = ReadRequest {
+                        _reservation: reservation.proof(),
+                        token,
+                        gate,
+                        operation,
+                    };
+                    self.serve(&mut lease, request).await
                 };
-                let result = self.serve(&mut lease, request).await;
                 browser
                     .with_ability_journal(|store| reservation.commit(store, &mut pending, &result))
                     .await
@@ -428,6 +417,13 @@ impl AbilityPlane {
                 result
             }
         }
+    }
+}
+
+fn wire_read(reply: ReadReply) -> Value {
+    match reply {
+        ReadReply::Wire(value) => value,
+        ReadReply::OfferChoices(_) => unreachable!("wire reads do not return internal choices"),
     }
 }
 
@@ -448,71 +444,29 @@ fn check_message_scope(
     Ok(())
 }
 
-fn admitted(facts: &AcceptedBindFacts, method: &str, origin_present: bool) -> bool {
-    let stamped_flow = facts
-        .scope
-        .as_ref()
-        .and_then(|stamp| stamp.attributes.flow_id.as_ref());
-    let core = facts
-        .principal
-        .as_ref()
-        .is_some_and(cerebellum_core::principal::is_prefrontal)
-        && facts.flow_id.is_none()
-        && stamped_flow.is_none()
-        && facts.call_mode == CallMode::Classic
-        && facts.codemode_head.is_none()
-        && !facts.acts_as_agent
-        && facts
-            .scope
-            .as_ref()
-            .is_none_or(|stamp| stamp.attributes.run_id.is_none());
-    let flow = facts.flow_id.is_some()
-        && matches!(&facts.principal, Some(Principal::Reserved { module_id }) if module_id == "basal");
-    match method {
-        DESCRIBE => core || flow,
-        CALL => flow,
-        SCOPE_CHOICES | SETUP => {
-            core && !origin_present
-                && facts.scope.as_ref().is_none_or(|stamp| {
-                    stamp.attributes.agent_id.is_none() && stamp.kind != ScopeKind::Worker
-                })
-        }
-        _ => false,
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
-    PrincipalDenied,
     ArgsInvalid,
     TokenUnknown,
-    OpUnknown,
     ScopeInvalid,
     OutOfScope,
     SourceFailed,
     SourceTimeout,
-    BindingUnavailable,
     ScopeStale,
     ItemNotFound,
     RecurrenceUnsupported,
     JournalUnavailable,
+    OfferSetupDeclined,
     Unavailable(&'static str),
+    UseRefused(&'static str),
 }
 impl Refusal {
     fn wire(self) -> (&'static str, &'static str) {
         match self {
-            Self::PrincipalDenied => (
-                "principal_denied",
-                "this route may not call this ability operation",
-            ),
             Self::ArgsInvalid => ("ability_args_invalid", "the ability arguments are invalid"),
             Self::TokenUnknown => (
                 "ability_token_unknown",
                 "the ability token is not declared by this build",
-            ),
-            Self::OpUnknown => (
-                "ability_op_unknown",
-                "the ability operation is not declared for this token",
             ),
             Self::ScopeInvalid => ("ability_scope_invalid", "the ability scope is invalid"),
             Self::OutOfScope => (
@@ -522,10 +476,6 @@ impl Refusal {
             Self::SourceFailed => (
                 "ability_source_failed",
                 "the ability source could not serve the request",
-            ),
-            Self::BindingUnavailable => (
-                "ability_binding_unavailable",
-                "the ability binding is unavailable",
             ),
             Self::SourceTimeout => (
                 "ability_source_timeout",
@@ -544,148 +494,12 @@ impl Refusal {
                 "journal_unavailable",
                 "the ability request could not be audited",
             ),
+            Self::OfferSetupDeclined => (
+                "ability_setup_declined",
+                "the personal-store setup was declined or unanswered",
+            ),
             Self::Unavailable(reason) => (reason, "the ability token is unavailable"),
-        }
-    }
-}
-
-fn params<'a>(
-    method: &str,
-    request: &'a Map<String, Value>,
-) -> Result<Option<&'a Map<String, Value>>, Refusal> {
-    let params = match request.get("params") {
-        None if method == DESCRIBE => return Ok(None),
-        Some(Value::Object(params)) => params,
-        _ => return Err(Refusal::ArgsInvalid),
-    };
-    let (required, optional): (&[&str], &[&str]) = match method {
-        DESCRIBE => (&[], &[]),
-        SCOPE_CHOICES => (&["token", "key"], &["limit", "cursor"]),
-        SETUP => (&["token"], &[]),
-        CALL => (&["key", "token", "op", "args", "scope"], &[]),
-        _ => unreachable!(),
-    };
-    if params
-        .keys()
-        .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
-        || required.iter().any(|key| !params.contains_key(*key))
-        || params.iter().any(|(key, value)| match key.as_str() {
-            "scope" | "args" => !value.is_object(),
-            "limit" => !value.is_i64() && !value.is_u64(),
-            _ => !value.is_string(),
-        })
-        || (method == CALL
-            && params
-                .get("key")
-                .and_then(Value::as_str)
-                .is_none_or(|key| key.is_empty() || key.len() > 256))
-    {
-        return Err(Refusal::ArgsInvalid);
-    }
-    Ok(Some(params))
-}
-
-fn validate_choices(token: Token, params: &Map<String, Value>) -> Result<(), Refusal> {
-    let context = CursorContext::for_choices(token, params["key"].as_str().expect("validated key"))
-        .map_err(|_| Refusal::ArgsInvalid)?;
-    if params.get("limit").is_some_and(|limit| {
-        limit
-            .as_u64()
-            .is_none_or(|limit| !(1..=200).contains(&limit))
-    }) {
-        return Err(Refusal::ArgsInvalid);
-    }
-    if let Some(cursor) = params.get("cursor").and_then(Value::as_str) {
-        context.validate(cursor).map_err(|_| Refusal::ArgsInvalid)?;
-    }
-    Ok(())
-}
-
-async fn dispatch(
-    plane: &AbilityPlane,
-    browser: &BrowserPlane,
-    facts: &AcceptedBindFacts,
-    method: &str,
-    request: &Map<String, Value>,
-    gate: Arc<TerminalArbiter>,
-) -> Result<Option<Value>, Refusal> {
-    if !admitted(facts, method, request.contains_key("origin")) {
-        return Err(Refusal::PrincipalDenied);
-    }
-    let params = params(method, request)?;
-    if method == DESCRIBE {
-        return Ok(Some(plane.describe(gate).await));
-    }
-    let params = params.expect("non-describe params");
-    let token = params["token"]
-        .as_str()
-        .and_then(Token::parse)
-        .filter(|token| plane.platform.tokens().contains(token))
-        .ok_or(Refusal::TokenUnknown)?;
-    match method {
-        SCOPE_CHOICES => {
-            validate_choices(token, params)?;
-            plane
-                .journaled(browser, facts, method, params, token, gate, None)
-                .await
-        }
-        SETUP => {
-            plane
-                .journaled(browser, facts, method, params, token, gate, None)
-                .await
-        }
-        CALL => plane.call(facts, params, token, gate, browser).await,
-        _ => unreachable!(),
-    }
-}
-
-pub(crate) async fn handle(
-    frame: &Frame,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
-    method: &str,
-    request: &Map<String, Value>,
-) -> Result<(), ModuleError> {
-    let gate =
-        TerminalArbiter::current().unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
-    let result = dispatch(
-        &planes.management.abilities,
-        &planes.browser,
-        facts,
-        method,
-        request,
-        gate.clone(),
-    )
-    .await;
-    respond(frame, writer, &gate, result).await
-}
-
-async fn respond(
-    frame: &Frame,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    gate: &TerminalArbiter,
-    result: Result<Option<Value>, Refusal>,
-) -> Result<(), ModuleError> {
-    // A stopped handler leaves the terminal reply to the arbiter, even if its
-    // binding future became ready at the same instant as the stop.
-    if gate.gate.stopped() {
-        return Ok(());
-    }
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    match result {
-        Ok(Some(reply)) => {
-            crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
-        }
-        Ok(None) => Ok(()),
-        Err(refusal) => {
-            let (code, message) = refusal.wire();
-            crate::send_route_error(writer, ver, channel, epoch, corr, code, message).await
+            Self::UseRefused(code) => (code, ""),
         }
     }
 }

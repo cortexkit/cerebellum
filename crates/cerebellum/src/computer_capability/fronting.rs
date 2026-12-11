@@ -1407,7 +1407,7 @@ where
         let work = super::quarantine::CallWork::current();
         // Checked before any guard reads the application: a call whose
         // authorization was lost while it waited reads nothing more.
-        if !work.begin_mutation() {
+        if !work.begin_fronting_work() {
             return Some(ForegroundFront::stopped(FrontingStop::DispatchGateClosed));
         }
         if !held_input_confirmed(&self.held_input) {
@@ -1441,7 +1441,7 @@ where
             let front = front_one_way(&mut session, &mut estimator, &grant, &mut || {
                 if cancel.is_cancelled() {
                     Some(FrontingStop::Cancelled)
-                } else if work.stopped() {
+                } else if work.stopped() || !work.process_live(&grant) {
                     Some(FrontingStop::DispatchGateClosed)
                 } else {
                     None

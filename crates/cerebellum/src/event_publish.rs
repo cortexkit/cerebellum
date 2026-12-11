@@ -25,6 +25,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::Instant};
 
+use crate::ability_grants::{AccessState, CommittedChange};
+
+mod access_notice;
 mod health;
 mod late_result;
 mod records;
@@ -46,6 +49,7 @@ const PUBLISH_WINDOW: Duration = Duration::from_secs(3);
 const QUEUE_WINDOW: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(30);
 const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
+const ABILITY_ACCESS_CHANGED_EVENT: &str = "ability_access_changed";
 
 /// The transport builds subjects with `cortexkit-bus-naming` and the credential's
 /// account. No account, session, or agent name is inferred at the commit hooks.
@@ -53,21 +57,22 @@ const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 pub(crate) enum Kind {
     LateResultReady { custodian_module: Option<String> },
     DisplayRecordReady,
+    AbilityAccessChanged { agent_id: String, ability: String },
 }
 
 impl Kind {
     pub(crate) fn subject(&self, account: &str) -> Result<String, Failure> {
         let names = cortexkit_bus_naming::AccountNames::derive(account)
             .map_err(|_| Failure::Unavailable)?;
-        let (event, version, reader) = self.parts();
-        match reader {
+        let (event, version, qualifier) = self.publish_parts();
+        match qualifier {
             Some(reader) => names.event_subject_with_reader("cerebellum", event, version, reader),
             None => names.event_subject("cerebellum", event, version),
         }
         .map_err(|_| Failure::Unavailable)
     }
 
-    fn parts(&self) -> (&'static str, u32, Option<&str>) {
+    fn publish_parts(&self) -> (&'static str, u32, Option<&str>) {
         match self {
             Self::LateResultReady { custodian_module } => (
                 LATE_RESULT_READY_EVENT,
@@ -83,6 +88,7 @@ impl Kind {
                     .expect("display event version fits u32"),
                 None,
             ),
+            Self::AbilityAccessChanged { .. } => (ABILITY_ACCESS_CHANGED_EVENT, 1, None),
         }
     }
 }
@@ -381,6 +387,36 @@ impl Publisher {
         );
     }
 
+    /// Queue a notice after the grant store has released its lock.
+    pub(crate) fn ability_access_changed(&self, change: CommittedChange) {
+        if change.state == AccessState::None && !change.row_removed {
+            return;
+        }
+        let mut notice_id = [0; 16];
+        if getrandom::getrandom(&mut notice_id).is_err() {
+            self.gauges.failed(Failure::Unavailable);
+            return;
+        }
+        let message_id = format!(
+            "{ABILITY_ACCESS_CHANGED_EVENT}:{:032x}",
+            u128::from_be_bytes(notice_id)
+        );
+        let bytes = serde_json::to_vec(&json!({
+            "agent_id": change.agent_id,
+            "ability": change.ability,
+            "state": change.state.as_str(),
+        }))
+        .expect("notice serializes");
+        self.enqueue(
+            Kind::AbilityAccessChanged {
+                agent_id: change.agent_id,
+                ability: change.ability,
+            },
+            message_id,
+            bytes,
+        );
+    }
+
     pub(crate) fn tool_display(&self, write: &DisplayWrite) {
         let Some(id) = display_identity(write) else {
             return;
@@ -453,6 +489,16 @@ impl Publisher {
     #[cfg(test)]
     pub(crate) fn in_memory(gauges: Arc<Gauges>) -> Self {
         Self::new(gauges)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_queued_access_changes(&self) -> Vec<Value> {
+        let mut receiver = self.receiver.lock().unwrap();
+        let receiver = receiver.as_mut().expect("test publisher is not connected");
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter(|event| matches!(event.kind, Kind::AbilityAccessChanged { .. }))
+            .map(|event| serde_json::from_slice(&event.bytes).unwrap())
+            .collect()
     }
 
     #[cfg(test)]

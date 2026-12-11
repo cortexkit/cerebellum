@@ -7,24 +7,33 @@ use cerebellum_ability::{
     cursor::CursorContext,
     filter::check_page_scope,
     ids::validate_id,
-    page::{build_choices_page, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
+    page::{CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
     schema::MAX_LIMIT,
     Item, Token,
 };
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use super::{
     journal::Summary,
-    serving::{ReadOperation, ReadRequest, ScopeChoice},
+    serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice},
     Availability, Refusal,
 };
 use crate::{
+    ability_grants::card_picks::PickRequest,
     ability_helper::{
         Completion, ErrorCode, Failure, HelperFuture, Launcher, Manager, PermissionStatus, Process,
         Reply, Request,
     },
-    ability_source::{SourceLease, SourceUnit, UnitKind, UnitStatus},
+    ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
     terminal_arbiter::TerminalArbiter,
+};
+
+#[cfg(test)]
+use {
+    crate::ability_source::{SourceUnit, UnitStatus},
+    cerebellum_ability::page::build_choices_page,
+    std::path::PathBuf,
 };
 
 pub(super) struct Helpers {
@@ -103,7 +112,7 @@ fn reply(completion: Completion) -> Result<Reply, Refusal> {
 async fn statuses(
     helper: &Manager,
     tokens: &[Token],
-    lease: &SourceLease,
+    deadline: Instant,
     gate: &TerminalArbiter,
 ) -> Result<Vec<(Token, Availability)>, Refusal> {
     let result = helper
@@ -111,7 +120,7 @@ async fn statuses(
             Request::Status {
                 tokens: tokens.to_vec(),
             },
-            lease.source_deadline(),
+            deadline,
             gate,
         )
         .await
@@ -140,6 +149,7 @@ async fn statuses(
         .collect())
 }
 
+#[cfg(test)]
 pub(super) async fn describe(
     unit: &SourceUnit,
     helper: &Manager,
@@ -153,7 +163,7 @@ pub(super) async fn describe(
         },
         Err(_) => return UnitStatus::SourceUnresponsive,
     };
-    match statuses(helper, tokens, &lease, &gate).await {
+    match statuses(helper, tokens, lease.source_deadline(), &gate).await {
         Ok(values) => UnitStatus::Responsive(values),
         Err(Refusal::Unavailable(reason @ ("helper_unverified" | "helper_revision_mismatch"))) => {
             UnitStatus::Responsive(
@@ -171,7 +181,7 @@ pub(super) async fn serve(
     helpers: &Helpers,
     lease: &SourceLease,
     request: ReadRequest,
-) -> Result<Option<Value>, Refusal> {
+) -> ReadResult {
     let completion = request._reservation.completion();
     let gate = request.gate.clone();
     let result = serve_inner(helpers, lease, request).await;
@@ -183,11 +193,7 @@ pub(super) async fn serve(
     }
 }
 
-async fn serve_inner(
-    helpers: &Helpers,
-    lease: &SourceLease,
-    request: ReadRequest,
-) -> Result<Option<Value>, Refusal> {
+async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadRequest) -> ReadResult {
     if request.gate.gate.stopped() {
         return Ok(None);
     }
@@ -196,9 +202,17 @@ async fn serve_inner(
     let deadline = lease.source_deadline();
     let gate = &request.gate;
     let wire = match &request.operation {
+        #[cfg(test)]
         ReadOperation::Setup => Request::Setup { token },
+        ReadOperation::OfferChoices(request) => {
+            let result = Box::pin(offer_choices(&helper, deadline, gate, token, *request)).await;
+            if matches!(result, Err(Refusal::SourceFailed)) {
+                helper.invalidate().await;
+            }
+            return result;
+        }
         operation => {
-            let status = statuses(&helper, &[token], lease, gate).await;
+            let status = statuses(&helper, &[token], deadline, gate).await;
             if gate.gate.stopped() {
                 return Ok(None);
             }
@@ -212,17 +226,27 @@ async fn serve_inner(
                 return Err(Refusal::Unavailable(reason));
             }
             match operation {
+                #[cfg(test)]
                 ReadOperation::Choices { key, limit, cursor } => {
-                    let result = Box::pin(serve_choices(
-                        &helper,
-                        lease,
-                        gate,
-                        token,
-                        key,
-                        *limit,
-                        cursor.as_deref(),
-                    ))
-                    .await;
+                    let result = Box::pin(collect_choices(&helper, deadline, gate, token, key))
+                        .await
+                        .and_then(|choices| {
+                            choices
+                                .map(|choices| {
+                                    let page = build_choices_page(
+                                        token,
+                                        key,
+                                        *limit,
+                                        cursor.as_deref(),
+                                        choices,
+                                    )
+                                    .map_err(|_| Refusal::SourceFailed)?;
+                                    serde_json::to_value(page)
+                                        .map(ReadReply::Wire)
+                                        .map_err(|_| Refusal::SourceFailed)
+                                })
+                                .transpose()
+                        });
                     if matches!(result, Err(Refusal::SourceFailed)) {
                         helper.invalidate().await;
                     }
@@ -234,7 +258,9 @@ async fn serve_inner(
                     args: args.as_json().clone(),
                     scope: json!({token.info().scope_key: scope.ids()}),
                 },
+                #[cfg(test)]
                 ReadOperation::Setup => unreachable!(),
+                ReadOperation::OfferChoices(_) => unreachable!(),
             }
         }
     };
@@ -242,34 +268,96 @@ async fn serve_inner(
         Err(Failure::Stopped) => return Ok(None),
         result => result.map_err(failure)?,
     };
-    if matches!(result, Completion::Unanswered) {
-        return Ok(Some(json!({"state":"unanswered"})));
+    #[cfg(test)]
+    if matches!(request.operation, ReadOperation::Setup) && matches!(result, Completion::Unanswered)
+    {
+        return Ok(Some(ReadReply::Wire(json!({"state":"unanswered"}))));
     }
     let result = match (request.operation, reply(result)?) {
-        (ReadOperation::Setup, Reply::Setup { status }) => setup_reply(&helper, token, status),
+        #[cfg(test)]
+        (ReadOperation::Setup, Reply::Setup { status }) => {
+            setup_state(&helper, token, status).map(SetupState::into_wire)
+        }
         (operation, Reply::Result { value }) => validate_result(token, operation, value),
         _ => Err(Refusal::SourceFailed),
     };
     if matches!(result, Err(Refusal::SourceFailed)) {
         helper.invalidate().await;
     }
-    result.map(Some)
+    result.map(|value| Some(ReadReply::Wire(value)))
+}
+
+async fn offer_choices(
+    helper: &Manager,
+    mut deadline: Instant,
+    gate: &TerminalArbiter,
+    token: Token,
+    request: PickRequest,
+) -> ReadResult {
+    if let Some(reason) = unavailable(helper, deadline, gate, token).await? {
+        if reason != "permission_missing" {
+            return Err(Refusal::Unavailable(reason));
+        }
+        if !request.allows_setup() {
+            return Err(Refusal::Unavailable("setup_needed"));
+        }
+        match helper
+            .request(Request::Setup { token }, deadline, gate)
+            .await
+        {
+            Err(Failure::Stopped) => return Ok(None),
+            Ok(Completion::Unanswered) => return Err(Refusal::OfferSetupDeclined),
+            result => {
+                let Reply::Setup { status } = reply(result.map_err(failure)?)? else {
+                    return Err(Refusal::SourceFailed);
+                };
+                match setup_state(helper, token, status)? {
+                    SetupState::Denied => return Err(Refusal::OfferSetupDeclined),
+                    SetupState::NeedsPersonAction { .. } => {
+                        return Err(Refusal::Unavailable("setup_needed"))
+                    }
+                    SetupState::Granted => {}
+                }
+            }
+        }
+        // The system prompt can outlast the first source budget. Give the
+        // follow-up read a fresh source budget, still under the same call gate.
+        deadline = Instant::now() + SOURCE_LIMIT;
+        if let Some(reason) = unavailable(helper, deadline, gate, token).await? {
+            return Err(Refusal::Unavailable(reason));
+        }
+    }
+    collect_choices(helper, deadline, gate, token, token.info().scope_key)
+        .await
+        .map(|choices| choices.map(ReadReply::OfferChoices))
+}
+
+async fn unavailable(
+    helper: &Manager,
+    deadline: Instant,
+    gate: &TerminalArbiter,
+    token: Token,
+) -> Result<Option<&'static str>, Refusal> {
+    Ok(statuses(helper, &[token], deadline, gate)
+        .await?
+        .into_iter()
+        .next()
+        .expect("one status")
+        .1
+        .unavailable_reason)
 }
 
 // Bound one enumeration even if the helper keeps returning advancing cursors.
 const MAX_HELPER_CHOICE_PAGES: usize = 64;
 
-async fn serve_choices(
+async fn collect_choices(
     helper: &Manager,
-    lease: &SourceLease,
+    deadline: Instant,
     gate: &TerminalArbiter,
     token: Token,
     key: &str,
-    limit: Option<usize>,
-    cursor: Option<&str>,
-) -> Result<Option<Value>, Refusal> {
+) -> Result<Option<Vec<ScopeChoice>>, Refusal> {
     let context = CursorContext::for_choices(token, key).map_err(|_| Refusal::SourceFailed)?;
-    let deadline = lease.source_deadline();
     let mut helper_cursor = None;
     let mut choices: Vec<ScopeChoice> = Vec::new();
     for _ in 0..MAX_HELPER_CHOICE_PAGES {
@@ -310,32 +398,57 @@ async fn serve_choices(
             return Err(Refusal::SourceTimeout);
         }
         if next.is_none() {
-            let page = build_choices_page(token, key, limit, cursor, choices)
-                .map_err(|_| Refusal::SourceFailed)?;
-            return serde_json::to_value(page)
-                .map(Some)
-                .map_err(|_| Refusal::SourceFailed);
+            return Ok(Some(choices));
         }
         helper_cursor = next;
     }
     Err(Refusal::SourceFailed)
 }
 
-fn setup_reply(helper: &Manager, token: Token, status: PermissionStatus) -> Result<Value, Refusal> {
+enum SetupState {
+    Granted,
+    Denied,
+    NeedsPersonAction {
+        #[cfg(test)]
+        path: PathBuf,
+    },
+}
+
+#[cfg(test)]
+impl SetupState {
+    fn into_wire(self) -> Value {
+        match self {
+            Self::Granted => json!({"state":"granted"}),
+            Self::Denied => json!({"state":"denied"}),
+            Self::NeedsPersonAction { path } => {
+                json!({"state":"needs_person_action", "executable_path":path})
+            }
+        }
+    }
+}
+
+fn setup_state(
+    helper: &Manager,
+    token: Token,
+    status: PermissionStatus,
+) -> Result<SetupState, Refusal> {
     use PermissionStatus::*;
     match status {
         SourceMissing => Err(Refusal::Unavailable("source_missing")),
         PermissionMissing if matches!(token, Token::Messages | Token::Mail) => {
-            let path = helper
+            let _path = helper
                 .executable_path()
                 .map_err(|_| Refusal::Unavailable("helper_unverified"))?;
-            Ok(json!({"state":"needs_person_action", "executable_path":path}))
+            Ok(SetupState::NeedsPersonAction {
+                #[cfg(test)]
+                path: _path,
+            })
         }
-        Granted => Ok(json!({"state":"granted"})),
+        Granted => Ok(SetupState::Granted),
         FormatUnrecognized if matches!(token, Token::Messages | Token::Mail) => {
-            Ok(json!({"state":"granted"}))
+            Ok(SetupState::Granted)
         }
-        Denied | Restricted | WriteOnly | PermissionMissing => Ok(json!({"state":"denied"})),
+        Denied | Restricted | WriteOnly | PermissionMissing => Ok(SetupState::Denied),
         _ => Err(Refusal::SourceFailed),
     }
 }
@@ -417,7 +530,7 @@ fn validate_result(
                 value["item"] = json!(items[0]);
             }
         }
-        ReadOperation::Setup | ReadOperation::Choices { .. } => return Err(Refusal::SourceFailed),
+        _ => return Err(Refusal::SourceFailed),
     }
     Ok(value)
 }

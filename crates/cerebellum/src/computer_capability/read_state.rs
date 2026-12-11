@@ -54,7 +54,10 @@ where
         };
         let linux_read = self.uses_linux_semantics();
         if !linux_read {
-            parsed.target = match self.resolve_target_name(&parsed.target).await {
+            parsed.target = match self
+                .resolve_expected_target_name(&parsed.target, &context.consent)
+                .await
+            {
                 Ok(bundle_identity) => bundle_identity,
                 Err(refusal) => return refusal,
             };
@@ -179,7 +182,12 @@ where
             let _ax = read_work.bound_ax();
             // Expanding menus presses them, so it is a mutation: a call stopped
             // while it waited for this worker reads nothing further.
-            if expand_menus && !read_work.begin_mutation() {
+            let live = if expand_menus {
+                read_work.gate_for(&read_grant).begin_mutation()
+            } else {
+                read_work.process_live(&read_grant)
+            };
+            if !live {
                 return None;
             }
             let _scope =

@@ -93,6 +93,7 @@ fn exported() -> Vec<(String, CardRequest)> {
                         no_expiry: false,
                         secret_use_approval: false,
                         card_picks: false,
+                        card_presence: false,
                     },
                 );
                 result.push((

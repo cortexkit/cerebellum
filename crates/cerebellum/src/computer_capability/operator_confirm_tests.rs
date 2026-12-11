@@ -1,4 +1,6 @@
+use super::super::app_use_approval::{Approval, SUMMARY};
 use super::*;
+use cerebellum_core::config::AppUse;
 use serde_json::json;
 
 #[test]
@@ -28,40 +30,41 @@ fn only_a_typed_confirmed_reply_approves_and_every_error_fails_closed() {
     ] {
         assert_eq!(
             decode(&frame(FrameType::Response, body)),
-            Err(Failure::PresenceUnavailable)
+            Err(Cause::NotConfirmed)
         );
     }
     for (code, detail, expected) in [
-        ("operator_declined", json!(null), Failure::Declined),
+        ("operator_declined", json!(null), Cause::Declined),
         (
             "operator_declined",
             json!({"reason":"backoff","retry_after_ms":1234}),
-            Failure::Backoff {
+            Cause::Backoff {
                 retry_after_ms: 1234,
             },
         ),
         (
+            "operator_declined",
+            json!({"reason":"caller_cancelled"}),
+            Cause::Cancelled,
+        ),
+        (
             "operator_presence_unavailable",
             json!({"reason":"screen_locked"}),
-            Failure::PresenceUnavailable,
+            Cause::PresenceUnavailable,
         ),
         (
             "operator_summary_invalid",
             json!(null),
-            Failure::SummaryInvalid,
+            Cause::SummaryInvalid,
         ),
         (
             "operator_request_not_permitted",
             json!(null),
-            Failure::NotPermitted,
+            Cause::NotPermitted,
         ),
-        ("not_registered", json!(null), Failure::NotPermitted),
-        (
-            "unsupported_control_frame",
-            json!(null),
-            Failure::Unsupported,
-        ),
-        ("future_error", json!(null), Failure::PresenceUnavailable),
+        ("not_registered", json!(null), Cause::NotPermitted),
+        ("unsupported_control_frame", json!(null), Cause::Unsupported),
+        ("future_error", json!(null), Cause::PresenceUnavailable),
     ] {
         assert_eq!(
             decode(&frame(
@@ -78,7 +81,7 @@ async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() 
     let wire = Arc::new(Wire::default());
     let (writer, mut receiver) = mpsc::channel(2);
     let request = {
-        let waiting = wire.request(&writer, (7, 9));
+        let waiting = wire.request(&writer, (7, 9), SUMMARY);
         tokio::pin!(waiting);
         let request = tokio::select! {
             _ = &mut waiting => panic!("request should wait for the daemon"),
@@ -96,7 +99,184 @@ async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() 
     assert_eq!(cancel.header.ty, FrameType::Cancel);
     assert_eq!(cancel.header.corr, request.header.corr);
     assert!(wire.pending.lock().unwrap().is_empty());
-    assert!(!wire.deliver(&request), "a late response has no waiter");
+    let response = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        request.header.corr,
+        br#"{"op":"operator.confirm","outcome":"confirmed"}"#.to_vec(),
+    )
+    .unwrap();
+    assert!(!wire.deliver(&response), "a late response has no waiter");
+}
+
+#[tokio::test]
+async fn invalid_summaries_do_not_send_any_frames() {
+    let (writer, mut outgoing) = mpsc::channel(4);
+    let call = Call {
+        wire: Arc::new(Wire::default()),
+        writer,
+        route: (7, 9),
+    };
+    for summary in ["é".repeat(201), "title\u{0085}name".to_owned()] {
+        assert_eq!(
+            confirm(Some(&call), &summary).await,
+            Err(Cause::SummaryInvalid)
+        );
+    }
+    assert!(matches!(
+        outgoing.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(call.wire.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_confirmation_times_out_at_290_seconds_and_withdraws() {
+    use tokio::time::Instant;
+
+    let (writer, mut outgoing) = mpsc::channel(4);
+    let call = Call {
+        wire: Arc::new(Wire::default()),
+        writer,
+        route: (7, 9),
+    };
+    let start = Instant::now();
+    let summary = "é".repeat(200);
+    assert_eq!(confirm(Some(&call), &summary).await, Err(Cause::Timeout));
+    assert_eq!(start.elapsed(), Duration::from_secs(290));
+    let request = outgoing.try_recv().unwrap();
+    let cancel = outgoing.try_recv().unwrap();
+    assert_eq!(request.header.ty, FrameType::Request);
+    let body: OperatorConfirmRequest = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body.summary, summary);
+    assert_eq!(cancel.header.ty, FrameType::Cancel);
+    assert_eq!(cancel.header.corr, request.header.corr);
+    assert!(call.wire.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn app_use_keeps_its_missing_channel_remedy() {
+    let approval = Approval::default();
+    approval.observe(Some(AppUse::Foreground));
+    let cancel = crate::CancelHandle::pending();
+    let note = std::cell::RefCell::new(None);
+    crate::tool_result::APP_USE_NOTE
+        .scope(note, async {
+            assert_eq!(approval.resolve(AppUse::Foreground, &cancel).await, AppUse::Background);
+            crate::tool_result::APP_USE_NOTE.with(|note| {
+                assert_eq!(
+                    note.borrow().as_deref(),
+                    Some("Using background mode: operator confirmation is unsupported on this connection.")
+                );
+            });
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
+    use crate::management_dispatch::operator_confirmation::{self as grant, Check};
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    let planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let approval = Approval::default();
+    approval.observe(Some(AppUse::Foreground));
+    let cancel = crate::CancelHandle::pending();
+    let approval = CALL.scope(
+        Call {
+            wire: planes.operator_confirm.clone(),
+            writer: writer.clone(),
+            route: (7, 9),
+        },
+        approval.resolve(AppUse::Foreground, &cancel),
+    );
+    let grant_request = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        11,
+        4,
+        42,
+        br#"{"method":"ability_access.grant","params":{}}"#.to_vec(),
+    )
+    .unwrap();
+    let facts = crate::AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "operator"),
+        None,
+        None,
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    planes.routes.insert(11, 4, facts.clone());
+    let grant_summary = "Turn on Calendar for this Alfonso";
+    let grant = crate::TerminalArbiter::scope_for_test(
+        grant_request.clone(),
+        crate::call_context::CALL_DEADLINE.scope(
+            tokio::time::Instant::now() + Duration::from_secs(300),
+            grant::confirm(&grant_request, &writer, &facts, &planes, grant_summary),
+        ),
+    );
+    let daemon = async {
+        let requests = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                outgoing.recv().await.unwrap(),
+                outgoing.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .expect("both control requests must be pending before either reply");
+        let original = OperatorConfirmRequest::new(
+            "Let agents bring apps to the front and type into them",
+            7,
+            9,
+        );
+        let expected = serde_json::to_vec(&original).unwrap();
+        let app = requests
+            .iter()
+            .find(|frame| frame.body == expected)
+            .expect("byte-identical app-use request");
+        let grant = requests
+            .iter()
+            .find(|frame| frame.body != expected)
+            .expect("distinct grant request");
+        let grant_body: OperatorConfirmRequest = serde_json::from_slice(&grant.body).unwrap();
+        assert_eq!((grant_body.route_channel, grant_body.route_epoch), (11, 4));
+        assert_eq!(grant_body.summary, grant_summary);
+        assert_ne!(app.header.corr, grant.header.corr);
+        for (request, kind, body) in [
+            (
+                grant,
+                FrameType::Error,
+                br#"{"code":"operator_declined","message":"refused"}"#.as_slice(),
+            ),
+            (
+                app,
+                FrameType::Response,
+                br#"{"op":"operator.confirm","outcome":"confirmed"}"#.as_slice(),
+            ),
+        ] {
+            let reply = Frame::build(
+                kind,
+                crate::control_flags(),
+                0,
+                0,
+                request.header.corr,
+                body.to_vec(),
+            )
+            .unwrap();
+            assert!(crate::deliver_control_reply(&reply, &planes));
+        }
+    };
+    let (app, grant, ()) = tokio::join!(approval, grant, daemon);
+    assert_eq!(app, AppUse::Foreground);
+    assert_eq!(
+        grant,
+        Check::Refused(json!({"outcome": "operator_confirmation_declined"}))
+    );
 }
 
 #[cfg(unix)]
@@ -562,8 +742,8 @@ mod daemon {
         let mut wrong_route = f.call.clone();
         wrong_route.route.1 += 1;
         assert_eq!(
-            CALL.scope(wrong_route, confirm()).await,
-            Err(Failure::NotPermitted)
+            confirm(Some(&wrong_route), SUMMARY).await,
+            Err(Cause::NotPermitted)
         );
         assert_eq!(f.prompts(), 0, "a different epoch cannot lend authority");
     }

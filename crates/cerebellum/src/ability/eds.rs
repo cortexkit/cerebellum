@@ -17,7 +17,6 @@ use cerebellum_ability::{
     time::SourceTimeZone,
     vcard, BoundScope, Item, Token, ValidatedArgs,
 };
-use serde_json::Value;
 
 use super::{
     serving::{self, ReadAccess, ReadRequest, SourceRead, SourceRecord},
@@ -137,7 +136,7 @@ impl StatusSource for EdsSource {
         }
     }
 
-    fn request(&self, request: ReadRequest) -> Result<Option<Value>, Refusal> {
+    fn request(&self, request: ReadRequest) -> serving::ReadResult {
         let gate = request.gate.clone();
         if gate.gate.stopped() {
             return Ok(None);

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[derive(Default)]
-pub(super) struct Names {
+pub(crate) struct Names {
     token: Option<String>,
     agents: BTreeMap<String, String>,
 }
@@ -25,7 +25,7 @@ struct FleetIdentity {
 }
 
 impl Names {
-    pub(super) fn request(&self) -> Vec<u8> {
+    pub(crate) fn request(&self) -> Vec<u8> {
         let params = self
             .token
             .as_ref()
@@ -34,13 +34,13 @@ impl Names {
             .unwrap_or_default()
     }
 
-    pub(super) fn known(&self, agent: &str) -> Option<String> {
+    pub(crate) fn known(&self, agent: &str) -> Option<String> {
         self.agents.get(agent).cloned()
     }
 
     /// A failed refresh leaves the last verified names intact. A successful
     /// full list replaces them, including removing names for absent agents.
-    pub(super) fn apply(&mut self, bytes: &[u8]) -> bool {
+    pub(crate) fn apply(&mut self, bytes: &[u8]) -> bool {
         let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else {
             return false;
         };
@@ -73,6 +73,7 @@ impl Names {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn heading(name: Option<&str>, app: &str) -> String {
     let text = name.map_or_else(|| app.to_string(), |name| format!("{name} is using {app}"));
     if text.chars().count() <= 128 {

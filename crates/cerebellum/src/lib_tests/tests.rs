@@ -3999,6 +3999,12 @@ fn struck_gates_remain_recorded_and_are_not_evaluated() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
+    let retired = [
+        ("ability.describe", "Describe declared personal-data abilities, their schemas and current source availability."),
+        ("ability.scope_choices", "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
+        ("ability.setup", "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
+        ("ability.call", "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
+    ];
     let historical = |mut manifest: Value| {
         // The fleet display name rides every current HELLO; the pinned
         // digests below predate it. Remove exactly that addition so they
@@ -4024,6 +4030,58 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             + 1;
         assert_eq!(provides.remove(index), "doctor/v1");
         assert!(!provides.iter().any(|capability| capability == "doctor/v1"));
+        // The historical manifests also predate the ability settings surface.
+        let before = provides.len();
+        provides
+            .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
+        assert_eq!(before - provides.len(), 2);
+        let mut removed = 0;
+        let mut removed_tools = 0;
+        for role in manifest["provides"].as_array_mut().unwrap() {
+            if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
+                let before = tools.len();
+                tools.retain(|tool| tool["name"] != "ability_use");
+                removed_tools += before - tools.len();
+            }
+            if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                assert!(operations
+                    .iter()
+                    .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
+                // Put back exactly the retired operations for the historical pins.
+                if operations
+                    .first()
+                    .is_some_and(|op| op["name"] == cortexkit_role_tool_display::DISPLAY_READ)
+                {
+                    operations.splice(
+                        1..1,
+                        retired.map(|(name, description)| {
+                            serde_json::to_value(subc_protocol::manifest::ManagementOperation {
+                                name: name.into(),
+                                kind: subc_protocol::manifest::ManagementOperationKind::Query,
+                                description: Some(description.into()),
+                            })
+                            .unwrap()
+                        }),
+                    );
+                }
+                let before = operations.len();
+                operations.retain(|op| {
+                    !matches!(
+                        op["name"].as_str(),
+                        Some(
+                            "ability_access.choices"
+                                | "ability_access.grant"
+                                | "ability_access.revoke"
+                                | "ability_access.get"
+                                | "ability_access.list"
+                        )
+                    )
+                });
+                removed += before - operations.len();
+            }
+        }
+        assert_eq!(removed, 5);
+        assert_eq!(removed_tools, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;
@@ -4270,11 +4328,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     for role in legacy["provides"].as_array_mut().unwrap() {
         if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
             let before = operations.len();
-            operations.retain(|operation| {
-                !operation["name"]
-                    .as_str()
-                    .is_some_and(ability::is_operation)
-            });
+            operations
+                .retain(|operation| !retired.iter().any(|(name, _)| operation["name"] == *name));
             removed_operations += before - operations.len();
         }
     }
@@ -4347,6 +4402,29 @@ fn hello_manifest_declares_no_map_an_older_daemon_does_not_know() {
         let manifest =
             serialize_manifest_with_computer_plane_configured("cerebellum", &context, &surface);
         let keys: Vec<&String> = manifest.as_object().unwrap().keys().collect();
+        let tool_role = manifest["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|role| role["role"] == "tool_provider")
+            .unwrap();
+        let tools = tool_role["tools"].as_array().unwrap();
+        let ability = tools
+            .iter()
+            .find(|tool| tool["name"] == "ability_use")
+            .unwrap();
+        assert_eq!(
+            *ability,
+            serde_json::to_value(flat_tools::ability_tool()).unwrap()
+        );
+        assert_eq!(ability["execution_mode"], "unfenceable");
+        let provides = manifest["capabilities"]["provides"].as_array().unwrap();
+        assert!(provides.contains(&json!("flow-scopes/v1")));
+        assert!(!provides.contains(&json!("ability.use/v1")));
+        assert!(!manifest["flow_operations"].as_array().is_some_and(|ops| {
+            ops.iter()
+                .any(|op| op == "ability_use" || op["name"] == "ability_use")
+        }));
         assert!(keys.iter().any(|key| *key == "provides"), "{keys:?}");
         for newer in ["operation_payload", "role_declarations"] {
             assert!(
