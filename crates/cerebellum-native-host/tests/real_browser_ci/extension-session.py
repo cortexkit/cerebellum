@@ -220,7 +220,8 @@ def download_site(root):
   const tick = () => { rafTicks++; requestAnimationFrame(tick); };
   requestAnimationFrame(tick);
   const state = () => ({ focused: document.hasFocus(), visibility: document.visibilityState,
-    wasDiscarded: document.wasDiscarded, rafTicks, at: performance.now() });
+    wasDiscarded: document.wasDiscarded, rafTicks, at: performance.now(),
+    paints: performance.getEntriesByType("paint").map(({name, startTime}) => ({name, startTime})) });
   for (const [target, names] of [[window, ["focus", "blur"]], [document, ["visibilitychange", "freeze", "resume"]]]) {
     for (const type of names) target.addEventListener(type, () => lifecycle.push({ type, ...state() }));
   }
@@ -278,12 +279,13 @@ def fixture_target(call, kind, url):
     return targets[0]
 
 
-def attach_target(call, target):
-    return call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+def attach_target(call, target, *, timeout=5):
+    return call("Target.attachToTarget", {"targetId": target, "flatten": True}, timeout=timeout)["sessionId"]
 
 
-def evaluate(call, session, expression):
-    evaluation = call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True}, session_id=session)
+def evaluate(call, session, expression, *, timeout=5):
+    evaluation = call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True},
+                      session_id=session, timeout=timeout)
     assert "exceptionDetails" not in evaluation, evaluation
     return evaluation["result"]["value"]
 
@@ -295,6 +297,41 @@ def attachment_input_readback(call, download_url):
         return evaluate(call, session, "window.__ckFixtureInput()")
     finally:
         call("Target.detachFromTarget", {"sessionId": session})
+
+
+def wait_for_active_paint(call, target):
+    def painted(sample):
+        return sample["visibility"] == "visible" and any(paint["name"] == "first-paint" for paint in sample["paints"])
+
+    def poll(session):
+        deadline = time.monotonic() + 5
+        while True:
+            sample = evaluate(call, session, "window.__ckFixtureState()", timeout=1)
+            remaining = deadline - time.monotonic()
+            if painted(sample) or remaining <= 0:
+                return sample
+            time.sleep(min(0.05, remaining))
+
+    started = time.monotonic()
+    session = attach_target(call, target, timeout=1)
+    try:
+        sample = poll(session)
+        path = "passive"
+        if not painted(sample):
+            # Chrome under the X virtual framebuffer can select a tab without
+            # drawing it. Resize only the fixture window and still require first-paint.
+            window = call("Browser.getWindowForTarget", {"targetId": target}, timeout=1)
+            call("Browser.setWindowBounds", {"windowId": window["windowId"],
+                                            "bounds": {"width": window["bounds"]["width"] + 1}}, timeout=1)
+            path = "nudged"
+            sample = poll(session)
+        elapsed = time.monotonic() - started
+        if not painted(sample):
+            raise RuntimeError(f"test Chrome never drew the active fixture page after {elapsed:.2f} s "
+                               f"(including a fixture resize): {sample}")
+        print(f"Fixture active first paint: {path} after {elapsed:.2f} s; RAF ticks: {sample['rafTicks']}", flush=True)
+    finally:
+        call("Target.detachFromTarget", {"sessionId": session}, timeout=1)
 
 
 def x11_input_windows(pid):
@@ -408,11 +445,12 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
     chrome.debugger.onEvent.removeListener(prior.listener);
   }
   const original = chrome.debugger.sendCommand;
-  const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[]};
+  const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[], paint:[]};
+  let root, paintContext;
   const send = (target, method, params) => original.call(chrome.debugger, target, method, params);
   trace.listener = (source, method, params) => {
     if (source.tabId === tab.id && !source.sessionId && method === "Page.lifecycleEvent") {
-      trace.lifecycle.push({name:params.name, timestamp:params.timestamp, loaderId:params.loaderId});
+      trace.lifecycle.push({name:params.name, timestamp:params.timestamp, frameId:params.frameId, loaderId:params.loaderId});
     }
   };
   const sample = async (target, phase) => {
@@ -428,6 +466,42 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
   };
   const wrapped = async (target, method, params) => {
     if (target.tabId !== tab.id || target.sessionId) return send(target, method, params);
+    if (method === "Page.getFrameTree") {
+      const result = await send(target, method, params);
+      const {id: frameId, loaderId} = result.frameTree.frame;
+      root = {frameId, loaderId};
+      trace.paint.push({step:"frame_tree", ...root});
+      return result;
+    }
+    if (method === "Page.createIsolatedWorld" && params.worldName === "cerebellum-input-paint") {
+      paintContext = undefined;
+      const entry = {step:"isolated_world", ...root, frameId:params.frameId};
+      trace.paint.push(entry);
+      try {
+        const result = await send(target, method, params);
+        paintContext = entry.contextId = result.executionContextId;
+        return result;
+      } catch (error) {
+        entry.error = String(error);
+        throw error;
+      }
+    }
+    if (method === "Runtime.evaluate" && paintContext !== undefined && params.contextId === paintContext) {
+      const started = performance.now();
+      const entry = {step:params.awaitPromise ? "preflight" : "actuation", ...root, contextId:paintContext};
+      trace.paint.push(entry);
+      try {
+        const result = await send(target, method, params);
+        entry.painted = result.result?.value;
+        entry.exception = result.exceptionDetails?.exception?.description ?? result.exceptionDetails?.text;
+        return result;
+      } catch (error) {
+        entry.error = String(error);
+        throw error;
+      } finally {
+        entry.elapsedMs = Math.round(performance.now() - started);
+      }
+    }
     if (method === "Emulation.setFocusEmulationEnabled" && params?.enabled === true) {
       const current = await chrome.tabs.get(tab.id);
       if (current.url !== url) throw Error("fixture tab navigated before trace");
@@ -471,12 +545,15 @@ class DownloadInputTrace:
 
     def arm(self, case):
         url = self.url + case
-        fixture_target(self.call, "page", url)
+        target = fixture_target(self.call, "page", url)
         if self.worker is None:
             target = fixture_target(self.call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
             self.worker = attach_target(self.call, target)
         status = evaluate(self.call, self.worker, f"{ARM_INPUT_TRACE}({json.dumps(url)}, {json.dumps(case == 'active')})")
         assert status["active"] == (case == "active"), (case, status)
+        if case == "active":
+            # The listener waits at trace-active-ready with its debugger detached.
+            wait_for_active_paint(self.call, target)
         self.observe_windows(case, "before")
         (self.root / f"trace-{case}-go").touch(exist_ok=False)
 
@@ -484,7 +561,7 @@ class DownloadInputTrace:
         # Collect the window state and input observations even without an attachment request.
         try:
             self.observe_windows(case, "after")
-            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle}) => ({active,samples,lifecycle}))(globalThis.__ckFixtureTrace)")
+            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle,paint}) => ({active,samples,lifecycle,paint}))(globalThis.__ckFixtureTrace)")
             self.details[case]["attached input trace"] = trace
             observed = attachment_input_readback(self.call, self.url + case)
             self.details[case]["DOM input readback"] = observed
@@ -613,6 +690,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             if trace:
                 assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+                trace.dump()
         except Exception:
             if trace:
                 trace.dump()
