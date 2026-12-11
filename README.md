@@ -66,7 +66,7 @@ Monitoring permission for `ck-cerebellum`, granted in System Settings.
 On Linux, an agent can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, and wait for a change. On X11 it
 can also take pictures of an app's windows, type and send keys, and, with your
-approval each time, move, click, drag and scroll the real mouse. On Wayland it
+approval, move, click, drag and scroll the real mouse. On Wayland it
 can't take pictures, type or use the mouse. On both, clicking or scrolling at a
 position on the screen, and pictures of the whole screen, are not available.
 
