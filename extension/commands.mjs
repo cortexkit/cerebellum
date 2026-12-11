@@ -25,6 +25,11 @@ export function classifyCommand(command) {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command", "provide integer ms from 0 to 2000");
     return "wait";
   }
+  if (command.method === "Extension.settle") {
+    const { ms, quiet_ms } = command.params;
+    if (command.frame_id || Object.keys(command.params).length !== 2 || !Number.isSafeInteger(ms) || ms < 0 || ms > 30000 || !Number.isSafeInteger(quiet_ms) || quiet_ms < 1 || quiet_ms > 2000) throw new Refusal("invalid_command");
+    return "read";
+  }
   if (command.method === NATIVE_SELECT_METHOD) {
     if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) throw new Refusal("invalid_command", "provide a native option backend node id in a verified frame");
     return "input";

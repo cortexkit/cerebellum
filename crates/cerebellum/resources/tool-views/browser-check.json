@@ -3,7 +3,7 @@
     "additionalProperties": false,
     "properties": {
       "account": {
-        "description": "Account label; the vault id is cookie:<credential_domain>:<account>. Required for: capture_login.",
+        "description": "Vault label: cookie:<credential_domain>:<account>. Required for: capture_login.",
         "minLength": 1,
         "type": "string"
       },
@@ -41,7 +41,7 @@
         "type": "integer"
       },
       "browser": {
-        "description": "Browser target, default own; user selects the person's Chrome.",
+        "description": "Browser target; default own.",
         "enum": [
           "own",
           "user"
@@ -49,7 +49,7 @@
         "type": "string"
       },
       "browser_session_id": {
-        "description": "Own-only session id from launch; user close takes none. Required for: close.",
+        "description": "Own-only id from launch. Required for: close.",
         "minLength": 1,
         "type": "string"
       },
@@ -58,7 +58,7 @@
         "type": "boolean"
       },
       "credential_domain": {
-        "description": "Login-capture site; fetch_url/login_url must be HTTPS on it or a subdomain. Required for: capture_login.",
+        "description": "Both URLs must use HTTPS on this domain or its subdomains. Required for: capture_login.",
         "type": "string"
       },
       "direction": {
@@ -72,11 +72,11 @@
         "type": "string"
       },
       "fetch_url": {
-        "description": "URL of the authorized post-login page. Required for: capture_login.",
+        "description": "Authorized post-login URL. Required for: capture_login.",
         "type": "string"
       },
       "hazards": {
-        "description": "Hazards disclosed to the person before an origin grant is minted. Required for: open_grant.",
+        "description": "Hazards disclosed for the grant. Required for: open_grant.",
         "items": {
           "enum": [
             "credential_form_submit",
@@ -89,15 +89,15 @@
         "uniqueItems": true
       },
       "image_height_px": {
-        "description": "Echoed screenshot dimension; coordinates use that exact frame. Required for: click_point.",
+        "description": "Echo the delivered image dimension. Required for: click_point.",
         "type": "integer"
       },
       "image_width_px": {
-        "description": "Echoed screenshot dimension; coordinates use that exact frame. Required for: click_point.",
+        "description": "Echo the delivered image dimension. Required for: click_point.",
         "type": "integer"
       },
       "intent": {
-        "description": "Short reason for the action, for policy and audit. Required for: navigate, click, click_point.",
+        "description": "Reason for audit. Required for: navigate, click, click_point.",
         "type": "string"
       },
       "key": {
@@ -121,19 +121,19 @@
         "type": "string"
       },
       "login_url": {
-        "description": "Login page the person is handed; login is observed on its origin. Required for: capture_login.",
+        "description": "Login page; sign-in is observed on its origin. Required for: capture_login.",
         "type": "string"
       },
       "max_bytes": {
         "default": 5000,
-        "description": "Page-text byte cap; preserves main content first.",
+        "description": "Output byte cap.",
         "maximum": 262144,
         "minimum": 1,
         "type": "integer"
       },
       "mode": {
         "default": "actionable",
-        "description": "Snapshot: actionable (default; outline or zoom), ax or dom_full.",
+        "description": "Snapshot mode; actionable is the default.",
         "enum": [
           "actionable",
           "ax",
@@ -142,11 +142,11 @@
         "type": "string"
       },
       "origin": {
-        "description": "Origin for own login tools or one site to revoke (omit to revoke all); canonical origins only. Required for: present, import_login.",
+        "description": "Canonical origin; omit for revoke all. Required for: present, import_login.",
         "type": "string"
       },
       "origins": {
-        "description": "Canonical HTTP(S) origins to authorize. Required for: open_grant.",
+        "description": "Canonical HTTP(S) origins. Required for: open_grant.",
         "items": {
           "type": "string"
         },
@@ -164,7 +164,7 @@
       },
       "point": {
         "additionalProperties": false,
-        "description": "Pixel in that screenshot's exact frame, with its required dimensions. Required for: click_point.",
+        "description": "Pixel in the delivered image, including a region. Required for: click_point.",
         "properties": {
           "x": {
             "description": "Horizontal window pixel from the left edge.",
@@ -187,8 +187,37 @@
         "type": "boolean"
       },
       "ref": {
-        "description": "Element reference returned by the named snapshot. Required for: click, type, press_key.",
+        "description": "Ref from the named snapshot. Required for: click, type, press_key.",
         "type": "string"
+      },
+      "region": {
+        "additionalProperties": false,
+        "description": "Screenshot only: crop in pixels of the prior screenshot named by snapshot_id.",
+        "properties": {
+          "height": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "width": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "type": "object"
       },
       "role_filter": {
         "description": "Keep matching roles, case-insensitively (button; AXButton also works). Default mode only.",
@@ -209,7 +238,7 @@
       },
       "severity": {
         "additionalProperties": false,
-        "description": "Declared interaction severity for authorization checks. Required for: navigate, click, click_point.",
+        "description": "Declared severity for authorization. Required for: navigate, click, click_point.",
         "properties": {
           "credential": {
             "type": "boolean"
@@ -231,17 +260,18 @@
         "type": "object"
       },
       "severity_tier": {
-        "description": "Optional ceiling tier 1-4. After hazard_not_disclosed, copy detail.grant_request.severity_tier.",
+        "description": "Grant ceiling; copy from detail.grant_request.",
         "maximum": 4,
         "minimum": 1,
         "type": "integer"
       },
       "snapshot_id": {
-        "description": "Snapshot identifier that prevents acting on stale page data. Required for: click, press_key, click_point.",
+        "description": "Snapshot or region's source image. Required for: click, press_key, click_point.",
+        "minLength": 1,
         "type": "string"
       },
       "tab": {
-        "description": "User tab handle; required on user page actions, refused on own. Required for: claim_tab.",
+        "description": "Required on user page actions; refused on own. Required for: claim_tab.",
         "minLength": 1,
         "type": "string"
       },
@@ -256,7 +286,7 @@
         "type": "string"
       },
       "url": {
-        "description": "URL to navigate to. Required for: navigate.",
+        "description": "Required for: navigate.",
         "type": "string"
       },
       "username_ref": {
@@ -264,7 +294,7 @@
         "type": "string"
       },
       "wait": {
-        "description": "settle waits for stability; none returns now. browser:user refuses settle: settlement isn't observed.",
+        "description": "Navigate/snapshot/screenshot: settle waits within a limit; none does not wait.",
         "enum": [
           "settle",
           "none"
@@ -272,13 +302,13 @@
         "type": "string"
       },
       "wait_for_ms": {
-        "description": "Snapshot with text_filter or role_filter: wait up to this many ms for a match.",
+        "description": "Filtered snapshot: wait this long for a match.",
         "maximum": 10000,
         "minimum": 1,
         "type": "integer"
       },
       "zoom": {
-        "description": "Snapshot: expand a printed ref's subtree on the same page.",
+        "description": "Expand a printed ref's subtree.",
         "type": "string"
       }
     },
@@ -757,6 +787,34 @@
           "ref": {
             "type": "string"
           },
+          "region": {
+            "additionalProperties": false,
+            "properties": {
+              "height": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "width": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "x": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "width",
+              "height"
+            ],
+            "type": "object"
+          },
           "role_filter": {
             "items": {
               "maxLength": 128,
@@ -800,6 +858,7 @@
             "type": "integer"
           },
           "snapshot_id": {
+            "minLength": 1,
             "type": "string"
           },
           "tab": {

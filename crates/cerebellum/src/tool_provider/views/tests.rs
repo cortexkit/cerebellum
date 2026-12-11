@@ -114,6 +114,9 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
         serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_FILTERED_WAIT_PUBLISHED).unwrap(),
     );
     kept.extend(serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_KEYS_PUBLISHED).unwrap());
+    kept.extend(
+        serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_REGIONS_PUBLISHED).unwrap(),
+    );
     for (pin, entry) in &kept {
         let tool: ViewTool = serde_json::from_value(entry["tool"].clone()).unwrap();
         assert_eq!(tool.name, SchemaPin::parse(pin).unwrap().tool, "{pin}");
@@ -193,6 +196,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
         (POINTER_MOVE_SCROLL_PUBLISHED, 8),
         (BROWSER_FILTERED_WAIT_PUBLISHED, 8),
         (BROWSER_KEYS_PUBLISHED, 9),
+        (BROWSER_REGIONS_PUBLISHED, 9),
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         for pin in kept.keys() {
@@ -404,7 +408,7 @@ fn row_badges_fit_short_slots_at_phone_width() {
 #[test]
 fn views_validate_requests_and_answer_only_requested_pins() {
     let pins = published().into_keys().collect::<Vec<_>>();
-    assert_eq!(pins.len(), 6);
+    assert_eq!(pins.len(), 7);
     let request = cortexkit_role_tool_provider::views::ViewsRequest::new(vec![
         pins[0].clone(),
         pins[0].clone(),
@@ -436,6 +440,23 @@ fn views_validate_requests_and_answer_only_requested_pins() {
     }
 }
 
+#[test]
+fn browser_region_view_matches_its_published_definition() {
+    assert_eq!(
+        manifest::sha256_hex(BROWSER_REGIONS_PUBLISHED.as_bytes()),
+        "187c22dd0ad8000fe043d58b9e6e91473cd76753483b8b9b7152ee3679bec363"
+    );
+    let additions: BTreeMap<String, Value> =
+        serde_json::from_str(BROWSER_REGIONS_PUBLISHED).unwrap();
+    assert_eq!(additions.len(), 1);
+    let (pin, entry) = additions.first_key_value().unwrap();
+    assert_eq!(
+        entry["tool"]["input_schema"]["properties"]["region"]["type"],
+        "object"
+    );
+    assert!(published()[pin].check_pin(pin).unwrap());
+}
+
 /// Regenerate the occipital-check view documents and sample calls from the
 /// same definitions the catalog uses.
 /// Published schemas, reads and stored tool definitions are deliberately not
@@ -450,7 +471,7 @@ fn export_checker_inputs() {
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tool-views")
         });
-    let mut browser_keys = BTreeMap::new();
+    let mut browser_entries = BTreeMap::new();
     for tool in current_definitions_requiring_views() {
         let name = if tool.name == flat_tools::BROWSER_USE {
             "browser"
@@ -539,7 +560,7 @@ fn export_checker_inputs() {
         )
         .unwrap();
         if name == "browser" && std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT").is_some() {
-            browser_keys.insert(
+            browser_entries.insert(
                 pin(&tool),
                 json!({"record_schema":view.record_schema,"reads":view.reads,"tool":view.tool}),
             );
@@ -559,10 +580,13 @@ fn export_checker_inputs() {
             .unwrap()
         );
     }
-    if !browser_keys.is_empty() {
+    if !browser_entries.is_empty() {
         std::fs::write(
-            root.join("published-v5.json"),
-            format!("{}\n", serde_json::to_string_pretty(&browser_keys).unwrap()),
+            root.join("published-v6.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&browser_entries).unwrap()
+            ),
         )
         .unwrap();
     }

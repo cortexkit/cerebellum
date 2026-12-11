@@ -5,7 +5,9 @@ import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
+import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
+import { settlePage } from "./settle.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -182,6 +184,87 @@ export class Agent {
       if (state.tabId === tabId && state.input && state.attached && this.claims.get(tabId) === state.route) return state.route;
     }
     return null;
+  }
+
+  clickObservation(tabId) {
+    for (const state of this.active) {
+      if (state.tabId === tabId && state.clickObservation && state.attached && !state.cancelled && state.epoch === this.connectionEpoch && this.claims.get(tabId) === state.route) return state.clickObservation;
+    }
+    return null;
+  }
+
+  noteClickNavigation(info) {
+    const click = this.clickObservation(info.tabId);
+    if (!click || click.webFrame !== info.frameId || click.navigationUrl || !info.url) return false;
+    click.navigationUrl = info.url;
+    return true;
+  }
+
+  noteClickDownload(source, params) {
+    const click = this.clickObservation(source.tabId);
+    if (!click || click.session !== source.sessionId || click.frame !== params.frameId || click.download || !params.url) return;
+    click.download = { url: params.url, filename: params.suggestedFilename };
+    click.wake?.();
+  }
+
+  noteClickCommit(info) {
+    const click = this.clickObservation(info.tabId);
+    if (!click || click.webFrame !== info.frameId) return;
+    click.committed = true;
+    click.wake?.();
+  }
+
+  settleClickNavigation(state, completed) {
+    const click = state.clickObservation;
+    delete state.clickObservation;
+    if (!click) return;
+    const matchesNavigation = click.navigationUrl && click.navigationUrl === click.download?.url;
+    state.downloadObservation = !completed ? "input_unconfirmed" : click.committed ? "document_committed"
+      : matchesNavigation ? "matched_navigation" : click.navigationUrl ? "navigation_without_match"
+        : click.download ? "event_only" : "no_signal";
+    if (!completed || click.committed || (click.navigationUrl && !matchesNavigation)) {
+      if (click.navigationUrl) this.epochs.bump(state.tabId, click.webFrame);
+      return;
+    }
+    // A Chrome download event on the released button's session and frame
+    // is positive evidence even when Chrome sent no navigation notification.
+    if (!click.download) return;
+    const basename = typeof click.download.filename === "string" && click.download.filename.split(/[\\/]/).at(-1);
+    state.download = basename && !/[\u0000-\u001f\u007f]/.test(basename) ? { suggested_filename: basename.slice(0, 240) } : {};
+  }
+
+  async waitForClickDownload(state) {
+    const click = state.clickObservation;
+    if (!click?.navigationUrl || click.committed || click.download) return;
+    // The mouse release has finished. Count the person's input while waiting
+    // for the download response instead of treating it as part of the click.
+    this.epochs.endAction(state.actionWindow);
+    let timer;
+    try {
+      await new Promise(resolve => {
+        // An attachment response can arrive after the mouse acknowledgement.
+        // An ordinary commit or a download event ends this bounded wait early.
+        click.wake = state.cancelWait = resolve;
+        timer = setTimeout(resolve, 750);
+      });
+    } finally {
+      clearTimeout(timer);
+      delete click.wake;
+      delete state.cancelWait;
+    }
+  }
+
+  async observeClickRelease(state, target, scope) {
+    // These are extension-owned commands, not part of the caller vocabulary.
+    // Page.enable gates Page.downloadWillBegin on the exact debugger session.
+    state.downloadObservation = "not_enabled";
+    try {
+      const frame = scope?.frame.frame_id ?? (await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply")).frameTree?.frame?.id;
+      const webFrame = scope ? scope.frame.web_navigation_frame_id : 0;
+      if (!frame || !Number.isSafeInteger(webFrame)) return null;
+      await bounded(this.chrome.debugger.sendCommand(target, "Page.enable", {}), "reply");
+      return { frame, webFrame, session: target.sessionId };
+    } catch { return null; } // Without positive download evidence, count navigation normally.
   }
 
   alive(state) {
@@ -389,9 +472,14 @@ export class Agent {
     try {
       return await this.runCommands(state);
     } catch (error) {
-      if (error instanceof Refusal && state.input) error.detail.input_dispatched = true;
+      this.settleClickNavigation(state, false);
+      if (error instanceof Refusal) {
+        if (state.input) error.detail.input_dispatched = true;
+        if (state.downloadObservation) error.detail.download_observation = state.downloadObservation;
+      }
       throw error;
     } finally {
+      this.settleClickNavigation(state, false);
       await this.releaseHeld(state);
     }
   }
@@ -407,6 +495,8 @@ export class Agent {
     let preSampleAttempted = false;
     let readFailure;
     const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
+    const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
+    const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
     const metadataOnly = state.plan.commands.every(command => classifyCommand(command) === "read") && !hasRead;
     const baseline = this.baselines.get(state.tabId);
@@ -414,14 +504,15 @@ export class Agent {
     if (hasInput && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
       const reason = !baseline ? "baseline_missing" : !Number.isSafeInteger(state.plan.interaction_epoch) ? "plan_epoch_missing" : "epoch_mismatch";
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, continuity: baseline?.continuity });
-      if (this.epochs.record(state.tabId).coverageLost) throw observerUnavailable();
+      if (this.epochs.record(state.tabId).coverageLost) throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
       throw new Refusal("fresh_read_required");
     }
     if (hasInput && (!Number.isSafeInteger(state.plan.observer_continuity) || state.plan.observer_continuity !== baseline.continuity || state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity)) {
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason: "observer_unavailable", planContinuity: state.plan.observer_continuity, baselineContinuity: baseline.continuity, continuity: this.epochs.record(state.tabId).continuity });
-      throw observerUnavailable();
+      throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
     }
     for (const planned of state.plan.commands) {
+      this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
       await this.guard(state);
       const kind = classifyCommand(command);
@@ -451,6 +542,21 @@ export class Agent {
           await state.frames.resolve(command);
           command = { ...command, method: "Runtime.callFunctionOn", params: { objectId: object.objectId, functionDeclaration: CHOOSE_OPTION, returnByValue: true } };
         }
+        const discharged = releaseDischarged(command);
+        const pressed = discharged && state.held?.get(discharged);
+        const click = discharged?.startsWith("mouse:") && pressed && pressed.target.sessionId === target.sessionId && pressed.params.x === command.params.x && pressed.params.y === command.params.y
+          ? await this.observeClickRelease(state, target, scope) : null;
+        const paintKey = JSON.stringify([target.sessionId, scope?.frame.frame_id, scope?.frame.loader_id]);
+        const checkPaint = FRAME_INPUT_METHODS.has(command.method) && !paintedFrames.has(paintKey);
+        if (checkPaint) {
+          this.epochs.endAction(state.actionWindow);
+          // The waiting plan ran before Rust's live hit and classification
+          // checks. Here, if the frame has not painted yet, refuse rather than
+          // wait, because the point Rust checked would be stale by then.
+          await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), false);
+          if (scope) await state.frames.resolve(command);
+          paintedFrames.add(paintKey);
+        }
         if (kind === "input") {
           await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
           if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
@@ -472,15 +578,17 @@ export class Agent {
           this.blankNavigations.delete(state.tabId);
           this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
         }
-        if (kind === "input") state.input = true;
+        if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
+        if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
         if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release });
-        const discharged = releaseDischarged(command);
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
+        } else if (command.method === "Extension.settle") {
+          result = await settlePage(this.chrome, target, command.params, () => this.guard(state));
         } else if (command.method === "Page.getFrameTree" && !scope) {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree };
@@ -488,11 +596,20 @@ export class Agent {
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();
           result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame, command.params);
-        } else result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+        } else {
+          if (click) state.clickObservation = click;
+          result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+          if (focusPreparation) {
+            // Person input during the bounded wait is not debugger input.
+            this.epochs.endAction(state.actionWindow);
+            await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), true);
+          }
+        }
         if (discharged) state.held?.delete(discharged);
         if (scope) await state.frames.resolve(command, kind === "read" && !hasInput);
         results.push({ result });
       } catch (error) {
+        this.settleClickNavigation(state, false);
         if (error instanceof Refusal) throw error;
         results.push({ error: debuggerError(error) });
         break;
@@ -500,18 +617,26 @@ export class Agent {
       await this.guard(state);
     }
     await this.guard(state);
+    await this.waitForClickDownload(state);
+    await this.guard(state);
     // Membership is checked again after observation, immediately before content
     // leaves the adapter. A refused input never creates a new read baseline.
     let epoch;
     let covered = true;
+    let observerProblem;
     try { epoch = await this.epochs.sample(state.tabId, "post_plan", metadataOnly); } catch (error) {
       readFailure = diagnosticReason(error);
       probeReadDiagnostic("sample_failed", { tabId: state.tabId, stage: "post_plan", reason: readFailure });
       if (hasInput) throw error;
       covered = false;
+      observerProblem = error.detail?.observer_problem;
       epoch = this.epochs.record(state.tabId).epoch;
     }
     await this.guard(state);
+    // Chrome can send the navigation and download events in either order.
+    // Resolve the candidate before comparing epochs or exposing any result.
+    this.settleClickNavigation(state, true);
+    epoch = this.epochs.record(state.tabId).epoch;
     if (!hasInput && hasRead && !results.some(entry => entry.error)) {
       if (covered && readObservation) {
         if (readObservation.continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
@@ -527,9 +652,12 @@ export class Agent {
     if (hasInput && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
     await this.guard(state);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };
+    if (observerProblem) result.observer_problem = observerProblem;
     const cause = this.epochs.record(state.tabId).cause;
     if (cause) result.interaction_cause = cause;
     if (frameMappings) result.frame_mappings = frameMappings;
+    if (state.download) result.download = state.download;
+    if (state.downloadObservation) result.download_observation = state.downloadObservation;
     if (this.popupFlags.delete(state.tabId)) result.popup_activated_briefly = true;
     return result;
   }

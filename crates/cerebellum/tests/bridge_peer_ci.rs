@@ -50,6 +50,190 @@ async fn signed_listener_round_trips_with_real_extension() {
     // A successful status request with this epoch proves the extension consumed
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
+    #[cfg(target_os = "linux")]
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
+        let mut failed = Vec::new();
+        for case in ["background", "active"] {
+            let (bridge, coord, url) = (bridge.clone(), coord.clone(), format!("{url}{case}"));
+            // The active control must run even when the background assertion fails.
+            if tokio::spawn(
+                async move { exercise_click_download(&bridge, &url, &coord, case).await },
+            )
+            .await
+            .is_err()
+            {
+                failed.push(case);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "download fixture cases failed: {failed:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_click_download(
+    bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
+    url: &str,
+    coord: &Path,
+    case: &str,
+) {
+    use cerebellum::user_browser_bridge::{Route, Terminal};
+    use serde_json::Value;
+
+    let invoke = |command: Value| async move {
+        bridge
+            .invoke(
+                Route {
+                    channel: 1,
+                    epoch: 1,
+                },
+                command,
+                cerebellum::CancelHandle::pending(),
+            )
+            .await
+    };
+    let opened = invoke(json!({"version":2,"action":"open_tab"})).await;
+    assert_eq!(opened.terminal, Terminal::Completed, "{opened:?}");
+    let tab = opened.result.unwrap()["tab"].clone();
+    let navigate = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[{"method":"Page.navigate","params":{"url":url}}]})).await;
+    assert_eq!(navigate.terminal, Terminal::Completed, "{navigate:?}");
+    let (read, link) = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let read = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+                {"method":"Accessibility.enable","params":{}},
+                {"method":"Accessibility.getFullAXTree","params":{}}
+            ]}))
+            .await;
+            if let Some(result) = read
+                .result
+                .filter(|result| result["observer_available"] == true)
+            {
+                let link = result["results"][1]["result"]["nodes"]
+                    .as_array()
+                    .and_then(|nodes| {
+                        nodes.iter().find(|node| {
+                            node["role"]["value"] == "link"
+                                && node["name"]["value"] == "Download fixture attachment"
+                        })
+                    })
+                    .and_then(|node| node["backendDOMNodeId"].as_u64());
+                if let Some(link) = link {
+                    break (result, link);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the loopback attachment page did not become readable");
+    fs::write(coord.join(format!("trace-{case}-ready")), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join(format!("trace-{case}-go")).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher did not arm input tracing for the owned tab");
+    let prepared = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
+        {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}
+    ]})).await;
+    if unpainted_download_case(&prepared, case, coord) {
+        return;
+    }
+    assert_eq!(prepared.terminal, Terminal::Completed, "{prepared:?}");
+    assert_eq!(prepared.input_dispatched, Some(false), "{prepared:?}");
+    let measured = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.enable","params":{}},
+        {"method":"DOM.getContentQuads","params":{"backendNodeId":link}},
+        {"method":"Page.getLayoutMetrics","params":{}}
+    ]}))
+    .await;
+    assert_eq!(measured.terminal, Terminal::Completed, "{measured:?}");
+    let measured = measured.result.unwrap();
+    let quad = measured["results"][1]["result"]["quads"][0]
+        .as_array()
+        .filter(|quad| quad.len() == 8)
+        .unwrap_or_else(|| panic!("the fixture link has no visible quad: {measured}"));
+    let midpoint = |axis| {
+        quad.iter()
+            .skip(axis)
+            .step_by(2)
+            .map(|p| p.as_f64().unwrap())
+            .sum::<f64>()
+            / 4.0
+    };
+    let (x, y) = (midpoint(0), midpoint(1));
+    let hit = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.getNodeForLocation","params":{"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}}
+    ]})).await;
+    assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
+    let hit = hit.result.unwrap();
+    let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
+    fs::write(coord.join(format!("trace-{case}-geometry")), format!("link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"])).unwrap();
+    let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
+        {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
+        {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
+    ]})).await;
+    if unpainted_download_case(&clicked, case, coord) {
+        return;
+    }
+    fs::write(coord.join(format!("trace-{case}-ended")), "clicked").unwrap();
+    assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
+    assert_eq!(clicked.input_dispatched, Some(true));
+    let result = clicked.result.unwrap();
+    let observation = result["download_observation"].as_str().unwrap_or("missing");
+    let served = coord.join(format!("attachment-response-{case}"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !served.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("{case} click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
+    match observation {
+        "matched_navigation" | "event_only" => assert_eq!(
+            result["download"]["suggested_filename"], "click-fixture.txt",
+            "{result}"
+        ),
+        "no_signal" | "not_enabled" => assert!(
+            result.get("download").is_none(),
+            "download claimed without an event: {result}"
+        ),
+        _ => panic!("unexpected download observation: {result}"),
+    }
+    assert_eq!(
+        result["interaction_epoch"], read["interaction_epoch"],
+        "{result}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn unpainted_download_case(
+    outcome: &cerebellum::user_browser_bridge::ActionOutcome,
+    case: &str,
+    coord: &Path,
+) -> bool {
+    use cerebellum::user_browser_bridge::Terminal;
+    let reason = outcome
+        .extension_reason
+        .as_deref()
+        .and_then(|reason| serde_json::from_str::<serde_json::Value>(reason).ok());
+    if !reason
+        .as_ref()
+        .is_some_and(|reason| reason["reason"] == "viewport_not_ready")
+    {
+        return false;
+    }
+    assert_eq!(
+        case, "background",
+        "the active control must draw: {outcome:?}"
+    );
+    assert_eq!(outcome.terminal, Terminal::Refused, "{outcome:?}");
+    assert_eq!(outcome.input_dispatched, Some(false), "{outcome:?}");
+    assert!(!coord.join(format!("attachment-response-{case}")).exists());
+    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
+    true
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

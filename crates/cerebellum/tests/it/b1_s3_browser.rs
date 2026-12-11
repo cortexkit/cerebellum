@@ -1821,14 +1821,14 @@ async fn screenshot_refuses_when_browser_png_exceeds_max_bytes_and_names_both_si
 #[tokio::test]
 async fn screenshot_reply_reports_resized_image_dimensions_not_the_capture() {
     let route = identity();
-    // Native capture would be 3136x1568 CSS pixels at 1x. Chrome is asked to
-    // scale so the long edge is 1568, producing 1568x784. A reply that echoed
+    // Native capture would be 3136x1200 CSS pixels at 1x. Chrome is asked to
+    // scale so the long edge is 1568, producing 1568x600. A reply that echoed
     // the pre-resize size would make every later click_point echo check pass
     // against the wrong number.
     let capture_width = 3136;
-    let capture_height = 1568;
+    let capture_height = 1200;
     let resized_width = VISION_LONG_EDGE_PX;
-    let resized_height = 784;
+    let resized_height = 600;
     assert_ne!(
         (capture_width, capture_height),
         (resized_width, resized_height),
@@ -2194,13 +2194,14 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
         .expect("the click reply matches its declared schema");
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
 
-    // A ref the outline never printed is not usable for a click.
+    // The ref shown by the zoom remains usable with another view of the same
+    // document, even though its outline folded the element away.
     assert!(!outline["state_text"]
         .as_str()
         .unwrap()
         .split_whitespace()
         .any(|word| word == reference));
-    let unprinted = plane
+    let cross_view = plane
         .serve(
             &route,
             BrowserCapability::Click,
@@ -2210,6 +2211,15 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
                 "intent": "like the post",
                 "severity": {"tier": 2, "credential": false, "financial": false}
             }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_view["outcome"], "ok", "{cross_view}");
+    let unprinted = plane
+        .serve(
+            &route,
+            BrowserCapability::Click,
+            &json!({"ref":"e999","snapshot_id":outline["snapshot_id"],"intent":"like the post","severity":{"tier":2,"credential":false,"financial":false}}),
         )
         .await
         .unwrap();

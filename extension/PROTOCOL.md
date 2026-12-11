@@ -250,6 +250,7 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
+- `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -267,6 +268,11 @@ immediately; the runner checks liveness and claimed-tab eligibility before
 continuing. It remains absent from `terminal-read-only-methods.json`: time spent
 attached can allow the page to change, so terminal accounting remains mutating.
 
+`Extension.settle` takes `params:{ms,quiet_ms}` in milliseconds and returns a
+`settled` boolean. It sends `Network.enable` only on the claimed tab's debugger
+and observes its load status and requests until quiet or the deadline. It does
+not send input or establish a new interaction baseline.
+
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.
 The ref form also reads its before-position at the start of the same plan.
@@ -279,9 +285,28 @@ document and its outermost content/chrome landmarks. Cerebellum uses the shared
 main-first layout when the markup exceeds `max_bytes` and retains the refs named
 in its cut/omission comments. A `dom_full` zoom reads that ref's outerHTML in the
 same verified frame session, under the same layout and byte limit; `ax` still
-refuses zoom. Markup within the limit, including frame separators, is unchanged.
-These reads need no additional CDP methods or extension revision: the contract
-remains revision 2.
+refuses zoom. SVG drawing contents are omitted before layout; the SVG element,
+its attributes and a text title are retained.
+
+A planned mouse release can internally enable `Page.downloadWillBegin` on its
+debugger session. A matching session, frame and URL
+tie the download to a navigation started by that click without a new document
+commit. That navigation does not increment the person-interaction epoch; an
+unmatched navigation still does. Starting with extension revision 9, the CDP
+plan reply carries `download` with an optional `suggested_filename` basename.
+Revision 10 also reports a matching debugger event when Chrome sent no
+navigation notification. An unmatched navigation still counts. The internal
+`download_observation` code distinguishes an event, a navigation, a commit, or
+the absence of a signal; no path, URL, or file content is reported.
+
+A plan containing only `Emulation.setFocusEmulationEnabled(true)` prepares
+the addressed document for physical input. The adapter waits at most a
+second for Chrome's buffered first-paint timing in an isolated world. This
+is not a caller evaluation command and consumes no mouse or key input. After
+cerebellum rechecks the target and position, the actual input plan checks the
+paint entry without waiting for another frame. An unpainted document refuses
+without sending the press or key; focus emulation alone is not reported as
+dispatched input. A paint entry does not prove a later event was delivered.
 
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
@@ -380,6 +405,10 @@ by that frame's sentinel, since every live frame must answer a sample) or the
 back button walking a frame's history start it, and its new document changes
 continuity when it commits.
 Missing observer/frame coverage and changed document identity invalidate input.
+A dropped message reply can be sampled once more in the same Chrome document.
+Only the existing observer with a continuous event sequence preserves the saved
+input baseline. Unavailable replies in revision 10 carry a closed
+`observer_problem` code explaining the failed check, not a URL or page value.
 
 **Sentinel lifetime across extension reloads.**
 

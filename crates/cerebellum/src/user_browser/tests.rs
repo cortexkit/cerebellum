@@ -1,7 +1,8 @@
 use super::*;
 
+mod click_regressions;
 mod press_key;
-
+use click_regressions::click;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
     for action in [
@@ -39,6 +40,8 @@ fn snapshot_and_ref_reuse_is_scoped_to_route_tab_and_connection() {
         observer_continuity: 0,
         document: CommittedDocument::new("https://example.com/", 1, "loader"),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     };
     target.synchronize(7);
@@ -93,6 +96,9 @@ struct DoubleTab {
 
 #[derive(Default)]
 struct DoubleState {
+    settled: bool,
+    click_landing: Option<String>,
+    screenshot_viewport: Option<(u32, u32)>,
     tabs: BTreeMap<String, DoubleTab>,
     commands: Vec<Value>,
     inputs: Vec<String>,
@@ -117,9 +123,12 @@ struct DoubleState {
     payment: bool,
     remove_group_on_card: bool,
     foreign_hit: bool,
-    /// Model Chrome hit-testing an `<input type="submit">`: asked to include
-    /// user-agent shadow DOM, it answers the control's internal shadow root,
-    /// a node the flattened document never lists.
+    hit_backend: Option<u64>,
+    label_hit_fixture: bool,
+    unpainted_input: bool,
+    child_viewport_width: Option<u64>,
+    download_reply: Option<Value>,
+    /// Including UA shadow DOM hits a node absent from the flattened document.
     ua_shadow_hit: bool,
     viewport_changed: bool,
     screenshot_images: std::collections::VecDeque<String>,
@@ -500,7 +509,12 @@ impl Fixture {
                                         .any(|step| step["method"] == method)
                                 })))
                             || state.hang_action == command["action"].as_str();
-                        let result = execute(&mut state, route, epoch, &command);
+                        let result =
+                            if state.unpainted_input && click_regressions::focus_only(&command) {
+                                Err("viewport_not_ready".into())
+                            } else {
+                                execute(&mut state, route, epoch, &command)
+                            };
                         let input = result.as_ref().is_ok_and(|(_, input)| *input);
                         bridge.receive_for_policy_test(Message {
                             id: message.id,
@@ -513,7 +527,7 @@ impl Fixture {
                         });
                         let body = match result {
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
-                                reason: stamp_revision(&state, json!({"reason":"observer_unavailable","remedy":"read again"})).to_string(),
+                                reason: stamp_revision(&state, json!({"reason":"observer_unavailable","observer_problem":"port_closed"})).to_string(),
                                 input_dispatched: true,
                                 detached: true,
                             },
@@ -981,6 +995,7 @@ fn execute(
                 }
                 tree
             }
+            settle::METHOD => json!({"settled":state.settled}),
             "Page.navigate" => {
                 tab.url = state
                     .redirect
@@ -1104,7 +1119,9 @@ fn execute(
                     json!({"quads":[[10,1200,590,1200,590,2180,10,2180]]})
                 }
             }
-            "DOM.getContentQuads" => json!({"quads":[[0,0,20,0,20,20,0,20]]}),
+            "DOM.getContentQuads" => {
+                click_regressions::test_click_quads(state.label_hit_fixture, command)
+            }
             "DOM.getOuterHTML" => {
                 let frame = command["frame_id"].as_str().unwrap();
                 let backend = command["params"]["backendNodeId"].as_u64().unwrap();
@@ -1121,13 +1138,17 @@ fn execute(
                 json!({"backendNodeId":9003,"frameId":"main"})
             }
             "DOM.getNodeForLocation" => {
-                json!({"backendNodeId":3,"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
+                json!({"backendNodeId":click_regressions::hit_backend(state.label_hit_fixture, state.hit_backend, command),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
-                if state.clipped_click {
+                if let Some((width, height)) = state.screenshot_viewport {
+                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":width,"clientHeight":height,"scale":1},
+                        "cssLayoutViewport":{"clientWidth":width,"clientHeight":height},
+                        "layoutViewport":{"clientWidth":width * 2,"clientHeight":height * 2}})
+                } else if state.clipped_click {
                     json!({"layoutViewport":{"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800,"scale":1},"cssLayoutViewport":{"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400,"scale":1}})
                 } else {
-                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":if state.viewport_changed {200} else {100},"clientHeight":100,"scale":1},
+                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":if command["frame_id"] == "foreign" {state.child_viewport_width.unwrap_or(100)} else if state.viewport_changed {200} else {100},"clientHeight":100,"scale":1},
                         "cssLayoutViewport":{"pageX":0,"pageY":state.scroll_y,"clientWidth":100,"clientHeight":100},
                         "layoutViewport":{"pageX":0,"pageY":state.scroll_y * FAKE_DEVICE_SCALE,"clientWidth":100.0 * FAKE_DEVICE_SCALE,"clientHeight":100.0 * FAKE_DEVICE_SCALE},
                         "cssContentSize":{"x":0,"y":0,"width":100,"height":state.page_height.unwrap_or(5000.0)}})
@@ -1193,6 +1214,12 @@ fn execute(
             }
             "Input.dispatchMouseEvent" | "DOM.focus" => {
                 state.inputs.push(method.into());
+                if command["params"]["type"] == "mouseReleased" {
+                    if let Some(url) = state.click_landing.take() {
+                        tab.url = url;
+                        tab.loader += 1;
+                    }
+                }
                 json!({})
             }
             "Accessibility.enable"
@@ -1253,6 +1280,10 @@ fn execute(
         state.observer_unavailable_reads -= 1;
     }
     let mut reply = json!({"tab":handle,"results":results,"interaction_epoch":tab.interaction,"observer_available":!observer_arriving && !state.observer_unavailable && !(state.observer_missing_on_blank && tab.url == "about:blank"),"observer_continuity":state.observer_continuity,"connection_epoch":epoch,"popup_activated_briefly":state.popup || metadata_popup,"frame_mappings":mappings});
+    if state.observer_unavailable && state.observer_loss_after_click {
+        reply["observer_problem"] = json!("port_closed");
+    }
+    click_regressions::attach_download_reply(&mut reply, commands, state.download_reply.as_ref());
     if let Some(cause) = state.interaction_cause {
         reply["interaction_cause"] = json!(cause);
     }
@@ -1368,6 +1399,9 @@ fn reference(reply: &Value, name: &str) -> String {
         .unwrap()
         .into()
 }
+
+mod action_replies;
+mod image_frames;
 
 fn type_field_fixture(input_type: &str, autocomplete: &str) -> Fixture {
     let fixture = Fixture::new();
@@ -1570,10 +1604,6 @@ async fn type_rechecks_sensitive_name_after_focus() {
     assert_eq!(state.typed_value, "7");
 }
 
-fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
-    json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference,"intent":"press Go","severity":{"tier":2,"credential":false,"financial":false}})
-}
-
 #[tokio::test]
 async fn click_scrolls_and_clips_in_css_viewport_without_device_or_document_offsets() {
     let fixture = Fixture::new();
@@ -1728,9 +1758,9 @@ async fn input_plans_enable_the_dom_agent_before_each_flattened_document_read() 
             assert!(methods[..read].contains(&"DOM.enable"), "{methods:?}");
         }
     }
-    // Five flattened-DOM reads: both frame captures, click classification, and
-    // target-state plus hit-test verification immediately before the mouse pair.
-    assert_eq!(reads, 5);
+    // Both frame captures before and after the click, plus classification and
+    // target-state and hit-test verification immediately before the mouse pair.
+    assert_eq!(reads, 7);
 }
 
 #[tokio::test]
@@ -1829,10 +1859,10 @@ async fn open_navigate_snapshot_never_launches_an_owned_browser() {
     let (navigated, cards) = fixture.call(1, json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.com/","intent":"read","wait":"settle","severity":{"tier":1,"credential":false,"financial":false}}), "allow_30m").await;
     assert_eq!(navigated["outcome"], "ok", "{navigated}");
     assert_eq!(navigated["settled"], false);
-    assert!(navigated["remedy"]
+    assert!(navigated["settlement_reason"]
         .as_str()
         .unwrap()
-        .contains("Read the page before acting"));
+        .contains("still be changing"));
     assert_eq!(cards.len(), 1);
     let (snapshot, cards) = fixture.snapshot(1, tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
@@ -2286,6 +2316,10 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
             .as_str()
             .unwrap()
             .contains("Do not repeat"));
+        assert!(clicked["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("message port closed"));
         assert!(cards.is_empty());
         let sent = fixture.state.lock().unwrap().inputs.clone();
         assert_eq!(
@@ -2307,12 +2341,12 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
 
 #[test]
 fn a_post_dispatch_refusal_is_unknown_without_discarding_the_reason() {
-    let reply = dispatched_outcome(prior_input(observer_unavailable(), true));
+    let reply = dispatched_outcome(prior_input(observer::unavailable(None), true));
     assert_eq!(reply["outcome"], "outcome_unknown");
     assert_eq!(reply["reason"], "observer_unavailable");
     assert_eq!(reply["input_dispatched"], true);
     assert_eq!(
-        dispatched_outcome(observer_unavailable())["outcome"],
+        dispatched_outcome(observer::unavailable(None))["outcome"],
         "refused"
     );
 }
@@ -3305,6 +3339,8 @@ fn late_snapshot_results_cannot_restore_goodbye_handles_or_cross_connection_refs
         observer_continuity: 0,
         document: CommittedDocument::new("https://example.com/", 1, "l"),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     };
     // The late result belongs to work still in flight when its route ends,
@@ -4562,6 +4598,7 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         ("DOM.focus", true),
         ("Emulation.setFocusEmulationEnabled", true),
         ("Extension.wait", true),
+        ("Extension.settle", false),
         ("Page.navigate", true),
     ];
     for (method, expected) in methods {
@@ -5122,7 +5159,7 @@ async fn open_tab_with_a_url_checks_the_landing_site_and_names_the_opened_tab() 
 }
 
 #[tokio::test]
-async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
+async fn user_browser_settle_waits_before_taking_a_snapshot_or_screenshot() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (read, _) = fixture
@@ -5133,6 +5170,7 @@ async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
         )
         .await;
     assert_eq!(read["outcome"], "ok", "{read}");
+    fixture.state.lock().unwrap().settled = true;
     let before = fixture.state.lock().unwrap().commands.len();
     for action in ["snapshot", "screenshot"] {
         let (reply, cards) = fixture
@@ -5142,18 +5180,20 @@ async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
                 "allow_30m",
             )
             .await;
-        assert_eq!(reply["reason"], "unsupported_on_user_browser", "{reply}");
-        assert_eq!(
-            reply["detail"],
-            json!({"field":"wait","reason_code":"unsupported_value"})
-        );
-        assert!(reply["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("wait: settle doesn't apply"));
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(reply["settled"], true, "{reply}");
         assert!(cards.is_empty());
     }
-    assert_eq!(fixture.state.lock().unwrap().commands.len(), before);
+    let state = fixture.state.lock().unwrap();
+    let observes = state.commands[before..]
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|command| command["method"] == settle::METHOD)
+        .collect::<Vec<_>>();
+    assert_eq!(observes.len(), 2);
+    assert!(observes
+        .iter()
+        .all(|command| command["params"]["quiet_ms"] == crate::browser::QUIET_MS));
 }
 
 /// The settlement note in a person's-browser read's text projection.

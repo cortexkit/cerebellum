@@ -20,6 +20,8 @@ const POINTER_MOVE_SCROLL_PUBLISHED: &str =
 const BROWSER_FILTERED_WAIT_PUBLISHED: &str =
     include_str!("../../resources/tool-views/published-v4.json");
 const BROWSER_KEYS_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v5.json");
+const BROWSER_REGIONS_PUBLISHED: &str =
+    include_str!("../../resources/tool-views/published-v6.json");
 const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
 const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row.ui");
@@ -100,6 +102,7 @@ fn published() -> BTreeMap<String, ViewManifest> {
         POINTER_MOVE_SCROLL_PUBLISHED,
         BROWSER_FILTERED_WAIT_PUBLISHED,
         BROWSER_KEYS_PUBLISHED,
+        BROWSER_REGIONS_PUBLISHED,
     ] {
         let addition: BTreeMap<String, Value> =
             serde_json::from_str(table).expect("pointer-fronting published views");

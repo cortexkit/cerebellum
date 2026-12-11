@@ -5,6 +5,8 @@ mod classification_golden;
 mod classification_index;
 mod fill;
 mod frames;
+mod hit;
+pub(crate) use hit::{checkable_label_from_capture, ClickHit};
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;
@@ -87,7 +89,8 @@ const CREDENTIAL_FIELD_SELECTOR: &str = "input[type=\"password\" i], [autocomple
 /// box before giving up and counting the page as having none visible.
 const MAX_CREDENTIAL_FIELD_CANDIDATES: usize = 16;
 
-use cerebellum_core::vision::max_vision_width_px;
+mod screenshot;
+mod settle_read;
 /// Standard-tier vision long-edge cap, in pixels.
 ///
 // The vision limits are shared with the computer plane's window image, so
@@ -95,6 +98,8 @@ use cerebellum_core::vision::max_vision_width_px;
 pub use cerebellum_core::vision::VISION_LONG_EDGE_PX;
 #[cfg(test)]
 use cerebellum_core::vision::{VISION_PATCH_PX, VISION_TOKEN_CAP};
+pub use screenshot::screenshot_clip_scale;
+pub(crate) use screenshot::SCREENSHOT_SCALE_STEPS;
 
 /// Browser-reported image bytes and geometry bracketing one visual viewport capture.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +109,11 @@ pub struct BrowserScreenshotObservation {
     pub after: ViewportObservation,
     pub invalidation_observed: bool,
 }
+
+pub type BrowserImageFrame = (
+    BrowserScreenshotObservation,
+    super::screenshot_frame::ImageViewport,
+);
 
 struct CssVisualViewport {
     rect: InputRect,
@@ -154,46 +164,6 @@ pub fn committed_document_from(
         loader_id,
     })
 }
-
-/// Scale Chrome should apply to a visual-viewport clip so the returned bitmap
-/// is the largest aspect-preserving size that fits both standard-tier vision
-/// limits: the long-edge cap and the token cap.
-///
-/// Chrome multiplies `clip.scale` by the device scale factor, so this value is
-/// `target / (css * device_scale_factor)` for either dimension. `None` means
-/// the unclipped capture already fits both limits, or the caller asked for
-/// `full`.
-pub fn screenshot_clip_scale(
-    width_css: f64,
-    height_css: f64,
-    device_scale_factor: f64,
-    full: bool,
-) -> Option<f64> {
-    if full {
-        return None;
-    }
-    if !width_css.is_finite()
-        || width_css <= 0.0
-        || !height_css.is_finite()
-        || height_css <= 0.0
-        || !device_scale_factor.is_finite()
-        || device_scale_factor <= 0.0
-    {
-        return None;
-    }
-    let native_width = width_css * device_scale_factor;
-    let native_height = height_css * device_scale_factor;
-    let target_width = max_vision_width_px(native_width, native_height);
-    if target_width <= 0.0 || target_width >= native_width {
-        None
-    } else {
-        Some(target_width / native_width)
-    }
-}
-
-/// Retry the same viewport at successively smaller bitmap sizes, without
-/// cropping away content. The last attempt is 1/16 of the initial linear size.
-pub(crate) const SCREENSHOT_SCALE_STEPS: [f64; 5] = [1.0, 0.5, 0.25, 0.125, 0.0625];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawAxNode {
@@ -372,6 +342,7 @@ pub struct CdpNavigationDriver<IO> {
     // not reference revisions.
     frame_document_generations: HashMap<String, u64>,
     lifecycle_events_enabled: bool,
+    read_settlement: Tracker,
     quiet_read_epoch: u64,
 }
 
@@ -440,6 +411,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             live_frame_parents: HashMap::new(),
             frame_document_generations: HashMap::new(),
             lifecycle_events_enabled: false,
+            read_settlement: Tracker::default(),
             quiet_read_epoch: 0,
         }
     }
@@ -1408,32 +1380,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             if !described_node_contains(&described, hit_backend_node_id)
                 .map_err(ClickDriveError::Navigation)?
             {
-                let mut params = Map::new();
-                params.insert("backendNodeId".into(), Value::from(hit_backend_node_id));
-                params.insert("fetchRelatives".into(), Value::Bool(false));
-                let ax = self
-                    .command_response(
-                        "Accessibility.getPartialAXTree",
-                        Some(params),
-                        Some(attachment.session_id.clone()),
-                        deadline,
-                        None,
-                        None,
-                        clock,
-                    )
-                    .ok()
-                    .and_then(|response| response.result);
-                let node = ax
-                    .as_ref()
-                    .and_then(|result| result.get("nodes"))
-                    .and_then(Value::as_array)
-                    .and_then(|nodes| nodes.first());
-                return Err(ClickDriveError::Intercepted(serde_json::json!({
-                    "hit_backend_node_id":hit_backend_node_id,
-                    "hit_role":node.and_then(|node| node.pointer("/role/value")),
-                    "hit_name":node.and_then(|node| node.pointer("/name/value")),
-                    "hit_inside_target":false,
-                })));
+                return Err(self.describe_interceptor(
+                    &attachment.session_id,
+                    hit_backend_node_id,
+                    deadline,
+                    clock,
+                ));
             }
         }
 
@@ -1660,139 +1612,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             page_x,
             page_y,
         })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn screenshot_with_clock<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        document_epoch: u64,
-        deadline_ms: u64,
-        full: bool,
-        max_bytes: usize,
-        clock: &mut C,
-    ) -> Result<BrowserScreenshotObservation, NavigationDriveError> {
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, clock)?;
-        let session_id = self
-            .attachment
-            .as_ref()
-            .filter(|attachment| attachment.context_key == context_key)
-            .map(|attachment| attachment.session_id.clone())
-            .ok_or(NavigationDriveError::CdpFailure)?;
-
-        let (before, page_origin) =
-            self.read_viewport_observation(document_epoch, &session_id, deadline, clock)?;
-        let initial_scale = screenshot_clip_scale(
-            before.transform.width_input_css,
-            before.transform.height_input_css,
-            before.transform.device_scale_factor,
-            full,
-        );
-        for step in SCREENSHOT_SCALE_STEPS {
-            let scale = initial_scale.unwrap_or(1.0) * step;
-            let mut params = Map::new();
-            params.insert("format".into(), Value::String("png".into()));
-            params.insert("fromSurface".into(), Value::Bool(true));
-            params.insert("captureBeyondViewport".into(), Value::Bool(false));
-            if initial_scale.is_some() || step < 1.0 {
-                // Keep the document-relative CSS rectangle unchanged. Chrome
-                // multiplies scale by deviceScaleFactor; only the bitmap's
-                // sampling density shrinks when a capture exceeds max_bytes.
-                let (page_x, page_y) = page_origin.ok_or(NavigationDriveError::CdpFailure)?;
-                let mut clip = Map::new();
-                clip.insert("x".into(), json_finite_number(page_x)?);
-                clip.insert("y".into(), json_finite_number(page_y)?);
-                clip.insert(
-                    "width".into(),
-                    json_finite_number(before.transform.width_input_css)?,
-                );
-                clip.insert(
-                    "height".into(),
-                    json_finite_number(before.transform.height_input_css)?,
-                );
-                clip.insert("scale".into(), json_finite_number(scale)?);
-                params.insert("clip".into(), Value::Object(clip));
-            }
-            let captured = self.command(
-                "Page.captureScreenshot",
-                Some(params),
-                Some(session_id.clone()),
-                deadline,
-                None,
-                clock,
-            )?;
-            let image_png_b64 = required_result_string(&captured, "data")?;
-            let (after, after_page_origin) =
-                self.read_viewport_observation(document_epoch, &session_id, deadline, clock)?;
-            let invalidation_observed = page_origin != after_page_origin;
-            if image_png_b64.len() <= max_bytes
-                || step == 0.0625
-                || !before.coherent_with(after, invalidation_observed)
-            {
-                return Ok(BrowserScreenshotObservation {
-                    image_png_b64,
-                    before,
-                    after,
-                    invalidation_observed,
-                });
-            }
-        }
-        unreachable!("the last screenshot scale always returns its observation")
-    }
-
-    fn read_viewport_observation<C: NavigationClock>(
-        &mut self,
-        document_epoch: u64,
-        session_id: &str,
-        deadline: Instant,
-        clock: &mut C,
-    ) -> Result<(ViewportObservation, Option<(f64, f64)>), NavigationDriveError> {
-        let visual = self.read_css_visual_viewport(session_id, deadline, clock)?;
-        let viewport = visual.rect;
-        let visual_viewport_scale = visual.scale;
-
-        let mut params = Map::new();
-        params.insert(
-            "expression".into(),
-            Value::String("window.devicePixelRatio".into()),
-        );
-        params.insert("returnByValue".into(), Value::Bool(true));
-        let evaluated = self.command(
-            "Runtime.evaluate",
-            Some(params),
-            Some(session_id.to_string()),
-            deadline,
-            None,
-            clock,
-        )?;
-        let remote_object = evaluated
-            .get("result")
-            .and_then(Value::as_object)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        let device_scale_factor = required_result_number(remote_object, "value")?;
-
-        let page_origin = match (visual.page_x, visual.page_y) {
-            (Some(page_x), Some(page_y)) => Some((page_x, page_y)),
-            _ => None,
-        };
-        Ok((
-            ViewportObservation::new(
-                document_epoch,
-                TransformInputs::from_values(
-                    viewport.x_input_css,
-                    viewport.y_input_css,
-                    viewport.width_input_css,
-                    viewport.height_input_css,
-                    device_scale_factor,
-                    visual_viewport_scale,
-                ),
-            ),
-            page_origin,
-        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2993,6 +2812,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             session_id,
             context_key: context_key.to_string(),
         });
+        self.read_settlement = Tracker::default();
         Ok(())
     }
 
@@ -3322,6 +3142,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             if let Some((context_key, tracker)) = tracking.as_mut() {
                 self.apply_event(context_key, tracker, &event, observed_at);
             }
+            self.observe_read_settlement(&event, observed_at);
         }
         self.enforce_metadata_bounds(tracking.as_ref().map(|(_, tracker)| &**tracker))?;
         Ok(ReadTurn::Progress(matched))
@@ -5103,12 +4924,6 @@ fn optional_result_number(
     }
 }
 
-fn json_finite_number(value: f64) -> Result<Value, NavigationDriveError> {
-    serde_json::Number::from_f64(value)
-        .map(Value::Number)
-        .ok_or(NavigationDriveError::CdpFailure)
-}
-
 pub(crate) trait NavigationClock {
     fn now(&mut self) -> Instant;
     fn sleep(&mut self, duration: Duration);
@@ -6340,7 +6155,7 @@ mod tests {
 
     #[test]
     fn screenshot_clip_scale_is_none_when_full_or_already_within_the_cap() {
-        assert_eq!(screenshot_clip_scale(3136.0, 1568.0, 1.0, false), Some(0.5));
+        assert_eq!(screenshot_clip_scale(3136.0, 1200.0, 1.0, false), Some(0.5));
         assert_eq!(screenshot_clip_scale(3136.0, 1568.0, 1.0, true), None);
         assert_eq!(screenshot_clip_scale(800.0, 600.0, 1.0, false), None);
         assert_eq!(
@@ -6375,12 +6190,13 @@ mod tests {
             width_px <= edge && height_px <= edge,
             "produced {width_px}x{height_px} exceeds the long-edge cap"
         );
+        assert!(width_px * height_px <= 1_150_000.0 + f64::EPSILON * 1_150_000.0);
 
         let wider = width_px + 1.0;
         let taller = height_px * (wider / width_px);
         let tokens_one_step = vision_token_count(wider, taller);
         assert!(
-            tokens_one_step > cap || wider > edge || taller > edge,
+            tokens_one_step > cap || wider > edge || taller > edge || wider * taller > 1_150_000.0,
             "one pixel wider ({wider}x{taller}, {tokens_one_step} tokens) still fits"
         );
     }
@@ -6426,7 +6242,7 @@ mod tests {
             "pageX": 40.0,
             "pageY": 80.0,
             "clientWidth": 3136.0,
-            "clientHeight": 1568.0,
+            "clientHeight": 1200.0,
             "scale": 1.0
         });
         let device_viewport = json!({
@@ -6435,7 +6251,7 @@ mod tests {
             "pageX": 80.0,
             "pageY": 160.0,
             "clientWidth": 6272.0,
-            "clientHeight": 3136.0,
+            "clientHeight": 2400.0,
             "scale": 1.0
         });
         (css_viewport, device_viewport)
@@ -6483,7 +6299,7 @@ mod tests {
             "clip used layout offset rather than document origin: {clip}"
         );
         assert_eq!(clip["width"].as_f64(), Some(3136.0));
-        assert_eq!(clip["height"].as_f64(), Some(1568.0));
+        assert_eq!(clip["height"].as_f64(), Some(1200.0));
         assert_eq!(clip["scale"].as_f64(), Some(0.5));
     }
 
@@ -8187,7 +8003,7 @@ mod tests {
     fn a_text_filter_match_in_a_property_line_prints_the_key_with_its_value() {
         let (observation, url) = fixture_observation(OBSERVABILITY);
         let found = filtered_fixture(&observation, &url, "event", 65_536);
-        let reference = ref_line(&found.text, "event \"boat_endpoint_withdrawn\"")
+        let reference = ref_line(&found.text, "generic event \"boat_endpoint_withdrawn\"")
             .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         // Only the matching property line, not its siblings.
@@ -8200,8 +8016,11 @@ mod tests {
             "../fixtures/observability_nested_property_page.json"
         ));
         let found = filtered_fixture(&observation, &url, "event", 65_536);
-        let reference = ref_line(&found.text, "' event ': 'boat_endpoint_withdrawn' ,")
-            .unwrap_or_else(|| panic!("{}", found.text));
+        let reference = ref_line(
+            &found.text,
+            "generic ' event ': 'boat_endpoint_withdrawn' ,",
+        )
+        .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         let property = observation
             .records
@@ -8220,8 +8039,11 @@ mod tests {
             "../fixtures/observability_nested_property_page.json"
         ));
         let found = filtered_fixture(&observation, &url, "boat", 65_536);
-        let reference = ref_line(&found.text, "' event ': 'boat_endpoint_withdrawn' ,")
-            .unwrap_or_else(|| panic!("{}", found.text));
+        let reference = ref_line(
+            &found.text,
+            "generic ' event ': 'boat_endpoint_withdrawn' ,",
+        )
+        .unwrap_or_else(|| panic!("{}", found.text));
         assert!(found.printed_refs.contains(reference));
         assert!(!found.text.contains("outcome"), "{}", found.text);
         assert!(!found.text.contains("requestId"), "{}", found.text);
@@ -8234,7 +8056,7 @@ mod tests {
         assert!(
             ref_line(
                 &found.text,
-                "2025-01-02 10:00:01 boat-router POST /withdraw 200"
+                "row 2025-01-02 10:00:01 boat-router POST /withdraw 200"
             )
             .is_some(),
             "{}",
@@ -8362,7 +8184,7 @@ mod tests {
     fn the_captured_json_viewer_rows_stay_one_property_line() {
         let (observation, url) = json_viewer_observation();
         let value = filtered_fixture(&observation, &url, "boat_start", 65_536);
-        let reference = ref_line(&value.text, "\" event \": \"boat_start_timeout\" ,")
+        let reference = ref_line(&value.text, "generic \" event \": \"boat_start_timeout\" ,")
             .unwrap_or_else(|| panic!("{}", value.text));
         let generic = observation
             .records
@@ -8377,7 +8199,7 @@ mod tests {
 
         let nested = filtered_fixture(&observation, &url, "requestId", 65_536);
         assert!(
-            ref_line(&nested.text, "\" requestId \": \"8f2c1e0a9b7d4c36\" ,").is_some(),
+            ref_line(&nested.text, "text \" requestId \": \"8f2c1e0a9b7d4c36\" ,").is_some(),
             "{}",
             nested.text
         );

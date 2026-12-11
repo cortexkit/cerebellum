@@ -11,6 +11,10 @@ Browser and Computer Use lets agents use a web browser and the desktop apps on y
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and an agent can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
 
+In both the agent's browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
+
+Screenshots fit within 1568 pixels on their longest side and 1.15 megapixels. A pixel click uses the coordinates and dimensions of the image the tool delivered. To see more detail, the agent can capture a smaller region of a prior screenshot and click using that region image's own coordinates.
+
 Other modules it works with:
 
 - **Agent Coordination** is how agents reach it: agents get its two tools, one for the browser and one for desktop apps, through Agent Coordination.
@@ -263,7 +267,7 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/browser/navigation_settle_deadline_ms`
 
-**Page load time limit.** How many milliseconds a page may take to finish loading. It must be longer than the 500-millisecond quiet period a page needs to count as loaded. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
+**Page load time limit.** How many milliseconds navigation, an action report or a read with `wait: "settle"` waits for page settlement. It must be longer than the 500-millisecond quiet period. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
 
 ## Commands
 

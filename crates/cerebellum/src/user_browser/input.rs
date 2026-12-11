@@ -36,9 +36,7 @@ async fn input_inner(
     let snapshot = context
         .target()
         .snapshot(context.route, tab, context.connection, args)?;
-    if !current.observer_available || snapshot.observer_continuity != current.observer_continuity {
-        return Err(observer_unavailable());
-    }
+    current.check_observer(Some(snapshot.observer_continuity))?;
     bind_observer_continuity(snapshot.observer_continuity);
     if snapshot.document != current.committed || snapshot.interaction != current.interaction {
         return Err(read_again(false));
@@ -64,17 +62,10 @@ async fn input_inner(
                 vec![command("Page.getLayoutMetrics", json!({}))],
             )
             .await?;
-        if metrics.results[0]["cssVisualViewport"] != image.viewport {
-            return Err(refusal("viewport_changed"));
-        }
-        let mapped = crate::coordinate::map_pixel_center(
-            viewport_transform(&image.viewport)?,
-            width as u32,
-            height as u32,
-            x,
-            y,
-        )
-        .map_err(|_| refusal("invalid_coordinates"))?;
+        check_screenshot_viewport(&image.viewport, &metrics.results[0]["cssVisualViewport"])?;
+        let mapped =
+            crate::coordinate::map_pixel_center(image.frame, width as u32, height as u32, x, y)
+                .map_err(|_| refusal("invalid_coordinates"))?;
         let (x, y) = mapped.tuple();
         let hit = context.cdp(tab, Some(snapshot.interaction), vec![command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
         let frame_id = hit.results[0]["frameId"].as_str().ok_or_else(|| {
@@ -257,7 +248,14 @@ async fn input_inner(
                     requested,
                     Some(&classification),
                 )
-                .map_err(|_| refusal("severity_below_floor"))?,
+                .map_err(|error| match error {
+                    authorization::AuthorizationError::SeverityBelowFloor { required } => {
+                        let mut reply = refusal("severity_below_floor");
+                        reply["remedy"] = json!(format!("{action} needs tier {} for this target (credential: {}, financial: {}). Resubmit with that severity; a grant must cover it.", required.tier, required.credential, required.financial));
+                        reply
+                    }
+                    _ => policy_error(error),
+                })?,
                 authorization::target_hazards(authorized_action, Some(&classification))
                     .map_err(policy_error)?,
             )
@@ -332,37 +330,57 @@ async fn input_inner(
             );
         }
     }
+    let physical_input = !keyboard && !native_option
+        || key.is_some()
+        || (action == "type"
+            && args["clear_first"] != true
+            && matches!(
+                classification.effective_input_type.as_deref(),
+                Some("number" | "email")
+            ));
+    if physical_input {
+        input_document(context, tab, &snapshot, false).await?;
+        // The extension waits for this document's first paint on a focus-only
+        // plan. Measure and verify the target after the wait, not before it.
+        context
+            .cdp_frame(
+                tab,
+                Some(snapshot.interaction),
+                &frame,
+                vec![focus_emulation()],
+            )
+            .await?;
+    }
     let position = if keyboard || native_option {
         None
     } else if position.is_some() {
         position
     } else {
-        input_document(context, tab, &snapshot, false).await?;
-        let quad = context
-            .cdp_frame(
-                tab,
-                Some(snapshot.interaction),
-                &frame,
-                vec![
-                    // The Chrome DevTools Protocol scrolls the node without page-supplied JavaScript or
-                    // activating its tab. Measure in the same attachment after
-                    // scrolling, not against the snapshot's old page position.
-                    command(
-                        "DOM.scrollIntoViewIfNeeded",
-                        json!({"backendNodeId":identity.backend_node_id}),
-                    ),
-                    command("Page.getLayoutMetrics", json!({})),
-                    command(
-                        "DOM.getContentQuads",
-                        json!({"backendNodeId":identity.backend_node_id}),
-                    ),
-                ],
-            )
-            .await?;
-        Some(quad_center(
-            &quad.results[2],
-            &quad.results[1]["cssVisualViewport"],
-        )?)
+        let checkable = matches!(
+            classification.effective_input_type.as_deref(),
+            Some("checkbox" | "radio")
+        );
+        let backend = identity.backend_node_id;
+        let label = checkable
+            .then(|| crate::browser::navigation::checkable_label_from_capture(dom_object, backend))
+            .flatten();
+        let measure = |backend| ref_click_position(context, tab, &snapshot, &frame, backend);
+        if let Some(label) = label {
+            // Measure the label, but keep the input's identity and authorization.
+            // The final hit must still classify to that same control.
+            match measure(label).await {
+                Ok(position) => Some(position),
+                Err(reply)
+                    if reply["reason"] == "no_geometry"
+                        || reply["detail"]["message"] == "Could not compute content quads." =>
+                {
+                    Some(measure(backend).await?)
+                }
+                Err(reply) => return Err(reply),
+            }
+        } else {
+            Some(measure(backend).await?)
+        }
     };
     let mut steps = Vec::new();
     if native_option {
@@ -402,6 +420,7 @@ async fn input_inner(
     }
     let mut dispatched = false;
     let mut popup = false;
+    let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
     let mut steps = steps.into_iter();
@@ -468,9 +487,9 @@ async fn input_inner(
                 tab,
                 &snapshot,
                 &frame,
+                &identity,
                 &classification,
                 (x, y),
-                dispatched,
             )
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
@@ -487,10 +506,7 @@ async fn input_inner(
                 // Choose the caret operation after any focus replacement: number and
                 // email inputs reject setSelectionRange, unlike text inputs.
                 vec![
-                    command(
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({"enabled":true}),
-                    ),
+                    focus_emulation(),
                     command(
                         "Input.dispatchKeyEvent",
                         json!({"type":"keyDown","key":"End","code":"End","windowsVirtualKeyCode":35}),
@@ -544,10 +560,7 @@ async fn input_inner(
             // it. Emulate page focus without activating the person's tab or
             // window. Keep each pair in one attachment so the extension can
             // release the press even if the interaction check refuses the release.
-            let mut commands = vec![command(
-                "Emulation.setFocusEmulationEnabled",
-                json!({"enabled":true}),
-            )];
+            let mut commands = vec![focus_emulation()];
             commands.push(step);
             if !keyboard || keypress {
                 commands.extend(steps.by_ref());
@@ -603,6 +616,7 @@ async fn input_inner(
                 dispatched = true;
                 after_focus = is_focus;
                 popup |= result.popup;
+                download = result.download.or(download);
             }
             Err(mut reply) => {
                 if dispatched {
@@ -618,8 +632,20 @@ async fn input_inner(
         }
         reply
     })?;
-    if !landed.observer_available {
-        return Err(prior_input(observer_unavailable(), dispatched));
+    if let Err(refusal) = landed.check_observer(None) {
+        let mut reply = prior_input(refusal, dispatched);
+        if dispatched && landed.committed.loader_id != current.committed.loader_id {
+            Box::pin(settle::readback(
+                context,
+                tab,
+                current,
+                &once,
+                &destination_grants,
+                &mut reply,
+            ))
+            .await;
+        }
+        return Err(reply);
     }
     let landing_origin = landed
         .frames
@@ -667,5 +693,64 @@ async fn input_inner(
     if popup {
         reply["popup_activated_briefly"] = json!(true);
     }
+    if let Some(download) = download {
+        let filename = download.suggested_filename.as_deref().filter(|name| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 240
+                && !name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        });
+        reply["remedy"] = json!(filename.map_or_else(
+            || "Chrome started a download.".into(),
+            |name| format!("Chrome started downloading {name:?}.")
+        ));
+    }
+    if dispatched {
+        Box::pin(settle::readback(
+            context,
+            tab,
+            current,
+            &once,
+            &destination_grants,
+            &mut reply,
+        ))
+        .await;
+    }
     Ok(reply)
+}
+
+fn focus_emulation() -> Value {
+    command(
+        "Emulation.setFocusEmulationEnabled",
+        json!({"enabled":true}),
+    )
+}
+
+async fn ref_click_position(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    frame: &FrameDocument,
+    backend: u64,
+) -> Result<(f64, f64), Value> {
+    // Measure after scrolling, through the same debugger session that will
+    // send the input; the snapshot's old geometry does not describe the point
+    // where Chrome will send it.
+    let quad = context
+        .cdp_frame(
+            tab,
+            Some(snapshot.interaction),
+            frame,
+            vec![
+                command(
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({"backendNodeId":backend}),
+                ),
+                command("Page.getLayoutMetrics", json!({})),
+                command("DOM.getContentQuads", json!({"backendNodeId":backend})),
+            ],
+        )
+        .await?;
+    quad_center(&quad.results[2], &quad.results[1]["cssVisualViewport"])
 }

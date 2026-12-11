@@ -4171,12 +4171,36 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         .unwrap()
         .unwrap(),
     );
-    let configured = historical(compose_manifest(
+    let mut configured = historical(compose_manifest(
         "manifest-fixture",
         &context,
         &browser,
         Some(provenance),
     ));
+    for role in configured["provides"].as_array_mut().unwrap() {
+        if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                match tool["name"].as_str() {
+                    Some("browser_use") => restore_browser_definition_before_readback(tool),
+                    Some(crate::browser::SNAPSHOT) => {
+                        assert!(tool["schema"]["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("wait")
+                            .is_some());
+                    }
+                    Some(crate::browser::SCREENSHOT) => {
+                        tool["description"] = json!("Capture the current visual viewport as PNG base64; max_bytes guards context size but does not reduce vision-token cost because vision APIs may downscale independently.");
+                        let properties = tool["schema"]["properties"].as_object_mut().unwrap();
+                        for field in ["wait", "region", "snapshot_id"] {
+                            assert!(properties.remove(field).is_some());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let prior_configured = without_press_key(configured.clone());
     #[cfg(target_os = "linux")]
     let configured_pins = [
@@ -4391,6 +4415,12 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     assert_eq!(digest(&value), expected);
     assert_eq!(digest(&unbound), expected_unbound);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "../../tests/support/browser_definition_history.rs"]
+mod browser_definition_history;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use browser_definition_history::restore_browser_definition_before_readback;
 
 /// A daemon linking subc-protocol 0.32.11 must keep accepting this module's
 /// HELLO. The 0.32.12 and 0.33 wire crates added two manifest maps

@@ -796,6 +796,30 @@ pub trait OwnedBrowserProcess: Send {
         Err(NavigationDriveError::Unavailable)
     }
 
+    fn capture_image_frame(
+        &mut self,
+        context: &str,
+        epoch: u64,
+        deadline: u64,
+        options: (bool, usize),
+        region: Option<crate::browser::screenshot_frame::CaptureRegion>,
+    ) -> Result<crate::browser::navigation::BrowserImageFrame, NavigationDriveError> {
+        if region.is_some() {
+            return Err(NavigationDriveError::Unavailable);
+        }
+        let image = self.screenshot(context, epoch, deadline, options.0, options.1)?;
+        let viewport = image.before;
+        Ok((image, (viewport, None)))
+    }
+
+    fn settle_read(
+        &mut self,
+        _context: &str,
+        _deadline_ms: u64,
+    ) -> Result<bool, NavigationDriveError> {
+        Ok(false)
+    }
+
     /// Resolve and click one snapshot-backed DOM identity through the process-owned
     /// CDP driver. The callback records input only after its frame reaches the pipe.
     fn click(
@@ -2202,20 +2226,6 @@ impl OperationGuard {
         &mut self,
     ) -> Result<Option<crate::snapshot_store::FrameDocument>, NavigationDriveError> {
         self.drive(|e| e, |process| Ok(process.point_frame_document()))
-    }
-
-    pub(crate) fn screenshot(
-        &mut self,
-        context_key: &str,
-        document_epoch: u64,
-        deadline_ms: u64,
-        full: bool,
-        max_bytes: usize,
-    ) -> Result<BrowserScreenshotObservation, NavigationDriveError> {
-        self.drive(
-            |error| error,
-            |process| process.screenshot(context_key, document_epoch, deadline_ms, full, max_bytes),
-        )
     }
 
     pub(crate) fn scroll(
@@ -8429,5 +8439,6 @@ mod tests {
 #[cfg(any(unix, windows))]
 pub mod connection_worker;
 mod held_idle;
+mod image_operations;
 mod shutdown_threads;
 pub(crate) use held_idle::IdleHold;

@@ -258,11 +258,7 @@ impl BrowserPlane {
                 .snapshots
                 .pin_text(snapshot_id, context.epoch.value())
                 .map_err(map_snapshot_error)?;
-            let Some(record) = snapshot
-                .refs
-                .iter()
-                .find(|record| record.captured.reference == reference)
-            else {
+            let Some(record) = context.refs.action_ref(&snapshot, reference) else {
                 context.snapshots.unpin(snapshot_id);
                 return Err(BrowserError::RefNotFound {
                     reference: reference.to_string(),

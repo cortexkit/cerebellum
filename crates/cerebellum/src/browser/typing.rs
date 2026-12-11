@@ -85,10 +85,9 @@ impl BrowserPlane {
                 .pin_text(&snapshot_id, context.epoch.value())
                 .map_err(map_snapshot_error)?;
             let resolved = (|| {
-                let record = snapshot
+                let record = context
                     .refs
-                    .iter()
-                    .find(|record| record.captured.reference == reference)
+                    .action_ref(&snapshot, reference)
                     .ok_or_else(|| BrowserError::RefNotFound {
                         reference: reference.into(),
                     })?;
