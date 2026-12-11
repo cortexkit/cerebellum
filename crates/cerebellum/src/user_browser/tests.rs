@@ -5343,7 +5343,7 @@ async fn a_person_browser_screenshot_carries_a_resolvable_handle() {
     let resolved = fixture
         .planes
         .image_handles
-        .resolve(&handle, &[scope.as_str()], crate::wall_clock_ms())
+        .resolve_for_test(&handle, &[scope.as_str()], crate::wall_clock_ms())
         .unwrap_or_else(|| panic!("the handle did not resolve"));
     let head_length = u32::from_be_bytes(resolved.body[..4].try_into().unwrap()) as usize;
     let head: Value = serde_json::from_slice(&resolved.body[4..4 + head_length]).unwrap();

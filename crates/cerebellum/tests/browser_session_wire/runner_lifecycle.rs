@@ -236,13 +236,9 @@ async fn bind_run(planes: &Planes) {
     );
 }
 
-#[tokio::test]
-async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
-    let planes = runner_browser().await;
-    bind_run(&planes).await;
-    let handle = capture(&planes, RUN, RUN_SCOPE);
+async fn bind_image_broker(planes: &Planes) {
     bind(
-        &planes,
+        planes,
         BROKER,
         "broca",
         "privacy-broker",
@@ -253,11 +249,261 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         },
     )
     .await;
-    let resolve = || {
-        Frame::build(FrameType::Request, cerebellum::control_flags(), BROKER, 3, 5, serde_json::to_vec(&json!({"method":"image.resolve", "params":{"scope_ref":RUN_SCOPE,"handle":handle}})).unwrap()).unwrap()
+}
+
+fn resolve_image(scope_ref: &str, handle: &str) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        cerebellum::control_flags(),
+        BROKER,
+        3,
+        5,
+        serde_json::to_vec(
+            &json!({"method":"image.resolve", "params":{"scope_ref":scope_ref,"handle":handle}}),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+async fn describe_scope(output: &mut mpsc::Receiver<Frame>, scope_ref: &str) -> Frame {
+    let query = consent_frame(output).await;
+    assert_eq!(
+        (query.header.ty, query.header.channel),
+        (FrameType::Request, 0),
+        "resolve answered before it checked the stamped scope"
+    );
+    assert_eq!(
+        body(&query),
+        json!({"op":"scope.describe","owner":reserved("prefrontal"), "ref":scope_ref})
+    );
+    query
+}
+
+#[tokio::test]
+async fn replayed_screenshot_cannot_resolve_after_end_even_when_close_was_lost() {
+    use cerebellum::journal::call_records::{Begin, DispatchEvidence, ScopeIdentity, Settlement};
+
+    let planes = runner_browser().await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    // Keep an actual keyed-reply entry so the caller can replay the handle
+    // after the daemon ends the scope, but before any local close/purge.
+    let facts = planes.routes.accepted_bind_for_test(HEAD, 3).unwrap();
+    let now = cerebellum::wall_clock_ms_for_test();
+    let key = "screenshot-replay";
+    let Begin::Execute(ticket) = planes.calls.begin_scoped(
+        "reserved:thalamus-harness",
+        key,
+        CHAT,
+        Some(ScopeIdentity::from_stamp(facts.scope.as_ref().unwrap())),
+        now,
+    ) else {
+        panic!("a new call key must execute");
     };
+    let reply = Frame::build(
+        FrameType::Response,
+        cerebellum::control_flags(),
+        HEAD,
+        3,
+        7,
+        serde_json::to_vec(&json!({"outcome":"ok", "image_handle":handle})).unwrap(),
+    )
+    .unwrap();
+    planes.calls.settle(
+        ticket,
+        Settlement::from_reply(
+            &reply,
+            DispatchEvidence {
+                committed: true,
+                ..Default::default()
+            },
+        ),
+        now,
+    );
     let (writer, mut output) = mpsc::channel(8);
-    let before = exchange(&planes, &writer, &mut output, resolve()).await;
+    assert!(planes.scopes.control.connect(&writer));
+    let replayed = exchange(
+        &planes,
+        &writer,
+        &mut output,
+        keyed_on(HEAD, 8, "browser_use", json!({"action":"screenshot"}), key),
+    )
+    .await;
+    assert_eq!(body(&replayed)["image_handle"], handle);
+
+    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        .await
+        .unwrap();
+    let query = describe_scope(&mut output, "s-1").await;
+    answer_describe(
+        &planes,
+        &writer,
+        &query,
+        FrameType::Response,
+        describe_answer("ended", Some(4), true, true),
+    )
+    .await;
+    let refused = consent_frame(&mut output).await;
+    assert!(!refused.header.flags.is_binary());
+    assert_eq!(body(&refused)["outcome"], "image_unavailable");
+    assert_eq!(
+        planes.image_handle_store().held(),
+        1,
+        "refusal must not rely on a purge"
+    );
+}
+
+#[tokio::test]
+async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
+    let planes = runner_browser().await;
+    bind_run(&planes).await;
+    bind_image_broker(&planes).await;
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    let handle = capture(&planes, RUN, RUN_SCOPE);
+    for (status, binary) in [("live", true), ("ended", false)] {
+        cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+            .await
+            .unwrap();
+        let run = describe_scope(&mut output, RUN_SCOPE).await;
+        answer_describe(
+            &planes,
+            &writer,
+            &run,
+            FrameType::Response,
+            describe_answer("live", Some(1), true, true),
+        )
+        .await;
+        let head = describe_scope(&mut output, "s-1").await;
+        answer_describe(
+            &planes,
+            &writer,
+            &head,
+            FrameType::Response,
+            describe_answer(status, Some(4), true, true),
+        )
+        .await;
+        let reply = consent_frame(&mut output).await;
+        assert_eq!(reply.header.flags.is_binary(), binary);
+        if !binary {
+            assert_eq!(body(&reply)["outcome"], "image_unavailable");
+        }
+    }
+    assert_eq!(planes.image_handle_store().held(), 1);
+    let known_end = exchange(
+        &planes,
+        &writer,
+        &mut output,
+        resolve_image(RUN_SCOPE, &handle),
+    )
+    .await;
+    assert_eq!(
+        body(&known_end)["outcome"],
+        "image_unavailable",
+        "a known dead head must not be described again"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_scope_answer_refuses_a_held_handle() {
+    let planes = runner_browser().await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        .await
+        .unwrap();
+    let query = describe_scope(&mut output, "s-1").await;
+    answer_describe(
+        &planes,
+        &writer,
+        &query,
+        FrameType::Response,
+        json!({"op":"scope.describe","status":true}),
+    )
+    .await;
+    let reply = consent_frame(&mut output).await;
+    assert!(!reply.header.flags.is_binary());
+    assert_eq!(body(&reply)["outcome"], "image_unavailable");
+}
+
+#[tokio::test]
+async fn unanswered_scope_describe_refuses_a_held_handle() {
+    let mut planes = runner_browser().await;
+    planes.scopes = Arc::new(cerebellum::scope_watch::ScopeRevocation::with_intervals(
+        HANG_GUARD,
+        Duration::from_millis(25),
+    ));
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        .await
+        .unwrap();
+    let _unanswered = describe_scope(&mut output, "s-1").await;
+    let reply = consent_frame(&mut output).await;
+    assert!(!reply.header.flags.is_binary());
+    assert_eq!(body(&reply)["outcome"], "image_unavailable");
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn an_epoch_advance_during_describe_cannot_authorize_the_old_handle() {
+    let planes = runner_browser().await;
+    bind_image_broker(&planes).await;
+    let handle = capture(&planes, HEAD, "s-1");
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        .await
+        .unwrap();
+    let query = describe_scope(&mut output, "s-1").await;
+    // Advance only the register: a late positive answer must be refused even
+    // before the bind handler's asynchronous cleanup has purged this key.
+    assert!(matches!(
+        planes.scopes.note_bind(&scope_stamp(5, true), None),
+        cerebellum::scope_watch::BindEpoch::Advanced { .. }
+    ));
+    answer_describe(
+        &planes,
+        &writer,
+        &query,
+        FrameType::Response,
+        describe_answer("live", Some(4), true, true),
+    )
+    .await;
+    let reply = consent_frame(&mut output).await;
+    assert!(!reply.header.flags.is_binary());
+    assert_eq!(body(&reply)["outcome"], "image_unavailable");
+    assert_eq!(planes.image_handle_store().held(), 1);
+}
+
+#[tokio::test]
+async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
+    let planes = runner_browser().await;
+    bind_run(&planes).await;
+    let handle = capture(&planes, RUN, RUN_SCOPE);
+    bind_image_broker(&planes).await;
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
+    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+        .await
+        .unwrap();
+    for (scope, epoch) in [(RUN_SCOPE, 1), ("s-1", 4)] {
+        let query = describe_scope(&mut output, scope).await;
+        answer_describe(
+            &planes,
+            &writer,
+            &query,
+            FrameType::Response,
+            describe_answer("live", Some(epoch), true, true),
+        )
+        .await;
+    }
+    let before = consent_frame(&mut output).await;
     assert!(
         before.header.flags.is_binary(),
         "the broker should resolve the run's image while the head is live"
@@ -291,7 +537,13 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         planes.routes.accepted_bind_for_test(RUN, 3).is_some(),
         "the test must not rely on ordered closing of the run"
     );
-    let after = exchange(&planes, &writer, &mut output, resolve()).await;
+    let after = exchange(
+        &planes,
+        &writer,
+        &mut output,
+        resolve_image(RUN_SCOPE, &handle),
+    )
+    .await;
     assert!(
         !after.header.flags.is_binary(),
         "the old screenshot was still resolvable"
@@ -410,7 +662,7 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         planes
             .image_handle_store()
-            .resolve(&handle, &[RUN_SCOPE], cerebellum::wall_clock_ms_for_test())
+            .resolve_for_test(&handle, &[RUN_SCOPE], cerebellum::wall_clock_ms_for_test())
             .is_none(),
         "the ended epoch left a historical runner-key image resolvable"
     );
@@ -443,7 +695,7 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     assert!(
         planes
             .image_handle_store()
-            .resolve(&handle, &["s-1"], cerebellum::wall_clock_ms_for_test())
+            .resolve_for_test(&handle, &["s-1"], cerebellum::wall_clock_ms_for_test())
             .is_some(),
         "the flow's epoch change purged the live runner's image"
     );

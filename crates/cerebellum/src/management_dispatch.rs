@@ -1868,9 +1868,8 @@ async fn handle_session_turn_ended(
 /// Only `reserved:broca` on a management surface reaches it, checked by the
 /// route dispatcher before this runs.
 ///
-/// A handle that is unknown, expired, or belongs to a scope outside the
-/// caller's union all get one identical refusal body, and the store does the
-/// same work for each, so the reply never says whether a handle exists.
+/// A handle that is unknown, expired, outside the caller's union or whose
+/// stamped epoch is not confirmed live gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1917,7 +1916,15 @@ async fn handle_image_resolve(
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let resolved = planes
         .image_handles
-        .resolve(handle, &scopes, wall_clock_ms());
+        .resolve_live(
+            handle,
+            &scopes,
+            &planes.scopes,
+            call_context::CALL_DEADLINE
+                .try_with(|deadline| *deadline)
+                .ok(),
+        )
+        .await;
     // Like private_content, refusals use a JSON body in a Response frame.
     // The model-call broker treats a body with `outcome` as a refusal; an
     // Error frame would violate that contract.

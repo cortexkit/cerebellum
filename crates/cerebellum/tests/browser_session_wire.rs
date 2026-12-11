@@ -10934,7 +10934,7 @@ async fn an_own_browser_screenshot_carries_a_resolvable_handle() {
         .unwrap();
     let resolved = planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["screenshot-scope"],
             cerebellum::wall_clock_ms_for_test(),

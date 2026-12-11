@@ -12,13 +12,15 @@
 //! belongs to no scope anyone could name. A capture on an unstamped route
 //! omits the field, and the resolve call then refuses with `image_unavailable`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+use crate::scope_watch::{ScopeKey, ScopeRevocation};
 
 /// How long a handle resolves after its capture. Resolving never extends it.
 pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -110,7 +112,8 @@ struct Entry {
     bytes: Zeroizing<Vec<u8>>,
     mime: &'static str,
     sha256: String,
-    scope_ref: String,
+    scope: ScopeKey,
+    borrowed_head: Option<ScopeKey>,
     conversation_key: String,
     expires_ms: u64,
 }
@@ -118,7 +121,8 @@ struct Entry {
 /// Where a capture was made: the scope that may resolve it, the conversation
 /// whose end drops it, and the wall-clock moment its 15 minutes start.
 pub(crate) struct Capture {
-    pub(crate) scope_ref: String,
+    pub(crate) scope: ScopeKey,
+    pub(crate) borrowed_head: Option<ScopeKey>,
     pub(crate) conversation_key: String,
     pub(crate) now_ms: u64,
 }
@@ -127,45 +131,29 @@ pub(crate) fn mint_reply(
     planes: &crate::Planes,
     facts: &crate::AcceptedBindFacts,
     reply: &mut Value,
-    route_live: impl Fn() -> bool,
 ) {
-    mint_reply_with(planes, facts, reply, route_live, ImageHandles::mint);
-}
-
-fn mint_reply_with(
-    planes: &crate::Planes,
-    facts: &crate::AcceptedBindFacts,
-    reply: &mut Value,
-    route_live: impl Fn() -> bool,
-    mint: impl FnOnce(&ImageHandles, &Value, &Capture) -> Option<String>,
-) {
-    let live = || {
-        route_live()
-            && [facts.scope.as_ref(), facts.head_context().scope.as_ref()]
-                .into_iter()
-                .flatten()
-                .all(|stamp| !planes.scopes.capture_epoch_ended(stamp))
-    };
-    if reply.get("image").is_none() || !live() {
+    if reply.get("image").is_none() {
         return;
     }
-    let Some(scope_ref) = crate::private_content::capture_scope(facts) else {
+    let Some(scope) = facts.scope.as_ref() else {
         return;
     };
+    let borrowed_head = if let Some(head) = facts.codemode_head.as_deref() {
+        let Some(stamp) = head.scope.as_ref() else {
+            return;
+        };
+        Some(ScopeKey::from_stamp(stamp))
+    } else {
+        None
+    };
     let capture = Capture {
-        scope_ref,
+        scope: ScopeKey::from_stamp(scope),
+        borrowed_head,
         conversation_key: facts.identity.conversation_key.clone(),
         now_ms: crate::wall_clock_ms(),
     };
-    if let Some(handle) = mint(&planes.image_handles, reply, &capture) {
-        // A scope end marks the epoch before dropping its handles. If it
-        // raced with this insert, do not publish the handle. Remove this one
-        // entry in case the purge ran before the insert.
-        if live() {
-            reply["image_handle"] = json!(handle);
-        } else {
-            planes.image_handles.lock().remove(&handle);
-        }
+    if let Some(handle) = planes.image_handles.mint(reply, &capture) {
+        reply["image_handle"] = json!(handle);
     }
 }
 
@@ -175,7 +163,7 @@ struct Handles {
     /// Handles in capture order, oldest first.
     order: VecDeque<String>,
     /// Handles held per scope.
-    per_scope: BTreeMap<String, usize>,
+    per_scope: HashMap<ScopeKey, usize>,
     /// Screenshot bytes held by every handle together.
     bytes: usize,
 }
@@ -186,10 +174,10 @@ impl Handles {
         if let Some(index) = self.order.iter().position(|held| held == handle) {
             self.order.remove(index);
         }
-        let held = self.per_scope.get_mut(&entry.scope_ref)?;
+        let held = self.per_scope.get_mut(&entry.scope)?;
         *held = held.saturating_sub(1);
         if *held == 0 {
-            self.per_scope.remove(&entry.scope_ref);
+            self.per_scope.remove(&entry.scope);
         }
         self.bytes = self.bytes.saturating_sub(entry.bytes.len());
         Some(entry)
@@ -225,7 +213,7 @@ impl Handles {
     }
 
     fn insert(&mut self, handle: String, entry: Entry) {
-        let scope = entry.scope_ref.clone();
+        let scope = entry.scope.clone();
         self.bytes += entry.bytes.len();
         *self.per_scope.entry(scope.clone()).or_default() += 1;
         self.order.push_back(handle.clone());
@@ -255,13 +243,13 @@ impl Handles {
         }
     }
 
-    fn oldest_of(&self, scope: &str) -> Option<String> {
+    fn oldest_of(&self, scope: &ScopeKey) -> Option<String> {
         self.order
             .iter()
             .find(|handle| {
                 self.entries
                     .get(*handle)
-                    .is_some_and(|entry| entry.scope_ref == scope)
+                    .is_some_and(|entry| &entry.scope == scope)
             })
             .cloned()
     }
@@ -322,7 +310,8 @@ impl ImageHandles {
             bytes: Zeroizing::new(decoded),
             mime: image.mime,
             sha256,
-            scope_ref: capture.scope_ref.clone(),
+            scope: capture.scope.clone(),
+            borrowed_head: capture.borrowed_head.clone(),
             conversation_key: capture.conversation_key.clone(),
             expires_ms: capture.now_ms.saturating_add(LIFETIME.as_millis() as u64),
         };
@@ -332,11 +321,48 @@ impl ImageHandles {
         Some(handle)
     }
 
-    /// The reply a handle resolves to when `scopes` is the authorized union
-    /// private_content computes, or `None` for a handle that is unknown,
-    /// expired or belongs to another scope. The three are one answer on
-    /// purpose: telling them apart would say whether a handle exists.
-    pub fn resolve(&self, handle: &str, scopes: &[&str], now_ms: u64) -> Option<Resolved> {
+    /// Fetch only if the broker covers the capture's ref and the daemon
+    /// confirms the stamped capture epoch and any borrowed head are live.
+    pub(crate) async fn resolve_live(
+        &self,
+        handle: &str,
+        refs: &[&str],
+        scopes: &ScopeRevocation,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Resolved> {
+        let (source, head) = self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
+            (entry.scope.clone(), entry.borrowed_head.clone())
+        })?;
+        let keys = std::iter::once(&source).chain(head.as_ref());
+        scopes.with_current_capture_epochs(keys.clone(), || ())?;
+        for key in keys.clone() {
+            if !scopes.describe_live_capture(key, deadline).await {
+                return None;
+            }
+        }
+        scopes
+            .with_current_capture_epochs(keys, || {
+                self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
+                    (entry.scope == source && entry.borrowed_head == head).then(|| resolved(entry))
+                })
+                .flatten()
+            })
+            .flatten()
+    }
+
+    /// Inspect retained fixture bytes without claiming live daemon authority.
+    #[doc(hidden)]
+    pub fn resolve_for_test(&self, handle: &str, refs: &[&str], now_ms: u64) -> Option<Resolved> {
+        self.read_matching(handle, refs, now_ms, resolved)
+    }
+
+    fn read_matching<T>(
+        &self,
+        handle: &str,
+        refs: &[&str],
+        now_ms: u64,
+        read: impl FnOnce(&Entry) -> T,
+    ) -> Option<T> {
         if !is_handle(handle) {
             return None;
         }
@@ -344,21 +370,18 @@ impl ImageHandles {
         state.expire(now_ms);
         let entry = state.entries.get(handle)?;
         let mut authorized = false;
-        for scope in scopes {
+        for scope_ref in refs {
             // No early exit, so the work does not depend on which scope
             // matched. The compared strings are the caller's and the entry's
             // own, never the person's page.
-            if *scope == entry.scope_ref {
+            if *scope_ref == entry.scope.scope_ref {
                 authorized = true;
             }
         }
         if !authorized {
             return None;
         }
-        Some(Resolved {
-            body: binary_body(entry.mime, &entry.sha256, &entry.bytes),
-            binary: true,
-        })
+        Some(read(entry))
     }
 
     /// Drops every handle captured under `conversation`. Called when the
@@ -388,6 +411,13 @@ impl ImageHandles {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn resolved(entry: &Entry) -> Resolved {
+    Resolved {
+        body: binary_body(entry.mime, &entry.sha256, &entry.bytes),
+        binary: true,
     }
 }
 

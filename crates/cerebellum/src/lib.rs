@@ -1462,11 +1462,10 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let answer = planes.scopes.describe(&writer, &key).await;
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
-        let mut capture_keys = if ended {
-            planes.scopes.end_capture_epoch(&key)
-        } else {
-            planes.scopes.epoch_conversations(&key)
-        };
+        if ended {
+            planes.scopes.record_capture_end(&key);
+        }
+        let mut capture_keys = planes.scopes.epoch_conversations(&key);
         capture_keys.extend(planes.scopes.conversations(&key));
         if ended {
             capture_keys.extend(planes.routes.conversations_under_scope(&key));
@@ -1519,6 +1518,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             conversations.extend(planes.routes.conversations_under_scope(&key));
             let _ = planes.consent.forget_session(&session);
             revoke_scope(&planes, &conversations).await;
+            planes.scopes.forget_ended(&key);
             return;
         }
         let browser_open = planes
@@ -4214,7 +4214,7 @@ pub fn mint_image_handle_for_test(
         &fixture_facts
     };
     let mut reply = reply;
-    image_handles::mint_reply(planes, facts, &mut reply, || true);
+    image_handles::mint_reply(planes, facts, &mut reply);
     reply
 }
 
