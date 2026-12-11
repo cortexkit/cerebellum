@@ -40,6 +40,8 @@ fn snapshot_and_ref_reuse_is_scoped_to_route_tab_and_connection() {
         observer_continuity: 0,
         document: CommittedDocument::new("https://example.com/", 1, "loader"),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     };
     target.synchronize(7);
@@ -94,6 +96,9 @@ struct DoubleTab {
 
 #[derive(Default)]
 struct DoubleState {
+    settled: bool,
+    click_landing: Option<String>,
+    screenshot_viewport: Option<(u32, u32)>,
     tabs: BTreeMap<String, DoubleTab>,
     commands: Vec<Value>,
     inputs: Vec<String>,
@@ -983,6 +988,7 @@ fn execute(
                 }
                 tree
             }
+            settle::METHOD => json!({"settled":state.settled}),
             "Page.navigate" => {
                 tab.url = state
                     .redirect
@@ -1126,7 +1132,11 @@ fn execute(
                 json!({"backendNodeId":state.hit_backend.unwrap_or(3),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
-                if state.clipped_click {
+                if let Some((width, height)) = state.screenshot_viewport {
+                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":width,"clientHeight":height,"scale":1},
+                        "cssLayoutViewport":{"clientWidth":width,"clientHeight":height},
+                        "layoutViewport":{"clientWidth":width * 2,"clientHeight":height * 2}})
+                } else if state.clipped_click {
                     json!({"layoutViewport":{"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800,"scale":1},"cssLayoutViewport":{"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400,"scale":1}})
                 } else {
                     json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":if command["frame_id"] == "foreign" {state.child_viewport_width.unwrap_or(100)} else if state.viewport_changed {200} else {100},"clientHeight":100,"scale":1},
@@ -1195,6 +1205,12 @@ fn execute(
             }
             "Input.dispatchMouseEvent" | "DOM.focus" => {
                 state.inputs.push(method.into());
+                if command["params"]["type"] == "mouseReleased" {
+                    if let Some(url) = state.click_landing.take() {
+                        tab.url = url;
+                        tab.loader += 1;
+                    }
+                }
                 json!({})
             }
             "Accessibility.enable"
@@ -1371,6 +1387,9 @@ fn reference(reply: &Value, name: &str) -> String {
         .unwrap()
         .into()
 }
+
+mod action_replies;
+mod image_frames;
 
 fn type_field_fixture(input_type: &str, autocomplete: &str) -> Fixture {
     let fixture = Fixture::new();
@@ -1727,9 +1746,9 @@ async fn input_plans_enable_the_dom_agent_before_each_flattened_document_read() 
             assert!(methods[..read].contains(&"DOM.enable"), "{methods:?}");
         }
     }
-    // Five flattened-DOM reads: both frame captures, click classification, and
-    // target-state plus hit-test verification immediately before the mouse pair.
-    assert_eq!(reads, 5);
+    // Both frame captures before and after the click, plus classification and
+    // target-state and hit-test verification immediately before the mouse pair.
+    assert_eq!(reads, 7);
 }
 
 #[tokio::test]
@@ -1828,10 +1847,10 @@ async fn open_navigate_snapshot_never_launches_an_owned_browser() {
     let (navigated, cards) = fixture.call(1, json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.com/","intent":"read","wait":"settle","severity":{"tier":1,"credential":false,"financial":false}}), "allow_30m").await;
     assert_eq!(navigated["outcome"], "ok", "{navigated}");
     assert_eq!(navigated["settled"], false);
-    assert!(navigated["remedy"]
+    assert!(navigated["settlement_reason"]
         .as_str()
         .unwrap()
-        .contains("Read the page before acting"));
+        .contains("still be changing"));
     assert_eq!(cards.len(), 1);
     let (snapshot, cards) = fixture.snapshot(1, tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
@@ -3304,6 +3323,8 @@ fn late_snapshot_results_cannot_restore_goodbye_handles_or_cross_connection_refs
         observer_continuity: 0,
         document: CommittedDocument::new("https://example.com/", 1, "l"),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     };
     // The late result belongs to work still in flight when its route ends,
@@ -4561,6 +4582,7 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         ("DOM.focus", true),
         ("Emulation.setFocusEmulationEnabled", true),
         ("Extension.wait", true),
+        ("Extension.settle", false),
         ("Page.navigate", true),
     ];
     for (method, expected) in methods {
@@ -5121,7 +5143,7 @@ async fn open_tab_with_a_url_checks_the_landing_site_and_names_the_opened_tab() 
 }
 
 #[tokio::test]
-async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
+async fn user_browser_settle_waits_before_taking_a_snapshot_or_screenshot() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (read, _) = fixture
@@ -5132,6 +5154,7 @@ async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
         )
         .await;
     assert_eq!(read["outcome"], "ok", "{read}");
+    fixture.state.lock().unwrap().settled = true;
     let before = fixture.state.lock().unwrap().commands.len();
     for action in ["snapshot", "screenshot"] {
         let (reply, cards) = fixture
@@ -5141,18 +5164,20 @@ async fn snapshot_accepts_wait_none_and_refuses_wait_settle_by_name() {
                 "allow_30m",
             )
             .await;
-        assert_eq!(reply["reason"], "unsupported_on_user_browser", "{reply}");
-        assert_eq!(
-            reply["detail"],
-            json!({"field":"wait","reason_code":"unsupported_value"})
-        );
-        assert!(reply["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("wait: settle doesn't apply"));
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(reply["settled"], true, "{reply}");
         assert!(cards.is_empty());
     }
-    assert_eq!(fixture.state.lock().unwrap().commands.len(), before);
+    let state = fixture.state.lock().unwrap();
+    let observes = state.commands[before..]
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|command| command["method"] == settle::METHOD)
+        .collect::<Vec<_>>();
+    assert_eq!(observes.len(), 2);
+    assert!(observes
+        .iter()
+        .all(|command| command["params"]["quiet_ms"] == crate::browser::QUIET_MS));
 }
 
 /// The settlement note in a person's-browser read's text projection.

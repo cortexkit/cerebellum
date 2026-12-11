@@ -250,6 +250,7 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
+- `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -266,6 +267,11 @@ command to the page. Cancellation, detach, or a connection change wakes it
 immediately; the runner checks liveness and claimed-tab eligibility before
 continuing. It remains absent from `terminal-read-only-methods.json`: time spent
 attached can allow the page to change, so terminal accounting remains mutating.
+
+`Extension.settle` takes `params:{ms,quiet_ms}` in milliseconds and returns a
+`settled` boolean. It sends `Network.enable` only on the claimed tab's debugger
+and observes its load status and requests until quiet or the deadline. It does
+not send input or establish a new interaction baseline.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.

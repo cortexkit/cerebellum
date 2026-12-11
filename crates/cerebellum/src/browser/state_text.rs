@@ -159,6 +159,8 @@ pub struct Zoom<'a> {
     pub target: Option<&'a str>,
 }
 
+pub(crate) mod action_report;
+
 pub struct RenderInput<'a> {
     /// The accessibility tree in document order, each record carrying its
     /// depth.
@@ -757,9 +759,9 @@ impl<'a> Tree<'a> {
 
     fn is_modal(&self, node: usize) -> bool {
         matches!(self.role(node), "dialog" | "alertdialog")
-            && self.facts(node).is_some_and(|facts| {
-                facts.states.iter().any(|state| state == "modal")
-            })
+            && self
+                .facts(node)
+                .is_some_and(|facts| facts.states.iter().any(|state| state == "modal"))
     }
 
     fn promote_modals(&mut self) {

@@ -9,4 +9,4 @@
 // an isolated world; revision 9 observes downloads triggered by clicks.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 9;
+export const EXTENSION_REVISION = 11;

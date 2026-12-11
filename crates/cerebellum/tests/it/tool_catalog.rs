@@ -346,11 +346,15 @@ async fn catalog_matches_hello_and_digest_is_stable() {
     let full: CatalogAnswer = serde_json::from_slice(&first.body).unwrap();
     #[cfg(target_os = "linux")]
     {
-        // Remove only the new entry from the historical browser-only catalog.
+        // Undo definition additions the historical browser-only catalog predates.
         let mut legacy = body(&first);
         let tools = legacy["tools"].as_array_mut().unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools.pop().unwrap()["name"], "ability_use");
+        let browser = tools.first_mut().unwrap();
+        assert_eq!(browser["name"], "browser_use");
+        browser_definition_history::restore_browser_definition_before_readback(browser);
+        browser["schema_digest"] = json!(schema_digest(&browser["input_schema"]).unwrap());
         legacy["generation"] = json!("");
         legacy["catalog_digest"] = json!("");
         let historical =
@@ -430,6 +434,10 @@ async fn catalog_matches_hello_and_digest_is_stable() {
     );
     assert_ne!(body(&composed)["catalog_digest"], full.catalog_digest);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "../support/browser_definition_history.rs"]
+mod browser_definition_history;
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))]

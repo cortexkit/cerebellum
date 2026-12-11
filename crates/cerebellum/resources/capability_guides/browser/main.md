@@ -1,19 +1,18 @@
 # Browser use: how to work well
 
-## The loop: read, act, check, read again
+## The loop: read, act, check
 
 1. `launch` opens your own browser (`browser: "own"`, the default). If one is already open you get `browser_session_exists`; use it.
 2. `navigate` to a URL. Give a short `intent` and a `severity` such as `{tier: 1, credential: false, financial: false}`. `wait: "settle"` waits for the page load plus half a second of network quiet; `wait: "none"` returns at once. Add `read_page: true` to get the landing page's outline in the same reply; that read is checked against the site you land on, not the URL you asked for.
 3. `snapshot` reads the page as text in `state_text`. Each element line starts with a ref such as `e12`. The reply also carries a `snapshot_id`.
-4. Act only on refs from your latest snapshot, and pass its `snapshot_id`: `click`, `type`, `press_key`, `scroll`.
-5. Read the reply. `click` reports what happened to the page in `navigation` (`none_observed`, `same_document`, `not_committed`, or `main_frame` with `url_final`). It does not list changed elements.
-6. Read again after a navigation, after any action that changed the page, and after the person touched the page. Never assume an action worked.
+4. Act on refs from your snapshot or action report; pass its `snapshot_id`.
+5. A click, typing or key press returns `state_text`: `+` new, `~` changed, `-` gone, or a new outline after navigation, within 4 KB. Check it before acting again. Snapshot if you need more, if the page may still be changing, or if the person used the page. Never assume input worked.
 
 Refs last while their element exists on the same page. They go stale when the page navigates, reloads or replaces the element, and when an old snapshot is evicted. A stale call refuses with `outcome: "stale_snapshot"`, a `detail.reason_code` such as `document_epoch_changed`, `snapshot_evicted` or `page_changed_since_snapshot`, and the remedy "take a snapshot again and use only its new snapshot_id and refs". A ref missing from the named snapshot refuses with `ref_not_found`. Don't retry with the old ref; snapshot, then act.
 
 ### Reading big pages
 
-- The default snapshot is an outline: landmarks and main content first, long regions summarized. `zoom` with a printed ref prints that element's whole subtree.
+- The outline starts with any open modal dialog, expanded. Otherwise it starts with main content. `zoom` with a printed ref expands its subtree.
 - `text_filter` (a literal, case-insensitive substring) and `role_filter` (a list such as `["button", "link"]`) print only matching elements under their labelled ancestors. Use them to find one control or one fact.
 - `wait_for_ms` (up to 10000) works only on a filtered snapshot: it re-reads until the filter matches. Use it for content that loads late.
 - `mode: "dom_full"` shows the body markup; `mode: "ax"` the raw accessibility tree. Use them only when the outline hides what you need.
@@ -25,7 +24,7 @@ Refs last while their element exists on the same page. They go stale when the pa
 - `scroll` takes a `ref` to bring into view, or a `direction` and `amount` in CSS pixels (default 600), not both.
 - `type` writes `text` into a ref; `clear_first: true` replaces what's there. It never submits.
 - `press_key` presses one key on a ref: `enter`, `escape`, `tab`, `shift_tab`, the arrows, `home`, `end`, `page_up`, `page_down`, `backspace`, `delete`. `enter` in a form field is judged like clicking that form's submit button.
-- `screenshot` returns a PNG with its own `snapshot_id` and `image_width_px` / `image_height_px`. `click_point` clicks a pixel in it: pass `point: {x, y}`, that `snapshot_id`, and both dimensions exactly as returned. A resized copy refuses with `coordinates_image_size_mismatch`. Prefer refs; use pixels only when the outline can't reach the target.
+- `screenshot` returns a PNG up to 1568 px and 1.15 MP. For detail, pass its `snapshot_id` and `region: {x, y, width, height}` in its pixels. For `click_point`, pass `point: {x, y}`, `snapshot_id`, `image_width_px` and `image_height_px` from the exact image you see, including a region image. Prefer refs.
 - Clicking an `option` of a native dropdown selects it; the reply carries the new `value` and `selectedIndex`.
 - Your browser never saves downloads: a click or navigation that starts one replies `unsupported_download`.
 - Page dialogs (`alert`, `confirm`) are dismissed; a click reply then says `javascript_dialog_dismissed`. Snapshot and go on.
@@ -35,7 +34,7 @@ Refs last while their element exists on the same page. They go stale when the pa
 
 - `browser: "own"` is your own persistent Chrome profile, with your own sign-ins. `launch` opens it; `close` with the `browser_session_id` from `launch` closes it.
 - `browser: "user"` is the person's signed-in Chrome, through the CortexKit extension. You see only tabs in its Agent group: ones the person hands you and ones you open. `open_tab` opens a background tab (with a `url`, the site is checked first). `status` lists handed tabs; `claim_tab` with a `tab` handle takes one. Every page action there needs `tab`. `close` takes no arguments; it releases your tabs and never closes them. `launch`, `present`, `resume`, `import_login`, `capture_login` and `fill_login` refuse here.
-- In the person's Chrome, `wait: "settle"` refuses, so a `navigate` may return before the page settles: snapshot to check. Approvals there are separate from your own browser's.
+- Both browsers support `wait: "settle"` on navigate, snapshot and screenshot. A timeout does not mean input failed; the page may still be changing. Approvals in the person's Chrome are separate from your own browser's.
 - Prefer asking the person to hand you a tab over opening their private sites in your own browser.
 
 ## Approval levels
@@ -79,7 +78,7 @@ A grant for one origin never covers another. A page you land on after a redirect
 
 ### What the person sees
 
-The card is titled "Allow browser access", asks "Let the agent use shop.example.com in its own browser?", and lists what the grant can and can't do, including which form kinds it can't submit. The choices: "Allow on <site> for 30 minutes", "Always allow on <site>" (which may cover the domain and its subdomains), and "Don't allow". All-sites choices appear only for public sites with no hazard and no lasting change. In the person's Chrome the card is "Allow access in your Chrome", with only the per-site choices: 30 minutes, always, or don't allow. Never all sites.
+The card is titled "Allow browser access", asks "Let the agent use shop.example.com in its own browser?", and lists what the grant can and can't do, including which form kinds it can't submit. The choices: "Allow on <site> for 30 minutes", "Always allow on <site>" (which may cover the domain and its subdomains), and "Don't allow". All-sites choices appear only for public sites with no hazard and no lasting change. In the person's Chrome, "Allow access in your Chrome" offers only per-site choices: once when offered, 30 minutes, always, or don't allow. Never all sites.
 
 ### Refusals name their remedy
 
@@ -128,7 +127,7 @@ The filtered read finds the price lines; the zoom opens the table that holds the
 {"action": "click", "ref": "e9", "snapshot_id": "s-3", "intent": "send the message", "severity": {"tier": 2, "credential": false, "financial": false}}
 ```
 
-The click asks the person for a tier-4 grant on `https://shop.example.com` and waits. If they allow it within about 2 minutes, the click runs and its reply reports the page that followed; snapshot to confirm the message was sent. If the reply is `consent_pending`, wait to be woken, then snapshot again (the page may have changed) and click Send with the new ref and `snapshot_id`.
+The click asks for a tier-4 grant on `https://shop.example.com`. If allowed in time, check the action report to see whether the message was sent. On `consent_pending`, wait to be woken, then snapshot again and use the fresh ref and `snapshot_id`.
 
 If the click couldn't ask during the call, it refuses instead: `authorization_denied`, `detail.reason: "no_grant"`, `detail.grant_request: {"origins": ["https://shop.example.com"], "severity_tier": 4, "hazards": []}`. Copy that into `open_grant`:
 

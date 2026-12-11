@@ -6,6 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
+import { settlePage } from "./settle.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -559,6 +560,8 @@ export class Agent {
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
+        } else if (command.method === "Extension.settle") {
+          result = await settlePage(this.chrome, target, command.params, () => this.guard(state));
         } else if (command.method === "Page.getFrameTree" && !scope) {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree };

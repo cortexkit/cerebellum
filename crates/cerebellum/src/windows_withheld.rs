@@ -257,7 +257,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "1f33b4c3d9a05107374be1cadc3454099d72b9140d5de831cd77eb66759dce01",
+            "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf",
             "the release-bound Windows browser_use definition must match the frozen definition"
         );
     }

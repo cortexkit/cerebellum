@@ -361,6 +361,7 @@ struct Image {
     width: u64,
     height: u64,
     viewport: Value,
+    frame: crate::coordinate::TransformInputs,
 }
 
 #[derive(Clone)]
@@ -372,8 +373,13 @@ struct Snapshot {
     observer_continuity: u64,
     document: CommittedDocument,
     refs: BTreeMap<String, ShownRef>,
+    outline: Option<Arc<state_text::action_report::Outline>>,
+    /// Identities used to keep report lines stable, not admitted as input refs.
+    outline_refs: Arc<StableOutlineRefs>,
     image: Option<Image>,
 }
+
+type StableOutlineRefs = HashMap<(String, u64), (String, FrameDocument)>;
 
 #[derive(Default)]
 struct State {
@@ -640,7 +646,7 @@ impl UserBrowser {
         }
     }
 
-    fn prior_refs(&self, snapshot: &Snapshot) -> HashMap<(String, u64), (String, FrameDocument)> {
+    fn prior_refs(&self, snapshot: &Snapshot) -> StableOutlineRefs {
         let state = self.state();
         let mut refs = HashMap::new();
         for previous in state
@@ -662,6 +668,9 @@ impl UserBrowser {
                     shown.identity.backend_node_id,
                 ))
                 .or_insert_with(|| (name.clone(), shown.frame.clone()));
+            }
+            for (key, value) in previous.outline_refs.iter() {
+                refs.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
         refs
@@ -1294,6 +1303,12 @@ async fn invoke(
         if command["commands"].as_array().is_some_and(|commands| {
             commands
                 .iter()
+                .any(|command| command["method"] == settle::METHOD)
+        }) {
+            (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
+        } else if command["commands"].as_array().is_some_and(|commands| {
+            commands
+                .iter()
                 .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
         }) {
             (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
@@ -1824,6 +1839,9 @@ fn note_settlement_once(target: &UserBrowser, reply: &Value) {
     if reply["settled"] != false {
         return;
     }
+    if reply["settlement_reason"] == state_text::action_report::SETTLEMENT_UNCONFIRMED {
+        return;
+    }
     let Some(tab) = reply["tab"].as_str() else {
         return;
     };
@@ -1873,20 +1891,6 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     // a page without bypassing site consent.
     if action == "open_tab" {
         fields.insert("url".into(), json!({"type":"string","minLength":1}));
-    }
-    // The shared `wait` field asks for page settlement before reading, but the
-    // person's browser reports command results only, never the network quiet
-    // that settlement is judged by. `none` is exactly what a read here does,
-    // so it is accepted; `settle` is refused by name rather than treated as an
-    // unknown field or silently ignored.
-    if matches!(action, "snapshot" | "screenshot") {
-        if object.get("wait").is_some_and(|wait| wait == "settle") {
-            let mut reply = refusal("unsupported_on_user_browser");
-            reply["detail"] = json!({"field":"wait","reason_code":"unsupported_value"});
-            reply["remedy"] = json!(format!("wait: settle doesn't apply to {action} on the user browser: page settlement isn't observed there, so a read returns the page as it is now. Omit wait or pass none, and read again if the page is still loading."));
-            return Err(reply);
-        }
-        fields.insert("wait".into(), json!({"type":"string","enum":["none"]}));
     }
     if action == "open_grant" {
         fields.insert(
@@ -2808,8 +2812,17 @@ async fn serve_inner(
             return Err(read_again(false));
         }
         bind_observer_continuity(observed.observer_continuity);
+        let settlement = if args["wait"] == "settle" {
+            Some(settle::observe(&context, tab, &observed).await?)
+        } else {
+            None
+        };
         if action == "screenshot" {
-            return screenshot(&context, tab, args, &observed, &once).await;
+            let mut reply = screenshot::capture(&context, tab, args, &observed, &once).await?;
+            if let Some(settled) = settlement {
+                state_text::action_report::mark_settlement(&mut reply, settled);
+            }
+            return Ok(reply);
         }
         let known_zoom = args["zoom"].as_str().is_some_and(|reference| {
             target
@@ -2823,7 +2836,11 @@ async fn serve_inner(
         } else {
             None
         };
-        return capture(&context, tab, args, &observed, &once, zoom.as_ref()).await;
+        let mut reply = capture(&context, tab, args, &observed, &once, zoom.as_ref()).await?;
+        if let Some(settled) = settlement {
+            state_text::action_report::mark_settlement(&mut reply, settled);
+        }
+        return Ok(reply);
     }
     if action == "scroll" {
         return scroll(&context, tab, args, &current).await;
@@ -2920,6 +2937,17 @@ async fn navigate(
     reply["settlement_reason"] = json!("settlement isn't observed on the person's browser");
     reply["remedy"] =
         json!("Read the page before acting; only its committed document was confirmed.");
+    if args["wait"] == "settle" && landed.observer_available {
+        bind_observer_continuity(landed.observer_continuity);
+        let settled = settle::observe(context, tab, &landed)
+            .await
+            .unwrap_or(false);
+        reply
+            .as_object_mut()
+            .expect("reply object")
+            .remove("remedy");
+        state_text::action_report::mark_settlement(&mut reply, settled);
+    }
     if navigation.popup {
         reply["popup_activated_briefly"] = json!(true);
     }
@@ -2985,6 +3013,8 @@ fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
         observer_continuity: document.observer_continuity,
         document: document.committed.clone(),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     }
 }
@@ -3731,7 +3761,7 @@ async fn capture_attempt(
             .into_iter()
             .collect();
     }
-    let rendered = state_text::render_with_capture_status(
+    let (rendered, outline) = state_text::action_report::render(
         &RenderInput {
             records: &records,
             facts: &facts,
@@ -3744,8 +3774,28 @@ async fn capture_attempt(
             filters: &filters,
             max_bytes,
         },
+        &document.committed.loader_id,
         ax_truncated || refs_truncated,
+        omitted_frames > 0 || zoom_ref.is_some(),
     );
+    if zoom_ref.is_none() {
+        snapshot.outline_refs = Arc::new(
+            outline
+                .refs()
+                .filter_map(|reference| {
+                    let shown = snapshot.refs.get(reference)?;
+                    Some((
+                        (
+                            shown.identity.frame_id.clone(),
+                            shown.identity.backend_node_id,
+                        ),
+                        (reference.to_owned(), shown.frame.clone()),
+                    ))
+                })
+                .collect(),
+        );
+        snapshot.outline = Some(outline);
+    }
     let filter_matched = rendered.filter_matched;
     let (text, text_truncated) = if args["mode"] == "dom_full" {
         let mut seen = BTreeSet::new();
@@ -3834,90 +3884,6 @@ async fn capture_attempt(
     }
     if popup {
         reply["popup_activated_briefly"] = json!(true);
-    }
-    Ok(reply)
-}
-
-async fn screenshot(
-    context: &Context<'_>,
-    tab: &str,
-    args: &Value,
-    document: &Document,
-    once: &InvocationGrant,
-) -> Result<Value, Value> {
-    if !context.granted(
-        &origin(&document.committed.url)?,
-        Severity::new(1, false, false),
-        &BTreeSet::new(),
-        Some(once),
-    ) {
-        return Err(refusal("landing_site_not_authorized"));
-    }
-    let metrics = context
-        .cdp(
-            tab,
-            Some(document.interaction),
-            vec![command("Page.getLayoutMetrics", json!({}))],
-        )
-        .await?;
-    let viewport = &metrics.results[0]["cssVisualViewport"];
-    let transform = viewport_transform(viewport)?;
-    let max_bytes = args["max_bytes"].as_u64().unwrap_or(262144) as usize;
-    let mut image = String::new();
-    let mut captured_scale = 1.0;
-    for scale in crate::browser::navigation::SCREENSHOT_SCALE_STEPS {
-        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
-        if scale < 1.0 {
-            params["clip"] = json!({
-                "x":viewport["pageX"].as_f64().ok_or_else(|| protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageX"))?,
-                "y":viewport["pageY"].as_f64().ok_or_else(|| protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageY"))?,
-                "width":transform.width_input_css,"height":transform.height_input_css,"scale":scale
-            });
-        }
-        let capture = context
-            .cdp(
-                tab,
-                Some(document.interaction),
-                vec![
-                    command("Page.getLayoutMetrics", json!({})),
-                    command("Page.captureScreenshot", params),
-                    command("Page.getLayoutMetrics", json!({})),
-                ],
-            )
-            .await?;
-        for read in [&capture.results[0], &capture.results[2]] {
-            check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
-        }
-        image = capture.results[1]["data"]
-            .as_str()
-            .ok_or_else(|| protocol_field_error("Page.captureScreenshot", "data"))?
-            .into();
-        captured_scale = scale;
-        if image.len() <= max_bytes {
-            break;
-        }
-    }
-    if image.len() > max_bytes {
-        let mut reply = refusal("image_too_large");
-        reply["remedy"] = json!("The screenshot still exceeds max_bytes at the smallest scale (1/16 of the initial linear size); increase max_bytes or request a text snapshot.");
-        return Err(reply);
-    }
-    let decoded = crate::coordinate::validate_png_base64_dimensions(&image)
-        .map_err(|_| refusal("screenshot_not_ready"))?;
-    let width = u64::from(decoded.width_px());
-    let height = u64::from(decoded.height_px());
-    confirm(context, tab, document).await?;
-    let id = opaque("ui");
-    let mut snapshot = baseline(context, tab, document);
-    snapshot.image = Some(Image {
-        width,
-        height,
-        viewport: viewport.clone(),
-    });
-    context.target().retain(id.clone(), snapshot);
-    let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"image":{"mime":"image/png","data_b64":image,"width_px":width,"height_px":height},"image_width_px":width,"image_height_px":height,"input_dispatched":false});
-    if captured_scale < 1.0 {
-        reply["remedy"] = json!(format!("Image scaled to {:.2}% of the initial linear size ({width}×{height} pixels) to fit max_bytes.", captured_scale * 100.0));
     }
     Ok(reply)
 }
@@ -4460,6 +4426,8 @@ mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
 mod input;
+mod screenshot;
+mod settle;
 mod typing;
 
 #[cfg(test)]

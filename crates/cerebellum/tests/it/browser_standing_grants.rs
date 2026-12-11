@@ -18,7 +18,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -95,6 +95,8 @@ struct Browser {
     /// Every navigation and click that reached the browser.
     effects: Arc<Mutex<Vec<String>>>,
     login_step: Arc<AtomicUsize>,
+    checkbox_page: Arc<AtomicBool>,
+    checked: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<FrameDocument>>>,
     readable_frames: Arc<Mutex<Vec<FrameDocument>>>,
 }
@@ -231,23 +233,36 @@ impl OwnedBrowserProcess for Process {
         };
         for (index, (name, target)) in targets.into_iter().enumerate() {
             let reference = format!("e{}", index + 1);
+            let role = if index == 0 && self.0.checkbox_page.load(Ordering::Relaxed) {
+                if self.0.checked.load(Ordering::Relaxed) {
+                    observation
+                        .facts
+                        .entry(reference.clone())
+                        .or_default()
+                        .states
+                        .push("checked".into());
+                }
+                "checkbox"
+            } else {
+                "button"
+            };
             let classification =
                 classify_click(&NonTypeClassificationInput::new(epoch, target, &origin)).unwrap();
             observation.records.push(AxRecord {
                 depth: 0,
-                role: "button".into(),
+                role: role.into(),
                 name: name.into(),
                 value: None,
                 reference: Some(reference.clone()),
             });
             observation.refs.push(RefRecord {
                 frame_document: None,
-                captured: SnapshotRef::new(&reference, "button", name, 0).unwrap(),
+                captured: SnapshotRef::new(&reference, role, name, 0).unwrap(),
                 frame_path: vec!["frame-main".into()],
                 backend_identity: Some(
                     BackendNodeIdentity::new("target", "frame-main", 42 + index as u64).unwrap(),
                 ),
-                raw_role: Some("button".into()),
+                raw_role: Some(role.into()),
                 raw_name: Some(name.into()),
                 classification: Ok(Box::new(classification)),
             });
@@ -320,6 +335,9 @@ impl OwnedBrowserProcess for Process {
         input: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         self.0.effects.lock().unwrap().push("click".into());
+        if self.0.checkbox_page.load(Ordering::Relaxed) {
+            self.0.checked.fetch_xor(true, Ordering::Relaxed);
+        }
         let position = BrowserClickPosition {
             x_css: 1.0,
             y_css: 1.0,
@@ -2028,7 +2046,21 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|row| row.get("grant_decision").is_some())
         .collect();
-    assert_eq!(rows.len(), 5, "{export}");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["capability"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "browser.navigate",
+            "browser.snapshot",
+            "browser.screenshot",
+            "browser.click",
+            "browser.snapshot",
+            "browser.click",
+            "browser.snapshot",
+        ],
+        "{export}"
+    );
     for row in rows {
         assert_eq!(
             row["grant_decision"],
@@ -2037,6 +2069,35 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
         );
         assert_eq!(row["format_version"], "ck-browser-journal/v8");
     }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn own_browser_click_returns_a_checked_ref_for_the_next_action() {
+    let mut fixture = Fixture::new();
+    fixture.browser.checkbox_page.store(true, Ordering::Relaxed);
+    let route = fixture
+        .route(Session::primary("c-action-ref", AGENT).asking())
+        .await;
+    let page = public_snapshot(&fixture, &route, PUBLIC).await;
+    let reference = named_ref(&page, "Button");
+    let mut click = json!({"ref":reference,"snapshot_id":page["snapshot_id"],"intent":"toggle checkbox","severity":{"tier":2,"credential":false,"financial":false}});
+    let checked = fixture.call(&route, "browser.click", click.clone()).await;
+    assert_eq!(checked["outcome"], "ok", "{checked}");
+    assert_eq!(checked["state_report"], "diff", "{checked}");
+    let line = format!("~ {reference} checkbox (checked) Button");
+    assert!(
+        checked["state_text"].as_str().unwrap().contains(&line),
+        "{checked}"
+    );
+    click["snapshot_id"] = checked["snapshot_id"].clone();
+    let unchecked = fixture.call(&route, "browser.click", click).await;
+    assert_eq!(unchecked["outcome"], "ok", "{unchecked}");
+    let line = format!("~ {reference} checkbox Button");
+    assert!(
+        unchecked["state_text"].as_str().unwrap().contains(&line),
+        "{unchecked}"
+    );
 }
 
 #[tokio::test]

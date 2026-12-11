@@ -4165,12 +4165,22 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         .unwrap()
         .unwrap(),
     );
-    let configured = historical(compose_manifest(
+    let mut configured = historical(compose_manifest(
         "manifest-fixture",
         &context,
         &browser,
         Some(provenance),
     ));
+    for role in configured["provides"].as_array_mut().unwrap() {
+        if let Some(tools) = role["tools"].as_array_mut() {
+            for tool in tools
+                .iter_mut()
+                .filter(|tool| tool["name"] == "browser_use")
+            {
+                restore_browser_definition_before_readback(tool);
+            }
+        }
+    }
     let prior_configured = without_press_key(configured.clone());
     #[cfg(target_os = "linux")]
     let configured_pins = [
@@ -4385,6 +4395,12 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     assert_eq!(digest(&value), expected);
     assert_eq!(digest(&unbound), expected_unbound);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "../../tests/support/browser_definition_history.rs"]
+mod browser_definition_history;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use browser_definition_history::restore_browser_definition_before_readback;
 
 /// A daemon linking subc-protocol 0.32.11 must keep accepting this module's
 /// HELLO. The 0.32.12 and 0.33 wire crates added two manifest maps

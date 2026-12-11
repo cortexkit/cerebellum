@@ -6,6 +6,7 @@
 //! and final verification cannot interleave across invocations.
 
 pub(crate) mod ability_reach;
+mod action_readback;
 mod click;
 pub mod document_network;
 pub(crate) mod dom_layout;
@@ -18,6 +19,8 @@ pub(crate) mod keys;
 pub(crate) mod navigate_request;
 pub mod navigation;
 mod refs;
+mod screenshot;
+pub(crate) mod screenshot_frame;
 mod scroll;
 mod snapshot_capture;
 pub mod state_text;
@@ -1415,6 +1418,8 @@ struct ContextState {
     identity: RouteIdentity,
     epoch: DocumentEpoch,
     snapshots: BrowserSnapshotStore,
+    image_viewports: BTreeMap<String, screenshot_frame::ImageViewport>,
+    action_outline: Option<Arc<state_text::action_report::Outline>>,
     tracker: Tracker,
     ended: bool,
     next_snapshot_seed: u64,
@@ -1470,6 +1475,8 @@ impl ContextState {
             identity,
             epoch: DocumentEpoch::new(),
             snapshots: BrowserSnapshotStore::new(8).expect("positive retention"),
+            image_viewports: BTreeMap::new(),
+            action_outline: None,
             tracker: Tracker::default(),
             ended: false,
             next_snapshot_seed: 0,
@@ -2334,7 +2341,15 @@ impl BrowserPlane {
             }
         }
         let start = self.state.lock().await.operation_sequence;
-        let result = self.dispatch_inner(identity, capability, args).await;
+        let mut result = self.dispatch_inner(identity, capability, args).await;
+        if let Ok(reply) = &mut result {
+            if matches!(
+                capability,
+                BrowserCapability::Click | BrowserCapability::ClickPoint | BrowserCapability::Type
+            ) {
+                Box::pin(self.action_readback(identity, reply)).await;
+            }
+        }
         if let Err(error) = &result {
             self.terminal_on_error(identity, capability, start, error)
                 .await;
@@ -2984,6 +2999,7 @@ impl BrowserPlane {
                     "text_filter",
                     "role_filter",
                     "wait_for_ms",
+                    "wait",
                 ],
             )
             .await?;
@@ -3038,8 +3054,27 @@ impl BrowserPlane {
         };
         let filters = state_text::Filters::parse(object, kind)?;
         let max_bytes = filtered_wait::text_budget(args, max_bytes);
-        Box::pin(self.capture_snapshot(identity, kind, max_bytes, true, zoom.as_deref(), &filters))
-            .await
+        let settled = if action_readback::requested_settle(object)? {
+            Some(
+                self.settle_read(identity, BrowserCapability::Snapshot)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let mut reply = Box::pin(self.capture_snapshot(
+            identity,
+            kind,
+            max_bytes,
+            true,
+            zoom.as_deref(),
+            &filters,
+        ))
+        .await?;
+        if let Some(settled) = settled {
+            state_text::action_report::mark_settlement(&mut reply, settled);
+        }
+        Ok(reply)
     }
 
     async fn record_snapshot_refusal(
@@ -3337,7 +3372,7 @@ impl BrowserPlane {
         let mut filter_matched = false;
         let (content, encoded_truncated, schema, prior_cut) = match mode {
             SnapshotKind::Actionable => {
-                let rendered = state_text::render_with_capture_status(
+                let (rendered, outline) = state_text::action_report::render(
                     &state_text::RenderInput {
                         records: &records,
                         facts: &facts,
@@ -3350,8 +3385,15 @@ impl BrowserPlane {
                         }),
                         max_bytes,
                     },
+                    source_document
+                        .as_ref()
+                        .map_or("", |document| document.loader_id.as_str()),
                     content_incomplete || refs_truncated,
+                    zoom.is_some(),
                 );
+                if zoom.is_none() {
+                    context.action_outline = Some(outline);
+                }
                 // A ref stays usable only if the caller was shown it.
                 filter_matched = rendered.filter_matched;
                 refs.retain(|record| rendered.printed_refs.contains(&record.captured.reference));
@@ -3529,170 +3571,6 @@ impl BrowserPlane {
     ) -> usize {
         self.snapshot_pin_count_for_test(identity, snapshot_id)
             .await
-    }
-
-    async fn screenshot(
-        &self,
-        identity: &RouteIdentity,
-        args: &Value,
-    ) -> Result<Value, BrowserError> {
-        let object = self
-            .validate_request(args, &["max_bytes", "full", "path"])
-            .await?;
-        if object.contains_key("path") {
-            return Err(BrowserError::InvalidRequest {
-                field: "path".into(),
-                reason_code: "path_abandons_custody",
-            });
-        }
-        let max_bytes = optional_integer(object, "max_bytes", 1, MAX_ENCODED_PNG_BYTES as u64)?
-            .unwrap_or(MAX_ENCODED_PNG_BYTES as u64) as usize;
-        let full = optional_bool(object, "full")?.unwrap_or(false);
-        let document_epoch = {
-            let state = self.state.lock().await;
-            state
-                .contexts
-                .get(&identity.conversation_key)
-                .filter(|context| !context.ended)
-                .ok_or(BrowserError::NoSession)?
-                .epoch
-                .value()
-        };
-        let deadline_ms = self
-            .session_gate
-            .as_ref()
-            .map(|(_, _, deadline_ms)| *deadline_ms)
-            .ok_or(BrowserError::NoSession)?;
-        let Some(session_operation) =
-            self.admit_operation(identity, BrowserCapability::Screenshot)?
-        else {
-            return Err(BrowserError::NoSession);
-        };
-        // As for a snapshot: pixels of an authenticated page are a read of it,
-        // so the grant consulted is the one for where the page is now.
-        let (session_operation, source_document) = self
-            .read_live_document(identity, session_operation, deadline_ms)
-            .await?;
-        self.authorize_read(identity, BrowserCapability::Screenshot, &source_document)
-            .await?;
-        let (mut session_operation, _) = self
-            .fill_window_gate(
-                identity,
-                session_operation,
-                &source_document,
-                deadline_ms,
-                fill::WindowRead::Screenshot,
-            )
-            .await?;
-        let route = identity.conversation_key.clone();
-        let (operation, frames) = tokio::task::spawn_blocking(move || {
-            let frames = session_operation.frame_documents(&route, deadline_ms);
-            (session_operation, frames)
-        })
-        .await
-        .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
-        })?;
-        session_operation = operation;
-        let frames = frames.map_err(map_navigation_drive_error)?;
-        let captured_frames = frames.clone();
-        self.reserve_journal(identity, BrowserCapability::Screenshot, true)
-            .await?;
-        self.commit(identity, BrowserCapability::Screenshot).await?;
-        {
-            let mut state = self.state.lock().await;
-            Self::op(
-                &mut state,
-                &identity.conversation_key,
-                Operation::CdpObserve,
-            );
-        }
-
-        let route_key = identity.conversation_key.clone();
-        let driven = tokio::task::spawn_blocking(move || {
-            let result = session_operation.screenshot(
-                &route_key,
-                document_epoch,
-                deadline_ms,
-                full,
-                max_bytes,
-            );
-            // Read which document the page shows on the same admitted
-            // operation right after the capture, so nothing this module issues
-            // can sit between the capture and the check that it read the
-            // authorized document.
-            let live_after = session_operation.committed_document(&route_key, deadline_ms);
-            (session_operation, result, live_after)
-        })
-        .await
-        .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
-        })?;
-        let (session_operation, drive_result, live_after) = driven;
-        session_operation.finish();
-        let observation = drive_result.map_err(map_navigation_drive_error)?;
-        self.confirm_read_document(
-            identity,
-            BrowserCapability::Screenshot,
-            &source_document,
-            live_after,
-        )
-        .await?;
-        if !observation
-            .before
-            .coherent_with(observation.after, observation.invalidation_observed)
-        {
-            return Err(BrowserError::InvalidCoordinates {
-                reason: crate::coordinate::InvalidCoordinatesReason::ConversionFailure,
-            });
-        }
-        let bytes = observation.image_png_b64.len();
-        if bytes > max_bytes {
-            return Err(BrowserError::ImageTooLarge {
-                bytes,
-                bound_bytes: max_bytes,
-            });
-        }
-        let png = validate_png_base64_dimensions(&observation.image_png_b64)
-            .map_err(map_coordinate_error)?;
-        let native_width = observation.before.transform.width_input_css
-            * observation.before.transform.device_scale_factor;
-        let scale = f64::from(png.width_px()) / native_width;
-        let payload =
-            ScreenshotPayload::new(observation.image_png_b64, png.width_px(), png.height_px());
-        let mut result = self
-            .retain_screenshot_inner(
-                identity,
-                payload,
-                observation.before,
-                observation.after,
-                observation.invalidation_observed,
-                Some(source_document),
-                captured_frames,
-            )
-            .await?;
-        if scale < 1.0 {
-            result["remedy"] = json!(format!(
-                "Image scaled to {:.2}% of the native linear size ({}×{} pixels).",
-                scale * 100.0,
-                result["image_width_px"],
-                result["image_height_px"]
-            ));
-        }
-        self.finalize(
-            identity,
-            BrowserCapability::Screenshot,
-            Outcome::Success,
-            json!({
-                "outcome": "ok",
-                "snapshot_id": result["snapshot_id"],
-                "bytes": bytes,
-                "image_width_px": result["image_width_px"],
-                "image_height_px": result["image_height_px"],
-            }),
-        )
-        .await?;
-        Ok(result)
     }
 
     async fn click_point(
@@ -4057,76 +3935,6 @@ impl BrowserPlane {
         })
     }
 
-    /// Install a coherent screenshot produced by the browser screenshot adapter.
-    /// This is the only path that retains clickable image state.
-    pub async fn retain_screenshot(
-        &self,
-        identity: &RouteIdentity,
-        payload: ScreenshotPayload,
-        before: ViewportObservation,
-        after: ViewportObservation,
-        invalidation_observed: bool,
-        // The document the adapter captured; `None` makes the screenshot
-        // unusable for click_point, which requires the page to still show it.
-        source_document: Option<CommittedDocument>,
-    ) -> Result<Value, BrowserError> {
-        let _lane = self.lane(&identity.conversation_key).await;
-        self.retain_screenshot_inner(
-            identity,
-            payload,
-            before,
-            after,
-            invalidation_observed,
-            source_document,
-            Vec::new(),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn retain_screenshot_inner(
-        &self,
-        identity: &RouteIdentity,
-        payload: ScreenshotPayload,
-        before: ViewportObservation,
-        after: ViewportObservation,
-        invalidation_observed: bool,
-        // The document the capture was authorized against; its URL becomes
-        // the source. `None` falls back to the tracked page, as for text
-        // snapshots.
-        source_document: Option<CommittedDocument>,
-        frame_documents: Vec<crate::snapshot_store::FrameDocument>,
-    ) -> Result<Value, BrowserError> {
-        let coherent = capture_screenshot(before, payload, after, invalidation_observed)
-            .map_err(map_coordinate_error)?;
-        let mut state = self.state.lock().await;
-        let context = state
-            .contexts
-            .get_mut(&identity.conversation_key)
-            .ok_or(BrowserError::NoSession)?;
-        let id = context.snapshot_id(SnapshotKind::Screenshot);
-        let source_origin = source_document
-            .as_ref()
-            .map(|document| document.url.clone())
-            .unwrap_or_else(|| {
-                context
-                    .tracker
-                    .url_final
-                    .clone()
-                    .unwrap_or_else(|| "null".into())
-            });
-        let mut snapshot = coherent.into_snapshot(id.clone(), source_origin);
-        snapshot.source_document = source_document;
-        snapshot.frame_documents = frame_documents;
-        let result = json!({"outcome":"ok","snapshot_id":snapshot.snapshot_id,"document_epoch":snapshot.document_epoch,"source_origin":snapshot.source_origin,"image":{"mime":"image/png","data_b64":snapshot.image_png_b64,"width_px":snapshot.image_width_px,"height_px":snapshot.image_height_px},"image_width_px":snapshot.image_width_px,"image_height_px":snapshot.image_height_px,"input_rect":{"x_input_css":snapshot.input_rect.x_input_css,"y_input_css":snapshot.input_rect.y_input_css,"width_input_css":snapshot.input_rect.width_input_css,"height_input_css":snapshot.input_rect.height_input_css},"device_scale_factor":snapshot.device_scale_factor,"visual_viewport_scale":snapshot.visual_viewport_scale});
-        context
-            .snapshots
-            .retain_screenshot(snapshot)
-            .map_err(map_snapshot_error)?;
-        context.refs.prune_shown(&context.snapshots);
-        Ok(result)
-    }
-
     pub async fn replace_document(
         &self,
         identity: &RouteIdentity,
@@ -4288,14 +4096,14 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
         BrowserToolDefinition {
             name: SNAPSHOT,
             description: "Read the page as plain text in state_text: an outline of its landmarks by default, main content first; zoom names one ref to print that element's whole subtree. Use ax or dom_full only when something is missing.",
-            request_schema: json!({"type":"object","properties":{"mode":{"type":"string","enum":["actionable","ax","dom_full"],"default":"actionable"},"text_filter":{"type":"string","maxLength":4096,"description":"Literal, case-insensitive label/value substring; keeps labelled ancestors. Default mode only."},"role_filter":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":16,"description":"Keep matching roles, case-insensitively (button; AXButton also works). Default mode only."},"wait_for_ms":{"type":"integer","minimum":1,"maximum":10000},"zoom":{"type":"string","description":"A previously printed ref; prints that element's whole subtree instead of the outline while it exists on the same page. Default mode only."},"max_bytes":{"type":"integer","minimum":1,"maximum":262144,"default":65536,"description":"Cap on state_text bytes. When cut, main content is kept before navigation and the last line says what was cut."}},"additionalProperties":false}),
+            request_schema: json!({"type":"object","properties":{"mode":{"type":"string","enum":["actionable","ax","dom_full"],"default":"actionable"},"text_filter":{"type":"string","maxLength":4096,"description":"Literal, case-insensitive label/value substring; keeps labelled ancestors. Default mode only."},"role_filter":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":16,"description":"Keep matching roles, case-insensitively (button; AXButton also works). Default mode only."},"wait_for_ms":{"type":"integer","minimum":1,"maximum":10000},"wait":{"type":"string","enum":["settle","none"]},"zoom":{"type":"string","description":"A previously printed ref; prints that element's whole subtree instead of the outline while it exists on the same page. Default mode only."},"max_bytes":{"type":"integer","minimum":1,"maximum":262144,"default":65536,"description":"Cap on state_text bytes. When cut, main content is kept before navigation and the last line says what was cut."}},"additionalProperties":false}),
             result_schema: snapshot_result_schema(),
         },
         BrowserToolDefinition {
             name: TYPE,
             description: "Type into a previously printed ref; clear_first replaces its contents. Credential and payment fields require present instead.",
             request_schema: json!({"type":"object","properties":{"ref":{"type":"string"},"snapshot_id":{"type":"string","description":"Optional retained snapshot that showed this ref; otherwise use its most recent shown snapshot."},"text":{"type":"string","maxLength":10000},"clear_first":{"type":"boolean","default":false}},"required":["ref","text"],"additionalProperties":false}),
-            result_schema: reply_schema(json!({"characters_dispatched":integer_schema()}), &[]),
+            result_schema: action_result_schema(json!({"characters_dispatched":integer_schema()})),
         },
         BrowserToolDefinition {
             name: CLICK,
@@ -4305,8 +4113,16 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
         },
         BrowserToolDefinition {
             name: SCREENSHOT,
-            description: "Capture the current visual viewport as PNG base64; max_bytes guards context size but does not reduce vision-token cost because vision APIs may downscale independently.",
-            request_schema: json!({"type":"object","properties":{"max_bytes":{"type":"integer","minimum":1,"maximum":MAX_ENCODED_PNG_BYTES}},"additionalProperties":false}),
+            description: "Capture the visual viewport or a region of a prior screenshot as PNG base64 within the delivered image limits.",
+            request_schema: json!({"type":"object","properties":{
+                "max_bytes":{"type":"integer","minimum":1,"maximum":MAX_ENCODED_PNG_BYTES},
+                "wait":{"type":"string","enum":["settle","none"]},
+                "snapshot_id":{"type":"string","minLength":1},
+                "region":{"type":"object","properties":{
+                    "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
+                    "width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}
+                },"required":["x","y","width","height"],"additionalProperties":false,"description":"Screenshot only: crop in pixels of the prior screenshot named by snapshot_id."}
+            },"additionalProperties":false}),
             result_schema: screenshot_result_schema(),
         },
         BrowserToolDefinition {
@@ -4718,32 +4534,44 @@ fn navigate_result_schema() -> Value {
 }
 
 fn snapshot_result_schema() -> Value {
-    reply_schema(text_snapshot_properties(), &[])
+    reply_schema(settlement_properties(text_snapshot_properties()), &[])
 }
 
 fn click_result_schema() -> Value {
-    reply_schema(
-        json!({
-            "value":string_schema(),
-            "selectedIndex":integer_schema(),
-            "navigation":enum_schema(&["none_observed", "same_document", "not_committed", "main_frame"]),
-            "navigation_window_ms":integer_schema(),
-            "suggested_filename":string_schema(),
-            "activated_element":closed_object(json!({"identity":string_schema(),"kind":string_schema()}), &["identity","kind"]),
-            "url_final":nullable_string_schema(),
-            "lifecycle":navigation_lifecycle_schema(),
-            "http_status":integer_schema(),
-            "challenge":closed_object(json!({"vendor":string_schema(),"evidence":string_schema()}), &["vendor", "evidence"]),
-            "landing_origin":string_schema(),
-            "landing_origin_granted":boolean_schema(),
-            "dialogs":json!({"type":"array","items":closed_object(json!({"dialog_type":string_schema(),"response":string_schema()}), &["dialog_type", "response"])}),
-        }),
-        &[],
-    )
+    action_result_schema(json!({
+        "value":string_schema(),
+        "selectedIndex":integer_schema(),
+        "navigation":enum_schema(&["none_observed", "same_document", "not_committed", "main_frame"]),
+        "navigation_window_ms":integer_schema(),
+        "suggested_filename":string_schema(),
+        "activated_element":closed_object(json!({"identity":string_schema(),"kind":string_schema()}), &["identity","kind"]),
+        "url_final":nullable_string_schema(),
+        "lifecycle":navigation_lifecycle_schema(),
+        "http_status":integer_schema(),
+        "challenge":closed_object(json!({"vendor":string_schema(),"evidence":string_schema()}), &["vendor", "evidence"]),
+        "landing_origin":string_schema(),
+        "landing_origin_granted":boolean_schema(),
+        "dialogs":json!({"type":"array","items":closed_object(json!({"dialog_type":string_schema(),"response":string_schema()}), &["dialog_type", "response"])}),
+    }))
 }
 
 fn screenshot_result_schema() -> Value {
-    reply_schema(screenshot_properties(), &[])
+    reply_schema(settlement_properties(screenshot_properties()), &[])
+}
+
+fn settlement_properties(mut properties: Value) -> Value {
+    properties["settled"] = boolean_schema();
+    properties["settlement_reason"] = string_schema();
+    properties
+}
+
+fn action_result_schema(mut properties: Value) -> Value {
+    properties["state_report"] = enum_schema(&["diff", "replacement", "snapshot"]);
+    properties["state_text"] = string_schema();
+    properties["snapshot_id"] = string_schema();
+    properties["truncated"] = boolean_schema();
+    properties["refs_truncated"] = boolean_schema();
+    reply_schema(settlement_properties(properties), &[])
 }
 
 fn click_point_result_schema() -> Value {
@@ -5472,6 +5300,9 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
     };
     let embedded = schema.clone();
     schema["properties"]["read_page"] = embedded;
+    if matches!(action, "click" | "click_point" | "type" | "press_key") {
+        schema["properties"]["state_report"] = enum_schema(&["diff", "replacement", "snapshot"]);
+    }
     if action == "press_key" {
         schema["properties"]["page_changed"] = boolean_schema();
     }
@@ -8160,7 +7991,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_results_leave_advertised_browser_use_bytes_unchanged() {
+    fn advertised_browser_use_bytes_match_the_reviewed_definition() {
         let names = crate::tool_provider::browser_tools()
             .into_iter()
             .map(|tool| tool.name)
@@ -8175,7 +8006,7 @@ mod tests {
         // branches must never change the bytes agents are shown.
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "1f33b4c3d9a05107374be1cadc3454099d72b9140d5de831cd77eb66759dce01"
+            "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
         );
     }
 

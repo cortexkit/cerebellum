@@ -688,6 +688,10 @@ impl OwnedBrowserProcess for ConnectionWorker {
         { (context.to_owned(), target.clone(), deadline) } => |(context, target, deadline)| move |p: &mut dyn OwnedBrowserProcess| p.scroll(&context, &target, deadline));
     forward!(fn screenshot(&mut self, context: &str, epoch: u64, deadline: u64, full: bool, max_bytes: usize) -> Result<BrowserScreenshotObservation, NavigationDriveError>;
         { (context.to_owned(), epoch, deadline, full, max_bytes) } => |(context, epoch, deadline, full, max_bytes)| move |p: &mut dyn OwnedBrowserProcess| p.screenshot(&context, epoch, deadline, full, max_bytes));
+    forward!(fn capture_image_frame(&mut self, context: &str, epoch: u64, deadline: u64, options: (bool, usize), region: Option<crate::browser::screenshot_frame::CaptureRegion>) -> Result<crate::browser::navigation::BrowserImageFrame, NavigationDriveError>;
+        { (context.to_owned(), epoch, deadline, options, region) } => |(context, epoch, deadline, options, region)| move |p: &mut dyn OwnedBrowserProcess| p.capture_image_frame(&context, epoch, deadline, options, region));
+    forward!(fn settle_read(&mut self, context: &str, deadline: u64) -> Result<bool, NavigationDriveError>;
+        { (context.to_owned(), deadline) } => |(context, deadline)| move |p: &mut dyn OwnedBrowserProcess| p.settle_read(&context, deadline));
 
     fn click(
         &mut self,

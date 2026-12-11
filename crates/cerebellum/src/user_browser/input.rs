@@ -65,14 +65,9 @@ async fn input_inner(
             )
             .await?;
         check_screenshot_viewport(&image.viewport, &metrics.results[0]["cssVisualViewport"])?;
-        let mapped = crate::coordinate::map_pixel_center(
-            viewport_transform(&image.viewport)?,
-            width as u32,
-            height as u32,
-            x,
-            y,
-        )
-        .map_err(|_| refusal("invalid_coordinates"))?;
+        let mapped =
+            crate::coordinate::map_pixel_center(image.frame, width as u32, height as u32, x, y)
+                .map_err(|_| refusal("invalid_coordinates"))?;
         let (x, y) = mapped.tuple();
         let hit = context.cdp(tab, Some(snapshot.interaction), vec![command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
         let frame_id = hit.results[0]["frameId"].as_str().ok_or_else(|| {
@@ -626,7 +621,19 @@ async fn input_inner(
         reply
     })?;
     if !landed.observer_available {
-        return Err(prior_input(observer_unavailable(), dispatched));
+        let mut reply = prior_input(observer_unavailable(), dispatched);
+        if dispatched && landed.committed.loader_id != current.committed.loader_id {
+            Box::pin(settle::readback(
+                context,
+                tab,
+                current,
+                &once,
+                &destination_grants,
+                &mut reply,
+            ))
+            .await;
+        }
+        return Err(reply);
     }
     let landing_origin = landed
         .frames
@@ -686,6 +693,17 @@ async fn input_inner(
             || "Chrome started a download.".into(),
             |name| format!("Chrome started downloading {name:?}.")
         ));
+    }
+    if dispatched {
+        Box::pin(settle::readback(
+            context,
+            tab,
+            current,
+            &once,
+            &destination_grants,
+            &mut reply,
+        ))
+        .await;
     }
     Ok(reply)
 }
