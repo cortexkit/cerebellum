@@ -1,6 +1,8 @@
 //! Flow admission and consent over real daemon routes to the supervised binary.
 #![cfg(unix)]
 
+#[path = "support/flow_revoke_bus.rs"]
+mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
 mod hang_guard;
 #[path = "support/managed_settings.rs"]
@@ -89,16 +91,31 @@ impl Owner {
         connection: &subc_transport::ConnectionInfo,
         nonce: &str,
         module_id: &str,
+        bus_url: Option<String>,
     ) -> Self {
         let mut stream = connect(connection).await;
-        let hello = ModuleHelloBody {
+        let mut hello = serde_json::to_value(ModuleHelloBody {
             manifest: cerebellum::manifest::build(module_id),
             protocol_ver: PROTOCOL_VERSION,
             control_ops: Some(vec!["route.bind".into(), "health.check".into()]),
             launch_nonce: Some(nonce.into()),
             module_capabilities: None,
             resume_token: None,
-        };
+        })
+        .unwrap();
+        if bus_url.is_some() {
+            hello["manifest"]["capabilities"]["provides"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("caller-attestation/v1"));
+            for role in hello["manifest"]["provides"].as_array_mut().unwrap() {
+                if role["role"] == "management_surface" {
+                    role["operations"] =
+                        json!(flow_revoke_bus::OPERATIONS
+                            .map(|name| json!({"name":name,"kind":"query"})));
+                }
+            }
+        }
         let frame = Frame::build(
             FrameType::Hello,
             cerebellum::control_flags(),
@@ -135,6 +152,12 @@ impl Owner {
                         let reply = if body["op"] == "health.check" {
                             json!({"op":"health.check", "status":"healthy"})
                         } else {
+                            if bus_url.is_some() {
+                                assert_eq!(
+                                    body["principal"],
+                                    serde_json::to_value(reserved("cerebellum")).unwrap()
+                                );
+                            }
                             json!({"op":"route.bind"})
                         };
                         let reply = Frame::build(
@@ -150,6 +173,22 @@ impl Owner {
                     }
                     (FrameType::Response | FrameType::Error, 0) => {
                         let _ = answered.send(frame).await;
+                    }
+                    (FrameType::Request, channel) => {
+                        let url = bus_url
+                            .as_ref()
+                            .expect("only the bus fixture serves requests");
+                        let body = serde_json::from_slice(&frame.body).unwrap();
+                        let reply = Frame::build(
+                            FrameType::Response,
+                            cerebellum::control_flags(),
+                            channel,
+                            frame.header.epoch,
+                            frame.header.corr,
+                            serde_json::to_vec(&flow_revoke_bus::answer(url, &body)).unwrap(),
+                        )
+                        .unwrap();
+                        let _ = replies.send(reply).await;
                     }
                     _ => {}
                 }
@@ -224,6 +263,7 @@ struct Fixture {
     nonce: String,
     _owner: Owner,
     _carrier: Owner,
+    _bus: Option<(Owner, flow_revoke_bus::EmptyRevokes)>,
 }
 
 impl Drop for Fixture {
@@ -257,7 +297,15 @@ impl Fixture {
         let connection_path = directory.join("subc-connection.json");
         let daemon_path = directory.join("subc.jsonc");
         let mut modules = serde_json::Map::new();
-        for id in [OWNER, carrier] {
+        let bus = if standing {
+            Some(flow_revoke_bus::EmptyRevokes::start().await)
+        } else {
+            None
+        };
+        for id in [OWNER, carrier]
+            .into_iter()
+            .chain(bus.iter().map(|_| "ckbus"))
+        {
             let mut helper_env = module_env.clone();
             helper_env.insert("NONCE_OUT".into(), directory.join(format!("{id}-nonce")));
             modules.insert(
@@ -330,8 +378,15 @@ impl Fixture {
         .unwrap();
         let owner_nonce = read_nonce(&directory, OWNER).await;
         let nonce = read_nonce(&directory, carrier).await;
-        let mut owner = Owner::register(&connection, &owner_nonce, OWNER).await;
-        let registered_carrier = Owner::register(&connection, &nonce, carrier).await;
+        let bus = if let Some(bus) = bus {
+            let nonce = read_nonce(&directory, "ckbus").await;
+            let owner = Owner::register(&connection, &nonce, "ckbus", Some(bus.url.clone())).await;
+            Some((owner, bus))
+        } else {
+            None
+        };
+        let mut owner = Owner::register(&connection, &owner_nonce, OWNER, None).await;
+        let registered_carrier = Owner::register(&connection, &nonce, carrier, None).await;
         owner.sync(carrier).await;
         let computer_tools = timeout(STARTUP, async {
             loop {
@@ -374,6 +429,9 @@ impl Fixture {
         })
         .await
         .expect("supervised cerebellum registers");
+        if let Some((_, bus)) = &bus {
+            bus.wait_for_drain(STARTUP).await;
+        }
         Self {
             directory,
             computer_tools,
@@ -382,6 +440,7 @@ impl Fixture {
             nonce,
             _owner: owner,
             _carrier: registered_carrier,
+            _bus: bus,
         }
     }
 
