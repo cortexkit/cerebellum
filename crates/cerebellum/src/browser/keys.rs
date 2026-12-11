@@ -70,10 +70,14 @@ impl Key {
             | Self::PageUp
             | Self::PageDown
             | Self::Backspace
-            | Self::Delete => crate::classification::type_field_reason(record)
-                .filter(|reason| matches!(*reason, "credential_field" | "payment_field")),
-            Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => None,
+            | Self::Delete => {}
+            // Chrome clears a search input on Escape. Leave Escape available
+            // on other controls, where it may be needed to close a popup.
+            Self::Escape if record.effective_input_type.as_deref() == Some("search") => {}
+            Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => return None,
         }
+        crate::classification::type_field_reason(record)
+            .filter(|reason| matches!(*reason, "credential_field" | "payment_field"))
     }
 
     pub(crate) fn policy(
@@ -156,4 +160,71 @@ pub struct KeyTarget {
     pub(crate) node: crate::snapshot_store::BackendNodeIdentity,
     pub(crate) origin: String,
     pub(crate) expected: NonTypeClassificationRecord,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(tag: &str, attributes: &[&str]) -> NonTypeClassificationRecord {
+        let dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":tag,
+             "attributes":attributes}
+        ]});
+        let target = crate::snapshot_store::BackendNodeIdentity::new("target", "frame", 2).unwrap();
+        crate::browser::navigation::classify_flattened_document(
+            dom.as_object().unwrap(),
+            &target,
+            0,
+            "https://example.com",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn escape_refuses_a_credential_search_input_before_focus() {
+        let input = field(
+            "input",
+            &[
+                "type",
+                "search",
+                "autocomplete",
+                "one-time-code",
+                "value",
+                "123456",
+            ],
+        );
+        assert_eq!(Key::Escape.field_refusal(&input), Some("credential_field"));
+        assert!(!Key::Escape.matches_classification(&input, &input));
+    }
+
+    #[test]
+    fn escape_refuses_a_payment_search_input_before_focus() {
+        let input = field(
+            "input",
+            &[
+                "type",
+                "search",
+                "autocomplete",
+                "cc-number",
+                "value",
+                "example",
+            ],
+        );
+        assert_eq!(Key::Escape.field_refusal(&input), Some("payment_field"));
+        assert!(!Key::Escape.matches_classification(&input, &input));
+    }
+
+    #[test]
+    fn escape_still_accepts_ordinary_search_and_sensitive_non_search_controls() {
+        for control in [
+            field("input", &["type", "search", "value", "example"]),
+            field("input", &["type", "number", "autocomplete", "cc-exp-month"]),
+            field("select", &["autocomplete", "cc-exp-month"]),
+        ] {
+            assert_eq!(Key::Escape.field_refusal(&control), None, "{control:?}");
+            assert!(Key::Escape.matches_classification(&control, &control));
+        }
+    }
 }
