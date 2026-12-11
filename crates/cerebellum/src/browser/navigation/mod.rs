@@ -4054,7 +4054,7 @@ fn classify_indexed(
             preceding_text_inputs: context.indexes.preceding_text_inputs[target_index],
         });
     }
-    Ok(record)
+    Ok(record.with_native_select(node.local_name == "select"))
 }
 
 struct DomClassificationContext<'a> {
