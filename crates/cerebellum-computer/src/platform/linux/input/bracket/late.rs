@@ -323,6 +323,9 @@ impl Restore {
             let core_landed = focus.landed(observed.focus, read_sequence)?;
             if landed && core_landed {
                 let expected = active.ok_or(Stale)?;
+                // The session check can use other X connections, which the
+                // server grab below would stall: check it first.
+                (self.epoch)().map_err(|_| Coverage)?;
                 let _grab_scope = x11::bracket_scope(until.min(Instant::now() + super::GRAB_LIMIT));
                 let _grab = x.grab_server().map_err(|_| Coverage)?;
                 let (active, read_sequence) = self.read_active().map_err(|_| Coverage)?;
@@ -348,7 +351,6 @@ impl Restore {
                 {
                     return Err(Stale);
                 }
-                (self.epoch)().map_err(|_| Coverage)?;
                 let final_observed = match history.changes_after(
                     self,
                     previous,

@@ -1250,6 +1250,14 @@ impl Restore {
 
     fn state(&self) -> Result<(Option<u32>, bool, u64), &'static str> {
         (self.epoch)()?;
+        self.observe()
+    }
+
+    /// The active window and whether person input arrived, read only on the
+    /// seat's own connection, so it can run under that connection's server
+    /// grab. The session check can use other connections, which a server
+    /// grab would stall until the request deadline.
+    fn observe(&self) -> Result<(Option<u32>, bool, u64), &'static str> {
         let (now, sequence) = self.read_active().map_err(|_| UNAVAILABLE)?;
         let input = self.seat.sample()?.inputs != self.sample.inputs;
         Ok((now, input, sequence))
@@ -1286,6 +1294,11 @@ impl Restore {
         use RequestPrevious::*;
         let x = &self.seat.connection;
         let target = self.target.id;
+        // Check the session before the grab, then everything on this
+        // connection under it.
+        if (self.epoch)().is_err() {
+            return Unreadable;
+        }
         let _request_io = x11::bracket_scope(self.request_end.min(Instant::now() + GRAB_LIMIT));
         let Ok(_grab) = x.grab_server() else {
             return Failed;
@@ -1305,7 +1318,7 @@ impl Restore {
         if !self.target.current() || self.above.as_ref().is_some_and(|w| !w.current()) {
             return Failed;
         }
-        match self.state() {
+        match self.observe() {
             Ok((now, true, _)) => return Skipped(now, true),
             Ok(_) if self.none_sequence.get().is_some() => return Handoff,
             Ok((now, false, _)) if now != Some(target) => return Skipped(now, false),
@@ -1495,6 +1508,10 @@ impl Restore {
             RequestPrevious::Failed => return failed(),
         };
         let _restack = x11::bracket_scope(end);
+        // A read admitted before the end of the wait may finish its write,
+        // so a wait that ends mid-request leaves the observer wire intact
+        // for the late watch.
+        let _read = x11::read_cleanup_scope(self.restore_end);
         #[cfg(feature = "desk-probe")]
         let _confirmation = self.trace.as_ref().map(|trace| {
             trace.phase(
