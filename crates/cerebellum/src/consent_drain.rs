@@ -887,7 +887,7 @@ mod tests {
             planes(&[card(CardKind::LoginImport)], Arc::new(cingulate.clone()));
         let mut newer = stamp();
         newer.scope_epoch += 1;
-        planes.scopes.note_bind(&newer, "test-conversation");
+        planes.scopes.note_bind(&newer, Some("test-conversation"));
         let reply = invoke(&planes, 1).await;
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["code"], "scope_ended");

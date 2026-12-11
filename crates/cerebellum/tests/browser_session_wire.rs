@@ -63,6 +63,9 @@ mod stable_refs;
 mod browser_queue;
 #[path = "support/permissions.rs"]
 mod permission_support;
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+#[path = "browser_session_wire/runner_lifecycle.rs"]
+mod runner_lifecycle;
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/turn_stop_browser.rs"]
 mod turn_stop_browser;
@@ -10969,7 +10972,7 @@ async fn an_own_browser_screenshot_carries_a_resolvable_handle() {
         .unwrap();
     let resolved = planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["screenshot-scope"],
             cerebellum::wall_clock_ms_for_test(),

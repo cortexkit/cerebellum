@@ -159,6 +159,33 @@ async fn send_unknown_method(
     .await
 }
 
+/// Whether `frame` asks for `image.resolve` from a caller other than
+/// `reserved:broca`. Only Broca, which makes the model calls that use
+/// screenshots, may fetch screenshot bytes,
+/// and the refusal must come before anything else the route would do first,
+/// such as a worker route's parent lookup or the request's own validation.
+pub(super) fn refuses_image_resolve(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
+    !private_content::is_broca(&facts.principal)
+        && serde_json::from_slice::<Value>(&frame.body)
+            .is_ok_and(|body| body["method"] == image_handles::RESOLVE)
+}
+
+pub(super) async fn deny_image_resolve(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "principal_denied",
+        "image resolves need reserved:broca",
+    )
+    .await
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -188,6 +215,9 @@ pub(super) async fn handle_management_request_observed(
             .await;
     };
     let method = object.get("method").and_then(Value::as_str);
+    if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
+        return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
     // Older clients may still send origin with a retired ability request.
     // Report the retired method rather than rejecting its request fields.
     if let Some(
@@ -1865,12 +1895,12 @@ async fn handle_session_turn_ended(
 ///
 /// The model-call broker fetches screenshots a codemode program passes by
 /// handle, since the bytes are too large for the program result.
-/// Only `reserved:broca` on a management surface reaches it, checked by the
-/// route dispatcher before this runs.
+/// Only `reserved:broca` reaches it: [`refuses_image_resolve`] turns every other
+/// caller away before any preflight or request validation runs.
 ///
-/// A handle that is unknown, expired, or belongs to a scope outside the
-/// caller's union all get one identical refusal body, and the store does the
-/// same work for each, so the reply never says whether a handle exists.
+/// A handle that is unknown, expired, outside the union of scope refs the
+/// caller may read, or whose
+/// stamped epoch is not confirmed live gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1917,7 +1947,15 @@ async fn handle_image_resolve(
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let resolved = planes
         .image_handles
-        .resolve(handle, &scopes, wall_clock_ms());
+        .resolve_live(
+            handle,
+            &scopes,
+            &planes.scopes,
+            call_context::CALL_DEADLINE
+                .try_with(|deadline| *deadline)
+                .ok(),
+        )
+        .await;
     // Like private_content, refusals use a JSON body in a Response frame.
     // The model-call broker treats a body with `outcome` as a refusal; an
     // Error frame would violate that contract.

@@ -21,6 +21,7 @@ use std::time::Duration;
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
     BindIdentity, ErrorBody, Flags, Frame, FrameType, Principal, Priority, RouteTarget,
@@ -99,21 +100,40 @@ async fn bind_with_scope(
     target: RouteTarget,
     scope: Option<subc_protocol::scope::ScopeStamp>,
 ) -> Frame {
-    let request = ModuleControlRequest::RouteBind {
-        role_versions: None,
-        call_mode: None,
-        route_channel: CHANNEL,
-        epoch: EPOCH,
-        target,
-        identity: BindIdentity::new("test", CONVERSATION.to_string()),
+    bind_with_facts(
+        planes,
+        CHANNEL,
         principal,
-        consumer_capabilities: Some(vec!["elicitation".to_string()]),
-        admission_facts: Some(json!({
+        target,
+        scope,
+        Some(json!({
             "agentProjectId": "pj-session-admission",
             "sessionKind": "primary",
             "effectiveCapabilityScope": ["*"],
             "browserControlOperations": ["browser.launch", "browser.status", "browser.close", "browser.capture_login"],
         })),
+    )
+    .await
+}
+
+async fn bind_with_facts(
+    planes: &Planes,
+    channel: u16,
+    principal: Option<Principal>,
+    target: RouteTarget,
+    scope: Option<ScopeStamp>,
+    admission_facts: Option<Value>,
+) -> Frame {
+    let request = ModuleControlRequest::RouteBind {
+        role_versions: None,
+        call_mode: None,
+        route_channel: channel,
+        epoch: EPOCH,
+        target,
+        identity: BindIdentity::new("test", CONVERSATION.to_string()),
+        principal,
+        consumer_capabilities: Some(vec!["elicitation".to_string()]),
+        admission_facts,
         scope,
     };
     let frame = Frame::build_with_version(
@@ -135,6 +155,10 @@ async fn bind_with_scope(
 
 async fn bind_acked(planes: &Planes, principal: Option<Principal>, target: RouteTarget) {
     let reply = bind(planes, principal, target).await;
+    assert_bind_acked(&reply);
+}
+
+fn assert_bind_acked(reply: &Frame) {
     assert_eq!(
         reply.header.ty,
         FrameType::Response,
@@ -145,12 +169,291 @@ async fn bind_acked(planes: &Planes, principal: Option<Principal>, target: Route
     assert!(matches!(body, ModuleControlResponse::RouteBindAck {}));
 }
 
+fn runner_head_stamp() -> ScopeStamp {
+    ScopeStamp::new(
+        reserved("prefrontal").unwrap(),
+        "stamp-head",
+        1,
+        ScopeKind::Head,
+    )
+    .with_owner_authorized(true)
+    .with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some("pj-session-admission".into()))
+            .with_delegates(true),
+    )
+}
+
+async fn runner_bind(planes: &Planes, module: &str, scope: Option<ScopeStamp>) -> Frame {
+    bind_with_facts(planes, CHANNEL, reserved(module), tool_route(), scope, None).await
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn runner_scope_tools_bind_serves_catalog_and_browser_status() {
+    use cortexkit_role_tool_provider::catalog::CatalogAnswer;
+
+    for module in ["broca", "thalamus-harness"] {
+        let planes = planes_with_a_grant().await;
+        assert_bind_acked(&runner_bind(&planes, module, Some(runner_head_stamp())).await);
+        let frames = frames_for(
+            &planes,
+            route_request(201, json!({"name":"tool.catalog", "arguments":{}})),
+        )
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].header.ty, FrameType::Response);
+        let catalog: CatalogAnswer = serde_json::from_slice(&frames[0].body).unwrap();
+        assert!(catalog.tools.iter().any(|tool| tool.name == "browser_use"));
+
+        let frames = frames_for(
+            &planes,
+            route_request(
+                202,
+                json!({"name":"browser_use", "arguments":{"action":"status"}}),
+            ),
+        )
+        .await;
+        assert_eq!(frames.len(), 1);
+        let body: Value = serde_json::from_slice(&frames[0].body).unwrap();
+        assert_eq!(frames[0].header.ty, FrameType::Response, "{module}: {body}");
+        assert_eq!(body["outcome"], "no_session", "{module}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn runner_scope_tools_bind_refuses_worker_with_typed_reason() {
+    for module in ["broca", "thalamus-harness"] {
+        let planes = planes_with_a_grant().await;
+        let mut stamp = runner_head_stamp();
+        stamp.kind = ScopeKind::Worker;
+        stamp.attributes =
+            ScopeAttributes::new().with_on_behalf_of_agent(Some("pj-session-admission".into()));
+        let reply = runner_bind(&planes, module, Some(stamp)).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(
+            error.code, "session_caller_not_admitted",
+            "{module}: {error:?}"
+        );
+        assert!(error.message.contains("worker"), "{module}: {error:?}");
+        assert!(planes
+            .routes
+            .accepted_bind_for_test(CHANNEL, EPOCH)
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn runner_scope_tools_bind_refuses_nonqualifying_stamps() {
+    for module in ["broca", "thalamus-harness"] {
+        let planes = planes_with_a_grant().await;
+        let head = runner_head_stamp();
+        let mut other_owner = head.clone();
+        other_owner.owner = reserved("aft").unwrap();
+        let mut flow = head.clone();
+        flow.attributes.flow_id = Some("flow".into());
+        let mut run = head.clone();
+        run.attributes.run_id = Some("run".into());
+        let mut no_agent = head.clone();
+        no_agent.attributes = ScopeAttributes::new();
+        for (case, stamp) in [
+            ("unscoped", None),
+            (
+                "unauthorized owner",
+                Some(head.clone().with_owner_authorized(false)),
+            ),
+            ("wrong owner", Some(other_owner)),
+            ("flow", Some(flow)),
+            ("run", Some(run)),
+            ("missing agent", Some(no_agent)),
+        ] {
+            let reply = runner_bind(&planes, module, stamp).await;
+            assert_eq!(reply.header.ty, FrameType::Error, "{module}: {case}");
+            let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(
+                error.code, "principal_denied",
+                "{module}: {case}: {error:?}"
+            );
+        }
+        assert_bind_acked(&runner_bind(&planes, module, Some(head)).await);
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
+    let planes = planes_with_a_grant().await;
+    let head = runner_head_stamp();
+    let bind = |channel, stamp| {
+        bind_with_facts(
+            &planes,
+            channel,
+            reserved("broca"),
+            tool_route(),
+            Some(stamp),
+            None,
+        )
+    };
+    assert_bind_acked(&bind(CHANNEL, head.clone()).await);
+    assert_bind_acked(&bind(CHANNEL + 1, head.clone()).await);
+    let mut other_head = head.clone();
+    other_head.scope_ref = "other-head".into();
+    assert_bind_acked(&bind(CHANNEL + 2, other_head).await);
+    let send_status = |channel, corr| {
+        frames_for(
+            &planes,
+            route_request_on(
+                channel,
+                corr,
+                json!({
+                    "name":"browser_use", "arguments":{"action":"status"}, "call_key":"fixture/one",
+                }),
+            ),
+        )
+    };
+    let first = send_status(CHANNEL, 211).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].header.ty, FrameType::Response);
+    let retry = send_status(CHANNEL + 1, 212).await;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].body, first[0].body);
+
+    let assert_unknown = |frames: Vec<Frame>| {
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].header.ty,
+            FrameType::Error,
+            "{}",
+            String::from_utf8_lossy(&frames[0].body)
+        );
+        let error: ErrorBody = serde_json::from_slice(&frames[0].body).unwrap();
+        assert_eq!(error.code, "unknown_call");
+    };
+    assert_unknown(send_status(CHANNEL + 2, 213).await);
+    let mut new_chat = head;
+    new_chat.scope_epoch += 1;
+    assert_bind_acked(&bind(CHANNEL + 3, new_chat).await);
+    let newer = planes
+        .routes
+        .accepted_bind_for_test(CHANNEL + 3, EPOCH)
+        .unwrap();
+    assert_eq!(
+        newer.identity.conversation_key,
+        "prefrontal-head:stamp-head:2"
+    );
+    assert_unknown(send_status(CHANNEL + 3, 214).await);
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn runner_scope_and_relay_share_consent_session_and_standing_grants() {
+    use cerebellum::cingulate_client::{live_call::SessionKey, ScriptedAnswer};
+    let service = super::support::computer::cingulate::ScriptedCarrier::default();
+    let planes = service.install(planes_with_a_grant().await);
+    let stamp = runner_head_stamp();
+    assert_bind_acked(
+        &bind_with_scope(
+            &planes,
+            reserved("prefrontal"),
+            tool_route(),
+            Some(stamp.clone()),
+        )
+        .await,
+    );
+    let runner = CHANNEL + 1;
+    assert_bind_acked(
+        &bind_with_facts(
+            &planes,
+            runner,
+            reserved("thalamus-harness"),
+            tool_route(),
+            Some(stamp),
+            None,
+        )
+        .await,
+    );
+    let relay_facts = planes
+        .routes
+        .accepted_bind_for_test(CHANNEL, EPOCH)
+        .unwrap();
+    let runner_facts = planes.routes.accepted_bind_for_test(runner, EPOCH).unwrap();
+    assert_eq!(relay_facts.identity.conversation_key, CONVERSATION);
+    assert_eq!(
+        runner_facts.identity.conversation_key,
+        "prefrontal-head:stamp-head:1"
+    );
+    let expected_session = SessionKey {
+        owner: serde_json::to_string(&reserved("prefrontal").unwrap()).unwrap(),
+        scope_ref: "stamp-head".into(),
+        scope_epoch: 1,
+    };
+
+    for (index, (raiser, reuser, site)) in [
+        (CHANNEL, runner, UNGRANTED_ORIGIN),
+        (runner, CHANNEL, "http://localhost:8081"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let corr = 220 + 2 * index as u64;
+        let call = frames_for(&planes, navigate_on(raiser, corr, site));
+        tokio::pin!(call);
+        let question = tokio::select! {
+            frame = service.card(raiser, EPOCH) => frame,
+            frames = &mut call => panic!("{site} should ask the person, got {}", String::from_utf8_lossy(&frames[0].body)),
+        };
+        let request: Value = serde_json::from_slice(&question.body).unwrap();
+        let id = request["id"].as_str().unwrap();
+        // The script observes the outbound request before the desk files it.
+        let card = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let Some(card) = planes.consent.raised(id) {
+                    break card;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the permission question was filed locally");
+        assert_eq!(card.session, expected_session);
+        assert_eq!(
+            card.lifecycle.agent_id.as_deref(),
+            Some("pj-session-admission")
+        );
+        assert!(service.answer_id(
+            id,
+            ScriptedAnswer::Answered(json!({"decision":"allow_origin_always"}))
+        ));
+        let raised = call.await;
+        assert_eq!(raised.len(), 1);
+        let raised_body: Value = serde_json::from_slice(&raised[0].body).unwrap();
+        assert_eq!(raised_body["outcome"], "no_session", "{raised_body}");
+
+        let call = navigate_on(reuser, corr + 1, site);
+        let reused = frames_for(&planes, call).await;
+        assert_eq!(reused.len(), 1);
+        let body: Value = serde_json::from_slice(&reused[0].body).unwrap();
+        assert_eq!(body["outcome"], "no_session", "{body}");
+        assert_eq!(
+            service.questions().len(),
+            index + 1,
+            "standing grant was reused"
+        );
+    }
+    assert_eq!(super::support::permissions::count(&planes), 3);
+}
+
 fn route_request(corr: u64, body: Value) -> Frame {
+    route_request_on(CHANNEL, corr, body)
+}
+
+fn route_request_on(channel: u16, corr: u64, body: Value) -> Frame {
     Frame::build_with_version(
         PROTOCOL_VERSION,
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        CHANNEL,
+        channel,
         EPOCH,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -159,7 +462,12 @@ fn route_request(corr: u64, body: Value) -> Frame {
 }
 
 fn navigate(corr: u64, origin: &str) -> Frame {
-    route_request(
+    navigate_on(CHANNEL, corr, origin)
+}
+
+fn navigate_on(channel: u16, corr: u64, origin: &str) -> Frame {
+    route_request_on(
+        channel,
         corr,
         json!({
             "name": "browser.navigate",

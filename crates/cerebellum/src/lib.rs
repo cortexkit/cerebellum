@@ -1447,8 +1447,9 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
 /// [`scope_watch::ScopeRevocation::note_closed`]).
 ///
 /// A definitive end revokes the scope (see [`scope_watch::classify`]). While
-/// unresolved, the watcher rechecks if an approval still needs revocation or
-/// no route is bound and a browser, consent or held call belongs to the scope.
+/// unresolved, images and approvals keep the watch alive even when other
+/// routes remain bound. Browsers, consent and held calls also keep the watch
+/// alive when their scope has no bound route.
 async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_watch::ScopeKey) {
     let mut drain = planes.drain_signal.subscribe();
     let closed_again = planes.scopes.closed_again(&key);
@@ -1461,6 +1462,17 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let answer = planes.scopes.describe(&writer, &key).await;
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
+        if ended {
+            planes.scopes.record_watched_end(&key, answer.as_ref());
+        }
+        let mut capture_keys = planes.scopes.epoch_conversations(&key);
+        capture_keys.extend(planes.scopes.conversations(&key));
+        if ended {
+            capture_keys.extend(planes.routes.conversations_under_scope(&key));
+            for conversation_key in &capture_keys {
+                planes.image_handles.end_conversation(conversation_key);
+            }
+        }
         #[cfg(any(windows, test))]
         if ended {
             planes
@@ -1504,6 +1516,10 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             // A route under the scope whose close has not reached this module
             // yet belongs to the ended session too.
             conversations.extend(planes.routes.conversations_under_scope(&key));
+            // So does a conversation known only to this epoch's history, such
+            // as a runner whose earlier watcher stopped while the scope lived:
+            // forget_ended below clears it, so it must be revoked now.
+            conversations.extend(planes.scopes.epoch_conversations(&key));
             let _ = planes.consent.forget_session(&session);
             revoke_scope(&planes, &conversations).await;
             planes.scopes.forget_ended(&key);
@@ -1530,6 +1546,9 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let approval_needs_cleanup =
             approval_needs_cleanup || scope_watch::has_live_timed_takeover(&planes, &key);
         if !approval_needs_cleanup
+            && !planes
+                .image_handles
+                .holds_for_any(&capture_keys, wall_clock_ms())
             && ((!browser_open
                 && !consent_waiting
                 && !held_waiting
@@ -1602,6 +1621,11 @@ async fn watch_run_scope_holds(
     let closed_again = planes.scopes.closed_again(&key);
     while planes.calls.has_pending_scope(&held_scope_identity(&key)) {
         let answer = planes.scopes.describe(&writer, &key).await;
+        if scope_watch::classify(answer.as_ref(), key.scope_epoch)
+            == scope_watch::ScopeVerdict::Ended
+        {
+            planes.scopes.record_watched_end(&key, answer.as_ref());
+        }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
             break;
@@ -1656,15 +1680,37 @@ async fn scope_epoch_admits_bind(
 ) -> Result<bool, ModuleError> {
     let Ok(ModuleControlRequest::RouteBind {
         identity,
+        principal,
+        target,
         scope: Some(stamp),
         ..
     }) = serde_json::from_slice::<ModuleControlRequest>(&frame.body)
     else {
         return Ok(true);
     };
+    let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
+        && principal
+            .as_ref()
+            .is_some_and(cerebellum_core::principal::is_session_runner)
+    {
+        if !cerebellum_core::identity::runner_head_scope_admitted(&stamp, &principal) {
+            return Ok(true); // Let route.bind refuse it without tracking an epoch.
+        }
+        Some(cerebellum_core::identity::runner_conversation_key(&stamp))
+    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+        cerebellum_core::identity::flow_conversation_key(&stamp)
+    } else if cerebellum_core::principal::admits_session_calls(&principal) {
+        Some(identity.session)
+    } else {
+        // Check the stamped epoch, but an observer or broker route's label
+        // cannot name a conversation to revoke when the scope ends.
+        None
+    };
     // Runs borrow the resolved head route's conversation. A run being replaced
     // must not revoke the head conversation's grants or browser.
     if stamp.attributes.run_id.is_some() {
+        // A higher run epoch retires the run's older screenshots at once.
+        planes.scopes.note_capture_epoch(&stamp);
         if planes.routes.run_head(&stamp).ok().is_some_and(|head| {
             head.scope
                 .as_ref()
@@ -1685,7 +1731,7 @@ async fn scope_epoch_admits_bind(
         }
         return Ok(true);
     }
-    match planes.scopes.note_bind(&stamp, &identity.session) {
+    match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
         scope_watch::BindEpoch::Current => Ok(true),
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
@@ -1713,6 +1759,7 @@ async fn scope_epoch_admits_bind(
                     .end_browser_conversation(conversation_key)
                     .await;
                 planes.management.end_conversation(conversation_key);
+                planes.image_handles.end_conversation(conversation_key);
                 forget_conversation_cards(planes, conversation_key);
                 if let Some(config) = planes.browser_config.as_ref() {
                     if let Some(finish) = planes.sessions.begin_teardown_route(
@@ -1765,6 +1812,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
         .read()
         .expect("route bindings lock poisoned")
         .values()
+        .filter(|facts| facts.admits_session_calls())
         .filter(|facts| facts.identity.conversation_key == conversation_key)
         .filter_map(|facts| facts.scope.as_ref())
         .map(|stamp| cingulate_client::live_call::SessionKey {
@@ -3457,7 +3505,7 @@ async fn handle_frame(
             planes
                 .browser_resumes
                 .cancel_route(frame.header.channel, frame.header.epoch);
-            if let Some(facts) = removed {
+            if let Some(facts) = removed.filter(AcceptedBindFacts::admits_session_calls) {
                 let conversation_key = &facts.identity.conversation_key;
                 let last_route = !planes.routes.carries_conversation(conversation_key);
                 match facts.scope.as_ref() {
@@ -3477,15 +3525,10 @@ async fn handle_frame(
                             }
                         }
                     }
-                    None => {
-                        // A conversation's computer grants end with its last
-                        // route: another route may still carry the same
-                        // conversation.
-                        if last_route {
-                            planes.management.end_conversation(conversation_key);
-                            end_call_conversation(planes, conversation_key);
-                            planes.image_handles.end_conversation(conversation_key);
-                        }
+                    None if last_route => {
+                        planes.management.end_conversation(conversation_key);
+                        end_call_conversation(planes, conversation_key);
+                        planes.image_handles.end_conversation(conversation_key);
                         if let Some(config) = planes.browser_config.as_ref() {
                             planes.sessions.teardown_route(
                                 conversation_key,
@@ -3494,6 +3537,7 @@ async fn handle_frame(
                             );
                         }
                     }
+                    None => {}
                     // A route under a session scope closing is not the session
                     // ending: a client reconnect or a daemon restart closes it
                     // too, and the agent's browser and grants must survive
@@ -3728,6 +3772,11 @@ async fn handle_route_request(
         )
         .await;
     };
+    if facts.surface == RouteSurface::Management
+        && management_dispatch::refuses_image_resolve(&frame, &facts)
+    {
+        return management_dispatch::deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
     if facts
         .scope
         .as_ref()
@@ -3816,7 +3865,7 @@ async fn handle_route_request(
         }
         return Box::pin(handle_keyed_tool_request_inner(frame, writer, planes)).await;
     }
-    if private_content::is_broca(&facts.principal) {
+    if private_content::is_broca(&facts.principal) && !facts.is_runner_head_route() {
         // The broker's privacy decision must not queue behind a browser action or
         // consent drain. Its management route has no other authority.
         let request: Option<Value> = serde_json::from_slice(&frame.body).ok();
@@ -4064,26 +4113,9 @@ pub async fn resume_browser_handoff_for_test(planes: &Planes, identity: &RouteId
     resume_browser_handoff(planes, identity).await
 }
 
-/// Refuse a call that would act in a conversation, made by a caller not
-/// admitted to act in one.
-///
-/// Cerebellum's standing permissions (site grants, app grants, the takeover
-/// grant) are keyed on the conversation a person gave them in. A route names
-/// its conversation at bind, and every first-party module may open a route
-/// under any conversation, so the key alone would let other first-party modules
-/// or a `direct` plugin reuse a permission the person gave someone else,
-/// without being asked. Only the supervising module carries sessions to
-/// cerebellum; everyone else is refused here.
-///
-/// Why at dispatch rather than at bind: a bind says who opened the route and
-/// under which conversation, not which call will follow, and the operator's
-/// own operations (see `is_operator_operation`) are legitimately served to
-/// `direct` desk tools on routes that name a conversation. Refusing the bind
-/// would refuse those too. So the bind is kept and every request is checked
-/// against the daemon-stamped principal, at the one point in each surface's
-/// handler where the request's name is known and nothing has yet read a grant,
-/// asked a person or reserved a journal entry. The check reads only the
-/// principal, so no fact a caller supplies can satisfy it.
+/// A bind's conversation string alone cannot authorize use of another chat's
+/// permissions. Session admission reads only daemon-stamped facts, while the
+/// operator's own operations may still run outside a conversation.
 async fn send_session_caller_not_admitted(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
@@ -4145,20 +4177,6 @@ fn wall_clock_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Value) {
-    let Some(scope_ref) = private_content::capture_scope(facts) else {
-        return;
-    };
-    let capture = image_handles::Capture {
-        scope_ref,
-        conversation_key: facts.identity.conversation_key.clone(),
-        now_ms: wall_clock_ms(),
-    };
-    if let Some(handle) = planes.image_handles.mint(reply, &capture) {
-        reply["image_handle"] = json!(handle);
-    }
-}
-
 /// The line the model reads when its screenshot has no handle: the bytes were
 /// returned, but a resolve has to send them back in one frame and they are
 /// larger than that frame allows. The image itself is never re-encoded for
@@ -4166,7 +4184,7 @@ fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Val
 const NO_HANDLE_NOTE: &str =
     "This screenshot is too large to be resolved by handle; take a viewport screenshot instead.";
 
-/// Whether `reply` carries a screenshot that `mint_image_handle` left without
+/// Whether `reply` carries a screenshot that minting left without
 /// one only because it is over the size limit. A reply that got a handle, or
 /// that has no image at all, is not this.
 fn should_say_no_handle(reply: &Value) -> bool {
@@ -4182,29 +4200,37 @@ fn should_say_no_handle(reply: &Value) -> bool {
         })
 }
 
-/// `mint_image_handle` with an explicit capture scope, for the wire fixtures:
-/// they mint a handle for a scope they choose instead of a bound route.
+/// Mint through the production path for wire fixtures. Reuse the bind's stamp
+/// when it names the capture scope, so a fixture cannot lose the real epoch.
 pub fn mint_image_handle_for_test(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     scope_ref: &str,
     reply: Value,
 ) -> Value {
-    // Mint through the production path, with the capture scope the fixture
-    // chose, so a fixture cannot testify to a handle production would not mint.
-    let facts = facts.clone().with_scope(Some(
-        subc_protocol::scope::ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "prefrontal".to_owned(),
-            },
-            scope_ref,
-            1,
-            subc_protocol::scope::ScopeKind::Head,
-        )
-        .with_owner_authorized(true),
-    ));
+    let fixture_facts;
+    let facts = if facts
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| stamp.scope_ref == scope_ref)
+    {
+        facts
+    } else {
+        fixture_facts = facts.clone().with_scope(Some(
+            subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".to_owned(),
+                },
+                scope_ref,
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_owner_authorized(true),
+        ));
+        &fixture_facts
+    };
     let mut reply = reply;
-    mint_image_handle(planes, &facts, &mut reply);
+    image_handles::mint_reply(planes, facts, &mut reply);
     reply
 }
 

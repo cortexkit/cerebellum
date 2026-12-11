@@ -116,22 +116,22 @@ impl RouteBindings {
         }
     }
 
-    /// Whether any bound route carries this conversation. Two routes may carry
-    /// one conversation, so a conversation ends only when its last route does.
+    /// Only a route admitted to act in a conversation can keep it alive.
+    /// Another caller's bind may carry the same string as an attribution label.
     pub(super) fn carries_conversation(&self, conversation_key: &str) -> bool {
         self.inner.read().ok().is_some_and(|routes| {
-            routes
-                .values()
-                .any(|facts| facts.identity.conversation_key == conversation_key)
+            routes.values().any(|facts| {
+                facts.admits_session_calls() && facts.identity.conversation_key == conversation_key
+            })
         })
     }
 
-    /// Whether any bound route was stamped with this session scope.
+    /// Whether any admitted session route was stamped with this scope.
     pub(super) fn carries_scope(&self, key: &scope_watch::ScopeKey) -> bool {
         !self.conversations_under_scope(key).is_empty()
     }
 
-    /// The conversations of the bound routes stamped with this session scope.
+    /// The admitted conversations of the routes stamped with this session scope.
     pub(super) fn conversations_under_scope(
         &self,
         key: &scope_watch::ScopeKey,
@@ -141,6 +141,7 @@ impl RouteBindings {
             .map(|routes| {
                 routes
                     .values()
+                    .filter(|facts| facts.admits_session_calls())
                     .filter(|facts| facts.scope.as_ref().is_some_and(|stamp| key.names(stamp)))
                     .map(|facts| facts.identity.conversation_key.clone())
                     .collect()
@@ -157,6 +158,7 @@ impl RouteBindings {
             .read()
             .expect("route bindings lock poisoned")
             .iter()
+            .filter(|(_, facts)| facts.admits_session_calls())
             .filter(|(_, facts)| {
                 facts.scope.as_ref().is_some_and(|stamp| {
                     stamp.kind == subc_protocol::scope::ScopeKind::Head && key.names(stamp)
@@ -209,6 +211,42 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
+            let surface = RouteSurface::from_target(&target);
+            let runner_head = if surface == RouteSurface::Tools
+                && principal
+                    .as_ref()
+                    .is_some_and(cerebellum_core::principal::is_session_runner)
+            {
+                if scope
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker)
+                {
+                    return send_route_error(
+                        writer,
+                        frame.header.ver,
+                        0,
+                        0,
+                        frame.header.corr,
+                        SESSION_CALLER_NOT_ADMITTED,
+                        "a runner's worker scope is not served browser, computer or ability tools",
+                    )
+                    .await;
+                }
+                if !scope.as_ref().is_some_and(|stamp| {
+                    cerebellum_core::identity::runner_head_scope_admitted(stamp, &principal)
+                }) {
+                    return send_principal_denied(
+                        writer,
+                        frame.header.ver,
+                        frame.header.corr,
+                        &principal,
+                    )
+                    .await;
+                }
+                true
+            } else {
+                false
+            };
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
@@ -218,6 +256,7 @@ pub(super) async fn handle_control_request(
             // First-party binds are admitted without it, and they are the busiest
             // binders, so they must not drive catalog re-reads.
             let view_reader = !trust.is_first_party()
+                && !runner_head
                 && route_bindings
                     .display
                     .admits_view_reader(principal.as_ref(), &target)
@@ -231,6 +270,7 @@ pub(super) async fn handle_control_request(
             }
             if private_content::is_broca(&principal)
                 && !private_content::bind_admitted(&principal, &target)
+                && !runner_head
             {
                 return send_principal_denied(
                     writer,
@@ -247,6 +287,7 @@ pub(super) async fn handle_control_request(
                 cerebellum_core::identity::codemode_carrier_candidate(stamp, &principal, &mode)
             });
             if !trust.is_first_party()
+                && !runner_head
                 && !run_candidate
                 && !scope.as_ref().is_some_and(|stamp| {
                     cerebellum_core::identity::flow_carrier_admitted(stamp, &principal)
@@ -275,6 +316,7 @@ pub(super) async fn handle_control_request(
                         &principal,
                         scope.as_ref(),
                         admission_facts.as_ref(),
+                        surface,
                     )
                 })
             {

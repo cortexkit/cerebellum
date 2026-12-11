@@ -15,7 +15,7 @@ use cerebellum::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
 
@@ -220,6 +220,7 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
         JournalPersistence::Isolated,
     );
     let (writer, mut output) = tokio::sync::mpsc::channel(8);
+    assert!(planes.scopes.control.connect(&writer));
     // A status call binds the fixture's tool route.
     handle_tool_request_for_test_with_planes(
         Frame::build(
@@ -301,6 +302,37 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
     handle_frame_for_test(request.clone(), &writer, &planes)
         .await
         .unwrap();
+    let describe = output.recv().await.unwrap();
+    assert_eq!(
+        (describe.header.ty, describe.header.channel),
+        (FrameType::Request, 0)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&describe.body).unwrap(),
+        json!({
+            "op":"scope.describe", "owner":{"kind":"reserved","module_id":"prefrontal"}, "ref":CAPTURE_SCOPE
+        })
+    );
+    handle_frame_for_test(
+        Frame::build(
+            FrameType::Response,
+            cerebellum::control_flags(),
+            0,
+            0,
+            describe.header.corr,
+            serde_json::to_vec(&json!({
+                "op":"scope.describe", "status":"live", "scope_epoch":1,
+                "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                "scope": head_stamp(),
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+        &writer,
+        &planes,
+    )
+    .await
+    .unwrap();
     let reply = output.recv().await.unwrap();
     assert!(
         reply.header.flags.is_binary(),
@@ -473,7 +505,7 @@ async fn closing_the_conversations_last_route_drops_its_handles() {
     );
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &[CAPTURE_SCOPE],
             cerebellum::wall_clock_ms_for_test()
@@ -593,6 +625,134 @@ async fn a_non_broca_caller_cannot_resolve_a_handle() {
         !body.to_string().contains(&handle),
         "the refusal names the handle it refused: {body}"
     );
+}
+
+/// A first-party caller other than `reserved:broca` can bind a management
+/// route, but `image.resolve` refuses it before looking at the handle, as
+/// `private_content.query` does.
+#[tokio::test]
+async fn a_first_party_management_caller_other_than_broca_cannot_resolve() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (fixture, mut fixture_output) = tokio::sync::mpsc::channel(4);
+    bind_tool_route(&planes, &fixture).await;
+    fixture_output.recv().await.unwrap();
+    let handle = held_reply(&planes, CAPTURE_SCOPE)["image_handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    assert!(planes.scopes.control.connect(&writer));
+    bind_management(
+        &planes,
+        &writer,
+        Principal::Direct,
+        "direct-conversation",
+        Some(head_stamp()),
+    )
+    .await;
+    let bound = output.recv().await.unwrap();
+    assert_eq!(bound.header.ty, FrameType::Response, "the direct bind");
+    assert!(planes.routes.accepted_bind_for_test(10, 1).is_some());
+    let (ty, body) = management(
+        &planes,
+        22,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": handle, "scope_ref": CAPTURE_SCOPE},
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
+    assert!(
+        output.try_recv().is_err(),
+        "a refused caller still made the module ask the daemon about the scope"
+    );
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+/// The orchestrator's worker-stamped management route is refused before the
+/// worker preflight would ask the daemon about the worker's parent head.
+#[tokio::test]
+async fn a_worker_stamped_management_route_is_refused_before_any_describe() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    assert!(planes.scopes.control.connect(&writer));
+    let prefrontal = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    let worker = ScopeStamp::new(prefrontal.clone(), "worker-scope", 1, ScopeKind::Worker)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some("worker-agent".into())))
+        .with_parent(Some(ScopeParent::new(prefrontal.clone(), CAPTURE_SCOPE, 1)));
+    bind_management(
+        &planes,
+        &writer,
+        prefrontal,
+        "worker-conversation",
+        Some(worker),
+    )
+    .await;
+    let bound = output.recv().await.unwrap();
+    assert_eq!(bound.header.ty, FrameType::Response, "the worker bind");
+    let (ty, body) = management(
+        &planes,
+        23,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": "worker-scope"},
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
+    assert!(
+        output.try_recv().is_err(),
+        "the refused resolve still asked the daemon about the worker's parent"
+    );
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+/// A non-Broca caller's `image.resolve` is refused for its caller even when
+/// the request would also fail validation, so the refusal never depends on
+/// how the request was written.
+#[tokio::test]
+async fn a_non_broca_resolve_with_an_extra_field_is_refused_for_its_caller() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let (writer, mut output) = tokio::sync::mpsc::channel(4);
+    bind_management(
+        &planes,
+        &writer,
+        Principal::Direct,
+        "direct-conversation",
+        Some(head_stamp()),
+    )
+    .await;
+    assert_eq!(output.recv().await.unwrap().header.ty, FrameType::Response);
+    let (ty, body) = management(
+        &planes,
+        24,
+        json!({
+            "method": "image.resolve",
+            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": CAPTURE_SCOPE},
+            "extra": true,
+        }),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "principal_denied", "{body}");
 }
 
 /// `reserved:broca` on its management route may call the two operations it
@@ -754,7 +914,7 @@ async fn a_runs_handle_resolves_through_its_head() {
     // The handle itself resolves only when the run's scope is in the union.
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["head-scope", "run-scope"],
             cerebellum::wall_clock_ms_for_test()
@@ -762,7 +922,7 @@ async fn a_runs_handle_resolves_through_its_head() {
         .is_some());
     assert!(planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["head-scope"],
             cerebellum::wall_clock_ms_for_test()

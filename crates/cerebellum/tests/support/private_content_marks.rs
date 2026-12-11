@@ -805,7 +805,7 @@ async fn legacy_private_content_mark_answers_for_the_current_prefrontal_session(
         stamp.owner = principal("prefrontal").unwrap();
         let new = facts("prefrontal").with_scope(Some(stamp));
         assert!(new.agent_project_id_attested);
-        let scope_ref = private_content::capture_scope(&new).unwrap();
+        let scope_ref = new.scope.as_ref().unwrap().scope_ref.clone();
         planes.routes.insert(1, 1, new);
         assert_eq!(
             query(&planes, &scope_ref).await,
@@ -1430,7 +1430,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             .record("fixture", "default", "https://example.com")
             .unwrap();
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        mint_image_handle(&planes, &capture_facts, &mut image);
+        crate::image_handles::mint_reply(&planes, &capture_facts, &mut image);
         let handle = image["image_handle"]
             .as_str()
             .expect("minted handle")
@@ -1460,7 +1460,8 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
         assert_eq!(query(&planes, "head").await["sources"], json!([source]));
 
         planes.routes.insert(8, 1, facts("broca"));
-        handle_route_request(
+        assert!(planes.scopes.control.connect(&tx));
+        let dispatch = handle_route_request(
             request(
                 8,
                 json!({"method":"image.resolve", "params":{
@@ -1469,9 +1470,33 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             ),
             &tx,
             &planes,
-        )
-        .await
-        .unwrap();
+        );
+        let answer_describes = async {
+            for scope_ref in ["withheld", "head"] {
+                let query = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (query.header.ty, query.header.channel),
+                    (FrameType::Request, 0)
+                );
+                let request: Value = serde_json::from_slice(&query.body).unwrap();
+                assert_eq!(request["ref"], scope_ref);
+                assert!(planes.scopes.control.deliver(
+                    query.header.corr,
+                    scope_watch::ControlAnswer::Response(json!({
+                        "op":"scope.describe", "status":"live", "scope_epoch":1,
+                        "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                        "scope": ScopeStamp::new(
+                            principal("prefrontal").unwrap(), scope_ref, 1, ScopeKind::Head,
+                        ),
+                    }))
+                ));
+            }
+        };
+        let (dispatched, ()) = tokio::join!(dispatch, answer_describes);
+        dispatched.unwrap();
         let resolved = rx.recv().await.unwrap();
         assert!(resolved.header.flags.is_binary());
         assert!(resolved.body.ends_with(b"pixels"));

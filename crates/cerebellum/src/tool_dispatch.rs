@@ -440,8 +440,11 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .scope
             .as_ref()
             .map(call_records::ScopeIdentity::from_stamp);
-        // Stored on a new record only; the record is still found by the
-        // route's principal and the call key alone.
+        let scope = if facts.is_runner_head_route() {
+            call_records::CallScope::Required(scope.expect("admitted runner has a head stamp"))
+        } else {
+            call_records::CallScope::Recorded(scope)
+        };
         let origin = origin.clone();
         let ability_agent =
             ability_tool.then(|| crate::ability_use::agent(&facts).map(str::to_owned));
@@ -622,6 +625,18 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 "a call with this call_key started and no reply was recorded (the module \
                  restarted or the route closed first); it may or may not have run, and it is \
                  not run again",
+            )
+            .await;
+        }
+        Begin::ScopeMismatch => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "unknown_call",
+                "no call record with this call_key belongs to this scope",
             )
             .await;
         }
@@ -1680,7 +1695,7 @@ pub(super) async fn handle_tool_request_inner(
             arguments,
         )
         .await;
-        mint_image_handle(planes, &accepted_facts, &mut result);
+        image_handles::mint_reply(planes, &accepted_facts, &mut result);
         if should_say_no_handle(&result) {
             tool_result::image_handle_note(NO_HANDLE_NOTE.to_owned());
         }
@@ -1711,7 +1726,7 @@ pub(super) async fn handle_tool_request_inner(
             mut value,
             plane: Some(plane),
         } => {
-            mint_image_handle(planes, &accepted_facts, &mut value);
+            image_handles::mint_reply(planes, &accepted_facts, &mut value);
             if matches!(plane, private_content::ReplyPlane::OwnBrowser)
                 && should_say_no_handle(&value)
             {

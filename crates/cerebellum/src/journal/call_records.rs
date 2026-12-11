@@ -738,9 +738,16 @@ pub enum Begin {
     },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
+    /// The caller must match the recorded scope but has no record in that scope.
+    ScopeMismatch,
     /// No record can be written, so the call is not run: it could not be
     /// protected against a resend.
     Unavailable(CallRecordError),
+}
+
+pub(crate) enum CallScope {
+    Recorded(Option<ScopeIdentity>),
+    Required(ScopeIdentity),
 }
 
 /// What is known about a call, for `tool.withdraw`.
@@ -1326,7 +1333,7 @@ impl CallRecords {
             principal,
             call_key,
             conversation_key,
-            scope,
+            CallScope::Recorded(scope),
             origin,
             now_ms,
             None,
@@ -1341,11 +1348,15 @@ impl CallRecords {
         principal: &str,
         call_key: &str,
         conversation_key: &str,
-        scope: Option<ScopeIdentity>,
+        scope: CallScope,
         origin: CallOriginRecord,
         now_ms: u64,
         ability_agent: Option<Option<String>>,
     ) -> Begin {
+        let (scope, must_match) = match scope {
+            CallScope::Recorded(scope) => (scope, false),
+            CallScope::Required(scope) => (Some(scope), true),
+        };
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1353,6 +1364,12 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
+            // A runner can open routes for several chats under one principal.
+            // Check the stamped scope (including epoch) before revealing any
+            // facts about the original call or replaying its reply.
+            if must_match && entry.record.scope != scope {
+                return Begin::ScopeMismatch;
+            }
             if (ability_agent.is_some() || entry.ability_agent.is_some())
                 && (!matches!(&ability_agent, Some(Some(_)))
                     || entry.ability_agent != ability_agent

@@ -83,10 +83,8 @@ pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
     } else {
         stamp.owner_authorized
             && cerebellum_core::principal::is_prefrontal(&stamp.owner)
-            && head
-                .principal
-                .as_ref()
-                .is_some_and(cerebellum_core::principal::is_prefrontal)
+            && (cerebellum_core::principal::admits_session_calls(&head.principal)
+                || (head.is_runner_head_route() && head.acts_as_agent))
             && stamp.attributes.flow_id.is_none()
     };
     let agent = stamp.attributes.agent_id.as_deref()?;
