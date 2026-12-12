@@ -1,6 +1,7 @@
 //! Settings operations for per-agent ability access.
 
 mod grant;
+mod listing;
 #[cfg(feature = "test-support")]
 mod packaged;
 
@@ -21,6 +22,8 @@ use crate::ability_grants::{
     AccessState, GrantRow, NamedResolution, StoreError,
 };
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
+
+pub(crate) use listing::{listed_abilities, ListView};
 
 pub(crate) const CHOICES: &str = "ability_access.choices";
 pub(crate) const GRANT: &str = "ability_access.grant";
@@ -216,10 +219,66 @@ pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
     })
 }
 
+pub(crate) enum ResolvedPackage {
+    Local(Package),
+    Applied(reconcile::SelectedCopy),
+}
+
+impl ResolvedPackage {
+    pub(crate) fn package(&self) -> &Package {
+        match self {
+            Self::Local(package) => package,
+            Self::Applied(selected) => &selected.copy.package,
+        }
+    }
+
+    pub(crate) fn selected(&self) -> Option<&reconcile::SelectedCopy> {
+        match self {
+            Self::Local(_) => None,
+            Self::Applied(selected) => Some(selected),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ResolutionError {
+    Local(PackageError),
+    Applied(reconcile::SelectionError),
+}
+
+impl ResolutionError {
+    pub(crate) fn reply(self) -> Value {
+        match self {
+            Self::Local(error) => json!({"outcome": error.code(), "detail": {
+                "field": error.field, "reason": error.reason.as_str(),
+            }}),
+            Self::Applied(error) => catalog_refusal(error.code()),
+        }
+    }
+}
+
+/// A catalog caller holds `serving` while resolving and pairing a copy with grants.
 pub(crate) fn resolve_package(
     planes: &Planes,
+    catalog: Option<&reconcile::Reconciler>,
     name: &str,
-) -> Result<Option<Package>, PackageError> {
+) -> Result<Option<ResolvedPackage>, ResolutionError> {
+    if reconcile::builtin(name) {
+        return Ok(builtins(planes.management.abilities.platform)
+            .find(|package| package.manifest()["name"] == name)
+            .map(ResolvedPackage::Local));
+    }
+    if let Some(catalog) = catalog {
+        if let Some(selected) = catalog.select(name).map_err(ResolutionError::Applied)? {
+            return Ok(Some(ResolvedPackage::Applied(selected)));
+        }
+    }
+    resolve_local(planes, name)
+        .map(|local| local.map(ResolvedPackage::Local))
+        .map_err(ResolutionError::Local)
+}
+
+pub(crate) fn resolve_local(planes: &Planes, name: &str) -> Result<Option<Package>, PackageError> {
     let Some((scope, _package)) = ability_name_parts(name) else {
         return Ok(None);
     };
@@ -237,12 +296,6 @@ pub(crate) fn resolve_package(
     }
     let _ = scope;
     Ok(None)
-}
-
-pub(crate) fn package_refusal(error: PackageError) -> Value {
-    json!({"outcome": error.code(), "detail": {
-        "field": error.field, "reason": error.reason.as_str(),
-    }})
 }
 
 fn state(row: Option<&GrantRow>) -> AccessState {
@@ -362,37 +415,16 @@ async fn dispatch(
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
-    let platform = planes.management.abilities.platform;
-    let catalog = reconcile::catalog(planes, params.ability)?;
     if method == LIST {
+        let catalog = reconcile::installations(planes)?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let rows: BTreeMap<_, _> = store
-            .rows_for_agent(params.agent_id)?
-            .into_iter()
-            .map(|row| (row.ability.clone(), row))
-            .collect();
-        let abilities: BTreeMap<_, _> = builtins(platform)
-            .map(|package| {
-                let manifest = package.manifest();
-                let version = AbilityVersion::from_package(&package);
-                let row = covering(rows.get(&version.ability), &version);
-                let entry = json!({
-                    "ability": version.ability,
-                    "acts": version.acts,
-                    "durable": row.is_some_and(GrantRow::durable),
-                    "state": state(row).as_str(),
-                    "title": manifest["title"],
-                    "version": manifest["version"],
-                });
-                (version.ability, entry)
-            })
-            .collect();
-        return Ok(Some(
-            json!({"result": {"abilities": abilities.into_values().collect::<Vec<_>>()}}),
-        ));
+        let abilities =
+            listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
+        return Ok(Some(json!({"result": {"abilities": abilities}})));
     }
 
-    let resolve = || resolve_package(planes, params.ability);
+    let catalog = reconcile::catalog(planes, params.ability)?;
+    let resolve = || resolve_package(planes, catalog, params.ability);
     let publish = |change| planes.calls.events.ability_access_changed(change);
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
@@ -412,44 +444,28 @@ async fn dispatch(
         let state = store.revoke_named(
             params.agent_id,
             params.ability,
-            resolve,
+            || resolve_local(planes, params.ability),
             invalidate_external,
             publish,
         )?;
         return Ok(Some(json!({"result": {"state": state.as_str()}})));
     }
 
-    let (package, grant, selected) = {
+    let (resolved, grant) = {
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let selected = match catalog
-            .map(|catalog| catalog.select(params.ability))
-            .transpose()
-        {
-            Ok(selected) => selected.flatten(),
-            Err(error) => return Ok(Some(catalog_refusal(error.code()))),
-        };
-        if let Some(selected) = selected {
-            let grant = store.snapshot(params.agent_id, params.ability)?;
-            (None, grant, Some(selected))
-        } else {
-            match store.resolve_named(
-                params.agent_id,
-                params.ability,
-                resolve,
-                invalidate_external,
-                publish,
-            )? {
-                NamedResolution::Resolved { ability, grant } => (Some(ability), *grant, None),
-                NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
-                NamedResolution::Invalid(error) => return Ok(Some(package_refusal(error))),
-            }
+        match store.resolve_named(
+            params.agent_id,
+            params.ability,
+            resolve,
+            invalidate_external,
+            publish,
+        )? {
+            NamedResolution::Resolved { ability, grant } => (ability, *grant),
+            NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
+            NamedResolution::Invalid(error) => return Ok(Some(error.reply())),
         }
     };
-    let package = selected
-        .as_ref()
-        .map(|selected| &selected.copy.package)
-        .or(package.as_ref())
-        .expect("settings resolved an ability");
+    let package = resolved.package();
     if let Some(request) = params.grant {
         let call = grant::Call {
             frame,
@@ -465,7 +481,7 @@ async fn dispatch(
                 package,
                 grant.stamp,
                 request,
-                selected.as_ref().map(|copy| &copy.identity),
+                resolved.selected().map(|copy| &copy.identity),
             )
             .await;
     }

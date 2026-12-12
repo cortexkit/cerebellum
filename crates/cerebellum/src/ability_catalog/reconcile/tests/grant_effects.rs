@@ -22,7 +22,7 @@ use subc_protocol::{
 };
 use tokio::sync::mpsc;
 
-fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
+pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
     let applied = install.applied.get();
     let copy = install.copies.load(&applied.packages[ROOT].copy).unwrap();
     let version = AbilityVersion::from_package(&copy.package);
@@ -55,7 +55,7 @@ fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
     )
 }
 
-fn seed(install: &Reconciler, row: GrantRow) {
+pub(super) fn seed(install: &Reconciler, row: GrantRow) {
     let stamp = install
         .grants
         .snapshot(&row.agent_id, &row.ability)
@@ -365,7 +365,18 @@ fn tool_facts(flow: bool) -> AcceptedBindFacts {
     facts
 }
 
-async fn invoke(planes: &Planes, name: &str, flow: bool) -> Frame {
+pub(super) async fn invoke(planes: &Planes, name: &str, flow: bool) -> Frame {
+    // This would fail input validation without the commit or withdrawn check.
+    invoke_with_args(planes, name, "sample.read", false.into(), flow).await
+}
+
+pub(super) async fn invoke_with_args(
+    planes: &Planes,
+    name: &str,
+    action: &str,
+    input: Value,
+    flow: bool,
+) -> Frame {
     let facts = tool_facts(flow);
     planes.routes.insert(20, 1, facts.clone());
     let frame = Frame::build(
@@ -378,15 +389,18 @@ async fn invoke(planes: &Planes, name: &str, flow: bool) -> Frame {
     )
     .unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
-    // This would fail input validation without the commit or withdrawn check.
-    let args = json!({"ability":name,"action":"sample.read","input":false});
-    crate::ability_use::handle(&frame, &writer, &facts, planes, Some(&args))
+    let args = json!({"ability":name,"action":action,"input":input});
+    crate::call_context::CALL_DEADLINE
+        .scope(
+            Instant::now() + Duration::from_secs(10),
+            crate::ability_use::handle(&frame, &writer, &facts, planes, Some(&args)),
+        )
         .await
         .unwrap();
     outgoing.try_recv().unwrap()
 }
 
-async fn settings(planes: &Planes, method: &str, params: Value) -> Frame {
+pub(super) async fn settings(planes: &Planes, method: &str, params: Value) -> Frame {
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("test", "catalog"),
         Some(Principal::Direct),
@@ -410,7 +424,7 @@ async fn settings(planes: &Planes, method: &str, params: Value) -> Frame {
         .unwrap()
 }
 
-fn reply(frame: &Frame) -> Value {
+pub(super) fn reply(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 

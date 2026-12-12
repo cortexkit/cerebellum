@@ -29,7 +29,7 @@ fn digest(bytes: &[u8]) -> String {
 
 pub(super) struct Fixture {
     pub(super) ability: Value,
-    module: Vec<u8>,
+    pub(super) module: Vec<u8>,
     pub(super) ck: Value,
     extra: Vec<(String, Vec<u8>)>,
 }

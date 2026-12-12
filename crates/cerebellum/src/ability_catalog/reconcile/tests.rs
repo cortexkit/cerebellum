@@ -3,6 +3,7 @@ use std::{fs, path::PathBuf, time::Duration};
 use cortexkit_test_support::ScratchDir;
 
 mod grant_effects;
+mod lookup;
 
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
@@ -124,6 +125,16 @@ impl Home {
     fn copy(&self, entry: &Value) -> PathBuf {
         self.file("packages")
             .join(entry["archive_sha256"].as_str().unwrap())
+    }
+
+    pub(crate) fn corrupt_applied_module(&self, install: &Reconciler) {
+        let applied = install.applied_snapshot();
+        let digest = &applied.packages[ROOT].copy.pin.archive_sha256;
+        fs::write(
+            self.file("packages").join(digest).join("module.wasm"),
+            b"corrupt",
+        )
+        .unwrap();
     }
 
     fn grant_document(&self) -> PathBuf {

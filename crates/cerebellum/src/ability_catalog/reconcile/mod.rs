@@ -8,7 +8,9 @@ mod snapshot;
 mod stage;
 
 pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT, WITHDRAWN_FORMAT};
-pub(crate) use selection::{builtin, catalog, retryable_error, CatalogIdentity, SelectionError};
+pub(crate) use selection::{
+    builtin, catalog, installations, retryable_error, CatalogIdentity, SelectedCopy, SelectionError,
+};
 
 use std::{
     io,

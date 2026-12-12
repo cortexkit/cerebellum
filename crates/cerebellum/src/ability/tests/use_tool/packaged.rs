@@ -51,10 +51,9 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
 
 #[cfg(feature = "test-support")]
 fn seed(fixture: &Fixture) {
-    let package =
-        crate::management_dispatch::ability_access::resolve_package(&fixture.planes, NAME)
-            .unwrap()
-            .unwrap();
+    let package = crate::management_dispatch::ability_access::resolve_local(&fixture.planes, NAME)
+        .unwrap()
+        .unwrap();
     let version = AbilityVersion::from_package(&package);
     let snapshot = fixture.store().snapshot(AGENT, NAME).unwrap();
     let row = GrantRow {

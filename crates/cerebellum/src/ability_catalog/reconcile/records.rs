@@ -41,6 +41,8 @@ pub(crate) struct InstalledPackage {
     pub(crate) title: String,
     pub(crate) reach_digest: String,
     pub(crate) acts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operations: Option<Vec<String>>,
     pub(crate) unsupported: Option<Unsupported>,
     pub(crate) revoked: bool,
 }
@@ -76,9 +78,26 @@ impl InstalledPackage {
                 .into(),
             reach_digest: version.reach_digest,
             acts: version.acts,
+            operations: Some(
+                manifest["operations"]
+                    .as_array()
+                    .expect("validated operations")
+                    .iter()
+                    .map(|operation| {
+                        operation["name"]
+                            .as_str()
+                            .expect("validated operation name")
+                            .to_owned()
+                    })
+                    .collect(),
+            ),
             unsupported,
             revoked: false,
         }
+    }
+
+    pub(crate) fn is_root(&self) -> bool {
+        self.copy.pin.root
     }
 }
 

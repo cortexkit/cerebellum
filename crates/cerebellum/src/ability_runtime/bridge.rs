@@ -22,7 +22,8 @@ use super::{
     request, Failure, PlaneCall, Progress, SeamOutcome,
 };
 use crate::{
-    ability_grants::InvocationGuard, AcceptedBindFacts, CancelHandle, Planes, TerminalArbiter,
+    ability_catalog::copy_store::LoadedCopy, ability_grants::InvocationGuard, AcceptedBindFacts,
+    CancelHandle, Planes, TerminalArbiter,
 };
 
 pub(crate) const INFLIGHT_GRACE: Duration = Duration::from_secs(2);
@@ -81,10 +82,30 @@ pub(crate) struct Invocation<'a> {
     pub(crate) acts: bool,
 }
 
+pub(crate) enum GuestModule {
+    Fixture(Vec<u8>),
+    Installed(Arc<LoadedCopy>),
+}
+
+impl From<Vec<u8>> for GuestModule {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Fixture(bytes)
+    }
+}
+
+impl GuestModule {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Fixture(bytes) => bytes,
+            Self::Installed(copy) => copy.package.module_bytes().expect("verified guest module"),
+        }
+    }
+}
+
 impl Invocation<'_> {
     pub(crate) async fn run(
         self,
-        module: Vec<u8>,
+        module: impl Into<GuestModule>,
         action: String,
         input: Value,
         progress: &mut Progress,
@@ -96,14 +117,18 @@ impl Invocation<'_> {
         let sandbox_cancel = cancel.clone();
         let guard = Arc::clone(&self.guard);
         let deadline = self.deadline.into_std();
+        // The worker can outlive the waiting future. Move the copy hold into
+        // the worker so retirement waits for the guest even if the caller stops.
+        let module = module.into();
         let mut sandbox = tokio::task::spawn_blocking(move || {
-            let Ok(module) = Module::load(&module) else {
-                guard.end("ability_module_invalid");
+            let Ok(compiled) = Module::load(module.bytes()) else {
+                super::MODULE_INVALIDS.fetch_add(1, super::Relaxed);
+                guard.end(super::MODULE_INVALID);
                 return None;
             };
             let input = serde_json::to_vec(&input).expect("JSON values serialize");
             let outcome =
-                module.invoke(&action, &input, deadline, &sandbox_cancel, &Handler(sender));
+                compiled.invoke(&action, &input, deadline, &sandbox_cancel, &Handler(sender));
             guard.end(match &outcome.result {
                 Ok(_) => "ok",
                 Err(error) => error.code(),
@@ -198,7 +223,7 @@ impl Invocation<'_> {
             Ok(Some(Outcome {
                 result: Err(error), ..
             })) => Err(packaged::failed(error, ending, &self.guard)),
-            Ok(None) => Err(super::refusal("ability_module_invalid")),
+            Ok(None) => Err(super::refusal(super::MODULE_INVALID)),
             Err(_) => Err(packaged::failed(
                 InvokeError::Trapped {
                     kind: TrapKind::Runtime,

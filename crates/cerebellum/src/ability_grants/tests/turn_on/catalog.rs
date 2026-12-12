@@ -126,3 +126,50 @@ async fn catalog_v2_card_cannot_join_v1_and_only_the_current_card_can_grant() {
 async fn catalog_card_cannot_grant_after_publisher_revocation() {
     offer_then_change("1.0.0", "first", true).await;
 }
+
+#[tokio::test]
+async fn catalog_card_cannot_grant_after_copy_alteration() {
+    let home = Home::new();
+    let catalog = home.load();
+    let store = grant_store(&catalog);
+    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    let selected = catalog.select(ROOT).unwrap().unwrap();
+    let package = &selected.copy.package;
+    let service = cingulate();
+    let desk = ConsentDesk::new(Arc::new(service.clone()));
+    let call = live("first");
+    let mut session = desk.session(&call).await.unwrap();
+    service.then(wire::CONSENT_REQUEST, raised(ASK));
+    let filing = store
+        .file_turn_on_with_identity(
+            &mut session,
+            package,
+            offer(package, &["a"]).await,
+            None,
+            Some(&selected.identity),
+        )
+        .await
+        .unwrap();
+
+    home.corrupt_applied_module(&catalog);
+    let settle = TurnOnSettlement {
+        grants: store,
+        resolve: &|_| panic!("the offer has a catalog identity"),
+        choices: &sources(&["a"]),
+        publish: &|_| panic!("an altered copy cannot save a grant"),
+        catalog: Some(&catalog),
+    };
+    service.then(
+        wire::CONSENT_AWAIT,
+        Reply::Result(allow(&filing.offered, first(&filing.offered))),
+    );
+    let answer = settle
+        .await_filed(&mut session, &filing, PARK, pending())
+        .await;
+    assert_eq!(
+        answer.denial_reply().unwrap()["detail"]["reason"],
+        "ability_copy_invalid"
+    );
+    assert!(store.snapshot(AGENT, ROOT).unwrap().row.is_none());
+    assert_eq!(reports_queued(&catalog), 0);
+}

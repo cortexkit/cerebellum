@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cerebellum_ability::{package::builtin_manifest, TOKENS};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ use super::{
         copy_store::{CopyInvalid, LoadedCopy},
         report_intent::{Intent, Kind},
     },
-    records::{InstalledPackage, Unsupported},
+    records::{AppliedSnapshot, InstalledPackage, Unsupported},
     Reconciler,
 };
 
@@ -37,7 +37,7 @@ impl CatalogIdentity {
 
 pub(crate) struct SelectedCopy {
     pub(crate) identity: CatalogIdentity,
-    pub(crate) copy: LoadedCopy,
+    pub(crate) copy: Arc<LoadedCopy>,
 }
 
 #[derive(Debug)]
@@ -82,6 +82,10 @@ pub(crate) fn catalog<'a>(
     if builtin(name) {
         return Ok(None);
     }
+    installations(planes)
+}
+
+pub(crate) fn installations(planes: &Planes) -> Result<Option<&Reconciler>, StoreError> {
     planes
         .catalog
         .as_ref()
@@ -102,12 +106,17 @@ pub(crate) fn retryable_error() -> ErrorBody {
 }
 
 impl Reconciler {
-    pub(crate) fn installed(&self, name: &str) -> bool {
-        self.applied.get().packages.contains_key(name)
+    /// Clone the published installation set; callers pairing it with grants hold `serving`.
+    pub(crate) fn applied_snapshot(&self) -> Arc<AppliedSnapshot> {
+        self.applied.get()
     }
 
-    fn eligibility(&self, entry: &InstalledPackage) -> Result<(), SelectionError> {
-        let code = if !self.host_reviewed() {
+    pub(crate) fn installed(&self, name: &str) -> bool {
+        self.applied_snapshot().packages.contains_key(name)
+    }
+
+    pub(crate) fn unavailable(&self, entry: &InstalledPackage) -> Option<&'static str> {
+        Some(if !self.host_reviewed() {
             "ability_host_unavailable"
         } else if entry.revoked {
             "ability_version_revoked"
@@ -115,10 +124,18 @@ impl Reconciler {
             match entry.unsupported {
                 Some(Unsupported::PlatformUnlisted) => "platform_unlisted",
                 Some(Unsupported::ReachUnenforceable) => "reach_unenforceable",
-                None => return Ok(()),
+                None => return None,
             }
-        };
-        Err(SelectionError::Ineligible(code))
+        })
+    }
+
+    fn eligible_copy(&self, entry: &InstalledPackage) -> Result<LoadedCopy, SelectionError> {
+        if let Some(code) = self.unavailable(entry) {
+            return Err(SelectionError::Ineligible(code));
+        }
+        self.copies
+            .load(&entry.copy)
+            .map_err(|_| SelectionError::Ineligible(CopyInvalid::CODE))
     }
 
     fn host_reviewed(&self) -> bool {
@@ -135,34 +152,26 @@ impl Reconciler {
 
     // The caller holds the commit lock while pairing the selected copy with a grant snapshot.
     pub(crate) fn select(&self, name: &str) -> Result<Option<SelectedCopy>, SelectionError> {
-        let applied = self.applied.get();
+        let applied = self.applied_snapshot();
         let Some(entry) = applied.packages.get(name) else {
             return Ok(None);
         };
-        self.eligibility(entry)?;
-        let copy = self
-            .copies
-            .load(&entry.copy)
-            .map_err(|_| SelectionError::Ineligible(CopyInvalid::CODE))?;
+        let copy = self.eligible_copy(entry)?;
         Ok(Some(SelectedCopy {
             identity: CatalogIdentity::new(entry),
-            copy,
+            copy: Arc::new(copy),
         }))
     }
 
     /// Validate the offered identity, then eligibility and the same verified bytes used for selection.
     pub(crate) fn verify_offer(&self, offered: &CatalogIdentity) -> Result<(), SelectionError> {
-        let applied = self.applied.get();
+        let applied = self.applied_snapshot();
         let entry = applied
             .packages
             .get(&offered.name)
             .filter(|entry| CatalogIdentity::new(entry) == *offered)
             .ok_or(SelectionError::Changed)?;
-        self.eligibility(entry)?;
-        self.copies
-            .load(&entry.copy)
-            .map_err(|_| SelectionError::Ineligible(CopyInvalid::CODE))?;
-        Ok(())
+        self.eligible_copy(entry).map(drop)
     }
 
     pub(crate) fn withdrawn(&self, agent: &str, name: &str) -> Result<bool, StoreError> {
@@ -183,7 +192,7 @@ impl Reconciler {
     }
 
     pub(crate) fn revoked(&self, agent: &str, name: &str) -> Result<(), StoreError> {
-        let applied = self.applied.get();
+        let applied = self.applied_snapshot();
         if let Some(entry) = applied.packages.get(name) {
             self.report(Kind::Clear, agent, name, &entry.incarnation);
         }

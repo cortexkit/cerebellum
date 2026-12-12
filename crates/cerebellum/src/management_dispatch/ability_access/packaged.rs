@@ -11,6 +11,11 @@ pub(super) fn resolve(
     package: &str,
     platform: Platform,
 ) -> Result<Option<Package>, PackageError> {
+    // The caller supplies validated lowercase name parts. Only the applied catalog,
+    // not the fixture folder, can supply a non-built-in first-party ability.
+    if scope == "@cortexkit" {
+        return Ok(None);
+    }
     let scope = folder.join(scope);
     if !real_directory(&scope)? {
         return Ok(None);

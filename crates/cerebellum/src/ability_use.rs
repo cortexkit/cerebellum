@@ -15,13 +15,13 @@ use crate::{
     ability_grants::{
         card_picks::OfferedPicks,
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
-        AbilityGrants, GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
+        GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
     journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
     management_dispatch::ability_access::{
-        builtins, package_refusal, pick_refusal, resolve_package,
+        listed_abilities, pick_refusal, resolve_local, resolve_package, ListView,
     },
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
@@ -52,19 +52,10 @@ pub(super) fn check_replay(
         let catalog = reconcile::catalog(planes, name)?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let current = store.snapshot(agent, name)?;
-        let version = if let Some(catalog) = catalog.filter(|catalog| catalog.installed(name)) {
-            catalog
-                .select(name)
-                .ok()
-                .flatten()
-                .map(|selected| AbilityVersion::from_package(&selected.copy.package))
-        } else {
-            resolve_package(planes, name)
-                .ok()
-                .flatten()
-                .as_ref()
-                .map(AbilityVersion::from_package)
-        };
+        let version = resolve_package(planes, catalog, name)
+            .ok()
+            .flatten()
+            .map(|resolved| AbilityVersion::from_package(resolved.package()));
         Ok::<_, StoreError>(
             stamp == Some(current.stamp)
                 && version.is_some_and(|version| {
@@ -211,7 +202,7 @@ impl Call<'_> {
         store.check_usable()?;
 
         let version = |name: &str| {
-            resolve_package(self.planes, name)
+            resolve_local(self.planes, name)
                 .ok()
                 .flatten()
                 .as_ref()
@@ -255,44 +246,53 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        let (package, grant, selected) = {
+        let (resolved, grant) = {
             let catalog = reconcile::catalog(self.planes, request.ability)?;
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-            let selected = catalog
-                .map(|catalog| catalog.select(request.ability))
-                .transpose()
-                .map_err(|error| refusal(error.code()))?
-                .flatten();
-            if let (Some(catalog), Some(selected)) = (catalog, selected) {
-                let grant = store.snapshot(agent, request.ability)?;
-                if grant.row.is_none() && catalog.withdrawn(agent, request.ability)? {
-                    return Err(refusal("ability_off"));
-                }
-                (None, grant, Some(selected))
-            } else {
-                match store.resolve_named(
-                    agent,
-                    request.ability,
-                    || resolve_package(self.planes, request.ability),
-                    |_| Default::default(),
-                    publish,
-                )? {
-                    NamedResolution::Resolved { ability, grant } => (Some(ability), *grant, None),
-                    NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
-                        return Err(unknown(store, self.planes, agent)?)
+            match store.resolve_named(
+                agent,
+                request.ability,
+                || resolve_package(self.planes, catalog, request.ability),
+                |_| Default::default(),
+                publish,
+            )? {
+                NamedResolution::Resolved { ability, grant } => {
+                    if let (Some(catalog), Some(selected)) = (catalog, ability.selected()) {
+                        audit._copy_hold = Some(Arc::clone(&selected.copy));
+                        if grant.row.is_none() && catalog.withdrawn(agent, request.ability)? {
+                            return Err(refusal("ability_off"));
+                        }
                     }
-                    NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
-                    NamedResolution::Invalid(error) => {
-                        return Err(Failure::Reply(package_refusal(error)))
-                    }
+                    (ability, *grant)
                 }
+                NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
+                    // A built-in unlisted on this platform does not take the catalog lock
+                    // during lookup, but its suggestions still include applied roots.
+                    let listing_catalog = reconcile::installations(self.planes)?;
+                    let _listing_commit = if catalog.is_none() {
+                        listing_catalog
+                            .map(reconcile::Reconciler::serving)
+                            .transpose()?
+                    } else {
+                        None
+                    };
+                    let abilities = listed_abilities(
+                        store,
+                        self.planes,
+                        listing_catalog,
+                        agent,
+                        ListView::Unknown,
+                    )?;
+                    return Err(Failure::Reply(
+                        json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
+                    ));
+                }
+                NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
+                NamedResolution::Invalid(error) => return Err(Failure::Reply(error.reply())),
             }
         };
-        let package = selected
-            .as_ref()
-            .map(|selected| &selected.copy.package)
-            .or(package.as_ref())
-            .expect("use resolved an ability");
+        let package = resolved.package();
+        let selected = resolved.selected();
         audit.resolved(package);
         let manifest = package.manifest();
         let operation = operations(package)
@@ -319,7 +319,7 @@ impl Call<'_> {
                 let live = live
                     .as_ref()
                     .ok_or_else(|| desk_failure(Ending::NoCard(NoCard::NoAgentSession)))?;
-                let identity = selected.as_ref().map(|selected| &selected.identity);
+                let identity = selected.map(|selected| &selected.identity);
                 Box::pin(self.turn_on(live, &settlement, package, &version, agent, identity))
                     .await?
             }
@@ -334,7 +334,8 @@ impl Call<'_> {
         )?;
         crate::grant_enforcement::track_invocation(&guard);
         let result =
-            Box::pin(self.invoke(prepared, operation, &guard, &mut audit.progress)).await?;
+            Box::pin(self.invoke(prepared, operation, selected, &guard, &mut audit.progress))
+                .await?;
         values::check_output(package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
         Ok(
@@ -346,6 +347,7 @@ impl Call<'_> {
         &self,
         prepared: values::PreparedInput<'_>,
         _operation: &Value,
+        _selected: Option<&reconcile::SelectedCopy>,
         guard: &Arc<InvocationGuard>,
         progress: &mut Progress,
     ) -> Result<Value, Failure> {
@@ -391,6 +393,12 @@ impl Call<'_> {
                     // time already spent on preparation and consent.
                     let deadline = self.deadline.ok_or_else(|| refusal("ability_deadline"))?;
                     self.gate.register_packaged_invocation();
+                    let module = match _selected {
+                        Some(selected) => crate::ability_runtime::GuestModule::Installed(
+                            Arc::clone(&selected.copy),
+                        ),
+                        None => crate::ability_runtime::GuestModule::Fixture(_module.to_vec()),
+                    };
                     crate::ability_runtime::Invocation {
                         planes: self.planes,
                         facts: self.facts,
@@ -408,7 +416,7 @@ impl Call<'_> {
                             .expect("validated operation acts"),
                     }
                     .run(
-                        _module.to_vec(),
+                        module,
                         _operation["name"]
                             .as_str()
                             .expect("validated operation name")
@@ -535,26 +543,10 @@ fn operation_names(package: &Package) -> Vec<&Value> {
         .collect()
 }
 
-fn unknown(store: &AbilityGrants, planes: &Planes, agent: &str) -> Result<Failure, StoreError> {
-    let rows = store.rows_for_agent(agent)?;
-    let mut abilities: Vec<_> = builtins(planes.management.abilities.platform)
-        .map(|package| {
-            let version = AbilityVersion::from_package(&package);
-            let turned_on = rows.iter().any(|row| {
-                row.ability == version.ability && row.covers(&version.reach, version.acts)
-            });
-            json!({"ability": version.ability, "title": package.manifest()["title"],
-            "operations": operation_names(&package), "turned_on": turned_on})
-        })
-        .collect();
-    abilities.sort_by(|a, b| a["ability"].as_str().cmp(&b["ability"].as_str()));
-    Ok(Failure::Reply(
-        json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
-    ))
-}
-
 #[derive(Default)]
 struct Audit {
+    // Keep the installed copy held through audit and reply, not just guest execution.
+    _copy_hold: Option<Arc<crate::ability_catalog::copy_store::LoadedCopy>>,
     resolved: Option<Value>,
     operation: Option<String>,
     progress: Progress,

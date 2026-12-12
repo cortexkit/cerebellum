@@ -1,4 +1,4 @@
-use super::{catalog_refusal, invalid, pick_refusal, refusal, resolve_package, GrantParams};
+use super::{catalog_refusal, invalid, pick_refusal, refusal, resolve_local, GrantParams};
 use crate::ability_catalog::reconcile::{self, CatalogIdentity};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
@@ -99,7 +99,7 @@ impl Call<'_> {
         let current = if identity.is_some() {
             version.clone()
         } else {
-            let Ok(Some(current)) = resolve_package(self.planes, &version.ability) else {
+            let Ok(Some(current)) = resolve_local(self.planes, &version.ability) else {
                 return Ok(changed());
             };
             AbilityVersion::from_package(&current)

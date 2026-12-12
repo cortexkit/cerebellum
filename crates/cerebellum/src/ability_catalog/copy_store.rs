@@ -89,6 +89,8 @@ pub(crate) struct CopyStore {
     state: Mutex<State>,
     #[cfg(test)]
     pub(super) prefetched_reads: AtomicU64,
+    #[cfg(test)]
+    pub(super) applied_loads: AtomicU64,
 }
 
 impl CopyStore {
@@ -111,6 +113,8 @@ impl CopyStore {
             state: Mutex::default(),
             #[cfg(test)]
             prefetched_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            applied_loads: AtomicU64::new(0),
         }
     }
 
@@ -122,6 +126,8 @@ impl CopyStore {
 
     /// Load from the expected digests of an applied package, not from disk metadata.
     pub(crate) fn load(self: &Arc<Self>, spec: &CopySpec) -> Result<LoadedCopy, CopyInvalid> {
+        #[cfg(test)]
+        self.applied_loads.fetch_add(1, Ordering::Relaxed);
         let result = (|| {
             let mut state = self.lock();
             let root = Directory::open(&self.root, false)?;
