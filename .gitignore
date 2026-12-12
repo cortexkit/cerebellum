@@ -25,8 +25,10 @@ STRUCTURE.md
 docs/design/
 docs/field-notes.md
 
-# Rust build artifacts.
-target/
+# Rust build artifacts. No trailing slash: `target` is often a symlink to the
+# Lexar build disk or a runner's build volume, and `target/` matches only a
+# directory, so git would list the symlink as an untracked file.
+target
 
 # Finder metadata. One was committed at the root for a month before the
 # fleet gitignore census found it; the rule keeps the next one out.
