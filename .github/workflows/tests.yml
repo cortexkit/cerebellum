@@ -104,7 +104,7 @@ jobs:
         env:
           CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION: takeover-timed-approval-ci
         run: |
-          cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed
+          cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
           cargo test --locked -p cerebellum --test it computer_takeover::timed::
 
       # `!cancelled()` runs this even when the gate failed. Without it GitHub

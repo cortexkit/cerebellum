@@ -110,6 +110,7 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
     let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
     let facts = fixture.planes.routes.get(1, 1).unwrap();
     let context = Context {
+        waited_for_revoke_drain: Default::default(),
         planes: &fixture.planes,
         facts: &facts,
         route: Route {

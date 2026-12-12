@@ -73,7 +73,18 @@ fn schema_declaration() -> Value {
         value["x-ck-level"] = json!(level);
         value
     }
-    fn bounded_approval(title: &str, description: &str, order: Value, default: Value) -> Value {
+    fn safety_presets<T: serde::Serialize>(presets: [(T, &str); 4]) -> Value {
+        let [open, balanced, careful, locked] =
+            presets.map(|(value, line)| json!({"value": value, "line": line}));
+        json!({"open": open, "balanced": balanced, "careful": careful, "locked": locked})
+    }
+    fn bounded_approval(
+        title: &str,
+        description: &str,
+        order: Value,
+        default: Value,
+        safety: Value,
+    ) -> Value {
         let boolean = default.is_boolean();
         let kind = if boolean { "boolean" } else { "string" };
         let mut value = level(
@@ -82,6 +93,7 @@ fn schema_declaration() -> Value {
         );
         value["x-ck-bound"] = json!("raise_only");
         value["x-ck-ordering"] = order.clone();
+        value["x-ck-safety"] = safety;
         if !boolean {
             value["enum"] = order;
         }
@@ -101,20 +113,37 @@ fn schema_declaration() -> Value {
         Live,
     );
     app_use["enum"] = json!(AppUse::ALLOWED);
+    let each_app = ("each_app", "Each new app asks you");
     let computer_use = json!({
         // The agent cursor overlay is drawn only on macOS.
         "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
         "app_use": app_use,
-        "app_approval": bounded_approval("App approval", "Choose whether each app asks or signed apps are allowed without asking.", json!(["signed_apps", "each_app"]), json!("each_app")),
+        "app_approval": bounded_approval(
+            "App approval",
+            "Choose whether each app asks or signed apps are allowed without asking.",
+            json!(["signed_apps", "each_app"]),
+            json!("each_app"),
+            safety_presets([("signed_apps", "Signed apps don't ask"), each_app, each_app, each_app]),
+        ),
     });
     #[cfg(takeover_timed_approval_reviewed)]
     let computer_use = {
         let mut properties = computer_use;
+        let timed = (
+            "timed",
+            "One approval lets an agent use your mouse in an app for 30 minutes",
+        );
         properties["takeover_approval"] = bounded_approval(
             "Takeover approval",
             "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
             json!(["timed", "each_action"]),
             json!("each_action"),
+            safety_presets([
+                timed,
+                timed,
+                timed,
+                ("each_action", "Each use of your mouse asks you"),
+            ]),
         );
         properties
     };
@@ -151,6 +180,10 @@ fn schema_declaration() -> Value {
             group("Expected browser identity", json!({"windows_publisher": identity})),
         )
     };
+    let each_site = ("each_site", "Each new website asks you");
+    let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
+    let tap = (false, "Approve with a tap");
+    let device_check = (true, "Approve with Face ID or Touch ID");
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Browser and desktop control",
@@ -162,7 +195,13 @@ fn schema_declaration() -> Value {
             })), "expert"),
             "computer_use": level(group("Desktop control", computer_use), "simple"),
             "browser": level(group("Agent browser", json!({
-                "website_approval": bounded_approval("Website approval", "Choose whether one approval covers public websites or each website asks separately.", json!(["all_sites", "each_site"]), json!("each_site")),
+                "website_approval": bounded_approval(
+                    "Website approval",
+                    "Choose whether one approval covers public websites or each website asks separately.",
+                    json!(["all_sites", "each_site"]),
+                    json!("each_site"),
+                    safety_presets([("all_sites", "One approval covers every website"), each_site, each_site, each_site]),
+                ),
                 "executable_path": level(executable_path, "advanced"),
                 "expected_identity": level(expected_identity, "advanced"),
                 "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
@@ -172,10 +211,25 @@ fn schema_declaration() -> Value {
                 "navigation_settle_deadline_ms": level(integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
             })), "simple"),
             "user_browser": group("Your Chrome tabs", json!({
-                "website_approval": bounded_approval("Website approval in your Chrome tabs", "Choose whether one approval covers public websites in tabs you hand over or each website asks separately.", json!(["all_sites", "each_site"]), json!("each_site"))
+                "website_approval": bounded_approval(
+                    "Website approval in your Chrome tabs",
+                    "Choose whether one approval covers public websites in tabs you hand over or each website asks separately.",
+                    json!(["all_sites", "each_site"]),
+                    json!("each_site"),
+                    safety_presets([
+                        ("all_sites", "One approval covers every website in tabs you hand over"),
+                        each_chrome_site, each_chrome_site, each_chrome_site,
+                    ]),
+                ),
             })),
             "approvals": group("Approvals", json!({
-                "device_check": bounded_approval("Device check for approvals", "Verify it's you when approving website access, app access, or mouse and keyboard control.", json!([false, true]), json!(false))
+                "device_check": bounded_approval(
+                    "Device check for approvals",
+                    "Verify it's you when approving website access, app access, or mouse and keyboard control.",
+                    json!([false, true]),
+                    json!(false),
+                    safety_presets([tap, tap, device_check, device_check]),
+                ),
             }))
         }
     })

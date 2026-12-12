@@ -1340,14 +1340,20 @@ impl ManagementPlane {
         // public-site, hazard and expiry rules identical without renewing rows.
         let mut already_covered_origins = Vec::new();
         if let (Some(store), Some(holder)) = (&self.unified_grants, holder) {
+            let demand = |origin: &String| crate::agent_grants::GrantDemand::Browser {
+                target: crate::agent_grants::BrowserTarget::AgentProfile,
+                origin: origin.clone(),
+                severity,
+                hazards: disclosed_hazards.clone(),
+            };
+            if authorized_origins
+                .iter()
+                .any(|origin| store.covered_while_draining(holder, &demand(origin)))
+            {
+                store.revoke_drain.wait().await;
+            }
             authorized_origins.retain(|origin| {
-                let demand = crate::agent_grants::GrantDemand::Browser {
-                    target: crate::agent_grants::BrowserTarget::AgentProfile,
-                    origin: origin.clone(),
-                    severity,
-                    hazards: disclosed_hazards.clone(),
-                };
-                if store.authorize(holder, demand).is_some() {
+                if store.authorize(holder, demand(origin)).is_some() {
                     already_covered_origins.push(origin.clone());
                     false
                 } else {

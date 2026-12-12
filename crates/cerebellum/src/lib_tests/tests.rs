@@ -4031,6 +4031,12 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        let revoke = provides
+            .iter()
+            .position(|capability| capability == crate::permissions::CAPABILITY)
+            .unwrap()
+            + 1;
+        assert_eq!(provides.remove(revoke), "grant-revoke/v1");
         let index = provides
             .iter()
             .position(|capability| {

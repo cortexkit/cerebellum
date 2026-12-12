@@ -47,6 +47,7 @@ fn assert_remember_refuses(
         scope,
         conversation: context.caller.conversation_key.clone(),
         app: "Editor".into(),
+        previous_granted_at_ms: None,
     };
 
     change(&mut context, &cancel, &draining);

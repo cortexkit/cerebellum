@@ -122,16 +122,18 @@ impl Context<'_> {
                 .raised(card_ref)
                 .is_some_and(|card| card.grant_ids.iter().any(|id| id == choice.option_id())),
         )?;
-        let used = store
-            .authorize(
-                &holder,
-                GrantDemand::Browser {
-                    target: BrowserTarget::UserBrowser,
-                    origin: grant.origin.clone(),
-                    severity: grant.severity,
-                    hazards: grant.hazards.clone(),
-                },
-            )
+        let used = crate::grant_revokes::IN_CALL_ANSWER
+            .sync_scope(card_ref.to_owned(), || {
+                store.authorize(
+                    &holder,
+                    GrantDemand::Browser {
+                        target: BrowserTarget::UserBrowser,
+                        origin: grant.origin.clone(),
+                        severity: grant.severity,
+                        hazards: grant.hazards.clone(),
+                    },
+                )
+            })
             .ok_or_else(|| refusal("grant_not_recorded"))?;
         crate::grant_enforcement::track(&used);
         grant.authorizing_row = Some(used);

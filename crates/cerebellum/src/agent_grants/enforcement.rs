@@ -291,18 +291,32 @@ impl AgentGrants {
         &self,
         id: &str,
         now_ms: u64,
-    ) -> Result<(bool, bool), AgentGrantStoreError> {
+        requested_at_ms: Option<u64>,
+    ) -> Result<(crate::permissions::RevokeOutcome, bool, Option<String>), AgentGrantStoreError>
+    {
+        use crate::permissions::RevokeOutcome;
         // Serialize use registration with durable revocation. Work that has
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.
         let active = lock(&self.active);
-        let revoked = self.revoke(id, now_ms)?;
-        let stopping = revoked
+        let mut outcome = RevokeOutcome::NotFound;
+        let mut whole_computer_agent = None;
+        self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row| {
+            if row.id != id {
+                return false;
+            }
+            outcome = RevokeOutcome::for_live_row(row.granted_at_ms, requested_at_ms);
+            if outcome == RevokeOutcome::Revoked && row.subject == GrantSubject::WholeComputer {
+                whole_computer_agent = Some(row.holder.agent_id().to_owned());
+            }
+            outcome == RevokeOutcome::Revoked
+        })?;
+        let stopping = outcome == RevokeOutcome::Revoked
             && active
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
                 .any(|call| call.uses_row(id));
-        Ok((revoked, stopping))
+        Ok((outcome, stopping, whole_computer_agent))
     }
 
     pub fn authorize(
@@ -319,11 +333,63 @@ impl AgentGrants {
         demand: GrantDemand,
         eligible: impl Fn(&AgentGrant) -> bool,
     ) -> Option<GrantUse> {
+        let row =
+            self.authorization_row(holder, &demand, |row| self.reusable(row) && eligible(row));
+        if row.is_none() && !self.revoke_drain.ready() {
+            let _ = crate::grant_revokes::BROWSER_GRANT_GATED.try_with(|gated| {
+                if !gated.get()
+                    && self
+                        .authorization_row(holder, &demand, |row| {
+                            eligible(row) && !row.setting_issued()
+                        })
+                        .is_some()
+                {
+                    gated.set(true);
+                }
+            });
+        }
+        row.map(|row| GrantUse {
+            inner: Arc::new(GrantUseState {
+                store: Arc::clone(self),
+                row,
+                demand,
+            }),
+        })
+    }
+
+    pub(crate) fn reusable(&self, row: &AgentGrant) -> bool {
+        // The old computer-grants file stored app approvals from consent cards
+        // without the card ID. Those approvals must still wait for queued
+        // revokes. Grants issued automatically by computer_use.app_approval
+        // need no card, so they do not wait.
+        self.revoke_drain.ready()
+            || row.setting_issued()
+            || crate::grant_revokes::IN_CALL_ANSWER
+                .try_with(|id| row.elicitation_ref() == Some(id.as_str()))
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn covered_while_draining(
+        &self,
+        holder: &GrantHolder,
+        demand: &GrantDemand,
+    ) -> bool {
+        !self.revoke_drain.ready()
+            && self
+                .authorization_row(holder, demand, |row| !row.setting_issued())
+                .is_some()
+    }
+
+    fn authorization_row(
+        &self,
+        holder: &GrantHolder,
+        demand: &GrantDemand,
+        eligible: impl Fn(&AgentGrant) -> bool,
+    ) -> Option<AgentGrant> {
         let rows = self
             .live_rows(Some(holder.agent_id()), self.now_ms())
             .ok()?;
-        let row = rows
-            .into_iter()
+        rows.into_iter()
             .filter(|row| {
                 row.holder == *holder
                     && eligible(row)
@@ -334,14 +400,7 @@ impl AgentGrants {
                 specificity(&left.subject)
                     .cmp(&specificity(&right.subject))
                     .then_with(|| right.id.cmp(&left.id))
-            })?;
-        Some(GrantUse {
-            inner: Arc::new(GrantUseState {
-                store: Arc::clone(self),
-                row,
-                demand,
-            }),
-        })
+            })
     }
 }
 

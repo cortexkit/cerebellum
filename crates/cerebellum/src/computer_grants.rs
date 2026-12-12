@@ -1385,6 +1385,7 @@ impl ComputerGrants {
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
                     !row.setting_issued()
+                        && self.agent_grants.reusable(row)
                         && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
@@ -1408,6 +1409,7 @@ impl ComputerGrants {
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
                     !row.setting_issued()
+                        && self.agent_grants.reusable(row)
                         && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
@@ -1473,6 +1475,7 @@ impl ComputerGrants {
                     .unwrap_or_default();
                 for row in rows.iter().filter(|row| {
                     caller.holder.as_ref() == Some(&row.holder)
+                        && self.agent_grants.reusable(row)
                         && row.subject
                             == crate::agent_grants::GrantSubject::App(bundle_identity.clone())
                 }) {
@@ -1616,7 +1619,19 @@ impl ComputerGrants {
         }
         let caller = &context.caller;
         let mut signature_changed = false;
-        match self.standing(caller, need, context.unattended) {
+        let mut standing = self.standing(caller, need, context.unattended);
+        if matches!(standing, Standing::Unasked | Standing::Asking)
+            && caller.holder.as_ref().is_some_and(|holder| {
+                self.agent_grants.covered_while_draining(
+                    holder,
+                    &crate::agent_grants::GrantDemand::computer(need),
+                )
+            })
+        {
+            self.agent_grants.revoke_drain.wait().await;
+            standing = self.standing(caller, need, context.unattended);
+        }
+        match standing {
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if !context.unattended => {
                 if let (Some(carrier), Some(terminal)) =
@@ -1820,7 +1835,9 @@ impl ComputerGrants {
                 if executor != Some(waiter.id) {
                     return Err(ConsentRefusal::GrantedNotExecuted);
                 }
-                let Some(used) = self.authorizing_row(caller, need) else {
+                let used = crate::grant_revokes::IN_CALL_ANSWER
+                    .sync_scope(waiter.ask_id.clone(), || self.authorizing_row(caller, need));
+                let Some(used) = used else {
                     let _ = desk.finish_execution(
                         &waiter.ask_id,
                         Execution::ApprovedNotExecuted,

@@ -925,6 +925,7 @@ impl ConsentDesk {
         let approval = lock(&self.registry).values_mut().find_map(|card| {
             if card.session != *session
                 || card.subject != subject
+                || card.kind == CardKind::UserBrowserSite
                 || card.lifecycle.ended
                 || card.lifecycle.dispatch_started
                 || card.lifecycle.approval_taken
@@ -1910,18 +1911,14 @@ impl DeskSession<'_> {
                     Err(ApplyFailed(_)) => return Ok(report),
                 };
                 if applied == Apply::Applied
+                    // A Chrome site card always writes a lasting grant. The
+                    // answers feed already recorded it, so a retry must use
+                    // the live permission, not replay the card's answer.
+                    && card.kind != CardKind::UserBrowserSite
                     && (card.kind.single_use() || card.lifecycle.deferred_use)
                 {
                     if let Ending::Granted { choice_id } = &ending {
-                        // Durable site answers have already been minted by the
-                        // adapter. Keeping a second approval would resurrect a
-                        // revoked or expired grant when the original call retries.
-                        let durable_site = card.kind == CardKind::UserBrowserSite
-                            && card.lifecycle.user_browser_grant.is_some()
-                            && matches!(choice_id.as_str(), "allow_30m" | "allow_origin_always");
-                        if !durable_site {
-                            self.desk.record_single_use_approval(&card, choice_id);
-                        }
+                        self.desk.record_single_use_approval(&card, choice_id);
                     }
                 }
                 // Owed until the feed is acknowledged; the applied mark's save

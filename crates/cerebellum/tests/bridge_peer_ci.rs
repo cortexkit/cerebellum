@@ -129,7 +129,10 @@ async fn exercise_click_download(
     .await
     .expect("the loopback attachment page did not become readable");
     fs::write(coord.join(format!("trace-{case}-ready")), []).unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    // The launcher gives the active fixture two bounded first-paint waits,
+    // with a window resize between them if Chrome did not draw on its own.
+    let arm_timeout = Duration::from_secs(if case == "active" { 30 } else { 8 });
+    tokio::time::timeout(arm_timeout, async {
         while !coord.join(format!("trace-{case}-go")).exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -225,6 +228,8 @@ fn unpainted_download_case(
     {
         return false;
     }
+    // Let the launcher collect the failed active control before this assertion.
+    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
     assert_eq!(
         case, "background",
         "the active control must draw: {outcome:?}"
@@ -232,7 +237,6 @@ fn unpainted_download_case(
     assert_eq!(outcome.terminal, Terminal::Refused, "{outcome:?}");
     assert_eq!(outcome.input_dispatched, Some(false), "{outcome:?}");
     assert!(!coord.join(format!("attachment-response-{case}")).exists());
-    fs::write(coord.join(format!("trace-{case}-ended")), "unpainted").unwrap();
     true
 }
 

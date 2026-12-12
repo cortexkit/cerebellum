@@ -131,6 +131,129 @@ async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
         .all(|option| option["id"] != ALLOW_ALWAYS));
 }
 
+#[tokio::test(start_paused = true)]
+async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting() {
+    let service = CardService::new();
+    let mut consent = context(TestCarrier::new(&service));
+    let grants = grants();
+    let granted = approval_fixture_app(false);
+    let mut from_setting = approval_fixture_app(false);
+    let GrantNeed::App {
+        bundle_identity, ..
+    } = &mut from_setting
+    else {
+        unreachable!()
+    };
+    *bundle_identity = "fixture.setting".into();
+    consent.approvals.signed_apps = true;
+    let cancel = CancelHandle::pending();
+    assert!(grants
+        .require(&from_setting, &consent, &cancel)
+        .await
+        .unwrap()
+        .row
+        .unwrap()
+        .row()
+        .setting_issued());
+    consent.approvals.signed_apps = false;
+    approve_settings_fixture_card(&service, &grants, &granted, &consent, ALLOW_ALWAYS).await;
+
+    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
+    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
+        Arc::new(crate::management::PlatformResolver::new()),
+        grants.clone(),
+    ));
+    let bus = crate::grant_revokes::tests::offline(&planes);
+    let started = tokio::time::Instant::now();
+    assert!(grants
+        .require(&from_setting, &consent, &cancel)
+        .await
+        .unwrap()
+        .row
+        .unwrap()
+        .row()
+        .setting_issued());
+    let deny_key = (
+        consent.caller.conversation_key.clone(),
+        "fixture.signed".into(),
+    );
+    lock(&grants.state)
+        .conversation_app_denies
+        .insert(deny_key.clone());
+    assert!(matches!(
+        grants.require(&granted, &consent, &cancel).await,
+        Err(ConsentRefusal::Denied {
+            remembered: true,
+            ..
+        })
+    ));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    lock(&grants.state)
+        .conversation_app_denies
+        .remove(&deny_key);
+
+    let answer = async {
+        let card = service.card(1, 1).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":ALLOW_ALWAYS}))
+        ));
+    };
+    let (result, ()) = tokio::join!(grants.require(&granted, &consent, &cancel), answer);
+    assert!(
+        result.unwrap().row.is_some(),
+        "the fresh in-call answer can be used"
+    );
+    assert!(
+        !grants.holds(&consent.caller, &granted),
+        "later calls still need consent"
+    );
+    bus.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
+    use cerebellum_core::consent::TakeoverAction;
+
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let grants = grants();
+    approve_settings_fixture_card(
+        &service,
+        &grants,
+        &GrantNeed::Takeover,
+        &consent,
+        COMPUTER_30M,
+    )
+    .await;
+    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
+    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
+        Arc::new(crate::management::PlatformResolver::new()),
+        grants.clone(),
+    ));
+    let reader = crate::grant_revokes::tests::offline(&planes);
+    let start = tokio::time::Instant::now();
+    let cancel = CancelHandle::pending();
+    let answer = async {
+        let card = service.card(1, 1).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+    };
+    let (dispatch, ()) = tokio::join!(
+        grants.require_takeover_dispatch(TakeoverAction::Move, &consent, &cancel),
+        answer
+    );
+    let dispatch = dispatch.unwrap();
+    assert!(dispatch.admission().waited);
+    assert!(dispatch.admission().row.is_none());
+    assert!(dispatch.into_token().admits(TakeoverAction::Move));
+    reader.abort();
+}
+
 fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants> {
     let store = crate::agent_grants::AgentGrants::open_filesystem(
         crate::agent_grants::FilesystemAgentGrantStorage::new(root.join("agent-grants.json")),

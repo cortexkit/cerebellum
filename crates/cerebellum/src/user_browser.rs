@@ -2121,6 +2121,7 @@ struct Context<'a> {
     connection: u64,
     action: &'a str,
     key: Option<crate::browser::keys::Key>,
+    waited_for_revoke_drain: std::sync::atomic::AtomicBool,
 }
 
 impl Context<'_> {
@@ -2189,17 +2190,29 @@ impl Context<'_> {
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
             let holder = crate::permission_scope::authorizing_holder(self.facts);
-            if let Some(used) = holder.as_ref().and_then(|holder| {
-                store.authorize(
-                    holder,
-                    crate::agent_grants::GrantDemand::Browser {
-                        target: crate::agent_grants::BrowserTarget::UserBrowser,
-                        origin: origin.into(),
-                        severity,
-                        hazards: grant.hazards.clone(),
-                    },
-                )
-            }) {
+            let demand = crate::agent_grants::GrantDemand::Browser {
+                target: crate::agent_grants::BrowserTarget::UserBrowser,
+                origin: origin.into(),
+                severity,
+                hazards: grant.hazards.clone(),
+            };
+            let mut used = holder
+                .as_ref()
+                .and_then(|holder| store.authorize(holder, demand.clone()));
+            if used.is_none()
+                && holder
+                    .as_ref()
+                    .is_some_and(|holder| store.covered_while_draining(holder, &demand))
+                && !self
+                    .waited_for_revoke_drain
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                store.revoke_drain.wait().await;
+                used = holder
+                    .as_ref()
+                    .and_then(|holder| store.authorize(holder, demand));
+            }
+            if let Some(used) = used {
                 crate::grant_enforcement::track(&used);
                 grant.authorizing_row = Some(used);
                 return Ok(grant);
@@ -2283,27 +2296,6 @@ impl Context<'_> {
             return Err(
                 json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
             );
-        }
-        if let Some((ask_id, choice_id)) = self
-            .planes
-            .consent
-            .take_single_use_approval(live.session(), &subject)
-        {
-            let Some(choice) = choices
-                .iter()
-                .find(|choice| choice.option_id() == choice_id)
-            else {
-                let _ = self.planes.consent.finish_execution(
-                    &ask_id,
-                    crate::cingulate_client::wire::Execution::ApprovedNotExecuted,
-                    Some(crate::cingulate_client::wire::ExecutionReason::RefusedAtDispatch),
-                );
-                return Err(refusal("unrecognized_answer"));
-            };
-            if let Some(terminal) = crate::TerminalArbiter::current() {
-                terminal.track_consent(Arc::clone(&self.planes.consent), &ask_id);
-            }
-            return self.record_agent_answer(grant, &ask_id, *choice);
         }
         // Count this call as holding the card before raising it, so a drain
         // run by another call of this session never mistakes the card for an
@@ -2610,6 +2602,7 @@ async fn serve_inner(
     };
     target.synchronize(connection);
     let context = Context {
+        waited_for_revoke_drain: Default::default(),
         planes,
         facts,
         route,

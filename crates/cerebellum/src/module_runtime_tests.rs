@@ -181,6 +181,18 @@ async fn browser_controls_check_the_executable_only_for_own_launch() {
 
 #[tokio::test]
 async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
+    fn declared_leaf_count(schema: &Value) -> usize {
+        match schema.get("properties") {
+            Some(properties) => properties
+                .as_object()
+                .unwrap()
+                .values()
+                .map(declared_leaf_count)
+                .sum(),
+            None => 1,
+        }
+    }
+
     let (mut reader, mut daemon) = tokio::io::duplex(4096);
     let mut incoming = Incoming::new(&mut reader, read_one);
     let (writer, mut sent) = mpsc::channel(8);
@@ -200,9 +212,10 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     );
     let daemon = async {
         let declare = sent.recv().await.unwrap();
+        let declared = body(&declare);
         assert_eq!(declare.header.channel, 0);
-        assert_eq!(body(&declare)["op"], "config.declare");
-        assert_eq!(body(&declare)["user_file"], "/fixture/cerebellum.jsonc");
+        assert_eq!(declared["op"], "config.declare");
+        assert_eq!(declared["user_file"], "/fixture/cerebellum.jsonc");
         write_frame(
             &mut daemon,
             &frame(
@@ -230,7 +243,10 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
         let reply = sent.recv().await.unwrap();
         assert_eq!(reply.header.corr, review.header.corr);
         assert_eq!(reply.header.ty, FrameType::Response);
-        assert_eq!(body(&reply)["fields"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            body(&reply)["fields"].as_array().unwrap().len(),
+            declared_leaf_count(&declared["schema"])
+        );
         let mut view = ConfigView::new(
             12,
             json!({"health":{"queue_age_stale_ms":1234},"computer_use":{"agent_cursor":false,"app_use":"foreground"}}),

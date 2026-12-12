@@ -79,6 +79,7 @@ pub(super) struct Question {
     conversation: String,
     scope: SessionKey,
     app: String,
+    previous_granted_at_ms: Option<u64>,
 }
 
 impl Question {
@@ -277,7 +278,7 @@ impl ComputerGrants {
                 })
                 .flatten();
             if let Some(entry) = entry {
-                if entry.wall_window.is_some() {
+                if entry.wall_window.is_some() && self.agent_grants.revoke_drain.ready() {
                     return Ok(TakeoverDispatch {
                         admission: GrantAdmission::default(),
                         token: OnceDispatchToken::admitted_by_takeover_grant(action),
@@ -290,6 +291,10 @@ impl ComputerGrants {
                     scope,
                     conversation: context.caller.conversation_key.clone(),
                     app: display_name,
+                    previous_granted_at_ms: entry
+                        .wall_window
+                        .as_ref()
+                        .map(|window| window.granted_at_ms),
                 });
             }
         }
@@ -335,7 +340,12 @@ impl ComputerGrants {
         if entry.id != question.id {
             return Err(ConsentRefusal::GrantedNotExecuted);
         }
-        if entry.wall_window.is_none() {
+        if entry.wall_window.is_none()
+            || entry
+                .wall_window
+                .as_ref()
+                .is_some_and(|window| Some(window.granted_at_ms) == question.previous_granted_at_ms)
+        {
             entry.wall_window = Some(WallWindow {
                 granted_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(THIRTY_MINUTES_MS),
@@ -390,36 +400,55 @@ impl ComputerGrants {
         live
     }
 
-    pub(crate) fn revoke_timed_takeover(&self, id: &str, now: MonoInstant) -> bool {
+    pub(crate) fn revoke_timed_takeover(
+        &self,
+        id: &str,
+        now: MonoInstant,
+        requested_at_ms: Option<u64>,
+    ) -> crate::permissions::RevokeOutcome {
+        use crate::permissions::RevokeOutcome;
         let mut state = lock(&self.state);
         let now_ms = self.agent_grants.now_ms();
         state
             .timed_takeover
             .entries
             .retain(|_, entry| entry.is_live(now, now_ms));
-        let Some(agent) = state
-            .timed_takeover
-            .entries
-            .iter()
-            .find_map(|(key, entry)| {
-                (entry.id == id && entry.wall_window.is_some())
-                    .then(|| key.holder.agent_id().to_owned())
-            })
-        else {
-            return false;
+        let Some(granted_at_ms) = state.timed_takeover.entries.values().find_map(|entry| {
+            let window = entry.wall_window.as_ref().filter(|_| entry.id == id)?;
+            Some(window.granted_at_ms)
+        }) else {
+            return RevokeOutcome::NotFound;
         };
+        let outcome = RevokeOutcome::for_live_row(granted_at_ms, requested_at_ms);
+        if outcome != RevokeOutcome::Revoked {
+            return outcome;
+        }
         state
             .timed_takeover
             .entries
-            .retain(|key, _| key.holder.agent_id() != agent);
-        true
+            .retain(|_, entry| entry.id != id);
+        outcome
     }
 
-    pub(crate) fn revoke_timed_takeover_for_agent(&self, agent: &str) {
+    pub(crate) fn revoke_timed_takeover_for_agent(
+        &self,
+        agent: &str,
+        requested_at_ms: Option<u64>,
+    ) {
         lock(&self.state)
             .timed_takeover
             .entries
-            .retain(|key, _| key.holder.agent_id() != agent);
+            .retain(|key, entry| {
+                key.holder.agent_id() != agent
+                    || requested_at_ms.is_some_and(|requested| {
+                        // Pending cards have not issued an approval. A queued
+                        // revoke cannot date them; a direct revoke clears them.
+                        entry
+                            .wall_window
+                            .as_ref()
+                            .is_none_or(|window| window.granted_at_ms > requested)
+                    })
+            });
     }
 
     pub(crate) fn revoke_timed_takeover_scopes(&self, ended: impl Fn(&ScopeKey) -> bool) {

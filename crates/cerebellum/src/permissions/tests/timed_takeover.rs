@@ -1,6 +1,6 @@
 use super::*;
-use crate::cingulate_client::ScriptedAnswer;
-use crate::computer_grants::ConsentRefusal;
+use crate::{cingulate_client::ScriptedAnswer, computer_grants::ConsentRefusal};
+use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::consent::TakeoverAction;
 
 #[cfg(target_os = "linux")]
@@ -65,6 +65,101 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
 }
 
 #[tokio::test]
+async fn durable_revoke_checks_timed_takeover_wall_time() {
+    let (planes, _, _, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    approve(
+        &service,
+        grants,
+        &consent,
+        &target,
+        planes.lease_clock.as_ref(),
+    )
+    .await;
+    let listed = timed_takeover_rows(&planes, None);
+    let id = listed[0]["id"].as_str().unwrap();
+    assert_eq!(listed[0]["granted_at_ms"], NOW);
+    assert_eq!(
+        revoke(&planes, id, Some(NOW - 1)).unwrap().0,
+        RevokeOutcome::KeptRegranted
+    );
+    assert_eq!(timed_takeover_rows(&planes, None), listed);
+    assert_eq!(
+        revoke(&planes, id, Some(NOW)).unwrap().0,
+        RevokeOutcome::Revoked
+    );
+    assert!(timed_takeover_rows(&planes, None).is_empty());
+    assert_eq!(
+        revoke(&planes, id, Some(NOW)).unwrap().0,
+        RevokeOutcome::NotFound
+    );
+}
+
+#[tokio::test]
+async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
+    for durable in [true, false] {
+        let (planes, store, wall, _) = fixture(vec![]);
+        let grants = planes.management.computer_grants();
+        let service = CardService::new();
+        let consent = context(TestCarrier::new(&service));
+        let old = planes
+            .management
+            .resolve_process("com.apple.TextEdit")
+            .unwrap();
+        let other = ProcessGrant {
+            pid: 66,
+            bundle_identity: "com.apple.Preview".into(),
+            process_generation_evidence: "fixture".into(),
+        };
+        let clock = planes.lease_clock.as_ref();
+        grants.set_takeover_timed(true);
+        approve(&service, grants, &consent, &old, clock).await;
+        approve(&service, grants, &consent, &other, clock).await;
+        let rows = || grants.timed_takeover_rows(None, clock.suspend_inclusive_now(), |_| false);
+        let old_id = rows().into_iter().find(|row| row.target == old).unwrap().id;
+        let other_id = rows()
+            .into_iter()
+            .find(|row| row.target == other)
+            .unwrap()
+            .id;
+
+        // A fresh answer while remembered grants are gated renews the same row.
+        store.revoke_drain.begin();
+        wall.0.store(NOW + 2, Ordering::SeqCst);
+        approve(&service, grants, &consent, &other, clock).await;
+        let renewed = rows().into_iter().find(|row| row.target == other).unwrap();
+        assert_eq!(
+            (renewed.id.as_str(), renewed.granted_at_ms),
+            (other_id.as_str(), NOW + 2)
+        );
+        if durable {
+            assert_eq!(
+                revoke(&planes, &other_id, Some(NOW + 1)).unwrap().0,
+                RevokeOutcome::KeptRegranted
+            );
+            assert_eq!(
+                revoke(&planes, &old_id, Some(NOW + 1)).unwrap().0,
+                RevokeOutcome::Revoked
+            );
+        } else {
+            let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":old_id})).await;
+            assert_eq!(reply, json!({"outcome":"revoked"}));
+        }
+        let remaining = rows();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, other_id);
+        assert_eq!(remaining[0].granted_at_ms, NOW + 2);
+    }
+}
+
+#[tokio::test]
 async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
     let (planes, _, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();
@@ -94,7 +189,7 @@ async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
 }
 
 #[tokio::test]
-async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it() {
+async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
     let (planes, _, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();
     let service = CardService::new();
@@ -135,11 +230,11 @@ async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it(
         ),
         withdraw_then_answer
     );
-    assert!(matches!(result, Err(ConsentRefusal::GrantedNotExecuted)));
+    assert!(result.unwrap().timed());
 }
 
 #[tokio::test]
-async fn withdrawing_whole_computer_permission_also_removes_timed_takeover_for_that_agent() {
+async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it() {
     let (planes, store, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();
     let service = CardService::new();
@@ -149,6 +244,50 @@ async fn withdrawing_whole_computer_permission_also_removes_timed_takeover_for_t
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
+    let clock = planes.lease_clock.as_ref();
+    approve(&service, grants, &consent, &target, clock).await;
+    let rows = timed_takeover_rows(&planes, None);
+    let id = rows[0]["id"].as_str().unwrap();
+
+    // While remembered approvals are gated, the same app requires a new
+    // answer. Its pending card still refers to the row being withdrawn.
+    store.revoke_drain.begin();
+    let cancel = crate::CancelHandle::pending();
+    let withdraw_then_answer = async {
+        let card = service.card(1, 1).await;
+        let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;
+        assert_eq!(reply, json!({"outcome":"revoked"}));
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+    };
+    let (result, ()) = tokio::join!(
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "TextEdit".into(),
+            &consent,
+            &cancel,
+            clock
+        ),
+        withdraw_then_answer,
+    );
+    assert!(matches!(result, Err(ConsentRefusal::GrantedNotExecuted)));
+    assert!(timed_takeover_rows(&planes, None).is_empty());
+}
+
+async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes, String) {
+    let (planes, store, wall, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    wall.0.store(timed_granted_at_ms, Ordering::SeqCst);
     approve(
         &service,
         grants,
@@ -157,9 +296,8 @@ async fn withdrawing_whole_computer_permission_also_removes_timed_takeover_for_t
         planes.lease_clock.as_ref(),
     )
     .await;
-
-    store
-        .upsert_app_answer(
+    let id = store
+        .upsert(
             row(
                 "",
                 head("test-project"),
@@ -170,18 +308,41 @@ async fn withdrawing_whole_computer_permission_also_removes_timed_takeover_for_t
             NOW,
         )
         .unwrap();
-    let stored = store.live_rows(None, NOW).unwrap();
-    assert_eq!(stored.len(), 1);
-    let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":stored[0].id})).await;
+    wall.0.store(NOW + 2, Ordering::SeqCst);
+    assert_eq!(
+        timed_takeover_rows(&planes, None)[0]["granted_at_ms"],
+        timed_granted_at_ms
+    );
+    (planes, id)
+}
+
+#[tokio::test]
+async fn durable_whole_computer_revoke_withdraws_timed_rows_granted_by_request_time() {
+    for granted in [NOW, NOW + 1] {
+        let (planes, whole) = whole_computer_and_timed_takeover(granted).await;
+        assert_eq!(
+            revoke(&planes, &whole, Some(NOW + 1)).unwrap().0,
+            RevokeOutcome::Revoked
+        );
+        assert!(timed_takeover_rows(&planes, None).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn durable_whole_computer_revoke_keeps_timed_rows_granted_after_request_time() {
+    let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
+    let timed = timed_takeover_rows(&planes, None);
+    assert_eq!(
+        revoke(&planes, &whole, Some(NOW + 1)).unwrap().0,
+        RevokeOutcome::Revoked
+    );
+    assert_eq!(timed_takeover_rows(&planes, None), timed);
+}
+
+#[tokio::test]
+async fn direct_whole_computer_revoke_withdraws_timed_rows_without_a_cutoff() {
+    let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
+    let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":whole})).await;
     assert_eq!(reply, json!({"outcome":"revoked"}));
-    let (_, withdrawn) = call(&planes, aggregator(), LIST, json!({})).await;
-    assert_eq!(withdrawn["grants"], json!([]));
-    approve(
-        &service,
-        grants,
-        &consent,
-        &target,
-        planes.lease_clock.as_ref(),
-    )
-    .await;
+    assert!(timed_takeover_rows(&planes, None).is_empty());
 }

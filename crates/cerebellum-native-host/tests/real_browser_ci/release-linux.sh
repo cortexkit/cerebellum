@@ -18,6 +18,7 @@ cleanup() {
 trap cleanup EXIT
 artifact=$(dirname "$0")/cargo-executable.py
 fixture=$(dirname "$0")/extension-session.py
+python3 "$(dirname "$0")/extension-session.test.py"
 CK_IMAGE_TEST_TRAILER=$(cargo build --locked --release -p cerebellum-bridge-protocol \
   --bin peer-trailer --message-format=json | python3 "$artifact" peer-trailer)
 export CK_IMAGE_TEST_TRAILER

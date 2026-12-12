@@ -1802,14 +1802,37 @@ pub(super) async fn serve_browser_with_consent(
     arguments: &Value,
     park_limit: Duration,
 ) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
-    let mut reply = authorization::with_flow(
-        facts.flow_id.is_some(),
-        authorization::with_standing_caller(
-            standing_caller(facts),
-            planes.browser.serve(&facts.identity, capability, arguments),
-        ),
-    )
-    .await?;
+    let attempt = || {
+        authorization::with_flow(
+            facts.flow_id.is_some(),
+            authorization::with_standing_caller(
+                standing_caller(facts),
+                Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+            ),
+        )
+    };
+    let (reply, gated) = crate::grant_revokes::BROWSER_GRANT_GATED
+        .scope(std::cell::Cell::new(false), async {
+            let reply = attempt().await;
+            (
+                reply,
+                crate::grant_revokes::BROWSER_GRANT_GATED.with(std::cell::Cell::get),
+            )
+        })
+        .await;
+    let mut reply = reply?;
+    if gated
+        && reply.pointer("/detail/grant_request").is_some()
+        && browser_held::can_resume(arguments)
+        && capability.name() != "browser.click_point"
+        && !browser_held::resuming()
+    {
+        let drain = &planes.management.agent_grants().revoke_drain;
+        drain.wait().await;
+        if drain.ready() {
+            reply = attempt().await?;
+        }
+    }
     let Some(scope) = reply.pointer("/detail/grant_request") else {
         return Ok(reply);
     };
@@ -2010,11 +2033,9 @@ pub(super) async fn serve_browser_with_consent(
             if let Some(terminal) = TerminalArbiter::current() {
                 terminal.track_consent(Arc::clone(&planes.consent), &id);
             }
-            authorization::with_standing_caller(
-                standing_caller(facts),
-                planes.browser.serve(&facts.identity, capability, arguments),
-            )
-            .await
+            crate::grant_revokes::IN_CALL_ANSWER
+                .scope(id, attempt())
+                .await
         }
         InCall::Pending { .. } => {
             pending["context"] = reply["context"].clone();

@@ -517,6 +517,23 @@ async fn approval_while_held_runs_navigate_and_returns_its_page_without_persisti
 }
 
 #[tokio::test]
+async fn held_navigation_can_use_its_own_answer_before_the_revoke_drain() {
+    let (planes, consent, page, _) = fixture().await;
+    let bus = crate::grant_revokes::tests::offline(&planes);
+    start_navigation(&planes).await;
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    let reply = late_key(&planes, 9, "held-navigation").await;
+    assert_eq!(
+        reply["entries"][0]["result"]["structuredContent"]["outcome"], "ok",
+        "{reply}"
+    );
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+    assert!(!planes.management.agent_grants().revoke_drain.ready());
+    bus.abort();
+}
+
+#[tokio::test]
 async fn stale_ref_after_held_approval_names_stale_snapshot_without_input() {
     let (planes, consent, page, _) = fixture().await;
     let identity = &planes.routes.get(8, 3).unwrap().identity;
@@ -992,6 +1009,75 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
     assert_eq!(planes.calls.browser_request_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain() {
+    use agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+    use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
+
+    for (recover, subject) in [
+        (false, GrantSubject::Origin("https://example.com".into())),
+        (true, GrantSubject::AllSites),
+    ] {
+        let (planes, consent, page, _) =
+            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        let facts = planes.routes.get(8, 3).unwrap();
+        let holder = crate::permission_scope::authorizing_holder(&facts).unwrap();
+        let store = planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder,
+                    subject,
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("previous-answer".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        consent.script.then(
+            CONSENT_AWAIT,
+            cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        );
+        let reader = if recover {
+            crate::grant_revokes::tests::recovering(&planes)
+        } else {
+            crate::grant_revokes::tests::offline(&planes)
+        };
+        let start = tokio::time::Instant::now();
+        let mut request = navigate_request();
+        request.as_object_mut().unwrap().remove("call_key");
+        let reply = decode(exchange(&planes, 8, 3, request).await);
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            consent
+                .script
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == CONSENT_REQUEST)
+                .count(),
+            usize::from(!recover)
+        );
+        if recover {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(store.revoke_drain.ready());
+        } else {
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(!store.revoke_drain.ready());
+        }
+        reader.abort();
+    }
 }
 
 #[tokio::test]

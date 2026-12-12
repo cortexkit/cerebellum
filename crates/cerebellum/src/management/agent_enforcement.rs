@@ -180,6 +180,7 @@ impl ManagementPlane {
         let covers = |required| {
             rows.iter().any(|row| {
                 matches!(row.holder, GrantHolder::Head { .. })
+                    && store.reusable(row)
                     && row.browser_target == Some(BrowserTarget::AgentProfile)
                     && domain.is_none_or(|domain| {
                         matches!(&row.subject, GrantSubject::Domain(granted) if granted == domain)
