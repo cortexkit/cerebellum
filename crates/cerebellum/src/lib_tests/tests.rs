@@ -135,8 +135,8 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
     assert!(read_here.contains("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION"));
     assert_eq!(
         read_here.len(),
-        22,
-        "expected twenty-two attestations, found {read_here:?}"
+        23,
+        "expected twenty-three attestations, found {read_here:?}"
     );
 
     for name in &read_here {
