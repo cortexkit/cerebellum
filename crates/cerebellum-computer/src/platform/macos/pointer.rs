@@ -297,6 +297,8 @@ mod tests {
         use crate::dispatch::{FrontingBracketHost, ObservedUnit};
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
+
+        let _source = cerebellum_macos::detached_event_source_for_test();
         for mode in ["ok", "stale", "seize"] {
             // Keep heartbeat freshness and the deadline on a fixed test clock.
             // Neither constructing CoreGraphics events nor losing CPU time
