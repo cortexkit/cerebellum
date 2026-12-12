@@ -98,16 +98,15 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     )
     .await
     .unwrap();
-    run(
-        &install,
-        &active(2, "current", &[pin.clone(), dep_pin], vec![]),
-        "2",
-    )
-    .await
-    .unwrap();
+    let current_pins = [pin.clone(), dep_pin];
+    run(&install, &active(2, "current", &current_pins, vec![]), "2")
+        .await
+        .unwrap();
 
     let (staged, staged_pin) = packages(STAGED, "1.0.0", "staged", true);
-    let mut route = next(3, std::slice::from_ref(&staged_pin), vec![staged]);
+    let mut next_pins = current_pins.to_vec();
+    next_pins.push(staged_pin.clone());
+    let mut route = next(3, &next_pins, vec![staged]);
     route.ack = Err(CallError::Transport);
     run(&install, &route, "3").await.unwrap_err();
     assert!(home

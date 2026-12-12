@@ -7,6 +7,7 @@ mod grant_effects;
 mod lifecycle;
 mod lookup;
 mod pin_status;
+mod stop_use;
 mod use_reports;
 mod watch_triggers;
 
@@ -422,12 +423,16 @@ async fn a_delayed_lower_revision_cannot_roll_back_a_matched_active_revision() {
     )
     .await
     .unwrap();
-    run(&install, &active(5, "old", &[pin], vec![]), "5")
-        .await
-        .unwrap();
+    run(
+        &install,
+        &active(5, "old", std::slice::from_ref(&pin), vec![]),
+        "5",
+    )
+    .await
+    .unwrap();
     let snapshot = install.applied.get();
     assert_eq!(snapshot.revision, 5);
-    let delayed = next(4, &[], vec![]);
+    let delayed = active(4, "old", &[pin], vec![]);
     run(&install, &delayed, "old-marker").await.unwrap();
     assert_eq!(delayed.methods(), [INSTALL]);
     assert!(Arc::ptr_eq(&snapshot, &install.applied.get()));
@@ -451,7 +456,18 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
     let original_grants = b"{\"format\":1, \"rows\":[] }\n";
     fs::write(&grants, original_grants).unwrap();
     let previous = install.applied.get();
-    let mut blocked = next(2, &[], vec![]);
+    let unchanged = || {
+        Route::new(
+            view(
+                2,
+                Value::Null,
+                vec![generation("next", "ready", &[])],
+                std::slice::from_ref(&pin),
+            ),
+            vec![],
+        )
+    };
+    let mut blocked = unchanged();
     blocked.ack = Err(CallError::Refused(BLOCKED.into(), None));
     assert_eq!(
         run(&install, &blocked, "marker-1").await.unwrap_err(),
@@ -462,7 +478,7 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
     assert_eq!(fs::read(&grants).unwrap(), original_grants);
     assert!(home.copy(&pin).exists());
 
-    let same = next(2, &[], vec![]);
+    let same = unchanged();
     install
         .reconcile(&same, None, Instant::now() + Duration::from_secs(10))
         .await

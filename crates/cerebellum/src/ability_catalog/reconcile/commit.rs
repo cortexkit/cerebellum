@@ -205,6 +205,7 @@ impl Reconciler {
             self.reports.enqueue(report);
         }
         self.records.remove_pending().map_err(StoreError::Write)?;
+        *self.staged_effects() = None;
         self.copies.retire(&effects.retire);
         Ok(applied)
     }

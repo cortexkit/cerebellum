@@ -107,6 +107,20 @@ impl GenerationRead {
         self.ready.first()
     }
 
+    pub(super) fn contains_generation(&self, id: &str) -> bool {
+        self.active
+            .iter()
+            .chain(&self.ready)
+            .any(|generation| generation.id == id)
+    }
+
+    pub(super) fn mark_unlocked(&self, snapshot: &mut AppliedSnapshot) {
+        let locked = self.locked_incarnations();
+        for (name, entry) in &mut snapshot.packages {
+            entry.unlocked |= locked.get(name) != Some(&entry.incarnation);
+        }
+    }
+
     pub(super) fn retain_locked(&self, snapshot: &mut AppliedSnapshot) {
         let locked: BTreeMap<_, _> = self
             .locked

@@ -222,7 +222,12 @@ impl Invocation<'_> {
         match outcome {
             Ok(Some(Outcome {
                 result: Ok(bytes), ..
-            })) => packaged::envelope(&bytes),
+            })) => {
+                if let Some(code) = self.guard.grant_loss_code() {
+                    return Err(Ending::from_code(code).failure);
+                }
+                packaged::envelope(&bytes)
+            }
             Ok(Some(Outcome {
                 result: Err(error), ..
             })) => Err(packaged::failed(error, ending, &self.guard)),

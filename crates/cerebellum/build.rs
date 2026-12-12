@@ -25,12 +25,49 @@ fn bind_ability_package_host_review() {
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(ability_package_host_reviewed)");
     let revision = std::env::var(KEY).unwrap_or_default();
+    if let Err(message) = check_ability_package_host_review(
+        &revision,
+        std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
+        std::env::var("PROFILE").as_deref() == Ok("release"),
+    ) {
+        panic!("{KEY}: {message}");
+    }
     if !revision.trim().is_empty() {
-        assert!(
-            revision != "ability-package-host-ci" || std::env::var("PROFILE").as_deref() != Ok("release"),
-            "{KEY}=ability-package-host-ci is for tests only and must not be used in a release build"
-        );
         println!("cargo:rustc-cfg=ability_package_host_reviewed");
+    }
+}
+
+fn check_ability_package_host_review(
+    revision: &str,
+    test_support: bool,
+    release: bool,
+) -> Result<(), &'static str> {
+    match revision.trim() {
+        "" => Ok(()),
+        "ability-package-host-ci" if release => {
+            Err("ability-package-host-ci is for tests only and must not be used in a release build")
+        }
+        "ability-package-host-ci" => Ok(()),
+        _ if test_support => {
+            Err("test-support cannot be combined with a reviewed ability package host")
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_ability_package_host_review as check;
+
+    #[test]
+    fn reviewed_ability_package_host_cannot_compile_test_support() {
+        for release in [false, true] {
+            assert!(check("ability-package-host-review/v1@reviewed", true, release).is_err());
+            assert!(check("ability-package-host-review/v1@reviewed", false, release).is_ok());
+            assert!(check("", true, release).is_ok());
+        }
+        assert!(check("ability-package-host-ci", true, false).is_ok());
+        assert!(check(" ability-package-host-ci ", false, true).is_err());
     }
 }
 

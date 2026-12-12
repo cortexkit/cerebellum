@@ -91,10 +91,10 @@ pub(super) struct Locks {
 }
 
 impl Reconciler {
-    pub(super) fn read_report_locks(&self, read: &GenerationRead) {
+    pub(super) fn read_report_locks(&self, read: &GenerationRead, reset: bool) {
         let _commit = self.lock_commit();
         let mut locked = self.report_locks.lock().unwrap();
-        if read.revision >= locked.revision {
+        if reset || read.revision >= locked.revision {
             locked.read += 1;
             locked.revision = read.revision;
             locked.pins = read.locked_incarnations();

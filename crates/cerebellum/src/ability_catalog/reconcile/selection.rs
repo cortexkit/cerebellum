@@ -116,7 +116,9 @@ impl Reconciler {
     }
 
     pub(crate) fn unavailable(&self, entry: &InstalledPackage) -> Option<&'static str> {
-        Some(if !self.host_reviewed() {
+        Some(if entry.unlocked {
+            SelectionError::Changed.code()
+        } else if !self.host_reviewed() {
             "ability_host_unavailable"
         } else if entry.revoked {
             "ability_version_revoked"
@@ -130,8 +132,19 @@ impl Reconciler {
     }
 
     fn eligible_copy(&self, entry: &InstalledPackage) -> Result<LoadedCopy, SelectionError> {
+        if entry.unlocked {
+            return Err(SelectionError::Changed);
+        }
         if let Some(code) = self.unavailable(entry) {
             return Err(SelectionError::Ineligible(code));
+        }
+        let name = &entry.copy.pin.name;
+        if self
+            .staged_effects()
+            .as_ref()
+            .is_some_and(|effects| effects.remove.contains(name) || effects.update.contains(name))
+        {
+            return Err(SelectionError::Changed);
         }
         self.copies
             .load(&entry.copy)

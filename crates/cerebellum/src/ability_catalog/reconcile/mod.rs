@@ -44,7 +44,7 @@ use crate::{
     event_publish::Publisher,
 };
 use generation::{ack_matches, Generation, GenerationRead};
-use records::{copy_references, AppliedSnapshot, Pending, Records};
+use records::{copy_references, AppliedSnapshot, Effects, Pending, Records};
 use snapshot::PublishedSnapshot;
 
 const MALFORMED: &str = "ability_install_generation_malformed";
@@ -116,6 +116,8 @@ struct State {
     refused_pending: bool,
     blocked: Option<Blocked>,
     marker: Option<String>,
+    last_revision: u64,
+    marks_unwritten: bool,
 }
 
 struct Blocked {
@@ -131,6 +133,8 @@ pub(crate) struct Reconciler {
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
     applied: PublishedSnapshot,
+    // Serving cannot wait for the reconcile lock while an ack is in flight.
+    staged_effects: Mutex<Option<Effects>>,
     committing: AtomicBool,
     grants: Arc<AbilityGrants>,
     events: Arc<Publisher>,
@@ -164,15 +168,26 @@ impl Reconciler {
             let _ = copies.sweep_unreferenced(&copy_references(&applied, pending.as_ref()));
             copies.sweep_temps();
         }
+        let last_revision = recovery.as_ref().map_or_else(
+            || {
+                applied
+                    .revision
+                    .max(pending.as_ref().map_or(0, |p| p.target.revision))
+            },
+            |p| p.target.revision,
+        );
+        let staged_effects = pending.as_ref().map(|pending| pending.effects.clone());
         let this = Arc::new(Self {
             copies,
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,
+                last_revision,
                 ..State::default()
             }),
             commit_lock: Mutex::new(()),
             applied: PublishedSnapshot::new(applied),
+            staged_effects: Mutex::new(staged_effects),
             committing: AtomicBool::new(committing),
             grants,
             events,
@@ -245,26 +260,45 @@ impl Reconciler {
         let read =
             GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED).record())?;
         let mut applied = self.applied.get();
-        if read.revision < applied.revision {
-            return Ok(());
+        let reset = read.revision < state.last_revision
+            && !applied
+                .generation_id
+                .as_deref()
+                .is_some_and(|id| read.contains_generation(id));
+        if !reset {
+            state.last_revision = state.last_revision.max(read.revision);
         }
-        let older_than_pending = state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| read.revision < pending.target.revision);
-        if !older_than_pending {
-            self.read_report_locks(&read);
-        }
-        // A terminal status belongs to the applied pin even if the replacement's
-        // ack is unresolved or refused. Persist it without changing grants or copies.
+        let older_than_applied = !reset && read.revision < applied.revision;
+        let older_than_pending = !reset
+            && state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| read.revision < pending.target.revision);
+        // Pin revocation and lock loss both stop use before resolving any ack.
+        // Neither mark edits saved grants or retires the copy.
         let mut marked = (*applied).clone();
         read.mark_revoked(&mut marked);
-        if marked != *applied {
-            applied = self.publish(marked).map_err(Failure::record)?;
+        read.mark_unlocked(&mut marked);
+        let changed = marked != *applied;
+        if changed || state.marks_unwritten {
+            let _commit = self.lock_commit();
+            if changed {
+                applied = self.publish_memory(marked);
+            }
+            state.marks_unwritten = true;
+            self.persist_applied(&applied).map_err(Failure::record)?;
+            state.marks_unwritten = false;
         }
-        if older_than_pending {
-            // A delayed view cannot resolve the ack for a newer staged generation.
+        if older_than_applied || older_than_pending {
+            // A delayed view can narrow use but cannot roll back a generation or resolve its ack.
             return Ok(());
+        }
+        self.read_report_locks(&read, reset);
+        if reset {
+            applied = self
+                .reset(&mut state, &read, &applied, deadline)
+                .await
+                .map_err(Failure::record)?;
         }
         // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
         if let Some(marker) = marker {
@@ -278,6 +312,29 @@ impl Reconciler {
         self.apply_read(&mut state, route.as_mut(), read, applied, deadline)
             .await
             .map_err(Failure::record)
+    }
+
+    async fn reset(
+        self: &Arc<Self>,
+        state: &mut State,
+        read: &GenerationRead,
+        applied: &AppliedSnapshot,
+        deadline: Instant,
+    ) -> Result<Arc<AppliedSnapshot>, Failure> {
+        self.discard(state)?;
+        state.blocked = None;
+        let mut next = applied.clone();
+        read.retain_locked(&mut next);
+        next.revision = read.revision;
+        next.generation_id = None;
+        self.stage(state, Pending::new(applied, next))?;
+        // Once the reset commit starts it finishes even if this caller times out.
+        state.last_revision = read.revision;
+        self.commit(
+            state.pending.take().expect("reset staged a target"),
+            deadline,
+        )
+        .await
     }
 
     async fn apply_read(
@@ -359,6 +416,7 @@ impl Reconciler {
             .map_err(|_| Failure::new(pending.target.generation_id.as_deref(), UNAVAILABLE))?;
         self.copies
             .keep_referenced(&copy_references(&pending.target, None));
+        *self.staged_effects() = Some(pending.effects.clone());
         state.pending = Some(pending);
         Ok(())
     }
@@ -378,6 +436,7 @@ impl Reconciler {
                 UNAVAILABLE,
             )
         })?;
+        *self.staged_effects() = None;
         state.pending = None;
         state.refused_pending = false;
         Ok(())
@@ -437,14 +496,24 @@ impl Reconciler {
         let next = &mut pending.target;
         next.revision = read.revision;
         for (name, entry) in &mut next.packages {
-            entry.revoked |= previous.packages.get(name).is_some_and(|old| {
-                old.revoked
-                    && old.incarnation == entry.incarnation
-                    && old.copy.pin.version == entry.copy.pin.version
-            });
+            if let Some(old) = previous
+                .packages
+                .get(name)
+                .filter(|old| old.incarnation == entry.incarnation)
+            {
+                entry.revoked |= old.revoked && old.copy.pin.version == entry.copy.pin.version;
+                entry.unlocked |= old.unlocked;
+            }
         }
         read.mark_revoked(next);
+        read.mark_unlocked(next);
         self.commit(pending, deadline).await
+    }
+
+    fn staged_effects(&self) -> MutexGuard<'_, Option<Effects>> {
+        self.staged_effects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn publish(&self, snapshot: AppliedSnapshot) -> Result<Arc<AppliedSnapshot>, Failure> {
@@ -453,12 +522,31 @@ impl Reconciler {
     }
 
     fn publish_locked(&self, snapshot: AppliedSnapshot) -> Result<Arc<AppliedSnapshot>, Failure> {
+        self.persist_applied(&snapshot)?;
+        Ok(self.publish_memory(snapshot))
+    }
+
+    fn persist_applied(&self, snapshot: &AppliedSnapshot) -> Result<(), Failure> {
         self.records
-            .write_applied(&snapshot)
-            .map_err(|_| Failure::new(snapshot.generation_id.as_deref(), UNAVAILABLE))?;
+            .write_applied(snapshot)
+            .map_err(|_| Failure::new(snapshot.generation_id.as_deref(), UNAVAILABLE))
+    }
+
+    // The commit lock prevents a selection from pairing the old copy with a new stamp.
+    fn publish_memory(&self, snapshot: AppliedSnapshot) -> Arc<AppliedSnapshot> {
+        let previous = self.applied.get();
+        self.grants.invalidate_catalog(|name| {
+            previous
+                .packages
+                .get(name)
+                .zip(snapshot.packages.get(name))
+                .is_some_and(|(old, new)| {
+                    (!old.revoked && new.revoked) || (!old.unlocked && new.unlocked)
+                })
+        });
         let snapshot = Arc::new(snapshot);
         self.applied.publish(Arc::clone(&snapshot));
-        Ok(snapshot)
+        snapshot
     }
 }
 

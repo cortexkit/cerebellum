@@ -102,6 +102,54 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
 }
 
 #[tokio::test]
+async fn successful_guest_output_is_withheld_after_the_last_block_loses_its_grant() {
+    let mut planes = planes();
+    let launcher = Arc::new(Launcher::default());
+    planes.launch_service = Some(Arc::new(launcher.clone()));
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let (guard, store) = guard_with_store();
+    let cancel = planes.cancellations.register(REQUEST);
+    let mut progress = Progress::default();
+    let result = AFTER_BLOCK_REPLY
+        .scope(
+            Box::new(move || {
+                assert!(store.revoke(AGENT, ABILITY).unwrap().unwrap().row_removed);
+            }),
+            crate::grant_enforcement::scope(
+                cancel.handle.clone(),
+                Invocation {
+                    planes: &planes,
+                    facts: &facts,
+                    terminal: Arc::new(TerminalArbiter::new(request())),
+                    guard,
+                    cancel: Some(cancel.handle.clone()),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    request: REQUEST,
+                    acts: false,
+                }
+                .run(
+                    scripted(&[("browser", navigate(ORIGIN, 1))]),
+                    "echo".into(),
+                    json!({}),
+                    &mut progress,
+                ),
+            ),
+        )
+        .await;
+    let Err(Failure::Reply(mut reply)) = result else {
+        panic!("expected a grant refusal instead of the guest output, got {result:?}");
+    };
+    progress.annotate_failure(&mut reply);
+    assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    assert_eq!(
+        reply["ability_progress"],
+        json!({"host_calls":1,"acted":false})
+    );
+    assert_eq!(launcher.navigations.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
     use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
 
