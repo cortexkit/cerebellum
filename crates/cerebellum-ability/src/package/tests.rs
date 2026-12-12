@@ -6,7 +6,10 @@ use std::{
 
 use serde_json::{json, Value};
 
-use super::{load_dir, parse_builtin, Package, PackageError, PackageReason::*, MAX_MANIFEST_BYTES};
+use super::{
+    load_bytes, load_dir, parse_builtin, Package, PackageError, PackageReason::*,
+    MAX_MANIFEST_BYTES,
+};
 
 mod schema;
 
@@ -189,11 +192,13 @@ fn directory_matches_both_name_components_and_refuses_every_reserved_name() {
 
 #[test]
 fn byte_scan_decodes_duplicate_keys_and_preserves_number_spelling() {
-    refused(
-        parse_builtin(br#"{"unknown":[{"a~/":0,"\u0061\u007e\/":1}]}"#),
-        "/unknown/0/a~0~1",
-        DuplicateMember,
-    );
+    let duplicate = br#"{"unknown":[{"a~/":0,"\u0061\u007e\/":1}]}"#;
+    for package in [
+        parse_builtin(duplicate),
+        load_bytes(duplicate, MODULE.into()),
+    ] {
+        refused(package, "/unknown/0/a~0~1", DuplicateMember);
+    }
     for token in ["1.0", "1e0", "1E+0", "-0"] {
         let bytes = format!(r#"{{"unknown":[{token}]}}"#);
         refused(

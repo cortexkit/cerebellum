@@ -2,10 +2,17 @@ use std::{collections::HashSet, fmt::Write};
 
 use super::{invalid, push_member, PackageError, PackageReason::*};
 
-/// Inspect decoded member names and original number spellings before parsing a JSON map.
-pub(super) fn check(bytes: &[u8]) -> Result<(), PackageError> {
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    AbilityManifest,
+    UniqueMembers,
+}
+
+/// Inspect decoded member names and, for ability manifests, original number spellings.
+pub(super) fn check(bytes: &[u8], mode: Mode) -> Result<(), PackageError> {
     Scanner {
         bytes,
+        mode,
         pos: 0,
         path: Vec::new(),
         frames: Vec::new(),
@@ -15,6 +22,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), PackageError> {
 
 struct Scanner<'a> {
     bytes: &'a [u8],
+    mode: Mode,
     pos: usize,
     path: Vec<Segment>,
     frames: Vec<Frame>,
@@ -48,6 +56,11 @@ impl Scanner<'_> {
         // so successful scans do not repeatedly copy enclosing member names.
         let mut next = Value;
         loop {
+            // Don't scan deeper than serde_json can parse in catalog manifests,
+            // which can be much larger than an ability manifest.
+            if matches!(self.mode, Mode::UniqueMembers) && self.frames.len() >= 128 {
+                return Err(syntax());
+            }
             self.skip_while(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'));
             next = match next {
                 Value => self.value()?,
@@ -163,6 +176,9 @@ impl Scanner<'_> {
                 self.consume(b'-');
             }
             self.digits()?;
+        }
+        if matches!(self.mode, Mode::UniqueMembers) {
+            return Ok(());
         }
         if fraction || exponent || (negative && magnitude == b"0") {
             return Err(invalid(self.field(), NumberNotInteger));

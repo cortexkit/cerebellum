@@ -206,6 +206,13 @@ pub fn parse_builtin(manifest: &[u8]) -> Result<Package, PackageError> {
     parse(manifest, None, None)
 }
 
+/// Parse a JSON document only after checking for duplicate keys in every object.
+/// Unlike ability manifests, numbers are accepted as in `serde_json`.
+pub fn parse_json_with_unique_members(bytes: &[u8]) -> Result<Value, PackageError> {
+    scan::check(bytes, scan::Mode::UniqueMembers)?;
+    serde_json::from_slice(bytes).map_err(|_| invalid("", PackageReason::ManifestNotJson))
+}
+
 fn parse(
     bytes: &[u8],
     module: Option<Vec<u8>>,
@@ -220,7 +227,7 @@ fn parse(
     {
         return Err(invalid("", TooLarge));
     }
-    scan::check(bytes)?;
+    scan::check(bytes, scan::Mode::AbilityManifest)?;
     // Keep serde_json's 128-level limit on the whole JSON document. A document
     // beyond it is refused at the root before we can check individual schema depths.
     let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;

@@ -44,8 +44,22 @@ impl<'a> CatalogReader<'a> {
     }
 
     pub(crate) async fn read_blob(&mut self, sha256: &str) -> Result<Vec<u8>, ReadError> {
-        self.read("catalog.read_blob", json!({"sha256": sha256}), sha256, None)
-            .await
+        self.read_blob_with_limit(sha256, MAX_BYTES).await
+    }
+
+    pub(super) async fn read_blob_with_limit(
+        &mut self,
+        sha256: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ReadError> {
+        self.read(
+            "catalog.read_blob",
+            json!({"sha256": sha256}),
+            sha256,
+            None,
+            max_bytes,
+        )
+        .await
     }
 
     pub(crate) async fn read_member(
@@ -60,6 +74,7 @@ impl<'a> CatalogReader<'a> {
             json!({"archive_sha256": archive_sha256, "path": path}),
             sha256,
             Some(bytes),
+            MAX_BYTES,
         )
         .await
     }
@@ -70,13 +85,16 @@ impl<'a> CatalogReader<'a> {
         mut params: Value,
         sha256: &str,
         expected_size: Option<u64>,
+        max_bytes: u64,
     ) -> Result<Vec<u8>, ReadError> {
         self.check_deadline()?;
-        let bound = expected_size.unwrap_or(MAX_BYTES).min(MAX_BYTES);
-        if expected_size.is_some_and(|size| size > MAX_BYTES) {
+        let max_bytes = max_bytes.min(MAX_BYTES);
+        let bound = expected_size.unwrap_or(max_bytes).min(max_bytes);
+        if expected_size.is_some_and(|size| size > max_bytes) {
             return Err(ReadError::TooLarge);
         }
-        params["length"] = json!(CHUNK_BYTES);
+        let chunk_bytes = (CHUNK_BYTES as u64).min(max_bytes);
+        params["length"] = json!(chunk_bytes);
         let mut bytes = Vec::new();
         let mut first_total = None;
         loop {
@@ -106,7 +124,7 @@ impl<'a> CatalogReader<'a> {
                     return Err(ReadError::Mismatch);
                 }
             } else {
-                if total > MAX_BYTES {
+                if total > max_bytes {
                     return Err(ReadError::TooLarge);
                 }
                 if total > bound {
@@ -116,7 +134,7 @@ impl<'a> CatalogReader<'a> {
             }
 
             let remaining = total.checked_sub(offset).ok_or(ReadError::Mismatch)?;
-            let limit = remaining.min(CHUNK_BYTES as u64) as usize;
+            let limit = remaining.min(chunk_bytes) as usize;
             let encoded = reply["bytes"].as_str().ok_or(ReadError::Mismatch)?;
             let chunk = decode_chunk(encoded, limit).map_err(|_| ReadError::Mismatch)?;
             if chunk.is_empty() && remaining != 0 {

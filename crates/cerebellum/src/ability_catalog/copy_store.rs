@@ -18,7 +18,7 @@ use super::{
     reader::MAX_BYTES,
     verify::{
         is_sha256, parse_inventory, CopySpec, Inventory, MemberDigest, Pin, VerifiedPackage,
-        MANIFEST,
+        MANIFEST, MAX_MANIFEST_BYTES,
     },
 };
 
@@ -177,7 +177,7 @@ impl CopyStore {
         let digest = &pin.archive_sha256;
         let Some((spec, package)) =
             self.read_candidate(&mut state, &root, digest, |directory| {
-                let manifest = directory.read(MANIFEST, MAX_BYTES)?;
+                let manifest = directory.read(MANIFEST, MAX_MANIFEST_BYTES)?;
                 if format!("{:x}", Sha256::digest(&manifest)) != pin.manifest_sha256 {
                     return Err(invalid());
                 }
@@ -413,10 +413,11 @@ fn copy_name(spec: &CopySpec) -> io::Result<&str> {
 }
 
 fn read_package(directory: &Directory, spec: &CopySpec) -> io::Result<Package> {
-    if [&spec.manifest, &spec.ability, &spec.module]
-        .into_iter()
-        .try_fold(0_u64, |total, member| total.checked_add(member.bytes))
-        .is_none_or(|total| total > MAX_BYTES)
+    if spec.manifest.bytes > MAX_MANIFEST_BYTES
+        || [&spec.manifest, &spec.ability, &spec.module]
+            .into_iter()
+            .try_fold(0_u64, |total, member| total.checked_add(member.bytes))
+            .is_none_or(|total| total > MAX_BYTES)
     {
         return Err(invalid());
     }

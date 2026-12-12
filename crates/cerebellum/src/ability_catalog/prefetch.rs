@@ -10,7 +10,7 @@ use super::{
     deadline_exceeded, open_route, read_rpc_error,
     reader::CatalogReader,
     remaining,
-    verify::{read_archive, read_package, Pin, VerifiedPackage, VerifyError},
+    verify::{read_archived_package, Pin, VerifiedPackage, VerifyError},
     Consumer,
 };
 
@@ -93,8 +93,7 @@ pub(super) async fn read_for_prefetch(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
 ) -> Result<VerifiedPackage, VerifyError> {
-    read_archive(reader, pin).await?;
-    read_package(reader, pin).await
+    read_archived_package(reader, pin).await
 }
 
 fn storage_error() -> ErrorBody {

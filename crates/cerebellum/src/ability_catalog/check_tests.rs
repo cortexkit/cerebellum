@@ -31,8 +31,8 @@ pub(super) struct Fixture {
     pub(super) ability: Value,
     pub(super) module: Vec<u8>,
     pub(super) ck: Value,
-    ability_path: &'static str,
-    module_path: &'static str,
+    ability_path: String,
+    module_path: String,
     extra: Vec<(String, Vec<u8>)>,
 }
 
@@ -51,26 +51,33 @@ impl Fixture {
             ability,
             module: MODULE.to_vec(),
             ck,
-            ability_path: "ability.json",
-            module_path: "module.wasm",
+            ability_path: "ability.json".into(),
+            module_path: "module.wasm".into(),
             extra: Vec::new(),
         }
     }
 
-    fn with_member_paths(mut self, manifest: &'static str, module: &'static str) -> Self {
-        self.ability_path = manifest;
-        self.module_path = module;
+    fn with_member_paths(mut self, manifest: &str, module: &str) -> Self {
+        self.ability_path = manifest.into();
+        self.module_path = module.into();
         self.ck["body"]["ability"]["manifest"] = json!(manifest);
         self.ck["body"]["ability"]["module"] = json!(module);
         self
     }
 
-    pub(super) fn publish(mut self) -> Published {
+    pub(super) fn publish(self) -> Published {
+        self.publish_with(|_, _| {})
+    }
+
+    fn publish_with(
+        mut self,
+        edit: impl FnOnce(&mut Vec<u8>, &mut Vec<(String, Vec<u8>)>),
+    ) -> Published {
         let mut ability = serde_json::to_vec(&self.ability).unwrap();
         ability.push(b' ');
         let mut files = vec![
-            (self.ability_path.into(), ability),
-            (self.module_path.into(), self.module),
+            (self.ability_path, ability),
+            (self.module_path, self.module),
         ];
         files.append(&mut self.extra);
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -84,32 +91,42 @@ impl Fixture {
                 })
                 .collect(),
         );
-        let mut ck_bytes = serde_json::to_vec(&self.ck).unwrap();
-        ck_bytes.push(b' ');
+        let mut manifest = serde_json::to_vec(&self.ck).unwrap();
+        manifest.push(b' ');
+        edit(&mut manifest, &mut files);
         let mut archive = Vec::new();
-        append_ustar(&mut archive, "ck.json", &ck_bytes);
-        for (path, bytes) in &files {
-            append_ustar(&mut archive, path, bytes);
+        append_ustar(&mut archive, "ck.json", &manifest);
+        for (path, bytes) in files {
+            append_ustar(&mut archive, &path, &bytes);
         }
         archive.extend_from_slice(&[0; 1024]);
         let pin = json!({
             "name": self.ck["name"], "version": self.ck["version"], "kind": "ability", "root": true,
-            "manifest_sha256": digest(&ck_bytes), "archive_sha256": digest(&archive),
+            "manifest_sha256": digest(&manifest), "archive_sha256": digest(&archive),
             "publisher_fingerprint": digest(b"fixture publisher"), "unknown_pin_member": true,
         });
-        files.push(("ck.json".into(), ck_bytes));
         Published {
             pin,
-            files,
+            manifest,
             archive,
         }
     }
 }
 
 // Pack the fixture's real member bytes so both pin digests identify actual artifacts.
-fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
+pub(super) fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
     let mut header = [0; 512];
-    header[..path.len()].copy_from_slice(path.as_bytes());
+    let (prefix, name) = if path.len() <= 100 {
+        ("", path)
+    } else {
+        let (split, _) = path
+            .match_indices('/')
+            .find(|(split, _)| *split <= 155 && path.len() - split - 1 <= 100)
+            .expect("fixture path fits ustar header");
+        (&path[..split], &path[split + 1..])
+    };
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
     header[100..108].copy_from_slice(b"0000644\0");
     header[108..116].copy_from_slice(b"0000000\0");
     header[116..124].copy_from_slice(b"0000000\0");
@@ -127,8 +144,31 @@ fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
 
 pub(super) struct Published {
     pub(super) pin: Value,
-    pub(super) files: Vec<(String, Vec<u8>)>,
+    manifest: Vec<u8>,
     pub(super) archive: Vec<u8>,
+}
+
+// Serve catalog.read_member from the fixture tar, independently of the consumer's parser.
+fn ustar_member<'a>(mut archive: &'a [u8], path: &str) -> &'a [u8] {
+    loop {
+        let (header, rest) = archive.split_at(512);
+        assert_ne!(header[0], 0, "missing archive member {path}");
+        let field = |bytes: &'a [u8]| {
+            std::str::from_utf8(bytes.split(|&byte| byte == 0).next().unwrap()).unwrap()
+        };
+        let name = field(&header[..100]);
+        let prefix = field(&header[345..500]);
+        let size = usize::from_str_radix(field(&header[124..136]), 8).unwrap();
+        if (prefix.is_empty() && path == name)
+            || path
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                == Some(name)
+        {
+            return &rest[..size];
+        }
+        archive = &rest[size.next_multiple_of(512)..];
+    }
 }
 
 const ARCHIVE: &str = "<archive>";
@@ -205,14 +245,10 @@ impl CatalogReadRoute for Catalog {
             let package = package.expect("read addressed a real fixture digest");
             let mut bytes = if path == ARCHIVE {
                 package.archive.clone()
+            } else if method == "catalog.read_member" {
+                ustar_member(&package.archive, path).to_vec()
             } else {
-                package
-                    .files
-                    .iter()
-                    .find(|(member, _)| member == path)
-                    .expect("member listed in archive")
-                    .1
-                    .clone()
+                package.manifest.clone()
             };
             match self.change {
                 Some(Change::Refuse(at, code)) if at == path => {
@@ -224,9 +260,10 @@ impl CatalogReadRoute for Catalog {
                 }
                 _ => {}
             }
-            assert_eq!(params["length"], 1_048_576);
+            let length = params["length"].as_u64().unwrap() as usize;
+            assert!((1..=1_048_576).contains(&length));
             let offset = params["offset"].as_u64().unwrap() as usize;
-            let end = (offset + 1_048_576).min(bytes.len());
+            let end = (offset + length).min(bytes.len());
             let mut reply = json!({"bytes": STANDARD.encode(&bytes[offset..end]), "offset": offset, "total": bytes.len()});
             if let Some(Change::Chunk(at, edit)) = self.change {
                 if at == path {
@@ -441,6 +478,35 @@ async fn check_rejects_manifest_digest_mismatch() {
 }
 
 #[tokio::test]
+async fn check_rejects_duplicate_ck_json_keys_before_reading_members() {
+    for (key, first) in [
+        ("\"kind\":", r#""kind":"not-an-ability","#),
+        ("\"module\":", r#""mod\u0075le":"other.wasm","#),
+        ("\"path\":", r#""path":"unlisted.json","#),
+    ] {
+        let package = Fixture::new().publish_with(|ck, _| {
+            let text = std::str::from_utf8(ck).unwrap();
+            assert!(text.contains(key));
+            *ck = text.replacen(key, &format!("{first}{key}"), 1).into_bytes();
+        });
+
+        let check = Check::new(vec![package], None, 0).await;
+        check.assert_row("package_invalid", "json").await;
+        assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
+    }
+}
+
+#[tokio::test]
+async fn check_still_accepts_numbers_in_unused_ck_json_fields() {
+    let mut fixture = Fixture::new();
+    fixture.ck["extension"] = json!([1.5, 9_007_199_254_740_992_u64]);
+    Check::new(vec![fixture.publish()], None, 0)
+        .await
+        .accepted()
+        .await;
+}
+
+#[tokio::test]
 async fn check_rejects_ability_digest_mismatch() {
     assert_row(
         Fixture::new(),
@@ -510,10 +576,26 @@ async fn check_maps_a_missing_listed_member_to_mismatch() {
 }
 
 #[tokio::test]
-async fn check_rejects_excess_inventory_files() {
-    let mut fixture = Fixture::new();
-    fixture.extra = (0..999).map(|i| (format!("extra-{i}"), vec![])).collect();
-    assert_row(fixture, None, "package_too_large", "/files").await;
+async fn check_rejects_package_limits_counting_ck_json_in_the_inventory_cap() {
+    let package = Fixture::new().publish_with(|ck, _| {
+        // Use small entries to reach the member count check within the manifest byte limit.
+        let mut value: Value = serde_json::from_slice(ck).unwrap();
+        value["files"] = json!(vec![Value::Null; 1000]);
+        *ck = serde_json::to_vec(&value).unwrap();
+    });
+    let check = Check::new(vec![package], None, 0).await;
+    check.assert_row("package_too_large", "/files").await;
+    assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
+}
+
+#[tokio::test]
+async fn check_rejects_package_limits_above_64_kib_for_ck_json() {
+    let fixture = || Fixture::new().publish_with(|ck, _| ck.resize(65_536, b' '));
+    Check::new(vec![fixture()], None, 0).await.accepted().await;
+    let package = Fixture::new().publish_with(|ck, _| ck.resize(65_537, b' '));
+    let check = Check::new(vec![package], None, 0).await;
+    check.assert_row("package_too_large", "ck.json").await;
+    assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
 }
 
 #[tokio::test]
