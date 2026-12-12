@@ -3,6 +3,7 @@
 mod check;
 pub(crate) mod copy_store;
 mod prefetch;
+pub(crate) mod reconcile;
 pub(crate) mod route;
 pub(crate) mod verify;
 pub(crate) mod wording;
@@ -35,16 +36,43 @@ pub(crate) const OPERATIONS: [&str; 2] = [CHECK, PREFETCH];
 pub(crate) struct Consumer {
     opener: Arc<dyn route::CatalogOpener>,
     pub(crate) copies: Option<Arc<copy_store::CopyStore>>,
+    installations: Option<reconcile::Reconciler>,
 }
 
 impl Consumer {
     pub(crate) fn production(config: &crate::ModuleConfig) -> Self {
-        let copies = cerebellum_core::platform_dirs::data_home()
-            .map(|home| Arc::new(copy_store::CopyStore::startup(&home)));
+        let home = cerebellum_core::platform_dirs::data_home();
+        let copies = home
+            .as_deref()
+            .map(copy_store::CopyStore::startup)
+            .map(Arc::new);
+        let installations = home
+            .as_deref()
+            .zip(copies.as_ref())
+            .and_then(|(home, copies)| reconcile::Reconciler::load(home, Arc::clone(copies)).ok());
         Self {
             opener: Arc::new(route::DaemonCatalog::from_config(config)),
             copies,
+            installations,
         }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "The install watch and inbound triggers call this entry point"
+    )]
+    pub(crate) async fn reconcile_installations(
+        &self,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), reconcile::Failure> {
+        let reconciling = self
+            .installations
+            .as_ref()
+            .ok_or_else(reconcile::storage_unavailable)?;
+        reconciling
+            .reconcile(self.opener.as_ref(), marker, deadline)
+            .await
     }
 }
 

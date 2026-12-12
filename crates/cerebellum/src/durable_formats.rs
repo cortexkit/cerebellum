@@ -40,6 +40,9 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::profile::REGISTRY_FORMAT,
         crate::browser_signed_in::SIGNED_IN_FORMAT,
         crate::profile_custody::CUSTODY_LOCK_FORMAT,
+        // Additive records under `abilities/`, ignored by builds predating catalog installs.
+        crate::ability_catalog::reconcile::APPLIED_FORMAT,
+        crate::ability_catalog::reconcile::PENDING_FORMAT,
         // A separate tree keeps rollback to builds predating this optional
         // store a plain swap: their staging gate ignores this tree's floor.
         crate::private_content::PRIVATE_CONTENT_FORMAT,
@@ -94,5 +97,14 @@ mod tests {
     #[test]
     fn restore_latency_is_listed_for_the_staging_floor_gate() {
         assert!(readable_formats().contains(&cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT));
+    }
+
+    #[test]
+    fn both_ability_install_record_readers_are_listed() {
+        use cerebellum_core::format_floor::DurableFormat;
+
+        let formats = readable_formats();
+        assert!(formats.contains(&DurableFormat::new("ability-install-applied", 1)));
+        assert!(formats.contains(&DurableFormat::new("ability-install-pending", 1)));
     }
 }

@@ -431,6 +431,7 @@ pub(super) fn health_report(
             json!(invalid_copy),
         );
         metrics.insert("ability_copy_sweep_failed".into(), json!(sweep_failed));
+        crate::ability_catalog::reconcile::add_health_metrics(metrics);
         metrics.insert(
             "privateContentStore".into(),
             json!(private_content.map_or("not_opened", |store| store.health())),

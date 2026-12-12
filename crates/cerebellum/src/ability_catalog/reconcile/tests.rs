@@ -1,0 +1,659 @@
+use std::{fs, path::PathBuf, time::Duration};
+
+use cortexkit_test_support::ScratchDir;
+
+use super::{
+    records::{APPLIED_FILE, PENDING_FILE},
+    *,
+};
+use crate::ability_catalog::{
+    check_tests::{Catalog, Fixture, Published},
+    reader::CatalogReadReply,
+    route::OpenedRoute,
+};
+
+const ROOT: &str = "@acme/ability-sample";
+const DEP: &str = "@acme/ability-dependency";
+const INSTALL: &str = "catalog.install_generation";
+const ACK: &str = "catalog.ack_activation";
+
+#[derive(Clone)]
+struct Route {
+    generation: Value,
+    ack: Result<Value, CallError>,
+    bytes: Catalog,
+    calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Route {
+    fn new(generation: Value, bytes: Vec<Published>) -> Self {
+        Self {
+            generation,
+            ack: Ok(ack("next", "active")),
+            bytes: Catalog::new(bytes),
+            calls: Default::default(),
+            before_ack: None,
+        }
+    }
+
+    fn methods(&self) -> Vec<&'static str> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| *method)
+            .collect()
+    }
+}
+
+impl CatalogOpener for Route {
+    fn open(&self) -> OpenedRoute<'_> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
+    }
+}
+
+impl CatalogReadRoute for Route {
+    fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+        self.calls.lock().unwrap().push((method, params.clone()));
+        match method {
+            INSTALL => Box::pin(async { Ok(self.generation.clone()) }),
+            ACK => Box::pin(async {
+                if let Some(assert_staged) = &self.before_ack {
+                    assert_staged();
+                }
+                self.ack.clone()
+            }),
+            _ => self.bytes.call(method, params),
+        }
+    }
+}
+
+struct Home {
+    _scratch: ScratchDir,
+    path: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        let scratch = ScratchDir::new("ability-reconcile");
+        let path = scratch.path().canonicalize().unwrap();
+        Self {
+            _scratch: scratch,
+            path,
+        }
+    }
+
+    fn load(&self) -> Reconciler {
+        Reconciler::load(&self.path, Arc::new(CopyStore::startup(&self.path))).unwrap()
+    }
+
+    fn records(&self) -> Records {
+        Records::at_data_home(&self.path)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.path.join("cortexkit/cerebellum/abilities").join(name)
+    }
+
+    fn copy(&self, entry: &Value) -> PathBuf {
+        self.file("packages")
+            .join(entry["archive_sha256"].as_str().unwrap())
+    }
+
+    fn grant_document(&self) -> PathBuf {
+        let journal = self.path.join("cortexkit/cerebellum").join("journal");
+        fs::create_dir_all(&journal).unwrap();
+        journal.join(crate::ability_grants::STORE_FILE)
+    }
+}
+
+fn ack(id: &str, state: &str) -> Value {
+    json!({"generation": {"generation_id": id, "state": state}})
+}
+
+fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Published, Value) {
+    let mut fixture = Fixture::new();
+    for metadata in [&mut fixture.ability, &mut fixture.ck] {
+        metadata["name"] = json!(name);
+        metadata["version"] = json!(version);
+    }
+    let published = fixture.publish();
+    let mut pin = published.pin.clone();
+    pin["root"] = json!(root);
+    pin["incarnation"] = json!(incarnation);
+    (published, pin)
+}
+
+fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
+    json!({"generation_id": id, "state": state, "closure": closure})
+}
+
+fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
+    let locked: Vec<_> = locked
+        .iter()
+        .map(|pin| {
+            json!({
+                "name": pin["name"], "incarnation": pin["incarnation"],
+            })
+        })
+        .collect();
+    json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
+}
+
+fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+    Route::new(
+        view(
+            revision,
+            Value::Null,
+            vec![generation("next", "ready", pins)],
+            pins,
+        ),
+        bytes,
+    )
+}
+
+fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+    Route::new(
+        view(revision, generation(id, "active", pins), vec![], pins),
+        bytes,
+    )
+}
+
+async fn run(install: &Reconciler, route: &Route, marker: &str) -> Result<(), Failure> {
+    install
+        .reconcile(
+            route,
+            Some(marker),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+}
+
+fn assert_no_pending(home: &Home) {
+    assert!(
+        !home.file(PENDING_FILE).exists(),
+        "unexpected pending record"
+    );
+}
+
+#[tokio::test]
+async fn ready_stages_roots_and_dependencies_before_ack_and_keeps_them_after_restart() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, root_pin) = packages(ROOT, "1.0.0", "root-1", true);
+    let (dependency, dep_pin) = packages(DEP, "2.0.0", "dep-2", false);
+    let mut route = next(
+        4,
+        &[root_pin.clone(), dep_pin.clone()],
+        vec![root, dependency],
+    );
+    let path = home.path.clone();
+    let root_path = home.copy(&root_pin);
+    let dependency_path = home.copy(&dep_pin);
+    route.before_ack = Some(Arc::new(move || {
+        let (applied, pending) = Records::at_data_home(&path).load().unwrap();
+        assert!(applied.packages.is_empty());
+        let pending = pending.expect("pending record is durable before ack");
+        assert_eq!(pending.target.packages.len(), 2);
+        assert!(root_path.is_dir() && dependency_path.is_dir());
+    }));
+
+    run(&install, &route, "4").await.unwrap();
+    assert_eq!(
+        route.calls.lock().unwrap().last().unwrap(),
+        &(ACK, json!({"target":"install","generation":"next"}))
+    );
+    assert_eq!(
+        route
+            .methods()
+            .iter()
+            .filter(|method| **method == "catalog.read_member")
+            .count(),
+        4
+    );
+    assert!(install.applied.get().packages[ROOT].copy.pin.root);
+    assert!(!install.applied.get().packages[DEP].copy.pin.root);
+    assert_no_pending(&home);
+    assert!(home.file(APPLIED_FILE).exists());
+    assert_eq!(*home.load().applied.get(), *install.applied.get());
+}
+
+#[tokio::test]
+async fn failed_dependency_keeps_the_previous_generation_and_never_acks() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, root_pin) = packages(ROOT, "1.0.0", "a", true);
+    let install_root = active(1, "old", std::slice::from_ref(&root_pin), vec![root]);
+    run(&install, &install_root, "1").await.unwrap();
+    let previous = install.applied.get();
+    let (mut dep, dep_pin) = packages(DEP, "1.0.0", "b", false);
+    dep.archive[0] ^= 1;
+    let broken = next(2, &[root_pin.clone(), dep_pin], vec![dep]);
+    assert_eq!(
+        run(&install, &broken, "2").await.unwrap_err().code,
+        "package_mismatch"
+    );
+    assert!(!broken.methods().contains(&ACK));
+    assert_no_pending(&home);
+    assert!(Arc::ptr_eq(&previous, &install.applied.get()));
+    assert!(home.copy(&root_pin).exists());
+}
+
+#[tokio::test]
+async fn active_adoption_and_already_matched_generations_do_not_ack() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let initial = active(1, "current", std::slice::from_ref(&pin), vec![root]);
+    run(&install, &initial, "1").await.unwrap();
+    assert!(!initial.methods().contains(&ACK));
+    let previous = install.applied.get();
+    assert_eq!(previous.generation_id.as_deref(), Some("current"));
+    let repeated = active(1, "current", &[pin], vec![]);
+    let reads = install.copies.prefetched_reads.load(Relaxed);
+    run(&install, &repeated, "1").await.unwrap();
+    assert_eq!(repeated.methods(), [INSTALL]);
+    assert!(Arc::ptr_eq(&previous, &install.applied.get()));
+    assert_eq!(install.copies.prefetched_reads.load(Relaxed), reads);
+}
+
+async fn assert_malformed(change: impl FnOnce(&mut Value)) {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&pin), vec![root]),
+        "1",
+    )
+    .await
+    .unwrap();
+    let mut lost = next(2, &[], vec![]);
+    lost.ack = Err(CallError::Transport);
+    run(&install, &lost, "2").await.unwrap_err();
+    let saved = fs::read(home.file(PENDING_FILE)).unwrap();
+    let old = install.applied.get();
+    let mut degraded = generation("old", "degraded", &[pin]);
+    degraded["error"] = json!({"code":"pinned_revoked", "name":ROOT, "version":"1.0.0"});
+    let mut read = view(3, degraded, vec![generation("next", "ready", &[])], &[]);
+    change(&mut read);
+    let before = MALFORMED_COUNT.load(Relaxed);
+    let route = Route::new(read, vec![]);
+    assert_eq!(
+        run(&install, &route, "3").await.unwrap_err().code,
+        MALFORMED
+    );
+    assert_eq!(route.methods(), [INSTALL]);
+    assert_eq!(fs::read(home.file(PENDING_FILE)).unwrap(), saved);
+    assert!(Arc::ptr_eq(&old, &install.applied.get()));
+    assert!(!install.applied.get().packages[ROOT].revoked);
+    assert!(MALFORMED_COUNT.load(Relaxed) > before);
+}
+
+#[tokio::test]
+async fn two_ready_is_malformed_without_effects() {
+    assert_malformed(|read| {
+        read["ready"]
+            .as_array_mut()
+            .unwrap()
+            .push(generation("other", "ready", &[]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn missing_locked_is_malformed_without_effects() {
+    assert_malformed(|read| {
+        read.as_object_mut().unwrap().remove("locked");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_array_locked_is_malformed_without_effects() {
+    assert_malformed(|read| {
+        read["locked"] = json!({});
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_delayed_lower_revision_cannot_roll_back_a_matched_active_revision() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    run(
+        &install,
+        &active(3, "old", std::slice::from_ref(&pin), vec![root]),
+        "3",
+    )
+    .await
+    .unwrap();
+    run(&install, &active(5, "old", &[pin], vec![]), "5")
+        .await
+        .unwrap();
+    let snapshot = install.applied.get();
+    assert_eq!(snapshot.revision, 5);
+    let delayed = next(4, &[], vec![]);
+    run(&install, &delayed, "old-marker").await.unwrap();
+    assert_eq!(delayed.methods(), [INSTALL]);
+    assert!(Arc::ptr_eq(&snapshot, &install.applied.get()));
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
+async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revision_or_marker_changes(
+) {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&pin), vec![root]),
+        "marker-1",
+    )
+    .await
+    .unwrap();
+    let grants = home.grant_document();
+    let original_grants = b"{\"format\":1, \"rows\":[] }\n";
+    fs::write(&grants, original_grants).unwrap();
+    let previous = install.applied.get();
+    let mut blocked = next(2, &[], vec![]);
+    blocked.ack = Err(CallError::Refused(BLOCKED.into()));
+    assert_eq!(
+        run(&install, &blocked, "marker-1").await.unwrap_err(),
+        Failure::new(Some("next"), BLOCKED)
+    );
+    assert_no_pending(&home);
+    assert!(Arc::ptr_eq(&previous, &install.applied.get()));
+    assert_eq!(fs::read(&grants).unwrap(), original_grants);
+    assert!(home.copy(&pin).exists());
+
+    let same = next(2, &[], vec![]);
+    install
+        .reconcile(&same, None, Instant::now() + Duration::from_secs(10))
+        .await
+        .unwrap();
+    run(&install, &same, "marker-1").await.unwrap();
+    assert_eq!(same.methods(), [INSTALL, INSTALL]);
+    assert_no_pending(&home);
+    assert_eq!(
+        run(&install, &blocked, "marker-2").await.unwrap_err().code,
+        BLOCKED
+    );
+    assert_eq!(blocked.methods(), [INSTALL, ACK, INSTALL, ACK]);
+
+    let new_revision = next(3, &[], vec![]);
+    run(&install, &new_revision, "marker-2").await.unwrap();
+    assert_eq!(new_revision.methods(), [INSTALL, ACK]);
+    assert!(install.applied.get().packages.is_empty());
+}
+
+#[tokio::test]
+async fn a_different_ack_refusal_is_retried_without_restaging_while_the_reply_is_lost() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let mut refused = next(2, std::slice::from_ref(&pin), vec![root]);
+    refused.ack = Err(CallError::Refused("peer_build_too_old".into()));
+    assert_eq!(
+        run(&install, &refused, "2").await.unwrap_err().code,
+        "peer_build_too_old"
+    );
+    assert_no_pending(&home);
+    assert!(install.applied.get().packages.is_empty());
+
+    for wrong in [ack("wrong", "active"), ack("next", "degraded")] {
+        let mut malformed_ack = next(2, std::slice::from_ref(&pin), vec![]);
+        malformed_ack.ack = Ok(wrong);
+        assert_eq!(
+            run(&install, &malformed_ack, "2").await.unwrap_err().code,
+            UNAVAILABLE
+        );
+        assert_eq!(malformed_ack.methods(), [INSTALL, ACK]);
+        assert!(install.applied.get().packages.is_empty());
+        assert!(
+            home.file(PENDING_FILE).exists(),
+            "ack outcome was not confirmed"
+        );
+    }
+
+    let mut still_ready = next(2, &[pin], vec![]);
+    still_ready.ack = Ok(ack("next", "ready"));
+    run(&install, &still_ready, "2").await.unwrap();
+    let applied = install.applied.get();
+    assert!(applied.packages.contains_key(ROOT));
+    run(&install, &still_ready, "2").await.unwrap();
+    assert_eq!(still_ready.methods(), [INSTALL, ACK, INSTALL]);
+    assert!(Arc::ptr_eq(&applied, &install.applied.get()));
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
+async fn restart_preserves_pending_and_applied_copies_then_recovers_ack_from_active() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, old_pin) = packages(ROOT, "1.0.0", "same", true);
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&old_pin), vec![root]),
+        "1",
+    )
+    .await
+    .unwrap();
+    let (replacement, new_pin) = packages(ROOT, "2.0.0", "same", true);
+    let mut lost = next(2, std::slice::from_ref(&new_pin), vec![replacement]);
+    lost.generation["active"] = generation("old", "active", std::slice::from_ref(&old_pin));
+    lost.ack = Err(CallError::Transport);
+    run(&install, &lost, "2").await.unwrap_err();
+    let (_, pending) = home.records().load().unwrap();
+    assert_eq!(pending.unwrap().effects.update, [ROOT]);
+    assert_eq!(
+        install.applied.get().packages[ROOT].copy.pin.version,
+        "1.0.0"
+    );
+
+    let orphan = home.file("packages").join("d".repeat(64));
+    fs::create_dir(&orphan).unwrap();
+    drop(install);
+    let restored = home.load();
+    assert!(!orphan.exists());
+    assert!(home.copy(&old_pin).exists() && home.copy(&new_pin).exists());
+    let remote_active = active(3, "next", &[new_pin], vec![]);
+    run(&restored, &remote_active, "3").await.unwrap();
+    assert_eq!(remote_active.methods(), [INSTALL]);
+    assert_eq!(restored.copies.prefetched_reads.load(Relaxed), 0);
+    assert_eq!(
+        restored.applied.get().packages[ROOT].copy.pin.version,
+        "2.0.0"
+    );
+    assert_eq!(restored.applied.get().revision, 3);
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
+async fn lost_ack_is_retried_if_still_ready_and_discarded_if_the_target_disappeared() {
+    for retry in [true, false] {
+        let home = Home::new();
+        let install = home.load();
+        let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+        let mut lost = next(2, std::slice::from_ref(&pin), vec![root]);
+        lost.ack = Err(CallError::Transport);
+        run(&install, &lost, "2").await.unwrap_err();
+        assert!(home.file(PENDING_FILE).exists());
+        let restarted = home.load();
+        if retry {
+            let ready = next(2, &[pin], vec![]);
+            run(&restarted, &ready, "2").await.unwrap();
+            assert_eq!(ready.methods(), [INSTALL, ACK]);
+            assert_eq!(restarted.copies.prefetched_reads.load(Relaxed), 0);
+            assert!(restarted.applied.get().packages.contains_key(ROOT));
+        } else {
+            let vanished = Route::new(view(3, Value::Null, vec![], &[pin]), vec![]);
+            run(&restarted, &vanished, "3").await.unwrap();
+            assert_eq!(vanished.methods(), [INSTALL]);
+            assert!(restarted.applied.get().packages.is_empty());
+        }
+        assert_no_pending(&home);
+    }
+}
+
+#[tokio::test]
+async fn unreadable_pending_record_prevents_startup_from_assuming_no_copy_references() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let mut lost = next(2, std::slice::from_ref(&pin), vec![root]);
+    lost.ack = Err(CallError::Transport);
+    run(&install, &lost, "2").await.unwrap_err();
+    drop(install);
+    fs::write(home.file(PENDING_FILE), b"not a record").unwrap();
+    let copies = Arc::new(CopyStore::startup(&home.path));
+    assert!(Reconciler::load(&home.path, copies).is_err());
+    assert!(home.copy(&pin).exists());
+}
+
+#[tokio::test]
+async fn restart_after_successful_ack_and_failed_applied_write_commits_without_ack() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let mut ready = next(2, std::slice::from_ref(&pin), vec![root]);
+    let applied_path = home.file(APPLIED_FILE);
+    let obstacle = applied_path.clone();
+    ready.before_ack = Some(Arc::new(move || fs::create_dir(&obstacle).unwrap()));
+    assert_eq!(
+        run(&install, &ready, "2").await.unwrap_err().code,
+        UNAVAILABLE
+    );
+    assert_eq!(ready.methods().last(), Some(&ACK));
+    assert!(install.applied.get().packages.is_empty());
+    assert!(home.file(PENDING_FILE).exists());
+    drop(install);
+    fs::remove_dir(&applied_path).unwrap();
+    let restarted = home.load();
+    let now_active = active(2, "next", &[pin], vec![]);
+    run(&restarted, &now_active, "2").await.unwrap();
+    assert_eq!(now_active.methods(), [INSTALL]);
+    assert_eq!(restarted.copies.prefetched_reads.load(Relaxed), 0);
+    assert!(restarted.applied.get().packages.contains_key(ROOT));
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
+async fn revoked_mark_survives_blocked_replacement_and_locked_only_restart() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&pin), vec![root]),
+        "1",
+    )
+    .await
+    .unwrap();
+    let mut degraded = generation("old", "degraded", std::slice::from_ref(&pin));
+    degraded["pinned_status"] = json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
+    let mut reply = next(1, &[], vec![]);
+    reply.generation["active"] = degraded;
+    reply.ack = Err(CallError::Refused(BLOCKED.into()));
+    assert_eq!(
+        run(&install, &reply, "status").await.unwrap_err().code,
+        BLOCKED
+    );
+    assert!(install.applied.get().packages[ROOT].revoked);
+    assert!(home.copy(&pin).exists());
+    assert_no_pending(&home);
+    let locked = Route::new(view(2, Value::Null, vec![], &[pin]), vec![]);
+    run(&install, &locked, "locked").await.unwrap();
+    assert!(home.load().applied.get().packages[ROOT].revoked);
+}
+
+#[tokio::test]
+async fn locked_only_retains_exact_incarnations_records_pending_error_and_can_remove_everything() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, old_root) = packages(ROOT, "1.0.0", "a", true);
+    let (dep, old_dep) = packages(DEP, "2.0.0", "b", false);
+    run(
+        &install,
+        &active(
+            1,
+            "old",
+            &[old_root.clone(), old_dep.clone()],
+            vec![root, dep],
+        ),
+        "1",
+    )
+    .await
+    .unwrap();
+    let mut new_root = old_root;
+    new_root["incarnation"] = json!("reinstalled");
+    let mut lock = view(2, Value::Null, vec![], &[new_root, old_dep]);
+    lock["pending_error"] = json!({"code":"publisher_trust_required"});
+    let locked = Route::new(lock, vec![]);
+    let failures = FAILED_COUNT.load(Relaxed);
+    run(&install, &locked, "2").await.unwrap();
+    assert!(FAILED_COUNT.load(Relaxed) > failures);
+    assert_eq!(locked.methods(), [INSTALL]);
+    assert_eq!(install.applied.get().revision, 2);
+    assert_eq!(
+        install.applied.get().packages.keys().collect::<Vec<_>>(),
+        &[DEP]
+    );
+    let empty = Route::new(view(3, Value::Null, vec![], &[]), vec![]);
+    run(&install, &empty, "3").await.unwrap();
+    assert_eq!(empty.methods(), [INSTALL]);
+    assert!(install.applied.get().packages.is_empty());
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
+async fn identical_bytes_in_a_new_incarnation_stage_a_removal_not_an_update() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, old_pin) = packages(ROOT, "1.0.0", "old", true);
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&old_pin), vec![root]),
+        "1",
+    )
+    .await
+    .unwrap();
+    let mut new_pin = old_pin.clone();
+    new_pin["incarnation"] = json!("new");
+    let mut ready = next(2, &[new_pin], vec![]);
+    let path = home.path.clone();
+    ready.before_ack = Some(Arc::new(move || {
+        let (applied, pending) = Records::at_data_home(&path).load().unwrap();
+        assert_eq!(applied.packages[ROOT].incarnation, "old");
+        let pending = pending.unwrap();
+        assert_eq!(pending.target.packages[ROOT].incarnation, "new");
+        assert_eq!(pending.effects.remove, [ROOT]);
+        assert!(pending.effects.update.is_empty());
+    }));
+    run(&install, &ready, "2").await.unwrap();
+    assert_eq!(ready.methods(), [INSTALL, ACK]);
+    assert_eq!(install.applied.get().packages[ROOT].incarnation, "new");
+    assert!(home.copy(&old_pin).exists());
+}
+
+#[tokio::test]
+async fn published_snapshot_reader_does_not_hold_a_guard_after_cloning() {
+    let home = Home::new();
+    let install = home.load();
+    let old = install.applied.get();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    run(&install, &active(1, "new", &[pin], vec![root]), "1")
+        .await
+        .unwrap();
+    assert!(old.packages.is_empty());
+    assert!(install.applied.get().packages.contains_key(ROOT));
+    let source = include_str!("snapshot.rs");
+    assert_eq!(
+        source.matches(".read()").count(),
+        1,
+        "read only through PublishedSnapshot::get"
+    );
+}

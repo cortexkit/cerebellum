@@ -10,7 +10,7 @@ const CHUNK_BYTES: usize = 1_048_576;
 pub(super) const MAX_BYTES: u64 = 10_485_760;
 pub(crate) const CHECK_READ_BUDGET: Duration = Duration::from_secs(19);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CallError {
     Refused(String),
     Transport,

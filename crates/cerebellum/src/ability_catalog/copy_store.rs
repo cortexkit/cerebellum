@@ -17,18 +17,19 @@ use sha2::{Digest, Sha256};
 use super::{
     reader::MAX_BYTES,
     verify::{
-        is_sha256, parse_copy, CopySpec, MemberDigest, VerifiedPackage, ABILITY, MANIFEST, MODULE,
+        is_sha256, parse_copy, parse_inventory, CopySpec, MemberDigest, Pin, VerifiedPackage,
+        ABILITY, MANIFEST, MODULE,
     },
 };
 
 #[cfg(unix)]
-mod unix;
+pub(super) mod unix;
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 #[cfg(unix)]
-use unix::Directory;
+pub(super) use unix::Directory;
 #[cfg(windows)]
-use windows::Directory;
+pub(super) use windows::Directory;
 
 const TEMP_PREFIX: &str = ".prefetch-";
 const MEMBER_NAMES: [&str; 3] = [MANIFEST, ABILITY, MODULE];
@@ -50,13 +51,15 @@ impl CopyInvalid {
 }
 
 pub(crate) struct LoadedCopy {
-    #[allow(
-        dead_code,
-        reason = "The installed resolver uses this package for grant metadata and execution"
-    )]
     pub(crate) package: Package,
     // Keep this value alive through the whole call, including guest execution.
     hold: Arc<()>,
+}
+
+impl LoadedCopy {
+    pub(super) fn into_hold(self) -> Arc<()> {
+        self.hold
+    }
 }
 
 #[derive(Default)]
@@ -67,6 +70,8 @@ struct State {
 pub(crate) struct CopyStore {
     root: PathBuf,
     state: Mutex<State>,
+    #[cfg(test)]
+    pub(super) prefetched_reads: AtomicU64,
 }
 
 impl CopyStore {
@@ -82,6 +87,8 @@ impl CopyStore {
         Self {
             root: data_home.join("cortexkit/cerebellum/abilities/packages"),
             state: Mutex::default(),
+            #[cfg(test)]
+            prefetched_reads: AtomicU64::new(0),
         }
     }
 
@@ -116,6 +123,31 @@ impl CopyStore {
             package,
             hold: state.hold(digest),
         })
+    }
+
+    /// Only a missing copy falls back to prefetch. A corrupt copy might still be referenced
+    /// by an applied record or an in-flight call, so do not replace or delete it here.
+    pub(super) fn load_prefetched(&self, pin: &Pin) -> io::Result<Option<(CopySpec, LoadedCopy)>> {
+        #[cfg(test)]
+        self.prefetched_reads.fetch_add(1, Ordering::Relaxed);
+        if !pin.valid() {
+            return Err(invalid());
+        }
+        let mut state = self.lock();
+        let directory =
+            Directory::open(&self.root, false).and_then(|root| root.child(&pin.archive_sha256));
+        let directory = match directory {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let manifest = directory.read(MANIFEST, MAX_BYTES)?;
+        if format!("{:x}", Sha256::digest(&manifest)) != pin.manifest_sha256 {
+            return Err(invalid());
+        }
+        let (spec, _) = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
+        let package = read_package(&directory, &spec)?;
+        let hold = state.hold(&pin.archive_sha256);
+        Ok(Some((spec, LoadedCopy { package, hold })))
     }
 
     pub(super) fn stage(self: Arc<Self>, package: VerifiedPackage) -> io::Result<PreparedCopy> {
@@ -162,12 +194,10 @@ impl CopyStore {
     }
 
     /// The caller must keep both records stable while sweeping their combined references.
-    #[allow(
-        dead_code,
-        reason = "The generation store supplies applied and pending references"
-    )]
     pub(crate) fn sweep_unreferenced(&self, referenced: &HashSet<String>) -> io::Result<()> {
-        self.sweep(Some(referenced))
+        self.sweep(Some(referenced)).inspect_err(|_| {
+            SWEEP_FAILED.fetch_add(1, Ordering::Relaxed);
+        })
     }
 
     fn sweep(&self, referenced: Option<&HashSet<String>>) -> io::Result<()> {

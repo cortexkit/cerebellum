@@ -1,0 +1,400 @@
+//! Durable staging and activation for the computer's catalog ability set.
+
+mod generation;
+mod records;
+mod snapshot;
+mod stage;
+
+pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT};
+
+use std::{
+    io,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+};
+
+use serde_json::{json, Map, Value};
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{timeout_at, Instant},
+};
+
+use super::{
+    copy_store::CopyStore,
+    open_route,
+    reader::{CallError, CatalogReadRoute},
+    remaining,
+    route::CatalogOpener,
+};
+use generation::{ack_matches, Generation, GenerationRead};
+use records::{copy_references, AppliedSnapshot, Pending, Records};
+use snapshot::PublishedSnapshot;
+
+const MALFORMED: &str = "ability_install_generation_malformed";
+const BLOCKED: &str = "activation_blocked";
+const UNAVAILABLE: &str = "unavailable";
+const DEADLINE: &str = "action_deadline_exceeded";
+static MALFORMED_COUNT: AtomicU64 = AtomicU64::new(0);
+static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Failure {
+    generation_id: Option<String>,
+    code: String,
+}
+
+impl Failure {
+    fn new(generation_id: Option<&str>, code: impl Into<String>) -> Self {
+        Self {
+            generation_id: generation_id.map(str::to_owned),
+            code: code.into(),
+        }
+    }
+
+    fn record(self) -> Self {
+        if self.code == MALFORMED {
+            MALFORMED_COUNT.fetch_add(1, Relaxed);
+        }
+        *LAST_FAILURE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.clone());
+        FAILED_COUNT.fetch_add(1, Relaxed);
+        self
+    }
+}
+
+pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
+    metrics.insert(MALFORMED.into(), json!(MALFORMED_COUNT.load(Relaxed)));
+    metrics.insert(
+        "ability_install_reconcile_failed".into(),
+        json!(FAILED_COUNT.load(Relaxed)),
+    );
+    let last = LAST_FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(last) = last {
+        metrics.insert(
+            "ability_install_reconcile_last_failure".into(),
+            json!({
+                "generation_id": last.generation_id, "code": last.code,
+            }),
+        );
+    }
+}
+
+pub(super) fn storage_unavailable() -> Failure {
+    Failure::new(None, UNAVAILABLE).record()
+}
+
+#[derive(Default)]
+struct State {
+    pending: Option<Pending>,
+    refused_pending: bool,
+    blocked: Option<Blocked>,
+    marker: Option<String>,
+}
+
+struct Blocked {
+    generation_id: String,
+    revision: u64,
+    marker: Option<String>,
+}
+
+// The watch and inbound triggers share this reconciler; only the reconcile lock spans catalog I/O.
+pub(crate) struct Reconciler {
+    copies: Arc<CopyStore>,
+    records: Records,
+    reconcile_lock: AsyncMutex<State>,
+    commit_lock: Mutex<()>,
+    applied: PublishedSnapshot,
+}
+
+impl Reconciler {
+    pub(super) fn load(home: &Path, copies: Arc<CopyStore>) -> io::Result<Self> {
+        let records = Records::at_data_home(home);
+        let (applied, pending) = records.load().inspect_err(|_| {
+            Failure::new(None, UNAVAILABLE).record();
+        })?;
+        // Neither record can change yet. A failed read must never become an empty reference set.
+        let _ = copies.sweep_unreferenced(&copy_references(&applied, pending.as_ref()));
+        Ok(Self {
+            copies,
+            records,
+            reconcile_lock: AsyncMutex::new(State {
+                pending,
+                ..State::default()
+            }),
+            commit_lock: Mutex::new(()),
+            applied: PublishedSnapshot::new(applied),
+        })
+    }
+
+    pub(super) async fn reconcile(
+        &self,
+        opener: &dyn CatalogOpener,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let mut state = timeout_at(deadline, self.reconcile_lock.lock())
+            .await
+            .map_err(|_| Failure::new(None, DEADLINE).record())?;
+        let mut route = open_route(Some(opener), deadline)
+            .await
+            .map_err(|error| Failure::new(None, error.code).record())?;
+        let reply = timeout_at(
+            deadline,
+            route.call("catalog.install_generation", json!({})),
+        )
+        .await
+        .map_err(|_| Failure::new(None, DEADLINE).record())?
+        .map_err(|error| Failure::new(None, call_code(error)).record())?;
+        let read =
+            GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED).record())?;
+        let applied = self.applied.get();
+        if read.revision < applied.revision
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| read.revision < pending.target.revision)
+        {
+            // A delayed view cannot prove what happened to a newer staged generation either.
+            return Ok(());
+        }
+        // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
+        if let Some(marker) = marker {
+            state.marker = Some(marker.into());
+        }
+        if state.blocked.as_ref().is_some_and(|blocked| {
+            blocked.revision != read.revision || blocked.marker != state.marker
+        }) {
+            state.blocked = None;
+        }
+        self.apply_read(&mut state, route.as_mut(), read, applied, deadline)
+            .await
+            .map_err(Failure::record)
+    }
+
+    async fn apply_read(
+        &self,
+        state: &mut State,
+        route: &mut dyn CatalogReadRoute,
+        read: GenerationRead,
+        mut applied: Arc<AppliedSnapshot>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        // A terminal status belongs to the old installation even when an ack for its
+        // replacement is refused. Record it without changing grants or copies.
+        let mut marked = (*applied).clone();
+        read.mark_revoked(&mut marked);
+        if marked != *applied {
+            applied = self.publish(marked)?;
+        }
+
+        if state.refused_pending {
+            self.discard(state)?;
+        }
+        if let Some(pending) = &state.pending {
+            match (&read.active, read.ready()) {
+                (Some(active), _) if active.matches(&pending.target) => {
+                    applied = self.commit(state, &read, &applied)?;
+                }
+                (_, Some(ready)) if ready.matches(&pending.target) => {
+                    self.ack(state, route, &read, ready, deadline).await?;
+                    self.commit(state, &read, &applied)?;
+                    return Ok(());
+                }
+                _ => self.discard(state)?,
+            }
+        }
+
+        let ready = read.ready();
+        let Some(target) = ready.or(read.active.as_ref()) else {
+            let mut next = (*applied).clone();
+            read.retain_locked(&mut next);
+            next.revision = read.revision;
+            next.generation_id = None;
+            if let Some(error) = &read.pending_error {
+                Failure::new(None, &error.code).record();
+            }
+            if next != *applied {
+                self.stage(state, Pending::new(&applied, next))?;
+                self.commit(state, &read, &applied)?;
+            }
+            return Ok(());
+        };
+
+        if target.matches(&applied) {
+            // An ack can leave a generation ready while another consumer prepares it.
+            // Remember a newer registry revision without restaging or repeating effects.
+            if read.revision != applied.revision {
+                let mut next = (*applied).clone();
+                next.revision = read.revision;
+                self.publish(next)?;
+            }
+            return Ok(());
+        }
+        if ready.is_some()
+            && state
+                .blocked
+                .as_ref()
+                .is_some_and(|blocked| blocked.generation_id == target.id)
+        {
+            return Ok(());
+        }
+
+        let (next, _holds) = self
+            .verify_target(route, target, read.revision, deadline)
+            .await?;
+        remaining(deadline).map_err(|error| Failure::new(Some(&target.id), error.code))?;
+        self.stage(state, Pending::new(&applied, next))?;
+        if ready.is_some() {
+            self.ack(state, route, &read, target, deadline).await?;
+        }
+        self.commit(state, &read, &applied)?;
+        Ok(())
+    }
+
+    fn stage(&self, state: &mut State, pending: Pending) -> Result<(), Failure> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.records
+            .write_pending(&pending)
+            .map_err(|_| Failure::new(pending.target.generation_id.as_deref(), UNAVAILABLE))?;
+        state.pending = Some(pending);
+        Ok(())
+    }
+
+    fn discard(&self, state: &mut State) -> Result<(), Failure> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.discard_locked(state)
+    }
+
+    fn discard_locked(&self, state: &mut State) -> Result<(), Failure> {
+        self.records.remove_pending().map_err(|_| {
+            Failure::new(
+                state
+                    .pending
+                    .as_ref()
+                    .and_then(|pending| pending.target.generation_id.as_deref()),
+                UNAVAILABLE,
+            )
+        })?;
+        state.pending = None;
+        state.refused_pending = false;
+        Ok(())
+    }
+
+    async fn ack(
+        &self,
+        state: &mut State,
+        route: &mut dyn CatalogReadRoute,
+        read: &GenerationRead,
+        target: &Generation,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let id = target.id.as_str();
+        remaining(deadline).map_err(|error| Failure::new(Some(id), error.code))?;
+        let reply = timeout_at(
+            deadline,
+            route.call(
+                "catalog.ack_activation",
+                json!({
+                    "target": "install", "generation": id,
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| Failure::new(Some(id), DEADLINE))?;
+        match reply {
+            Ok(reply) if ack_matches(&reply, id) => Ok(()),
+            Err(CallError::Refused(code)) => {
+                if code == BLOCKED {
+                    state.blocked = Some(Blocked {
+                        generation_id: id.into(),
+                        revision: read.revision,
+                        marker: state.marker.clone(),
+                    });
+                }
+                // A definite refusal has no grant or copy effects. In contrast, a lost or
+                // malformed answer cannot tell us whether the ack reached Entorhinal.
+                state.refused_pending = true;
+                self.discard(state).inspect_err(|_| {
+                    Failure::new(Some(id), &code).record();
+                })?;
+                Err(Failure::new(Some(id), code))
+            }
+            _ => Err(Failure::new(Some(id), UNAVAILABLE)),
+        }
+    }
+
+    fn commit(
+        &self,
+        state: &mut State,
+        read: &GenerationRead,
+        previous: &AppliedSnapshot,
+    ) -> Result<Arc<AppliedSnapshot>, Failure> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = state
+            .pending
+            .as_ref()
+            .expect("only staged targets commit")
+            .target
+            .clone();
+        next.revision = read.revision;
+        for (name, entry) in &mut next.packages {
+            entry.revoked |= previous.packages.get(name).is_some_and(|old| {
+                old.revoked
+                    && old.incarnation == entry.incarnation
+                    && old.copy.pin.version == entry.copy.pin.version
+            });
+        }
+        read.mark_revoked(&mut next);
+        let published = if next == *previous {
+            self.applied.get()
+        } else {
+            self.publish_locked(next)?
+        };
+        self.discard_locked(state)?;
+        Ok(published)
+    }
+
+    fn publish(&self, snapshot: AppliedSnapshot) -> Result<Arc<AppliedSnapshot>, Failure> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.publish_locked(snapshot)
+    }
+
+    fn publish_locked(&self, snapshot: AppliedSnapshot) -> Result<Arc<AppliedSnapshot>, Failure> {
+        self.records
+            .write_applied(&snapshot)
+            .map_err(|_| Failure::new(snapshot.generation_id.as_deref(), UNAVAILABLE))?;
+        let snapshot = Arc::new(snapshot);
+        self.applied.publish(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+}
+
+fn call_code(error: CallError) -> String {
+    match error {
+        CallError::Refused(code) => code,
+        CallError::Transport => UNAVAILABLE.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

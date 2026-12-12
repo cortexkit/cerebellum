@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cerebellum_ability::package::{load_bytes, Package};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reader::{CatalogReader, ReadError, MAX_BYTES};
@@ -13,20 +13,20 @@ pub(super) const MANIFEST: &str = "ck.json";
 pub(super) const ABILITY: &str = "ability.json";
 pub(super) const MODULE: &str = "module.wasm";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Pin {
-    name: String,
-    version: String,
+    pub(crate) name: String,
+    pub(crate) version: String,
     #[serde(rename = "kind")]
     _kind: Kind,
-    manifest_sha256: String,
+    pub(super) manifest_sha256: String,
     pub(crate) archive_sha256: String,
     pub(super) root: bool,
     #[serde(default)]
     pub(super) dependency_of: Vec<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Kind {
     #[serde(rename = "ability")]
     Ability,
@@ -69,7 +69,7 @@ impl VerifyError {
         Ok(json!({"package": pin.name, "reason": code}))
     }
 
-    fn refusal(self) -> Result<(&'static str, String), ReadError> {
+    pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
             Self::Invalid(field) => ("package_invalid", field),
             Self::Mismatch(path) => ("package_mismatch", path.into()),
@@ -80,13 +80,13 @@ impl VerifyError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct MemberDigest {
     pub(crate) bytes: u64,
     pub(crate) sha256: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct CopySpec {
     pub(crate) pin: Pin,
     pub(crate) manifest: MemberDigest,
@@ -132,7 +132,7 @@ pub(super) async fn read_package(
     })
 }
 
-fn parse_inventory(
+pub(super) fn parse_inventory(
     ck_bytes: &[u8],
     pin: &Pin,
 ) -> Result<(CopySpec, BTreeSet<String>), VerifyError> {

@@ -89,7 +89,7 @@ pub(super) async fn prefetch(
     Ok(json!({"ready": true}))
 }
 
-async fn read_for_prefetch(
+pub(super) async fn read_for_prefetch(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
 ) -> Result<VerifiedPackage, VerifyError> {

@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{super::verify::Pin, records::AppliedSnapshot};
+
+#[derive(Deserialize)]
+pub(super) struct GenerationRead {
+    #[serde(rename = "generation")]
+    pub(super) revision: u64,
+    pub(super) active: Option<Generation>,
+    ready: Vec<Generation>,
+    locked: Vec<Locked>,
+    pub(super) pending_error: Option<ErrorCode>,
+}
+
+#[derive(Deserialize)]
+struct Locked {
+    name: String,
+    incarnation: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ErrorCode {
+    pub(super) code: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Generation {
+    #[serde(rename = "generation_id")]
+    pub(super) id: String,
+    state: State,
+    closure: Vec<Value>,
+    error: Option<PinError>,
+    #[serde(default)]
+    pinned_status: Vec<PinStatus>,
+    #[serde(skip)]
+    pub(super) abilities: BTreeMap<String, AbilityPin>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Ready,
+    Active,
+    Degraded,
+}
+
+#[derive(Deserialize)]
+struct PinError {
+    code: String,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PinStatus {
+    name: String,
+    version: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AbilityPin {
+    pub(super) incarnation: String,
+    #[serde(flatten)]
+    pub(super) pin: Pin,
+}
+
+impl GenerationRead {
+    pub(super) fn parse(reply: Value) -> Option<Self> {
+        let mut read: Self = serde_json::from_value(reply).ok()?;
+        if read.ready.len() > 1
+            || read
+                .locked
+                .iter()
+                .any(|entry| entry.name.is_empty() || entry.incarnation.is_empty())
+        {
+            return None;
+        }
+        let names = read
+            .locked
+            .iter()
+            .map(|entry| &entry.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        if names.len() != read.locked.len() {
+            return None;
+        }
+        if let Some(ready) = read.ready.first_mut() {
+            if ready.state != State::Ready {
+                return None;
+            }
+            ready.parse_closure()?;
+        }
+        if let Some(active) = &mut read.active {
+            if active.state == State::Ready {
+                return None;
+            }
+            active.parse_closure()?;
+        }
+        Some(read)
+    }
+
+    pub(super) fn ready(&self) -> Option<&Generation> {
+        self.ready.first()
+    }
+
+    pub(super) fn retain_locked(&self, snapshot: &mut AppliedSnapshot) {
+        let locked: BTreeMap<_, _> = self
+            .locked
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.incarnation.as_str()))
+            .collect();
+        snapshot.packages.retain(|name, entry| {
+            locked.get(name.as_str()).copied() == Some(entry.incarnation.as_str())
+        });
+    }
+
+    pub(super) fn mark_revoked(&self, snapshot: &mut AppliedSnapshot) {
+        for generation in self.active.iter().chain(&self.ready) {
+            generation.mark_revoked(snapshot);
+        }
+    }
+}
+
+impl Generation {
+    fn parse_closure(&mut self) -> Option<()> {
+        if self.id.is_empty() {
+            return None;
+        }
+        for entry in std::mem::take(&mut self.closure) {
+            if entry.get("kind")?.as_str()? != "ability" {
+                continue;
+            }
+            let entry: AbilityPin = serde_json::from_value(entry).ok()?;
+            if entry.incarnation.is_empty()
+                || !entry.pin.valid()
+                || self
+                    .abilities
+                    .insert(entry.pin.name.clone(), entry)
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn matches(&self, snapshot: &AppliedSnapshot) -> bool {
+        snapshot.generation_id.as_deref() == Some(&self.id)
+            && snapshot.packages.len() == self.abilities.len()
+            && self.abilities.iter().all(|(name, entry)| {
+                snapshot.packages.get(name).is_some_and(|applied| {
+                    applied.incarnation == entry.incarnation && applied.copy.pin == entry.pin
+                })
+            })
+    }
+
+    fn mark_revoked(&self, snapshot: &mut AppliedSnapshot) {
+        for (name, entry) in &mut snapshot.packages {
+            let version = entry.copy.pin.version.as_str();
+            if self.abilities.get(name).is_none_or(|pin| {
+                pin.incarnation != entry.incarnation || pin.pin.version != version
+            }) {
+                continue;
+            }
+            entry.revoked |= self.pinned_status.iter().any(|status| {
+                status.name == *name
+                    && status.version == version
+                    && matches!(status.state.as_str(), "revoked" | "tombstoned")
+            }) || (self.state == State::Degraded
+                && self.error.as_ref().is_some_and(|error| {
+                    matches!(error.code.as_str(), "pinned_revoked" | "pinned_tombstoned")
+                        && error.name.as_deref() == Some(name)
+                        && error.version.as_deref() == Some(version)
+                }));
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Ack {
+    generation: AckGeneration,
+}
+
+#[derive(Deserialize)]
+struct AckGeneration {
+    generation_id: String,
+    state: State,
+}
+
+pub(super) fn ack_matches(reply: &Value, id: &str) -> bool {
+    Ack::deserialize(reply).is_ok_and(|ack| {
+        ack.generation.generation_id == id
+            && matches!(ack.generation.state, State::Ready | State::Active)
+    })
+}

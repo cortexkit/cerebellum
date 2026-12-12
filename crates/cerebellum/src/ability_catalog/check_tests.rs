@@ -28,9 +28,9 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) struct Fixture {
-    ability: Value,
+    pub(super) ability: Value,
     module: Vec<u8>,
-    ck: Value,
+    pub(super) ck: Value,
     extra: Vec<(String, Vec<u8>)>,
 }
 
@@ -114,7 +114,7 @@ fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
 pub(super) struct Published {
     pub(super) pin: Value,
     pub(super) files: Vec<(String, Vec<u8>)>,
-    archive: Vec<u8>,
+    pub(super) archive: Vec<u8>,
 }
 
 const ARCHIVE: &str = "<archive>";
@@ -235,6 +235,7 @@ fn planes(opener: Arc<Catalog>) -> Planes {
     planes.catalog = Some(Arc::new(super::Consumer {
         opener,
         copies: None,
+        installations: None,
     }));
     planes
 }

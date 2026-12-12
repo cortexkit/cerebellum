@@ -11,7 +11,7 @@ use std::{
 
 use rustix::fs::{mkdirat, open, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 
-pub(super) struct Directory(File);
+pub(in crate::ability_catalog) struct Directory(File);
 
 const WALK: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -19,7 +19,7 @@ const WALK: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 impl Directory {
-    pub(super) fn open(path: &Path, create: bool) -> io::Result<Self> {
+    pub(in crate::ability_catalog) fn open(path: &Path, create: bool) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(super::invalid());
         }
@@ -71,7 +71,7 @@ impl Directory {
         self.child(name)
     }
 
-    pub(super) fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    pub(in crate::ability_catalog) fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         // Exclusive, owner-only creation prevents a planted entry from capturing writes.
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -80,7 +80,7 @@ impl Directory {
         file.sync_all()
     }
 
-    pub(super) fn read(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+    pub(in crate::ability_catalog) fn read(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file = File::from(openat(&self.0, name, flags, Mode::empty())?);
         let metadata = file.metadata()?;
@@ -108,13 +108,29 @@ impl Directory {
         Ok(names)
     }
 
-    pub(super) fn publish(&self, source: &str, destination: &str) -> io::Result<()> {
+    pub(in crate::ability_catalog) fn publish(
+        &self,
+        source: &str,
+        destination: &str,
+    ) -> io::Result<()> {
         renameat(&self.0, source, &self.0, destination)?;
         Ok(())
     }
 
-    pub(super) fn sync(&self) -> io::Result<()> {
+    pub(in crate::ability_catalog) fn sync(&self) -> io::Result<()> {
         self.0.sync_all()
+    }
+
+    pub(in crate::ability_catalog) fn replace_file(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> io::Result<()> {
+        self.publish(source, name)
+    }
+
+    pub(in crate::ability_catalog) fn remove_file(&self, name: &str) -> io::Result<()> {
+        Ok(unlinkat(&self.0, name, AtFlags::empty())?)
     }
 
     pub(super) fn remove_tree(&self, name: &str) -> io::Result<()> {
