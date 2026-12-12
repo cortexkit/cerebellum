@@ -84,6 +84,80 @@ async fn sweep_preserves_both_records_and_a_call_hold_across_reinstall() {
     );
 }
 
+async fn leave_half_deleted_retired_copy(store: &Arc<CopyStore>) -> CopySpec {
+    let verified = verified_sample().await;
+    let spec = verified.spec.clone();
+    let digest = copy_name(&spec).unwrap();
+    drop(store.clone().stage(verified).unwrap().publish().unwrap());
+
+    store.lock().remove_retired_once = Some(|root, digest| {
+        root.child(digest)?.remove_file(MANIFEST).unwrap();
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    store.retire(&[digest.to_owned()]);
+
+    let directory = store.root.join(digest);
+    assert!(!directory.join(MANIFEST).exists());
+    assert!(directory.join(MODULE).is_file());
+    assert!(matches!(store.load(&spec), Err(CopyInvalid)));
+    spec
+}
+
+#[tokio::test]
+async fn stage_recovers_from_a_half_deleted_retired_copy() {
+    let scratch = ScratchDir::new("ability-copy-retired-stage");
+    let home = scratch.path().canonicalize().unwrap();
+    let store = Arc::new(CopyStore::startup(&home));
+    let spec = leave_half_deleted_retired_copy(&store).await;
+    let directory = store.root.join(copy_name(&spec).unwrap());
+
+    let staged = store
+        .clone()
+        .stage(verified_sample().await)
+        .expect("retired leftovers must not block staging a fresh copy");
+    assert!(!directory.exists(), "staging must not publish the copy");
+    let _hold = staged.publish().unwrap();
+    assert!(store.load(&spec).is_ok());
+}
+
+#[tokio::test]
+async fn load_prefetched_recovers_from_a_half_deleted_retired_copy() {
+    let scratch = ScratchDir::new("ability-copy-retired-load");
+    let home = scratch.path().canonicalize().unwrap();
+    let store = Arc::new(CopyStore::startup(&home));
+    let spec = leave_half_deleted_retired_copy(&store).await;
+
+    let prefetched = store
+        .load_prefetched(&spec.pin)
+        .expect("retired leftovers must not block falling back to the catalog");
+    assert!(prefetched.is_none());
+    assert!(!store.root.join(copy_name(&spec).unwrap()).exists());
+}
+
+#[tokio::test]
+async fn invalid_copy_is_not_replaced_while_held_or_referenced() {
+    let scratch = ScratchDir::new("ability-copy-invalid-held");
+    let home = scratch.path().canonicalize().unwrap();
+    let store = Arc::new(CopyStore::startup(&home));
+    let verified = verified_sample().await;
+    let spec = verified.spec.clone();
+    let digest = copy_name(&spec).unwrap();
+    let directory = store.root.join(digest);
+    let hold = store.clone().stage(verified).unwrap().publish().unwrap();
+    store.retire(&[digest.to_owned()]);
+    fs::remove_file(directory.join(MANIFEST)).unwrap();
+
+    assert!(store.load_prefetched(&spec.pin).is_err());
+    assert!(store.clone().stage(verified_sample().await).is_err());
+    assert!(directory.join(MODULE).is_file());
+
+    store.keep_referenced(&HashSet::from([digest.to_owned()]));
+    drop(hold);
+    assert!(store.load_prefetched(&spec.pin).is_err());
+    assert!(store.stage(verified_sample().await).is_err());
+    assert!(directory.join(MODULE).is_file());
+}
+
 #[tokio::test]
 async fn publish_refuses_a_copy_changed_after_staging() {
     let scratch = ScratchDir::new("ability-copy-final-verify");

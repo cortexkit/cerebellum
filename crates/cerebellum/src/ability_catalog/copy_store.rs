@@ -67,6 +67,8 @@ struct State {
     held: HashMap<String, Weak<Hold>>,
     retired: HashSet<String>,
     preparing: HashSet<String>,
+    #[cfg(test)]
+    remove_retired_once: Option<fn(&Directory, &str) -> io::Result<()>>,
 }
 
 #[derive(Debug)]
@@ -154,8 +156,7 @@ impl CopyStore {
         })
     }
 
-    /// Only a missing copy falls back to prefetch. A corrupt copy might still be referenced
-    /// by an applied record or an in-flight call, so do not replace or delete it here.
+    /// Fall back to the catalog if the copy is missing or we cleared a retired leftover.
     pub(super) fn load_prefetched(
         self: &Arc<Self>,
         pin: &Pin,
@@ -166,39 +167,68 @@ impl CopyStore {
             return Err(invalid());
         }
         let mut state = self.lock();
-        let directory =
-            Directory::open(&self.root, false).and_then(|root| root.child(&pin.archive_sha256));
-        let directory = match directory {
+        let root = match Directory::open(&self.root, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        let manifest = directory.read(MANIFEST, MAX_BYTES)?;
-        if format!("{:x}", Sha256::digest(&manifest)) != pin.manifest_sha256 {
-            return Err(invalid());
-        }
-        let (spec, _) = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
-        let package = read_package(&directory, &spec)?;
-        let hold = state.hold(self, &pin.archive_sha256);
+        let digest = &pin.archive_sha256;
+        let Some((spec, package)) =
+            self.read_candidate(&mut state, &root, digest, |directory| {
+                let manifest = directory.read(MANIFEST, MAX_BYTES)?;
+                if format!("{:x}", Sha256::digest(&manifest)) != pin.manifest_sha256 {
+                    return Err(invalid());
+                }
+                let (spec, _) = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
+                let package = read_package(directory, &spec)?;
+                Ok((spec, package))
+            })?
+        else {
+            return Ok(None);
+        };
+        let hold = state.hold(self, digest);
         Ok(Some((spec, LoadedCopy { package, hold })))
+    }
+
+    fn read_candidate<T>(
+        &self,
+        state: &mut State,
+        root: &Directory,
+        digest: &str,
+        read: impl FnOnce(&Directory) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let directory = match root.child(digest) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let verified = read(&directory);
+        // The open directory handle prevents deletion on Windows.
+        drop(directory);
+        match verified {
+            Ok(value) => Ok(Some(value)),
+            // Only a retired copy without live holds can be removed after a failed read.
+            Err(_) if self.collect_retired(state, digest) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn stage(self: Arc<Self>, package: VerifiedPackage) -> io::Result<PreparedCopy> {
         let mut state = self.lock();
         let root = Directory::open(&self.root, true)?;
         let spec = package.spec;
-        match root.child(copy_name(&spec)?) {
-            Ok(directory) => {
-                read_package(&directory, &spec)?;
-                let hold = state.hold(&self, copy_name(&spec)?);
-                return Ok(PreparedCopy {
-                    store: Arc::clone(&self),
-                    spec,
-                    temp: None,
-                    _hold: Some(hold),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        let digest = copy_name(&spec)?;
+        if self
+            .read_candidate(&mut state, &root, digest, |directory| {
+                read_package(directory, &spec)
+            })?
+            .is_some()
+        {
+            let hold = state.hold(&self, digest);
+            return Ok(PreparedCopy {
+                store: Arc::clone(&self),
+                spec,
+                temp: None,
+                _hold: Some(hold),
+            });
         }
 
         let mut nonce = [0; 16];
@@ -241,23 +271,30 @@ impl CopyStore {
         }
     }
 
-    fn collect_retired(&self, state: &mut State, digest: &str) {
+    fn collect_retired(&self, state: &mut State, digest: &str) -> bool {
         if !state.retired.contains(digest)
             || state
                 .held
                 .get(digest)
                 .is_some_and(|hold| hold.strong_count() > 0)
         {
-            return;
+            return false;
         }
-        let removed = Directory::open(&self.root, false)
-            .and_then(|root| root.remove_tree(digest).and_then(|()| root.sync()));
+        let removed = Directory::open(&self.root, false).and_then(|root| {
+            #[cfg(test)]
+            if let Some(remove_tree) = state.remove_retired_once.take() {
+                return remove_tree(&root, digest);
+            }
+            root.remove_tree(digest).and_then(|()| root.sync())
+        });
         match removed {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 SWEEP_FAILED.fetch_add(1, Ordering::Relaxed);
+                false
             }
             _ => {
                 state.retired.remove(digest);
+                true
             }
         }
     }
