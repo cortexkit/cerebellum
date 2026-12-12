@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use super::{
     reader::MAX_BYTES,
     verify::{
-        is_sha256, parse_copy, parse_inventory, CopySpec, MemberDigest, Pin, VerifiedPackage,
-        ABILITY, MANIFEST, MODULE,
+        is_sha256, parse_inventory, CopySpec, Inventory, MemberDigest, Pin, VerifiedPackage,
+        MANIFEST,
     },
 };
 
@@ -32,7 +32,10 @@ pub(super) use unix::Directory;
 pub(super) use windows::Directory;
 
 const TEMP_PREFIX: &str = ".prefetch-";
-const MEMBER_NAMES: [&str; 3] = [MANIFEST, ABILITY, MODULE];
+// Archive paths identify members in the pinned ck.json, never paths on disk.
+const ABILITY_SLOT: &str = "ability.json";
+const MODULE_SLOT: &str = "module.wasm";
+const MEMBER_NAMES: [&str; 3] = [MANIFEST, ABILITY_SLOT, MODULE_SLOT];
 static COPY_INVALID: AtomicU64 = AtomicU64::new(0);
 static SWEEP_FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -178,9 +181,9 @@ impl CopyStore {
                 if format!("{:x}", Sha256::digest(&manifest)) != pin.manifest_sha256 {
                     return Err(invalid());
                 }
-                let (spec, _) = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
-                let package = read_package(directory, &spec)?;
-                Ok((spec, package))
+                let inventory = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
+                let package = read_payloads(directory, &inventory)?;
+                Ok((inventory.spec, package))
             })?
         else {
             return Ok(None);
@@ -238,8 +241,11 @@ impl CopyStore {
         let directory = root.create(&temp)?;
         let written = (|| {
             directory.write(MANIFEST, &package.manifest)?;
-            directory.write(ABILITY, &package.ability)?;
-            directory.write(MODULE, package.package.module_bytes().ok_or_else(invalid)?)?;
+            directory.write(ABILITY_SLOT, &package.ability)?;
+            directory.write(
+                MODULE_SLOT,
+                package.package.module_bytes().ok_or_else(invalid)?,
+            )?;
             directory.sync()
         })();
         drop(directory);
@@ -407,6 +413,22 @@ fn copy_name(spec: &CopySpec) -> io::Result<&str> {
 }
 
 fn read_package(directory: &Directory, spec: &CopySpec) -> io::Result<Package> {
+    if [&spec.manifest, &spec.ability, &spec.module]
+        .into_iter()
+        .try_fold(0_u64, |total, member| total.checked_add(member.bytes))
+        .is_none_or(|total| total > MAX_BYTES)
+    {
+        return Err(invalid());
+    }
+    let manifest = read_member(directory, MANIFEST, &spec.manifest)?;
+    let inventory = parse_inventory(&manifest, &spec.pin).map_err(|_| invalid())?;
+    if inventory.spec != *spec {
+        return Err(invalid());
+    }
+    read_payloads(directory, &inventory)
+}
+
+fn read_payloads(directory: &Directory, inventory: &Inventory) -> io::Result<Package> {
     let names = directory.names(MEMBER_NAMES.len() + 1)?;
     if names.len() != MEMBER_NAMES.len()
         || names.iter().any(|name| {
@@ -417,17 +439,11 @@ fn read_package(directory: &Directory, spec: &CopySpec) -> io::Result<Package> {
     {
         return Err(invalid());
     }
-    if [&spec.manifest, &spec.ability, &spec.module]
-        .into_iter()
-        .try_fold(0_u64, |total, member| total.checked_add(member.bytes))
-        .is_none_or(|total| total > MAX_BYTES)
-    {
-        return Err(invalid());
-    }
-    let manifest = read_member(directory, MANIFEST, &spec.manifest)?;
-    let ability = read_member(directory, ABILITY, &spec.ability)?;
-    let module = read_member(directory, MODULE, &spec.module)?;
-    parse_copy(spec, &manifest, &ability, module).map_err(|_| invalid())
+    let ability = read_member(directory, ABILITY_SLOT, &inventory.spec.ability)?;
+    let module = read_member(directory, MODULE_SLOT, &inventory.spec.module)?;
+    inventory
+        .load_package(&ability, module)
+        .map_err(|_| invalid())
 }
 
 fn read_member(directory: &Directory, name: &str, digest: &MemberDigest) -> io::Result<Vec<u8>> {

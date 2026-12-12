@@ -31,6 +31,8 @@ pub(super) struct Fixture {
     pub(super) ability: Value,
     pub(super) module: Vec<u8>,
     pub(super) ck: Value,
+    ability_path: &'static str,
+    module_path: &'static str,
     extra: Vec<(String, Vec<u8>)>,
 }
 
@@ -39,7 +41,9 @@ impl Fixture {
         let ability: Value = serde_json::from_slice(SAMPLE).unwrap();
         let ck = json!({
             "schema": "ck-package/v1", "kind": "ability", "name": ability["name"],
-            "version": ability["version"], "body": {"ability": {"platforms": ability["platforms"]}},
+            "version": ability["version"], "body": {"ability": {
+                "manifest": "ability.json", "module": "module.wasm", "platforms": ability["platforms"],
+            }},
             "requires": {"capabilities": [], "packages": {}},
             "license": "MIT", "source": "https://example.invalid/ability-sample", "summary": "Sample ability",
         });
@@ -47,16 +51,26 @@ impl Fixture {
             ability,
             module: MODULE.to_vec(),
             ck,
+            ability_path: "ability.json",
+            module_path: "module.wasm",
             extra: Vec::new(),
         }
+    }
+
+    fn with_member_paths(mut self, manifest: &'static str, module: &'static str) -> Self {
+        self.ability_path = manifest;
+        self.module_path = module;
+        self.ck["body"]["ability"]["manifest"] = json!(manifest);
+        self.ck["body"]["ability"]["module"] = json!(module);
+        self
     }
 
     pub(super) fn publish(mut self) -> Published {
         let mut ability = serde_json::to_vec(&self.ability).unwrap();
         ability.push(b' ');
         let mut files = vec![
-            ("ability.json".into(), ability),
-            ("module.wasm".into(), self.module),
+            (self.ability_path.into(), ability),
+            (self.module_path.into(), self.module),
         ];
         files.append(&mut self.extra);
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -435,6 +449,42 @@ async fn check_rejects_ability_digest_mismatch() {
         "ability.json",
     )
     .await;
+}
+
+#[tokio::test]
+async fn check_rejects_an_unlisted_module_without_reading_payloads() {
+    let mut fixture = Fixture::new();
+    fixture.ck["body"]["ability"]["module"] = json!("missing.wasm");
+    let check = Check::new(vec![fixture.publish()], None, 0).await;
+    check
+        .assert_row("package_invalid", "/body/ability/module")
+        .await;
+    assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
+}
+
+#[tokio::test]
+async fn check_rejects_invalid_record_member_paths_before_reading_payloads() {
+    for (manifest, module, field) in [
+        ("ability.json", "lib/../module.wasm", "/body/ability/module"),
+        ("ability.json", "/module.wasm", "/body/ability/module"),
+        ("ability.json", "lib\\module.wasm", "/body/ability/module"),
+        ("ability.json", "module.bin", "/body/ability/module"),
+        ("data/other.json", "module.wasm", "/body/ability/manifest"),
+    ] {
+        let fixture = Fixture::new().with_member_paths(manifest, module);
+        let check = Check::new(vec![fixture.publish()], None, 0).await;
+        check.assert_row("package_invalid", field).await;
+        assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
+    }
+}
+
+#[tokio::test]
+async fn check_rejects_inventory_paths_that_collide_after_ascii_folding() {
+    let mut fixture = Fixture::new();
+    fixture.extra.push(("Ability.json".into(), vec![]));
+    let check = Check::new(vec![fixture.publish()], None, 0).await;
+    check.assert_row("package_invalid", "/files/path").await;
+    assert_eq!(*check.catalog.requests.lock().unwrap(), ["open", "ck.json"]);
 }
 
 #[tokio::test]

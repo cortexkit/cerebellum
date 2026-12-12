@@ -63,6 +63,57 @@ impl Prefetch {
 }
 
 #[tokio::test]
+async fn catalog_member_paths_survive_check_prefetch_and_offline_load() {
+    for (manifest_path, module_path) in [
+        ("ability.json", "ability.wasm"),
+        ("data/ability.json", "lib/AUX/ability.wasm"),
+        ("ability.json", "module.wasm"),
+    ] {
+        let mut fixture = Fixture::new().with_member_paths(manifest_path, module_path);
+        fixture.ability["platforms"] = json!(["macos", "linux", "windows"]);
+        fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
+        fixture.extra.push(("GUIDE.md".into(), b"guide".to_vec()));
+        let expected_module = fixture.module.clone();
+        let expected_ability = fixture.ability.clone();
+        let prefetch = Prefetch::new(vec![fixture.publish()], None).await;
+
+        prefetch.check.accepted().await;
+        assert_eq!(
+            prefetch.run().await,
+            (FrameType::Response, json!({"result": {"ready": true}}))
+        );
+
+        let store = Arc::new(CopyStore::startup(
+            &prefetch.home.path().canonicalize().unwrap(),
+        ));
+        let pin = serde_json::from_value(prefetch.packages[0].clone()).unwrap();
+        let (spec, cached) = store.load_prefetched(&pin).unwrap().unwrap();
+        let applied = store.load(&spec).unwrap();
+        for loaded in [&cached, &applied] {
+            assert_eq!(loaded.package.manifest(), &expected_ability);
+            assert_eq!(
+                loaded.package.module_bytes(),
+                Some(expected_module.as_slice())
+            );
+        }
+        assert_eq!(
+            *prefetch.check.catalog.requests.lock().unwrap(),
+            [
+                "open",
+                "ck.json",
+                manifest_path,
+                module_path,
+                "open",
+                ARCHIVE,
+                "ck.json",
+                manifest_path,
+                module_path,
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn prefetch_verifies_multichunk_archive_and_members_and_stores_only_loader_files() {
     let mut fixture = Fixture::new();
     fixture.module.resize(1_048_576 + 2, 0);

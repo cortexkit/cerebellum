@@ -98,7 +98,7 @@ async fn leave_half_deleted_retired_copy(store: &Arc<CopyStore>) -> CopySpec {
 
     let directory = store.root.join(digest);
     assert!(!directory.join(MANIFEST).exists());
-    assert!(directory.join(MODULE).is_file());
+    assert!(directory.join(MODULE_SLOT).is_file());
     assert!(matches!(store.load(&spec), Err(CopyInvalid)));
     spec
 }
@@ -149,13 +149,13 @@ async fn invalid_copy_is_not_replaced_while_held_or_referenced() {
 
     assert!(store.load_prefetched(&spec.pin).is_err());
     assert!(store.clone().stage(verified_sample().await).is_err());
-    assert!(directory.join(MODULE).is_file());
+    assert!(directory.join(MODULE_SLOT).is_file());
 
     store.keep_referenced(&HashSet::from([digest.to_owned()]));
     drop(hold);
     assert!(store.load_prefetched(&spec.pin).is_err());
     assert!(store.stage(verified_sample().await).is_err());
-    assert!(directory.join(MODULE).is_file());
+    assert!(directory.join(MODULE_SLOT).is_file());
 }
 
 #[tokio::test]
@@ -164,7 +164,10 @@ async fn publish_refuses_a_copy_changed_after_staging() {
     let home = scratch.path().canonicalize().unwrap();
     let store = Arc::new(CopyStore::startup(&home));
     let staged = store.clone().stage(verified_sample().await).unwrap();
-    let module = store.root.join(staged.temp.as_ref().unwrap()).join(MODULE);
+    let module = store
+        .root
+        .join(staged.temp.as_ref().unwrap())
+        .join(MODULE_SLOT);
     let mut bytes = fs::read(&module).unwrap();
     bytes[0] ^= 1;
     fs::write(module, bytes).unwrap();
@@ -188,11 +191,11 @@ async fn missing_or_altered_copy_counts_invalid_and_keeps_the_verified_snapshot(
     let loaded = store.load(&spec).unwrap();
     let restarted = Arc::new(CopyStore::startup(&home));
 
-    for member in [MANIFEST, ABILITY, MODULE] {
+    for member in MEMBER_NAMES {
         let path = dir.join(member);
         let bytes = fs::read(&path).unwrap();
         let mut corrupt = bytes.clone();
-        if member == MODULE {
+        if member == MODULE_SLOT {
             corrupt[0] ^= 1;
         } else {
             // Change the digest without changing any parsed value or the file size.
@@ -214,12 +217,12 @@ async fn missing_or_altered_copy_counts_invalid_and_keeps_the_verified_snapshot(
         serde_json::to_vec(&replaced).unwrap(),
     )
     .unwrap();
-    fs::rename(dir.join("replacement"), dir.join(ABILITY)).unwrap();
+    fs::rename(dir.join("replacement"), dir.join(ABILITY_SLOT)).unwrap();
     // Replace the module with different bytes of the same size, not merely a short read.
     let mut module = loaded.package.module_bytes().unwrap().to_vec();
     module[0] ^= 1;
     fs::write(dir.join("replacement"), module).unwrap();
-    fs::rename(dir.join("replacement"), dir.join(MODULE)).unwrap();
+    fs::rename(dir.join("replacement"), dir.join(MODULE_SLOT)).unwrap();
 
     assert!(matches!(restarted.load(&spec), Err(CopyInvalid)));
     assert!(health_counts().0 >= before + 5);
@@ -263,17 +266,17 @@ async fn load_refuses_a_member_or_directory_link_even_with_matching_bytes() {
     let dir = store.root.join(copy_name(&spec).unwrap());
     drop(store.clone().stage(verified).unwrap().publish().unwrap());
 
-    let outside = home.join(MODULE);
-    fs::rename(dir.join(MODULE), &outside).unwrap();
-    symlink(&outside, dir.join(MODULE)).unwrap();
+    let outside = home.join(MODULE_SLOT);
+    fs::rename(dir.join(MODULE_SLOT), &outside).unwrap();
+    symlink(&outside, dir.join(MODULE_SLOT)).unwrap();
     assert!(matches!(store.load(&spec), Err(CopyInvalid)));
-    fs::remove_file(dir.join(MODULE)).unwrap();
-    fs::rename(outside, dir.join(MODULE)).unwrap();
+    fs::remove_file(dir.join(MODULE_SLOT)).unwrap();
+    fs::rename(outside, dir.join(MODULE_SLOT)).unwrap();
 
     let outside = home.join("lookalike");
     fs::rename(&dir, &outside).unwrap();
     symlink(&outside, &dir).unwrap();
     assert!(matches!(store.load(&spec), Err(CopyInvalid)));
     store.sweep_unreferenced(&HashSet::new()).unwrap();
-    assert!(outside.join(MODULE).is_file());
+    assert!(outside.join(MODULE_SLOT).is_file());
 }

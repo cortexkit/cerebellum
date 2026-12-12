@@ -10,8 +10,7 @@ use super::reader::{CatalogReader, ReadError, MAX_BYTES};
 
 const MAX_FILES: usize = 1_000;
 pub(super) const MANIFEST: &str = "ck.json";
-pub(super) const ABILITY: &str = "ability.json";
-pub(super) const MODULE: &str = "module.wasm";
+const ABILITY_BASENAME: &str = "ability.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Pin {
@@ -41,8 +40,8 @@ impl Pin {
 #[derive(Debug)]
 pub(super) enum VerifyError {
     Invalid(String),
-    Mismatch(&'static str),
-    TooLarge(&'static str),
+    Mismatch(String),
+    TooLarge(String),
     Rpc(ReadError),
 }
 
@@ -51,10 +50,10 @@ impl VerifyError {
         Self::Invalid(field.to_owned())
     }
 
-    fn reading(error: ReadError, path: &'static str) -> Self {
+    fn reading(error: ReadError, path: &str) -> Self {
         match error {
-            ReadError::Mismatch => Self::Mismatch(path),
-            ReadError::TooLarge => Self::TooLarge(path),
+            ReadError::Mismatch => Self::Mismatch(path.into()),
+            ReadError::TooLarge => Self::TooLarge(path.into()),
             error => Self::Rpc(error),
         }
     }
@@ -72,8 +71,8 @@ impl VerifyError {
     pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
             Self::Invalid(field) => ("package_invalid", field),
-            Self::Mismatch(path) => ("package_mismatch", path.into()),
-            Self::TooLarge(path) => ("package_too_large", path.into()),
+            Self::Mismatch(path) => ("package_mismatch", path),
+            Self::TooLarge(path) => ("package_too_large", path),
             Self::Rpc(error) => return Err(error),
         };
         Ok((code, message))
@@ -101,6 +100,13 @@ pub(super) struct VerifiedPackage {
     pub(super) spec: CopySpec,
 }
 
+pub(super) struct Inventory {
+    pub(super) spec: CopySpec,
+    ability_path: String,
+    module_path: String,
+    platforms: BTreeSet<String>,
+}
+
 pub(super) async fn read_archive(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
@@ -120,22 +126,25 @@ pub(super) async fn read_package(
         .read_blob(&pin.manifest_sha256)
         .await
         .map_err(|error| VerifyError::reading(error, MANIFEST))?;
-    let (spec, platforms) = parse_inventory(&ck_bytes, pin)?;
-    let ability = read_member(reader, pin, &spec.ability, ABILITY).await?;
-    let module = read_member(reader, pin, &spec.module, MODULE).await?;
-    let package = parse_package(&ability, module, pin, &platforms)?;
+    let inventory = parse_inventory(&ck_bytes, pin)?;
+    let ability = read_member(
+        reader,
+        pin,
+        &inventory.spec.ability,
+        &inventory.ability_path,
+    )
+    .await?;
+    let module = read_member(reader, pin, &inventory.spec.module, &inventory.module_path).await?;
+    let package = inventory.load_package(&ability, module)?;
     Ok(VerifiedPackage {
         package,
         manifest: ck_bytes,
         ability,
-        spec,
+        spec: inventory.spec,
     })
 }
 
-pub(super) fn parse_inventory(
-    ck_bytes: &[u8],
-    pin: &Pin,
-) -> Result<(CopySpec, BTreeSet<String>), VerifyError> {
+pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, VerifyError> {
     let ck: Value = serde_json::from_slice(ck_bytes).map_err(|_| VerifyError::invalid(MANIFEST))?;
     if ck["schema"] != "ck-package/v1" {
         return Err(VerifyError::invalid("/schema"));
@@ -144,13 +153,28 @@ pub(super) fn parse_inventory(
         return Err(VerifyError::invalid("/kind"));
     }
     check_identity(&ck, pin)?;
-    let platforms = platform_set(&ck["body"]["ability"]["platforms"])
+    let body = &ck["body"]["ability"];
+    let platforms = platform_set(&body["platforms"])
         .ok_or_else(|| VerifyError::invalid("/body/ability/platforms"))?;
+    // ck-catalog-v1 §20.2 allows any archive directory, but fixes the manifest's
+    // basename and the module's extension.
+    let ability_field = "/body/ability/manifest";
+    let module_field = "/body/ability/module";
+    let ability_path = body["manifest"]
+        .as_str()
+        .filter(|path| {
+            valid_archive_path(path) && path.rsplit('/').next() == Some(ABILITY_BASENAME)
+        })
+        .ok_or_else(|| VerifyError::invalid(ability_field))?;
+    let module_path = body["module"]
+        .as_str()
+        .filter(|path| valid_archive_path(path) && path.ends_with(".wasm"))
+        .ok_or_else(|| VerifyError::invalid(module_field))?;
     let inventory = inventory(&ck["files"], ck_bytes.len() as u64)?;
-    let member = |path| -> Result<MemberDigest, VerifyError> {
+    let member = |path, field| -> Result<MemberDigest, VerifyError> {
         let member = inventory
             .get(path)
-            .ok_or_else(|| VerifyError::invalid(path))?;
+            .ok_or_else(|| VerifyError::invalid(field))?;
         Ok(MemberDigest {
             bytes: member.bytes,
             sha256: member.sha256.to_owned(),
@@ -162,49 +186,40 @@ pub(super) fn parse_inventory(
             bytes: ck_bytes.len() as u64,
             sha256: pin.manifest_sha256.clone(),
         },
-        ability: member(ABILITY)?,
-        module: member(MODULE)?,
+        ability: member(ability_path, ability_field)?,
+        module: member(module_path, module_field)?,
     };
-    Ok((spec, platforms.into_iter().map(str::to_owned).collect()))
+    Ok(Inventory {
+        spec,
+        ability_path: ability_path.into(),
+        module_path: module_path.into(),
+        platforms: platforms.into_iter().map(str::to_owned).collect(),
+    })
 }
 
-pub(super) fn parse_copy(
-    spec: &CopySpec,
-    manifest: &[u8],
-    ability: &[u8],
-    module: Vec<u8>,
-) -> Result<Package, VerifyError> {
-    let (inventory, platforms) = parse_inventory(manifest, &spec.pin)?;
-    if spec.manifest != inventory.manifest
-        || spec.ability != inventory.ability
-        || spec.module != inventory.module
-    {
-        return Err(VerifyError::Mismatch(MANIFEST));
+impl Inventory {
+    pub(super) fn load_package(
+        &self,
+        ability: &[u8],
+        module: Vec<u8>,
+    ) -> Result<Package, VerifyError> {
+        let package = load_bytes(ability, module).map_err(|error| {
+            VerifyError::Invalid(if error.field.is_empty() {
+                self.ability_path.clone()
+            } else {
+                error.field
+            })
+        })?;
+        let manifest = package.manifest();
+        check_identity(manifest, &self.spec.pin)?;
+        if !platform_set(&manifest["platforms"]).is_some_and(|set| {
+            set.into_iter()
+                .eq(self.platforms.iter().map(String::as_str))
+        }) {
+            return Err(VerifyError::invalid("/platforms"));
+        }
+        Ok(package)
     }
-    parse_package(ability, module, &spec.pin, &platforms)
-}
-
-fn parse_package(
-    ability: &[u8],
-    module: Vec<u8>,
-    pin: &Pin,
-    platforms: &BTreeSet<String>,
-) -> Result<Package, VerifyError> {
-    let package = load_bytes(ability, module).map_err(|error| {
-        VerifyError::Invalid(if error.field.is_empty() {
-            ABILITY.into()
-        } else {
-            error.field
-        })
-    })?;
-    let manifest = package.manifest();
-    check_identity(manifest, pin)?;
-    if !platform_set(&manifest["platforms"])
-        .is_some_and(|set| set.into_iter().eq(platforms.iter().map(String::as_str)))
-    {
-        return Err(VerifyError::invalid("/platforms"));
-    }
-    Ok(package)
 }
 
 fn check_identity(manifest: &Value, pin: &Pin) -> Result<(), VerifyError> {
@@ -227,6 +242,22 @@ struct Member<'a> {
     sha256: &'a str,
 }
 
+// ck-catalog-v1 §5 requires portable ASCII archive paths that fit a ustar header.
+fn valid_archive_path(path: &str) -> bool {
+    let len = path.len();
+    len <= 255
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        && (len <= 100
+            || path
+                .match_indices('/')
+                .any(|(split, _)| split <= 155 && len - split - 1 <= 100))
+}
+
 fn inventory(
     files: &Value,
     manifest_bytes: u64,
@@ -235,14 +266,19 @@ fn inventory(
         .as_array()
         .ok_or_else(|| VerifyError::invalid("/files"))?;
     if files.len() > MAX_FILES {
-        return Err(VerifyError::TooLarge("/files"));
+        return Err(VerifyError::TooLarge("/files".into()));
     }
     let mut total = manifest_bytes;
     let mut inventory = BTreeMap::new();
+    let mut folded_paths = BTreeSet::from([MANIFEST.to_owned()]);
     for file in files {
         let path = file["path"]
             .as_str()
+            .filter(|path| valid_archive_path(path))
             .ok_or_else(|| VerifyError::invalid("/files/path"))?;
+        if !folded_paths.insert(path.to_ascii_lowercase()) {
+            return Err(VerifyError::invalid("/files/path"));
+        }
         let bytes = file["bytes"]
             .as_u64()
             .ok_or_else(|| VerifyError::invalid("/files/bytes"))?;
@@ -252,11 +288,9 @@ fn inventory(
             .ok_or_else(|| VerifyError::invalid("/files/sha256"))?;
         total = total.saturating_add(bytes);
         if total > MAX_BYTES {
-            return Err(VerifyError::TooLarge("/files/bytes"));
+            return Err(VerifyError::TooLarge("/files/bytes".into()));
         }
-        if inventory.insert(path, Member { bytes, sha256 }).is_some() {
-            return Err(VerifyError::invalid("/files/path"));
-        }
+        inventory.insert(path, Member { bytes, sha256 });
     }
     Ok(inventory)
 }
@@ -265,7 +299,7 @@ async fn read_member(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
     member: &MemberDigest,
-    path: &'static str,
+    path: &str,
 ) -> Result<Vec<u8>, VerifyError> {
     reader
         .read_member(&pin.archive_sha256, path, member.bytes, &member.sha256)
