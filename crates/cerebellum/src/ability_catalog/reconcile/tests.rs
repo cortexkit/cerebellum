@@ -4,6 +4,7 @@ use cortexkit_test_support::ScratchDir;
 
 mod grant_effects;
 mod lookup;
+mod pin_status;
 mod watch_triggers;
 
 use super::{

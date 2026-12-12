@@ -3,7 +3,8 @@ use std::future::{pending, Future};
 use tokio::sync::{mpsc, Notify};
 
 use super::{
-    grant_effects::{reply, settings, tool_facts},
+    grant_effects::{reply, row, seed, settings, tool_facts},
+    pin_status::assert_offline_refusal,
     *,
 };
 use crate::{
@@ -490,6 +491,7 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
         while !rig.install.installed(ROOT) {
             tokio::task::yield_now().await;
         }
+        seed(&rig.install, row(&rig.install, AGENT).0);
         let mut status = active(1, "next", std::slice::from_ref(&rig.pin), vec![]).generation;
         status["active"]["pinned_status"] =
             json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
@@ -502,8 +504,30 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
         assert!(rig.install.applied_snapshot().packages[ROOT].revoked);
         assert_eq!(rig.methods(INSTALL), 3);
         rig.assert_applied();
+        rig.read(Read::Fail);
+        driver
+            .state
+            .send_replace(cortexkit_bus_client::ConnectionState::Reconnecting { since_unix_ms: 1 });
+        stream.closed().await;
+        assert!(rig.install.events.drain_queued_access_changes().is_empty());
     })
     .await;
+    let Rig {
+        _home: home,
+        install,
+        consumer,
+        planes,
+        ..
+    } = rig;
+    drop((install, consumer, planes));
+    let restarted = home.load();
+    assert!(restarted
+        .grants
+        .snapshot(AGENT, ROOT)
+        .unwrap()
+        .row
+        .is_some());
+    assert_offline_refusal(&home, &restarted).await;
 }
 
 #[tokio::test]

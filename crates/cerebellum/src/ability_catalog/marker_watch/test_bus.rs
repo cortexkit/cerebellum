@@ -25,6 +25,10 @@ impl Delivery {
     pub fn put(&self, key: &str, value: &str) {
         assert!(self.0.send(Marker::new(key, value.as_bytes())).is_ok());
     }
+
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
 }
 
 impl FakeBus {

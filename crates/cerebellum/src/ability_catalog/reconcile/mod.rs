@@ -241,14 +241,23 @@ impl Reconciler {
         .map_err(|error| Failure::new(None, call_code(error)).record())?;
         let read =
             GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED).record())?;
-        let applied = self.applied.get();
-        if read.revision < applied.revision
-            || state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| read.revision < pending.target.revision)
+        let mut applied = self.applied.get();
+        if read.revision < applied.revision {
+            return Ok(());
+        }
+        // A terminal status belongs to the applied pin even if the replacement's
+        // ack is unresolved or refused. Persist it without changing grants or copies.
+        let mut marked = (*applied).clone();
+        read.mark_revoked(&mut marked);
+        if marked != *applied {
+            applied = self.publish(marked).map_err(Failure::record)?;
+        }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| read.revision < pending.target.revision)
         {
-            // A delayed view cannot prove what happened to a newer staged generation either.
+            // A delayed view cannot resolve the ack for a newer staged generation.
             return Ok(());
         }
         // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
@@ -273,14 +282,6 @@ impl Reconciler {
         mut applied: Arc<AppliedSnapshot>,
         deadline: Instant,
     ) -> Result<(), Failure> {
-        // A terminal status belongs to the old installation even when an ack for its
-        // replacement is refused. Record it without changing grants or copies.
-        let mut marked = (*applied).clone();
-        read.mark_revoked(&mut marked);
-        if marked != *applied {
-            applied = self.publish(marked)?;
-        }
-
         if state.refused_pending {
             self.discard(state)?;
         }

@@ -59,6 +59,7 @@ struct PinStatus {
     name: String,
     version: String,
     state: String,
+    stale_since_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +169,7 @@ impl Generation {
             entry.revoked |= self.pinned_status.iter().any(|status| {
                 status.name == *name
                     && status.version == version
+                    && status.stale_since_ms.is_none()
                     && matches!(status.state.as_str(), "revoked" | "tombstoned")
             }) || (self.state == State::Degraded
                 && self.error.as_ref().is_some_and(|error| {

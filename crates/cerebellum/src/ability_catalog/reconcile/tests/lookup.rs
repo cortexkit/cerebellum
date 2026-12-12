@@ -12,7 +12,7 @@ const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 
-fn planes(home: &Home, install: &Arc<Reconciler>) -> Planes {
+pub(super) fn planes(home: &Home, install: &Arc<Reconciler>) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.catalog = Some(home.consumer(install));
     Arc::get_mut(&mut planes.management).unwrap().ability_grants = Some(install.grants.clone());
@@ -62,7 +62,7 @@ fn names(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str) -> Value {
+pub(super) async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str) -> Value {
     reply(
         &settings(
             planes,
