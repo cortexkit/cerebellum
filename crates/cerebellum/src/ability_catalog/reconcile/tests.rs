@@ -6,10 +6,15 @@ mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
 mod lookup;
+#[cfg(ability_package_host_reviewed)]
+mod packed_install;
 mod pin_status;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
+
+#[cfg(ability_package_host_reviewed)]
+pub(crate) use packed_install::install_and_grant;
 
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},

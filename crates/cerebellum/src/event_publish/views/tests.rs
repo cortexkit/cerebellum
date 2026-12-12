@@ -380,7 +380,7 @@ async fn handler_planes() -> crate::Planes {
     )
     .unwrap();
     let (writer, mut replies) = mpsc::channel(8);
-    crate::handle_control_request(frame, &writer, &planes.health, &planes.routes, None, None)
+    crate::handle_control_request(frame, &writer, &planes.health, &planes.routes, None)
         .await
         .unwrap();
     assert_eq!(

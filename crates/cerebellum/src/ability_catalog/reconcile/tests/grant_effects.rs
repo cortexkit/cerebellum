@@ -80,6 +80,7 @@ async fn covered_update_intersects_the_row_and_invalidates_the_old_invocation() 
     let install = home.load();
     let mut fixture = Fixture::new();
     fixture.ability["operations"][0]["acts"] = json!(true);
+    fixture.ck["body"]["ability"]["actions"] = json!({"reads": 0, "acts": 1});
     let (old, pin) = publish_fixture(fixture, ROOT, "1.0.0", "inc", true);
     run(&install, &active(1, "old", &[pin], vec![old]), "1")
         .await

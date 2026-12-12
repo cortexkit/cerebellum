@@ -51,9 +51,12 @@ impl Reconciler {
                     copy.into_hold(),
                 ),
                 None => {
-                    let verified = read_for_prefetch(&mut reader, &entry.pin)
+                    let verified = read_for_prefetch(&mut reader, &entry.pin, deadline)
                         .await
-                        .map_err(|error| Failure::new(id, verify_code(error)))?;
+                        .map_err(|error| {
+                            self.copies.health.record(&entry.pin, &error);
+                            Failure::new(id, verify_code(error))
+                        })?;
                     let package = InstalledPackage::verified(
                         entry.incarnation.clone(),
                         verified.spec.clone(),

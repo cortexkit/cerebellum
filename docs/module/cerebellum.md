@@ -304,6 +304,8 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 `ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has gone without progress longer than `/health/dispatch_heartbeat_stale_ms`, when an action has waited in line or run longer than `/health/queue_age_stale_ms`, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
 
+When Cerebellum refuses to stage a catalog ability, the module's health report shows which rule the package failed and its byte position when known, rather than putting those details in the reply.
+
 ### Common refusals
 
 - **A macOS permission is missing.** Desktop actions on macOS need Accessibility, Screen Recording and Input Monitoring for `ck-cerebellum`. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.

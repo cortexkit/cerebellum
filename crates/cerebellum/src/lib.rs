@@ -3602,15 +3602,8 @@ async fn handle_frame(
         }
         FrameType::Request if frame.header.channel == 0 => {
             if scope_epoch_admits_bind(&frame, writer, planes).await? {
-                handle_control_request(
-                    frame,
-                    writer,
-                    &planes.health,
-                    &planes.routes,
-                    Some(&planes.call_record_workers),
-                    Some(&planes.private_content),
-                )
-                .await?;
+                handle_control_request(frame, writer, &planes.health, &planes.routes, Some(planes))
+                    .await?;
             }
             Ok(true)
         }
@@ -4591,7 +4584,7 @@ pub async fn handle_control_request_for_test(
     health_state: &Arc<HealthState>,
 ) -> Result<(), ModuleError> {
     let route_bindings = Arc::new(RouteBindings::new());
-    handle_control_request(frame, writer, health_state, &route_bindings, None, None).await
+    handle_control_request(frame, writer, health_state, &route_bindings, None).await
 }
 
 pub async fn handle_control_request_for_test_with_bindings(
@@ -4600,7 +4593,7 @@ pub async fn handle_control_request_for_test_with_bindings(
     health_state: &Arc<HealthState>,
     route_bindings: &Arc<RouteBindings>,
 ) -> Result<(), ModuleError> {
-    handle_control_request(frame, writer, health_state, route_bindings, None, None).await
+    handle_control_request(frame, writer, health_state, route_bindings, None).await
 }
 
 /// The principal a test bind carries when it stands for a session's calls:

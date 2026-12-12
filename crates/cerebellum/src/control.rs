@@ -174,8 +174,7 @@ pub(super) async fn handle_control_request(
     writer: &mpsc::Sender<Frame>,
     health_state: &Arc<HealthState>,
     route_bindings: &Arc<RouteBindings>,
-    call_record_workers: Option<&CallRecordWorkers>,
-    private_content: Option<&private_content::PrivateContent>,
+    planes: Option<&Planes>,
 ) -> Result<(), ModuleError> {
     let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
         Ok(request) => request,
@@ -401,12 +400,7 @@ pub(super) async fn handle_control_request(
             // Accept the bind — capability scope is checked at dispatch time.
             ModuleControlResponse::RouteBindAck {}
         }
-        ModuleControlRequest::HealthCheck {} => health_report(
-            health_state,
-            route_bindings,
-            call_record_workers,
-            private_content,
-        ),
+        ModuleControlRequest::HealthCheck {} => health_report(health_state, route_bindings, planes),
     };
     send_control_response(&frame, writer, response_body).await
 }
@@ -414,8 +408,7 @@ pub(super) async fn handle_control_request(
 pub(super) fn health_report(
     health_state: &HealthState,
     route_bindings: &RouteBindings,
-    call_record_workers: Option<&CallRecordWorkers>,
-    private_content: Option<&private_content::PrivateContent>,
+    planes: Option<&Planes>,
 ) -> ModuleControlResponse {
     // The health report reads published gauges without waiting on dispatch.
     let mut report = with_process_gauges(health_state.report());
@@ -433,14 +426,17 @@ pub(super) fn health_report(
         metrics.insert("ability_copy_sweep_failed".into(), json!(sweep_failed));
         crate::ability_catalog::reconcile::add_health_metrics(metrics);
         crate::ability_catalog::marker_watch::add_health_metrics(metrics);
+        if let Some(catalog) = planes.and_then(|planes| planes.catalog.as_deref()) {
+            catalog.add_package_health_metrics(metrics);
+        }
         crate::ability_runtime::add_health_metrics(metrics);
         metrics.insert(
             "privateContentStore".into(),
-            json!(private_content.map_or("not_opened", |store| store.health())),
+            json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
         );
     }
-    if let Some(workers) = call_record_workers {
-        report = workers.health_report(report);
+    if let Some(planes) = planes {
+        report = planes.call_record_workers.health_report(report);
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),

@@ -3,6 +3,7 @@
 mod check;
 pub(crate) mod copy_store;
 pub(crate) mod marker_watch;
+mod package_health;
 mod prefetch;
 pub(crate) mod reconcile;
 mod report_intent;
@@ -43,6 +44,12 @@ pub(crate) struct Consumer {
 }
 
 impl Consumer {
+    pub(crate) fn add_package_health_metrics(&self, metrics: &mut serde_json::Map<String, Value>) {
+        if let Some(copies) = &self.copies {
+            copies.health.add_metrics(metrics);
+        }
+    }
+
     pub(crate) fn production(config: &crate::ModuleConfig, planes: &Planes) -> Self {
         let home = cerebellum_core::platform_dirs::data_home();
         let copies = home

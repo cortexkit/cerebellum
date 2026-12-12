@@ -1,4 +1,4 @@
-//! Bounded, verified reads of blobs and inventory members from the catalog.
+//! Bounded, digest-verified blob reads from the catalog.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -52,66 +52,21 @@ impl<'a> CatalogReader<'a> {
         sha256: &str,
         max_bytes: u64,
     ) -> Result<Vec<u8>, ReadError> {
-        self.read(
-            "catalog.read_blob",
-            json!({"sha256": sha256}),
-            sha256,
-            None,
-            max_bytes,
-        )
-        .await
-    }
-
-    pub(crate) async fn read_member(
-        &mut self,
-        archive_sha256: &str,
-        path: &str,
-        bytes: u64,
-        sha256: &str,
-    ) -> Result<Vec<u8>, ReadError> {
-        self.read(
-            "catalog.read_member",
-            json!({"archive_sha256": archive_sha256, "path": path}),
-            sha256,
-            Some(bytes),
-            MAX_BYTES,
-        )
-        .await
-    }
-
-    async fn read(
-        &mut self,
-        method: &'static str,
-        mut params: Value,
-        sha256: &str,
-        expected_size: Option<u64>,
-        max_bytes: u64,
-    ) -> Result<Vec<u8>, ReadError> {
         self.check_deadline()?;
         let max_bytes = max_bytes.min(MAX_BYTES);
-        let bound = expected_size.unwrap_or(max_bytes).min(max_bytes);
-        if expected_size.is_some_and(|size| size > max_bytes) {
-            return Err(ReadError::TooLarge);
-        }
         let chunk_bytes = (CHUNK_BYTES as u64).min(max_bytes);
-        params["length"] = json!(chunk_bytes);
         let mut bytes = Vec::new();
         let mut first_total = None;
         loop {
             self.check_deadline()?;
             let offset = bytes.len() as u64;
-            params["offset"] = json!(offset);
-            let reply = timeout_at(self.deadline, self.route.call(method, params.clone()))
+            let params = json!({"sha256": sha256, "offset": offset, "length": chunk_bytes});
+            let reply = timeout_at(self.deadline, self.route.call("catalog.read_blob", params))
                 .await
                 .map_err(|_| ReadError::Deadline)?;
             self.check_deadline()?;
             let reply = reply.map_err(|error| match &error {
-                CallError::Refused(code, _)
-                    if code == "blob_corrupt"
-                        || (expected_size.is_some() && code == "member_not_found") =>
-                {
-                    ReadError::Mismatch
-                }
+                CallError::Refused(code, _) if code == "blob_corrupt" => ReadError::Mismatch,
                 _ => ReadError::Call(error),
             })?;
 
@@ -126,9 +81,6 @@ impl<'a> CatalogReader<'a> {
             } else {
                 if total > max_bytes {
                     return Err(ReadError::TooLarge);
-                }
-                if total > bound {
-                    return Err(ReadError::Mismatch);
                 }
                 first_total = Some(total);
             }
@@ -147,9 +99,7 @@ impl<'a> CatalogReader<'a> {
             }
         }
 
-        let size = bytes.len() as u64;
-        let matches = expected_size.is_none_or(|expected| size == expected)
-            && format!("{:x}", Sha256::digest(&bytes)) == sha256;
+        let matches = format!("{:x}", Sha256::digest(&bytes)) == sha256;
         self.check_deadline()?;
         if !matches {
             return Err(ReadError::Mismatch);

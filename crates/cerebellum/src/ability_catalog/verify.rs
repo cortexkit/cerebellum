@@ -14,9 +14,11 @@ use super::reader::{CatalogReader, ReadError, MAX_BYTES};
 mod archive;
 
 const MAX_FILES: usize = 1_000;
+const MAX_GUIDE_BYTES: u64 = 16_384;
 pub(super) const MAX_MANIFEST_BYTES: u64 = 65_536;
 pub(super) const MANIFEST: &str = "ck.json";
 const ABILITY_BASENAME: &str = "ability.json";
+const GUIDE_FIELD: &str = "/body/capability/guide";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Pin {
@@ -45,23 +47,93 @@ impl Pin {
 
 #[derive(Debug)]
 pub(super) enum VerifyError {
-    Invalid(String),
-    ArchiveInvalid(String),
-    Mismatch(String),
+    Invalid(String, Diagnostic),
+    ArchiveInvalid(archive::Error),
+    Mismatch(String, Diagnostic),
     TooLarge(String),
     Rpc(ReadError),
 }
 
+#[derive(Debug)]
+pub(super) struct Diagnostic {
+    pub(super) rule: &'static str,
+    pub(super) offset: Option<usize>,
+    pub(super) member: Option<String>,
+}
+
 impl VerifyError {
-    fn invalid(field: &str) -> Self {
-        Self::Invalid(field.to_owned())
+    fn invalid(field: &'static str) -> Self {
+        Self::invalid_member(field.into(), field, MANIFEST.into(), None)
     }
 
-    fn reading(error: ReadError, path: &str) -> Self {
+    fn invalid_member(
+        field: String,
+        rule: &'static str,
+        member: String,
+        offset: Option<usize>,
+    ) -> Self {
+        Self::Invalid(
+            field,
+            Diagnostic {
+                rule,
+                offset,
+                member: Some(member),
+            },
+        )
+    }
+
+    fn mismatch(
+        path: String,
+        rule: &'static str,
+        member: Option<String>,
+        offset: Option<usize>,
+    ) -> Self {
+        Self::Mismatch(
+            path,
+            Diagnostic {
+                rule,
+                offset,
+                member,
+            },
+        )
+    }
+
+    fn reading(error: ReadError, path: &'static str) -> Self {
         match error {
-            ReadError::Mismatch => Self::Mismatch(path.into()),
+            ReadError::Mismatch => Self::mismatch(
+                path.into(),
+                "blob_mismatch",
+                (path == MANIFEST).then(|| path.into()),
+                None,
+            ),
             ReadError::TooLarge => Self::TooLarge(path.into()),
             error => Self::Rpc(error),
+        }
+    }
+
+    pub(super) fn diagnostic(&self) -> Option<(&'static str, Diagnostic)> {
+        let detail = |reason, d: &Diagnostic| {
+            (
+                reason,
+                Diagnostic {
+                    rule: d.rule,
+                    offset: d.offset,
+                    member: d.member.clone(),
+                },
+            )
+        };
+        match self {
+            Self::Invalid(_, d) => Some(detail("package_invalid", d)),
+            Self::Mismatch(_, d) => Some(detail("package_mismatch", d)),
+            Self::ArchiveInvalid(error) => Some((
+                "archive_invalid",
+                Diagnostic {
+                    rule: error.rule,
+                    offset: error.offset,
+                    member: error.member.clone(),
+                },
+            )),
+            Self::TooLarge(_) | Self::Rpc(_) => None,
         }
     }
 
@@ -77,9 +149,9 @@ impl VerifyError {
 
     pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
-            Self::Invalid(field) => ("package_invalid", field),
-            Self::ArchiveInvalid(rule) => ("archive_invalid", rule),
-            Self::Mismatch(path) => ("package_mismatch", path),
+            Self::Invalid(field, _) => ("package_invalid", field),
+            Self::ArchiveInvalid(_) => ("archive_invalid", String::new()),
+            Self::Mismatch(path, _) => ("package_mismatch", path),
             Self::TooLarge(path) => ("package_too_large", path),
             Self::Rpc(error) => return Err(error),
         };
@@ -106,13 +178,34 @@ pub(super) struct VerifiedPackage {
     pub(super) manifest: Vec<u8>,
     pub(super) ability: Vec<u8>,
     pub(super) spec: CopySpec,
+    module_path: String,
+    module_offset: usize,
+}
+
+impl VerifiedPackage {
+    pub(super) fn validate_module(&self) -> Result<(), VerifyError> {
+        // Use the same load checks as invocation, but do not execute guest code.
+        cerebellum_ability_host::Module::load(self.package.module_bytes().expect("verified module"))
+            .map(|_| ())
+            .map_err(|_| {
+                VerifyError::invalid_member(
+                    "/body/ability/module".into(),
+                    "wasm_invalid",
+                    self.module_path.clone(),
+                    Some(self.module_offset),
+                )
+            })
+    }
 }
 
 pub(super) struct Inventory {
     pub(super) spec: CopySpec,
     ability_path: String,
     module_path: String,
+    guide_path: String,
     platforms: BTreeSet<String>,
+    reads: Option<u64>,
+    acts: Option<u64>,
     files: BTreeMap<String, MemberDigest>,
 }
 
@@ -127,52 +220,61 @@ pub(super) async fn read_archived_package(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
 ) -> Result<VerifiedPackage, VerifyError> {
+    let ck_bytes = read_manifest(reader, pin).await?;
+    let inventory = parse_inventory(&ck_bytes, pin)?;
     let bytes = reader
         .read_blob(&pin.archive_sha256)
         .await
         .map_err(|error| VerifyError::reading(error, "archive"))?;
-    let ck_bytes = read_manifest(reader, pin).await?;
-    // Entorhinal checks the archive against the catalog record. Repeat every
-    // archive check before storing, as ck-catalog-v1 §5 requires of consumers.
-    let mut members =
-        archive::read(&bytes).map_err(|error| VerifyError::ArchiveInvalid(error.to_string()))?;
-    if members.remove(MANIFEST) != Some(ck_bytes.as_slice()) {
-        return Err(VerifyError::Mismatch("archive/ck.json".into()));
+    // Verify the exact archive bytes before rendering a review or staging a copy.
+    let mut members = archive::read(&bytes).map_err(VerifyError::ArchiveInvalid)?;
+    let archived_ck = members
+        .remove(MANIFEST)
+        .expect("archive reader requires ck.json");
+    if archived_ck.bytes != ck_bytes {
+        return Err(VerifyError::mismatch(
+            "archive/ck.json".into(),
+            "manifest_bytes",
+            Some(MANIFEST.into()),
+            Some(archived_ck.offset),
+        ));
     }
-    let inventory = parse_inventory(&ck_bytes, pin)?;
     for (path, member) in &inventory.files {
-        if !members.get(path).is_some_and(|bytes| {
-            bytes.len() as u64 == member.bytes
-                && format!("{:x}", Sha256::digest(bytes)) == member.sha256
-        }) {
-            return Err(VerifyError::Mismatch(path.clone()));
+        let mismatch =
+            |rule, offset| VerifyError::mismatch(path.clone(), rule, Some(path.clone()), offset);
+        let archived = members
+            .get(path)
+            .ok_or_else(|| mismatch("member_missing", None))?;
+        if archived.bytes.len() as u64 != member.bytes {
+            return Err(mismatch("member_length", Some(archived.offset)));
+        }
+        if format!("{:x}", Sha256::digest(archived.bytes)) != member.sha256 {
+            return Err(mismatch("member_digest", Some(archived.offset)));
         }
     }
-    if let Some(path) = members
-        .keys()
-        .find(|path| !inventory.files.contains_key(*path))
+    if let Some((path, member)) = members
+        .iter()
+        .find(|(path, _)| !inventory.files.contains_key(*path))
     {
-        return Err(VerifyError::Mismatch(path.clone()));
+        return Err(VerifyError::mismatch(
+            path.clone(),
+            "member_unlisted",
+            Some(path.clone()),
+            Some(member.offset),
+        ));
     }
-    let ability = members[&inventory.ability_path].to_vec();
-    let module = members[&inventory.module_path].to_vec();
-    inventory.verified_package(ck_bytes, ability, module)
-}
-
-pub(super) async fn read_package(
-    reader: &mut CatalogReader<'_>,
-    pin: &Pin,
-) -> Result<VerifiedPackage, VerifyError> {
-    let ck_bytes = read_manifest(reader, pin).await?;
-    let inventory = parse_inventory(&ck_bytes, pin)?;
-    let ability = read_member(
-        reader,
-        pin,
-        &inventory.spec.ability,
-        &inventory.ability_path,
-    )
-    .await?;
-    let module = read_member(reader, pin, &inventory.spec.module, &inventory.module_path).await?;
+    // The catalog guide is Markdown; the file cap includes all of its text.
+    let guide = &members[&inventory.guide_path];
+    std::str::from_utf8(guide.bytes).map_err(|_| {
+        VerifyError::invalid_member(
+            GUIDE_FIELD.into(),
+            "guide_utf8",
+            inventory.guide_path.clone(),
+            Some(guide.offset),
+        )
+    })?;
+    let ability = members[&inventory.ability_path].bytes.to_vec();
+    let module = &members[&inventory.module_path];
     inventory.verified_package(ck_bytes, ability, module)
 }
 
@@ -227,11 +329,22 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
         ability: member(ability_path, ability_field)?,
         module: member(module_path, module_field)?,
     };
+    let guide_path = ck["body"]["capability"]["guide"]
+        .as_str()
+        .filter(|path| {
+            inventory
+                .get(*path)
+                .is_some_and(|file| file.bytes <= MAX_GUIDE_BYTES)
+        })
+        .ok_or_else(|| VerifyError::invalid(GUIDE_FIELD))?;
     Ok(Inventory {
         spec,
         ability_path: ability_path.into(),
         module_path: module_path.into(),
+        guide_path: guide_path.into(),
         platforms: platforms.into_iter().map(str::to_owned).collect(),
+        reads: body["actions"]["reads"].as_u64(),
+        acts: body["actions"]["acts"].as_u64(),
         files: inventory,
     })
 }
@@ -241,14 +354,16 @@ impl Inventory {
         self,
         manifest: Vec<u8>,
         ability: Vec<u8>,
-        module: Vec<u8>,
+        module: &archive::Member<'_>,
     ) -> Result<VerifiedPackage, VerifyError> {
-        let package = self.load_package(&ability, module)?;
+        let package = self.load_package(&ability, module.bytes.to_vec())?;
         Ok(VerifiedPackage {
             package,
             manifest,
             ability,
             spec: self.spec,
+            module_path: self.module_path,
+            module_offset: module.offset,
         })
     }
 
@@ -258,11 +373,17 @@ impl Inventory {
         module: Vec<u8>,
     ) -> Result<Package, VerifyError> {
         let package = load_bytes(ability, module).map_err(|error| {
-            VerifyError::Invalid(if error.field.is_empty() {
+            let field = if error.field.is_empty() {
                 self.ability_path.clone()
             } else {
                 error.field
-            })
+            };
+            VerifyError::invalid_member(
+                field,
+                error.reason.as_str(),
+                self.ability_path.clone(),
+                None,
+            )
         })?;
         let manifest = package.manifest();
         check_identity(manifest, &self.spec.pin)?;
@@ -271,6 +392,19 @@ impl Inventory {
                 .eq(self.platforms.iter().map(String::as_str))
         }) {
             return Err(VerifyError::invalid("/platforms"));
+        }
+        let operations = manifest["operations"]
+            .as_array()
+            .expect("checked ability operations");
+        let acts = operations
+            .iter()
+            .filter(|operation| operation["acts"] == true)
+            .count();
+        if self.acts != Some(acts as u64) {
+            return Err(VerifyError::invalid("/body/ability/actions/acts"));
+        }
+        if self.reads != Some((operations.len() - acts) as u64) {
+            return Err(VerifyError::invalid("/body/ability/actions/reads"));
         }
         Ok(package)
     }
@@ -336,19 +470,6 @@ fn inventory(
         );
     }
     Ok(inventory)
-}
-
-async fn read_member(
-    reader: &mut CatalogReader<'_>,
-    pin: &Pin,
-    member: &MemberDigest,
-    path: &str,
-) -> Result<Vec<u8>, VerifyError> {
-    // Review checks read only the selected members; prefetch verifies the whole archive.
-    reader
-        .read_member(&pin.archive_sha256, path, member.bytes, &member.sha256)
-        .await
-        .map_err(|error| VerifyError::reading(error, path))
 }
 
 pub(super) fn is_sha256(text: &str) -> bool {

@@ -15,6 +15,7 @@ use cerebellum_ability::package::Package;
 use sha2::{Digest, Sha256};
 
 use super::{
+    package_health::PackageHealth,
     reader::MAX_BYTES,
     verify::{
         is_sha256, parse_inventory, CopySpec, Inventory, MemberDigest, Pin, VerifiedPackage,
@@ -92,6 +93,7 @@ impl Drop for Hold {
 pub(crate) struct CopyStore {
     root: PathBuf,
     state: Mutex<State>,
+    pub(super) health: PackageHealth,
     #[cfg(test)]
     pub(super) prefetched_reads: AtomicU64,
     #[cfg(test)]
@@ -116,6 +118,7 @@ impl CopyStore {
         Self {
             root: data_home.join("cortexkit/cerebellum/abilities/packages"),
             state: Mutex::default(),
+            health: PackageHealth::default(),
             #[cfg(test)]
             prefetched_reads: AtomicU64::new(0),
             #[cfg(test)]

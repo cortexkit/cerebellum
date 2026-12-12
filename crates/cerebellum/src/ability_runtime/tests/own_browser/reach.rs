@@ -215,23 +215,13 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
 
 #[tokio::test]
 async fn install_check_package_reads_title_in_its_own_browser() {
-    use std::{fs, path::Path};
+    use crate::{
+        ability_catalog::reconcile::tests::install_and_grant, call_context::CALL_DEADLINE,
+    };
 
     const TITLE: &str = r#"Catalog fixture · "Page title" \n"#;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../abilities/install-check");
-    // Installed packages use the byte loader on these two catalog members.
-    let package = cerebellum_ability::package::load_bytes(
-        &fs::read(folder.join("ability.json")).unwrap(),
-        fs::read(folder.join("module.wasm")).unwrap(),
-    )
-    .unwrap();
-    let operation = "page.title";
-    let schemas = package.operation_schemas(operation).unwrap();
-    let version = AbilityVersion::from_package(&package);
-    assert!(!version.acts);
-    assert_eq!(version.reach.sites, [ORIGIN]);
-
-    let (planes, launcher) = launcher_planes(SiteFixture {
+    const ABILITY: &str = "@cortexkit/ability-install-check";
+    let (mut planes, launcher) = launcher_planes(SiteFixture {
         snapshot_title: Some(TITLE),
         snapshot_top_only: true,
         ..SiteFixture::default()
@@ -239,70 +229,33 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let mut facts = attended_facts();
     facts.identity.session_kind = SessionKind::Subagent;
     facts.identity.profile_disposition = ProfileDisposition::Disposable;
+    let agent = facts.identity.agent_project_id.as_str();
+    let _home = install_and_grant(&mut planes, agent, ORIGIN).await;
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
-    let row = GrantRow {
-        agent_id: facts.identity.agent_project_id.clone(),
-        ability: version.ability.clone(),
-        reach: version.reach.clone(),
-        reach_digest: version.reach_digest.clone(),
-        acts_allowed: version.acts,
-        picks: Picks {
-            apps: vec![],
-            sites: vec![ORIGIN.into()],
-            stores: Default::default(),
-        },
-        granted_at_ms: 1,
-        machine_uuid: None,
-    };
-    let store = Arc::new(AbilityGrants::in_memory());
-    let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
-    store
-        .compare_and_write(row.clone(), snapshot().stamp)
-        .unwrap()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let guard = InvocationGuard::bind(
-        &store,
-        &row,
-        snapshot().stamp,
-        version,
-        Some(deadline),
-        None,
-    )
-    .unwrap();
+    let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
     let cancel = planes.cancellations.register(REQUEST);
-    let input = json!({});
-    schemas.input().validate(&input, None).unwrap();
-    let mut progress = Progress::default();
-    let reply = crate::call_context::ROUTE_GUARD
+    let input = json!({"ability":ABILITY,"action":"page.title","input":{}});
+    CALL_DEADLINE
         .scope(
-            Arc::new(planes.health.enter_request()),
-            crate::grant_enforcement::scope(
-                cancel.handle.clone(),
-                Invocation {
-                    planes: &planes,
-                    facts: &facts,
-                    terminal: Arc::new(TerminalArbiter::new(request())),
-                    guard,
-                    cancel: Some(cancel.handle.clone()),
-                    deadline,
-                    request: REQUEST,
-                    acts: row.acts_allowed,
-                }
-                .run(
-                    package.module_bytes().unwrap().to_vec(),
-                    operation.into(),
-                    input,
-                    &mut progress,
+            Instant::now() + Duration::from_secs(10),
+            crate::call_context::ROUTE_GUARD.scope(
+                Arc::new(planes.health.enter_request()),
+                crate::grant_enforcement::scope(
+                    cancel.handle.clone(),
+                    crate::ability_use::handle(&request(), &writer, &facts, &planes, Some(&input)),
                 ),
             ),
         )
         .await
         .unwrap();
-    schemas.output().validate(&reply, None).unwrap();
-    assert_eq!(reply, json!({"title": TITLE}));
-    assert_eq!(progress.host_calls, 1);
-    assert!(!progress.acted);
+    let frame = outgoing.try_recv().unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let result: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        result,
+        json!({"ability": ABILITY, "version":"1.0.0", "action":"page.title", "result":{"title":TITLE}})
+    );
+    assert!(launcher.site.inputs.lock().unwrap().is_empty());
 
     let navigations = launcher.navigations.lock().unwrap();
     let [(route, url)] = navigations.as_slice() else {

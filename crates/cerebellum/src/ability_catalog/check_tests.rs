@@ -23,7 +23,7 @@ use super::{
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -43,7 +43,8 @@ impl Fixture {
             "schema": "ck-package/v1", "kind": "ability", "name": ability["name"],
             "version": ability["version"], "body": {"ability": {
                 "manifest": "ability.json", "module": "module.wasm", "platforms": ability["platforms"],
-            }},
+                "actions": {"reads": 1, "acts": 0},
+            }, "capability": {"guide": "GUIDE.md"}},
             "requires": {"capabilities": [], "packages": {}},
             "license": "MIT", "source": "https://example.invalid/ability-sample", "summary": "Sample ability",
         });
@@ -53,7 +54,7 @@ impl Fixture {
             ck,
             ability_path: "ability.json".into(),
             module_path: "module.wasm".into(),
-            extra: Vec::new(),
+            extra: vec![("GUIDE.md".into(), b"# Sample ability\n".to_vec())],
         }
     }
 
@@ -144,31 +145,8 @@ pub(super) fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
 
 pub(super) struct Published {
     pub(super) pin: Value,
-    manifest: Vec<u8>,
+    pub(super) manifest: Vec<u8>,
     pub(super) archive: Vec<u8>,
-}
-
-// Serve catalog.read_member from the fixture tar, independently of the consumer's parser.
-fn ustar_member<'a>(mut archive: &'a [u8], path: &str) -> &'a [u8] {
-    loop {
-        let (header, rest) = archive.split_at(512);
-        assert_ne!(header[0], 0, "missing archive member {path}");
-        let field = |bytes: &'a [u8]| {
-            std::str::from_utf8(bytes.split(|&byte| byte == 0).next().unwrap()).unwrap()
-        };
-        let name = field(&header[..100]);
-        let prefix = field(&header[345..500]);
-        let size = usize::from_str_radix(field(&header[124..136]), 8).unwrap();
-        if (prefix.is_empty() && path == name)
-            || path
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_prefix('/'))
-                == Some(name)
-        {
-            return &rest[..size];
-        }
-        archive = &rest[size.next_multiple_of(512)..];
-    }
 }
 
 const ARCHIVE: &str = "<archive>";
@@ -177,7 +155,6 @@ const ARCHIVE: &str = "<archive>";
 enum Change {
     Refuse(&'static str, &'static str),
     FlipByte(&'static str),
-    Shorten(&'static str),
     Chunk(&'static str, fn(&mut Value)),
 }
 
@@ -230,12 +207,6 @@ impl CatalogReadRoute for Catalog {
                         .iter()
                         .find(|p| p.pin["manifest_sha256"] == params["sha256"]),
                 ),
-                "catalog.read_member" => (
-                    params["path"].as_str().unwrap(),
-                    self.packages
-                        .iter()
-                        .find(|p| p.pin["archive_sha256"] == params["archive_sha256"]),
-                ),
                 method => panic!("unexpected catalog read: {method}"),
             };
             self.requests.lock().unwrap().push(path.into());
@@ -245,8 +216,6 @@ impl CatalogReadRoute for Catalog {
             let package = package.expect("read addressed a real fixture digest");
             let mut bytes = if path == ARCHIVE {
                 package.archive.clone()
-            } else if method == "catalog.read_member" {
-                ustar_member(&package.archive, path).to_vec()
             } else {
                 package.manifest.clone()
             };
@@ -255,9 +224,6 @@ impl CatalogReadRoute for Catalog {
                     return Err(CallError::Refused(code.into(), None))
                 }
                 Some(Change::FlipByte(at)) if at == path => bytes[0] ^= 1,
-                Some(Change::Shorten(at)) if at == path => {
-                    bytes.pop();
-                }
                 _ => {}
             }
             let length = params["length"].as_u64().unwrap() as usize;
@@ -508,13 +474,17 @@ async fn check_still_accepts_numbers_in_unused_ck_json_fields() {
 
 #[tokio::test]
 async fn check_rejects_ability_digest_mismatch() {
-    assert_row(
-        Fixture::new(),
-        Some(Change::FlipByte("ability.json")),
-        "package_mismatch",
-        "ability.json",
-    )
-    .await;
+    let package = Fixture::new().publish_with(|_, files| {
+        files
+            .iter_mut()
+            .find(|(path, _)| path == "ability.json")
+            .unwrap()
+            .1[0] ^= 1;
+    });
+    Check::new(vec![package], None, 0)
+        .await
+        .assert_row("package_mismatch", "ability.json")
+        .await;
 }
 
 #[tokio::test]
@@ -555,24 +525,28 @@ async fn check_rejects_inventory_paths_that_collide_after_ascii_folding() {
 
 #[tokio::test]
 async fn check_rejects_module_size_mismatch() {
-    assert_row(
-        Fixture::new(),
-        Some(Change::Shorten("module.wasm")),
-        "package_mismatch",
-        "module.wasm",
-    )
-    .await;
+    let package = Fixture::new().publish_with(|_, files| {
+        files
+            .iter_mut()
+            .find(|(path, _)| path == "module.wasm")
+            .unwrap()
+            .1
+            .pop();
+    });
+    Check::new(vec![package], None, 0)
+        .await
+        .assert_row("package_mismatch", "module.wasm")
+        .await;
 }
 
 #[tokio::test]
 async fn check_maps_a_missing_listed_member_to_mismatch() {
-    assert_row(
-        Fixture::new(),
-        Some(Change::Refuse("module.wasm", "member_not_found")),
-        "package_mismatch",
-        "module.wasm",
-    )
-    .await;
+    let package =
+        Fixture::new().publish_with(|_, files| files.retain(|(path, _)| path != "module.wasm"));
+    Check::new(vec![package], None, 0)
+        .await
+        .assert_row("package_mismatch", "module.wasm")
+        .await;
 }
 
 #[tokio::test]
@@ -606,7 +580,7 @@ async fn check_rejects_oversized_inventory_bytes() {
 }
 
 #[tokio::test]
-async fn check_reads_only_the_manifest_and_verified_members_for_its_review() {
+async fn check_reads_only_pinned_blobs_for_its_review() {
     let mut fixture = Fixture::new();
     // Platform collection order is not part of package identity.
     fixture.ck["body"]["ability"]["platforms"] = json!(["windows", "linux"]);
@@ -636,7 +610,7 @@ async fn check_reads_only_the_manifest_and_verified_members_for_its_review() {
     );
     assert_eq!(
         *check.catalog.requests.lock().unwrap(),
-        ["open", "ck.json", "ability.json", "module.wasm"]
+        ["open", "ck.json", ARCHIVE]
     );
 }
 
@@ -690,8 +664,8 @@ async fn check_accepts_verified_module_bytes_without_compiling_them() {
 async fn check_leaves_other_read_refusals_as_rpc_errors() {
     for (path, code) in [
         ("ck.json", "blob_unknown"),
-        ("ability.json", "blob_not_found"),
-        ("module.wasm", "blob_io"),
+        (ARCHIVE, "blob_not_found"),
+        (ARCHIVE, "blob_io"),
     ] {
         let check = Check::new(
             vec![Fixture::new().publish()],
@@ -712,7 +686,7 @@ async fn check_shares_the_nineteen_second_deadline_across_packages() {
     let mut second = Fixture::new();
     second.ability["version"] = json!("1.1.0");
     second.ck["version"] = second.ability["version"].clone();
-    let check = Check::new(vec![fixture, second.publish()], None, 4).await;
+    let check = Check::new(vec![fixture, second.publish()], None, 5).await;
     let start = Instant::now();
     let (ty, reply) = check.run().await;
     assert_eq!(ty, FrameType::Error, "{reply}");
@@ -720,14 +694,7 @@ async fn check_shares_the_nineteen_second_deadline_across_packages() {
     assert_eq!(start.elapsed(), Duration::from_secs(19));
     assert_eq!(
         *check.catalog.requests.lock().unwrap(),
-        [
-            "open",
-            "ck.json",
-            "ability.json",
-            "module.wasm",
-            "ck.json",
-            "ability.json"
-        ]
+        ["open", "ck.json", ARCHIVE, "ck.json", ARCHIVE]
     );
 }
 

@@ -87,7 +87,7 @@ async fn arm_health_metrics(planes: &Planes) -> Value {
     let mut request = frame(serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap());
     request.header.channel = 0;
     let (writer, mut replies) = mpsc::channel(8);
-    handle_control_request(request, &writer, &planes.health, &planes.routes, None, None)
+    handle_control_request(request, &writer, &planes.health, &planes.routes, None)
         .await
         .unwrap();
     let reply = replies.recv().await.unwrap();
@@ -741,7 +741,7 @@ async fn bind_scope_carrier(
     let mut request = frame(request);
     request.header.channel = 0;
     let (writer, mut replies) = mpsc::channel(8);
-    handle_control_request(request, &writer, &planes.health, &planes.routes, None, None)
+    handle_control_request(request, &writer, &planes.health, &planes.routes, None)
         .await
         .unwrap();
     replies.recv().await.unwrap()

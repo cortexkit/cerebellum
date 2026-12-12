@@ -2,7 +2,6 @@ use super::*;
 use std::collections::VecDeque;
 
 const CHUNK_LEN: usize = 1_048_576;
-const MEMBER_PATH: &str = "module.wasm";
 const ARCHIVE_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 struct Step {
@@ -61,16 +60,6 @@ fn blob(sha256: &str, offset: usize, reply: Result<Value, CallError>) -> Step {
     }
 }
 
-fn member(archive_sha256: &str, offset: usize, reply: Result<Value, CallError>) -> Step {
-    Step {
-        method: "catalog.read_member",
-        params: json!({"archive_sha256": archive_sha256, "path": MEMBER_PATH,
-            "offset": offset, "length": CHUNK_LEN}),
-        reply,
-        delay: Duration::ZERO,
-    }
-}
-
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -102,36 +91,6 @@ async fn verifies_multichunk_archive_with_full_and_padded_chunks() {
     let read = script.reader().read_blob(&archive_hash).await.unwrap();
     assert_eq!(read.len(), archive.len());
     assert_eq!(read, archive);
-    script.assert_done();
-}
-
-#[tokio::test]
-async fn verifies_multichunk_member_with_full_and_padded_chunks() {
-    let mut module = vec![0x42; CHUNK_LEN];
-    module.push(0x43);
-    let module_hash = digest(&module);
-    let mut script = Script::new([
-        member(
-            ARCHIVE_HASH,
-            0,
-            reply(0, module.len(), &module[..CHUNK_LEN]),
-        ),
-        member(
-            ARCHIVE_HASH,
-            CHUNK_LEN,
-            Ok(json!({
-                "offset": CHUNK_LEN, "total": module.len(), "bytes": "Qw=="
-            })),
-        ),
-    ]);
-
-    let read = script
-        .reader()
-        .read_member(ARCHIVE_HASH, MEMBER_PATH, module.len() as u64, &module_hash)
-        .await
-        .unwrap();
-    assert_eq!(read.len(), module.len());
-    assert_eq!(read, module);
     script.assert_done();
 }
 
@@ -180,31 +139,6 @@ async fn refuses_total_above_catalog_bound() {
         Err(ReadError::TooLarge)
     );
     script.assert_done();
-}
-
-#[tokio::test]
-async fn refuses_total_above_member_inventory_bound_without_a_second_read() {
-    let mut script = Script::new([member(ARCHIVE_HASH, 0, reply(0, 2, b"a"))]);
-    assert_eq!(
-        script
-            .reader()
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 1, &digest(b"a"))
-            .await,
-        Err(ReadError::Mismatch)
-    );
-    script.assert_done();
-}
-
-#[tokio::test]
-async fn refuses_inventory_above_catalog_bound_without_reading() {
-    let mut script = Script::new([]);
-    assert_eq!(
-        script
-            .reader()
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 10_485_761, &digest(b"a"))
-            .await,
-        Err(ReadError::TooLarge)
-    );
 }
 
 #[tokio::test]
@@ -285,19 +219,6 @@ fn refuses_noncanonical_standard_base64() {
 }
 
 #[tokio::test]
-async fn refuses_a_member_smaller_than_its_inventory_even_with_matching_hash() {
-    let mut script = Script::new([member(ARCHIVE_HASH, 0, reply(0, 1, b"a"))]);
-    assert_eq!(
-        script
-            .reader()
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 2, &digest(b"a"))
-            .await,
-        Err(ReadError::Mismatch)
-    );
-    script.assert_done();
-}
-
-#[tokio::test]
 async fn refuses_a_complete_blob_with_wrong_hash() {
     let hash = digest(b"b");
     let mut script = Script::new([blob(&hash, 0, reply(0, 1, b"a"))]);
@@ -309,25 +230,18 @@ async fn refuses_a_complete_blob_with_wrong_hash() {
 }
 
 #[tokio::test]
-async fn treats_only_corrupt_blobs_and_missing_inventory_members_as_mismatches() {
+async fn treats_only_corrupt_blobs_as_mismatches() {
     let refusal = |code: &str| Err(CallError::Refused(code.into(), None));
     let mut script = Script::new([
         blob(ARCHIVE_HASH, 0, refusal("blob_corrupt")),
-        member(ARCHIVE_HASH, 0, refusal("member_not_found")),
         blob(ARCHIVE_HASH, 0, refusal("blob_unknown")),
-        member(ARCHIVE_HASH, 0, refusal("blob_not_found")),
+        blob(ARCHIVE_HASH, 0, refusal("blob_not_found")),
         blob(ARCHIVE_HASH, 0, refusal("blob_io")),
         blob(ARCHIVE_HASH, 0, Err(CallError::Transport)),
     ]);
     let mut reader = script.reader();
     assert_eq!(
         reader.read_blob(ARCHIVE_HASH).await,
-        Err(ReadError::Mismatch)
-    );
-    assert_eq!(
-        reader
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 1, &digest(b"a"))
-            .await,
         Err(ReadError::Mismatch)
     );
     assert_eq!(
@@ -338,9 +252,7 @@ async fn treats_only_corrupt_blobs_and_missing_inventory_members_as_mismatches()
         )))
     );
     assert_eq!(
-        reader
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 1, &digest(b"a"))
-            .await,
+        reader.read_blob(ARCHIVE_HASH).await,
         Err(ReadError::Call(CallError::Refused(
             "blob_not_found".into(),
             None
@@ -358,20 +270,19 @@ async fn treats_only_corrupt_blobs_and_missing_inventory_members_as_mismatches()
 }
 
 #[tokio::test(start_paused = true)]
-async fn shares_one_19_second_deadline_across_blobs_members_and_chunks() {
+async fn shares_one_19_second_deadline_across_blobs_and_chunks() {
     let blob_hash = digest(b"a");
+    let second_hash = digest(b"bc");
     let mut script = Script::new([
         blob(&blob_hash, 0, reply(0, 1, b"a")).after(7),
-        member(ARCHIVE_HASH, 0, reply(0, 2, b"b")).after(6),
-        member(ARCHIVE_HASH, 1, reply(1, 2, b"c")).after(7),
+        blob(&second_hash, 0, reply(0, 2, b"b")).after(6),
+        blob(&second_hash, 1, reply(1, 2, b"c")).after(7),
     ]);
     let start = Instant::now();
     let mut reader = script.reader();
     assert_eq!(reader.read_blob(&blob_hash).await.unwrap(), b"a");
     assert_eq!(
-        reader
-            .read_member(ARCHIVE_HASH, MEMBER_PATH, 2, &digest(b"bc"))
-            .await,
+        reader.read_blob(&second_hash).await,
         Err(ReadError::Deadline)
     );
     assert_eq!(start.elapsed(), Duration::from_secs(19));

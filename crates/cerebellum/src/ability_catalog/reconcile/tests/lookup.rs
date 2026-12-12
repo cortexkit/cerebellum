@@ -430,7 +430,25 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     let mut fixture = calendar_fixture();
     fixture.module = b"not WebAssembly".to_vec();
     let (bytes, pin) = publish_fixture(fixture, ROOT, "1.0.0", "inc", true);
-    run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
+    // Simulate a copy left by a build that checked archive identity but not Wasm admissibility.
+    let catalog = Catalog::new(vec![bytes]);
+    let mut route = catalog.open().await.unwrap();
+    let mut reader = crate::ability_catalog::reader::CatalogReader::new(
+        route.as_mut(),
+        Instant::now() + Duration::from_secs(10),
+    );
+    let verified = crate::ability_catalog::verify::read_archived_package(
+        &mut reader,
+        &serde_json::from_value(pin.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let _hold = Arc::clone(&install.copies)
+        .stage(verified)
+        .unwrap()
+        .publish()
+        .unwrap();
+    run(&install, &active(1, "current", &[pin], vec![]), "1")
         .await
         .unwrap();
     install.set_host_reviewed(true);
@@ -441,7 +459,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
         let ModuleControlResponse::HealthCheck {
             metrics: Some(metrics),
             ..
-        } = crate::control::health_report(&planes.health, &planes.routes, None, None)
+        } = crate::control::health_report(&planes.health, &planes.routes, Some(&planes))
         else {
             panic!("expected a health report with metrics")
         };

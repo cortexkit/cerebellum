@@ -540,20 +540,50 @@ async fn assert_unsupported(rig: &Rig, unsupported: Unsupported, code: &str) {
 }
 
 #[tokio::test]
-async fn hashed_invalid_wasm_passes_check_prefetch_and_apply_but_not_guest_load() {
+async fn reconciliation_does_not_apply_or_ack_invalid_wasm() {
     let home = Home::new();
     let rig = Rig::new(&home);
     let mut invalid = calendar_fixture();
     invalid.module = b"not WebAssembly".to_vec();
-    rig.publish(invalid, VERSION, "first", 1).await;
-    assert_eq!(entry(&rig.list(ALICE).await, PACKAGE)["version"], VERSION);
-    rig.turn_on(ALICE, PACKAGE).await;
-    let before = rig.install.grants.snapshot(ALICE, PACKAGE).unwrap();
+    let (bytes, pin) = publish_fixture(invalid, PACKAGE, VERSION, "first", true);
+    let route = ready(1, std::slice::from_ref(&pin), vec![bytes]);
+    let refusal = run(&rig.install, &route, "generation-1").await.unwrap_err();
+    assert_eq!(refusal.code, "package_invalid");
+    assert!(!route.methods().contains(&ACK));
+    assert!(!home.copy(&pin).exists());
+    assert!(rig.install.applied_snapshot().packages.is_empty());
+    assert!(rig
+        .install
+        .grants
+        .snapshot(ALICE, PACKAGE)
+        .unwrap()
+        .row
+        .is_none());
+    let subc_protocol::session::ModuleControlResponse::HealthCheck {
+        metrics: Some(metrics),
+        ..
+    } = crate::control::health_report(&rig.planes.health, &rig.planes.routes, Some(&rig.planes))
+    else {
+        panic!("expected health metrics");
+    };
+    let last = &metrics["ability_install_last_package_refusal"];
     assert_eq!(
-        rig.use_package(ALICE, true).await["outcome"],
-        "ability_module_invalid"
+        (
+            last["package"].as_str(),
+            last["version"].as_str(),
+            last["reason"].as_str(),
+            last["rule"].as_str(),
+            last["member"].as_str()
+        ),
+        (
+            Some(PACKAGE),
+            Some(VERSION),
+            Some("package_invalid"),
+            Some("wasm_invalid"),
+            Some("module.wasm")
+        )
     );
-    assert_eq!(rig.install.grants.snapshot(ALICE, PACKAGE).unwrap(), before);
+    assert!(last["offset"].as_u64().unwrap() > 0);
 }
 
 #[tokio::test]

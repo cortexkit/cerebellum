@@ -9,7 +9,7 @@ use super::{
     remaining,
     review::Review,
     route::CatalogOpener,
-    verify::{read_package, Pin},
+    verify::{read_archived_package, Pin},
 };
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ pub(super) async fn check(
     let mut refusals = Vec::new();
     let mut review = Review::default();
     for pin in &packages {
-        let package = read_package(&mut reader, pin).await;
+        let package = read_archived_package(&mut reader, pin).await;
         remaining(deadline)?;
         match package {
             Ok(package) => review.add(&package.package, pin.root, &pin.dependency_of),

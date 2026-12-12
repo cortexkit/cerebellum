@@ -47,7 +47,7 @@ fn contract_archive_vectors_check_every_rule_and_offset() {
     let expected = valid["members"].as_array().unwrap();
     assert_eq!(members.len(), expected.len());
     for member in expected {
-        let bytes = members[member["path"].as_str().unwrap()];
+        let bytes = members[member["path"].as_str().unwrap()].bytes;
         assert_eq!(bytes.len() as u64, member["bytes"]);
         assert_eq!(format!("{:x}", Sha256::digest(bytes)), member["sha256"]);
     }

@@ -8,7 +8,7 @@ use tokio::{
 
 use super::{
     deadline_exceeded, open_route, read_rpc_error,
-    reader::CatalogReader,
+    reader::{CallError, CatalogReader, ReadError},
     remaining,
     verify::{read_archived_package, Pin, VerifiedPackage, VerifyError},
     Consumer,
@@ -46,7 +46,7 @@ pub(super) async fn prefetch(
     let mut staged = Vec::new();
     let mut refusals = Vec::new();
     for pin in &packages {
-        let verified = read_for_prefetch(&mut reader, pin).await;
+        let verified = read_for_prefetch(&mut reader, pin, deadline).await;
         remaining(deadline)?;
         match verified {
             Ok(package) if refusals.is_empty() => {
@@ -63,7 +63,10 @@ pub(super) async fn prefetch(
                 );
             }
             Ok(_) => (),
-            Err(error) => refusals.push(error.into_prefetch_row(pin).map_err(read_rpc_error)?),
+            Err(error) => {
+                store.health.record(pin, &error);
+                refusals.push(error.into_prefetch_row(pin).map_err(read_rpc_error)?);
+            }
         }
     }
     if !refusals.is_empty() {
@@ -86,14 +89,25 @@ pub(super) async fn prefetch(
         .map_err(|_| deadline_exceeded())?
         .map_err(|_| storage_error())??;
     remaining(deadline)?;
+    store.health.prefetched(&packages);
     Ok(json!({"ready": true}))
 }
 
 pub(super) async fn read_for_prefetch(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
+    deadline: Instant,
 ) -> Result<VerifiedPackage, VerifyError> {
-    read_archived_package(reader, pin).await
+    let verified = read_archived_package(reader, pin).await?;
+    remaining(deadline).map_err(|_| VerifyError::Rpc(ReadError::Deadline))?;
+    let validation = spawn_blocking(move || {
+        verified.validate_module()?;
+        Ok(verified)
+    });
+    timeout_at(deadline, validation)
+        .await
+        .map_err(|_| VerifyError::Rpc(ReadError::Deadline))?
+        .map_err(|_| VerifyError::Rpc(ReadError::Call(CallError::Transport)))?
 }
 
 fn storage_error() -> ErrorBody {

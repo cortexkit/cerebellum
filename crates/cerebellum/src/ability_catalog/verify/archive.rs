@@ -12,9 +12,10 @@ const NAME: usize = 100;
 const PREFIX: usize = 155;
 
 #[derive(Debug)]
-pub(super) struct Error {
-    rule: &'static str,
-    offset: Option<usize>,
+pub(in crate::ability_catalog) struct Error {
+    pub(super) rule: &'static str,
+    pub(super) offset: Option<usize>,
+    pub(super) member: Option<String>,
 }
 
 impl fmt::Display for Error {
@@ -27,7 +28,13 @@ impl fmt::Display for Error {
     }
 }
 
-pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, &[u8]>, Error> {
+#[derive(Debug)]
+pub(super) struct Member<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) offset: usize,
+}
+
+pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, Member<'_>>, Error> {
     let mut members = BTreeMap::new();
     let mut folded = BTreeSet::new();
     let mut offset = 0;
@@ -35,6 +42,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, &[u8]>, Error> {
         let fail = |rule| Error {
             rule,
             offset: Some(offset),
+            member: None,
         };
         let header = bytes
             .get(offset..offset + BLOCK)
@@ -44,29 +52,43 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, &[u8]>, Error> {
             check_end(bytes, offset)?;
             break;
         }
-        let size = check_header(header).map_err(fail)?;
+        let size = check_header(header).map_err(|rule| Error {
+            member: header_path(header).ok(),
+            ..fail(rule)
+        })?;
         let path = header_path(header).map_err(fail)?;
+        let fail_member = |rule| Error {
+            member: Some(path.clone()),
+            ..fail(rule)
+        };
         if members.len() >= MAX_FILES {
-            return Err(fail("too_many_members"));
+            return Err(fail_member("too_many_members"));
         }
         if members.contains_key(&path) {
-            return Err(fail("path_duplicate"));
+            return Err(fail_member("path_duplicate"));
         }
         if !folded.insert(path.to_ascii_lowercase()) {
-            return Err(fail("path_collision"));
+            return Err(fail_member("path_collision"));
         }
         let data = usize::try_from(size)
             .ok()
             .and_then(|len| start.checked_add(len))
             .and_then(|end| bytes.get(start..end))
-            .ok_or_else(|| fail("truncated"))?;
-        members.insert(path, data);
+            .ok_or_else(|| fail_member("truncated"))?;
+        members.insert(
+            path,
+            Member {
+                bytes: data,
+                offset,
+            },
+        );
         offset = start + data.len().next_multiple_of(BLOCK);
     }
     if !members.contains_key(MANIFEST) {
         return Err(Error {
             rule: "ck_json_missing",
             offset: None,
+            member: Some(MANIFEST.into()),
         });
     }
     Ok(members)
@@ -82,12 +104,14 @@ fn check_end(bytes: &[u8], offset: usize) -> Result<(), Error> {
         return Err(Error {
             rule: "terminator_missing",
             offset: Some(offset),
+            member: None,
         });
     }
     if let Some(non_zero) = bytes[end..].iter().position(|&byte| byte != 0) {
         return Err(Error {
             rule: "trailing_data",
             offset: Some(end + non_zero),
+            member: None,
         });
     }
     Ok(())

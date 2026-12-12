@@ -388,12 +388,7 @@ pub(super) async fn offer_control(
         return Ok(true);
     }
     if control::is_health_request(frame) {
-        let mut report = control::health_report(
-            &planes.health,
-            &planes.routes,
-            Some(&planes.call_record_workers),
-            Some(&planes.private_content),
-        );
+        let mut report = control::health_report(&planes.health, &planes.routes, Some(planes));
         connection_control.annotate_health(&mut report);
         control::send_control_response(frame, writer, report).await?;
         return Ok(true);

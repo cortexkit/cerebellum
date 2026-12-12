@@ -1085,8 +1085,7 @@ async fn a_corrupt_store_is_never_written_over_and_stays_marked() {
         &tx,
         &planes.health,
         &planes.routes,
-        None,
-        Some(&planes.private_content),
+        Some(&planes),
     )
     .await
     .unwrap();
@@ -1312,8 +1311,7 @@ async fn broca_bind_is_management_only_and_queries_do_not_wait_for_browser_work(
             &tx,
             &planes.health,
             &planes.routes,
-            None,
-            Some(&planes.private_content),
+            Some(&planes),
         )
         .await
         .unwrap();

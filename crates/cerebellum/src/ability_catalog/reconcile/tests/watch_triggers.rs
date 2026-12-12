@@ -269,7 +269,7 @@ fn health(rig: &Rig) -> Map<String, Value> {
     let subc_protocol::session::ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
         ..
-    } = crate::control::health_report(&rig.planes.health, &rig.planes.routes, None, None)
+    } = crate::control::health_report(&rig.planes.health, &rig.planes.routes, Some(&rig.planes))
     else {
         panic!("health metrics are missing");
     };
@@ -660,7 +660,7 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
 
 #[test]
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
-    // Blocking file verification and writes are joined by their caller. They
+    // Blocking verification, compilation and writes are awaited by the caller. They
     // aren't independent task loops; pin those sites as well as the two loops.
     for (source, spawns, blocking, sleeps) in [
         (include_str!("../../marker_watch.rs"), 1, 0, 0),
@@ -668,7 +668,7 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
         (include_str!("../mod.rs"), 0, 0, 0),
         (include_str!("../commit.rs"), 1, 1, 1),
         (include_str!("../stage.rs"), 0, 2, 0),
-        (include_str!("../../prefetch.rs"), 0, 2, 0),
+        (include_str!("../../prefetch.rs"), 0, 3, 0),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);
