@@ -3,6 +3,7 @@ use super::{
     lookup::{grant, planes},
     *,
 };
+use crate::ability_grants::{GuardRefusal, InvocationGuard};
 
 const AGENT: &str = "agent";
 const REVOKED: &str = "ability_version_revoked";
@@ -167,6 +168,95 @@ async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_
 }
 
 #[tokio::test]
+async fn terminal_mark_refuses_offline_use_even_when_the_applied_write_fails() {
+    let home = Home::new();
+    let install = home.load();
+    let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+    let pins = std::slice::from_ref(&pin);
+    run(&install, &active(1, "old", pins, vec![bytes]), "install")
+        .await
+        .unwrap();
+    seed(&install, row(&install, AGENT).0);
+
+    let applied = home.file(APPLIED_FILE);
+    let saved = home.file("saved-applied.json");
+    fs::rename(&applied, &saved).unwrap();
+    fs::create_dir(&applied).unwrap();
+    let mut status = active(1, "old", pins, vec![]);
+    status.generation["active"]["pinned_status"] =
+        json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
+    let failed = FAILED_COUNT.load(Relaxed);
+    assert_eq!(
+        run(&install, &status, "status").await.unwrap_err().code,
+        UNAVAILABLE
+    );
+    assert!(FAILED_COUNT.load(Relaxed) > failed);
+    assert_offline_refusal(&home, &install).await;
+
+    fs::remove_dir(&applied).unwrap();
+    fs::rename(&saved, &applied).unwrap();
+    run(&install, &active(1, "old", pins, vec![]), "recovered")
+        .await
+        .unwrap();
+    assert_offline_refusal(&home, &home.load()).await;
+}
+
+#[tokio::test]
+async fn tombstone_invalidates_running_and_not_yet_bound_guards_without_changing_rows() {
+    let home = Home::new();
+    let install = home.load();
+    let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+    let pins = std::slice::from_ref(&pin);
+    run(&install, &active(1, "old", pins, vec![bytes]), "install")
+        .await
+        .unwrap();
+    let (first, version) = row(&install, AGENT);
+    seed(&install, first);
+    seed(&install, row(&install, "other").0);
+    let stored = fs::read(home.grant_document()).unwrap();
+    drop(install);
+
+    let install = home.load();
+    let bind = |snapshot: &crate::ability_grants::Snapshot| {
+        InvocationGuard::bind(
+            &install.grants,
+            snapshot.row.as_ref().unwrap(),
+            snapshot.stamp,
+            version.clone(),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let guard = bind(&install.grants.snapshot(AGENT, ROOT).unwrap());
+    let awaiting_bind = install.grants.snapshot("other", ROOT).unwrap();
+    let waiter = guard.wait_for_refusal();
+    tokio::pin!(waiter);
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(waiter.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let mut status = active(1, "old", pins, vec![]);
+    status.generation["active"]["pinned_status"] =
+        json!([{"state":"tombstoned","name":ROOT,"version":"1.0.0"}]);
+    run(&install, &status, "status").await.unwrap();
+    assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
+    assert_eq!(
+        bind(&awaiting_bind).check(),
+        Err(GuardRefusal::GrantChanged)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap(),
+        GuardRefusal::GrantChanged
+    );
+    assert_eq!(fs::read(home.grant_document()).unwrap(), stored);
+}
+
+#[tokio::test]
 async fn status_marks_at_the_applied_revision_even_with_a_newer_unresolved_ack() {
     let home = Home::new();
     let install = home.load();
@@ -176,7 +266,10 @@ async fn status_marks_at_the_applied_revision_even_with_a_newer_unresolved_ack()
         .await
         .unwrap();
     seed(&install, row(&install, AGENT).0);
-    let mut replacement = next(2, &[], vec![]);
+    let mut replacement = Route::new(
+        view(2, Value::Null, vec![generation("next", "ready", &[])], pins),
+        vec![],
+    );
     replacement.ack = Err(CallError::Transport);
     assert_eq!(
         run(&install, &replacement, "replacement")

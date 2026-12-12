@@ -557,7 +557,7 @@ async fn hashed_invalid_wasm_passes_check_prefetch_and_apply_but_not_guest_load(
 }
 
 #[tokio::test]
-async fn active_adoption_does_not_ack_and_empty_generation_commits_after_ack_retry() {
+async fn active_adoption_does_not_ack_and_lost_removal_ack_refuses_use_before_commit() {
     let home = Home::new();
     let rig = Rig::new(&home);
     let (bytes, pin) = publish_fixture(calendar_fixture(), PACKAGE, VERSION, "first", true);
@@ -583,7 +583,17 @@ async fn active_adoption_does_not_ack_and_empty_generation_commits_after_ack_ret
         .await
         .is_err());
     assert!(home.copy(&pin).is_dir());
-    assert_eq!(rig.use_package(ALICE, true).await, success(VERSION));
+    assert_eq!(
+        rig.use_package(ALICE, true).await,
+        json!({"outcome":"ability_changed"})
+    );
+    assert!(rig
+        .install
+        .grants
+        .snapshot(ALICE, PACKAGE)
+        .unwrap()
+        .row
+        .is_some());
     assert!(rig.install.events.drain_queued_access_changes().is_empty());
 
     consumer(&rig.install, empty.clone())

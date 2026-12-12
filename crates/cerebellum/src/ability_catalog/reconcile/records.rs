@@ -45,6 +45,12 @@ pub(crate) struct InstalledPackage {
     pub(crate) operations: Option<Vec<String>>,
     pub(crate) unsupported: Option<Unsupported>,
     pub(crate) revoked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) unlocked: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,6 +99,7 @@ impl InstalledPackage {
             ),
             unsupported,
             revoked: false,
+            unlocked: false,
         }
     }
 

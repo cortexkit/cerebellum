@@ -163,8 +163,8 @@ impl InvocationGuard {
     reason = "the packaged bridge owns seam task and reply slot delivery"
 )]
 impl InvocationGuard {
-    /// Consult after any non-successful, non-cancelled sandbox exit. The
-    /// sandbox's deadline can fire before the async handler processes a revoke.
+    /// Consult before returning a sandbox result. The sandbox can finish
+    /// before the async handler processes a revoke.
     pub(crate) fn grant_loss_code(&self) -> Option<&'static str> {
         match self.ending.get().copied() {
             code @ Some("ability_grant_required" | "ability_grants_unavailable") => code,

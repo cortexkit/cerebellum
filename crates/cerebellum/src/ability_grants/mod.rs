@@ -232,7 +232,12 @@ impl AbilityGrants {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
-        Ok(self.snapshot_locked(&state, &stored, &pair))
+        let snapshot = self.snapshot_locked(&state, &stored, &pair);
+        // Track the pair before its caller can bind an invocation to this stamp.
+        if snapshot.row.is_some() {
+            state.generations.entry(pair).or_default();
+        }
+        Ok(snapshot)
     }
 
     pub(crate) fn check_usable(&self) -> Result<(), StoreError> {

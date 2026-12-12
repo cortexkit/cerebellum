@@ -25,6 +25,23 @@ impl GrantRow {
 }
 
 impl AbilityGrants {
+    /// Invalidate issued stamps without reading or changing the saved grants.
+    pub(crate) fn invalidate_catalog(&self, matches: impl Fn(&str) -> bool) {
+        let Ok(mut state) = self.lock() else {
+            // A poisoned store has already signaled its invocations and refuses rechecks.
+            return;
+        };
+        let affected: Vec<_> = state
+            .generations
+            .keys()
+            .filter(|pair| matches(&pair.ability))
+            .cloned()
+            .collect();
+        for pair in affected {
+            state.bump(pair);
+        }
+    }
+
     /// Keep the rows stable until the caller has recorded the commit plan durably.
     pub(crate) fn plan_catalog<R>(
         &self,
