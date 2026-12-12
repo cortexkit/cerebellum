@@ -1,10 +1,12 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::Instant;
 
 use super::{
-    reader::{CatalogReader, ReadError},
+    open_route, read_rpc_error,
+    reader::CatalogReader,
+    remaining,
     review::Review,
     route::CatalogOpener,
     verify::{read_package, Pin},
@@ -26,11 +28,7 @@ pub(super) async fn check(
         return Err(invalid());
     }
 
-    remaining(deadline)?;
-    let mut route = timeout_at(deadline, opener.ok_or_else(unavailable)?.open())
-        .await
-        .map_err(|_| deadline_exceeded())?
-        .map_err(|_| unavailable())?;
+    let mut route = open_route(opener, deadline).await?;
     let mut reader = CatalogReader::new(route.as_mut(), deadline);
     let mut refusals = Vec::new();
     let mut review = Review::default();
@@ -38,7 +36,7 @@ pub(super) async fn check(
         let package = read_package(&mut reader, pin).await;
         remaining(deadline)?;
         match package {
-            Ok(package) => review.add(&package, pin.root, &pin.dependency_of),
+            Ok(package) => review.add(&package.package, pin.root, &pin.dependency_of),
             Err(error) => refusals.push(error.into_row(pin).map_err(read_rpc_error)?),
         }
     }
@@ -50,32 +48,4 @@ pub(super) async fn check(
     };
     remaining(deadline)?;
     Ok(reply)
-}
-
-fn remaining(deadline: Instant) -> Result<(), ErrorBody> {
-    if Instant::now() >= deadline {
-        return Err(deadline_exceeded());
-    }
-    Ok(())
-}
-
-fn read_rpc_error(error: ReadError) -> ErrorBody {
-    match error {
-        ReadError::Deadline => deadline_exceeded(),
-        _ => unavailable(),
-    }
-}
-
-fn unavailable() -> ErrorBody {
-    ErrorBody::new(
-        "unavailable",
-        "could not read the ability package from Entorhinal",
-    )
-}
-
-fn deadline_exceeded() -> ErrorBody {
-    ErrorBody::new(
-        "action_deadline_exceeded",
-        "catalog consumer check deadline exceeded",
-    )
 }

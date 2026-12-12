@@ -425,6 +425,12 @@ pub(super) fn health_report(
     } = &mut report
     {
         metrics.insert("toolDisplay".into(), route_bindings.display.metrics());
+        let (invalid_copy, sweep_failed) = crate::ability_catalog::copy_store::health_counts();
+        metrics.insert(
+            crate::ability_catalog::copy_store::CopyInvalid::CODE.into(),
+            json!(invalid_copy),
+        );
+        metrics.insert("ability_copy_sweep_failed".into(), json!(sweep_failed));
         metrics.insert(
             "privateContentStore".into(),
             json!(private_content.map_or("not_opened", |store| store.health())),

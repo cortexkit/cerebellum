@@ -1,8 +1,10 @@
 //! Admit only daemon-stamped Entorhinal callers on the catalog-consumer service.
 
 mod check;
+pub(crate) mod copy_store;
+mod prefetch;
 pub(crate) mod route;
-mod verify;
+pub(crate) mod verify;
 pub(crate) mod wording;
 
 pub(crate) mod reader;
@@ -15,8 +17,12 @@ mod tests;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Principal, Priority};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::mpsc,
+    time::{timeout_at, Instant},
+};
 
 use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
@@ -25,6 +31,22 @@ pub(crate) const SERVICE: &str = "catalog-consumer";
 const CHECK: &str = "catalog_consumer.check";
 const PREFETCH: &str = "catalog_consumer.prefetch";
 pub(crate) const OPERATIONS: [&str; 2] = [CHECK, PREFETCH];
+
+pub(crate) struct Consumer {
+    opener: Arc<dyn route::CatalogOpener>,
+    pub(crate) copies: Option<Arc<copy_store::CopyStore>>,
+}
+
+impl Consumer {
+    pub(crate) fn production(config: &crate::ModuleConfig) -> Self {
+        let copies = cerebellum_core::platform_dirs::data_home()
+            .map(|home| Arc::new(copy_store::CopyStore::startup(&home)));
+        Self {
+            opener: Arc::new(route::DaemonCatalog::from_config(config)),
+            copies,
+        }
+    }
+}
 
 pub(crate) fn caller_admitted(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "entorhinal")
@@ -96,7 +118,7 @@ pub(crate) async fn handle(
 
 async fn dispatch(
     body: &[u8],
-    opener: Option<&dyn route::CatalogOpener>,
+    consumer: Option<&Consumer>,
     deadline: Instant,
 ) -> Result<Value, ErrorBody> {
     #[derive(Deserialize)]
@@ -107,15 +129,57 @@ async fn dispatch(
     let envelope: Envelope = serde_json::from_slice(body)
         .map_err(|_| ErrorBody::new("invalid_request", "invalid catalog consumer envelope"))?;
     match envelope.method.as_str() {
-        CHECK => check::check(envelope.params, opener, deadline).await,
-        // Never announce readiness until the verified copy store can persist it.
-        PREFETCH => Err(ErrorBody::new(
-            "unavailable",
-            "catalog prefetch storage is unavailable",
-        )),
+        CHECK => {
+            check::check(
+                envelope.params,
+                consumer.map(|c| c.opener.as_ref()),
+                deadline,
+            )
+            .await
+        }
+        PREFETCH => prefetch::prefetch(envelope.params, consumer, deadline).await,
         _ => Err(ErrorBody::new(
             "method_not_found",
             "unknown catalog consumer operation",
         )),
     }
+}
+
+async fn open_route(
+    opener: Option<&dyn route::CatalogOpener>,
+    deadline: Instant,
+) -> Result<Box<dyn reader::CatalogReadRoute>, ErrorBody> {
+    remaining(deadline)?;
+    timeout_at(deadline, opener.ok_or_else(unavailable)?.open())
+        .await
+        .map_err(|_| deadline_exceeded())?
+        .map_err(|_| unavailable())
+}
+
+fn remaining(deadline: Instant) -> Result<(), ErrorBody> {
+    if Instant::now() >= deadline {
+        return Err(deadline_exceeded());
+    }
+    Ok(())
+}
+
+fn read_rpc_error(error: reader::ReadError) -> ErrorBody {
+    match error {
+        reader::ReadError::Deadline => deadline_exceeded(),
+        _ => unavailable(),
+    }
+}
+
+fn unavailable() -> ErrorBody {
+    ErrorBody::new(
+        "unavailable",
+        "could not read the ability package from Entorhinal",
+    )
+}
+
+fn deadline_exceeded() -> ErrorBody {
+    ErrorBody::new(
+        "action_deadline_exceeded",
+        "catalog consumer deadline exceeded",
+    )
 }

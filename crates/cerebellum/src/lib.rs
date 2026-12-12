@@ -2239,9 +2239,7 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
-    planes.catalog = Some(Arc::new(
-        ability_catalog::route::DaemonCatalog::from_config(config),
-    ));
+    planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(config)));
     // Captures deposit into the vault over a connection of their own, opened
     // with the same connection file as this one. Set before `prepare`, so a
     // test can put its own vault in its place.
@@ -3199,7 +3197,7 @@ impl Drop for RequestCancellationGuard {
 /// every signature in the chain.
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
-    catalog: Option<Arc<dyn ability_catalog::route::CatalogOpener>>,
+    catalog: Option<Arc<ability_catalog::Consumer>>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every

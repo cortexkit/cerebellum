@@ -29,7 +29,7 @@ pub(crate) fn refusal_text(code: &str) -> Option<RefusalText> {
             "Browser and Computer Use can't enforce this ability's access limits on this computer.",
             "Use this ability on a computer where Browser and Computer Use can enforce its access limits.",
         ),
-        "ability_copy_invalid" => (
+        super::copy_store::CopyInvalid::CODE => (
             "The local copy of this ability is missing or didn't pass verification.",
             "Remove the ability and reinstall it from the Catalog page.",
         ),

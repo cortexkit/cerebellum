@@ -14,6 +14,7 @@ use tokio::{sync::mpsc, time::Instant};
 use crate::{call_context::CALL_DEADLINE, HealthState, Planes};
 
 use super::{
+    copy_store::CopyStore,
     reader::{CallError, CatalogReadReply, CatalogReadRoute},
     route::{CatalogOpener, OpenedRoute},
     tests::{MODULE, SAMPLE},
@@ -26,7 +27,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     ability: Value,
     module: Vec<u8>,
     ck: Value,
@@ -34,7 +35,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let ability: Value = serde_json::from_slice(SAMPLE).unwrap();
         let ck = json!({
             "schema": "ck-package/v1", "kind": "ability", "name": ability["name"],
@@ -50,8 +51,9 @@ impl Fixture {
         }
     }
 
-    fn publish(mut self) -> Published {
-        let ability = serde_json::to_vec(&self.ability).unwrap();
+    pub(super) fn publish(mut self) -> Published {
+        let mut ability = serde_json::to_vec(&self.ability).unwrap();
+        ability.push(b' ');
         let mut files = vec![
             ("ability.json".into(), ability),
             ("module.wasm".into(), self.module),
@@ -68,7 +70,8 @@ impl Fixture {
                 })
                 .collect(),
         );
-        let ck_bytes = serde_json::to_vec(&self.ck).unwrap();
+        let mut ck_bytes = serde_json::to_vec(&self.ck).unwrap();
+        ck_bytes.push(b' ');
         let mut archive = Vec::new();
         append_ustar(&mut archive, "ck.json", &ck_bytes);
         for (path, bytes) in &files {
@@ -81,7 +84,11 @@ impl Fixture {
             "publisher_fingerprint": digest(b"fixture publisher"), "unknown_pin_member": true,
         });
         files.push(("ck.json".into(), ck_bytes));
-        Published { pin, files }
+        Published {
+            pin,
+            files,
+            archive,
+        }
     }
 }
 
@@ -104,24 +111,39 @@ fn append_ustar(archive: &mut Vec<u8>, path: &str, bytes: &[u8]) {
     archive.resize(archive.len().next_multiple_of(512), 0);
 }
 
-struct Published {
-    pin: Value,
-    files: Vec<(String, Vec<u8>)>,
+pub(super) struct Published {
+    pub(super) pin: Value,
+    pub(super) files: Vec<(String, Vec<u8>)>,
+    archive: Vec<u8>,
 }
+
+const ARCHIVE: &str = "<archive>";
 
 #[derive(Clone, Copy)]
 enum Change {
     Refuse(&'static str, &'static str),
     FlipByte(&'static str),
     Shorten(&'static str),
+    Chunk(&'static str, fn(&mut Value)),
 }
 
 #[derive(Clone)]
-struct Catalog {
+pub(super) struct Catalog {
     packages: Arc<[Published]>,
     requests: Arc<Mutex<Vec<String>>>,
     change: Option<Change>,
     delay: Duration,
+}
+
+impl Catalog {
+    pub(super) fn new(packages: Vec<Published>) -> Self {
+        Self {
+            packages: packages.into(),
+            requests: Default::default(),
+            change: None,
+            delay: Duration::ZERO,
+        }
+    }
 }
 
 impl CatalogOpener for Catalog {
@@ -135,6 +157,19 @@ impl CatalogReadRoute for Catalog {
     fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
         Box::pin(async move {
             let (path, package) = match method {
+                "catalog.read_blob"
+                    if self
+                        .packages
+                        .iter()
+                        .any(|p| p.pin["archive_sha256"] == params["sha256"]) =>
+                {
+                    (
+                        ARCHIVE,
+                        self.packages
+                            .iter()
+                            .find(|p| p.pin["archive_sha256"] == params["sha256"]),
+                    )
+                }
                 "catalog.read_blob" => (
                     "ck.json",
                     self.packages
@@ -153,14 +188,18 @@ impl CatalogReadRoute for Catalog {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let mut bytes = package
-                .expect("read addressed a real fixture digest")
-                .files
-                .iter()
-                .find(|(member, _)| member == path)
-                .expect("member listed in archive")
-                .1
-                .clone();
+            let package = package.expect("read addressed a real fixture digest");
+            let mut bytes = if path == ARCHIVE {
+                package.archive.clone()
+            } else {
+                package
+                    .files
+                    .iter()
+                    .find(|(member, _)| member == path)
+                    .expect("member listed in archive")
+                    .1
+                    .clone()
+            };
             match self.change {
                 Some(Change::Refuse(at, code)) if at == path => {
                     return Err(CallError::Refused(code.into()))
@@ -174,9 +213,13 @@ impl CatalogReadRoute for Catalog {
             assert_eq!(params["length"], 1_048_576);
             let offset = params["offset"].as_u64().unwrap() as usize;
             let end = (offset + 1_048_576).min(bytes.len());
-            Ok(
-                json!({"bytes": STANDARD.encode(&bytes[offset..end]), "offset": offset, "total": bytes.len()}),
-            )
+            let mut reply = json!({"bytes": STANDARD.encode(&bytes[offset..end]), "offset": offset, "total": bytes.len()});
+            if let Some(Change::Chunk(at, edit)) = self.change {
+                if at == path {
+                    edit(&mut reply);
+                }
+            }
+            Ok(reply)
         })
     }
 }
@@ -189,7 +232,10 @@ fn entorhinal() -> Principal {
 
 fn planes(opener: Arc<Catalog>) -> Planes {
     let mut planes = Planes::new(Arc::new(HealthState::default()));
-    planes.catalog = Some(opener);
+    planes.catalog = Some(Arc::new(super::Consumer {
+        opener,
+        copies: None,
+    }));
     planes
 }
 
@@ -244,11 +290,15 @@ fn consumer_request(method: &str, packages: &[Value]) -> Frame {
     request(
         CHANNEL,
         json!({"method": method, "params": {
-            "plan_id": "plan:fixture", "packages": packages,
+             "plan_id": "plan:fixture", "packages": packages,
+             "generation_id": "generation:fixture", "card_id": {"ignored": true},
             "unknown_request_member": {"principal": "reserved:entorhinal"},
         }}),
     )
 }
+
+#[path = "prefetch_tests.rs"]
+mod prefetch_tests;
 
 async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
     let frame = consumer_request(method, packages);
