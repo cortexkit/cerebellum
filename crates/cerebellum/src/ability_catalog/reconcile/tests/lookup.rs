@@ -2,6 +2,7 @@ use super::{
     grant_effects::{invoke, reply, row, seed, settings},
     *,
 };
+#[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
 
@@ -502,7 +503,9 @@ fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Plane
 }
 
 // A saved covering grant for an installed ability, mirroring the
-// grant_effects row helper for an arbitrary catalog name.
+// grant_effects row helper for an arbitrary catalog name. Only the
+// Linux-recorded sample uses it.
+#[cfg(target_os = "linux")]
 fn covering_grant(install: &std::sync::Arc<Reconciler>, agent: &str, name: &str) -> GrantRow {
     let applied = install.applied.get();
     let copy = install.copies.load(&applied.packages[name].copy).unwrap();
