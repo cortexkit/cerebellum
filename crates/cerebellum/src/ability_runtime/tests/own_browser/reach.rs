@@ -17,6 +17,7 @@ const REDIRECT: &str = "https://example.net/unpicked-landing";
 pub(super) struct SiteFixture {
     pub(super) navigation_landing: Option<&'static str>,
     pub(super) snapshot_text: Option<&'static str>,
+    snapshot_title: Option<&'static str>,
     snapshot_child: Option<&'static str>,
     snapshot_top_only: bool,
     click_landing: Option<&'static str>,
@@ -31,6 +32,26 @@ pub(super) struct SiteFixture {
 }
 
 impl SiteFixture {
+    pub(super) fn records(&self, url: &str) -> Vec<AxRecord> {
+        let record = |depth, role: &str, name: &str| AxRecord {
+            depth,
+            role: role.into(),
+            name: name.into(),
+            value: None,
+            reference: None,
+        };
+        let mut records = Vec::new();
+        if let Some(title) = self.snapshot_title {
+            records.push(record(0, "RootWebArea", title));
+        }
+        records.push(record(
+            records.len() as i64,
+            "StaticText",
+            self.snapshot_text.unwrap_or(url),
+        ));
+        records
+    }
+
     pub(super) fn wait_on_live_read(&self) {
         self.reading_live.notify_one();
         pass(&self.live_read_gate);
@@ -190,6 +211,109 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
     });
     planes.launch_service = Some(Arc::new(launcher.clone()));
     (planes, launcher)
+}
+
+#[tokio::test]
+async fn install_check_package_reads_title_in_its_own_browser() {
+    use std::{fs, path::Path};
+
+    const TITLE: &str = r#"Catalog fixture · "Page title" \n"#;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../abilities/install-check");
+    // Installed packages use the byte loader on these two catalog members.
+    let package = cerebellum_ability::package::load_bytes(
+        &fs::read(folder.join("ability.json")).unwrap(),
+        fs::read(folder.join("module.wasm")).unwrap(),
+    )
+    .unwrap();
+    let operation = "page.title";
+    let schemas = package.operation_schemas(operation).unwrap();
+    let version = AbilityVersion::from_package(&package);
+    assert!(!version.acts);
+    assert_eq!(version.reach.sites, [ORIGIN]);
+
+    let (planes, launcher) = launcher_planes(SiteFixture {
+        snapshot_title: Some(TITLE),
+        snapshot_top_only: true,
+        ..SiteFixture::default()
+    });
+    let mut facts = attended_facts();
+    facts.identity.session_kind = SessionKind::Subagent;
+    facts.identity.profile_disposition = ProfileDisposition::Disposable;
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let row = GrantRow {
+        agent_id: facts.identity.agent_project_id.clone(),
+        ability: version.ability.clone(),
+        reach: version.reach.clone(),
+        reach_digest: version.reach_digest.clone(),
+        acts_allowed: version.acts,
+        picks: Picks {
+            apps: vec![],
+            sites: vec![ORIGIN.into()],
+            stores: Default::default(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: None,
+    };
+    let store = Arc::new(AbilityGrants::in_memory());
+    let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
+    store
+        .compare_and_write(row.clone(), snapshot().stamp)
+        .unwrap()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let guard = InvocationGuard::bind(
+        &store,
+        &row,
+        snapshot().stamp,
+        version,
+        Some(deadline),
+        None,
+    )
+    .unwrap();
+    let cancel = planes.cancellations.register(REQUEST);
+    let input = json!({});
+    schemas.input().validate(&input, None).unwrap();
+    let mut progress = Progress::default();
+    let reply = crate::call_context::ROUTE_GUARD
+        .scope(
+            Arc::new(planes.health.enter_request()),
+            crate::grant_enforcement::scope(
+                cancel.handle.clone(),
+                Invocation {
+                    planes: &planes,
+                    facts: &facts,
+                    terminal: Arc::new(TerminalArbiter::new(request())),
+                    guard,
+                    cancel: Some(cancel.handle.clone()),
+                    deadline,
+                    request: REQUEST,
+                    acts: row.acts_allowed,
+                }
+                .run(
+                    package.module_bytes().unwrap().to_vec(),
+                    operation.into(),
+                    input,
+                    &mut progress,
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+    schemas.output().validate(&reply, None).unwrap();
+    assert_eq!(reply, json!({"title": TITLE}));
+    assert_eq!(progress.host_calls, 1);
+    assert!(!progress.acted);
+
+    let navigations = launcher.navigations.lock().unwrap();
+    let [(route, url)] = navigations.as_slice() else {
+        panic!("expected one navigation, got {navigations:?}");
+    };
+    assert!(route.starts_with(&format!("{OUTER}/ability/")));
+    assert_eq!(url, ORIGIN);
+    assert_eq!(
+        launcher.closed.lock().unwrap().as_slice(),
+        std::slice::from_ref(route)
+    );
 }
 
 #[tokio::test]

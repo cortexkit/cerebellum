@@ -110,13 +110,7 @@ impl OwnedBrowserProcess for Driver {
     ) -> Result<crate::browser::navigation::BrowserSnapshotObservation, NavigationDriveError> {
         Ok(crate::browser::navigation::BrowserSnapshotObservation {
             documents: self.launcher.site.documents(&self.url),
-            records: vec![crate::snapshot_store::AxRecord {
-                depth: 0,
-                role: "StaticText".into(),
-                name: self.launcher.site.snapshot_text.unwrap_or(&self.url).into(),
-                value: None,
-                reference: None,
-            }],
+            records: self.launcher.site.records(&self.url),
             dom_text: None,
             refs: vec![],
             ax_truncated: false,

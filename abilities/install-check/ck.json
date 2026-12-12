@@ -1,0 +1,69 @@
+{
+  "schema": "ck-package/v1",
+  "name": "@cortexkit/ability-install-check",
+  "version": "1.0.0",
+  "kind": "ability",
+  "summary": "Test ability for checking that installing abilities works.",
+  "license": "MIT",
+  "source": "https://github.com/cortexkit/cerebellum/tree/main/abilities/install-check",
+  "requires": {
+    "capabilities": [],
+    "packages": {}
+  },
+  "files": [
+    {
+      "path": "GUIDE.md",
+      "sha256": "7a852aaff3526160851ef4feb45ff11f67526a0d21a00e72dfc27878fa627b9d",
+      "bytes": 260
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "cf37b7b7aaeff58efd7fe0a1f43c0ad892db9adfb88bf6791f92510ded8bac5e",
+      "bytes": 1058
+    },
+    {
+      "path": "README.md",
+      "sha256": "2131024188a9fa222642d3e8b0514fb079a4db7b9270d8762fec839ee7624bec",
+      "bytes": 1159
+    },
+    {
+      "path": "ability.json",
+      "sha256": "4ef416934bde6b4c13b35f5363bbc9a6ffb21958aeb64830a7f8590512bf31a3",
+      "bytes": 821
+    },
+    {
+      "path": "guest/Cargo.lock",
+      "sha256": "12fb3378be6e47a4305594b98b3ae44bf7d2cdbac29e10c7cb3feb24309bc9ec",
+      "bytes": 165
+    },
+    {
+      "path": "guest/Cargo.toml",
+      "sha256": "f039d47fe6aeef017ba074989f581e536f51a8455540d51b5faf0f35f1c200cf",
+      "bytes": 227
+    },
+    {
+      "path": "guest/src/lib.rs",
+      "sha256": "822d3a1cd6f2815a780b15b4ffcfc0473c10c29dc2a7a8a5889086fe9385adb8",
+      "bytes": 6424
+    },
+    {
+      "path": "module.wasm",
+      "sha256": "92bdf24fc098c87b7d1419104bb94d0775e8d8dece23956233598e71c48ea23c",
+      "bytes": 2093
+    }
+  ],
+  "body": {
+    "ability": {
+      "module": "module.wasm",
+      "manifest": "ability.json",
+      "actions": { "reads": 1, "acts": 0 },
+      "platforms": ["linux", "macos", "windows"]
+    },
+    "capability": {
+      "tag": "ability:cortexkit.install_check/v1",
+      "title": "Install check",
+      "summary": "Test ability for checking that installing abilities works.",
+      "guide": "GUIDE.md"
+    }
+  }
+}
