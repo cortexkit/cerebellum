@@ -1,0 +1,105 @@
+use serde::{Deserialize, Serialize};
+
+use super::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, StoreError};
+
+pub(crate) use super::Pair as GrantPair;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum CatalogRowEffect {
+    Remove(GrantPair),
+    Narrow(Box<GrantRow>),
+}
+
+impl GrantRow {
+    pub(crate) fn narrowed_for(&self, version: &AbilityVersion) -> Option<Self> {
+        if !self.covers(&version.reach, version.acts) {
+            return None;
+        }
+        let mut row = self.clone();
+        row.reach.clone_from(&version.reach);
+        row.reach_digest.clone_from(&version.reach_digest);
+        row.acts_allowed &= version.acts;
+        row.picks = self.preselected_picks(&version.reach, |_, _| true);
+        Some(row)
+    }
+}
+
+impl AbilityGrants {
+    /// Keep the rows stable until the caller has recorded the commit plan durably.
+    pub(crate) fn plan_catalog<R>(
+        &self,
+        plan: impl FnOnce(Vec<&GrantRow>) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        let rows = if self.machine_uuid.is_some() {
+            &stored
+        } else {
+            &state.rows
+        };
+        plan(
+            rows.values()
+                .filter(|row| row.machine_uuid == self.machine_uuid)
+                .collect(),
+        )
+    }
+
+    /// Replay pair edits rather than replacing the document: built-in grants may
+    /// change between attempts. Pairs already in the resulting state are safe to replay.
+    pub(crate) fn apply_catalog(
+        &self,
+        commit_id: &str,
+        effects: &[CatalogRowEffect],
+    ) -> Result<(), StoreError> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        if state.catalog_commit.as_deref() == Some(commit_id) {
+            return Ok(());
+        }
+        let mut stored = self.load_locked(&mut state)?;
+        let rows = if self.machine_uuid.is_some() {
+            &mut stored
+        } else {
+            &mut state.rows
+        };
+        let mut affected = Vec::new();
+        let mut changed = false;
+        for effect in effects {
+            let pair = match effect {
+                CatalogRowEffect::Remove(pair) => pair.clone(),
+                CatalogRowEffect::Narrow(row) => Pair::from(row.as_ref()),
+            };
+            affected.push(pair.clone());
+            if rows
+                .get(&pair)
+                .is_none_or(|row| row.machine_uuid != self.machine_uuid)
+            {
+                continue;
+            }
+            match effect {
+                CatalogRowEffect::Remove(_) => {
+                    rows.remove(&pair);
+                    changed = true;
+                }
+                CatalogRowEffect::Narrow(row) if rows.get(&pair) != Some(row.as_ref()) => {
+                    rows.insert(pair, *row.clone());
+                    changed = true;
+                }
+                CatalogRowEffect::Narrow(_) => (),
+            }
+        }
+        if self.machine_uuid.is_some() && changed {
+            if let Err(error) = self.storage.save(&stored) {
+                state.signal_invocations(|pair| affected.contains(pair));
+                return Err(error);
+            }
+        }
+        for pair in affected {
+            state.bump(pair);
+        }
+        state.catalog_commit = Some(commit_id.into());
+        Ok(())
+    }
+}

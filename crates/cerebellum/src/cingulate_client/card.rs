@@ -163,6 +163,21 @@ pub fn ability_turn_on(
 
 pub(crate) const ABILITY_TURN_ON_EXPIRES_MS: u64 = 30 * 60 * 1000;
 
+pub(crate) fn catalog_ability_turn_on(
+    agent_id: &str,
+    alfonso_name: Option<&str>,
+    package: &Package,
+    offer: &OfferedPicks,
+    identity: &crate::ability_catalog::reconcile::CatalogIdentity,
+) -> (String, CardRequest) {
+    let (subject, mut card) = ability_turn_on(agent_id, alfonso_name, package, offer);
+    // The desk checks the full dedup key as the registry subject, so it can
+    // distinguish an update or reinstall even when the reach is unchanged.
+    let key = format!("{subject}#{}#{}", identity.version, identity.incarnation);
+    card.params["dedup_key"] = json!(&key);
+    (key, card)
+}
+
 pub(crate) fn ability_acts(package: &Package) -> bool {
     package.manifest()["operations"]
         .as_array()

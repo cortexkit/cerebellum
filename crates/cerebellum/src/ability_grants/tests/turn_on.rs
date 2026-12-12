@@ -1,4 +1,5 @@
 use std::future::{pending, ready};
+mod catalog;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -224,6 +225,7 @@ async fn joined_turn_on_preserves_registry_and_original_offer() {
         resolve: &|_| Some(resolved.clone()),
         choices: &sources(&["a", "b"]),
         publish: &|change| seen.lock().unwrap().push(change),
+        catalog: None,
     };
     service.then(
         wire::CONSENT_AWAIT,
@@ -288,6 +290,7 @@ async fn filing_is_serialized_and_revoke_while_rpc_is_held_voids_the_offer() {
         resolve: &|_| Some(version.clone()),
         choices: &sources(&["a"]),
         publish: &|_| panic!("stale offer published"),
+        catalog: None,
     };
     service.then(
         wire::CONSENT_AWAIT,
@@ -334,6 +337,7 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
         resolve: &|_| Some(version.clone()),
         choices: &Sources::default(),
         publish: &|_| panic!("second grant published"),
+        catalog: None,
     };
     service.then(
         wire::CONSENT_AWAIT,
@@ -415,6 +419,7 @@ async fn invalid_allow_reasons_and_decline_leave_no_row() {
             resolve: &|_| Some(current.clone()),
             choices: &fresh,
             publish: &|_| panic!("rejected answer published"),
+            catalog: None,
         };
         service.then(wire::CONSENT_AWAIT, Reply::Result(record));
         let denial = settle
@@ -478,6 +483,7 @@ async fn raising_session_drain_awaits_fresh_choices_in_feed_order_before_lookup(
         resolve: &|_| Some(version.clone()),
         choices: &choices,
         publish: &|change| publish.lock().unwrap().push(change),
+        catalog: None,
     };
 
     {
@@ -594,6 +600,7 @@ async fn late_mark_applied_failure_redelivers_the_result_without_restoring_a_rev
         grants: &store,
         resolve: &|_| Some(version.clone()),
         choices: &sources(&["a"]),
+        catalog: None,
         publish: &|change| {
             assert!(
                 snapshot(&store).row.is_some(),
@@ -667,6 +674,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
             resolve: &resolve,
             choices: &choices,
             publish: &publish,
+            catalog: None,
         };
         service.then(wire::CONSENT_AWAIT, Reply::Result(answer.clone()));
         let result = settle
@@ -693,6 +701,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
         resolve: &resolve,
         choices: &choices,
         publish: &publish,
+        catalog: None,
     };
     feed(&service, vec![answer.clone()]);
     service
@@ -762,6 +771,7 @@ async fn restart_refuses_rejoin_and_removal_drops_pending_only_offer() {
             resolve: &|_| Some(version.clone()),
             choices: &Sources::default(),
             publish: &|_| panic!("no live offer"),
+            catalog: None,
         };
         feed(&service, vec![allow(&offered, first(&offered))]);
         service.then(wire::CONSENT_ACK, Reply::Result(json!({})));
@@ -791,6 +801,7 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
         resolve: &|_| Some(version.clone()),
         choices: &sources(&["a"]),
         publish: &|_| {},
+        catalog: None,
     };
     service
         .then(wire::CONSENT_REQUEST, raised(ASK))

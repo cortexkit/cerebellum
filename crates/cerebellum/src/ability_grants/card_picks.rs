@@ -274,7 +274,7 @@ impl Sections {
     }
 }
 
-pub(super) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
+pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
     reach: &Reach,
     platform: Platform,
     mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,

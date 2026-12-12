@@ -25,7 +25,13 @@ impl Reconciler {
         generation: &Generation,
         revision: u64,
         deadline: Instant,
-    ) -> Result<(AppliedSnapshot, Vec<Arc<()>>), Failure> {
+    ) -> Result<
+        (
+            AppliedSnapshot,
+            Vec<Arc<crate::ability_catalog::copy_store::Hold>>,
+        ),
+        Failure,
+    > {
         let mut packages = BTreeMap::new();
         let mut holds = Vec::new();
         let id = Some(generation.id.as_str());

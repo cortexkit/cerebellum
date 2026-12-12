@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
+use crate::ability_catalog::{reconcile, wording::refusal_text};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
     turn_on::AbilityVersion,
@@ -223,7 +224,7 @@ pub(crate) fn resolve_package(
         return Ok(None);
     };
     let platform = planes.management.abilities.platform;
-    if scope == "@cortexkit" {
+    if reconcile::builtin(name) {
         return Ok(builtins(platform).find(|p| p.manifest()["name"] == name));
     }
     #[cfg(test)]
@@ -234,6 +235,7 @@ pub(crate) fn resolve_package(
     if let Some(folder) = &planes.management.ability_package_folder {
         return packaged::resolve(folder, scope, _package, platform);
     }
+    let _ = scope;
     Ok(None)
 }
 
@@ -306,7 +308,7 @@ pub(super) async fn handle(
         None => Some(refusal("operator_authority_required")),
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
-            Ok(params) => dispatch(
+            Ok(params) => match dispatch(
                 planes,
                 facts,
                 gate.clone(),
@@ -316,7 +318,19 @@ pub(super) async fn handle(
                 (frame, writer),
             )
             .await
-            .unwrap_or_else(|error| Some(refusal(error.code()))),
+            {
+                Ok(reply) => reply,
+                Err(StoreError::CatalogCommitting) if !gate.gate.stopped() => {
+                    let h = &frame.header;
+                    return crate::tool_provider::send_error(
+                        reconcile::retryable_error(),
+                        (h.ver, h.channel, h.epoch, h.corr),
+                        writer,
+                    )
+                    .await;
+                }
+                Err(error) => Some(refusal(error.code())),
+            },
         },
     };
     if let Some(reply) = reply.filter(|_| !gate.gate.stopped()) {
@@ -349,7 +363,9 @@ async fn dispatch(
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
     let platform = planes.management.abilities.platform;
+    let catalog = reconcile::catalog(planes, params.ability)?;
     if method == LIST {
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let rows: BTreeMap<_, _> = store
             .rows_for_agent(params.agent_id)?
             .into_iter()
@@ -381,6 +397,18 @@ async fn dispatch(
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        if let Some(catalog) = catalog {
+            if catalog.installed(params.ability) {
+                if let Some(change) = store.revoke(params.agent_id, params.ability)? {
+                    if change.row_removed {
+                        publish(change);
+                        catalog.revoked(params.agent_id, params.ability)?;
+                    }
+                }
+                return Ok(Some(json!({"result": {"state": "none"}})));
+            }
+        }
         let state = store.revoke_named(
             params.agent_id,
             params.ability,
@@ -391,17 +419,37 @@ async fn dispatch(
         return Ok(Some(json!({"result": {"state": state.as_str()}})));
     }
 
-    let (package, grant) = match store.resolve_named(
-        params.agent_id,
-        params.ability,
-        resolve,
-        invalidate_external,
-        publish,
-    )? {
-        NamedResolution::Resolved { ability, grant } => (ability, grant),
-        NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
-        NamedResolution::Invalid(error) => return Ok(Some(package_refusal(error))),
+    let (package, grant, selected) = {
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        let selected = match catalog
+            .map(|catalog| catalog.select(params.ability))
+            .transpose()
+        {
+            Ok(selected) => selected.flatten(),
+            Err(error) => return Ok(Some(catalog_refusal(error.code()))),
+        };
+        if let Some(selected) = selected {
+            let grant = store.snapshot(params.agent_id, params.ability)?;
+            (None, grant, Some(selected))
+        } else {
+            match store.resolve_named(
+                params.agent_id,
+                params.ability,
+                resolve,
+                invalidate_external,
+                publish,
+            )? {
+                NamedResolution::Resolved { ability, grant } => (Some(ability), *grant, None),
+                NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
+                NamedResolution::Invalid(error) => return Ok(Some(package_refusal(error))),
+            }
+        }
     };
+    let package = selected
+        .as_ref()
+        .map(|selected| &selected.copy.package)
+        .or(package.as_ref())
+        .expect("settings resolved an ability");
     if let Some(request) = params.grant {
         let call = grant::Call {
             frame,
@@ -411,10 +459,17 @@ async fn dispatch(
             gate,
         };
         return call
-            .run(store, params.agent_id, package, grant.stamp, request)
+            .run(
+                store,
+                params.agent_id,
+                package,
+                grant.stamp,
+                request,
+                selected.as_ref().map(|copy| &copy.identity),
+            )
             .await;
     }
-    let version = AbilityVersion::from_package(&package);
+    let version = AbilityVersion::from_package(package);
     let row = covering(grant.row.as_ref(), &version);
     if method == GET {
         return Ok(Some(json!({"result": {"state": state(row).as_str()}})));
@@ -442,6 +497,13 @@ async fn dispatch(
         result["picks"] = surviving_ids(&offer, row, &version);
     }
     Ok(Some(json!({"result": result})))
+}
+
+fn catalog_refusal(code: &str) -> Value {
+    refusal_text(code).map_or_else(
+        || refusal(code),
+        |text| json!({"outcome": code, "message": text.message, "remedy": text.remedy}),
+    )
 }
 
 #[cfg(test)]

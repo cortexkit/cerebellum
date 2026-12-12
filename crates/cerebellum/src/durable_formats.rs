@@ -43,6 +43,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         // Additive records under `abilities/`, ignored by builds predating catalog installs.
         crate::ability_catalog::reconcile::APPLIED_FORMAT,
         crate::ability_catalog::reconcile::PENDING_FORMAT,
+        crate::ability_catalog::reconcile::WITHDRAWN_FORMAT,
         // A separate tree keeps rollback to builds predating this optional
         // store a plain swap: their staging gate ignores this tree's floor.
         crate::private_content::PRIVATE_CONTENT_FORMAT,
@@ -100,11 +101,12 @@ mod tests {
     }
 
     #[test]
-    fn both_ability_install_record_readers_are_listed() {
+    fn ability_install_and_withdrawn_record_readers_are_listed() {
         use cerebellum_core::format_floor::DurableFormat;
 
         let formats = readable_formats();
         assert!(formats.contains(&DurableFormat::new("ability-install-applied", 1)));
         assert!(formats.contains(&DurableFormat::new("ability-install-pending", 1)));
+        assert!(formats.contains(&DurableFormat::new("ability-install-withdrawn", 1)));
     }
 }

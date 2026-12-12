@@ -1,18 +1,24 @@
 //! Durable staging and activation for the computer's catalog ability set.
 
+mod commit;
 mod generation;
 mod records;
+mod selection;
 mod snapshot;
 mod stage;
 
-pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT};
+pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT, WITHDRAWN_FORMAT};
+pub(crate) use selection::{builtin, catalog, retryable_error, CatalogIdentity, SelectionError};
 
 use std::{
     io,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+        Arc, Mutex, MutexGuard,
     },
 };
 
@@ -27,7 +33,12 @@ use super::{
     open_route,
     reader::{CallError, CatalogReadRoute},
     remaining,
+    report_intent::Intents,
     route::CatalogOpener,
+};
+use crate::{
+    ability_grants::{AbilityGrants, StoreError},
+    event_publish::Publisher,
 };
 use generation::{ack_matches, Generation, GenerationRead};
 use records::{copy_references, AppliedSnapshot, Pending, Records};
@@ -39,6 +50,7 @@ const UNAVAILABLE: &str = "unavailable";
 const DEADLINE: &str = "action_deadline_exceeded";
 static MALFORMED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
+static COMMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
 static LAST_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +80,10 @@ impl Failure {
 }
 
 pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
+    metrics.insert(
+        "ability_install_commit_refused".into(),
+        json!(COMMIT_REFUSED.load(Relaxed)),
+    );
     metrics.insert(MALFORMED.into(), json!(MALFORMED_COUNT.load(Relaxed)));
     metrics.insert(
         "ability_install_reconcile_failed".into(),
@@ -112,17 +128,39 @@ pub(crate) struct Reconciler {
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
     applied: PublishedSnapshot,
+    committing: AtomicBool,
+    grants: Arc<AbilityGrants>,
+    events: Arc<Publisher>,
+    reports: Intents,
+    #[cfg(test)]
+    host_reviewed: AtomicBool,
+    #[cfg(test)]
+    replay_stop: Mutex<Option<commit::ReplayStop>>,
 }
 
 impl Reconciler {
-    pub(super) fn load(home: &Path, copies: Arc<CopyStore>) -> io::Result<Self> {
+    pub(super) fn load(
+        home: &Path,
+        copies: Arc<CopyStore>,
+        grants: Arc<AbilityGrants>,
+        events: Arc<Publisher>,
+    ) -> io::Result<Arc<Self>> {
         let records = Records::at_data_home(home);
-        let (applied, pending) = records.load().inspect_err(|_| {
+        let (applied, mut pending) = records.load().inspect_err(|_| {
             Failure::new(None, UNAVAILABLE).record();
         })?;
-        // Neither record can change yet. A failed read must never become an empty reference set.
-        let _ = copies.sweep_unreferenced(&copy_references(&applied, pending.as_ref()));
-        Ok(Self {
+        let recovery = if pending.as_ref().is_some_and(|p| p.committing.is_some()) {
+            pending.take()
+        } else {
+            None
+        };
+        let committing = recovery.is_some();
+        if !committing {
+            // A failed record read must never become an empty reference set.
+            let _ = copies.sweep_unreferenced(&copy_references(&applied, pending.as_ref()));
+            copies.sweep_temps();
+        }
+        let this = Arc::new(Self {
             copies,
             records,
             reconcile_lock: AsyncMutex::new(State {
@@ -131,11 +169,54 @@ impl Reconciler {
             }),
             commit_lock: Mutex::new(()),
             applied: PublishedSnapshot::new(applied),
-        })
+            committing: AtomicBool::new(committing),
+            grants,
+            events,
+            reports: Intents::default(),
+            #[cfg(test)]
+            host_reviewed: AtomicBool::new(false),
+            #[cfg(test)]
+            replay_stop: Mutex::new(None),
+        });
+        if let Some(mut pending) = recovery {
+            if let Err(error) = this.commit_attempt(&mut pending, true) {
+                error.record();
+                drop(this.finish_detached(pending, true));
+            }
+        }
+        Ok(this)
+    }
+
+    fn sweep_startup(&self, applied: &AppliedSnapshot, pending: Option<&Pending>) {
+        let _ = self
+            .copies
+            .sweep_unreferenced(&copy_references(applied, pending));
+        self.copies.sweep_temps();
+    }
+
+    fn lock_commit(&self) -> MutexGuard<'_, ()> {
+        self.commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn check_serving(&self) -> Result<(), StoreError> {
+        if self.committing.load(Acquire) {
+            COMMIT_REFUSED.fetch_add(1, Relaxed);
+            return Err(StoreError::CatalogCommitting);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn serving(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+        self.check_serving()?;
+        let guard = self.lock_commit();
+        self.check_serving()?;
+        Ok(guard)
     }
 
     pub(super) async fn reconcile(
-        &self,
+        self: &Arc<Self>,
         opener: &dyn CatalogOpener,
         marker: Option<&str>,
         deadline: Instant,
@@ -143,6 +224,9 @@ impl Reconciler {
         let mut state = timeout_at(deadline, self.reconcile_lock.lock())
             .await
             .map_err(|_| Failure::new(None, DEADLINE).record())?;
+        if self.committing.load(Acquire) {
+            return Err(Failure::new(None, UNAVAILABLE));
+        }
         let mut route = open_route(Some(opener), deadline)
             .await
             .map_err(|error| Failure::new(None, error.code).record())?;
@@ -180,7 +264,7 @@ impl Reconciler {
     }
 
     async fn apply_read(
-        &self,
+        self: &Arc<Self>,
         state: &mut State,
         route: &mut dyn CatalogReadRoute,
         read: GenerationRead,
@@ -201,11 +285,11 @@ impl Reconciler {
         if let Some(pending) = &state.pending {
             match (&read.active, read.ready()) {
                 (Some(active), _) if active.matches(&pending.target) => {
-                    applied = self.commit(state, &read, &applied)?;
+                    applied = self.commit_staged(state, &read, &applied, deadline).await?;
                 }
                 (_, Some(ready)) if ready.matches(&pending.target) => {
                     self.ack(state, route, &read, ready, deadline).await?;
-                    self.commit(state, &read, &applied)?;
+                    self.commit_staged(state, &read, &applied, deadline).await?;
                     return Ok(());
                 }
                 _ => self.discard(state)?,
@@ -223,7 +307,7 @@ impl Reconciler {
             }
             if next != *applied {
                 self.stage(state, Pending::new(&applied, next))?;
-                self.commit(state, &read, &applied)?;
+                self.commit_staged(state, &read, &applied, deadline).await?;
             }
             return Ok(());
         };
@@ -255,27 +339,23 @@ impl Reconciler {
         if ready.is_some() {
             self.ack(state, route, &read, target, deadline).await?;
         }
-        self.commit(state, &read, &applied)?;
+        self.commit_staged(state, &read, &applied, deadline).await?;
         Ok(())
     }
 
     fn stage(&self, state: &mut State, pending: Pending) -> Result<(), Failure> {
-        let _commit = self
-            .commit_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _commit = self.lock_commit();
         self.records
             .write_pending(&pending)
             .map_err(|_| Failure::new(pending.target.generation_id.as_deref(), UNAVAILABLE))?;
+        self.copies
+            .keep_referenced(&copy_references(&pending.target, None));
         state.pending = Some(pending);
         Ok(())
     }
 
     fn discard(&self, state: &mut State) -> Result<(), Failure> {
-        let _commit = self
-            .commit_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _commit = self.lock_commit();
         self.discard_locked(state)
     }
 
@@ -337,22 +417,15 @@ impl Reconciler {
         }
     }
 
-    fn commit(
-        &self,
+    async fn commit_staged(
+        self: &Arc<Self>,
         state: &mut State,
         read: &GenerationRead,
         previous: &AppliedSnapshot,
+        deadline: Instant,
     ) -> Result<Arc<AppliedSnapshot>, Failure> {
-        let _commit = self
-            .commit_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = state
-            .pending
-            .as_ref()
-            .expect("only staged targets commit")
-            .target
-            .clone();
+        let mut pending = state.pending.take().expect("only staged targets commit");
+        let next = &mut pending.target;
         next.revision = read.revision;
         for (name, entry) in &mut next.packages {
             entry.revoked |= previous.packages.get(name).is_some_and(|old| {
@@ -361,21 +434,12 @@ impl Reconciler {
                     && old.copy.pin.version == entry.copy.pin.version
             });
         }
-        read.mark_revoked(&mut next);
-        let published = if next == *previous {
-            self.applied.get()
-        } else {
-            self.publish_locked(next)?
-        };
-        self.discard_locked(state)?;
-        Ok(published)
+        read.mark_revoked(next);
+        self.commit(pending, deadline).await
     }
 
     fn publish(&self, snapshot: AppliedSnapshot) -> Result<Arc<AppliedSnapshot>, Failure> {
-        let _commit = self
-            .commit_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _commit = self.lock_commit();
         self.publish_locked(snapshot)
     }
 
@@ -397,4 +461,4 @@ fn call_code(error: CallError) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

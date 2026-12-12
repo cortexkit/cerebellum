@@ -13,6 +13,44 @@ use crate::cingulate_client::{
 use crate::login_capture::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use crate::test_support::HANG_GUARD;
 
+#[tokio::test]
+async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker() {
+    use crate::ability_catalog::reconcile::tests::{
+        apply_card_version, grant_store, mark_withdrawn, reports_queued, Home, ROOT,
+    };
+
+    let home = Home::new();
+    let catalog = home.load();
+    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    let mut f = Fixture::new();
+    f.planes.catalog = Some(home.consumer(&catalog));
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_grants = Some(grant_store(&catalog).clone());
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let offer = choices(&f, ROOT).await;
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Package sample for this Alfonso").await;
+    apply_card_version(&catalog, 2, "1.0.0", "second", false).await;
+    allow(&f, check);
+    assert_eq!(reply(&mut outgoing, 7).await["outcome"], "ability_changed");
+    assert_no_effect(&f, ROOT);
+    assert_eq!(reports_queued(&catalog), 0);
+
+    mark_withdrawn(&catalog, AGENT);
+    let offer = choices(&f, ROOT).await;
+    start(&f, &writer, 8, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Package sample for this Alfonso").await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 8).await,
+        json!({"result":{"state":"granted"}})
+    );
+    assert!(f.store().snapshot(AGENT, ROOT).unwrap().row.is_some());
+    assert!(!catalog.withdrawn(AGENT, ROOT).unwrap());
+    assert_eq!(reports_queued(&catalog), 1);
+}
+
 const EXAMPLE: &str = "@example/ability-notes";
 
 fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {
@@ -581,6 +619,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             resolve: &|_| Some(version.clone()),
             choices: &source,
             publish: &|change| f.planes.calls.events.ability_access_changed(change),
+            catalog: None,
         };
         let offer = choices(&f, ABILITY).await;
         let settings_pick = json!({"calendar":[offer["sections"][0]["options"][1]["id"]]});

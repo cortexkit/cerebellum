@@ -2,6 +2,7 @@
 
 pub mod card_picks;
 pub mod card_text;
+mod catalog;
 mod coverage;
 pub(crate) mod invocation;
 mod removal;
@@ -12,6 +13,7 @@ pub mod turn_on;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
@@ -35,23 +37,27 @@ pub enum StoreError {
     UnsupportedFormat(u64),
     Write(io::Error),
     RemovalOwed,
+    CatalogCommitting,
     Poisoned,
 }
 
 impl StoreError {
     pub const fn code(&self) -> &'static str {
-        "ability_grants_unavailable"
+        match self {
+            Self::CatalogCommitting => "unavailable",
+            _ => "ability_grants_unavailable",
+        }
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct Pair {
-    agent_id: String,
-    ability: String,
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Pair {
+    pub(crate) agent_id: String,
+    pub(crate) ability: String,
 }
 
 impl Pair {
-    fn new(agent_id: &str, ability: &str) -> Self {
+    pub(crate) fn new(agent_id: &str, ability: &str) -> Self {
         Self {
             agent_id: agent_id.into(),
             ability: ability.into(),
@@ -79,7 +85,8 @@ pub struct Snapshot {
     pub stamp: Stamp,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AccessState {
     Granted,
     None,
@@ -96,7 +103,7 @@ impl AccessState {
 
 /// A completed mutation, returned after releasing the store lock. A `None`
 /// state with `row_removed: false` is not an event: no row was removed.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CommittedChange {
     pub agent_id: String,
     pub ability: String,
@@ -129,6 +136,7 @@ struct ProcessState {
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     offers: turn_on::Offers,
     invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
+    catalog_commit: Option<String>,
 }
 
 impl ProcessState {
@@ -287,15 +295,23 @@ impl AbilityGrants {
         live: impl FnOnce() -> bool,
     ) -> Result<GrantCommit, StoreError> {
         let mut state = self.lock()?;
+        self.commit_settings_grant_locked(&mut state, row, expected, live)
+    }
+
+    fn commit_settings_grant_locked(
+        &self,
+        state: &mut ProcessState,
+        row: GrantRow,
+        expected: Stamp,
+        live: impl FnOnce() -> bool,
+    ) -> Result<GrantCommit, StoreError> {
         if !live() {
             return Ok(GrantCommit::Stopped);
         }
-        Ok(
-            match self.compare_and_write_locked(&mut state, row, expected)? {
-                Some(change) => GrantCommit::Saved(change),
-                None => GrantCommit::Stale,
-            },
-        )
+        Ok(match self.compare_and_write_locked(state, row, expected)? {
+            Some(change) => GrantCommit::Saved(change),
+            None => GrantCommit::Stale,
+        })
     }
 
     fn compare_and_write_locked(

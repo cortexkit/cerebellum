@@ -1,0 +1,235 @@
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use tokio::{task::JoinHandle, time::Instant};
+
+use crate::ability_grants::{
+    turn_on::AbilityVersion, AccessState, CatalogRowEffect, CommittedChange, GrantPair, StoreError,
+};
+
+use super::{
+    super::report_intent::{Intent, Kind},
+    records::{copy_references, AppliedSnapshot, Pending},
+    Failure, Reconciler, DEADLINE, UNAVAILABLE,
+};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct CommitEffects {
+    id: String,
+    rows: Vec<CatalogRowEffect>,
+    set_withdrawn: Vec<GrantPair>,
+    delete_withdrawn: Vec<GrantPair>,
+    notices: Vec<CommittedChange>,
+    reports: Vec<Intent>,
+    retire: Vec<String>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplayStop {
+    Rows,
+    Applied,
+    Notices,
+}
+
+impl Reconciler {
+    /// Once the ack is known, cancellation only stops waiting for the local commit.
+    pub(super) async fn commit(
+        self: &Arc<Self>,
+        pending: Pending,
+        deadline: Instant,
+    ) -> Result<Arc<AppliedSnapshot>, Failure> {
+        self.committing.store(true, super::Release);
+        let id = pending.target.generation_id.clone();
+        let work = self.finish_detached(pending, false);
+        tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| Failure::new(id.as_deref(), DEADLINE))?
+            .map_err(|_| Failure::new(id.as_deref(), UNAVAILABLE))
+    }
+
+    pub(super) fn finish_detached(
+        self: &Arc<Self>,
+        mut pending: Pending,
+        startup: bool,
+    ) -> JoinHandle<Arc<AppliedSnapshot>> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let worker = Arc::clone(&this);
+                let (next, result) = tokio::task::spawn_blocking(move || {
+                    let result = worker.commit_attempt(&mut pending, startup);
+                    (pending, result)
+                })
+                .await
+                .expect("ability installation commit task panicked");
+                pending = next;
+                match result {
+                    Ok(applied) => return applied,
+                    Err(error) => {
+                        error.record();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    }
+
+    pub(super) fn commit_attempt(
+        &self,
+        pending: &mut Pending,
+        startup: bool,
+    ) -> Result<Arc<AppliedSnapshot>, Failure> {
+        let _commit = self.lock_commit();
+        let failure = || Failure::new(pending.target.generation_id.as_deref(), UNAVAILABLE);
+        if pending.committing.is_none() {
+            let mut planned = pending.clone();
+            self.begin_commit(&mut planned).map_err(|_| failure())?;
+            *pending = planned;
+        }
+        let applied = self
+            .replay(pending)
+            .map_err(|_| Failure::new(pending.target.generation_id.as_deref(), UNAVAILABLE))?;
+        if startup {
+            self.sweep_startup(&applied, None);
+        }
+        self.committing.store(false, super::Release);
+        Ok(applied)
+    }
+
+    fn begin_commit(&self, pending: &mut Pending) -> Result<(), StoreError> {
+        let previous = self.applied.get();
+        self.grants.plan_catalog(|rows| {
+            let removed = &pending.effects.remove;
+            let updates = &pending.effects.update;
+            let mut versions = BTreeMap::new();
+            for name in updates {
+                let entry = pending.target.packages.get(name).ok_or_else(|| {
+                    StoreError::Read(std::io::Error::other("staged update has no target package"))
+                })?;
+                let copy = self.copies.load(&entry.copy).map_err(|_| {
+                    StoreError::Read(std::io::Error::other(
+                        "could not verify updated ability copy",
+                    ))
+                })?;
+                versions.insert(name.as_str(), AbilityVersion::from_package(&copy.package));
+            }
+            let mut nonce = [0; 16];
+            getrandom::getrandom(&mut nonce).map_err(|_| {
+                StoreError::Write(std::io::Error::other(
+                    "could not name ability installation commit",
+                ))
+            })?;
+            let kept = copy_references(&pending.target, None);
+            let mut effects = CommitEffects {
+                id: format!("{:032x}", u128::from_be_bytes(nonce)),
+                rows: Vec::new(),
+                set_withdrawn: Vec::new(),
+                delete_withdrawn: self
+                    .records
+                    .withdrawn()
+                    .map_err(StoreError::Read)?
+                    .into_iter()
+                    .filter(|pair| removed.contains(&pair.ability))
+                    .collect(),
+                notices: Vec::new(),
+                reports: Vec::new(),
+                retire: copy_references(&previous, None)
+                    .difference(&kept)
+                    .cloned()
+                    .collect(),
+            };
+            effects.retire.sort_unstable();
+            for row in rows {
+                let pair = GrantPair::from(row);
+                if let Some(version) = versions.get(row.ability.as_str()) {
+                    if let Some(narrowed) = row.narrowed_for(version) {
+                        effects
+                            .rows
+                            .push(CatalogRowEffect::Narrow(Box::new(narrowed)));
+                        continue;
+                    }
+                    effects.set_withdrawn.push(pair.clone());
+                    effects.reports.push(
+                        Intent::new(
+                            Kind::Clear,
+                            &pair.ability,
+                            &pending.target.packages[&pair.ability].incarnation,
+                            &pair.agent_id,
+                        )
+                        .map_err(StoreError::Write)?,
+                    );
+                } else if !removed.contains(&pair.ability) {
+                    continue;
+                }
+                effects.notices.push(CommittedChange {
+                    agent_id: pair.agent_id.clone(),
+                    ability: pair.ability.clone(),
+                    state: AccessState::None,
+                    row_removed: true,
+                });
+                effects.rows.push(CatalogRowEffect::Remove(pair));
+            }
+            pending.committing = Some(effects);
+            self.records
+                .write_pending(pending)
+                .map_err(StoreError::Write)
+        })
+    }
+
+    fn replay(&self, pending: &Pending) -> Result<Arc<AppliedSnapshot>, StoreError> {
+        let effects = pending
+            .committing
+            .as_ref()
+            .expect("only a durable commit replays");
+        self.grants.apply_catalog(&effects.id, &effects.rows)?;
+        #[cfg(test)]
+        self.stop_replay_at(ReplayStop::Rows)?;
+        self.commit_markers(effects)?;
+        let applied = self.publish_locked(pending.target.clone()).map_err(|_| {
+            StoreError::Write(std::io::Error::other(
+                "could not publish ability installation",
+            ))
+        })?;
+        #[cfg(test)]
+        self.stop_replay_at(ReplayStop::Applied)?;
+        if !self.events.ability_access_batch(&effects.notices) {
+            return Err(StoreError::Write(std::io::Error::other(
+                "could not enqueue ability access notices",
+            )));
+        }
+        #[cfg(test)]
+        self.stop_replay_at(ReplayStop::Notices)?;
+        for report in &effects.reports {
+            self.reports.enqueue(report);
+        }
+        self.records.remove_pending().map_err(StoreError::Write)?;
+        self.copies.retire(&effects.retire);
+        Ok(applied)
+    }
+
+    #[cfg(test)]
+    fn stop_replay_at(&self, point: ReplayStop) -> Result<(), StoreError> {
+        if self.replay_stop.lock().unwrap().as_ref() == Some(&point) {
+            Err(StoreError::Write(std::io::Error::other(
+                "interrupted installation commit",
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn commit_markers(&self, effects: &CommitEffects) -> Result<(), StoreError> {
+        if effects.set_withdrawn.is_empty() && effects.delete_withdrawn.is_empty() {
+            return Ok(());
+        }
+        let mut markers = self.records.withdrawn().map_err(StoreError::Read)?;
+        for marker in &effects.delete_withdrawn {
+            markers.remove(marker);
+        }
+        markers.extend(effects.set_withdrawn.iter().cloned());
+        self.records
+            .write_withdrawn(&markers)
+            .map_err(StoreError::Write)
+    }
+}

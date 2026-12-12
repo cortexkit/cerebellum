@@ -10,14 +10,21 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::ability_grants::turn_on::AbilityVersion;
 
-use super::super::{copy_store::Directory, verify::CopySpec};
+use super::{
+    super::{copy_store::Directory, verify::CopySpec},
+    commit::CommitEffects,
+};
+use crate::ability_grants::GrantPair;
 
 // Older builds ignore these additive files. They don't raise a shared format floor or
 // change the grant journal, so rolling back to a build without installed abilities is safe.
 pub(crate) const APPLIED_FORMAT: DurableFormat = DurableFormat::new("ability-install-applied", 1);
 pub(crate) const PENDING_FORMAT: DurableFormat = DurableFormat::new("ability-install-pending", 1);
+pub(crate) const WITHDRAWN_FORMAT: DurableFormat =
+    DurableFormat::new("ability-install-withdrawn", 1);
 pub(super) const APPLIED_FILE: &str = "install-applied.json";
 pub(super) const PENDING_FILE: &str = "install-pending.json";
+pub(super) const WITHDRAWN_FILE: &str = "install-withdrawn.json";
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -76,7 +83,7 @@ impl InstalledPackage {
 }
 
 /// A package-level plan, not a snapshot of grant rows. Grant rows can change while ack is in flight.
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Effects {
     pub(super) remove: Vec<String>,
     pub(super) update: Vec<String>,
@@ -102,16 +109,23 @@ impl Effects {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Pending {
     pub(super) target: AppliedSnapshot,
     pub(super) effects: Effects,
+    /// Presence is the committing flag. A staged record never carries row effects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) committing: Option<CommitEffects>,
 }
 
 impl Pending {
     pub(super) fn new(previous: &AppliedSnapshot, target: AppliedSnapshot) -> Self {
         let effects = Effects::between(previous, &target);
-        Self { target, effects }
+        Self {
+            target,
+            effects,
+            committing: None,
+        }
     }
 }
 
@@ -139,6 +153,21 @@ impl Records {
 
     pub(super) fn write_pending(&self, pending: &Pending) -> io::Result<()> {
         self.write(PENDING_FILE, PENDING_FORMAT, pending)
+    }
+
+    pub(super) fn withdrawn(&self) -> io::Result<std::collections::BTreeSet<GrantPair>> {
+        let directory = match Directory::open(&self.0, false) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+            other => other?,
+        };
+        Ok(read(&directory, WITHDRAWN_FILE, WITHDRAWN_FORMAT)?.unwrap_or_default())
+    }
+
+    pub(super) fn write_withdrawn(
+        &self,
+        markers: &std::collections::BTreeSet<GrantPair>,
+    ) -> io::Result<()> {
+        self.write(WITHDRAWN_FILE, WITHDRAWN_FORMAT, markers)
     }
 
     fn write(&self, name: &str, format: DurableFormat, record: &impl Serialize) -> io::Result<()> {

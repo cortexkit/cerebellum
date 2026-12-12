@@ -158,6 +158,9 @@ fn installed_refusals_match_wording_snapshot() {
         .map(|code| match ability_runtime::refusal(code) {
             ability_runtime::Failure::Reply(reply) => reply,
             ability_runtime::Failure::Stopped => panic!("expected reply for {code}"),
+            ability_runtime::Failure::CommitInProgress => {
+                panic!("expected refusal wording for {code}")
+            }
         })
         .collect();
     let expected: Vec<Value> = serde_json::from_str(include_str!("goldens/refusals.json")).unwrap();

@@ -14,6 +14,7 @@ use cerebellum_ability::package::Package;
 use tokio::time::Instant;
 
 use super::{card_picks::OfferedPicks, AbilityGrants, Pair, Reach, Stamp, StoreError};
+use crate::ability_catalog::reconcile::CatalogIdentity;
 use crate::cingulate_client::{
     card::{self, ABILITY_TURN_ON_EXPIRES_MS},
     desk::{DeskSession, Ending, NoCard},
@@ -57,6 +58,7 @@ pub enum FilingError {
 pub struct FiledTurnOn {
     id: String,
     version: Arc<AbilityVersion>,
+    identity: Option<CatalogIdentity>,
     pub offered: Arc<OfferedPicks>,
 }
 
@@ -72,6 +74,7 @@ struct Filing {
     session: SessionKey,
     pair: Pair,
     version: Arc<AbilityVersion>,
+    identity: Option<CatalogIdentity>,
     offered: Arc<OfferedPicks>,
     stamp: Stamp,
 }
@@ -87,6 +90,7 @@ impl Offer {
         FiledTurnOn {
             id,
             version: self.filing.version.clone(),
+            identity: self.filing.identity.clone(),
             offered: self.filing.offered.clone(),
         }
     }
@@ -133,6 +137,18 @@ impl AbilityGrants {
         offered: OfferedPicks,
         alfonso_name: Option<&str>,
     ) -> Result<FiledTurnOn, FilingError> {
+        self.file_turn_on_with_identity(session, package, offered, alfonso_name, None)
+            .await
+    }
+
+    pub(crate) async fn file_turn_on_with_identity(
+        &self,
+        session: &mut DeskSession<'_>,
+        package: &Package,
+        offered: OfferedPicks,
+        alfonso_name: Option<&str>,
+        identity: Option<&CatalogIdentity>,
+    ) -> Result<FiledTurnOn, FilingError> {
         let agent_id = session
             .agent_id()
             .ok_or(FilingError::Desk(Ending::NoCard(NoCard::NoAgentSession)))?
@@ -157,7 +173,12 @@ impl AbilityGrants {
         // id is bound to the offer that supplies its picks.
         let settlement_lock = session.settlement_lock();
         let _settlement_lock = settlement_lock.lock().await;
-        let (subject, card) = card::ability_turn_on(&agent_id, alfonso_name, package, &offered);
+        let (subject, card) = match identity {
+            Some(identity) => {
+                card::catalog_ability_turn_on(&agent_id, alfonso_name, package, &offered, identity)
+            }
+            None => card::ability_turn_on(&agent_id, alfonso_name, package, &offered),
+        };
         let known_ids = session.known_ids_for(&subject);
         let staged = {
             let mut state = self.lock().map_err(FilingError::Store)?;
@@ -168,6 +189,7 @@ impl AbilityGrants {
                 stamp: state.stamp(&pair),
                 pair,
                 version,
+                identity: identity.cloned(),
                 offered: Arc::new(offered),
             }
         };
@@ -184,6 +206,7 @@ impl AbilityGrants {
                 || bound.pair != staged.pair
                 || bound.version.reach_digest != staged.version.reach_digest
                 || bound.version.acts != staged.version.acts
+                || bound.identity != staged.identity
             {
                 return Err(busy);
             }

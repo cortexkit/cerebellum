@@ -166,6 +166,9 @@ fn recorded_aborts_keep_their_body_including_consent() {
         let expected = match &ending.failure {
             Failure::Reply(value) => Some(value.clone()),
             Failure::Stopped => None,
+            Failure::CommitInProgress => {
+                panic!("a running guest cannot start an installation commit")
+            }
         };
         let error = InvokeError::Aborted {
             code: ending.code.into(),

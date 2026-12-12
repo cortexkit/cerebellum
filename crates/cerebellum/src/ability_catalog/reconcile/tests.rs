@@ -2,6 +2,8 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use cortexkit_test_support::ScratchDir;
 
+mod grant_effects;
+
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
     *,
@@ -12,7 +14,7 @@ use crate::ability_catalog::{
     route::OpenedRoute,
 };
 
-const ROOT: &str = "@acme/ability-sample";
+pub(crate) const ROOT: &str = "@acme/ability-sample";
 const DEP: &str = "@acme/ability-dependency";
 const INSTALL: &str = "catalog.install_generation";
 const ACK: &str = "catalog.ack_activation";
@@ -69,13 +71,13 @@ impl CatalogReadRoute for Route {
     }
 }
 
-struct Home {
+pub(crate) struct Home {
     _scratch: ScratchDir,
     path: PathBuf,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let scratch = ScratchDir::new("ability-reconcile");
         let path = scratch.path().canonicalize().unwrap();
         Self {
@@ -84,8 +86,20 @@ impl Home {
         }
     }
 
-    fn load(&self) -> Reconciler {
-        Reconciler::load(&self.path, Arc::new(CopyStore::startup(&self.path))).unwrap()
+    pub(crate) fn load(&self) -> Arc<Reconciler> {
+        self.try_load().unwrap()
+    }
+
+    fn try_load(&self) -> io::Result<Arc<Reconciler>> {
+        Reconciler::load(
+            &self.path,
+            Arc::new(CopyStore::at_data_home(&self.path)),
+            Arc::new(AbilityGrants::at_data_home(
+                &self.path,
+                Some("test-computer".into()),
+            )),
+            Arc::new(Publisher::in_memory(Arc::default())),
+        )
     }
 
     fn records(&self) -> Records {
@@ -94,6 +108,17 @@ impl Home {
 
     fn file(&self, name: &str) -> PathBuf {
         self.path.join("cortexkit/cerebellum/abilities").join(name)
+    }
+
+    pub(crate) fn consumer(
+        &self,
+        install: &Arc<Reconciler>,
+    ) -> Arc<crate::ability_catalog::Consumer> {
+        Arc::new(crate::ability_catalog::Consumer {
+            opener: Arc::new(Route::new(json!(null), vec![])),
+            copies: Some(Arc::clone(&install.copies)),
+            installations: Some(Arc::clone(install)),
+        })
     }
 
     fn copy(&self, entry: &Value) -> PathBuf {
@@ -113,7 +138,16 @@ fn ack(id: &str, state: &str) -> Value {
 }
 
 fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Published, Value) {
-    let mut fixture = Fixture::new();
+    publish_fixture(Fixture::new(), name, version, incarnation, root)
+}
+
+fn publish_fixture(
+    mut fixture: Fixture,
+    name: &str,
+    version: &str,
+    incarnation: &str,
+    root: bool,
+) -> (Published, Value) {
     for metadata in [&mut fixture.ability, &mut fixture.ck] {
         metadata["name"] = json!(name);
         metadata["version"] = json!(version);
@@ -123,6 +157,47 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     pin["root"] = json!(root);
     pin["incarnation"] = json!(incarnation);
     (published, pin)
+}
+
+// Every platform can check the same calendar pick; no native app is opened.
+fn calendar_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.ability["platforms"] = json!(["linux", "macos", "windows"]);
+    fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
+    fixture.ability["reach"] = json!({"apps":[],"sites":[],"stores":["cap/calendar.read@1"]});
+    fixture
+}
+
+pub(crate) async fn apply_card_version(
+    install: &Arc<Reconciler>,
+    revision: u64,
+    version: &str,
+    incarnation: &str,
+    revoked: bool,
+) {
+    install.host_reviewed.store(true, Relaxed);
+    let (bytes, entry) = publish_fixture(calendar_fixture(), ROOT, version, incarnation, true);
+    let id = format!("generation-{revision}");
+    let mut route = active(revision, &id, &[entry], vec![bytes]);
+    if revoked {
+        route.generation["active"]["pinned_status"] =
+            json!([{"state":"revoked","name":ROOT,"version":version}]);
+    }
+    run(install, &route, &id).await.unwrap();
+}
+
+pub(crate) fn grant_store(install: &Reconciler) -> &Arc<AbilityGrants> {
+    &install.grants
+}
+
+pub(crate) fn reports_queued(install: &Reconciler) -> usize {
+    install.reports.queued().len()
+}
+
+pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
+    let mut markers = install.records.withdrawn().unwrap();
+    markers.insert(crate::ability_grants::GrantPair::new(agent, ROOT));
+    install.records.write_withdrawn(&markers).unwrap();
 }
 
 fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
@@ -160,7 +235,7 @@ fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Rou
     )
 }
 
-async fn run(install: &Reconciler, route: &Route, marker: &str) -> Result<(), Failure> {
+async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
     install
         .reconcile(
             route,
@@ -509,13 +584,12 @@ async fn unreadable_pending_record_prevents_startup_from_assuming_no_copy_refere
     run(&install, &lost, "2").await.unwrap_err();
     drop(install);
     fs::write(home.file(PENDING_FILE), b"not a record").unwrap();
-    let copies = Arc::new(CopyStore::startup(&home.path));
-    assert!(Reconciler::load(&home.path, copies).is_err());
+    assert!(home.try_load().is_err());
     assert!(home.copy(&pin).exists());
 }
 
 #[tokio::test]
-async fn restart_after_successful_ack_and_failed_applied_write_commits_without_ack() {
+async fn failed_applied_write_retries_without_another_ack() {
     let home = Home::new();
     let install = home.load();
     let (root, pin) = packages(ROOT, "1.0.0", "a", true);
@@ -523,15 +597,23 @@ async fn restart_after_successful_ack_and_failed_applied_write_commits_without_a
     let applied_path = home.file(APPLIED_FILE);
     let obstacle = applied_path.clone();
     ready.before_ack = Some(Arc::new(move || fs::create_dir(&obstacle).unwrap()));
-    assert_eq!(
-        run(&install, &ready, "2").await.unwrap_err().code,
-        UNAVAILABLE
-    );
+    let task = tokio::spawn({
+        let install = install.clone();
+        let ready = ready.clone();
+        async move { run(&install, &ready, "2").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !install.committing.load(Acquire) || !applied_path.is_dir() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(ready.methods().last(), Some(&ACK));
     assert!(install.applied.get().packages.is_empty());
     assert!(home.file(PENDING_FILE).exists());
-    drop(install);
     fs::remove_dir(&applied_path).unwrap();
+    task.await.unwrap().unwrap();
     let restarted = home.load();
     let now_active = active(2, "next", &[pin], vec![]);
     run(&restarted, &now_active, "2").await.unwrap();

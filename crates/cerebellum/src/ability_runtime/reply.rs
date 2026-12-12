@@ -10,12 +10,16 @@ const ACTED_REMEDY: &str = "Earlier steps may already have run; check before cal
 #[derive(Debug)]
 pub(crate) enum Failure {
     Reply(Value),
+    CommitInProgress,
     Stopped,
 }
 
 impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
-        refusal(error.code())
+        match error {
+            StoreError::CatalogCommitting => Self::CommitInProgress,
+            _ => refusal(error.code()),
+        }
     }
 }
 

@@ -9,9 +9,10 @@ use cerebellum_ability::{page::ScopeChoice, scope::MAX_BOUND_IDS, Token};
 use serde_json::{json, Value};
 
 use super::{AbilityVersion, FiledTurnOn, Offer};
+use crate::ability_catalog::reconcile::{builtin, Reconciler, SelectionError};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
-    AbilityGrants, CommittedChange, GrantRow, NamedResolution, Picks, StoreError,
+    AbilityGrants, CommittedChange, GrantCommit, GrantRow, NamedResolution, Picks, StoreError,
 };
 use crate::cingulate_client::{
     desk::{
@@ -33,6 +34,7 @@ pub enum Settlement {
     NotOffered,
     TooManyPicks,
     AbilityChanged,
+    Ineligible(&'static str),
     StoreUnavailable,
 }
 
@@ -44,6 +46,7 @@ impl Settlement {
             Self::NotOffered => "not_offered",
             Self::TooManyPicks => "too_many_picks",
             Self::AbilityChanged => "ability_changed",
+            Self::Ineligible(code) => code,
             Self::StoreUnavailable => "store_unavailable",
         })
     }
@@ -148,6 +151,7 @@ pub struct TurnOnSettlement<'a> {
     pub resolve: &'a (dyn Fn(&str) -> Option<AbilityVersion> + Sync),
     pub choices: &'a dyn FreshChoices,
     pub publish: &'a (dyn Fn(CommittedChange) + Sync),
+    pub(crate) catalog: Option<&'a Reconciler>,
 }
 
 #[derive(Debug)]
@@ -262,6 +266,41 @@ impl TurnOnSettlement<'_> {
             )));
         };
         let name = &filing.version.ability;
+        if let Some(identity) = &filing.identity {
+            if result != Settlement::Saved {
+                return CallAnswer::Denied(Some(result));
+            }
+            let Some(catalog) = self.catalog else {
+                return CallAnswer::Denied(Some(Settlement::AbilityChanged));
+            };
+            let snapshot = (|| {
+                let _commit = catalog.serving()?;
+                if catalog.verify_offer(identity).is_err() {
+                    return Ok(None);
+                }
+                let grant = self.grants.snapshot(agent, name)?;
+                Ok(grant
+                    .row
+                    .filter(|row| row.covers(&filing.version.reach, filing.version.acts))
+                    .map(|row| CallAnswer::Covered {
+                        row: Box::new(row),
+                        stamp: grant.stamp,
+                    }))
+            })();
+            return match snapshot {
+                Ok(Some(answer)) => answer,
+                Ok(None) => CallAnswer::Denied(Some(Settlement::AbilityChanged)),
+                Err(error) => CallAnswer::Store(error),
+            };
+        }
+        let catalog = self.catalog.filter(|_| !builtin(name));
+        let _commit = match catalog.map(Reconciler::serving).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return CallAnswer::Store(error),
+        };
+        if catalog.is_some_and(|catalog| catalog.installed(name)) {
+            return CallAnswer::Denied(Some(Settlement::AbilityChanged));
+        }
         match self.grants.resolve_named(
             agent,
             name,
@@ -301,6 +340,11 @@ impl TurnOnSettlement<'_> {
         else {
             return Ok(Prepare::Finished(Settlement::AbilityChanged));
         };
+        if !builtin(&offer.filing.pair.ability) {
+            if let Some(catalog) = self.catalog {
+                catalog.check_serving()?;
+            }
+        }
         if let Some(result) = offer.settled {
             return Ok(Prepare::Finished(result));
         }
@@ -330,6 +374,11 @@ impl TurnOnSettlement<'_> {
             .get_mut(id)
             .filter(|offer| &offer.filing.session == session && offer.settled.is_none())
         {
+            if !builtin(&offer.filing.pair.ability) {
+                if let Some(catalog) = self.catalog {
+                    catalog.check_serving()?;
+                }
+            }
             offer.finish(Settlement::Declined);
         }
         Ok(())
@@ -394,6 +443,15 @@ impl TurnOnSettlement<'_> {
         mapping: &Arc<OfferedPicks>,
         picks: Result<Picks, Settlement>,
     ) -> Result<(Settlement, Option<CommittedChange>), SettleError> {
+        // First identify which store owns the offer; never take the commit lock
+        // while holding the grant-store lock. Recheck the offer under both locks.
+        let is_catalog = self.grants.lock()?.offers.0.get(id).is_some_and(|offer| {
+            !builtin(&offer.filing.pair.ability)
+                && &offer.filing.session == session.session_key()
+                && Arc::ptr_eq(&offer.filing.offered, mapping)
+        });
+        let catalog = self.catalog.filter(|_| is_catalog);
+        let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut state = self.grants.lock()?;
         state.offers.prune();
         if !session.is_held() {
@@ -409,19 +467,37 @@ impl TurnOnSettlement<'_> {
             return Ok((result, None));
         }
         let filing = &offer.filing;
+        let identity = filing.identity.clone();
         let (result, change) = if self.stale(&state, offer) {
             (Settlement::AbilityChanged, None)
         } else if let Err(reason) = picks {
             (reason, None)
         } else {
             let version = &filing.version;
-            let current = (self.resolve)(&filing.pair.ability).is_some_and(|current| {
-                current.ability == version.ability
-                    && current.reach_digest == version.reach_digest
-                    && current.acts == version.acts
-            });
-            if !current {
-                (Settlement::AbilityChanged, None)
+            let eligibility = if let Some(identity) = &identity {
+                catalog
+                    .ok_or(SelectionError::Changed)
+                    .and_then(|catalog| catalog.verify_offer(identity))
+            } else if catalog.is_some_and(|catalog| catalog.installed(&filing.pair.ability)) {
+                Err(SelectionError::Changed)
+            } else {
+                (self.resolve)(&filing.pair.ability)
+                    .filter(|current| {
+                        current.ability == version.ability
+                            && current.reach_digest == version.reach_digest
+                            && current.acts == version.acts
+                    })
+                    .map(|_| ())
+                    .ok_or(SelectionError::Changed)
+            };
+            if let Err(error) = eligibility {
+                (
+                    match error {
+                        SelectionError::Changed => Settlement::AbilityChanged,
+                        SelectionError::Ineligible(code) => Settlement::Ineligible(code),
+                    },
+                    None,
+                )
             } else {
                 let stamp = filing.stamp;
                 let row = GrantRow {
@@ -434,17 +510,14 @@ impl TurnOnSettlement<'_> {
                     granted_at_ms: crate::wall_clock_ms(),
                     machine_uuid: None,
                 };
-                let change = self
+                match self
                     .grants
-                    .compare_and_write_locked(&mut state, row, stamp)?;
-                (
-                    if change.is_some() {
-                        Settlement::Saved
-                    } else {
-                        Settlement::AbilityChanged
-                    },
-                    change,
-                )
+                    .commit_settings_grant_locked(&mut state, row, stamp, || session.is_held())?
+                {
+                    GrantCommit::Saved(change) => (Settlement::Saved, Some(change)),
+                    GrantCommit::Stale => (Settlement::AbilityChanged, None),
+                    GrantCommit::Stopped => return Err(SettleError::Stopped),
+                }
             }
         };
         state
@@ -453,7 +526,15 @@ impl TurnOnSettlement<'_> {
             .get_mut(id)
             .expect("looked up under lock")
             .finish(result);
-        Ok((result, change))
+        drop(state);
+        if let (Some(catalog), Some(identity), Some(change)) = (catalog, &identity, &change) {
+            let marker = catalog.granted(&change.agent_id, identity);
+            (self.publish)(change.clone());
+            marker?;
+            Ok((result, None))
+        } else {
+            Ok((result, change))
+        }
     }
 }
 

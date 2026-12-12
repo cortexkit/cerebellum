@@ -266,8 +266,8 @@ impl Gauges {
 }
 
 pub(crate) struct Publisher {
-    sender: mpsc::Sender<Event>,
-    receiver: Mutex<Option<mpsc::Receiver<Event>>>,
+    sender: mpsc::Sender<Queued>,
+    receiver: Mutex<Option<mpsc::Receiver<Queued>>>,
     transport_installed: AtomicBool,
     gauges: Arc<Gauges>,
     records: DisplayStore,
@@ -290,6 +290,11 @@ struct Event {
     message_id: String,
     bytes: Vec<u8>,
     queued_at: Instant,
+}
+
+enum Queued {
+    Single(Event),
+    AbilityBatch(Vec<Event>),
 }
 
 fn identity(bytes: &[u8]) -> String {
@@ -392,11 +397,36 @@ impl Publisher {
         if change.state == AccessState::None && !change.row_removed {
             return;
         }
-        let mut notice_id = [0; 16];
-        if getrandom::getrandom(&mut notice_id).is_err() {
-            self.gauges.failed(Failure::Unavailable);
-            return;
+        match Self::access_change_event(&change) {
+            Ok(event) => {
+                self.try_enqueue(Queued::Single(event));
+            }
+            Err(error) => self.gauges.failed(error),
         }
+    }
+
+    /// Accept all notices or none, even if a commit changes more rows than the
+    /// queue has slots. The durable commit can retry without waiting for the bus.
+    pub(crate) fn ability_access_batch(&self, changes: &[CommittedChange]) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        match changes
+            .iter()
+            .map(Self::access_change_event)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(events) => self.try_enqueue(Queued::AbilityBatch(events)),
+            Err(error) => {
+                self.gauges.failed(error);
+                false
+            }
+        }
+    }
+
+    fn access_change_event(change: &CommittedChange) -> Result<Event, Failure> {
+        let mut notice_id = [0; 16];
+        getrandom::getrandom(&mut notice_id).map_err(|_| Failure::Unavailable)?;
         let message_id = format!(
             "{ABILITY_ACCESS_CHANGED_EVENT}:{:032x}",
             u128::from_be_bytes(notice_id)
@@ -407,14 +437,19 @@ impl Publisher {
             "state": change.state.as_str(),
         }))
         .expect("notice serializes");
-        self.enqueue(
-            Kind::AbilityAccessChanged {
-                agent_id: change.agent_id,
-                ability: change.ability,
+        Ok(Event {
+            kind: Kind::AbilityAccessChanged {
+                agent_id: change.agent_id.clone(),
+                ability: change.ability.clone(),
             },
             message_id,
             bytes,
-        );
+            queued_at: Instant::now(),
+        })
+    }
+
+    fn try_enqueue(&self, queued: Queued) -> bool {
+        try_enqueue(&self.sender, &self.gauges, queued)
     }
 
     pub(crate) fn tool_display(&self, write: &DisplayWrite) {
@@ -496,6 +531,10 @@ impl Publisher {
         let mut receiver = self.receiver.lock().unwrap();
         let receiver = receiver.as_mut().expect("test publisher is not connected");
         std::iter::from_fn(|| receiver.try_recv().ok())
+            .flat_map(|queued| match queued {
+                Queued::Single(event) => vec![event],
+                Queued::AbilityBatch(events) => events,
+            })
             .filter(|event| matches!(event.kind, Kind::AbilityAccessChanged { .. }))
             .map(|event| serde_json::from_slice(&event.bytes).unwrap())
             .collect()
@@ -542,7 +581,7 @@ impl Publisher {
 }
 
 fn enqueue(
-    sender: &mpsc::Sender<Event>,
+    sender: &mpsc::Sender<Queued>,
     gauges: &Gauges,
     kind: Kind,
     message_id: String,
@@ -554,11 +593,19 @@ fn enqueue(
         bytes,
         queued_at: Instant::now(),
     };
-    if let Err(error) = sender.try_send(event) {
-        gauges.failed(match error {
-            mpsc::error::TrySendError::Full(_) => Failure::Overflow,
-            mpsc::error::TrySendError::Closed(_) => Failure::Unavailable,
-        });
+    try_enqueue(sender, gauges, Queued::Single(event));
+}
+
+fn try_enqueue(sender: &mpsc::Sender<Queued>, gauges: &Gauges, queued: Queued) -> bool {
+    match sender.try_send(queued) {
+        Ok(()) => true,
+        Err(error) => {
+            gauges.failed(match error {
+                mpsc::error::TrySendError::Full(_) => Failure::Overflow,
+                mpsc::error::TrySendError::Closed(_) => Failure::Unavailable,
+            });
+            false
+        }
     }
 }
 
@@ -584,7 +631,7 @@ fn display_pointer(record_id: &str) -> Vec<u8> {
 
 async fn run(
     transport: Arc<dyn Transport>,
-    mut events: mpsc::Receiver<Event>,
+    mut events: mpsc::Receiver<Queued>,
     gauges: Arc<Gauges>,
     reconcile_views: bool,
 ) {
@@ -625,28 +672,40 @@ async fn run(
     // Startup recovery may predate transport installation. Its queue budget
     // starts when delivery becomes possible, not while no client exists.
     let installed_at = Instant::now();
+    let mut batch = Vec::new().into_iter();
     loop {
-        let event = tokio::select! {
-            event = events.recv() => match event { Some(event) => event, None => break },
-            _ = async { reconciling.as_mut().expect("guarded").await }, if reconciling.is_some() => {
-                reconciling = None;
-                // With no notice published meanwhile, close now so the bus
-                // client's credential renewal task and the publisher's idle
-                // timer need not stay alive.
-                if idle_close.is_none() {
+        let event = if let Some(event) = batch.next() {
+            event
+        } else {
+            let queued = tokio::select! {
+                event = events.recv() => match event { Some(event) => event, None => break },
+                _ = async { reconciling.as_mut().expect("guarded").await }, if reconciling.is_some() => {
+                    reconciling = None;
+                    // With no notice published meanwhile, close now so the bus
+                    // client's credential renewal task and the publisher's idle
+                    // timer need not stay alive.
+                    if idle_close.is_none() {
+                        connection = None;
+                    }
+                    continue;
+                }
+                _ = async {
+                    match idle_close {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     connection = None;
+                    idle_close = None;
+                    continue;
                 }
-                continue;
-            }
-            _ = async {
-                match idle_close {
-                    Some(until) => tokio::time::sleep_until(until).await,
-                    None => std::future::pending().await,
+            };
+            match queued {
+                Queued::Single(event) => event,
+                Queued::AbilityBatch(events) => {
+                    batch = events.into_iter();
+                    continue;
                 }
-            } => {
-                connection = None;
-                idle_close = None;
-                continue;
             }
         };
         if idle_close.is_some_and(|until| until <= Instant::now()) {

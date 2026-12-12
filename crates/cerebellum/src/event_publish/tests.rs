@@ -213,7 +213,7 @@ fn bus_notice_disabled_display_does_not_queue_but_recovered_late_result_does() {
         recovered.events.tool_display(&write(DisplayKind::Record));
     }
     assert_eq!(recovered.events.sender.capacity(), CAPACITY - 1);
-    let queued = recovered
+    let Queued::Single(queued) = recovered
         .events
         .receiver
         .lock()
@@ -221,7 +221,10 @@ fn bus_notice_disabled_display_does_not_queue_but_recovered_late_result_does() {
         .as_mut()
         .unwrap()
         .try_recv()
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("a recovered late result queues one event")
+    };
     assert_eq!(
         queued.kind,
         Kind::LateResultReady {

@@ -4,6 +4,7 @@ mod check;
 pub(crate) mod copy_store;
 mod prefetch;
 pub(crate) mod reconcile;
+mod report_intent;
 pub(crate) mod route;
 pub(crate) mod verify;
 pub(crate) mod wording;
@@ -36,25 +37,37 @@ pub(crate) const OPERATIONS: [&str; 2] = [CHECK, PREFETCH];
 pub(crate) struct Consumer {
     opener: Arc<dyn route::CatalogOpener>,
     pub(crate) copies: Option<Arc<copy_store::CopyStore>>,
-    installations: Option<reconcile::Reconciler>,
+    installations: Option<Arc<reconcile::Reconciler>>,
 }
 
 impl Consumer {
-    pub(crate) fn production(config: &crate::ModuleConfig) -> Self {
+    pub(crate) fn production(config: &crate::ModuleConfig, planes: &Planes) -> Self {
         let home = cerebellum_core::platform_dirs::data_home();
         let copies = home
             .as_deref()
-            .map(copy_store::CopyStore::startup)
+            .map(copy_store::CopyStore::at_data_home)
             .map(Arc::new);
         let installations = home
             .as_deref()
             .zip(copies.as_ref())
-            .and_then(|(home, copies)| reconcile::Reconciler::load(home, Arc::clone(copies)).ok());
+            .and_then(|(home, copies)| {
+                reconcile::Reconciler::load(
+                    home,
+                    Arc::clone(copies),
+                    planes.management.ability_grants.clone()?,
+                    planes.calls.events.clone(),
+                )
+                .ok()
+            });
         Self {
             opener: Arc::new(route::DaemonCatalog::from_config(config)),
             copies,
             installations,
         }
+    }
+
+    pub(crate) fn installations(&self) -> Option<&reconcile::Reconciler> {
+        self.installations.as_deref()
     }
 
     #[allow(

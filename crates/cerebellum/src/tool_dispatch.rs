@@ -502,12 +502,17 @@ pub(super) async fn handle_keyed_tool_request_inner(
         Begin::AbilityReplay(reply, stamp) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
-                let result = if let Some(refusal) =
-                    crate::ability_use::check_replay(planes, agent, &body, stamp)
-                {
-                    refusal
-                } else {
-                    body.get("structuredContent").cloned().unwrap_or(body)
+                let result = match crate::ability_use::check_replay(planes, agent, &body, stamp) {
+                    Ok(Some(refusal)) => refusal,
+                    Ok(None) => body.get("structuredContent").cloned().unwrap_or(body),
+                    Err(error) => {
+                        return crate::tool_provider::send_error(
+                            error,
+                            (ver, channel, epoch, corr),
+                            writer,
+                        )
+                        .await
+                    }
                 };
                 return send_tool_response(writer, ver, channel, epoch, corr, result).await;
             }

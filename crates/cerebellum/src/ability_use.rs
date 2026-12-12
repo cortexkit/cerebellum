@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
+    ability_catalog::reconcile::{self, CatalogIdentity},
     ability_grants::{
         card_picks::OfferedPicks,
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
@@ -37,21 +38,33 @@ pub(super) fn check_replay(
     agent: &str,
     body: &Value,
     stamp: Option<Stamp>,
-) -> Option<Value> {
+) -> Result<Option<Value>, subc_protocol::ErrorBody> {
     let body = body.get("structuredContent").unwrap_or(body);
-    let name = body.get("ability")?.as_str()?;
+    let Some(name) = body.get("ability").and_then(Value::as_str) else {
+        return Ok(None);
+    };
     let result = (|| {
         let store = planes
             .management
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;
+        let catalog = reconcile::catalog(planes, name)?;
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let current = store.snapshot(agent, name)?;
-        let version = resolve_package(planes, name)
-            .ok()
-            .flatten()
-            .as_ref()
-            .map(AbilityVersion::from_package);
+        let version = if let Some(catalog) = catalog.filter(|catalog| catalog.installed(name)) {
+            catalog
+                .select(name)
+                .ok()
+                .flatten()
+                .map(|selected| AbilityVersion::from_package(&selected.copy.package))
+        } else {
+            resolve_package(planes, name)
+                .ok()
+                .flatten()
+                .as_ref()
+                .map(AbilityVersion::from_package)
+        };
         Ok::<_, StoreError>(
             stamp == Some(current.stamp)
                 && version.is_some_and(|version| {
@@ -62,12 +75,13 @@ pub(super) fn check_replay(
         )
     })();
     let refusal = match result {
-        Ok(true) => return None,
+        Ok(true) => return Ok(None),
         Ok(false) => grant_required(),
         Err(error) => error.into(),
     };
     match refusal {
-        Failure::Reply(reply) => Some(reply),
+        Failure::Reply(reply) => Ok(Some(reply)),
+        Failure::CommitInProgress => Err(reconcile::retryable_error()),
         Failure::Stopped => unreachable!("replay refusals carry a reply"),
     }
 }
@@ -123,6 +137,7 @@ pub(super) async fn handle(
     let outcome = match &result {
         Ok(_) => "ok",
         Err(Failure::Reply(body)) => body["outcome"].as_str().expect("typed refusal"),
+        Err(Failure::CommitInProgress) => "unavailable",
         Err(Failure::Stopped) => "stopped",
     };
     let recorded = audit
@@ -139,6 +154,15 @@ pub(super) async fn handle(
     let mut reply = match result {
         Ok(reply) if recorded.is_ok() => reply,
         Ok(_) => json!({"outcome": "journal_unavailable"}),
+        Err(Failure::CommitInProgress) => {
+            let h = &frame.header;
+            return crate::tool_provider::send_error(
+                reconcile::retryable_error(),
+                (h.ver, h.channel, h.epoch, h.corr),
+                writer,
+            )
+            .await;
+        }
         Err(Failure::Stopped) => return Ok(()),
         Err(Failure::Reply(reply)) => reply,
     };
@@ -173,6 +197,11 @@ struct Call<'a> {
 impl Call<'_> {
     async fn run(&self, arguments: Option<&Value>, audit: &mut Audit) -> Result<Value, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
+        if let Some(name) = arguments.and_then(|args| args["ability"].as_str()) {
+            if let Some(catalog) = reconcile::catalog(self.planes, name)? {
+                catalog.check_serving()?;
+            }
+        }
         let store = self
             .planes
             .management
@@ -199,6 +228,11 @@ impl Call<'_> {
             resolve: &version,
             choices: &choices,
             publish: &publish,
+            catalog: self
+                .planes
+                .catalog
+                .as_ref()
+                .and_then(|consumer| consumer.installations()),
         };
         let live = if self.facts.flow_id.is_none() {
             crate::consent_drain::live_call(self.frame, self.facts, self.planes).ok()
@@ -221,36 +255,60 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        let (package, grant) = match store.resolve_named(
-            agent,
-            request.ability,
-            || resolve_package(self.planes, request.ability),
-            |_| Default::default(),
-            publish,
-        )? {
-            NamedResolution::Resolved { ability, grant } => (ability, grant),
-            NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
-                return Err(unknown(store, self.planes, agent)?);
+        let (package, grant, selected) = {
+            let catalog = reconcile::catalog(self.planes, request.ability)?;
+            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            let selected = catalog
+                .map(|catalog| catalog.select(request.ability))
+                .transpose()
+                .map_err(|error| refusal(error.code()))?
+                .flatten();
+            if let (Some(catalog), Some(selected)) = (catalog, selected) {
+                let grant = store.snapshot(agent, request.ability)?;
+                if grant.row.is_none() && catalog.withdrawn(agent, request.ability)? {
+                    return Err(refusal("ability_off"));
+                }
+                (None, grant, Some(selected))
+            } else {
+                match store.resolve_named(
+                    agent,
+                    request.ability,
+                    || resolve_package(self.planes, request.ability),
+                    |_| Default::default(),
+                    publish,
+                )? {
+                    NamedResolution::Resolved { ability, grant } => (Some(ability), *grant, None),
+                    NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
+                        return Err(unknown(store, self.planes, agent)?)
+                    }
+                    NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
+                    NamedResolution::Invalid(error) => {
+                        return Err(Failure::Reply(package_refusal(error)))
+                    }
+                }
             }
-            NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
-            NamedResolution::Invalid(error) => return Err(Failure::Reply(package_refusal(error))),
         };
-        audit.resolved(&package);
+        let package = selected
+            .as_ref()
+            .map(|selected| &selected.copy.package)
+            .or(package.as_ref())
+            .expect("use resolved an ability");
+        audit.resolved(package);
         let manifest = package.manifest();
-        let operation = operations(&package)
+        let operation = operations(package)
             .iter()
             .find(|op| op["name"] == request.action)
             .ok_or_else(|| {
                 Failure::Reply(json!({"outcome": "ability_unknown_action",
-                "detail": {"operations": operation_names(&package)}}))
+                "detail": {"operations": operation_names(package)}}))
             })?;
         let action = operation["name"]
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
-        let prepared = values::prepare(&package, operation, request.input, self.deadline)?;
+        let prepared = values::prepare(package, operation, request.input, self.deadline)?;
 
-        let version = AbilityVersion::from_package(&package);
+        let version = AbilityVersion::from_package(package);
         let (row, stamp) = match grant
             .row
             .filter(|row| row.covers(&version.reach, version.acts))
@@ -261,7 +319,9 @@ impl Call<'_> {
                 let live = live
                     .as_ref()
                     .ok_or_else(|| desk_failure(Ending::NoCard(NoCard::NoAgentSession)))?;
-                Box::pin(self.turn_on(live, &settlement, &package, &version, agent)).await?
+                let identity = selected.as_ref().map(|selected| &selected.identity);
+                Box::pin(self.turn_on(live, &settlement, package, &version, agent, identity))
+                    .await?
             }
         };
         let guard = InvocationGuard::bind(
@@ -275,7 +335,7 @@ impl Call<'_> {
         crate::grant_enforcement::track_invocation(&guard);
         let result =
             Box::pin(self.invoke(prepared, operation, &guard, &mut audit.progress)).await?;
-        values::check_output(&package, action, &result, self.deadline)?;
+        values::check_output(package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
         Ok(
             json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
@@ -374,6 +434,7 @@ impl Call<'_> {
         package: &Package,
         version: &AbilityVersion,
         agent: &str,
+        identity: Option<&CatalogIdentity>,
     ) -> Result<(Box<GrantRow>, Stamp), Failure> {
         let mut session = self
             .planes
@@ -395,9 +456,12 @@ impl Call<'_> {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };
+        if let Some(catalog) = reconcile::catalog(self.planes, &version.ability)? {
+            catalog.check_serving()?;
+        }
         let filing = settlement
             .grants
-            .file_turn_on(&mut session, package, picks, name.as_deref())
+            .file_turn_on_with_identity(&mut session, package, picks, name.as_deref(), identity)
             .await
             .map_err(|error| match error {
                 FilingError::Store(error) => error.into(),

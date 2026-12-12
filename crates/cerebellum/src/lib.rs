@@ -2239,7 +2239,11 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
-    planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(config)));
+    if enable_user_bridge {
+        planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
+            config, &planes,
+        )));
+    }
     // Captures deposit into the vault over a connection of their own, opened
     // with the same connection file as this one. Set before `prepare`, so a
     // test can put its own vault in its place.

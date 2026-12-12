@@ -39,7 +39,7 @@ async fn startup_sweeps_a_crash_after_write_without_using_a_partial_copy() {
     assert!(matches!(store.load(&spec), Err(CopyInvalid)));
     drop(store);
 
-    let restarted = CopyStore::startup(&home);
+    let restarted = Arc::new(CopyStore::startup(&home));
     assert!(
         !orphan.exists(),
         "startup did not clean up the staging directory"
@@ -112,7 +112,7 @@ async fn missing_or_altered_copy_counts_invalid_and_keeps_the_verified_snapshot(
     assert!(matches!(store.load(&spec), Err(CopyInvalid)));
     drop(store.clone().stage(verified).unwrap().publish().unwrap());
     let loaded = store.load(&spec).unwrap();
-    let restarted = CopyStore::startup(&home);
+    let restarted = Arc::new(CopyStore::startup(&home));
 
     for member in [MANIFEST, ABILITY, MODULE] {
         let path = dir.join(member);

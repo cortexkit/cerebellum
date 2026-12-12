@@ -1,4 +1,5 @@
-use super::{invalid, pick_refusal, refusal, resolve_package, GrantParams};
+use super::{catalog_refusal, invalid, pick_refusal, refusal, resolve_package, GrantParams};
+use crate::ability_catalog::reconcile::{self, CatalogIdentity};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
@@ -38,11 +39,12 @@ impl Call<'_> {
         &self,
         store: &AbilityGrants,
         agent_id: &str,
-        package: Package,
+        package: &Package,
         stamp: Stamp,
         request: GrantParams<'_>,
+        identity: Option<&CatalogIdentity>,
     ) -> Result<Option<Value>, StoreError> {
-        let version = AbilityVersion::from_package(&package);
+        let version = AbilityVersion::from_package(package);
         let changed = || Some(refusal("ability_changed"));
         if request.reach_digest != version.reach_digest {
             return Ok(changed());
@@ -94,10 +96,14 @@ impl Call<'_> {
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
         // even if the package is back by the time we recheck.
-        let Ok(Some(current)) = resolve_package(self.planes, &version.ability) else {
-            return Ok(changed());
+        let current = if identity.is_some() {
+            version.clone()
+        } else {
+            let Ok(Some(current)) = resolve_package(self.planes, &version.ability) else {
+                return Ok(changed());
+            };
+            AbilityVersion::from_package(&current)
         };
-        let current = AbilityVersion::from_package(&current);
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return Ok(changed());
         }
@@ -129,13 +135,34 @@ impl Call<'_> {
             machine_uuid: None,
         };
         let route = &self.frame.header;
-        match store.commit_settings_grant(row, stamp, || {
-            self.planes.routes.get(route.channel, route.epoch).is_some()
-                && !self.gate.gate.stopped()
-        })? {
+        let catalog = reconcile::catalog(self.planes, &row.ability)?;
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        let mut refused = None;
+        let committed = store.commit_settings_grant(row, stamp, || {
+            if self.planes.routes.get(route.channel, route.epoch).is_none()
+                || self.gate.gate.stopped()
+            {
+                return false;
+            }
+            if let (Some(catalog), Some(identity)) = (catalog, identity) {
+                refused = catalog.verify_offer(identity).err();
+            } else if catalog.is_some_and(|catalog| catalog.installed(&version.ability)) {
+                refused = Some(reconcile::SelectionError::Changed);
+            }
+            refused.is_none()
+        })?;
+        if let Some(error) = refused {
+            return Ok(Some(catalog_refusal(error.code())));
+        }
+        match committed {
             GrantCommit::Saved(change) => {
                 let state = change.state.as_str();
+                let marker = match (catalog, identity) {
+                    (Some(catalog), Some(identity)) => catalog.granted(agent_id, identity),
+                    _ => Ok(()),
+                };
                 self.planes.calls.events.ability_access_changed(change);
+                marker?;
                 Ok(Some(json!({"result": {"state": state}})))
             }
             GrantCommit::Stale => Ok(changed()),

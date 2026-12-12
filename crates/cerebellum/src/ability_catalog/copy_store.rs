@@ -53,18 +53,35 @@ impl CopyInvalid {
 pub(crate) struct LoadedCopy {
     pub(crate) package: Package,
     // Keep this value alive through the whole call, including guest execution.
-    hold: Arc<()>,
+    hold: Arc<Hold>,
 }
 
 impl LoadedCopy {
-    pub(super) fn into_hold(self) -> Arc<()> {
+    pub(super) fn into_hold(self) -> Arc<Hold> {
         self.hold
     }
 }
 
 #[derive(Default)]
 struct State {
-    held: HashMap<String, Weak<()>>,
+    held: HashMap<String, Weak<Hold>>,
+    retired: HashSet<String>,
+    preparing: HashSet<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct Hold {
+    store: Weak<CopyStore>,
+    digest: String,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            let mut state = store.lock();
+            store.collect_retired(&mut state, &self.digest);
+        }
+    }
 }
 
 pub(crate) struct CopyStore {
@@ -75,12 +92,17 @@ pub(crate) struct CopyStore {
 }
 
 impl CopyStore {
+    #[cfg(test)]
     pub(crate) fn startup(data_home: &Path) -> Self {
         let store = Self::at_data_home(data_home);
-        if store.sweep(None).is_err() {
+        store.sweep_temps();
+        store
+    }
+
+    pub(super) fn sweep_temps(&self) {
+        if self.sweep(None).is_err() {
             SWEEP_FAILED.fetch_add(1, Ordering::Relaxed);
         }
-        store
     }
 
     pub(super) fn at_data_home(data_home: &Path) -> Self {
@@ -99,15 +121,11 @@ impl CopyStore {
     }
 
     /// Load from the expected digests of an applied package, not from disk metadata.
-    #[allow(
-        dead_code,
-        reason = "The installed resolver uses this entry point once it has an applied record"
-    )]
-    pub(crate) fn load(&self, spec: &CopySpec) -> Result<LoadedCopy, CopyInvalid> {
+    pub(crate) fn load(self: &Arc<Self>, spec: &CopySpec) -> Result<LoadedCopy, CopyInvalid> {
         let result = (|| {
             let mut state = self.lock();
             let root = Directory::open(&self.root, false)?;
-            Self::load_locked(&mut state, &root, spec)
+            self.load_locked(&mut state, &root, spec)
         })();
         result.map_err(|_| {
             COPY_INVALID.fetch_add(1, Ordering::Relaxed);
@@ -115,19 +133,27 @@ impl CopyStore {
         })
     }
 
-    fn load_locked(state: &mut State, root: &Directory, spec: &CopySpec) -> io::Result<LoadedCopy> {
+    fn load_locked(
+        self: &Arc<Self>,
+        state: &mut State,
+        root: &Directory,
+        spec: &CopySpec,
+    ) -> io::Result<LoadedCopy> {
         let digest = copy_name(spec)?;
         let directory = root.child(digest)?;
         let package = read_package(&directory, spec)?;
         Ok(LoadedCopy {
             package,
-            hold: state.hold(digest),
+            hold: state.hold(self, digest),
         })
     }
 
     /// Only a missing copy falls back to prefetch. A corrupt copy might still be referenced
     /// by an applied record or an in-flight call, so do not replace or delete it here.
-    pub(super) fn load_prefetched(&self, pin: &Pin) -> io::Result<Option<(CopySpec, LoadedCopy)>> {
+    pub(super) fn load_prefetched(
+        self: &Arc<Self>,
+        pin: &Pin,
+    ) -> io::Result<Option<(CopySpec, LoadedCopy)>> {
         #[cfg(test)]
         self.prefetched_reads.fetch_add(1, Ordering::Relaxed);
         if !pin.valid() {
@@ -146,7 +172,7 @@ impl CopyStore {
         }
         let (spec, _) = parse_inventory(&manifest, pin).map_err(|_| invalid())?;
         let package = read_package(&directory, &spec)?;
-        let hold = state.hold(&pin.archive_sha256);
+        let hold = state.hold(self, &pin.archive_sha256);
         Ok(Some((spec, LoadedCopy { package, hold })))
     }
 
@@ -157,7 +183,7 @@ impl CopyStore {
         match root.child(copy_name(&spec)?) {
             Ok(directory) => {
                 read_package(&directory, &spec)?;
-                let hold = state.hold(copy_name(&spec)?);
+                let hold = state.hold(&self, copy_name(&spec)?);
                 return Ok(PreparedCopy {
                     store: Arc::clone(&self),
                     spec,
@@ -185,12 +211,49 @@ impl CopyStore {
             let _ = root.remove_tree(&temp);
             return Err(error);
         }
+        state.preparing.insert(temp.clone());
         Ok(PreparedCopy {
             store: Arc::clone(&self),
             spec,
             temp: Some(temp),
             _hold: None,
         })
+    }
+
+    pub(super) fn keep_referenced(&self, referenced: &HashSet<String>) {
+        self.lock()
+            .retired
+            .retain(|digest| !referenced.contains(digest));
+    }
+
+    /// Called only with stable records, for digests referenced by neither record.
+    pub(super) fn retire(&self, digests: &[String]) {
+        let mut state = self.lock();
+        for digest in digests.iter().filter(|digest| is_sha256(digest)) {
+            state.retired.insert(digest.clone());
+            self.collect_retired(&mut state, digest);
+        }
+    }
+
+    fn collect_retired(&self, state: &mut State, digest: &str) {
+        if !state.retired.contains(digest)
+            || state
+                .held
+                .get(digest)
+                .is_some_and(|hold| hold.strong_count() > 0)
+        {
+            return;
+        }
+        let removed = Directory::open(&self.root, false)
+            .and_then(|root| root.remove_tree(digest).and_then(|()| root.sync()));
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                SWEEP_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                state.retired.remove(digest);
+            }
+        }
     }
 
     /// The caller must keep both records stable while sweeping their combined references.
@@ -211,9 +274,10 @@ impl CopyStore {
         for name in root.names(usize::MAX)? {
             let Some(name) = name.to_str() else { continue };
             let remove = match referenced {
-                // Startup runs before the first prefetch; a live sweep cannot touch staged temps.
                 None => name.strip_prefix(TEMP_PREFIX).is_some_and(|suffix| {
-                    suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    !state.preparing.contains(name)
+                        && suffix.len() == 32
+                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
                 }),
                 Some(referenced) => {
                     is_sha256(name) && !referenced.contains(name) && !state.held.contains_key(name)
@@ -232,12 +296,15 @@ impl CopyStore {
 }
 
 impl State {
-    fn hold(&mut self, digest: &str) -> Arc<()> {
+    fn hold(&mut self, store: &Arc<CopyStore>, digest: &str) -> Arc<Hold> {
         self.held.retain(|_, hold| hold.strong_count() > 0);
         if let Some(hold) = self.held.get(digest).and_then(Weak::upgrade) {
             return hold;
         }
-        let hold = Arc::new(());
+        let hold = Arc::new(Hold {
+            store: Arc::downgrade(store),
+            digest: digest.to_owned(),
+        });
         self.held.insert(digest.to_owned(), Arc::downgrade(&hold));
         hold
     }
@@ -247,11 +314,11 @@ pub(super) struct PreparedCopy {
     store: Arc<CopyStore>,
     spec: CopySpec,
     temp: Option<String>,
-    _hold: Option<Arc<()>>,
+    _hold: Option<Arc<Hold>>,
 }
 
 impl PreparedCopy {
-    pub(super) fn publish(mut self) -> io::Result<Arc<()>> {
+    pub(super) fn publish(mut self) -> io::Result<Arc<Hold>> {
         let mut state = self.store.lock();
         let root = Directory::open(&self.store.root, false)?;
         let digest = copy_name(&self.spec)?;
@@ -263,17 +330,23 @@ impl PreparedCopy {
                 }
                 Err(error) => return Err(error),
             }
+            state.preparing.remove(temp);
             self.temp = None;
         }
         root.sync()?;
-        CopyStore::load_locked(&mut state, &root, &self.spec).map(|copy| copy.hold)
+        let copy = self.store.load_locked(&mut state, &root, &self.spec)?;
+        // A new prefetch for identical bytes can arrive before an old call
+        // releases the retiring copy. Keep the newly verified prefetch.
+        state.retired.remove(digest);
+        Ok(copy.hold)
     }
 }
 
 impl Drop for PreparedCopy {
     fn drop(&mut self) {
         if let Some(temp) = self.temp.take() {
-            let _lock = self.store.lock();
+            let mut state = self.store.lock();
+            state.preparing.remove(&temp);
             let removed = Directory::open(&self.store.root, false)
                 .and_then(|root| root.remove_tree(&temp).and_then(|()| root.sync()));
             if removed.is_err() {
