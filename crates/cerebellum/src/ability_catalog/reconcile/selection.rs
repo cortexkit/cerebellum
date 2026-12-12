@@ -140,14 +140,15 @@ impl Reconciler {
 
     fn host_reviewed(&self) -> bool {
         #[cfg(test)]
-        {
-            self.host_reviewed.load(super::Relaxed)
+        if let Some(reviewed) = *self.host_review_override.lock().unwrap() {
+            return reviewed;
         }
-        #[cfg(not(test))]
-        {
-            // Refuse selection in production until the package host's release key is wired.
-            false
-        }
+        crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_host_reviewed(&self, reviewed: bool) {
+        *self.host_review_override.lock().unwrap() = Some(reviewed);
     }
 
     // The caller holds the commit lock while pairing the selected copy with a grant snapshot.

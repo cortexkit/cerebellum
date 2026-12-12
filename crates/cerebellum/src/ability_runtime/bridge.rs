@@ -83,10 +83,12 @@ pub(crate) struct Invocation<'a> {
 }
 
 pub(crate) enum GuestModule {
+    #[cfg(any(test, feature = "test-support"))]
     Fixture(Vec<u8>),
     Installed(Arc<LoadedCopy>),
 }
 
+#[cfg(test)]
 impl From<Vec<u8>> for GuestModule {
     fn from(bytes: Vec<u8>) -> Self {
         Self::Fixture(bytes)
@@ -96,6 +98,7 @@ impl From<Vec<u8>> for GuestModule {
 impl GuestModule {
     fn bytes(&self) -> &[u8] {
         match self {
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixture(bytes) => bytes,
             Self::Installed(copy) => copy.package.module_bytes().expect("verified guest module"),
         }

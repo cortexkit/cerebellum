@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "test-support")]
 mod packaged;
 
 #[test]

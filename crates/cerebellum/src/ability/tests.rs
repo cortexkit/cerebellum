@@ -17,6 +17,7 @@ use subc_protocol::{
 mod retired_wire;
 mod serving_tests;
 mod use_tool;
+pub(crate) use use_tool::fake_calendar_plane;
 
 const DESCRIBE: &str = "fixture.status";
 const SCOPE_CHOICES: &str = "fixture.choices";

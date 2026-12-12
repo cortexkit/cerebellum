@@ -10,6 +10,7 @@ use crate::{tool_dispatch, tool_provider, AcceptedBindFacts, Planes, RouteIdenti
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
+    #[cfg(ability_package_host_reviewed)]
     Computer,
     OwnBrowser,
 }
@@ -34,6 +35,7 @@ impl AdmittedBlock {
         arguments: &Value,
     ) -> Result<Self, AdmissionRefusal> {
         let name = match kind {
+            #[cfg(ability_package_host_reviewed)]
             Kind::Computer => flat_tools::COMPUTER_USE,
             Kind::OwnBrowser => flat_tools::BROWSER_USE,
         };
@@ -66,6 +68,7 @@ impl AdmittedBlock {
             return Err(AdmissionRefusal::Seam(SeamOutcome::error(code, message)));
         }
         let dispatch = match kind {
+            #[cfg(ability_package_host_reviewed)]
             Kind::Computer => flat_tools::translate_computer(arguments),
             Kind::OwnBrowser => flat_tools::translate_browser(arguments),
         }
@@ -78,11 +81,12 @@ impl AdmittedBlock {
         }
     }
 
+    #[cfg(ability_package_host_reviewed)]
     pub(super) fn translated(&self) -> &FlatDispatch {
         &self.0
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     pub(super) fn translated_mut(&mut self) -> &mut FlatDispatch {
         &mut self.0
     }

@@ -156,6 +156,7 @@ pub mod profile_custody;
 pub mod public_suffix;
 mod registration;
 mod release_inputs;
+pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
 #[cfg(test)]
 mod result_negotiation_tests;
 #[cfg(test)]

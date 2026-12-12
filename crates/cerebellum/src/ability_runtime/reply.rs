@@ -61,17 +61,17 @@ impl Progress {
     }
 }
 
-#[cfg(any(feature = "test-support", test))]
+#[cfg(any(ability_package_host_reviewed, test))]
 fn cap(text: &str) -> String {
     text.chars().take(256).collect()
 }
 
-#[cfg(any(feature = "test-support", test))]
+#[cfg(any(ability_package_host_reviewed, test))]
 pub(crate) fn guest_failed(code: &str, message: &str) -> Failure {
     Failure::Reply(json!({"outcome": "ability_failed", "detail": {
         "code": cap(code), "message": cap(message),
     }}))
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 pub(super) mod packaged;

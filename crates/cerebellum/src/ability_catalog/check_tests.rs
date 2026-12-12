@@ -224,7 +224,7 @@ impl CatalogReadRoute for Catalog {
     }
 }
 
-fn entorhinal() -> Principal {
+pub(super) fn entorhinal() -> Principal {
     Principal::Reserved {
         module_id: "entorhinal".into(),
     }
@@ -252,7 +252,7 @@ fn request(channel: u16, body: Value) -> Frame {
     .unwrap()
 }
 
-async fn bind(
+pub(super) async fn bind(
     planes: &Planes,
     principal: Option<Principal>,
     service_id: &str,
@@ -301,7 +301,7 @@ fn consumer_request(method: &str, packages: &[Value]) -> Frame {
 #[path = "prefetch_tests.rs"]
 mod prefetch_tests;
 
-async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
+pub(super) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
     let frame = consumer_request(method, packages);
     let (writer, mut outgoing) = mpsc::channel(1);
     crate::handle_route_request(frame, &writer, planes)

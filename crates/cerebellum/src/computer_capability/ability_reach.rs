@@ -4,27 +4,27 @@ use super::*;
 use crate::ability_grants::invocation::AppCall;
 use crate::ability_grants::AppReach;
 use crate::computer_grants::{AppCode, AppIdentity, ExpectedApp, InstalledSigner};
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 use cerebellum_computer::app_state::session::{AppStateSessions, ElementResolution};
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::dispatch::MutationGate;
 use cerebellum_computer::platform::ProcessGrant;
 use std::time::Duration;
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, ability_package_host_reviewed))]
 mod tests;
 
 // Resolution uses the same blocking capacity and bound as the lane's lookup.
 const REACH_BOUND: Duration = Duration::from_secs(2);
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 pub(crate) enum ReachTarget {
     Ready(Option<ExpectedApp>),
     Invalid(Value),
 }
 
 /// Keep the request parser's own refusal without exposing its parsed types.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) fn parse_served_request(
     capability: ComputerCapability,
     arguments: &Value,
@@ -278,7 +278,7 @@ where
     S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     pub(crate) async fn ability_app_target(
         &self,
         management: &ManagementPlane,
@@ -426,7 +426,7 @@ where
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 fn element_owner(
     sessions: &AppStateSessions,
     conversation: &str,
@@ -448,7 +448,7 @@ fn element_owner(
     })
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 fn running_target(
     source: &dyn AppStateSource,
     resolver: &dyn crate::management::TargetResolver,
@@ -470,7 +470,7 @@ fn running_target(
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 fn unique_process(
     resolution: cerebellum_computer::platform::TargetResolution,
 ) -> Result<Option<ProcessGrant>, ()> {

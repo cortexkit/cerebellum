@@ -1,5 +1,13 @@
 use crate::{computer, ComputerReleaseInputs};
 
+/// The revision identifier supplied to this build when compiling the installed ability host.
+pub const ABILITY_PACKAGE_HOST_REVIEW_REVISION: Option<&str> =
+    if cfg!(ability_package_host_reviewed) {
+        option_env!("CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION")
+    } else {
+        None
+    };
+
 /// Collect the release attestations supplied to the compiler and derive the
 /// vocabulary mirrors from their independent checked-in sources.
 ///

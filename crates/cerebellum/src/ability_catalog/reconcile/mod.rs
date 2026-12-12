@@ -135,7 +135,7 @@ pub(crate) struct Reconciler {
     events: Arc<Publisher>,
     reports: Intents,
     #[cfg(test)]
-    host_reviewed: AtomicBool,
+    host_review_override: Mutex<Option<bool>>,
     #[cfg(test)]
     replay_stop: Mutex<Option<commit::ReplayStop>>,
 }
@@ -176,7 +176,7 @@ impl Reconciler {
             events,
             reports: Intents::default(),
             #[cfg(test)]
-            host_reviewed: AtomicBool::new(false),
+            host_review_override: Mutex::new(None),
             #[cfg(test)]
             replay_stop: Mutex::new(None),
         });

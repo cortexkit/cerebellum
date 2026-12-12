@@ -186,7 +186,7 @@ pub(crate) async fn apply_card_version(
     incarnation: &str,
     revoked: bool,
 ) {
-    install.host_reviewed.store(true, Relaxed);
+    install.set_host_reviewed(true);
     let (bytes, entry) = publish_fixture(calendar_fixture(), ROOT, version, incarnation, true);
     let id = format!("generation-{revision}");
     let mut route = active(revision, &id, &[entry], vec![bytes]);

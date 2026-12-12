@@ -4,6 +4,8 @@ use super::{
 };
 use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
 
+mod key_isolation;
+
 const AGENT: &str = "agent";
 const FIRST_PARTY: &str = "@cortexkit/ability-catalog-sample";
 const REMOVED: &str = "@acme/ability-removed";
@@ -74,6 +76,7 @@ async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str) -> Value 
 async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads() {
     let home = Home::new();
     let install = home.load();
+    install.set_host_reviewed(false);
     let planes = planes(&home, &install);
     let before = list(&planes).await;
     let before_unknown = unknown(&planes, "@acme/ability-unknown").await;
@@ -167,7 +170,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     );
     assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
 
-    install.host_reviewed.store(true, Relaxed);
+    install.set_host_reviewed(true);
     let listed = list(&planes).await;
     let entry = listed
         .iter()
@@ -219,7 +222,7 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
 async fn prefetched_copy_is_neither_selectable_nor_listed() {
     let home = Home::new();
     let install = home.load();
-    install.host_reviewed.store(true, Relaxed);
+    install.set_host_reviewed(true);
     let (bytes, pin) = publish_fixture(calendar_fixture(), FIRST_PARTY, "1.0.0", "waiting", true);
     prefetch(&install, bytes, &pin).await;
     assert!(home.copy(&pin).is_dir());
@@ -269,7 +272,7 @@ async fn key_then_revocation_then_platform_refuse_without_loading_package_bytes(
         (true, FIRST_PARTY, "ability_version_revoked"),
         (true, ROOT, "platform_unlisted"),
     ] {
-        install.host_reviewed.store(reviewed, Relaxed);
+        install.set_host_reviewed(reviewed);
         let before = install.grants.snapshot(AGENT, name).unwrap();
         assert_eq!(reply(&invoke(&planes, name, true).await)["outcome"], code);
         assert_eq!(grant(&planes, AGENT, name, "unused").await["outcome"], code);
@@ -301,7 +304,7 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
     run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
         .await
         .unwrap();
-    install.host_reviewed.store(true, Relaxed);
+    install.set_host_reviewed(true);
     let planes = planes(&home, &install);
     let code = "reach_unenforceable";
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
@@ -367,7 +370,7 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
     drop(install);
     fs::write(home.copy(&pin).join("module.wasm"), b"altered offline").unwrap();
     let reopened = home.load();
-    reopened.host_reviewed.store(true, Relaxed);
+    reopened.set_host_reviewed(true);
     let planes = planes(&home, &reopened);
     let before = reopened.grants.snapshot(AGENT, ROOT).unwrap();
     let invalid_before = crate::ability_catalog::copy_store::health_counts().0;
@@ -417,7 +420,7 @@ async fn publisher_revocation_keeps_the_row_until_turn_off_publishes_the_clear()
     turn_off(&planes, &install).await;
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 #[tokio::test]
 async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     let home = Home::new();
@@ -428,7 +431,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
         .await
         .unwrap();
-    install.host_reviewed.store(true, Relaxed);
+    install.set_host_reviewed(true);
     seed(&install, row(&install, AGENT).0);
     let planes = planes(&home, &install);
     let count = || {

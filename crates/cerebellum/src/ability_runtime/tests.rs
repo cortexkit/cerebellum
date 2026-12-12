@@ -15,9 +15,9 @@ use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
 
-#[cfg(all(feature = "test-support", target_os = "macos"))]
+#[cfg(all(ability_package_host_reviewed, target_os = "macos"))]
 mod app_consent;
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 mod own_browser;
 
 const REQUEST: (u16, u32, u64) = (7, 1, 25);

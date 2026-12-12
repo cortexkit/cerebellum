@@ -15,8 +15,23 @@ mod build_provenance;
 fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
+    bind_ability_package_host_review();
 
     build_provenance::bind();
+}
+
+fn bind_ability_package_host_review() {
+    const KEY: &str = "CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(ability_package_host_reviewed)");
+    let revision = std::env::var(KEY).unwrap_or_default();
+    if !revision.trim().is_empty() {
+        assert!(
+            revision != "ability-package-host-ci" || std::env::var("PROFILE").as_deref() != Ok("release"),
+            "{KEY}=ability-package-host-ci is for tests only and must not be used in a release build"
+        );
+        println!("cargo:rustc-cfg=ability_package_host_reviewed");
+    }
 }
 
 fn bind_takeover_timed_approval_review() {

@@ -34,6 +34,10 @@ struct FakeStore {
     block_read: Option<Arc<Block>>,
 }
 
+pub(crate) fn fake_calendar_plane() -> AbilityPlane {
+    AbilityPlane::new(Platform::Linux, Arc::new(FakeStore::default()), true)
+}
+
 impl StatusSource for FakeStore {
     fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
         self.steps.lock().unwrap().push("status");

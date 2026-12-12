@@ -114,7 +114,7 @@ pub(crate) fn current_invocation() -> Option<Arc<InvocationGuard>> {
         .flatten()
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 pub(crate) fn inherit<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {

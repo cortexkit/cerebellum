@@ -8,7 +8,7 @@ const VALID_WASM: &[u8] = include_bytes!(
     "../../../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
 );
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 use crate::ability_runtime::test_guest::STORE_GUEST;
 
 fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
@@ -135,6 +135,24 @@ async fn missing_package_runs_removal_before_a_restored_package_can_resolve() {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
+async fn folder_fixture_obeys_the_package_host_key() {
+    let folder = ScratchDir::new("packaged-keyless");
+    write_package(folder.path(), NAME, MANIFEST.as_bytes(), VALID_WASM);
+    let fixture = fixture(folder.path());
+    seed(&fixture);
+    let expected = if crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some() {
+        // The guest runs and returns {}, which fails the fixture's output schema.
+        "ability_output_invalid"
+    } else {
+        "ability_host_unavailable"
+    };
+    assert_eq!(echo(&fixture, NAME).await["outcome"], expected);
+    assert_eq!(fixture.service.opens(), 0);
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+}
+
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+#[tokio::test]
 async fn platform_input_and_coverage_checks_precede_module_loading() {
     let folder = ScratchDir::new("packaged-module-loading");
     let fixture = fixture(folder.path());
@@ -194,7 +212,7 @@ async fn platform_input_and_coverage_checks_precede_module_loading() {
     assert!(fixture.source.steps.lock().unwrap().is_empty());
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 fn prepare_store_guest(folder: &Path) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let operation = &mut manifest["operations"][0];
@@ -220,7 +238,7 @@ fn prepare_store_guest(folder: &Path) -> Value {
     json!({"args":{"from_ms":0,"to_ms":10}})
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
 async fn packaged_queued_store_call_aborts_on_regrant_without_reading_either_calendar() {
     let folder = ScratchDir::new("packaged-queued-store-regrant");
@@ -254,7 +272,7 @@ async fn packaged_queued_store_call_aborts_on_regrant_without_reading_either_cal
     assert!(fixture.source.steps.lock().unwrap().is_empty());
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
 async fn packaged_guest_reads_under_the_grant_and_checks_output_before_replying() {
     let folder = ScratchDir::new("packaged-guarded-source");
@@ -309,7 +327,7 @@ async fn packaged_guest_reads_under_the_grant_and_checks_output_before_replying(
     );
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
 async fn packaged_guest_resumes_after_a_source_refusal() {
     let folder = ScratchDir::new("packaged-reader-error");
@@ -332,7 +350,7 @@ async fn packaged_guest_resumes_after_a_source_refusal() {
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
 async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
     let folder = ScratchDir::new("packaged-cancel");

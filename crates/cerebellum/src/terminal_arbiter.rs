@@ -1340,7 +1340,7 @@ pub struct TerminalArbiter {
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
     changed: tokio::sync::Notify,
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     packaged_invocation: std::sync::atomic::AtomicBool,
     consent_desk: std::sync::Mutex<Option<Arc<crate::cingulate_client::desk::ConsentDesk>>>,
     /// The agent whose cursor badge this call drew, if it drew one. Only
@@ -1377,7 +1377,7 @@ impl TerminalArbiter {
             }),
             request,
             changed: tokio::sync::Notify::new(),
-            #[cfg(feature = "test-support")]
+            #[cfg(ability_package_host_reviewed)]
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
             cursor_agent: std::sync::Mutex::new(None),
@@ -1391,18 +1391,18 @@ impl TerminalArbiter {
         CALL_TERMINAL.try_with(Arc::clone).ok()
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     pub(crate) fn register_packaged_invocation(&self) {
         self.packaged_invocation
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn packaged_invocation(&self) -> bool {
-        #[cfg(feature = "test-support")]
+        #[cfg(ability_package_host_reviewed)]
         return self
             .packaged_invocation
             .load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(feature = "test-support"))]
+        #[cfg(not(ability_package_host_reviewed))]
         false
     }
 
@@ -1878,12 +1878,12 @@ pub(crate) async fn run_arbitrated_route(
     let mut finished = false;
     // The sandbox stops at the admitted deadline. Give it time to settle
     // in-flight work and journal the refusal before falling back to our reply.
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     const PACKAGED_DEADLINE_FALLBACK: Duration =
         Duration::from_millis(crate::ability_runtime::INFLIGHT_GRACE.as_millis() as u64 + 500);
-    #[cfg(feature = "test-support")]
+    #[cfg(ability_package_host_reviewed)]
     let mut stop_at = envelope_end;
-    #[cfg(not(feature = "test-support"))]
+    #[cfg(not(ability_package_host_reviewed))]
     let stop_at = envelope_end;
     let cancel_cause = || {
         if planes.routes.get(request.0, request.1).is_none() {
@@ -1928,7 +1928,7 @@ pub(crate) async fn run_arbitrated_route(
             },
             _ = terminal.changed.notified() => {},
             _ = tokio::time::sleep_until(stop_at) => {
-                #[cfg(feature = "test-support")]
+                #[cfg(ability_package_host_reviewed)]
                 if stop_at == envelope_end && terminal.packaged_invocation() {
                     stop_at = envelope_end + PACKAGED_DEADLINE_FALLBACK;
                     continue;

@@ -5,25 +5,23 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 mod plane;
 mod reply;
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 mod bridge;
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 mod own_browser;
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 mod request;
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, ability_package_host_reviewed))]
 pub(crate) mod test_guest;
 
-// Installed WebAssembly guests cannot run until the host can check that each
-// requested action and its target app or site are allowed.
-#[allow(dead_code)]
+#[cfg(any(test, ability_package_host_reviewed))]
 mod inner;
 
 pub(crate) use plane::CommitRefusals;
 pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
 
-#[cfg(feature = "test-support")]
+#[cfg(ability_package_host_reviewed)]
 pub(super) use bridge::{GuestModule, Invocation, INFLIGHT_GRACE};
 #[cfg(test)]
 pub(super) use reply::guest_failed;

@@ -387,18 +387,24 @@ impl Call<'_> {
                 input: _input,
                 module: _module,
             } => {
-                #[cfg(feature = "test-support")]
+                #[cfg(ability_package_host_reviewed)]
                 {
                     // Wire calls always carry their admitted deadline, including
                     // time already spent on preparation and consent.
                     let deadline = self.deadline.ok_or_else(|| refusal("ability_deadline"))?;
-                    self.gate.register_packaged_invocation();
                     let module = match _selected {
                         Some(selected) => crate::ability_runtime::GuestModule::Installed(
                             Arc::clone(&selected.copy),
                         ),
+                        #[cfg(feature = "test-support")]
                         None => crate::ability_runtime::GuestModule::Fixture(_module.to_vec()),
+                        #[cfg(not(feature = "test-support"))]
+                        None => {
+                            guard.end("ability_host_unavailable");
+                            return Err(refusal("ability_host_unavailable"));
+                        }
                     };
+                    self.gate.register_packaged_invocation();
                     crate::ability_runtime::Invocation {
                         planes: self.planes,
                         facts: self.facts,
@@ -426,10 +432,10 @@ impl Call<'_> {
                     )
                     .await
                 }
-                #[cfg(not(feature = "test-support"))]
+                #[cfg(not(ability_package_host_reviewed))]
                 {
-                    guard.end("ability_unavailable");
-                    Err(refusal("ability_unavailable"))
+                    guard.end("ability_host_unavailable");
+                    Err(refusal("ability_host_unavailable"))
                 }
             }
         }
