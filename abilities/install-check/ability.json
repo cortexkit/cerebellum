@@ -1,0 +1,34 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-install-check",
+  "version": "1.0.0",
+  "title": "Install check",
+  "operations": [
+    {
+      "name": "page.title",
+      "title": "Read the example page title",
+      "summary": "Reads the title of example.com to check that installing abilities works.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "reach": {
+    "apps": [],
+    "sites": ["https://example.com"],
+    "stores": []
+  },
+  "platforms": ["linux", "macos", "windows"]
+}
