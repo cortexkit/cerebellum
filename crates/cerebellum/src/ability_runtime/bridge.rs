@@ -11,7 +11,7 @@ mod tests;
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(in crate::ability_runtime) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
+    pub(crate) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
 }
 
 use super::{

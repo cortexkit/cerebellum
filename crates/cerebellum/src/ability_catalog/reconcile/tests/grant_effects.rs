@@ -338,30 +338,34 @@ fn principal(module: &str) -> Principal {
 }
 
 pub(super) fn tool_facts(flow: bool) -> AcceptedBindFacts {
+    tool_facts_for("agent", flow)
+}
+
+pub(super) fn tool_facts_for(agent: &str, flow: bool) -> AcceptedBindFacts {
     let stamp = ScopeStamp::new(principal("prefrontal"), "catalog-test", 1, ScopeKind::Head)
         .with_attributes(
             ScopeAttributes::new()
-                .with_agent_id(Some("agent".into()))
+                .with_agent_id(Some(agent.into()))
                 .with_flow_id(flow.then(|| "test-flow".into())),
         )
         .with_owner_authorized(true);
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("test", "catalog"),
         Some(principal(if flow { "basal" } else { "prefrontal" })),
-        Some(&json!({"agentProjectId":"agent", "sessionKind":"primary"})),
+        Some(&json!({"agentProjectId":agent, "sessionKind":"primary"})),
         None,
         &RouteTarget::ToolProvider {
             module_id: "cerebellum".into(),
         },
     )
     .with_scope(Some(stamp));
-    facts.identity.agent_project_id = "agent".into();
+    facts.identity.agent_project_id = agent.into();
     facts.agent_project_id_attested = true;
     if flow {
         facts.flow_id = Some("test-flow".into());
         facts.acts_as_agent = true;
     }
-    assert_eq!(crate::ability_use::agent(&facts), Some("agent"));
+    assert_eq!(crate::ability_use::agent(&facts), Some(agent));
     facts
 }
 

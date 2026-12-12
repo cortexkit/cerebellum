@@ -21,6 +21,8 @@ pub(crate) use plane::CommitRefusals;
 pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
 
+#[cfg(all(test, ability_package_host_reviewed, not(feature = "test-support")))]
+pub(crate) use bridge::AFTER_BLOCK_REPLY;
 #[cfg(ability_package_host_reviewed)]
 pub(super) use bridge::{GuestModule, Invocation, INFLIGHT_GRACE};
 #[cfg(test)]

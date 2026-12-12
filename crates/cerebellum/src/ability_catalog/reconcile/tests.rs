@@ -3,6 +3,8 @@ use std::{fs, path::PathBuf, time::Duration};
 use cortexkit_test_support::ScratchDir;
 
 mod grant_effects;
+#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
+mod lifecycle;
 mod lookup;
 mod pin_status;
 mod use_reports;
