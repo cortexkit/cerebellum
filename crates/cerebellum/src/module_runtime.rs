@@ -10,6 +10,8 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
+pub(crate) mod shared_bus;
+
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Prepared {
@@ -63,6 +65,8 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
     missing_features: &'a str,
+    #[cfg(not(test))]
+    shared_bus: Option<&'a shared_bus::SharedBus>,
 }
 
 impl ConnectionControl<'_> {
@@ -72,6 +76,10 @@ impl ConnectionControl<'_> {
         }
         if let Some(session) = self.settings {
             session.annotate_health(report);
+        }
+        #[cfg(not(test))]
+        if let Some(bus) = self.shared_bus {
+            bus.annotate_health(report);
         }
     }
 }
@@ -115,6 +123,8 @@ pub(super) async fn run(
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
             missing_features: &missing_features,
+            #[cfg(not(test))]
+            shared_bus: None,
         };
         let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
@@ -188,14 +198,24 @@ pub(super) async fn run(
         };
         let planes = prepared.planes.clone();
         *ready_slot = Some(prepared);
-        let _install_watch = planes
-            .catalog
-            .as_ref()
-            .map(|consumer| ability_catalog::marker_watch::start(consumer.clone(), &config));
         #[cfg(not(test))]
-        let _grant_revokes = real_module.then(|| {
-            crate::grant_revokes::start(config.connection_file_path.clone(), planes.clone())
-        });
+        let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
+        #[cfg(not(test))]
+        let _install_watch = bus
+            .as_ref()
+            .zip(planes.catalog.as_ref())
+            .map(|(bus, consumer)| {
+                ability_catalog::marker_watch::start(consumer.clone(), bus.clone())
+            });
+        #[cfg(not(test))]
+        let _grant_revokes = bus
+            .as_ref()
+            .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
+        #[cfg(not(test))]
+        let connection_control = ConnectionControl {
+            shared_bus: bus.as_deref(),
+            ..connection_control
+        };
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));
         let serve = Box::pin(serve_registered(
             incoming,

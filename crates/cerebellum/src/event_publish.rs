@@ -48,7 +48,7 @@ const OPEN_WINDOW: Duration = Duration::from_secs(5);
 const PUBLISH_WINDOW: Duration = Duration::from_secs(3);
 const QUEUE_WINDOW: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(30);
-const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 const ABILITY_ACCESS_CHANGED_EVENT: &str = "ability_access_changed";
 
 /// The transport builds subjects with `cortexkit-bus-naming` and the credential's
@@ -165,6 +165,24 @@ pub(crate) fn gauges() -> &'static Arc<Gauges> {
     GAUGES.get_or_init(|| Arc::new(Gauges::default()))
 }
 
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn annotate_bus_unreachable(report: &mut subc_protocol::session::ModuleControlResponse) {
+    const REASON: &str = "bus_unreachable";
+    if matches!(report, subc_protocol::session::ModuleControlResponse::HealthCheck {
+        detail: Some(detail), ..
+    } if detail.split("; ").any(|reason| reason == REASON))
+    {
+        return;
+    }
+    crate::control::degrade_health(report, REASON);
+}
+
 impl Gauges {
     pub(crate) fn record_connect<T, E>(&self, result: Result<T, E>) -> Result<T, E> {
         let mut run = self
@@ -193,11 +211,7 @@ impl Gauges {
         &self,
         report: &mut subc_protocol::session::ModuleControlResponse,
     ) {
-        let unix_now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        self.annotate_health_at(report, Instant::now(), unix_now_ms);
+        self.annotate_health_at(report, Instant::now(), unix_now_ms());
     }
 
     fn annotate_health_at(
@@ -219,7 +233,7 @@ impl Gauges {
                     && now.saturating_duration_since(run.latest) <= BUS_UNREACHABLE_AFTER
             })
         {
-            crate::control::degrade_health(report, "bus_unreachable");
+            annotate_bus_unreachable(report);
         }
     }
 

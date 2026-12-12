@@ -18,6 +18,13 @@ impl ConnectionHealth {
             degraded_at: None,
         })))
     }
+
+    pub(crate) fn unreachable_at(&self, now: Instant, unix_now_ms: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unreachable_at(now, unix_now_ms)
+    }
 }
 
 #[derive(Default)]
@@ -44,10 +51,7 @@ impl LiveConnections {
                 return false;
             };
             // Sample every live connection even if one of them is already degraded.
-            unreachable |= state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unreachable_at(now, unix_now_ms);
+            unreachable |= ConnectionHealth(state).unreachable_at(now, unix_now_ms);
             true
         });
         unreachable
