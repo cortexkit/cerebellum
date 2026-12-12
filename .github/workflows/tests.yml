@@ -107,6 +107,15 @@ jobs:
           cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
           cargo test --locked -p cerebellum --test it computer_takeover::timed::
 
+      # Installed-ability code compiles only with its review key, so the gate's
+      # unkeyed build never runs it. The `-ci` value is refused by release builds.
+      - name: Installed-ability tests (review key bound)
+        env:
+          CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION: ability-package-host-ci
+        run: |
+          cargo test --locked -p cerebellum --lib -- ability
+          cargo test --locked -p cerebellum --features test-support --lib -- ability
+
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1
       # would suppress the conformance answer entirely and the job would show a
