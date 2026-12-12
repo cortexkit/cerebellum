@@ -2,6 +2,7 @@ use super::{
     grant_effects::{invoke, reply, row, seed, settings},
     *,
 };
+use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
 
 mod key_isolation;
@@ -500,6 +501,38 @@ fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Plane
     planes
 }
 
+// A saved covering grant for an installed ability, mirroring the
+// grant_effects row helper for an arbitrary catalog name.
+fn covering_grant(install: &std::sync::Arc<Reconciler>, agent: &str, name: &str) -> GrantRow {
+    let applied = install.applied.get();
+    let copy = install.copies.load(&applied.packages[name].copy).unwrap();
+    let version = AbilityVersion::from_package(&copy.package);
+    GrantRow {
+        agent_id: agent.into(),
+        ability: name.into(),
+        reach: version.reach.clone(),
+        reach_digest: version.reach_digest.clone(),
+        acts_allowed: version.acts,
+        picks: Picks {
+            sites: version.reach.sites.clone(),
+            apps: version
+                .reach
+                .apps
+                .iter()
+                .map(|app| app.title.clone())
+                .collect(),
+            stores: version
+                .reach
+                .stores
+                .iter()
+                .map(|store| (store.clone(), vec!["picked".into()]))
+                .collect(),
+        },
+        granted_at_ms: 10,
+        machine_uuid: None,
+    }
+}
+
 async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
     let frame = settings(
         planes,
@@ -565,6 +598,9 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
     )
     .await
     .unwrap();
+    // The revoked version keeps a saved covering grant: the row reads
+    // `granted` and `unavailable` at once.
+    seed(&install, covering_grant(&install, AGENT, SAMPLE_REVOKED));
 
     let planes = linux_list_planes(&home, &install);
     let frame = recorded_list_frame(&planes).await;
@@ -572,18 +608,19 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     let abilities = reply["result"]["abilities"].as_array().unwrap();
     assert_eq!(abilities.len(), 7, "{reply}");
-    for (name, code) in [
-        (SAMPLE_CHANGED, "ability_changed"),
-        (SAMPLE_REVOKED, "ability_version_revoked"),
-        (SAMPLE_UNLISTED, "platform_unlisted"),
-        (SAMPLE_UNENFORCEABLE, "reach_unenforceable"),
+    for (name, code, state, durable) in [
+        (SAMPLE_CHANGED, "ability_changed", "none", false),
+        (SAMPLE_REVOKED, "ability_version_revoked", "granted", true),
+        (SAMPLE_UNLISTED, "platform_unlisted", "none", false),
+        (SAMPLE_UNENFORCEABLE, "reach_unenforceable", "none", false),
     ] {
         let row = abilities
             .iter()
             .find(|row| row["ability"] == name)
             .unwrap_or_else(|| panic!("{name} is not listed: {reply}"));
         assert_eq!(row["unavailable"], code, "{name}: {row}");
-        assert_eq!(row["state"], "none", "{name}: {row}");
+        assert_eq!(row["state"], state, "{name}: {row}");
+        assert_eq!(row["durable"], durable, "{name}: {row}");
     }
     assert!(
         abilities

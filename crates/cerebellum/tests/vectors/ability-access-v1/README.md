@@ -16,7 +16,7 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 | `choices` | `choices.ungranted` has no `picks`; `choices.granted` returns the saved pick. `choices.calendar-disappeared` has `picks: {}` because the only picked calendar is gone, even though another calendar still lists. |
 | `grant` | `grant` confirms the choice and returns `granted`. Submit the `reach_digest` and option ID from `choices` without modifying them. |
 | `get` | `get.none` before grant and after revoke; `get.granted` after grant. |
-| `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. `list.unavailable` shows four catalog-installed rows that cannot be used, one per `unavailable` code (`ability_changed`, `ability_version_revoked`, `platform_unlisted`, `reach_unenforceable`); `list.unavailable-host` shows a catalog-installed row with `ability_host_unavailable`. Both reuse the `list` request. |
+| `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. `list.unavailable` shows four catalog-installed rows that cannot be used, one per `unavailable` code (`ability_changed`, `ability_version_revoked`, `platform_unlisted`, `reach_unenforceable`); `list.unavailable-host` shows a catalog-installed row with `ability_host_unavailable`. Both reuse the `list` request. The revoked row keeps its covering grant, so a row can read `granted` and `unavailable` at once. |
 | `revoke` | `revoke` returns `none`. |
 
 Each `list` row and successful `choices` reply includes the ability's manifest
