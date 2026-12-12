@@ -323,3 +323,32 @@ fn an_invalid_package_is_not_a_missing_package() {
     );
     assert_eq!(snapshot(&store), before);
 }
+
+#[test]
+fn a_catalog_revoke_reaches_the_first_lookup_after_a_restart() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    // A fresh store has tracked no pair yet, as after a restart.
+    let store = home.store(Some(MACHINE));
+    let NamedResolution::Resolved { grant, .. } = store
+        .resolve_named(
+            AGENT,
+            ABILITY,
+            || Ok::<_, Infallible>(Some(())),
+            |_| BTreeSet::new(),
+            |_| {},
+        )
+        .unwrap()
+    else {
+        panic!("the granted ability resolves");
+    };
+    assert!(grant.row.is_some());
+
+    store.invalidate_catalog(|ability| ability == ABILITY);
+
+    assert_ne!(
+        snapshot(&store).stamp,
+        grant.stamp,
+        "a call bound to the lookup's stamp must fail its first check"
+    );
+}

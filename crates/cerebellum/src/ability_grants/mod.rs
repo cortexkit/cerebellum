@@ -232,12 +232,24 @@ impl AbilityGrants {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
-        let snapshot = self.snapshot_locked(&state, &stored, &pair);
+        Ok(self.tracked_snapshot_locked(&mut state, &stored, &pair))
+    }
+
+    /// A snapshot whose pair a later catalog revoke or lock loss can find.
+    /// Untracked pairs are skipped by invalidation, so the first call after a
+    /// restart would keep running past a revoke that lands before its first check.
+    fn tracked_snapshot_locked(
+        &self,
+        state: &mut ProcessState,
+        stored: &Rows,
+        pair: &Pair,
+    ) -> Snapshot {
+        let snapshot = self.snapshot_locked(state, stored, pair);
         // Track the pair before its caller can bind an invocation to this stamp.
         if snapshot.row.is_some() {
-            state.generations.entry(pair).or_default();
+            state.generations.entry(pair.clone()).or_default();
         }
-        Ok(snapshot)
+        snapshot
     }
 
     pub(crate) fn check_usable(&self) -> Result<(), StoreError> {

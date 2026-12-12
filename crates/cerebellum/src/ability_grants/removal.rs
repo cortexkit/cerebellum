@@ -107,7 +107,7 @@ impl AbilityGrants {
         let resolution = match resolve() {
             Ok(Some(ability)) => NamedResolution::Resolved {
                 ability,
-                grant: Box::new(self.snapshot_locked(state, &stored, pair)),
+                grant: Box::new(self.tracked_snapshot_locked(state, &stored, pair)),
             },
             Err(error) => NamedResolution::Invalid(error),
             Ok(None) => {
