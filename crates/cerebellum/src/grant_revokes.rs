@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{permissions, Planes};
 
@@ -115,12 +115,21 @@ struct Confirmation {
 
 type BusResult<T> = Result<T, ()>;
 type BusFuture<'a, T> = Pin<Box<dyn Future<Output = BusResult<T>> + Send + 'a>>;
+type OpenReader<'a> = Pin<Box<dyn Future<Output = Result<Box<dyn Reader>, Failure>> + Send + 'a>>;
+
+enum Failure {
+    Connection,
+    Reader,
+}
 
 trait Transport: Send + Sync {
-    fn open(&self) -> BusFuture<'_, Box<dyn Reader>>;
+    fn open(&self, deadline: Instant) -> OpenReader<'_>;
 }
 
 trait Reader: Send {
+    fn failure(&self) -> Failure {
+        Failure::Reader
+    }
     fn empty(&mut self) -> BusFuture<'_, bool>;
     fn next(&mut self) -> BusFuture<'_, Box<dyn Delivery>>;
     fn confirm<'a>(&'a mut self, confirmation: &'a Confirmation) -> BusFuture<'a, ()>;
@@ -171,17 +180,23 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
     loop {
         let step = async {
             if reader.is_none() {
-                reader = Some(bounded(transport.open()).await?);
+                reader = Some(transport.open(Instant::now() + BUS_DEADLINE).await?);
             }
-            read_one(reader.as_mut().expect("opened").as_mut(), &planes, gauges).await
+            let reader = reader.as_mut().expect("opened").as_mut();
+            read_one(reader, &planes, gauges)
+                .await
+                .map_err(|()| reader.failure())
         };
-        if step.await.is_ok() {
-            backoff = INITIAL_BACKOFF;
-        } else {
-            gauges.failures.fetch_add(1, Relaxed);
-            reader = None;
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+        match step.await {
+            Ok(()) => backoff = INITIAL_BACKOFF,
+            Err(error) => {
+                if matches!(error, Failure::Reader) {
+                    gauges.failures.fetch_add(1, Relaxed);
+                }
+                reader = None;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
         }
     }
 }

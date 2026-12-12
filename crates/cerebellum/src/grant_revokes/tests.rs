@@ -14,6 +14,7 @@ const SAMPLE_CONFIRMATION: &[u8] = br#"{"revoke_id": "rvk_42", "grant_id": "grt_
 struct BusState {
     body: Option<Vec<u8>>,
     offline: bool,
+    attach_refused: bool,
     fail_confirm: bool,
     fail_ack: bool,
     stale_after_ack: bool,
@@ -33,10 +34,13 @@ impl FakeBus {
 }
 
 impl Transport for FakeBus {
-    fn open(&self) -> BusFuture<'_, Box<dyn Reader>> {
+    fn open(&self, _deadline: Instant) -> OpenReader<'_> {
         Box::pin(async {
-            if self.0.lock().unwrap().offline {
-                Err(())
+            let state = self.0.lock().unwrap();
+            if state.offline {
+                Err(Failure::Connection)
+            } else if state.attach_refused {
+                Err(Failure::Reader)
             } else {
                 Ok(Box::new(self.clone()) as Box<dyn Reader>)
             }
@@ -306,6 +310,33 @@ pub(crate) fn offline(planes: &Planes) -> tokio::task::JoinHandle<()> {
 
 pub(crate) fn recovering(planes: &Planes) -> tokio::task::JoinHandle<()> {
     startup_bus(planes, true)
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_durable_attach_refusals_but_not_shared_connection_failures() {
+    let (planes, _, _) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    store.revoke_drain.begin();
+    let bus = FakeBus::default();
+    bus.set_offline(true);
+    bus.0.lock().unwrap().attach_refused = true;
+    let gauges = Arc::new(Gauges::default());
+    let reader = tokio::spawn({
+        let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
+        async move { run(bus, planes, &gauges).await }
+    });
+    tokio::time::sleep(INITIAL_BACKOFF / 2).await;
+    assert_eq!(gauges.failures.load(Relaxed), 0);
+    assert!(!store.revoke_drain.ready());
+
+    bus.set_offline(false);
+    tokio::time::sleep(INITIAL_BACKOFF).await;
+    assert_eq!(gauges.failures.load(Relaxed), 1);
+    assert!(!store.revoke_drain.ready());
+    bus.0.lock().unwrap().attach_refused = false;
+    store.revoke_drain.wait().await;
+    assert!(store.revoke_drain.ready());
+    reader.abort();
 }
 
 fn startup_bus(planes: &Planes, recover: bool) -> tokio::task::JoinHandle<()> {

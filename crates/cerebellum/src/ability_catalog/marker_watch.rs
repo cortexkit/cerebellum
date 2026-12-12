@@ -5,7 +5,6 @@ pub(super) mod test_bus;
 
 use std::{
     future::{pending, Future},
-    path::PathBuf,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -13,16 +12,20 @@ use std::{
     },
 };
 
-use cortexkit_bus_client::{BucketItem, BucketWatch, BusClient, BusClientOptions, ConnectionState};
+use cortexkit_bus_client::ConnectionState;
+#[cfg(not(test))]
+use cortexkit_bus_client::{BucketItem, BucketWatch, BusClient};
 use serde_json::{json, Map, Value};
-use subc_client_rs::{consumer::ConsumerOptions, SubcConsumer};
+#[cfg(not(test))]
+use tokio::task::JoinHandle;
 use tokio::{
     sync::{watch, Notify, Semaphore},
-    task::JoinHandle,
     time::Instant,
 };
 
 use super::{reader::CHECK_READ_BUDGET, reconcile::reporting, Consumer};
+#[cfg(not(test))]
+use crate::module_runtime::shared_bus::SharedBus;
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -58,30 +61,21 @@ impl Triggers {
     }
 }
 
+#[cfg(not(test))]
 pub(crate) struct Task(JoinHandle<()>);
 
+#[cfg(not(test))]
 impl Drop for Task {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-pub(crate) fn start(consumer: Arc<Consumer>, config: &crate::ModuleConfig) -> Task {
-    let path = config.connection_file_path.clone();
-    let module = config.module_id.clone();
+#[cfg(not(test))]
+pub(crate) fn start(consumer: Arc<Consumer>, bus: Arc<SharedBus>) -> Task {
     Task(tokio::spawn(async move {
-        run(&consumer, || connect_bus(path.clone(), module.clone())).await;
+        run(&consumer, || bus.acquire()).await;
     }))
-}
-
-async fn connect_bus(path: PathBuf, module: String) -> Result<BusClient, ()> {
-    let subc = SubcConsumer::connect(&path, ConsumerOptions::default())
-        .await
-        .map_err(|_| ())?;
-    let options = BusClientOptions::new(module).map_err(|_| ())?;
-    BusClient::connect(Arc::new(subc), options)
-        .await
-        .map_err(|_| ())
 }
 
 trait Bus {
@@ -90,7 +84,8 @@ trait Bus {
     fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, ()>>;
 }
 
-impl Bus for BusClient {
+#[cfg(not(test))]
+impl Bus for Arc<BusClient> {
     fn state(&self) -> watch::Receiver<ConnectionState> {
         self.connection_state()
     }
@@ -112,6 +107,7 @@ trait Markers: Send {
     fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, ()>>;
 }
 
+#[cfg(not(test))]
 impl Markers for BucketWatch {
     fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, ()>> {
         Box::pin(async {
@@ -182,7 +178,6 @@ async fn watch_bus<B: Bus, F: Future<Output = Result<B, ()>>>(
             // authorize another dial after terminal credential failure.
             retry = consumer.triggers.retry_connection.notified();
         }
-        REFUSALS.fetch_add(1, Relaxed);
         retry.await;
     }
 }
@@ -209,7 +204,7 @@ async fn watch_connection(
             bus.markers()
                 .await
                 .inspect_err(|()| {
-                    REFUSALS.fetch_add(1, Relaxed);
+                    record_watch_refusal(&state, &replacements);
                 })
                 .ok()
         } else {
@@ -246,11 +241,23 @@ async fn watch_connection(
                 }
                 Ok(_) => {}
                 Err(()) => {
-                    REFUSALS.fetch_add(1, Relaxed);
+                    record_watch_refusal(&state, &replacements);
                     watch = None;
                 }
             }
         }
+    }
+}
+
+fn record_watch_refusal(
+    state: &watch::Receiver<ConnectionState>,
+    replacements: &watch::Receiver<u64>,
+) {
+    // Connection loss belongs to the shared dial's health, not the bucket's.
+    if *state.borrow() == ConnectionState::Connected
+        && matches!(replacements.has_changed(), Ok(false))
+    {
+        REFUSALS.fetch_add(1, Relaxed);
     }
 }
 

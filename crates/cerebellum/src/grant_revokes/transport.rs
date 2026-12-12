@@ -1,12 +1,12 @@
 #[cfg(not(test))]
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 #[cfg(not(test))]
-use cortexkit_bus_client::{BusClient, BusClientOptions, EventDelivery, EventItem, EventReader};
+use crate::module_runtime::shared_bus::SharedBus;
+#[cfg(not(test))]
+use cortexkit_bus_client::{BusClient, ConnectionState, EventDelivery, EventItem, EventReader};
 use cortexkit_bus_naming::EventSubject;
 use sha2::{Digest, Sha256};
-#[cfg(not(test))]
-use subc_client_rs::{consumer::ConsumerOptions, SubcConsumer};
 
 use super::*;
 
@@ -29,39 +29,54 @@ impl Drop for Running {
 }
 
 #[cfg(not(test))]
-pub(crate) fn start(connection_file: PathBuf, planes: Planes) -> Running {
+pub(crate) fn start(bus: Arc<SharedBus>, planes: Planes) -> Running {
     planes.management.agent_grants().revoke_drain.begin();
-    Running(tokio::spawn(run(Bus(connection_file), planes, &GAUGES)))
+    Running(tokio::spawn(run(Bus(bus), planes, &GAUGES)))
 }
 
 #[cfg(not(test))]
-struct Bus(PathBuf);
+struct Bus(Arc<SharedBus>);
 
 #[cfg(not(test))]
 impl Transport for Bus {
-    fn open(&self) -> BusFuture<'_, Box<dyn Reader>> {
-        Box::pin(async {
-            let subc = SubcConsumer::connect(&self.0, ConsumerOptions::default())
+    fn open(&self, deadline: Instant) -> OpenReader<'_> {
+        Box::pin(async move {
+            let client = tokio::time::timeout_at(deadline, self.0.acquire())
                 .await
-                .map_err(|_| ())?;
-            let options = BusClientOptions::new("cerebellum").map_err(|_| ())?;
-            let client = BusClient::connect(Arc::new(subc), options)
+                .map_err(|_| Failure::Connection)?
+                .map_err(|()| Failure::Connection)?;
+            let events = tokio::time::timeout_at(deadline, client.event_reader(DURABLE))
                 .await
-                .map_err(|_| ())?;
-            let events = client.event_reader(DURABLE).await.map_err(|_| ())?;
+                .map_err(|_| failure(&client))?
+                .map_err(|_| failure(&client))?;
             Ok(Box::new(Subscription { client, events }) as Box<dyn Reader>)
         })
     }
 }
 
 #[cfg(not(test))]
+fn failure(client: &BusClient) -> Failure {
+    if *client.connection_state().borrow() == ConnectionState::Connected
+        && client.connection_changes().has_changed().is_ok()
+    {
+        Failure::Reader
+    } else {
+        Failure::Connection
+    }
+}
+
+#[cfg(not(test))]
 struct Subscription {
-    client: BusClient,
+    client: Arc<BusClient>,
     events: EventReader,
 }
 
 #[cfg(not(test))]
 impl Reader for Subscription {
+    fn failure(&self) -> Failure {
+        failure(&self.client)
+    }
+
     fn empty(&mut self) -> BusFuture<'_, bool> {
         Box::pin(async {
             // ckbus provisions this durable with the literal revoke subject.

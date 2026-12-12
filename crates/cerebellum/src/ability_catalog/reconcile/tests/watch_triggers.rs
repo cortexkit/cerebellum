@@ -541,22 +541,15 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
 #[tokio::test]
 async fn initial_dial_failure_parks_until_an_inbound_trigger() {
     let rig = Rig::new();
-    let before = health(&rig)["ability_install_watch_refused"]
-        .as_u64()
-        .unwrap();
     let (bus, mut driver) = FakeBus::new(false);
     let dial = Notify::new();
     let work = async {
         dial.notified().await;
-        assert!(
-            health(&rig)["ability_install_watch_refused"]
-                .as_u64()
-                .unwrap()
-                > before
-        );
+        tokio::task::yield_now().await;
         assert!(driver.opened.try_recv().is_err());
         assert_eq!(rig.methods(INSTALL), 0);
         rig.list().await;
+        dial.notified().await;
         assert!(driver.opened.recv().await.unwrap().is_some());
         assert_eq!(
             rig.methods(INSTALL),
