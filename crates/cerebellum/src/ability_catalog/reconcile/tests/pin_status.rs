@@ -248,7 +248,7 @@ async fn tombstone_invalidates_running_and_not_yet_bound_guards_without_changing
         Err(GuardRefusal::GrantChanged)
     );
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), waiter)
+        tokio::time::timeout(Duration::from_secs(30), waiter)
             .await
             .unwrap(),
         GuardRefusal::GrantChanged

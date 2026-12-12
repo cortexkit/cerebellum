@@ -422,7 +422,8 @@ pub(super) async fn settings(planes: &Planes, method: &str, params: Value) -> Fr
     crate::handle_frame_for_test(frame, &writer, planes)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), outgoing.recv())
+    // A hang guard only: a cold Windows runner can take over 2 s to answer.
+    tokio::time::timeout(Duration::from_secs(30), outgoing.recv())
         .await
         .unwrap()
         .unwrap()
@@ -510,7 +511,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         let install = install.clone();
         async move { run(&install, &route, "2").await }
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while install
             .grants
             .snapshot("agent", ROOT)
@@ -584,7 +585,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     assert_eq!(reply(&builtin)["result"]["state"], "none");
 
     fs::remove_dir(&path).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while install.committing.load(Acquire) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
