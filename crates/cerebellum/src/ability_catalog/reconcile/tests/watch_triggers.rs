@@ -322,7 +322,9 @@ async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
     .await;
 }
 
-#[tokio::test]
+// Test refresh-before-lookup ordering without measuring how long blocking
+// package verification and commit take on the test machine.
+#[tokio::test(start_paused = true)]
 async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
     let rig = Rig::new();
     let before = health(&rig)["ability_install_watch_refused"]
