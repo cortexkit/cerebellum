@@ -291,6 +291,13 @@ export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/
 # card wording (recorded in the same audit file as the Linux keys).
 export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approval-review/v1@c9386cc6"
 
+# Installed abilities from the catalog: the package host, the copy store, the
+# catalog consumer and its reconciler, and use reports. Minted by SUBC after
+# its review and re-reviews (audits/abilities-2-*.md), with Ufuk's approval of
+# the install and refusal text. The reviewed commit must stay an ancestor of
+# the release commit, and any later change under those paths goes back to SUBC.
+export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@29bedaea"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
@@ -337,7 +344,7 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
-  # Installed ability execution. There is no default until SUBC supplies a revision.
+  # Installed ability execution.
   CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
   CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION
