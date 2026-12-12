@@ -22,7 +22,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{reader::CHECK_READ_BUDGET, Consumer};
+use super::{reader::CHECK_READ_BUDGET, reconcile::reporting, Consumer};
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +30,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
     metrics.insert(WATCH_REFUSED.into(), json!(REFUSALS.load(Relaxed)));
+    reporting::add_health_metrics(metrics);
 }
 
 pub(crate) struct Triggers {
@@ -196,6 +197,9 @@ async fn watch_connection(
     loop {
         let connected = *state.borrow_and_update() == ConnectionState::Connected;
         replacements.borrow_and_update();
+        let mut reports = connected
+            .then(|| consumer.installations().map(reporting::Connection::new))
+            .flatten();
         let mut watch = if connected {
             let _ = consumer
                 .reconcile_installations(None, Instant::now() + CHECK_READ_BUDGET)
@@ -221,6 +225,12 @@ async fn watch_connection(
                 change = state.changed() => {
                     if change.is_err() { return; }
                     break;
+                }
+                () = reporting::Connection::ready(reports.as_ref()) => {
+                    if let Some(reports) = &mut reports {
+                        reports.drain(consumer).await;
+                    }
+                    continue;
                 }
                 delivery = next_marker(&mut watch) => delivery,
             };

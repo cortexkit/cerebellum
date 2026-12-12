@@ -150,6 +150,9 @@ impl Pending {
 
 pub(super) struct Records(PathBuf);
 
+const USE_LEDGER_FILE: &str = "use-ledger.json";
+pub(crate) const USE_LEDGER_FORMAT: DurableFormat = DurableFormat::new("ability-use-ledger", 1);
+
 impl Records {
     pub(super) fn at_data_home(home: &Path) -> Self {
         Self(module_directory(home).join("abilities"))
@@ -187,6 +190,18 @@ impl Records {
         markers: &std::collections::BTreeSet<GrantPair>,
     ) -> io::Result<()> {
         self.write(WITHDRAWN_FILE, WITHDRAWN_FORMAT, markers)
+    }
+
+    pub(super) fn use_ledger(&self) -> io::Result<super::reporting::Ledger> {
+        let directory = match Directory::open(&self.0, false) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+            other => other?,
+        };
+        Ok(read(&directory, USE_LEDGER_FILE, USE_LEDGER_FORMAT)?.unwrap_or_default())
+    }
+
+    pub(super) fn write_use_ledger(&self, ledger: &super::reporting::Ledger) -> io::Result<()> {
+        self.write(USE_LEDGER_FILE, USE_LEDGER_FORMAT, ledger)
     }
 
     fn write(&self, name: &str, format: DurableFormat, record: &impl Serialize) -> io::Result<()> {

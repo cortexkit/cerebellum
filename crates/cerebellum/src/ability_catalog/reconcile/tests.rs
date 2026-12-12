@@ -5,6 +5,7 @@ use cortexkit_test_support::ScratchDir;
 mod grant_effects;
 mod lookup;
 mod pin_status;
+mod use_reports;
 mod watch_triggers;
 
 use super::{
@@ -449,7 +450,7 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
     fs::write(&grants, original_grants).unwrap();
     let previous = install.applied.get();
     let mut blocked = next(2, &[], vec![]);
-    blocked.ack = Err(CallError::Refused(BLOCKED.into()));
+    blocked.ack = Err(CallError::Refused(BLOCKED.into(), None));
     assert_eq!(
         run(&install, &blocked, "marker-1").await.unwrap_err(),
         Failure::new(Some("next"), BLOCKED)
@@ -485,7 +486,7 @@ async fn a_different_ack_refusal_is_retried_without_restaging_while_the_reply_is
     let install = home.load();
     let (root, pin) = packages(ROOT, "1.0.0", "a", true);
     let mut refused = next(2, std::slice::from_ref(&pin), vec![root]);
-    refused.ack = Err(CallError::Refused("peer_build_too_old".into()));
+    refused.ack = Err(CallError::Refused("peer_build_too_old".into(), None));
     assert_eq!(
         run(&install, &refused, "2").await.unwrap_err().code,
         "peer_build_too_old"
@@ -653,7 +654,7 @@ async fn revoked_mark_survives_blocked_replacement_and_locked_only_restart() {
     degraded["pinned_status"] = json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
     let mut reply = next(1, &[], vec![]);
     reply.generation["active"] = degraded;
-    reply.ack = Err(CallError::Refused(BLOCKED.into()));
+    reply.ack = Err(CallError::Refused(BLOCKED.into(), None));
     assert_eq!(
         run(&install, &reply, "status").await.unwrap_err().code,
         BLOCKED

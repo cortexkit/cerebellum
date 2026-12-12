@@ -202,7 +202,7 @@ impl CatalogReadRoute for Catalog {
             };
             match self.change {
                 Some(Change::Refuse(at, code)) if at == path => {
-                    return Err(CallError::Refused(code.into()))
+                    return Err(CallError::Refused(code.into(), None))
                 }
                 Some(Change::FlipByte(at)) if at == path => bytes[0] ^= 1,
                 Some(Change::Shorten(at)) if at == path => {

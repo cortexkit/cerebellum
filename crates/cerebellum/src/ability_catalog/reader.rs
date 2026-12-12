@@ -12,7 +12,7 @@ pub(crate) const CHECK_READ_BUDGET: Duration = Duration::from_secs(19);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CallError {
-    Refused(String),
+    Refused(String, Option<Value>),
     Transport,
 }
 
@@ -88,7 +88,7 @@ impl<'a> CatalogReader<'a> {
                 .map_err(|_| ReadError::Deadline)?;
             self.check_deadline()?;
             let reply = reply.map_err(|error| match &error {
-                CallError::Refused(code)
+                CallError::Refused(code, _)
                     if code == "blob_corrupt"
                         || (expected_size.is_some() && code == "member_not_found") =>
                 {

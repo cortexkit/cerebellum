@@ -82,9 +82,11 @@ impl Consumer {
             .installations
             .as_ref()
             .ok_or_else(reconcile::storage_unavailable)?;
-        reconciling
+        let result = reconciling
             .reconcile(self.opener.as_ref(), marker, deadline)
-            .await
+            .await;
+        reconciling.wake_reports();
+        result
     }
 }
 

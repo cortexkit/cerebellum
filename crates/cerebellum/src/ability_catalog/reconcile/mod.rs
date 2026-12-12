@@ -3,11 +3,12 @@
 mod commit;
 mod generation;
 mod records;
+pub(super) mod reporting;
 mod selection;
 mod snapshot;
 mod stage;
 
-pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT, WITHDRAWN_FORMAT};
+pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT, USE_LEDGER_FORMAT, WITHDRAWN_FORMAT};
 pub(crate) use selection::{
     builtin, catalog, installations, retryable_error, CatalogIdentity, SelectedCopy, SelectionError,
 };
@@ -134,6 +135,7 @@ pub(crate) struct Reconciler {
     grants: Arc<AbilityGrants>,
     events: Arc<Publisher>,
     reports: Intents,
+    report_locks: Mutex<reporting::Locks>,
     #[cfg(test)]
     host_review_override: Mutex<Option<bool>>,
     #[cfg(test)]
@@ -175,6 +177,7 @@ impl Reconciler {
             grants,
             events,
             reports: Intents::default(),
+            report_locks: Mutex::default(),
             #[cfg(test)]
             host_review_override: Mutex::new(None),
             #[cfg(test)]
@@ -245,6 +248,13 @@ impl Reconciler {
         if read.revision < applied.revision {
             return Ok(());
         }
+        let older_than_pending = state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| read.revision < pending.target.revision);
+        if !older_than_pending {
+            self.read_report_locks(&read);
+        }
         // A terminal status belongs to the applied pin even if the replacement's
         // ack is unresolved or refused. Persist it without changing grants or copies.
         let mut marked = (*applied).clone();
@@ -252,11 +262,7 @@ impl Reconciler {
         if marked != *applied {
             applied = self.publish(marked).map_err(Failure::record)?;
         }
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| read.revision < pending.target.revision)
-        {
+        if older_than_pending {
             // A delayed view cannot resolve the ack for a newer staged generation.
             return Ok(());
         }
@@ -400,7 +406,7 @@ impl Reconciler {
         .map_err(|_| Failure::new(Some(id), DEADLINE))?;
         match reply {
             Ok(reply) if ack_matches(&reply, id) => Ok(()),
-            Err(CallError::Refused(code)) => {
+            Err(CallError::Refused(code, _)) => {
                 if code == BLOCKED {
                     state.blocked = Some(Blocked {
                         generation_id: id.into(),
@@ -458,7 +464,7 @@ impl Reconciler {
 
 fn call_code(error: CallError) -> String {
     match error {
-        CallError::Refused(code) => code,
+        CallError::Refused(code, _) => code,
         CallError::Transport => UNAVAILABLE.into(),
     }
 }

@@ -94,6 +94,7 @@ impl Reconciler {
             self.sweep_startup(&applied, None);
         }
         self.committing.store(false, super::Release);
+        self.reports.changed();
         Ok(applied)
     }
 

@@ -310,7 +310,7 @@ async fn refuses_a_complete_blob_with_wrong_hash() {
 
 #[tokio::test]
 async fn treats_only_corrupt_blobs_and_missing_inventory_members_as_mismatches() {
-    let refusal = |code: &str| Err(CallError::Refused(code.into()));
+    let refusal = |code: &str| Err(CallError::Refused(code.into(), None));
     let mut script = Script::new([
         blob(ARCHIVE_HASH, 0, refusal("blob_corrupt")),
         member(ARCHIVE_HASH, 0, refusal("member_not_found")),
@@ -332,17 +332,23 @@ async fn treats_only_corrupt_blobs_and_missing_inventory_members_as_mismatches()
     );
     assert_eq!(
         reader.read_blob(ARCHIVE_HASH).await,
-        Err(ReadError::Call(CallError::Refused("blob_unknown".into())))
+        Err(ReadError::Call(CallError::Refused(
+            "blob_unknown".into(),
+            None
+        )))
     );
     assert_eq!(
         reader
             .read_member(ARCHIVE_HASH, MEMBER_PATH, 1, &digest(b"a"))
             .await,
-        Err(ReadError::Call(CallError::Refused("blob_not_found".into())))
+        Err(ReadError::Call(CallError::Refused(
+            "blob_not_found".into(),
+            None
+        )))
     );
     assert_eq!(
         reader.read_blob(ARCHIVE_HASH).await,
-        Err(ReadError::Call(CallError::Refused("blob_io".into())))
+        Err(ReadError::Call(CallError::Refused("blob_io".into(), None)))
     );
     assert_eq!(
         reader.read_blob(ARCHIVE_HASH).await,

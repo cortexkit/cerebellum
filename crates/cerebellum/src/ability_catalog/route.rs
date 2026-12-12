@@ -142,7 +142,7 @@ impl CatalogReadRoute for DaemonRoute {
                 FrameType::Error => {
                     let error: ErrorBody =
                         serde_json::from_slice(&reply.body).map_err(|_| CallError::Transport)?;
-                    Err(CallError::Refused(error.code))
+                    Err(CallError::Refused(error.code, error.detail))
                 }
                 _ => Err(CallError::Transport),
             }

@@ -45,6 +45,14 @@ impl CatalogOpener for Script {
 
 impl CatalogReadRoute for Script {
     fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+        if matches!(
+            method,
+            "catalog.use_set" | "catalog.use_clear" | "catalog.use_sync"
+        ) {
+            return Box::pin(async {
+                Ok(json!({"generation": 1, "incarnation": "nonce", "noop": false}))
+            });
+        }
         if method != INSTALL {
             return self.route.call(method, params);
         }

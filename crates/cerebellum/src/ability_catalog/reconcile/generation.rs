@@ -118,6 +118,13 @@ impl GenerationRead {
         });
     }
 
+    pub(super) fn locked_incarnations(&self) -> BTreeMap<String, String> {
+        self.locked
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.incarnation.clone()))
+            .collect()
+    }
+
     pub(super) fn mark_revoked(&self, snapshot: &mut AppliedSnapshot) {
         for generation in self.active.iter().chain(&self.ready) {
             generation.mark_revoked(snapshot);

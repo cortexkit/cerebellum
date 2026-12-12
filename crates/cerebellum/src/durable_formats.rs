@@ -44,6 +44,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::ability_catalog::reconcile::APPLIED_FORMAT,
         crate::ability_catalog::reconcile::PENDING_FORMAT,
         crate::ability_catalog::reconcile::WITHDRAWN_FORMAT,
+        crate::ability_catalog::reconcile::USE_LEDGER_FORMAT,
         // A separate tree keeps rollback to builds predating this optional
         // store a plain swap: their staging gate ignores this tree's floor.
         crate::private_content::PRIVATE_CONTENT_FORMAT,
@@ -101,12 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn ability_install_and_withdrawn_record_readers_are_listed() {
+    fn ability_install_withdrawn_and_use_ledger_readers_are_listed() {
         use cerebellum_core::format_floor::DurableFormat;
 
         let formats = readable_formats();
         assert!(formats.contains(&DurableFormat::new("ability-install-applied", 1)));
         assert!(formats.contains(&DurableFormat::new("ability-install-pending", 1)));
         assert!(formats.contains(&DurableFormat::new("ability-install-withdrawn", 1)));
+        assert!(formats.contains(&DurableFormat::new("ability-use-ledger", 1)));
     }
 }
