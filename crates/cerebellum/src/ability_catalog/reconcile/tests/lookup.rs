@@ -2,6 +2,7 @@ use super::{
     grant_effects::{invoke, reply, row, seed, settings},
     *,
 };
+use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
 
 mod key_isolation;
@@ -454,4 +455,203 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     assert_eq!(install.grants.snapshot(AGENT, ROOT).unwrap(), before);
     assert!(install.events.drain_queued_access_changes().is_empty());
     assert!(install.reports.queued().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+const SAMPLE_CHANGED: &str = "@acme/ability-sample-changed";
+#[cfg(target_os = "linux")]
+const SAMPLE_REVOKED: &str = "@acme/ability-sample-revoked";
+#[cfg(target_os = "linux")]
+const SAMPLE_UNLISTED: &str = "@acme/ability-sample-unlisted";
+#[cfg(target_os = "linux")]
+const SAMPLE_UNENFORCEABLE: &str = "@acme/ability-sample-unenforceable";
+const SAMPLE_HOST: &str = "@acme/ability-sample-host";
+
+fn vectors_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ability-access-v1")
+}
+
+// Byte-for-byte check in the style of the management samples test: the file
+// ends in an editor newline that is not part of the frame body, and its hash
+// must appear in SHA256SUMS.
+fn recorded_list_reply(name: &str) -> Vec<u8> {
+    let bytes = std::fs::read(vectors_dir().join(format!("management/{name}.reply.json")))
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let checksum = format!(
+        "{:x}  management/{name}.reply.json",
+        <sha2::Sha256 as sha2::Digest>::digest(&bytes)
+    );
+    assert!(
+        std::fs::read_to_string(vectors_dir().join("SHA256SUMS"))
+            .unwrap()
+            .lines()
+            .any(|line| line == checksum),
+        "{name} does not match SHA256SUMS"
+    );
+    bytes.strip_suffix(b"\n").expect("vector newline").to_vec()
+}
+
+fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Planes {
+    let mut planes = planes(home, install);
+    // Built-in rows must not depend on the host running the test.
+    std::sync::Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .platform = cerebellum_ability::Platform::Linux;
+    planes
+}
+
+// A saved covering grant for an installed ability, mirroring the
+// grant_effects row helper for an arbitrary catalog name.
+fn covering_grant(install: &std::sync::Arc<Reconciler>, agent: &str, name: &str) -> GrantRow {
+    let applied = install.applied.get();
+    let copy = install.copies.load(&applied.packages[name].copy).unwrap();
+    let version = AbilityVersion::from_package(&copy.package);
+    GrantRow {
+        agent_id: agent.into(),
+        ability: name.into(),
+        reach: version.reach.clone(),
+        reach_digest: version.reach_digest.clone(),
+        acts_allowed: version.acts,
+        picks: Picks {
+            sites: version.reach.sites.clone(),
+            apps: version
+                .reach
+                .apps
+                .iter()
+                .map(|app| app.title.clone())
+                .collect(),
+            stores: version
+                .reach
+                .stores
+                .iter()
+                .map(|store| (store.clone(), vec!["picked".into()]))
+                .collect(),
+        },
+        granted_at_ms: 10,
+        machine_uuid: None,
+    }
+}
+
+async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
+    let frame = settings(
+        planes,
+        "ability_access.list",
+        serde_json::json!({"agent_id": AGENT}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, subc_protocol::FrameType::Response);
+    frame
+}
+
+// The reviewed Linux build produces four of the five `unavailable` codes. The
+// fifth (`ability_host_unavailable`) masks the other three whenever the host
+// review key is unset, so it is recorded separately below.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unavailable_installed_rows_match_the_recorded_list_sample() {
+    let home = Home::new();
+    let install = home.load();
+    install.set_host_reviewed(true);
+    let (changed_bytes, changed_pin) = publish_fixture(
+        calendar_fixture(),
+        SAMPLE_CHANGED,
+        "1.0.0",
+        "inc-changed",
+        true,
+    );
+    let (revoked_bytes, revoked_pin) = publish_fixture(
+        calendar_fixture(),
+        SAMPLE_REVOKED,
+        "1.0.0",
+        "inc-revoked",
+        true,
+    );
+    let mut unlisted = calendar_fixture();
+    unlisted.ability["platforms"] = serde_json::json!(["macos"]);
+    unlisted.ck["body"]["ability"]["platforms"] = serde_json::json!(["macos"]);
+    let (unlisted_bytes, unlisted_pin) =
+        publish_fixture(unlisted, SAMPLE_UNLISTED, "1.0.0", "inc-unlisted", true);
+    let (unenforceable_bytes, unenforceable_pin) =
+        packages(SAMPLE_UNENFORCEABLE, "1.0.0", "inc-unenforceable", true);
+    let pins = [changed_pin, revoked_pin, unlisted_pin, unenforceable_pin];
+    // The locked register names a different incarnation for the changed
+    // ability, which marks exactly that entry unlocked.
+    let mut locked = pins.clone();
+    locked[0]["incarnation"] = serde_json::json!("elsewhere");
+    let mut active = generation("current", "active", &pins);
+    active["pinned_status"] = serde_json::json!([{
+        "state": "revoked", "name": SAMPLE_REVOKED, "version": "1.0.0",
+    }]);
+    run(
+        &install,
+        &Route::new(
+            view(1, active, vec![], &locked),
+            vec![
+                changed_bytes,
+                revoked_bytes,
+                unlisted_bytes,
+                unenforceable_bytes,
+            ],
+        ),
+        "1",
+    )
+    .await
+    .unwrap();
+    // The revoked version keeps a saved covering grant: the row reads
+    // `granted` and `unavailable` at once.
+    seed(&install, covering_grant(&install, AGENT, SAMPLE_REVOKED));
+
+    let planes = linux_list_planes(&home, &install);
+    let frame = recorded_list_frame(&planes).await;
+    assert_eq!(frame.body, recorded_list_reply("list.unavailable"));
+    let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    let abilities = reply["result"]["abilities"].as_array().unwrap();
+    assert_eq!(abilities.len(), 7, "{reply}");
+    for (name, code, state, durable) in [
+        (SAMPLE_CHANGED, "ability_changed", "none", false),
+        (SAMPLE_REVOKED, "ability_version_revoked", "granted", true),
+        (SAMPLE_UNLISTED, "platform_unlisted", "none", false),
+        (SAMPLE_UNENFORCEABLE, "reach_unenforceable", "none", false),
+    ] {
+        let row = abilities
+            .iter()
+            .find(|row| row["ability"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed: {reply}"));
+        assert_eq!(row["unavailable"], code, "{name}: {row}");
+        assert_eq!(row["state"], state, "{name}: {row}");
+        assert_eq!(row["durable"], durable, "{name}: {row}");
+    }
+    assert!(
+        abilities
+            .iter()
+            .filter(|row| row["ability"]
+                .as_str()
+                .is_some_and(|ability| ability.starts_with("@cortexkit/")))
+            .all(|row| row.get("unavailable").is_none()),
+        "built-in rows never carry unavailable: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn host_unreviewed_list_row_matches_the_recorded_sample() {
+    let home = Home::new();
+    let install = home.load();
+    let (bytes, pin) = publish_fixture(calendar_fixture(), SAMPLE_HOST, "1.0.0", "inc-host", true);
+    run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
+        .await
+        .unwrap();
+    install.set_host_reviewed(false);
+
+    let planes = linux_list_planes(&home, &install);
+    let frame = recorded_list_frame(&planes).await;
+    assert_eq!(frame.body, recorded_list_reply("list.unavailable-host"));
+    let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    let abilities = reply["result"]["abilities"].as_array().unwrap();
+    assert_eq!(abilities.len(), 4, "{reply}");
+    let row = abilities
+        .iter()
+        .find(|row| row["ability"] == SAMPLE_HOST)
+        .unwrap_or_else(|| panic!("{SAMPLE_HOST} is not listed: {reply}"));
+    assert_eq!(row["unavailable"], "ability_host_unavailable", "{row}");
 }

@@ -16,7 +16,7 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 | `choices` | `choices.ungranted` has no `picks`; `choices.granted` returns the saved pick. `choices.calendar-disappeared` has `picks: {}` because the only picked calendar is gone, even though another calendar still lists. |
 | `grant` | `grant` confirms the choice and returns `granted`. Submit the `reach_digest` and option ID from `choices` without modifying them. |
 | `get` | `get.none` before grant and after revoke; `get.granted` after grant. |
-| `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. |
+| `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. `list.unavailable` shows four catalog-installed rows that cannot be used, one per `unavailable` code (`ability_changed`, `ability_version_revoked`, `platform_unlisted`, `reach_unenforceable`); `list.unavailable-host` shows a catalog-installed row with `ability_host_unavailable`. Both reuse the `list` request. The revoked row keeps its covering grant, so a row can read `granted` and `unavailable` at once. |
 | `revoke` | `revoke` returns `none`. |
 
 Each `list` row and successful `choices` reply includes the ability's manifest
@@ -24,6 +24,11 @@ Each `list` row and successful `choices` reply includes the ability's manifest
 when turning on the ability. Both also include the package `version` and an
 `acts` boolean that is true if any operation can act. `list` reports package
 and grant information without reading personal stores or checking setup.
+`unavailable` appears only on catalog-installed ability rows; built-in rows
+never carry it. `list.unavailable` is recorded on Linux with the host review
+key set (`reach_unenforceable` only occurs on Linux, and `ability_host_unavailable`
+would mask the other codes when the key is unset); `list.unavailable-host` is
+recorded with the key unset.
 `get` still returns only `state` in its result.
 
 Each section in a successful `choices` reply includes `item_noun`, a lowercase
