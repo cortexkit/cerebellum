@@ -49,6 +49,7 @@ async fn package_host_release_key_isolated() {
         opener: Arc::new(route.clone()),
         copies: Some(install.copies.clone()),
         installations: Some(install.clone()),
+        triggers: Arc::default(),
     });
     let mut planes = planes(&home, &install);
     planes.catalog = Some(consumer.clone());

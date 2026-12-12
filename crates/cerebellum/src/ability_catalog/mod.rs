@@ -2,6 +2,7 @@
 
 mod check;
 pub(crate) mod copy_store;
+pub(crate) mod marker_watch;
 mod prefetch;
 pub(crate) mod reconcile;
 mod report_intent;
@@ -19,7 +20,7 @@ mod tests;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Principal, Priority};
 use tokio::{
     sync::mpsc,
@@ -38,6 +39,7 @@ pub(crate) struct Consumer {
     opener: Arc<dyn route::CatalogOpener>,
     pub(crate) copies: Option<Arc<copy_store::CopyStore>>,
     installations: Option<Arc<reconcile::Reconciler>>,
+    triggers: Arc<marker_watch::Triggers>,
 }
 
 impl Consumer {
@@ -63,6 +65,7 @@ impl Consumer {
             opener: Arc::new(route::DaemonCatalog::from_config(config)),
             copies,
             installations,
+            triggers: Arc::default(),
         }
     }
 
@@ -70,10 +73,6 @@ impl Consumer {
         self.installations.as_deref()
     }
 
-    #[allow(
-        dead_code,
-        reason = "The install watch and inbound triggers call this entry point"
-    )]
     pub(crate) async fn reconcile_installations(
         &self,
         marker: Option<&str>,
@@ -86,6 +85,23 @@ impl Consumer {
         reconciling
             .reconcile(self.opener.as_ref(), marker, deadline)
             .await
+    }
+}
+
+/// Refresh before looking up an applied ability, leaving at least half the
+/// inbound budget for whatever the caller does with the snapshot.
+pub(crate) async fn reconcile_in_call(planes: &Planes) {
+    let Some(consumer) = &planes.catalog else {
+        return;
+    };
+    consumer.triggers.wake_connection();
+    let Ok(inbound) = CALL_DEADLINE.try_with(|end| *end) else {
+        return;
+    };
+    let now = Instant::now();
+    let budget = (inbound.saturating_duration_since(now) / 2).min(Duration::from_secs(5));
+    if !budget.is_zero() {
+        let _ = consumer.reconcile_installations(None, now + budget).await;
     }
 }
 
@@ -136,6 +152,7 @@ pub(crate) async fn handle(
     } else {
         dispatch(&frame.body, planes.catalog.as_deref(), deadline).await
     };
+    let prefetch_ready = outcome.as_ref().is_ok_and(|reply| reply["ready"] == true);
     let (ty, body) = match outcome {
         Ok(reply) => (FrameType::Response, json!({"result": reply})),
         Err(error) => (
@@ -154,6 +171,11 @@ pub(crate) async fn handle(
         serde_json::to_vec(&body).map_err(ModuleError::Json)?,
     )
     .map_err(|error| ModuleError::Message(error.to_string()))?;
+    if let Some(consumer) = planes.catalog.as_ref().filter(|_| prefetch_ready) {
+        planes
+            .egress_deadlines
+            .track_ready_prefetch(&reply, Arc::clone(&consumer.triggers));
+    }
     crate::send(writer, reply).await
 }
 

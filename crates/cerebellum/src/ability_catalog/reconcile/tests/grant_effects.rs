@@ -337,7 +337,7 @@ fn principal(module: &str) -> Principal {
     }
 }
 
-fn tool_facts(flow: bool) -> AcceptedBindFacts {
+pub(super) fn tool_facts(flow: bool) -> AcceptedBindFacts {
     let stamp = ScopeStamp::new(principal("prefrontal"), "catalog-test", 1, ScopeKind::Head)
         .with_attributes(
             ScopeAttributes::new()
@@ -523,6 +523,10 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     assert!(path.is_dir());
     assert_eq!(install.applied.get().revision, 1);
     assert!(install.withdrawn("agent", ROOT).unwrap());
+    // Cancel the original waiter before the inbound probes spend their refresh
+    // budgets. Leave the obstacle at the applied-record path until they finish.
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
     let refusals = COMMIT_REFUSED.load(Relaxed);
     for frame in [
         invoke(&planes, ROOT, false).await,
@@ -575,8 +579,6 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     assert_eq!(builtin.header.ty, FrameType::Response);
     assert_eq!(reply(&builtin)["result"]["state"], "none");
 
-    waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
     fs::remove_dir(&path).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while install.committing.load(Acquire) {

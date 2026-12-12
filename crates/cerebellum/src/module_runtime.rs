@@ -188,6 +188,10 @@ pub(super) async fn run(
         };
         let planes = prepared.planes.clone();
         *ready_slot = Some(prepared);
+        let _install_watch = planes
+            .catalog
+            .as_ref()
+            .map(|consumer| ability_catalog::marker_watch::start(consumer.clone(), &config));
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));
         let serve = Box::pin(serve_registered(
             incoming,

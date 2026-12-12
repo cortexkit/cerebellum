@@ -410,6 +410,7 @@ async fn dispatch(
     params: Params<'_>,
     (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
+    crate::ability_catalog::reconcile_in_call(planes).await;
     let store = planes
         .management
         .ability_grants

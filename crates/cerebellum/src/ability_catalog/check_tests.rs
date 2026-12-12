@@ -236,6 +236,7 @@ fn planes(opener: Arc<Catalog>) -> Planes {
         opener,
         copies: None,
         installations: None,
+        triggers: Arc::default(),
     }));
     planes
 }
@@ -287,7 +288,7 @@ fn decode(frame: Frame) -> (FrameType, Value) {
     )
 }
 
-fn consumer_request(method: &str, packages: &[Value]) -> Frame {
+pub(super) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
     request(
         CHANNEL,
         json!({"method": method, "params": {

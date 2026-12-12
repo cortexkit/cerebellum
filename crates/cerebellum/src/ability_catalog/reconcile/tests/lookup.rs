@@ -27,6 +27,7 @@ async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
         opener: Arc::new(Route::new(Value::Null, vec![bytes])),
         copies: Some(install.copies.clone()),
         installations: Some(install.clone()),
+        triggers: Arc::default(),
     };
     assert_eq!(
         crate::ability_catalog::prefetch::prefetch(

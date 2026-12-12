@@ -4,6 +4,7 @@ use cortexkit_test_support::ScratchDir;
 
 mod grant_effects;
 mod lookup;
+mod watch_triggers;
 
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
@@ -119,6 +120,7 @@ impl Home {
             opener: Arc::new(Route::new(json!(null), vec![])),
             copies: Some(Arc::clone(&install.copies)),
             installations: Some(Arc::clone(install)),
+            triggers: Arc::default(),
         })
     }
 

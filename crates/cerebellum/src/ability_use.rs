@@ -33,7 +33,7 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 
 /// A kept result is not a second invocation, but it still contains data read
 /// under the agent's grant. Never return it after that grant stops covering.
-pub(super) fn check_replay(
+pub(super) async fn check_replay(
     planes: &Planes,
     agent: &str,
     body: &Value,
@@ -43,6 +43,9 @@ pub(super) fn check_replay(
     let Some(name) = body.get("ability").and_then(Value::as_str) else {
         return Ok(None);
     };
+    if !reconcile::builtin(name) {
+        crate::ability_catalog::reconcile_in_call(planes).await;
+    }
     let result = (|| {
         let store = planes
             .management
@@ -189,6 +192,9 @@ impl Call<'_> {
     async fn run(&self, arguments: Option<&Value>, audit: &mut Audit) -> Result<Value, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
         if let Some(name) = arguments.and_then(|args| args["ability"].as_str()) {
+            if !reconcile::builtin(name) {
+                crate::ability_catalog::reconcile_in_call(self.planes).await;
+            }
             if let Some(catalog) = reconcile::catalog(self.planes, name)? {
                 catalog.check_serving()?;
             }

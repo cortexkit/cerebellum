@@ -1406,6 +1406,11 @@ impl TerminalArbiter {
         false
     }
 
+    #[cfg(test)]
+    pub(crate) fn guest_started_for_test(&self) -> bool {
+        self.packaged_invocation()
+    }
+
     /// Give a direct plane fixture the restore owner supplied by production
     /// route arbitration. Pending activation cleanup keeps that owner after
     /// the fixture's reply, just as it does after a route reply.

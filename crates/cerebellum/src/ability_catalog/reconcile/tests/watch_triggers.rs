@@ -1,0 +1,663 @@
+use std::future::{pending, Future};
+
+use tokio::sync::{mpsc, Notify};
+
+use super::{
+    grant_effects::{reply, settings, tool_facts},
+    *,
+};
+use crate::{
+    ability_catalog::{
+        check_tests,
+        marker_watch::test_bus::{Driver, FakeBus},
+        Consumer, PREFETCH, SERVICE,
+    },
+    call_context::{CALL_DEADLINE, ROUTE_GUARD},
+    AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter, CALL_TERMINAL,
+};
+
+const AGENT: &str = "agent";
+const INSTALL_KEY: &str = "catalog.install";
+const STATUS_KEY: &str = "catalog.status";
+const WAIT: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
+enum Read {
+    Reply(Value),
+    Fail,
+    Hold(Arc<Notify>, Value),
+    Stall,
+}
+
+#[derive(Clone)]
+struct Script {
+    live: Arc<Mutex<Read>>,
+    started: mpsc::UnboundedSender<()>,
+    route: Route,
+}
+
+impl CatalogOpener for Script {
+    fn open(&self) -> OpenedRoute<'_> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
+    }
+}
+
+impl CatalogReadRoute for Script {
+    fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+        if method != INSTALL {
+            return self.route.call(method, params);
+        }
+        assert_eq!(params, json!({}));
+        self.route.calls.lock().unwrap().push((method, params));
+        let read = self.live.lock().unwrap().clone();
+        let _ = self.started.send(());
+        Box::pin(async move {
+            match read {
+                Read::Reply(value) => Ok(value),
+                Read::Fail => Err(CallError::Transport),
+                Read::Hold(release, value) => {
+                    release.notified().await;
+                    Ok(value)
+                }
+                Read::Stall => pending().await,
+            }
+        })
+    }
+}
+
+struct Rig {
+    _home: Home,
+    install: Arc<Reconciler>,
+    consumer: Arc<Consumer>,
+    planes: Planes,
+    script: Script,
+    read_started: AsyncMutex<mpsc::UnboundedReceiver<()>>,
+    pin: Value,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let home = Home::new();
+        let install = home.load();
+        install.set_host_reviewed(true);
+        let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+        let (started, read_started) = mpsc::unbounded_channel();
+        let script = Script {
+            live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
+            started,
+            route: next(1, std::slice::from_ref(&pin), vec![bytes]),
+        };
+        let consumer = Arc::new(Consumer {
+            opener: Arc::new(script.clone()),
+            copies: Some(install.copies.clone()),
+            installations: Some(install.clone()),
+            triggers: Arc::default(),
+        });
+        let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+        planes.catalog = Some(consumer.clone());
+        let management = Arc::get_mut(&mut planes.management).unwrap();
+        management.ability_grants = Some(install.grants.clone());
+        management.abilities = crate::ability::fake_calendar_plane();
+        Self {
+            _home: home,
+            install,
+            consumer,
+            planes,
+            script,
+            read_started: AsyncMutex::new(read_started),
+            pin,
+        }
+    }
+
+    fn read(&self, read: Read) {
+        *self.script.live.lock().unwrap() = read;
+    }
+
+    fn ready(&self) {
+        self.read(Read::Reply(self.script.route.generation.clone()));
+    }
+
+    fn methods(&self, method: &str) -> usize {
+        self.script
+            .route
+            .methods()
+            .iter()
+            .filter(|&&m| m == method)
+            .count()
+    }
+
+    async fn flow(&self) -> Value {
+        let frame = use_frame();
+        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+        let value = self.use_ability(frame, terminal.clone(), true).await;
+        assert_eq!(
+            terminal.guest_started_for_test(),
+            value.get("result").is_some()
+        );
+        value
+    }
+
+    async fn list(&self) -> Value {
+        reply(
+            &settings(
+                &self.planes,
+                "ability_access.list",
+                json!({"agent_id":AGENT}),
+            )
+            .await,
+        )
+    }
+
+    async fn saw_read(&self) {
+        self.read_started.lock().await.recv().await.unwrap();
+    }
+
+    async fn use_ability(&self, frame: Frame, terminal: Arc<TerminalArbiter>, flow: bool) -> Value {
+        let mut facts = tool_facts(flow);
+        facts.scope.as_mut().unwrap().attributes.delegates = !flow;
+        self.planes
+            .routes
+            .insert(frame.header.channel, frame.header.epoch, facts.clone());
+        let (writer, mut outgoing) = mpsc::channel(8);
+        let args = json!({"ability":ROOT,"action":"sample.read","input":{}});
+        let end = Instant::now() + Duration::from_secs(2);
+        CALL_DEADLINE
+            .scope(
+                end,
+                ROUTE_GUARD.scope(
+                    Arc::new(self.planes.health.enter_request()),
+                    CALL_TERMINAL.scope(
+                        terminal,
+                        crate::ability_use::handle(
+                            &frame,
+                            &writer,
+                            &facts,
+                            &self.planes,
+                            Some(&args),
+                        ),
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(Instant::now() < end, "ability_use exceeded its deadline");
+        reply(&outgoing.try_recv().unwrap())
+    }
+
+    async fn list_with_short_deadline(&self) -> Value {
+        use subc_protocol::{peer::OperatorApp, BindIdentity, Principal, RouteTarget};
+        let mut facts = AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "catalog"),
+            Some(Principal::Direct),
+            None,
+            None,
+            &RouteTarget::ManagementSurface {
+                module_id: "cerebellum".into(),
+            },
+        );
+        facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
+        let frame = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            19,
+            1,
+            7,
+            serde_json::to_vec(
+                &json!({"method":"ability_access.list","params":{"agent_id":AGENT}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (writer, mut outgoing) = mpsc::channel(1);
+        let start = Instant::now();
+        let budget = Duration::from_secs(1);
+        CALL_DEADLINE
+            .scope(
+                start + budget,
+                crate::management_dispatch::handle_management_request(
+                    frame,
+                    &writer,
+                    &facts,
+                    &self.planes,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= budget / 2,
+            "settings did not wait for reconciliation"
+        );
+        assert!(start.elapsed() < budget, "settings exceeded its deadline");
+        reply(&outgoing.try_recv().unwrap())
+    }
+
+    fn assert_applied(&self) {
+        assert!(self.install.installed(ROOT));
+        assert_eq!(self.methods(ACK), 1);
+    }
+}
+
+fn use_frame() -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        20,
+        1,
+        7,
+        b"{}".to_vec(),
+    )
+    .unwrap()
+}
+
+async fn watching<T>(consumer: Arc<Consumer>, bus: FakeBus, work: impl Future<Output = T>) -> T {
+    tokio::select! {
+        () = bus.run(&consumer) => panic!("the marker watch exited"),
+        result = tokio::time::timeout(WAIT, work) => result.expect("marker watch fixture timed out"),
+    }
+}
+
+fn health(rig: &Rig) -> Map<String, Value> {
+    let subc_protocol::session::ModuleControlResponse::HealthCheck {
+        metrics: Some(Value::Object(metrics)),
+        ..
+    } = crate::control::health_report(&rig.planes.health, &rig.planes.routes, None, None)
+    else {
+        panic!("health metrics are missing");
+    };
+    metrics
+}
+
+async fn refused(driver: &mut Driver, rig: &Rig, before: u64) {
+    assert!(matches!(driver.opened.recv().await, Some(None)));
+    assert!(
+        health(rig)["ability_install_watch_refused"]
+            .as_u64()
+            .unwrap()
+            > before
+    );
+    assert_eq!(
+        rig.methods(INSTALL),
+        1,
+        "startup still reads before a refused watch"
+    );
+    assert!(!rig.install.installed(ROOT));
+    rig.ready();
+}
+
+#[tokio::test]
+async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
+    let rig = Rig::new();
+    let before = health(&rig)["ability_install_watch_refused"]
+        .as_u64()
+        .unwrap();
+    let (bus, mut driver) = FakeBus::new(true);
+    watching(rig.consumer.clone(), bus, async {
+        refused(&mut driver, &rig, before).await;
+        let list = rig.list().await;
+        assert!(list["result"]["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["ability"] == ROOT));
+        rig.assert_applied();
+
+        driver.refuse.store(false, Relaxed);
+        driver.replacements.send_replace(1);
+        assert!(matches!(driver.opened.recv().await, Some(Some(_))));
+        assert_eq!(
+            rig.methods(INSTALL),
+            3,
+            "reconnect while refused still reconciles"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
+    let rig = Rig::new();
+    let before = health(&rig)["ability_install_watch_refused"]
+        .as_u64()
+        .unwrap();
+    let (bus, mut driver) = FakeBus::new(true);
+    watching(rig.consumer.clone(), bus, async {
+        refused(&mut driver, &rig, before).await;
+        let flow = rig.flow().await;
+        assert_eq!(flow["outcome"], "ability_grant_required", "{flow}");
+        assert!(flow.get("result").is_none());
+        assert!(rig
+            .install
+            .grants
+            .snapshot(AGENT, ROOT)
+            .unwrap()
+            .row
+            .is_none());
+        assert!(rig.install.reports.queued().is_empty());
+        rig.assert_applied();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() {
+    let rig = Rig::new();
+    let before = health(&rig)["ability_install_watch_refused"]
+        .as_u64()
+        .unwrap();
+    let (bus, mut driver) = FakeBus::new(true);
+    watching(rig.consumer.clone(), bus, async {
+        refused(&mut driver, &rig, before).await;
+        let (kind, bound) =
+            check_tests::bind(&rig.planes, Some(check_tests::entorhinal()), SERVICE).await;
+        assert_eq!(kind, subc_protocol::FrameType::Response, "{bound}");
+        for fail_flush in [true, false] {
+            let mut request =
+                check_tests::consumer_request(PREFETCH, std::slice::from_ref(&rig.pin));
+            request.header.corr += u64::from(!fail_flush);
+            let (writer, queued) = mpsc::channel(1);
+            crate::handle_frame_for_test(request, &writer, &rig.planes)
+                .await
+                .unwrap();
+            drop(writer);
+
+            // A one-byte socket makes the flush wait until its peer reads.
+            let (mut peer, socket) = tokio::io::duplex(1);
+            let write =
+                crate::egress::drain_writer(socket, queued, rig.planes.egress_deadlines.clone());
+            tokio::pin!(write);
+            tokio::select! {
+                result = &mut write => panic!("the reply flushed without a reader: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert_eq!(
+                rig.methods(INSTALL),
+                1,
+                "queueing the reply must not reconcile"
+            );
+            if fail_flush {
+                drop(peer);
+                assert!(write.await.is_err());
+                continue;
+            }
+            let (frame, flush) = tokio::join!(crate::read_frame(&mut peer), write);
+            flush.unwrap();
+            assert_eq!(
+                reply(&frame.unwrap().unwrap()),
+                json!({"result":{"ready":true}})
+            );
+        }
+        while !rig.install.installed(ROOT) {
+            tokio::task::yield_now().await;
+        }
+        rig.assert_applied();
+        assert_eq!(rig.methods(INSTALL), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settings_waits_for_the_watch_reconcile_and_uses_its_applied_snapshot() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    watching(rig.consumer.clone(), bus, async {
+        let stream = driver.opened.recv().await.unwrap().unwrap();
+        rig.saw_read().await;
+        let release = Arc::new(Notify::new());
+        rig.read(Read::Hold(
+            release.clone(),
+            rig.script.route.generation.clone(),
+        ));
+        stream.put(INSTALL_KEY, "one");
+        rig.saw_read().await;
+
+        let list = rig.list();
+        tokio::pin!(list);
+        tokio::select! {
+            result = &mut list => panic!("settings ignored the watch's reconcile lock: {result}"),
+            () = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        assert_eq!(
+            rig.methods(INSTALL),
+            2,
+            "settings has not opened another route"
+        );
+        assert!(!rig.install.installed(ROOT));
+        rig.ready();
+        release.notify_one();
+        let list = list.await;
+        assert!(list["result"]["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["ability"] == ROOT));
+        rig.assert_applied();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_marker_read_is_retried_on_same_client_reconnect_replay() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    watching(rig.consumer.clone(), bus, async {
+        let stream = driver.opened.recv().await.unwrap().unwrap();
+        rig.saw_read().await;
+        let before = health(&rig)["ability_install_reconcile_failed"]
+            .as_u64()
+            .unwrap();
+        rig.read(Read::Fail);
+        stream.put(INSTALL_KEY, "one");
+        rig.saw_read().await;
+        assert!(!rig.install.installed(ROOT));
+        assert!(
+            health(&rig)["ability_install_reconcile_failed"]
+                .as_u64()
+                .unwrap()
+                > before
+        );
+
+        driver
+            .state
+            .send_replace(cortexkit_bus_client::ConnectionState::Reconnecting { since_unix_ms: 1 });
+        driver
+            .state
+            .send_replace(cortexkit_bus_client::ConnectionState::Connected);
+        let replay = driver.opened.recv().await.unwrap().unwrap();
+        assert_eq!(
+            rig.methods(INSTALL),
+            3,
+            "the reconnect read was also refused"
+        );
+        rig.ready();
+        replay.put(INSTALL_KEY, "one");
+        while !rig.install.installed(ROOT) {
+            tokio::task::yield_now().await;
+        }
+        rig.assert_applied();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconciles() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    watching(rig.consumer.clone(), bus, async {
+        let stream = driver.opened.recv().await.unwrap().unwrap();
+        rig.saw_read().await;
+        rig.ready();
+        stream.put(INSTALL_KEY, "one");
+        while !rig.install.installed(ROOT) {
+            tokio::task::yield_now().await;
+        }
+        let mut status = active(1, "next", std::slice::from_ref(&rig.pin), vec![]).generation;
+        status["active"]["pinned_status"] =
+            json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
+        rig.read(Read::Reply(status));
+        stream.put(INSTALL_KEY, "one");
+        stream.put("registry", "one");
+        stream.put(STATUS_KEY, "one");
+        rig.saw_read().await; // original install
+        rig.saw_read().await; // new status, behind the repeats
+        assert!(rig.install.applied_snapshot().packages[ROOT].revoked);
+        assert_eq!(rig.methods(INSTALL), 3);
+        rig.assert_applied();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn initial_dial_failure_parks_until_an_inbound_trigger() {
+    let rig = Rig::new();
+    let before = health(&rig)["ability_install_watch_refused"]
+        .as_u64()
+        .unwrap();
+    let (bus, mut driver) = FakeBus::new(false);
+    let dial = Notify::new();
+    let work = async {
+        dial.notified().await;
+        assert!(
+            health(&rig)["ability_install_watch_refused"]
+                .as_u64()
+                .unwrap()
+                > before
+        );
+        assert!(driver.opened.try_recv().is_err());
+        assert_eq!(rig.methods(INSTALL), 0);
+        rig.list().await;
+        assert!(driver.opened.recv().await.unwrap().is_some());
+        assert_eq!(
+            rig.methods(INSTALL),
+            2,
+            "settings and a successful dial both reconcile"
+        );
+    };
+    tokio::select! {
+        () = bus.run_after_failed_dial(&rig.consumer, &dial) => panic!("marker watch exited"),
+        result = tokio::time::timeout(WAIT, work) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn stalled_generation_read_leaves_half_the_settings_deadline_for_the_applied_snapshot() {
+    let rig = Rig::new();
+    rig.ready();
+    let (bus, mut driver) = FakeBus::new(false);
+    watching(rig.consumer.clone(), bus, async {
+        let stream = driver.opened.recv().await.unwrap().unwrap();
+        rig.saw_read().await;
+        rig.assert_applied();
+
+        rig.read(Read::Stall);
+        stream.put(INSTALL_KEY, "one");
+        rig.saw_read().await;
+        let list = rig.list_with_short_deadline().await;
+        assert!(list["result"]["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["ability"] == ROOT));
+        assert_eq!(rig.methods(INSTALL), 2);
+    })
+    .await;
+}
+
+#[cfg(ability_package_host_reviewed)]
+#[tokio::test]
+async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_even_if_reconnect_stalls(
+) {
+    use crate::cingulate_client::{
+        desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
+    };
+    use tokio::sync::oneshot;
+
+    let mut rig = Rig::new();
+    let consent = ScriptedCingulate::new().accept_execution_reports();
+    consent.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        card_presence: true,
+        ..Default::default()
+    }));
+    rig.planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
+    let (called, awaiting) = oneshot::channel();
+    let (allow, answer) = oneshot::channel();
+    consent
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_first"})),
+        )
+        .then(
+            wire::CONSENT_AWAIT,
+            Reply::Controlled {
+                called,
+                reply: answer,
+            },
+        );
+    let before = health(&rig)["ability_install_watch_refused"]
+        .as_u64()
+        .unwrap();
+    let (bus, mut driver) = FakeBus::new(true);
+    watching(rig.consumer.clone(), bus, async {
+        refused(&mut driver, &rig, before).await;
+        rig.saw_read().await;
+        let frame = use_frame();
+        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+        let respond = async {
+            awaiting.await.unwrap();
+            rig.saw_read().await;
+            rig.assert_applied();
+            assert!(!terminal.guest_started_for_test());
+            assert!(rig.install.grants.snapshot(AGENT, ROOT).unwrap().row.is_none());
+
+            // Hold the reconcile lock while the card settles and the next
+            // covered call runs. The catalog I/O never takes the commit lock.
+            rig.read(Read::Stall);
+            driver.replacements.send_replace(1);
+            rig.saw_read().await;
+            let (_, request) = consent.calls().into_iter().find(|(method, _)| method == wire::CONSENT_REQUEST).unwrap();
+            let pick = &request["card_picks"]["sections"][0]["options"][0]["id"];
+            assert!(pick.is_string());
+            allow.send(json!({"elicitation_id":"el_first", "state":"answered", "answered_choice_id":"allow",
+                "picks_digest":request["picks_digest"], "presence":"verified", "selections":{"calendar":[pick]}})).unwrap();
+        };
+        let (attended, ()) = tokio::join!(rig.use_ability(frame, terminal.clone(), false), respond);
+        let expected = json!({"ability":ROOT,"version":"1.0.0","action":"sample.read","result":{}});
+        assert_eq!(attended, expected);
+        assert!(terminal.guest_started_for_test());
+        assert!(rig.install.grants.snapshot(AGENT, ROOT).unwrap().row.is_some());
+        assert!(!rig.install.reports.queued().is_empty(), "the catalog report is queued, not sent by settlement");
+        assert_eq!(rig.flow().await, expected);
+        assert_eq!(rig.methods(INSTALL), 3, "the stalled read still held the reconcile lock");
+    }).await;
+}
+
+#[test]
+fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
+    // Blocking file verification and writes are joined by their caller. They
+    // aren't independent task loops; pin those sites as well as the two loops.
+    for (source, spawns, blocking, sleeps) in [
+        (include_str!("../../marker_watch.rs"), 1, 0, 0),
+        (include_str!("../../mod.rs"), 0, 0, 0),
+        (include_str!("../mod.rs"), 0, 0, 0),
+        (include_str!("../commit.rs"), 1, 1, 1),
+        (include_str!("../stage.rs"), 0, 2, 0),
+        (include_str!("../../prefetch.rs"), 0, 2, 0),
+    ] {
+        let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(code.matches("spawn(").count(), spawns);
+        assert_eq!(code.matches("spawn_blocking(").count(), blocking);
+        assert_eq!(code.matches("sleep(").count(), sleeps);
+        for extra in [
+            "interval(",
+            "interval_at(",
+            "sleep_until(",
+            "spawn_local(",
+            "JoinSet::",
+            "DelayQueue::",
+        ] {
+            assert!(!code.contains(extra), "unexpected scheduling: {extra}");
+        }
+    }
+    let startup = include_str!("../../../module_runtime.rs");
+    assert_eq!(startup.matches("marker_watch::start(").count(), 1);
+}
