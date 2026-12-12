@@ -301,10 +301,11 @@ async fn ready_stages_roots_and_dependencies_before_ack_and_keeps_them_after_res
         route
             .methods()
             .iter()
-            .filter(|method| **method == "catalog.read_member")
+            .filter(|method| **method == "catalog.read_blob")
             .count(),
         4
     );
+    assert!(!route.methods().contains(&"catalog.read_member"));
     assert!(install.applied.get().packages[ROOT].copy.pin.root);
     assert!(!install.applied.get().packages[DEP].copy.pin.root);
     assert_no_pending(&home);

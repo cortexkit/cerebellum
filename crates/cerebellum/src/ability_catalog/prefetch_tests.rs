@@ -64,10 +64,14 @@ impl Prefetch {
 
 #[tokio::test]
 async fn catalog_member_paths_survive_check_prefetch_and_offline_load() {
+    let full_name = format!("{}.wasm", "n".repeat(95));
+    let full_path = format!("{}/{}.wasm", "p".repeat(155), "n".repeat(94));
     for (manifest_path, module_path) in [
         ("ability.json", "ability.wasm"),
         ("data/ability.json", "lib/AUX/ability.wasm"),
         ("ability.json", "module.wasm"),
+        ("ability.json", full_name.as_str()),
+        ("data/ability.json", full_path.as_str()),
     ] {
         let mut fixture = Fixture::new().with_member_paths(manifest_path, module_path);
         fixture.ability["platforms"] = json!(["macos", "linux", "windows"]);
@@ -106,27 +110,156 @@ async fn catalog_member_paths_survive_check_prefetch_and_offline_load() {
                 "open",
                 ARCHIVE,
                 "ck.json",
-                manifest_path,
-                module_path,
             ]
         );
     }
 }
 
 #[tokio::test]
-async fn prefetch_verifies_multichunk_archive_and_members_and_stores_only_loader_files() {
+async fn catalog_refuses_ustar_member_that_disagrees_with_ck_json_digest() {
+    let path = "lib/ability.wasm";
+    for wrong_length in [false, true] {
+        let package = Fixture::new()
+            .with_member_paths("data/ability.json", path)
+            .publish_with(|_, files| {
+                let bytes = &mut files.iter_mut().find(|(name, _)| name == path).unwrap().1;
+                if wrong_length {
+                    bytes.pop();
+                } else {
+                    bytes[0] ^= 1;
+                }
+            });
+        let prefetch = Prefetch::new(vec![package], None).await;
+        prefetch.check.assert_row("package_mismatch", path).await;
+        prefetch.assert_refused(0, "package_mismatch").await;
+    }
+}
+
+#[tokio::test]
+async fn prefetch_rejects_archive_manifest_different_from_the_pinned_blob() {
+    let mut package = Fixture::new().publish();
+    package.manifest.push(b'\n');
+    package.pin["manifest_sha256"] = json!(digest(&package.manifest));
+    Prefetch::new(vec![package], None)
+        .await
+        .assert_refused(0, "package_mismatch")
+        .await;
+}
+
+#[tokio::test]
+async fn prefetch_rejects_archive_with_a_second_header_for_the_same_path() {
+    let mut package = Fixture::new().publish();
+    package.archive.truncate(package.archive.len() - 1024);
+    append_ustar(&mut package.archive, "module.wasm", MODULE);
+    package.archive.extend_from_slice(&[0; 1024]);
+    package.pin["archive_sha256"] = json!(digest(&package.archive));
+    Prefetch::new(vec![package], None)
+        .await
+        .assert_refused(0, "archive_invalid")
+        .await;
+}
+
+#[tokio::test]
+async fn catalog_rejects_invalid_role_paths_and_unlisted_manifests() {
+    let too_long = format!("{}/{}.wasm", "p".repeat(155), "n".repeat(95));
+    let invalid_split = format!("{}/test.wasm", "p".repeat(156));
+    for (role, path, field) in [
+        ("module", "lib/\0test.wasm", "/body/ability/module"),
+        ("module", "lib/é.wasm", "/body/ability/module"),
+        ("module", "lib//test.wasm", "/body/ability/module"),
+        ("module", "lib/./test.wasm", "/body/ability/module"),
+        ("module", &too_long, "/body/ability/module"),
+        ("module", &invalid_split, "/body/ability/module"),
+        ("manifest", "missing/ability.json", "/body/ability/manifest"),
+        ("manifest", "Data/ability.json", "/body/ability/manifest"),
+    ] {
+        let mut fixture = Fixture::new().with_member_paths("data/ability.json", "lib/test.wasm");
+        fixture.ck["body"]["ability"][role] = json!(path);
+        let prefetch = Prefetch::new(vec![fixture.publish()], None).await;
+        prefetch.check.assert_row("package_invalid", field).await;
+        assert_eq!(
+            *prefetch.check.catalog.requests.lock().unwrap(),
+            ["open", "ck.json"]
+        );
+        prefetch.assert_refused(0, "package_invalid").await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_rejects_invalid_duplicate_and_reserved_inventory_paths() {
+    let too_long = format!("{}/{}", "p".repeat(155), "n".repeat(100));
+    let invalid_split = "n".repeat(101);
+    for path in [
+        "lib/\0extra",
+        "lib/é",
+        "lib//extra",
+        "lib/./extra",
+        "module.wasm",
+        "ck.json",
+        "CK.JSON",
+        &too_long,
+        &invalid_split,
+    ] {
+        let package = Fixture::new().publish_with(|ck, _| {
+            let mut value: Value = serde_json::from_slice(ck).unwrap();
+            value["files"].as_array_mut().unwrap().push(json!({
+                "path": path, "bytes": 0, "sha256": digest(b""),
+            }));
+            *ck = serde_json::to_vec(&value).unwrap();
+        });
+        let prefetch = Prefetch::new(vec![package], None).await;
+        prefetch
+            .check
+            .assert_row("package_invalid", "/files/path")
+            .await;
+        assert_eq!(
+            *prefetch.check.catalog.requests.lock().unwrap(),
+            ["open", "ck.json"]
+        );
+        prefetch.assert_refused(0, "package_invalid").await;
+    }
+}
+
+#[tokio::test]
+async fn prefetch_checks_inventory_in_both_directions_even_for_unselected_members() {
+    type Edit = fn(&mut Vec<(String, Vec<u8>)>);
+    let edits: [Edit; 3] = [
+        |files| files.retain(|(path, _)| path != "GUIDE.md"),
+        |files| files.push(("unlisted.txt".into(), vec![])),
+        |files| {
+            files
+                .iter_mut()
+                .find(|(path, _)| path == "GUIDE.md")
+                .unwrap()
+                .1[0] ^= 1
+        },
+    ];
+    for edit in edits {
+        let mut fixture = Fixture::new();
+        fixture.extra.push(("GUIDE.md".into(), b"guide".to_vec()));
+        let package = fixture.publish_with(|_, files| edit(files));
+        let prefetch = Prefetch::new(vec![package], None).await;
+        prefetch.check.accepted().await;
+        prefetch.assert_refused(0, "package_mismatch").await;
+    }
+}
+
+#[tokio::test]
+async fn prefetch_verifies_members_from_multichunk_archive_and_stores_only_loader_files() {
     let mut fixture = Fixture::new();
     fixture.module.resize(1_048_576 + 2, 0);
     fixture
         .extra
         .push(("README.md".into(), b"not needed by the loader".to_vec()));
+    let mut ability = serde_json::to_vec(&fixture.ability).unwrap();
+    ability.push(b' ');
+    let module = fixture.module.clone();
     let package = fixture.publish();
-    let expected = package
-        .files
-        .iter()
-        .filter(|(path, _)| path != "README.md")
-        .cloned()
-        .collect::<Vec<_>>();
+    let expected = [
+        ("ck.json", package.manifest.clone()),
+        ("ability.json", ability),
+        ("module.wasm", module),
+    ];
     let prefetch = Prefetch::new(vec![package], None).await;
 
     assert_eq!(
@@ -135,15 +268,7 @@ async fn prefetch_verifies_multichunk_archive_and_members_and_stores_only_loader
     );
     assert_eq!(
         *prefetch.check.catalog.requests.lock().unwrap(),
-        [
-            "open",
-            ARCHIVE,
-            ARCHIVE,
-            "ck.json",
-            "ability.json",
-            "module.wasm",
-            "module.wasm"
-        ]
+        ["open", ARCHIVE, ARCHIVE, "ck.json"]
     );
     let path = prefetch
         .root
@@ -180,7 +305,7 @@ fn changed_total(reply: &mut Value) {
 }
 
 #[tokio::test]
-async fn malformed_archive_or_member_chunks_leave_neither_copy_nor_temp() {
+async fn malformed_chunks_are_refused_in_check_and_leave_no_prefetch_copy() {
     type Fault = (&'static str, fn(&mut Value), &'static str);
     let faults: &[Fault] = &[
         ("changed total", changed_total, "package_mismatch"),
@@ -228,14 +353,18 @@ async fn malformed_archive_or_member_chunks_leave_neither_copy_nor_temp() {
                 Some(Change::Chunk(path, fault)),
             )
             .await;
-            let (ty, reply) = prefetch.run().await;
-            assert_eq!(ty, FrameType::Response, "{path}: {name}: {reply}");
-            assert_eq!(reply["result"]["ready"], false, "{path}: {name}: {reply}");
-            assert_eq!(
-                reply["result"]["refusals"][0]["reason"], code,
-                "{path}: {name}: {reply}"
-            );
-            prefetch.assert_no_copies();
+            if matches!(path, ARCHIVE | "ck.json") {
+                let (ty, reply) = prefetch.run().await;
+                assert_eq!(ty, FrameType::Response, "{path}: {name}: {reply}");
+                assert_eq!(reply["result"]["ready"], false, "{path}: {name}: {reply}");
+                assert_eq!(
+                    reply["result"]["refusals"][0]["reason"], code,
+                    "{path}: {name}: {reply}"
+                );
+                prefetch.assert_no_copies();
+            } else {
+                prefetch.check.assert_row(code, path).await;
+            }
         }
     }
 }
@@ -253,14 +382,7 @@ async fn corrupt_chunk_does_not_publish_previously_staged_package_either() {
     prefetch.assert_refused(1, "package_mismatch").await;
     assert_eq!(
         *prefetch.check.catalog.requests.lock().unwrap(),
-        [
-            "open",
-            ARCHIVE,
-            "ck.json",
-            "ability.json",
-            "module.wasm",
-            ARCHIVE
-        ]
+        ["open", ARCHIVE, "ck.json", ARCHIVE]
     );
 }
 

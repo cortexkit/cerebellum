@@ -2,13 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cerebellum_ability::package::{load_bytes, Package};
+use cerebellum_ability::package::{
+    load_bytes, parse_json_with_unique_members, Package, PackageReason,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::reader::{CatalogReader, ReadError, MAX_BYTES};
 
+mod archive;
+
 const MAX_FILES: usize = 1_000;
+pub(super) const MAX_MANIFEST_BYTES: u64 = 65_536;
 pub(super) const MANIFEST: &str = "ck.json";
 const ABILITY_BASENAME: &str = "ability.json";
 
@@ -40,6 +46,7 @@ impl Pin {
 #[derive(Debug)]
 pub(super) enum VerifyError {
     Invalid(String),
+    ArchiveInvalid(String),
     Mismatch(String),
     TooLarge(String),
     Rpc(ReadError),
@@ -71,6 +78,7 @@ impl VerifyError {
     pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
             Self::Invalid(field) => ("package_invalid", field),
+            Self::ArchiveInvalid(rule) => ("archive_invalid", rule),
             Self::Mismatch(path) => ("package_mismatch", path),
             Self::TooLarge(path) => ("package_too_large", path),
             Self::Rpc(error) => return Err(error),
@@ -105,27 +113,57 @@ pub(super) struct Inventory {
     ability_path: String,
     module_path: String,
     platforms: BTreeSet<String>,
+    files: BTreeMap<String, MemberDigest>,
 }
 
-pub(super) async fn read_archive(
+async fn read_manifest(reader: &mut CatalogReader<'_>, pin: &Pin) -> Result<Vec<u8>, VerifyError> {
+    reader
+        .read_blob_with_limit(&pin.manifest_sha256, MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|error| VerifyError::reading(error, MANIFEST))
+}
+
+pub(super) async fn read_archived_package(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
-) -> Result<(), VerifyError> {
-    reader
+) -> Result<VerifiedPackage, VerifyError> {
+    let bytes = reader
         .read_blob(&pin.archive_sha256)
         .await
-        .map(drop)
-        .map_err(|error| VerifyError::reading(error, "archive"))
+        .map_err(|error| VerifyError::reading(error, "archive"))?;
+    let ck_bytes = read_manifest(reader, pin).await?;
+    // Entorhinal checks the archive against the catalog record. Repeat every
+    // archive check before storing, as ck-catalog-v1 §5 requires of consumers.
+    let mut members =
+        archive::read(&bytes).map_err(|error| VerifyError::ArchiveInvalid(error.to_string()))?;
+    if members.remove(MANIFEST) != Some(ck_bytes.as_slice()) {
+        return Err(VerifyError::Mismatch("archive/ck.json".into()));
+    }
+    let inventory = parse_inventory(&ck_bytes, pin)?;
+    for (path, member) in &inventory.files {
+        if !members.get(path).is_some_and(|bytes| {
+            bytes.len() as u64 == member.bytes
+                && format!("{:x}", Sha256::digest(bytes)) == member.sha256
+        }) {
+            return Err(VerifyError::Mismatch(path.clone()));
+        }
+    }
+    if let Some(path) = members
+        .keys()
+        .find(|path| !inventory.files.contains_key(*path))
+    {
+        return Err(VerifyError::Mismatch(path.clone()));
+    }
+    let ability = members[&inventory.ability_path].to_vec();
+    let module = members[&inventory.module_path].to_vec();
+    inventory.verified_package(ck_bytes, ability, module)
 }
 
 pub(super) async fn read_package(
     reader: &mut CatalogReader<'_>,
     pin: &Pin,
 ) -> Result<VerifiedPackage, VerifyError> {
-    let ck_bytes = reader
-        .read_blob(&pin.manifest_sha256)
-        .await
-        .map_err(|error| VerifyError::reading(error, MANIFEST))?;
+    let ck_bytes = read_manifest(reader, pin).await?;
     let inventory = parse_inventory(&ck_bytes, pin)?;
     let ability = read_member(
         reader,
@@ -135,17 +173,20 @@ pub(super) async fn read_package(
     )
     .await?;
     let module = read_member(reader, pin, &inventory.spec.module, &inventory.module_path).await?;
-    let package = inventory.load_package(&ability, module)?;
-    Ok(VerifiedPackage {
-        package,
-        manifest: ck_bytes,
-        ability,
-        spec: inventory.spec,
-    })
+    inventory.verified_package(ck_bytes, ability, module)
 }
 
 pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, VerifyError> {
-    let ck: Value = serde_json::from_slice(ck_bytes).map_err(|_| VerifyError::invalid(MANIFEST))?;
+    if ck_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(VerifyError::TooLarge(MANIFEST.into()));
+    }
+    let ck = parse_json_with_unique_members(ck_bytes).map_err(|err| {
+        VerifyError::invalid(if err.reason == PackageReason::DuplicateMember {
+            "json"
+        } else {
+            MANIFEST
+        })
+    })?;
     if ck["schema"] != "ck-package/v1" {
         return Err(VerifyError::invalid("/schema"));
     }
@@ -172,13 +213,10 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
         .ok_or_else(|| VerifyError::invalid(module_field))?;
     let inventory = inventory(&ck["files"], ck_bytes.len() as u64)?;
     let member = |path, field| -> Result<MemberDigest, VerifyError> {
-        let member = inventory
+        inventory
             .get(path)
-            .ok_or_else(|| VerifyError::invalid(field))?;
-        Ok(MemberDigest {
-            bytes: member.bytes,
-            sha256: member.sha256.to_owned(),
-        })
+            .cloned()
+            .ok_or_else(|| VerifyError::invalid(field))
     };
     let spec = CopySpec {
         pin: pin.clone(),
@@ -194,10 +232,26 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
         ability_path: ability_path.into(),
         module_path: module_path.into(),
         platforms: platforms.into_iter().map(str::to_owned).collect(),
+        files: inventory,
     })
 }
 
 impl Inventory {
+    fn verified_package(
+        self,
+        manifest: Vec<u8>,
+        ability: Vec<u8>,
+        module: Vec<u8>,
+    ) -> Result<VerifiedPackage, VerifyError> {
+        let package = self.load_package(&ability, module)?;
+        Ok(VerifiedPackage {
+            package,
+            manifest,
+            ability,
+            spec: self.spec,
+        })
+    }
+
     pub(super) fn load_package(
         &self,
         ability: &[u8],
@@ -236,36 +290,19 @@ fn platform_set(value: &Value) -> Option<BTreeSet<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
-#[derive(Clone, Copy)]
-struct Member<'a> {
-    bytes: u64,
-    sha256: &'a str,
-}
-
 // ck-catalog-v1 §5 requires portable ASCII archive paths that fit a ustar header.
 fn valid_archive_path(path: &str) -> bool {
-    let len = path.len();
-    len <= 255
-        && path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        })
-        && (len <= 100
-            || path
-                .match_indices('/')
-                .any(|(split, _)| split <= 155 && len - split - 1 <= 100))
+    archive::path_split(path).is_ok()
 }
 
 fn inventory(
     files: &Value,
     manifest_bytes: u64,
-) -> Result<BTreeMap<&str, Member<'_>>, VerifyError> {
+) -> Result<BTreeMap<String, MemberDigest>, VerifyError> {
     let files = files
         .as_array()
         .ok_or_else(|| VerifyError::invalid("/files"))?;
-    if files.len() > MAX_FILES {
+    if files.len() >= MAX_FILES {
         return Err(VerifyError::TooLarge("/files".into()));
     }
     let mut total = manifest_bytes;
@@ -290,7 +327,13 @@ fn inventory(
         if total > MAX_BYTES {
             return Err(VerifyError::TooLarge("/files/bytes".into()));
         }
-        inventory.insert(path, Member { bytes, sha256 });
+        inventory.insert(
+            path.into(),
+            MemberDigest {
+                bytes,
+                sha256: sha256.into(),
+            },
+        );
     }
     Ok(inventory)
 }
@@ -301,6 +344,7 @@ async fn read_member(
     member: &MemberDigest,
     path: &str,
 ) -> Result<Vec<u8>, VerifyError> {
+    // Review checks read only the selected members; prefetch verifies the whole archive.
     reader
         .read_member(&pin.archive_sha256, path, member.bytes, &member.sha256)
         .await

@@ -8,7 +8,7 @@ use super::{
         check_tests::{Catalog, Fixture},
         reader::CatalogReader,
         route::CatalogOpener,
-        verify::{read_archive, read_package as read_remote, Pin},
+        verify::{read_archived_package, Pin},
     },
     *,
 };
@@ -19,8 +19,36 @@ async fn verified_sample() -> VerifiedPackage {
     let catalog = Catalog::new(vec![remote]);
     let mut route = catalog.open().await.unwrap();
     let mut reader = CatalogReader::new(route.as_mut(), Instant::now() + Duration::from_secs(5));
-    read_archive(&mut reader, &pin).await.unwrap();
-    read_remote(&mut reader, &pin).await.unwrap()
+    read_archived_package(&mut reader, &pin).await.unwrap()
+}
+
+#[tokio::test]
+async fn load_refuses_a_copy_whose_manifest_lacks_member_roles() {
+    let scratch = ScratchDir::new("ability-copy-missing-roles");
+    let home = scratch.path().canonicalize().unwrap();
+    let store = Arc::new(CopyStore::startup(&home));
+    let verified = verified_sample().await;
+    let mut spec = verified.spec.clone();
+    let mut ck: serde_json::Value = serde_json::from_slice(&verified.manifest).unwrap();
+    let roles = ck["body"]["ability"].as_object_mut().unwrap();
+    roles.remove("manifest");
+    roles.remove("module");
+    let without_roles = serde_json::to_vec(&ck).unwrap();
+    drop(store.clone().stage(verified).unwrap().publish().unwrap());
+
+    let dir = store.root.join(copy_name(&spec).unwrap());
+    fs::write(dir.join(MANIFEST), &without_roles).unwrap();
+    spec.manifest.bytes = without_roles.len() as u64;
+    spec.manifest.sha256 = format!("{:x}", Sha256::digest(&without_roles));
+    spec.pin.manifest_sha256 = spec.manifest.sha256.clone();
+
+    // There are no published abilities from before role declarations were required.
+    // Refuse the copy instead of inferring roles from root filenames, even with a matching pin.
+    assert!(matches!(store.load(&spec), Err(CopyInvalid)));
+    assert!(matches!(
+        store.load_prefetched(&spec.pin),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData
+    ));
 }
 
 #[tokio::test]
