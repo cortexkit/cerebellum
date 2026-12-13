@@ -21,7 +21,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
         Diagnostics::ToolHelp::{
@@ -30,8 +30,8 @@ use windows_sys::Win32::{
         },
         JobObjects::IsProcessInJob,
         Threading::{
-            CreateProcessW, GetProcessTimes, ResumeThread, TerminateProcess, WaitForSingleObject,
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            CreateProcessW, GetCurrentProcess, GetProcessTimes, ResumeThread, TerminateProcess,
+            WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
             STARTUPINFOW,
         },
     },
@@ -40,6 +40,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::SW_SHOWNOACTIVATE,
     },
 };
+
+const APP_CREATION_FLAGS: u32 = CREATE_SUSPENDED;
 
 pub struct SuspendedProcess {
     process: Option<RetainedProcessHandle>,
@@ -70,62 +72,8 @@ impl Drop for SuspendedProcess {
     }
 }
 
-/// Observe the creating process's immediate job without changing its limits.
-#[cfg(all(feature = "desk-probe", debug_assertions))]
-pub fn trace_launch_parent_job() {
-    use windows_sys::Win32::System::{
-        JobObjects::{
-            JobObjectExtendedLimitInformation, QueryInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-        },
-        Threading::GetCurrentProcess,
-    };
-
-    if crate::desk_trace::Context::capture().is_none() {
-        return;
-    }
-    let mut in_job = 0;
-    // SAFETY: The current process pseudo-handle is live; a null job asks
-    // about membership in any job, and the BOOL output is writable.
-    let member = unsafe {
-        crate::spawn::bool_result(IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job))
-    };
-    match member {
-        Ok(()) => crate::desk_note!("launch.parent.IsProcessInJob", "in_job={}", in_job != 0),
-        Err(error) => {
-            crate::desk_note!("launch.parent.IsProcessInJob", "{error:?}");
-            return;
-        }
-    }
-    if in_job == 0 {
-        return;
-    }
-
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // SAFETY: A null job queries the current process's immediate job. The
-    // information class and output buffer type and size match.
-    let queried = unsafe {
-        crate::spawn::bool_result(QueryInformationJobObject(
-            null_mut(),
-            JobObjectExtendedLimitInformation,
-            (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of_val(&limits) as u32,
-            null_mut(),
-        ))
-    };
-    match queried {
-        Ok(()) => {
-            let flags = limits.BasicLimitInformation.LimitFlags;
-            crate::desk_note!(
-                "launch.parent.QueryInformationJobObject",
-                "immediate_job=true JOB_OBJECT_LIMIT_BREAKAWAY_OK={} JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK={}",
-                flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0,
-                flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK != 0,
-            );
-        }
-        Err(error) => crate::desk_note!("launch.parent.QueryInformationJobObject", "{error:?}"),
-    }
+pub fn current_process_in_job() -> io::Result<bool> {
+    process_in_job(unsafe { GetCurrentProcess() })
 }
 
 pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
@@ -152,8 +100,8 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
         ..Default::default()
     };
     let mut result = PROCESS_INFORMATION::default();
-    // A null command line passes only argv[0]. The current user's environment
-    // is inherited, but neither handles nor job membership are requested.
+    // A null command line passes only argv[0]. The child inherits the user's
+    // environment and the creating process's job, but not its handles.
     crate::desk_step!(
         "launch.with_spawn_lock",
         crate::spawn::with_spawn_lock(|| {
@@ -165,7 +113,7 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
                         null(),
                         null(),
                         0,
-                        CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
+                        APP_CREATION_FLAGS,
                         null(),
                         directory.as_ptr(),
                         &startup,
@@ -186,13 +134,18 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
     })
 }
 
+fn process_in_job(process: HANDLE) -> io::Result<bool> {
+    let mut member = 0;
+    // Both callers supply a live process handle. A null job asks about any job.
+    if unsafe { IsProcessInJob(process, null_mut(), &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != 0)
+}
+
 impl RetainedProcessHandle {
     pub fn in_job(&self) -> io::Result<bool> {
-        let mut member = 0;
-        if unsafe { IsProcessInJob(self.raw_handle(), null_mut(), &mut member) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(member != 0)
+        process_in_job(self.raw_handle())
     }
 
     pub fn lifetime_ticks(&self) -> io::Result<(u64, Option<u64>)> {

@@ -176,15 +176,13 @@ pub use input_facts::{
 };
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use junction_fixture::create_test_junction;
-#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
-#[doc(hidden)]
-pub use launch_facts::trace_launch_parent_job;
 #[cfg(windows)]
 pub use launch_facts::{
-    activate_application, last_input_tick, machine_package_root, machine_package_volume_roots,
-    package_applications, process_parents, program_files_and_local_app_data_directories,
-    read_shortcut, registered_packages, start_menu_directories, suspended_process,
-    PackageApplication, RegisteredPackage, ShortcutFields, SuspendedProcess,
+    activate_application, current_process_in_job, last_input_tick, machine_package_root,
+    machine_package_volume_roots, package_applications, process_parents,
+    program_files_and_local_app_data_directories, read_shortcut, registered_packages,
+    start_menu_directories, suspended_process, PackageApplication, RegisteredPackage,
+    ShortcutFields, SuspendedProcess,
 };
 #[cfg(all(windows, feature = "bridge-test-identities"))]
 pub use named_pipe::create_test_pipe_instance_default_security;

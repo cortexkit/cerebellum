@@ -167,7 +167,7 @@ async fn launch(run: &mut Run, probe: &Probe) -> Result<()> {
                     };
                 run.row(row, CLASSIC, pass, format_args!("suspended_pid={pid} generation={creation:?} gone_before_probe_cleanup={gone} forced_negative_image_evidence={force_refusal} stop_at_suspension={stop} reply={reply}"))?;
             } else {
-                run.row("L.a", CLASSIC, child.in_job == Some(false), format_args!("observed before ResumeThread: pid={pid} generation={creation:?} IsProcessInJob={:?}", child.in_job))?;
+                run.row("L.a", CLASSIC, child.in_job == Some(true), format_args!("expected inside the module job before ResumeThread: pid={pid} generation={creation:?} IsProcessInJob={:?}", child.in_job))?;
                 let hwnd = desktop_window_numbers()?.into_iter().find(|number| {
                     window_identity_facts(*number)
                         .is_ok_and(|window| window.pid == pid && window.visible_style)

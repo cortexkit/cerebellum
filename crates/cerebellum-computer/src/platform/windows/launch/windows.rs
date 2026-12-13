@@ -8,9 +8,9 @@ use super::inventory::{Fresh, LaunchInventory};
 use crate::app_state::source::{InstalledApp, OpenAppBounds, OpenAppError, OpenedApp};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
-    desk_note, desk_step, desktop_window_numbers, file_identity, process_parents,
-    retain_image_process, suspended_process, window_identity_facts, ImageMappingReading,
-    RetainedProcessHandle,
+    current_process_in_job, desk_note, desk_step, desktop_window_numbers, file_identity,
+    process_parents, retain_image_process, suspended_process, window_identity_facts,
+    ImageMappingReading, RetainedProcessHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -83,6 +83,13 @@ fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, 
         file_identity(fresh.file.read_only_handle())
     )
     .map_err(launch_error)?;
+    if !matches!(current_process_in_job(), Ok(true)) {
+        desk_note!(
+            "launch.pre_create",
+            "launcher has no confirmed job membership"
+        );
+        return Err(OpenAppError::Failed);
+    }
     let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
     let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -91,8 +98,17 @@ fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, 
         desk_note!("launch.post_create", "child image check refused");
         return Err(OpenAppError::IdentityMismatch);
     }
-    if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
-        desk_note!("launch.post_create", "child job or token guard refused");
+    // Windows puts a directly created child in the module's job by default.
+    // Check membership before resuming so an uncontained child cannot run.
+    if !matches!(child.process().in_job(), Ok(true)) {
+        desk_note!(
+            "launch.post_create",
+            "child has no confirmed job membership"
+        );
+        return Err(OpenAppError::Failed);
+    }
+    if !may_target(child.process()) {
+        desk_note!("launch.post_create", "child token guard refused");
         return Err(OpenAppError::Failed);
     }
     if Instant::now() >= end {
@@ -108,8 +124,6 @@ pub(in crate::platform::windows) fn open(
     bounds: OpenAppBounds,
     app_blocked: fn(&LiveIdentity) -> bool,
 ) -> Result<OpenedApp, OpenAppError> {
-    #[cfg(all(feature = "desk-probe", debug_assertions))]
-    cerebellum_windows::trace_launch_parent_job();
     let began = Instant::now();
     let ready = began + bounds.ready_timeout;
     let process_end = ready.min(began + bounds.process_timeout);
