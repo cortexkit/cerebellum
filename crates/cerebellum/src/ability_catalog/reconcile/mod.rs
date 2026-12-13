@@ -14,6 +14,7 @@ pub(crate) use selection::{
 };
 
 use std::{
+    collections::BTreeSet,
     io,
     path::Path,
     sync::{
@@ -71,6 +72,9 @@ impl Failure {
     }
 
     fn record(self) -> Self {
+        #[cfg(test)]
+        let _ =
+            tests::RECORDED_FAILURES.try_with(|failures| failures.borrow_mut().push(self.clone()));
         if self.code == MALFORMED {
             MALFORMED_COUNT.fetch_add(1, Relaxed);
         }
@@ -114,6 +118,7 @@ pub(super) fn storage_unavailable() -> Failure {
 struct State {
     pending: Option<Pending>,
     refused_pending: bool,
+    unrequired_acks: BTreeSet<String>,
     blocked: Option<Blocked>,
     marker: Option<String>,
     last_revision: u64,
@@ -124,6 +129,12 @@ struct Blocked {
     generation_id: String,
     revision: u64,
     marker: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum AckOutcome {
+    Confirmed,
+    NotRequired,
 }
 
 // The watch and inbound triggers share this reconciler; only the reconcile lock spans catalog I/O.
@@ -348,22 +359,66 @@ impl Reconciler {
         if state.refused_pending {
             self.discard(state)?;
         }
+        let mut ready = read
+            .ready()
+            .filter(|target| !state.unrequired_acks.contains(&target.id));
         if let Some(pending) = &state.pending {
-            match (&read.active, read.ready()) {
+            match (&read.active, ready) {
                 (Some(active), _) if active.matches(&pending.target) => {
                     applied = self.commit_staged(state, &read, &applied, deadline).await?;
                 }
-                (_, Some(ready)) if ready.matches(&pending.target) => {
-                    self.ack(state, route, &read, ready, deadline).await?;
-                    self.commit_staged(state, &read, &applied, deadline).await?;
-                    return Ok(());
+                (_, Some(target)) if target.matches(&pending.target) => {
+                    if self.ack(state, route, &read, target, deadline).await?
+                        == AckOutcome::Confirmed
+                    {
+                        self.commit_staged(state, &read, &applied, deadline).await?;
+                        return Ok(());
+                    }
+                    ready = None;
                 }
                 _ => self.discard(state)?,
             }
         }
 
-        let ready = read.ready();
-        let Some(target) = ready.or(read.active.as_ref()) else {
+        for (target, needs_ack) in ready
+            .map(|target| (target, true))
+            .into_iter()
+            .chain(read.active.as_ref().map(|target| (target, false)))
+        {
+            if target.matches(&applied) {
+                // An ack can leave a generation ready while another consumer prepares it.
+                // Remember a newer registry revision without restaging or repeating effects.
+                if read.revision != applied.revision {
+                    let mut next = (*applied).clone();
+                    next.revision = read.revision;
+                    self.publish(next)?;
+                }
+                return Ok(());
+            }
+            if needs_ack
+                && state
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|blocked| blocked.generation_id == target.id)
+            {
+                return Ok(());
+            }
+
+            let (next, _holds) = self
+                .verify_target(route, target, read.revision, deadline)
+                .await?;
+            remaining(deadline).map_err(|error| Failure::new(Some(&target.id), error.code))?;
+            self.stage(state, Pending::new(&applied, next))?;
+            if needs_ack
+                && self.ack(state, route, &read, target, deadline).await? == AckOutcome::NotRequired
+            {
+                continue;
+            }
+            self.commit_staged(state, &read, &applied, deadline).await?;
+            return Ok(());
+        }
+
+        if read.ready().is_none() {
             let mut next = (*applied).clone();
             read.retain_locked(&mut next);
             next.revision = read.revision;
@@ -375,37 +430,7 @@ impl Reconciler {
                 self.stage(state, Pending::new(&applied, next))?;
                 self.commit_staged(state, &read, &applied, deadline).await?;
             }
-            return Ok(());
-        };
-
-        if target.matches(&applied) {
-            // An ack can leave a generation ready while another consumer prepares it.
-            // Remember a newer registry revision without restaging or repeating effects.
-            if read.revision != applied.revision {
-                let mut next = (*applied).clone();
-                next.revision = read.revision;
-                self.publish(next)?;
-            }
-            return Ok(());
         }
-        if ready.is_some()
-            && state
-                .blocked
-                .as_ref()
-                .is_some_and(|blocked| blocked.generation_id == target.id)
-        {
-            return Ok(());
-        }
-
-        let (next, _holds) = self
-            .verify_target(route, target, read.revision, deadline)
-            .await?;
-        remaining(deadline).map_err(|error| Failure::new(Some(&target.id), error.code))?;
-        self.stage(state, Pending::new(&applied, next))?;
-        if ready.is_some() {
-            self.ack(state, route, &read, target, deadline).await?;
-        }
-        self.commit_staged(state, &read, &applied, deadline).await?;
         Ok(())
     }
 
@@ -449,7 +474,7 @@ impl Reconciler {
         read: &GenerationRead,
         target: &Generation,
         deadline: Instant,
-    ) -> Result<(), Failure> {
+    ) -> Result<AckOutcome, Failure> {
         let id = target.id.as_str();
         remaining(deadline).map_err(|error| Failure::new(Some(id), error.code))?;
         let reply = timeout_at(
@@ -464,8 +489,15 @@ impl Reconciler {
         .await
         .map_err(|_| Failure::new(Some(id), DEADLINE))?;
         match reply {
-            Ok(reply) if ack_matches(&reply, id) => Ok(()),
+            Ok(reply) if ack_matches(&reply, id) => Ok(AckOutcome::Confirmed),
             Err(CallError::Refused(code, _)) => {
+                let not_required = code == "caller_forbidden";
+                if not_required {
+                    // This module is not required to acknowledge the generation. A refusal
+                    // does not confirm activation, so discard the staged ready snapshot.
+                    state.unrequired_acks.insert(id.into());
+                }
+                let expected_refusal = not_required && target.abilities.is_empty();
                 if code == BLOCKED {
                     state.blocked = Some(Blocked {
                         generation_id: id.into(),
@@ -477,9 +509,15 @@ impl Reconciler {
                 // malformed answer cannot tell us whether the ack reached Entorhinal.
                 state.refused_pending = true;
                 self.discard(state).inspect_err(|_| {
-                    Failure::new(Some(id), &code).record();
+                    if !expected_refusal {
+                        Failure::new(Some(id), &code).record();
+                    }
                 })?;
-                Err(Failure::new(Some(id), code))
+                if expected_refusal {
+                    Ok(AckOutcome::NotRequired)
+                } else {
+                    Err(Failure::new(Some(id), code))
+                }
             }
             _ => Err(Failure::new(Some(id), UNAVAILABLE)),
         }

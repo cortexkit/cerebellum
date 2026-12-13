@@ -10,7 +10,7 @@ use super::{
 use crate::{
     ability_catalog::{
         check_tests,
-        marker_watch::test_bus::{Driver, FakeBus},
+        marker_watch::test_bus::{isolate_watch_refusal, Driver, FakeBus},
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
@@ -291,6 +291,25 @@ async fn refused(driver: &mut Driver, rig: &Rig, before: u64) {
     );
     assert!(!rig.install.installed(ROOT));
     rig.ready();
+}
+
+#[tokio::test]
+async fn watch_refusal_health_detail_is_cleared_on_resubscribe() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(true);
+    isolate_watch_refusal(watching(rig.consumer.clone(), bus, async {
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+        assert_eq!(
+            health(&rig)["ability_install_watch_last_refusal"],
+            json!({"method": "bucket.watch", "code": "WatchCapacity"})
+        );
+
+        driver.refuse.store(false, Relaxed);
+        driver.replacements.send_replace(1);
+        assert!(matches!(driver.opened.recv().await, Some(Some(_))));
+        assert!(!health(&rig).contains_key("ability_install_watch_last_refusal"));
+    }))
+    .await;
 }
 
 #[tokio::test]

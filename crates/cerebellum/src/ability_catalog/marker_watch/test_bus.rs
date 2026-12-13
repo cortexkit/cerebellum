@@ -4,6 +4,12 @@ use tokio::sync::mpsc;
 
 use super::*;
 
+pub(in crate::ability_catalog) async fn isolate_watch_refusal<T>(
+    future: impl Future<Output = T>,
+) -> T {
+    TEST_LAST_REFUSAL.scope(Default::default(), future).await
+}
+
 #[derive(Clone)]
 pub(in crate::ability_catalog) struct FakeBus {
     state: watch::Receiver<ConnectionState>,
@@ -80,11 +86,16 @@ impl Bus for FakeBus {
         self.replacements.clone()
     }
 
-    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, ()>> {
+    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, WatchRefusal>> {
         Box::pin(async {
             if self.refuse.load(Relaxed) {
                 assert!(self.opened.send(None).is_ok());
-                return Err(());
+                return Err(WatchRefusal::new(
+                    "bucket.watch",
+                    BusError::WatchCapacity {
+                        bucket: "entorhinal.changes".into(),
+                    },
+                ));
             }
             let (send, receive) = mpsc::unbounded_channel();
             assert!(self.opened.send(Some(Delivery(send))).is_ok());
@@ -96,7 +107,14 @@ impl Bus for FakeBus {
 struct FakeMarkers(mpsc::UnboundedReceiver<Option<Marker>>);
 
 impl Markers for FakeMarkers {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, ()>> {
-        Box::pin(async { self.0.recv().await.ok_or(()) })
+    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>> {
+        Box::pin(async {
+            self.0.recv().await.ok_or_else(|| {
+                WatchRefusal::new(
+                    "bucket_watch.next",
+                    BusError::Transport("watch closed".into()),
+                )
+            })
+        })
     }
 }

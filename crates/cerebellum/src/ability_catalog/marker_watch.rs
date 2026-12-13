@@ -8,13 +8,13 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
 };
 
-use cortexkit_bus_client::ConnectionState;
 #[cfg(not(test))]
 use cortexkit_bus_client::{BucketItem, BucketWatch, BusClient};
+use cortexkit_bus_client::{ConnectionState, Error as BusError};
 use serde_json::{json, Map, Value};
 #[cfg(not(test))]
 use tokio::task::JoinHandle;
@@ -29,10 +29,59 @@ use crate::module_runtime::shared_bus::SharedBus;
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
+static LAST_REFUSAL: Mutex<Option<WatchRefusal>> = Mutex::new(None);
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+struct WatchRefusal {
+    method: &'static str,
+    code: String,
+}
+
+impl WatchRefusal {
+    fn new(method: &'static str, error: BusError) -> Self {
+        // Keep the SDK error category or refusal code, never the diagnostic text.
+        let code = match error {
+            BusError::Refused(code) | BusError::RouteRefused { code, .. } => code,
+            BusError::BucketNotDeclared { .. } => "BucketNotDeclared".into(),
+            BusError::BucketNotReadable { .. } => "BucketNotReadable".into(),
+            BusError::HubNotGranted => "HubNotGranted".into(),
+            BusError::HubUnavailable(_) => "HubUnavailable".into(),
+            BusError::Naming(_) => "Naming".into(),
+            BusError::Nats(_) => "Nats".into(),
+            BusError::Transport(_) => "Transport".into(),
+            BusError::WatchCapacity { .. } => "WatchCapacity".into(),
+            _ => "BusError".into(),
+        };
+        Self { method, code }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_LAST_REFUSAL: std::cell::RefCell<Option<WatchRefusal>>;
+}
+
+fn with_last_refusal<T>(use_detail: impl FnOnce(&mut Option<WatchRefusal>) -> T) -> T {
+    #[cfg(test)]
+    if TEST_LAST_REFUSAL.try_with(|_| ()).is_ok() {
+        return TEST_LAST_REFUSAL.with(|detail| use_detail(&mut detail.borrow_mut()));
+    }
+    use_detail(
+        &mut LAST_REFUSAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
 
 pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
     metrics.insert(WATCH_REFUSED.into(), json!(REFUSALS.load(Relaxed)));
+    let detail = with_last_refusal(|last| {
+        last.as_ref()
+            .map(|last| json!({"method": last.method, "code": last.code}))
+    });
+    if let Some(detail) = detail {
+        metrics.insert("ability_install_watch_last_refusal".into(), detail);
+    }
     reporting::add_health_metrics(metrics);
 }
 
@@ -81,7 +130,7 @@ pub(crate) fn start(consumer: Arc<Consumer>, bus: Arc<SharedBus>) -> Task {
 trait Bus {
     fn state(&self) -> watch::Receiver<ConnectionState>;
     fn replacements(&self) -> watch::Receiver<u64>;
-    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, ()>>;
+    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, WatchRefusal>>;
 }
 
 #[cfg(not(test))]
@@ -94,27 +143,32 @@ impl Bus for Arc<BusClient> {
         self.connection_changes()
     }
 
-    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, ()>> {
+    fn markers(&self) -> BoxFuture<'_, Result<Box<dyn Markers>, WatchRefusal>> {
         Box::pin(async {
-            let bucket = self.bucket("entorhinal", "changes").map_err(|_| ())?;
-            let watch = bucket.watch().await.map_err(|_| ())?;
+            let bucket = self
+                .bucket("entorhinal", "changes")
+                .map_err(|error| WatchRefusal::new("bucket", error))?;
+            let watch = bucket
+                .watch()
+                .await
+                .map_err(|error| WatchRefusal::new("bucket.watch", error))?;
             Ok(Box::new(watch) as Box<dyn Markers>)
         })
     }
 }
 
 trait Markers: Send {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, ()>>;
+    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>>;
 }
 
 #[cfg(not(test))]
 impl Markers for BucketWatch {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, ()>> {
+    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>> {
         Box::pin(async {
             match self.next().await {
                 Ok(BucketItem::Put { key, value, .. }) => Ok(Marker::new(&key, &value)),
-                Ok(_) | Err(cortexkit_bus_client::Error::BucketReset { .. }) => Ok(None),
-                Err(_) => Err(()),
+                Ok(_) | Err(BusError::BucketReset { .. }) => Ok(None),
+                Err(error) => Err(WatchRefusal::new("bucket_watch.next", error)),
             }
         })
     }
@@ -203,9 +257,8 @@ async fn watch_connection(
             // already delivered its revision before a failed reconcile.
             bus.markers()
                 .await
-                .inspect_err(|()| {
-                    record_watch_refusal(&state, &replacements);
-                })
+                .inspect(|_| with_last_refusal(|last| *last = None))
+                .map_err(|refusal| record_watch_refusal(&state, &replacements, refusal))
                 .ok()
         } else {
             None
@@ -240,8 +293,8 @@ async fn watch_connection(
                     }
                 }
                 Ok(_) => {}
-                Err(()) => {
-                    record_watch_refusal(&state, &replacements);
+                Err(refusal) => {
+                    record_watch_refusal(&state, &replacements, refusal);
                     watch = None;
                 }
             }
@@ -252,16 +305,18 @@ async fn watch_connection(
 fn record_watch_refusal(
     state: &watch::Receiver<ConnectionState>,
     replacements: &watch::Receiver<u64>,
+    refusal: WatchRefusal,
 ) {
     // Connection loss belongs to the shared dial's health, not the bucket's.
     if *state.borrow() == ConnectionState::Connected
         && matches!(replacements.has_changed(), Ok(false))
     {
+        with_last_refusal(|last| *last = Some(refusal));
         REFUSALS.fetch_add(1, Relaxed);
     }
 }
 
-async fn next_marker(watch: &mut Option<Box<dyn Markers>>) -> Result<Option<Marker>, ()> {
+async fn next_marker(watch: &mut Option<Box<dyn Markers>>) -> Result<Option<Marker>, WatchRefusal> {
     match watch {
         Some(watch) => watch.next_marker().await,
         None => pending().await,

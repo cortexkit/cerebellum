@@ -31,6 +31,11 @@ const DEP: &str = "@acme/ability-dependency";
 const INSTALL: &str = "catalog.install_generation";
 const ACK: &str = "catalog.ack_activation";
 
+tokio::task_local! {
+    // Capture failures from just this reconcile, not from concurrent tests.
+    pub(super) static RECORDED_FAILURES: std::cell::RefCell<Vec<Failure>>;
+}
+
 #[derive(Clone)]
 struct Route {
     generation: Value,
@@ -502,6 +507,74 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
     run(&install, &new_revision, "marker-2").await.unwrap();
     assert_eq!(new_revision.methods(), [INSTALL, ACK]);
     assert!(install.applied.get().packages.is_empty());
+}
+
+#[tokio::test]
+async fn ack_not_required_settles_memory_only_generation_without_failure_or_retry() {
+    let home = Home::new();
+    let install = home.load();
+    let ready = generation("next", "ready", &[json!({"kind": "memory-profile"})]);
+    let current = generation("current", "active", &[]);
+    let mut route = Route::new(view(2, current.clone(), vec![ready.clone()], &[]), vec![]);
+    route.ack = Err(CallError::Refused("caller_forbidden".into(), None));
+
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            let result = run(&install, &route, "marker-1").await;
+            RECORDED_FAILURES.with(|failures| {
+                assert!(
+                    failures.borrow().is_empty(),
+                    "recorded {:?}",
+                    failures.borrow()
+                );
+            });
+            result.unwrap();
+        })
+        .await;
+    assert_eq!(route.methods(), [INSTALL, ACK]);
+    assert_eq!(
+        install.applied.get().generation_id.as_deref(),
+        Some("current")
+    );
+    assert_no_pending(&home);
+
+    let repeated = Route::new(view(3, current, vec![ready], &[]), vec![]);
+    run(&install, &repeated, "marker-2").await.unwrap();
+    assert_eq!(repeated.methods(), [INSTALL]);
+    assert_eq!(
+        install.applied.get().generation_id.as_deref(),
+        Some("current")
+    );
+    assert_eq!(install.applied.get().revision, 3);
+}
+
+#[tokio::test]
+async fn ack_caller_forbidden_for_an_ability_remains_a_failure_without_applying_or_retrying() {
+    let home = Home::new();
+    let install = home.load();
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let mut route = next(2, std::slice::from_ref(&pin), vec![root]);
+    route.ack = Err(CallError::Refused("caller_forbidden".into(), None));
+
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            let failure = Failure::new(Some("next"), "caller_forbidden");
+            assert_eq!(
+                run(&install, &route, "marker-1").await.unwrap_err(),
+                failure
+            );
+            RECORDED_FAILURES.with(|failures| assert_eq!(*failures.borrow(), [failure]));
+        })
+        .await;
+    assert!(route.methods().contains(&ACK));
+    assert!(install.applied.get().packages.is_empty());
+    assert_no_pending(&home);
+
+    let repeated = next(3, &[pin], vec![]);
+    run(&install, &repeated, "marker-2").await.unwrap();
+    assert_eq!(repeated.methods(), [INSTALL]);
+    assert!(install.applied.get().packages.is_empty());
+    assert_no_pending(&home);
 }
 
 #[tokio::test]
