@@ -6,6 +6,8 @@ import json
 import os
 from fnmatch import fnmatchcase
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 metadata = json.loads(os.environ["FAST_GATE_METADATA"])
@@ -16,6 +18,7 @@ if not files:
 
 root = Path.cwd().resolve()
 packages = metadata["packages"]
+changed_paths = {(root / path).resolve() for path in files}
 workspace_wide = any(
     path in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
     or path.startswith(".cargo/")
@@ -26,43 +29,152 @@ selected_suites = set()
 if any(path.startswith("scripts/") for path in files):
     print("A|shell-exit-traps")
 
-# Some sources live at the repo root but are compiled into a crate with
-# include_str!, so a path-containment match never selects that crate. Map them
-# explicitly, or a change to the data slips past the test that parses it.
-root_file_packages = {"engram-catalog.json": "cerebellum-core"}
-for path in files:
-    owner = root_file_packages.get(path)
-    if owner:
-        selected_packages.add(owner)
+def test_suites_for(source, targets):
+    return {
+        name for name, entry in targets.items()
+        if source == entry or (entry.name == "main.rs" and source.is_relative_to(entry.parent))
+    }
 
+
+package_roots = {}
+test_targets = {}
 for package in packages:
-    manifest = Path(package["manifest_path"]).resolve()
-    package_root = manifest.parent
+    name = package["name"]
+    package_roots[Path(package["manifest_path"]).resolve().parent] = name
+    test_targets[name] = {
+        target["name"]: Path(target["src_path"]).resolve()
+        for target in package["targets"] if "test" in target["kind"]
+    }
+
+for package_root, name in package_roots.items():
     if workspace_wide:
-        selected_packages.add(package["name"])
+        selected_packages.add(name)
         continue
-    for relative in files:
-        candidate = (root / relative).resolve()
-        try:
-            candidate.relative_to(package_root)
-        except ValueError:
+    for candidate in changed_paths:
+        if not candidate.is_relative_to(package_root):
             continue
-        selected_packages.add(package["name"])
+        selected_packages.add(name)
         if not candidate.is_relative_to(package_root / "tests"):
             continue
-        test_targets = [target for target in package["targets"] if "test" in target["kind"]]
-        mapped = set()
-        for target in test_targets:
-            source = Path(target["src_path"]).resolve()
-            if candidate == source:
-                mapped.add(target["name"])
-            elif source.name == "main.rs" and candidate.is_relative_to(source.parent):
-                mapped.add(target["name"])
-        if not mapped:
-            # An unrecognized helper, fixture, or module path may be shared by
-            # several test targets, so run every integration suite in its crate.
-            mapped.update(target["name"] for target in test_targets)
-        selected_suites.update((package["name"], suite) for suite in mapped)
+        # An unrecognized helper, fixture, or module path may be shared by
+        # several test targets, so run every integration suite in its crate.
+        mapped = test_suites_for(candidate, test_targets[name]) or test_targets[name]
+        selected_suites.update((name, suite) for suite in mapped)
+
+# Find macro tokens without interpreting examples inside comments or strings.
+raw_string = r'r(?P<hashes>#{0,255})"(?P<raw>.*?)"(?P=hashes)'
+source_tokens = re.compile(
+    rf'//[^\n]*|(?P<block>/\*)|\b(?:b|c)?{raw_string}|"(?:\\.|[^"\\])*"'
+    r"|'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.))'"
+    r'|(?P<include>\binclude_(?:str|bytes)\b)',
+    re.DOTALL,
+)
+block_tokens = re.compile(r'/\*|\*/')
+trivia = re.compile(r'\s+|//[^\n]*|(?P<block>/\*)')
+literal = re.compile(rf'{raw_string}|"(?P<plain>[^"\\]*)"', re.DOTALL)
+manifest_concat = re.compile(
+    r'concat\s*!\s*\(\s*env\s*!\s*\(\s*"CARGO_MANIFEST_DIR"\s*,?\s*\)'
+    r'\s*,\s*(?P<suffix>"[^"\\]*")\s*,?\s*\)'
+)
+
+
+def block_end(text, start):
+    depth = 1
+    for token in block_tokens.finditer(text, start):
+        depth += 1 if token[0] == '/*' else -1
+        if depth == 0:
+            return token.end()
+    return len(text)
+
+
+def skip_trivia(text, start):
+    while token := trivia.match(text, start):
+        start = block_end(text, token.end()) if token['block'] else token.end()
+    return start
+
+
+def include_arguments(text):
+    """Yield the macro offset and its path argument, or None for unknown expressions."""
+    pos = 0
+    while token := source_tokens.search(text, pos):
+        pos = token.end()
+        if token['block']:
+            pos = block_end(text, pos)
+        if not token['include']:
+            continue
+        bang = skip_trivia(text, pos)
+        if text[bang:bang + 1] != '!':
+            continue
+        start = skip_trivia(text, bang + 1)
+        closing = {'(': ')', '[': ']', '{': '}'}.get(text[start:start + 1])
+        arg = skip_trivia(text, start + 1)
+        match = literal.match(text, arg) or manifest_concat.match(text, arg)
+        if closing and match:
+            end = skip_trivia(text, match.end())
+            if text[end:end + 1] == ',':
+                end = skip_trivia(text, end + 1)
+            if text[end:end + 1] == closing:
+                yield token.start(), match.groupdict()
+                pos = end + 1
+                continue
+        yield token.start(), None
+
+
+def select_whole_crate(name, reason):
+    print(f"fast gate: {reason}; selecting all tests for {name}", file=sys.stderr)
+    selected_packages.add(name)
+    selected_suites.update((name, suite) for suite in test_targets[name])
+
+
+if packages:
+    # Include newly added sources, but not ignored build output or local fixtures.
+    rust_paths = subprocess.check_output([
+        "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs",
+    ])
+    for relative in sorted(set(rust_paths.split(b'\0')) - {b''}):
+        source = root / os.fsdecode(relative)
+        package_root = next((parent for parent in source.parents if parent in package_roots), None)
+        if package_root is None:
+            continue
+        name = package_roots[package_root]
+        try:
+            text = source.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # A deleted source itself is already covered by the diff.
+            if source.is_symlink() or source not in changed_paths:
+                select_whole_crate(name, f"cannot read {source.relative_to(root)}")
+            continue
+        except (OSError, UnicodeError) as error:
+            select_whole_crate(name, f"cannot read {source.relative_to(root)} ({error})")
+            continue
+        if "include_str" not in text and "include_bytes" not in text:
+            continue
+        for offset, argument in include_arguments(text):
+            included = None
+            if argument:
+                path = argument.get('raw') or argument.get('plain')
+                if 'suffix' in argument:
+                    path = str(package_root) + argument['suffix'][1:-1]
+                if path:
+                    try:
+                        # The path still compares correctly when the asset was deleted.
+                        included = (source.parent / path).resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            if included is None:
+                line = text.count('\n', 0, offset) + 1
+                select_whole_crate(name, f"cannot resolve include path in {source.relative_to(root)}:{line}")
+                break
+            if included not in changed_paths:
+                continue
+            mapped = test_suites_for(source, test_targets[name])
+            if mapped:
+                selected_suites.update((name, suite) for suite in mapped)
+            elif source.is_relative_to(package_root / "src"):
+                selected_packages.add(name)
+            else:
+                select_whole_crate(name, f"cannot map {source.relative_to(root)} to a test target")
+                break
 
 # Standalone integration binaries are not part of --lib or the consolidated
 # `it` target. Select them from the shipped sources they exercise, even when
@@ -85,7 +197,9 @@ lifecycle_sources = (
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
 )
+doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
 standalone_sources = {
+    "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
     "computer_grant_store_health": ("lib.rs", "computer_grants*", "durable_formats.rs"),
@@ -93,6 +207,12 @@ standalone_sources = {
     # registration, so it has no single narrow source area. Its Linux run takes
     # about 7 s once built, small enough to protect every cerebellum src change.
     "conformance": ("*",),
+    "doctor": doctor_entry_sources + ("doctor/linux*",),
+    "doctor_windows": doctor_entry_sources + (
+        "doctor/windows*", "browser_config.rs", "browser_launch.rs", "browser_launch_shared.rs",
+        "browser_launch/journal_format.rs", "browser_launch/windows_recovery*", "profile_custody/*",
+        "windows_launch/data_root.rs", "windows_launch/discovery.rs", "windows_launch/writability.rs",
+    ),
     "flow_live": browser_sources + dispatch_sources + (
         "main.rs", "computer*", "scope_watch.rs", "management*",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
@@ -124,6 +244,7 @@ standalone_sources = {
         "lib.rs", "manifest.rs", "launch_nonce.rs", "login_capture/*",
         "content_named_fixture.rs",
     ),
+    "windows_chrome_devtools_pipe": ("lib.rs", "browser_launch_readiness.rs", "cdp/mod.rs", "cdp/windows*"),
 }
 cerebellum = next((package for package in packages if package["name"] == "cerebellum"),
                   {"targets": []})
@@ -138,6 +259,21 @@ for suite, patterns in standalone_sources.items():
                 for pattern in patterns)
         for path in files
     )):
+        selected_suites.add(("cerebellum", suite))
+
+# The Windows suites exercise the platform crate's install checks and pipe
+# implementation as well as the cerebellum code that calls them.
+windows_dependency_sources = {
+    "doctor_windows": ("identity.rs", "profile_fs*", "writability*"),
+    "windows_chrome_devtools_pipe": ("devtools_pipe*", "spawn*"),
+}
+for suite, patterns in windows_dependency_sources.items():
+    if suite in cerebellum_tests and any(
+        path.startswith("crates/cerebellum-windows/src/")
+        and any(fnmatchcase(path.removeprefix("crates/cerebellum-windows/src/"), pattern)
+                for pattern in patterns)
+        for path in files
+    ):
         selected_suites.add(("cerebellum", suite))
 
 # The observer gauge is implemented in the macOS dependency, not in its
