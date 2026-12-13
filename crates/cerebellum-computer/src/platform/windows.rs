@@ -14,6 +14,9 @@ pub mod identity;
 #[cfg(windows)]
 pub mod launch;
 mod launch_queue;
+#[cfg(all(feature = "desk-probe", debug_assertions, any(windows, test)))]
+#[path = "windows/fronting/observer/desk_events.rs"]
+mod observer_desk_events;
 #[cfg(windows)]
 pub mod picture;
 use crate::capture::{

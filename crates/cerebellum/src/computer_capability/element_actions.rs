@@ -317,17 +317,47 @@ pub(crate) fn person_check_before_action(
         }
         Some(change) => Ok(PersonCheck::Changed(change)),
         None => match source.frontmost_pid() {
-            Some(pid) if pid != grant.pid => Ok(PersonCheck::Unchanged),
+            Some(pid) if pid != grant.pid => {
+                #[cfg(windows)]
+                cerebellum_windows::desk_note!(
+                    "person_check.observer",
+                    "branch=background_no_coverage_required"
+                );
+                Ok(PersonCheck::Unchanged)
+            }
             Some(_) => match source.hardware_input(grant) {
                 Ok((since, latest)) if since <= seen.at => {
                     Ok(person_change(&seen, &now, true, latest)
                         .map_or(PersonCheck::Unchanged, PersonCheck::Changed))
                 }
-                _ => Err(()),
+                Ok(_) => {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "person_check.observer",
+                        "branch=foreground_coverage_started_after_read"
+                    );
+                    Err(())
+                }
+                Err(_error) => {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "person_check.observer",
+                        "branch=foreground_coverage_error unsupported_on_platform={}",
+                        matches!(_error, ElementActionError::UnsupportedOnPlatform)
+                    );
+                    Err(())
+                }
             },
             #[cfg(target_os = "linux")]
             None if source.x11_has_no_active_window() => Ok(PersonCheck::Unchanged),
-            None => Err(()),
+            None => {
+                #[cfg(windows)]
+                cerebellum_windows::desk_note!(
+                    "person_check.observer",
+                    "branch=foreground_unreadable"
+                );
+                Err(())
+            }
         },
     }
 }
@@ -2752,11 +2782,17 @@ where
         let sessions = management.app_state_sessions().clone();
         let conversation_key = conversation_key.to_string();
         let checked = grant.clone();
-        let change = tokio::task::spawn_blocking(move || {
+        let check = move || {
             let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(checked.pid, None);
             person_check_before_action(source.as_ref(), &sessions, &conversation_key, &checked)
-        })
-        .await;
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let check = cerebellum_windows::desk_trace::carry(check);
+        let change = tokio::task::spawn_blocking(check).await;
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        if change.is_err() {
+            cerebellum_windows::desk_note!("person_check.observer", "branch=worker_did_not_return");
+        }
         match change {
             Ok(Ok(PersonCheck::Changed(change))) => Some(state_changed_by_person_reply(
                 &management.application_name(grant),

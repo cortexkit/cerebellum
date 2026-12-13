@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+mod desk;
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+use super::super::observer_desk_events::Use;
+
 pub(super) const PUMP_START: Duration = Duration::from_millis(150);
 const ECHO_MS: u64 = 30;
 const CALLBACK_BUDGET: Duration = Duration::from_millis(2);
@@ -49,6 +54,8 @@ struct Record {
     callback_slow: AtomicBool,
     pointer: Mutex<Option<PointerEcho>>,
     pointer_passed: AtomicBool,
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    desk: Option<desk::Diagnostics>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +86,15 @@ impl Record {
             callback_slow: AtomicBool::new(false),
             pointer: Mutex::new(None),
             pointer_passed: AtomicBool::new(false),
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            desk: desk::Diagnostics::capture(),
+        }
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_hook(&self, event: RawInputEvent, used_as: Option<Use>) {
+        if let Some(desk) = &self.desk {
+            desk.observe(event, self.tag, used_as);
         }
     }
 
@@ -95,9 +111,13 @@ impl Record {
                 ..
             } if tag == self.tag && injected => {
                 if up && key == u32::from(UNASSIGNED) {
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    self.desk_hook(event, Some(Use::MarkerEcho));
                     self.marker.fetch_add(1, Release);
                     true
                 } else {
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    self.desk_hook(event, None);
                     let hwnd = self.route_hwnd.load(Acquire);
                     let same_window = hwnd != 0 && foreground_window_number() == Some(hwnd);
                     if !same_window {
@@ -131,10 +151,17 @@ impl Record {
                 ..
             } if tag == self.tag && injected => {
                 let Ok(mut pointer) = self.pointer.try_lock() else {
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    self.desk_hook(event, None);
                     // A hook callback must never wait on the posting thread.
                     self.callback_slow.store(true, Release);
                     return true;
                 };
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_hook(
+                    event,
+                    (pointer.is_none() && message == WM_MOUSEMOVE).then_some(Use::MouseEcho),
+                );
                 if let Some(expected) = pointer.take() {
                     let foreground = self.route_hwnd.load(Acquire);
                     let matches = message == expected.message
@@ -167,6 +194,8 @@ impl Record {
             }
             RawInputEvent::Keyboard { event_tick, .. }
             | RawInputEvent::Mouse { event_tick, .. } => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_hook(event, Some(Use::Person));
                 let _ = self
                     .first_person
                     .set((event_tick, input_tick().wrapping_sub(event_tick)));
@@ -217,9 +246,14 @@ impl NativeObserver {
                 observer.callback_slow.store(true, Release);
             }
             swallow
-        })
-        .ok()?;
+        });
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if hooks.is_err() {
+            cerebellum_windows::desk_note!("input_observer.start", "hooks_not_ready");
+        }
+        let hooks = hooks.ok()?;
         if !floor() {
+            cerebellum_windows::desk_note!("input_observer.start", "recipient_recheck_refused");
             return None;
         }
         record.armed.store(true, Release);
@@ -341,6 +375,8 @@ impl NativeObserver {
                 RawInputEvent::Keyboard {
                     tag: self.record.tag,
                     key: u32::from(UNASSIGNED),
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    message: 0x0101,
                     flags: 0x90,
                     up: true,
                     injected: true,
@@ -408,6 +444,23 @@ impl NativeObserver {
         }
         true
     }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_probe_result(&self, stage: &'static str, posted: Option<usize>, matched: bool) {
+        if let Some(desk) = &self.record.desk {
+            let _ = desk.probe.set(desk::ProbeResult {
+                stage,
+                posted,
+                matched_before_deadline: matched,
+                echo_counts_at_decision: posted.map(|_| {
+                    (
+                        self.record.mouse.load(Acquire),
+                        self.record.marker.load(Acquire),
+                    )
+                }),
+            });
+        }
+    }
 }
 
 fn wait_until(until_ms: u64, read: impl Fn() -> bool) -> bool {
@@ -429,6 +482,10 @@ fn wait_until(until_ms: u64, read: impl Fn() -> bool) -> bool {
 impl Drop for NativeObserver {
     fn drop(&mut self) {
         self.record.armed.store(false, Release);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if let Some(desk) = &self.record.desk {
+            desk.finish(self.record.callback_slow.load(Acquire), self.lost());
+        }
     }
 }
 
@@ -439,6 +496,15 @@ impl Observer for NativeObserver {
 
     fn idle(&self) -> IdleReading {
         self.idle
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_consumed(&self, phase: &'static str) {
+        if let Some(desk) = &self.record.desk {
+            if self.record.first_person.get().is_some() {
+                desk.consumed(phase);
+            }
+        }
     }
 
     fn drain(&self) -> Vec<SourcedInputEvent> {
@@ -463,6 +529,8 @@ impl Observer for NativeObserver {
         let marker = HeartbeatMarker::new(self.record.tag as u64);
         let our_pid = i64::from(std::process::id());
         if self.person() {
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            self.desk_probe_result("person_before_probe", None, false);
             return HeartbeatProbe {
                 marker,
                 posted_at_ms: stamp,
@@ -471,24 +539,56 @@ impl Observer for NativeObserver {
         }
         let echo = self.echo_at.get_or_init(|| {
             if self.held() {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("held_input", None, false);
                 return None;
             }
             let screen = self.probe_screen();
-            let before = self.probe_position()?;
-            let mouse = absolute_mouse_probe(before, screen)?;
+            let Some(before) = self.probe_position() else {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("cursor_unreadable_before", None, false);
+                return None;
+            };
+            let Some(mouse) = absolute_mouse_probe(before, screen) else {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("cursor_outside_probe_grid", None, false);
+                return None;
+            };
             if self.person() {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("person_before_post", None, false);
                 return None;
             }
-            let echo = (self.post(&[mouse, MARKER]) == 2
+            let posted = self.post(&[mouse, MARKER]);
+            let echo = (posted == 2
                 && wait_until(stamp.saturating_add(ECHO_MS), || {
                     self.record.mouse.load(Acquire) == 1 && self.record.marker.load(Acquire) == 1
                 }))
             .then(now_ms);
-            if self.probe_position()? != before {
+            let Some(after) = self.probe_position() else {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("cursor_unreadable_after", Some(posted), echo.is_some());
+                return None;
+            };
+            if after != before {
                 // Treat unexplained movement as person input, not a position to undo.
                 self.record.person.store(now_ms(), Release);
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_probe_result("cursor_moved", Some(posted), echo.is_some());
                 return None;
             }
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            self.desk_probe_result(
+                if echo.is_some() {
+                    "matched"
+                } else if posted != 2 {
+                    "post_incomplete"
+                } else {
+                    "echo_deadline"
+                },
+                Some(posted),
+                echo.is_some(),
+            );
             echo
         });
         if echo.is_none() {
@@ -502,7 +602,12 @@ impl Observer for NativeObserver {
     }
 
     fn echo(&self, probe: HeartbeatProbe, watcher: &mut SeizeWatcher) -> HeartbeatObservation {
-        crate::dispatch::observe_drained_events(watcher, self.drain(), probe.our_pid, 0);
+        let events = self.drain();
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if !events.is_empty() {
+            self.desk_consumed("heartbeat_echo");
+        }
+        crate::dispatch::observe_drained_events(watcher, events, probe.our_pid, 0);
         if self.lost() || !matches!(self.echo_at.get(), Some(Some(_))) {
             HeartbeatObservation::Missed
         } else {

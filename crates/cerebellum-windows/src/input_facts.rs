@@ -32,6 +32,8 @@ pub enum RawInputEvent {
     Keyboard {
         tag: usize,
         key: u32,
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        message: u32,
         flags: u32,
         up: bool,
         injected: bool,
@@ -73,6 +75,8 @@ unsafe extern "system" fn keyboard(code: i32, message: WPARAM, data: LPARAM) -> 
         if dispatch(RawInputEvent::Keyboard {
             tag: event.dwExtraInfo,
             key: event.vkCode,
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: message as u32,
             flags: event.flags,
             up: event.flags & 0x80 != 0,
             injected: event.flags & 0x10 != 0,

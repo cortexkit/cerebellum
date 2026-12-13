@@ -1278,13 +1278,16 @@ async fn fronting(
         let during = Arc::new(OnceLock::new());
         let callback_sample = Arc::clone(&during);
         let bound_ms = 500;
-        let report = probe
-            .calls
-            .windows_native_front(grant.clone(), bound_ms, row == "F.coverage", move || {
+        let work = probe.calls.windows_native_front(
+            grant.clone(),
+            bound_ms,
+            row == "F.coverage",
+            move || {
                 let _ = callback_sample.set(foreground_window_number());
                 std::thread::sleep(Duration::from_millis(duration));
-            })
-            .await;
+            },
+        );
+        let report = run.trace.scope(row, Box::pin(work)).await;
         let observed = during.get().copied();
         let after = foreground_window_number();
         let independent = match input.as_mut() {
@@ -1326,6 +1329,7 @@ async fn fronting(
         };
         let during_detail = crate::setup::bracket_foreground_detail(observed);
         run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
+        run.trace_lines()?;
     }
     Ok(())
 }

@@ -31,6 +31,8 @@ pub(super) trait Observer: Send + Sync {
     fn probe(&self) -> HeartbeatProbe;
     fn echo(&self, probe: HeartbeatProbe, watcher: &mut SeizeWatcher) -> HeartbeatObservation;
     fn snapshot(&self) -> Option<HardwareInputSnapshot>;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_consumed(&self, _phase: &'static str) {}
     fn may_front(&self) -> bool {
         true
     }
@@ -121,6 +123,8 @@ struct WindowsBracketHost<'a, D: Desktop> {
     bound_ms: u64,
     denied: bool,
     unit: Option<Unit<'a, D::Window>>,
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    drain_phase: &'static str,
 }
 
 fn stop(failure: ProcessEventRefusal) -> SequencePostFailure {
@@ -170,9 +174,18 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         {
             return false;
         }
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        {
+            self.drain_phase = "after_front_start_drain";
+        }
         let accepted = self.desk.activate(&self.target);
         self.denied = !accepted && self.desk.is_foreground(&self.previous);
         accepted
+    }
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn begin_without_switch(&mut self, _: u32) -> bool {
+        self.drain_phase = "after_front_start_drain";
+        true
     }
     fn front_request_definitively_denied(&self) -> bool {
         self.denied
@@ -192,12 +205,21 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         self.observer.idle()
     }
     fn drain(&mut self, tap: &Self::Tap) -> Vec<SourcedInputEvent> {
-        tap.drain()
+        let events = tap.drain();
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if !events.is_empty() {
+            tap.desk_consumed(self.drain_phase);
+        }
+        events
     }
     fn post_heartbeat(&mut self) -> HeartbeatProbe {
         if self.safe_to_start() {
             self.observer.probe()
         } else {
+            cerebellum_windows::desk_note!(
+                "input_observer.liveness",
+                "stage=recipient_recheck_refused"
+            );
             // A zero source pid can never satisfy the shared echo check.
             HeartbeatProbe {
                 marker: crate::dispatch::HeartbeatMarker::new(0),
@@ -212,6 +234,10 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         probe: HeartbeatProbe,
         watcher: &mut SeizeWatcher,
     ) -> HeartbeatObservation {
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        {
+            self.drain_phase = "pre_front_drain";
+        }
         if probe.our_pid == 0 {
             HeartbeatObservation::Missed
         } else {
@@ -396,6 +422,8 @@ fn run<D: Desktop>(
         bound_ms: plan.maximum_interval_ms,
         denied: false,
         unit,
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        drain_phase: "initial_drain",
     };
     let mut read = read.map(|read| {
         let desk = &desk;

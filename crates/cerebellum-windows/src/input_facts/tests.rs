@@ -150,7 +150,7 @@ fn report_observed(event: RawInputEvent) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     match event {
-        RawInputEvent::Keyboard { tag, key, flags, up, injected, event_tick } => writeln!(out,
+        RawInputEvent::Keyboard { tag, key, flags, up, injected, event_tick, .. } => writeln!(out,
             "S9 keyboard vk={key:#04x} flags={flags:#04x} up={up} injected={injected} time={event_tick} tag={tag:#x}"),
         RawInputEvent::Mouse { tag, message, flags, injected, event_tick, .. } => writeln!(out,
             "S9 mouse message={message:#06x} flags={flags:#04x} injected={injected} time={event_tick} tag={tag:#x}"),

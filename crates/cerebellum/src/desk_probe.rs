@@ -138,7 +138,7 @@ impl DeskProbeCalls {
                 Ok(lock) => lock,
                 Err(stop) => return json!({"native_bracket_error": format!("{stop:?}")}),
             };
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(cerebellum_windows::desk_trace::carry(move || {
                 let hooks = CellHooks::new(ObligationParts {
                     terminal,
                     lock: Some(Box::new(lock)),
@@ -161,7 +161,7 @@ impl DeskProbeCalls {
                     }
                     Err(error) => json!({"native_bracket_error": format!("{error:?}")}),
                 }
-            }).await.unwrap_or_else(|error| json!({"native_bracket_error":error.to_string()}))
+            })).await.unwrap_or_else(|error| json!({"native_bracket_error":error.to_string()}))
         }).await
     }
 
