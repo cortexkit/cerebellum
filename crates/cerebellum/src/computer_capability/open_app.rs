@@ -256,7 +256,7 @@ where
             self.fronting_admission(&context.consent, false).mode == AppUse::Background;
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
-        let opened = tokio::task::spawn_blocking(move || {
+        let open = move || {
             let _ax = launch_work.bound_ax();
             #[cfg(windows)]
             let foreground =
@@ -267,10 +267,20 @@ where
                     // immediately before dispatch, just as the signer is rechecked.
                     let schemes = source.bundle_url_schemes(&launching).unwrap_or_default();
                     if admit_url(url, &schemes, &launching.bundle_identity).is_err() {
+                        #[cfg(windows)]
+                        cerebellum_windows::desk_note!(
+                            "launch.pre_create",
+                            "URL revalidation refused"
+                        );
                         return Err(OpenAppError::Failed);
                     }
                 }
                 if let Some(process) = running {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "launch.pre_create",
+                        "target already running; no creation requested"
+                    );
                     // A URL is still an instruction when the app is running. Bind
                     // delivery to the selected path and generation, and disclose
                     // any replacement instead of claiming it was already running.
@@ -306,9 +316,17 @@ where
             #[cfg(not(windows))]
             let changed: Option<super::fronting::Fronting> = None;
             (opened, changed)
-        })
-        .await
-        .unwrap_or((Err(OpenAppError::Failed), None));
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let open = cerebellum_windows::desk_trace::carry(open);
+        #[cfg(windows)]
+        let opened = cerebellum_windows::desk_step!(
+            "launch.worker.join",
+            tokio::task::spawn_blocking(open).await
+        );
+        #[cfg(not(windows))]
+        let opened = tokio::task::spawn_blocking(open).await;
+        let opened = opened.unwrap_or((Err(OpenAppError::Failed), None));
         let (opened, foreground_change) = opened;
         let mut observation = Observation::default();
         match &opened {

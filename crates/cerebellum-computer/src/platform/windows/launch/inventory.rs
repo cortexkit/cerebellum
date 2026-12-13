@@ -615,31 +615,66 @@ impl LaunchInventory {
     }
 
     fn read_fresh(&self, app: InstalledApp, end: Instant) -> Option<Fresh> {
-        let evidence = app.windows_entry?;
+        let Some(evidence) = app.windows_entry else {
+            desk_note!("installed.fresh", "missing Windows entry evidence");
+            return None;
+        };
         let entry = &evidence.candidate;
-        if evidence.session_writable()
-            || app.name != entry.title
+        if evidence.session_writable() {
+            desk_note!("installed.fresh", "entry is session writable");
+            return None;
+        }
+        if app.name != entry.title
             || app.path != entry.entry
             || app.bundle_identity != evidence.principal.to_string()
         {
+            desk_note!(
+                "installed.fresh",
+                "app does not match stored entry evidence"
+            );
             return None;
         }
-        let entry_lock = lock_shortcut(&entry.entry).ok()?;
-        if entry.shortcut_stamp != FileStamp::read(&entry_lock).ok()? {
+        let entry_lock =
+            desk_step!("installed.fresh.lock_shortcut", lock_shortcut(&entry.entry)).ok()?;
+        if entry.shortcut_stamp
+            != desk_step!(
+                "installed.fresh.shortcut_stamp",
+                FileStamp::read(&entry_lock)
+            )
+            .ok()?
+        {
+            desk_note!("installed.fresh", "shortcut stamp changed");
             return None;
         }
-        let raw = read_shortcut(&entry.entry).ok()?;
+        let raw = desk_step!("installed.fresh.read_shortcut", read_shortcut(&entry.entry)).ok()?;
         if raw.target.as_os_str() != entry.raw_target.as_os_str()
-            || shortcut_target(&raw).ok().flatten().as_ref() != Some(&entry.target)
+            || desk_step!("installed.fresh.shortcut_target", shortcut_target(&raw))
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(&entry.target)
         {
+            desk_note!(
+                "installed.fresh",
+                "shortcut target changed or could not be resolved"
+            );
             return None;
         }
-        let (file, final_path, facts) =
-            inspect(entry, end, &mut ImageHash::default(), Inspection::Launch).ok()?;
-        if facts.principal != evidence.principal
-            || self.blocked(entry, Some(&facts))
-            || Instant::now() >= end
-        {
+        let (file, final_path, facts) = desk_step!(
+            "installed.fresh.inspect",
+            inspect(entry, end, &mut ImageHash::default(), Inspection::Launch)
+        )
+        .ok()?;
+        if facts.principal != evidence.principal {
+            desk_note!("installed.fresh", "principal changed on recheck");
+            return None;
+        }
+        if self.blocked(entry, Some(&facts)) {
+            desk_note!("installed.fresh", "rechecked entry is blocked");
+            return None;
+        }
+        if Instant::now() >= end {
+            desk_note!("installed.fresh", "deadline after entry recheck");
             return None;
         }
         Some(Fresh {

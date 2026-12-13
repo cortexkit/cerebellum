@@ -8,8 +8,9 @@ use super::inventory::{Fresh, LaunchInventory};
 use crate::app_state::source::{InstalledApp, OpenAppBounds, OpenAppError, OpenedApp};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
-    desktop_window_numbers, file_identity, process_parents, retain_image_process,
-    suspended_process, window_identity_facts, ImageMappingReading, RetainedProcessHandle,
+    desk_note, desk_step, desktop_window_numbers, file_identity, process_parents,
+    retain_image_process, suspended_process, window_identity_facts, ImageMappingReading,
+    RetainedProcessHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -26,9 +27,26 @@ fn launch_error(error: std::io::Error) -> OpenAppError {
 }
 
 fn may_start() -> bool {
-    is_default_desktop()
-        && cerebellum_windows::current_process_token_facts()
-            .is_some_and(|token| !token.elevated && token.integrity_rid == 0x2000)
+    if !is_default_desktop() {
+        desk_note!("launch.pre_create", "default desktop guard refused");
+        return false;
+    }
+    match cerebellum_windows::current_process_token_facts() {
+        Some(token) if !token.elevated && token.integrity_rid == 0x2000 => true,
+        Some(_token) => {
+            desk_note!(
+                "launch.pre_create",
+                "caller token guard refused: elevated={} integrity_rid={:#x}",
+                _token.elevated,
+                _token.integrity_rid
+            );
+            false
+        }
+        None => {
+            desk_note!("launch.pre_create", "caller token facts unavailable");
+            false
+        }
+    }
 }
 
 fn may_target(process: &RetainedProcessHandle) -> bool {
@@ -42,6 +60,10 @@ fn dispatch<T>(
     start_classic: impl FnOnce() -> Result<T, OpenAppError>,
 ) -> Result<T, OpenAppError> {
     if !matches!(principal, Principal::Signed { .. }) {
+        desk_note!(
+            "launch.pre_create",
+            "classic target principal is not signed"
+        );
         return Err(OpenAppError::Failed);
     }
     start_classic()
@@ -49,26 +71,35 @@ fn dispatch<T>(
 
 fn start_shortcut(fresh: &Fresh, end: Instant) -> Result<RetainedProcessHandle, OpenAppError> {
     if !may_start() {
+        desk_note!("launch.pre_create", "start_shortcut caller guard refused");
         return Err(OpenAppError::Failed);
     }
     if Instant::now() >= end {
+        desk_note!("launch.pre_create", "process deadline before creation");
         return Err(OpenAppError::TimedOut);
     }
-    let expected = file_identity(fresh.file.read_only_handle()).map_err(launch_error)?;
+    let expected = desk_step!(
+        "launch.pre_create.file_identity",
+        file_identity(fresh.file.read_only_handle())
+    )
+    .map_err(launch_error)?;
     let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
     let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     let matches_image = matches_image & !super::desk_probe::observe(child.process());
     if !matches_image {
+        desk_note!("launch.post_create", "child image check refused");
         return Err(OpenAppError::IdentityMismatch);
     }
     if !matches!(child.process().in_job(), Ok(false)) || !may_target(child.process()) {
+        desk_note!("launch.post_create", "child job or token guard refused");
         return Err(OpenAppError::Failed);
     }
     if Instant::now() >= end {
+        desk_note!("launch.post_create", "process deadline before resume");
         return Err(OpenAppError::TimedOut);
     }
-    child.resume().map_err(launch_error)
+    desk_step!("launch.ResumeThread", child.resume()).map_err(launch_error)
 }
 
 pub(in crate::platform::windows) fn open(
@@ -77,19 +108,32 @@ pub(in crate::platform::windows) fn open(
     bounds: OpenAppBounds,
     app_blocked: fn(&LiveIdentity) -> bool,
 ) -> Result<OpenedApp, OpenAppError> {
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    cerebellum_windows::trace_launch_parent_job();
     let began = Instant::now();
     let ready = began + bounds.ready_timeout;
     let process_end = ready.min(began + bounds.process_timeout);
-    if !may_start() || bounds.activates {
+    if !may_start() {
+        desk_note!("launch.pre_create", "open caller guard refused");
         return Err(OpenAppError::Failed);
     }
-    let fresh = inventory
-        .fresh(app.clone(), process_end.min(began + IDENTITY_BOUND))
-        .ok_or(OpenAppError::Failed)?;
-    let previous: HashSet<_> = desktop_window_numbers()
-        .map_err(launch_error)?
-        .into_iter()
-        .collect();
+    if bounds.activates {
+        desk_note!("launch.pre_create", "requested activation is not admitted");
+        return Err(OpenAppError::Failed);
+    }
+    let fresh = desk_step!(
+        "launch.pre_create.fresh_inventory",
+        inventory
+            .fresh(app.clone(), process_end.min(began + IDENTITY_BOUND))
+            .ok_or(OpenAppError::Failed)
+    )?;
+    let previous: HashSet<_> = desk_step!(
+        "launch.pre_create.desktop_window_numbers",
+        desktop_window_numbers()
+    )
+    .map_err(launch_error)?
+    .into_iter()
+    .collect();
     let launched = dispatch(&fresh.principal, || start_shortcut(&fresh, process_end))?;
     if Instant::now() >= process_end {
         return Err(OpenAppError::TimedOut);

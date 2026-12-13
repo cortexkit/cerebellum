@@ -47,7 +47,10 @@ pub(super) fn observe(process: &RetainedProcessHandle) -> bool {
     let Some(arm) = state.next.take() else {
         return false;
     };
-    if let Ok(retained) = retain_process_for_termination(process.pid()) {
+    if let Ok(retained) = cerebellum_windows::desk_step!(
+        "launch.observer.retain_process_for_termination",
+        retain_process_for_termination(process.pid())
+    ) {
         state.child = Some(Child {
             process: retained,
             in_job: process.in_job().ok(),

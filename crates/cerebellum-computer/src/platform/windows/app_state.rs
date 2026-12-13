@@ -849,12 +849,11 @@ impl AppStateSource for WindowsAppStateSource {
         app: &InstalledApp,
         bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
-        super::launch::open(
-            self.launch.as_ref().ok_or(OpenAppError::Failed)?,
-            app,
-            bounds,
-            self.app_blocked,
-        )
+        let inventory = cerebellum_windows::desk_step!(
+            "launch.pre_create.admitted_launch_inventory",
+            self.launch.as_ref().ok_or(OpenAppError::Failed)
+        )?;
+        super::launch::open(inventory, app, bounds, self.app_blocked)
     }
 
     fn opened_running_app(

@@ -173,6 +173,9 @@ pub use input_facts::{
 };
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use junction_fixture::create_test_junction;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use launch_facts::trace_launch_parent_job;
 #[cfg(windows)]
 pub use launch_facts::{
     activate_application, last_input_tick, machine_package_root, machine_package_volume_roots,
