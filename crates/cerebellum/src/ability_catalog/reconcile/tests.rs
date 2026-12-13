@@ -549,7 +549,7 @@ async fn ack_not_required_settles_memory_only_generation_without_failure_or_retr
 }
 
 #[tokio::test]
-async fn ack_caller_forbidden_for_an_ability_remains_a_failure_without_applying_or_retrying() {
+async fn ack_caller_forbidden_for_an_ability_fails_on_every_trigger_without_applying() {
     let home = Home::new();
     let install = home.load();
     let (root, pin) = packages(ROOT, "1.0.0", "a", true);
@@ -570,9 +570,16 @@ async fn ack_caller_forbidden_for_an_ability_remains_a_failure_without_applying_
     assert!(install.applied.get().packages.is_empty());
     assert_no_pending(&home);
 
-    let repeated = next(3, &[pin], vec![]);
-    run(&install, &repeated, "marker-2").await.unwrap();
-    assert_eq!(repeated.methods(), [INSTALL]);
+    // A refusal for a generation that carries abilities breaks the contract, so the
+    // id is not remembered: the next trigger acknowledges again and fails again.
+    let (root, pin) = packages(ROOT, "1.0.0", "a", true);
+    let mut repeated = next(3, &[pin], vec![root]);
+    repeated.ack = Err(CallError::Refused("caller_forbidden".into(), None));
+    assert_eq!(
+        run(&install, &repeated, "marker-2").await.unwrap_err(),
+        Failure::new(Some("next"), "caller_forbidden")
+    );
+    assert!(repeated.methods().contains(&ACK));
     assert!(install.applied.get().packages.is_empty());
     assert_no_pending(&home);
 }

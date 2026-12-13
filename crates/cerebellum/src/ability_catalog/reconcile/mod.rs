@@ -418,6 +418,9 @@ impl Reconciler {
             return Ok(());
         }
 
+        // The unfiltered `ready` is deliberate: while a generation this module is not
+        // required for is still ready, leave installed abilities alone rather than
+        // pruning them against the locked set.
         if read.ready().is_none() {
             let mut next = (*applied).clone();
             read.retain_locked(&mut next);
@@ -491,13 +494,15 @@ impl Reconciler {
         match reply {
             Ok(reply) if ack_matches(&reply, id) => Ok(AckOutcome::Confirmed),
             Err(CallError::Refused(code, _)) => {
-                let not_required = code == "caller_forbidden";
-                if not_required {
-                    // This module is not required to acknowledge the generation. A refusal
-                    // does not confirm activation, so discard the staged ready snapshot.
+                // `caller_forbidden` means this module is not a required consumer of the
+                // generation. That is expected only when the generation holds no ability;
+                // remember those ids so they are not acknowledged again. A refusal for a
+                // generation that carries abilities breaks the contract, so it is not
+                // remembered and fails again on every change-driven trigger.
+                let expected_refusal = code == "caller_forbidden" && target.abilities.is_empty();
+                if expected_refusal {
                     state.unrequired_acks.insert(id.into());
                 }
-                let expected_refusal = not_required && target.abilities.is_empty();
                 if code == BLOCKED {
                     state.blocked = Some(Blocked {
                         generation_id: id.into(),
