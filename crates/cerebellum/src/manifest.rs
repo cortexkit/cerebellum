@@ -41,6 +41,7 @@ use subc_protocol::manifest::{
     ManifestProvenance, SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor,
     SignalCadence,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 
 /// The single application capability this module advertises.
 pub const BROWSER_STATUS: &str = "browser.status";
@@ -425,6 +426,25 @@ pub(crate) fn build_with_provenance(
     build_with_browser_config_and_provenance(module_id, false, provenance)
 }
 
+fn callosum_declarations() -> ProviderDeclarations {
+    use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
+
+    // This limits what Connected Devices can offer; the dispatcher still checks who may call.
+    let declaration = serde_json::Map::from_iter([
+        ("version".into(), json!(1)),
+        (
+            "phone_operations".into(),
+            json!([
+                {"surface": "management", "name": LIST, "audience": ["phone", "simulator"]},
+                {"surface": "management", "name": CHOICES, "audience": ["phone"]},
+                {"surface": "management", "name": GRANT, "audience": ["phone"]},
+                {"surface": "management", "name": REVOKE, "audience": ["phone"]}
+            ]),
+        ),
+    ]);
+    [("callosum".into(), declaration)].into()
+}
+
 fn build_with_browser_config_and_provenance(
     module_id: &str,
     browser_configured: bool,
@@ -450,6 +470,9 @@ fn build_with_browser_config_and_provenance(
         // The project's own name, shown under the plain name in Settings.
         .module_name(Some("Cerebellum".to_string()))
         .expect("the hardcoded module name is valid display text")
+        // Sandboxed catalog abilities count as Cerebellum's own code.
+        .hosts_third_party_code(false)
+        .provider_declarations(Some(callosum_declarations()))
         .registration_channel(true)
         .provenance(provenance)
         .self_signals(Some(self_signals()))
@@ -1082,6 +1105,57 @@ mod tests {
                     "agent_facing": false,
                     "operations": ["catalog_consumer.check", "catalog_consumer.prefetch"],
                 })]
+            );
+        }
+    }
+
+    #[test]
+    fn hello_manifest_declares_callosum_ability_settings() {
+        let manifest = build("cerebellum");
+        assert_eq!(manifest.hosts_third_party_code, Some(false));
+        let wire = serde_json::to_value(manifest).unwrap();
+        let declarations = &wire["provider_declarations"];
+        let expected = json!({
+            "callosum": {
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator"]},
+                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone"]},
+                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone"]},
+                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone"]}
+                ]
+            }
+        });
+        assert_eq!(
+            canonical_json_bytes(declarations),
+            canonical_json_bytes(&expected)
+        );
+        assert!(declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|operation| operation["name"] != "ability_access.get"));
+    }
+
+    #[test]
+    fn hello_manifest_callosum_operations_are_on_the_management_surface() {
+        let manifest = build("cerebellum");
+        let Some(ProviderRole::ManagementSurface { operations, .. }) = manifest
+            .provides
+            .iter()
+            .find(|role| matches!(role, ProviderRole::ManagementSurface { .. }))
+        else {
+            panic!("expected a ManagementSurface role");
+        };
+        let declarations = manifest.provider_declarations.as_ref().unwrap();
+        let phone_operations = declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap();
+        for operation in phone_operations {
+            let name = operation["name"].as_str().unwrap();
+            assert!(
+                operations.iter().any(|operation| operation.name == name),
+                "Callosum declares {name}, which is not on the management surface"
             );
         }
     }

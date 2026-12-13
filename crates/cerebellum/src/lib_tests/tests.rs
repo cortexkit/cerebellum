@@ -4028,6 +4028,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             manifest.as_object_mut().unwrap().remove("module_name"),
             Some(json!("Cerebellum"))
         );
+        // The pinned HELLOs predate the Connected Devices ability settings declaration.
+        let fields = manifest.as_object_mut().unwrap();
+        assert_eq!(fields.remove("hosts_third_party_code"), Some(json!(false)));
+        let mut declarations = fields.remove("provider_declarations").unwrap();
+        let declarations = declarations.as_object_mut().unwrap();
+        assert!(declarations.remove("callosum").is_some());
+        assert!(declarations.is_empty());
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
