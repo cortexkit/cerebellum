@@ -190,6 +190,7 @@ impl CallRecords {
         };
         record.outcome = Some("unknown".into());
         record.state = CallState::Unknown;
+        record.refusal_reason = None;
         record.settled_at_ms = Some(now);
         self.write(&mut inner, &record, now)?;
         let entry = inner.entries.get_mut(&key).unwrap();
@@ -320,7 +321,7 @@ impl CallRecords {
         principal: &str,
         call_key: &str,
         mut reply: Frame,
-        dispatched: bool,
+        evidence: DispatchEvidence,
         now: u64,
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
@@ -344,6 +345,7 @@ impl CallRecords {
             crate::event_publish::late_result_outcome(&value, reply.header.ty == FrameType::Error)
                 .to_owned();
         let mut body = value.get("structuredContent").cloned().unwrap_or(value);
+        let dispatched = evidence.committed || evidence.gate_dispatched;
         if reply.header.ty == FrameType::Error && !dispatched {
             body = json!({"outcome":"not_started","reason":body["code"],"detail":{"refusal":body}});
         } else if matches!(
@@ -369,6 +371,33 @@ impl CallRecords {
                 .cloned()
                 .unwrap_or_else(|| body["outcome"].clone());
             body = json!({"outcome":"not_started","reason":reason,"detail":{"refusal":body}});
+        }
+        if entry.record.handoff.as_ref().is_some_and(|held| {
+            held.is_consent()
+                && matches!(
+                    held.phase,
+                    Phase::Result {
+                        outcome: LateOutcome::Handoff(HandoffEnding::Unknown),
+                        ..
+                    }
+                )
+        }) {
+            let settlement = Settlement::from_reply(
+                &reply,
+                DispatchEvidence {
+                    refused_before_dispatch: !dispatched && body["outcome"] == "not_started",
+                    ..evidence
+                },
+            );
+            let mut record = entry.record.clone();
+            record.state = settlement.state;
+            record.outcome = settlement.outcome;
+            record.refusal_reason = settlement.refusal_reason;
+            record.settled_at_ms = Some(now);
+            // Write the observed outcome, not the response body. The handoff
+            // still reports outcome_unknown after restart, when the body is gone.
+            let _ = self.write(&mut inner, &record, now);
+            inner.entries.get_mut(&key).unwrap().record = record;
         }
         reply.body = serde_json::to_vec(&body).expect("browser result serializes");
         let size = reply.body.len();

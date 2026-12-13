@@ -517,6 +517,29 @@ async fn approval_while_held_runs_navigate_and_returns_its_page_without_persisti
 }
 
 #[tokio::test]
+async fn call_record_shows_the_resumed_browser_result_after_reopening() {
+    use journal::call_records::{CallRecords, CallState, Lookup};
+
+    let (planes, consent, _page, storage) = fixture().await;
+    start_navigation(&planes).await;
+    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    let observed = late_key(&planes, 9, "held-navigation").await;
+    assert_eq!(
+        observed["entries"][0]["result"]["structuredContent"]["outcome"],
+        "ok"
+    );
+
+    let reopened = CallRecords::open(Box::new(storage), wall_clock_ms());
+    let Lookup::Own(snapshot) = reopened.lookup_exact("reserved:basal", "held-navigation") else {
+        panic!("missing browser call record");
+    };
+    assert_eq!(snapshot.state, CallState::Replied);
+    assert_eq!(snapshot.outcome.as_deref(), Some("ok"));
+    assert_eq!(snapshot.refusal_reason, None);
+    assert!(snapshot.reply.is_none());
+}
+
+#[tokio::test]
 async fn held_navigation_can_use_its_own_answer_before_the_revoke_drain() {
     let (planes, consent, page, _) = fixture().await;
     let bus = crate::grant_revokes::tests::offline(&planes);
@@ -855,7 +878,7 @@ async fn resume_and_withdrawal_race_produce_exactly_one_result() {
                     "reserved:basal",
                     "held-navigation",
                     result,
-                    false,
+                    Default::default(),
                     wall_clock_ms(),
                 )
                 .unwrap();

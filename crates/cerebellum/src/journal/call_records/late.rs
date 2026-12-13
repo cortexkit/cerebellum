@@ -190,6 +190,19 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl HeldHandoff {
+    pub(super) fn pending_call(&self) -> Option<(CallState, &'static str)> {
+        if !matches!(self.phase, Phase::Pending) {
+            return None;
+        }
+        Some(if self.is_consent() {
+            (CallState::Asked, "consent_pending")
+        } else if self.is_capture() {
+            (CallState::Started, "capture_pending")
+        } else {
+            (CallState::Started, "login_pending")
+        })
+    }
+
     pub(super) fn requires_reader_6(&self) -> bool {
         self.scope_ended()
             || matches!(
@@ -291,6 +304,7 @@ pub(super) fn reconcile(inner: &mut Inner, now_ms: u64) -> Vec<Key> {
             } else {
                 CallState::Replied
             };
+            entry.record.refusal_reason = None;
             entry.record.settled_at_ms = Some(now_ms);
             ready.push(key.clone());
         }
@@ -404,10 +418,11 @@ pub(super) fn retire_ended_scopes(inner: &mut Inner) {
 
 pub(super) fn settled_result(record: &CallRecord) -> Option<Value> {
     let handoff = record.handoff.as_ref()?;
-    if matches!(handoff.phase, Phase::Pending) {
-        return None;
-    }
-    let outcome = record.outcome.as_deref()?;
+    let outcome = match handoff.phase {
+        Phase::Pending => return None,
+        Phase::Result { outcome, .. } => outcome.as_str(),
+        Phase::Expired { .. } | Phase::Acked => record.outcome.as_deref()?,
+    };
     Some(result_body(handoff, outcome))
 }
 
@@ -467,13 +482,14 @@ impl CallRecords {
             .scope
             .clone()
             .ok_or_else(|| CallRecordError::Corrupt("held consent has no scope".into()))?;
-        record.handoff = Some(HeldHandoff {
+        let held = HeldHandoff {
             origin: String::new(),
             scope: scope.clone(),
             phase: Phase::Pending,
             capture: false,
             consent: Some(ask_id.into()),
-        });
+        };
+        record.set_pending_handoff(held);
         self.write(&mut inner, &record, now_ms)?;
         let scope_ended = inner.ended_scopes.contains(&scope);
         let head_ended = inner.entries[&key]
@@ -483,6 +499,7 @@ impl CallRecords {
             .is_some_and(|scope| inner.ended_scopes.contains(scope));
         let entry = inner.entries.get_mut(&key).unwrap();
         entry.record = record;
+        entry.ask_id = Some(ask_id.into());
         if head_ended {
             entry.clear_browser_request();
         }
@@ -725,13 +742,14 @@ impl CallRecords {
             .ok_or_else(|| CallRecordError::Corrupt("held call has no record".into()))?
             .record
             .clone();
-        record.handoff = Some(HeldHandoff {
+        let held = HeldHandoff {
             origin: origin.to_owned(),
             scope: scope.clone(),
             phase: Phase::Pending,
             capture: conversation.is_none(),
             consent: None,
-        });
+        };
+        record.set_pending_handoff(held);
         self.write(&mut inner, &record, now_ms)?;
         let entry = inner.entries.get_mut(&key).expect("held record exists");
         entry.record = record;
@@ -806,8 +824,10 @@ impl CallRecords {
             settled_at: now_ms,
         };
         record.outcome = Some(outcome.as_str().into());
+        record.refusal_reason = handoff
+            .scope_ended()
+            .then(|| late_results::reasons::SCOPE_ENDED.into());
         record.state = if handoff.scope_ended() {
-            record.refusal_reason = Some(late_results::reasons::SCOPE_ENDED.into());
             CallState::Refused
         } else if handoff.is_consent() {
             CallState::Asked

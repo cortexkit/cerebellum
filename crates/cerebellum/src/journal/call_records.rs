@@ -256,16 +256,15 @@ mod rename_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallState {
-    /// Accepted and running in this process.
+    /// Accepted and running, or waiting for a login handoff to finish.
     Started,
     /// A dispatch was committed and the reply is final: the action ran.
     Replied,
     /// Nothing was dispatched, and that is proven (see [`DispatchEvidence`]):
     /// the action never ran.
     Refused,
-    /// Nothing was dispatched: the call stopped to ask a person
-    /// (`consent_pending`). It never ran, and never will, since cerebellum
-    /// holds no call to run later.
+    /// The call stopped to ask a person without dispatching. A held browser
+    /// call may resume after approval; an ordinary consent reply cannot.
     Asked,
     /// It may or may not have run: a dispatch was committed and its effect is
     /// indeterminate, or nothing proves that no dispatch was committed, or no
@@ -285,7 +284,7 @@ pub struct CallRecord {
     #[serde(default)]
     pub scope: Option<ScopeIdentity>,
     pub state: CallState,
-    /// The reply's `outcome`, or the error frame's code.
+    /// The reply's `outcome`, the error frame's code, or the held call's status.
     #[serde(default)]
     pub outcome: Option<String>,
     /// Why a refused call was refused, as `tool.withdraw` reports it.
@@ -309,6 +308,14 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
+    fn set_pending_handoff(&mut self, held: HeldHandoff) {
+        let (state, outcome) = held.pending_call().expect("a new hold is pending");
+        self.state = state;
+        self.outcome = Some(outcome.into());
+        self.refusal_reason = None;
+        self.handoff = Some(held);
+    }
+
     fn required_version(&self) -> u64 {
         match &self.handoff {
             Some(handoff) if handoff.requires_reader_6() => CALL_RECORD_VERSION,
@@ -623,7 +630,10 @@ impl Settlement {
         };
         let effect_status = code(structured.get("effect_status"));
         let indeterminate = is_error
-            || outcome.as_deref() == Some("dispatch_outcome_unknown")
+            || matches!(
+                outcome.as_deref(),
+                Some("dispatch_outcome_unknown" | "outcome_unknown")
+            )
             || effect_status.as_deref() == Some("effect_indeterminate");
         let never_dispatched = !evidence.gate_dispatched
             && !evidence.committed
@@ -646,19 +656,25 @@ impl Settlement {
         // plane words it (a refused authorization whose question was declined).
         let denied = outcome.as_deref() == Some("consent_denied")
             || (outcome.as_deref() == Some("authorization_denied")
-                && body.pointer("/detail/decision").and_then(Value::as_str) == Some("declined"));
+                && structured
+                    .pointer("/detail/decision")
+                    .and_then(Value::as_str)
+                    == Some("declined"));
         let refusal_reason = (state == CallState::Refused).then(|| {
             if denied {
                 "denied".to_string()
             } else {
                 outcome
-                    .clone()
+                    .as_deref()
+                    .filter(|outcome| *outcome != "ok")
+                    .map(str::to_owned)
                     .unwrap_or_else(|| "not_dispatched".to_string())
             }
         });
         let ask_id = (state == CallState::Asked)
             .then(|| {
-                body.get("ask_id")
+                structured
+                    .get("ask_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
@@ -794,8 +810,8 @@ pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
                 .or_else(|| snapshot.outcome.clone())
                 .unwrap_or_else(|| "refused".to_string()),
         }),
-        // The call only asked a person and never acted. Cerebellum holds no
-        // call to run later, so it is guaranteed never to run.
+        // The call only asked a person. The withdrawal handler releases any
+        // pending browser continuation before returning this answer.
         CallState::Asked => json!({"answer": "withdrawn"}),
         CallState::Replied => match snapshot.reply.as_ref().and_then(CachedReply::result) {
             Some(result) => {
@@ -1379,19 +1395,23 @@ impl CallRecords {
                 return Begin::ReplayRefused;
             }
             return match entry.record.state {
-                CallState::Started => Begin::InFlight,
-                CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
-                CallState::Replied | CallState::Refused | CallState::Asked | CallState::Unknown => {
-                    match &entry.reply {
-                        Some(reply) if ability_agent.is_some() => {
-                            Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
-                        }
-                        Some(reply) => Begin::Replay(reply.clone()),
-                        None => Begin::NotRetained {
-                            outcome: entry.record.outcome.clone(),
-                        },
-                    }
+                CallState::Started | CallState::Asked if entry.record.settled_at_ms.is_none() => {
+                    Begin::InFlight
                 }
+                CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
+                CallState::Started
+                | CallState::Replied
+                | CallState::Refused
+                | CallState::Asked
+                | CallState::Unknown => match &entry.reply {
+                    Some(reply) if ability_agent.is_some() => {
+                        Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
+                    }
+                    Some(reply) => Begin::Replay(reply.clone()),
+                    None => Begin::NotRetained {
+                        outcome: entry.record.outcome.clone(),
+                    },
+                },
             };
         }
         let record = CallRecord {
@@ -1455,6 +1475,22 @@ impl CallRecords {
             settlement.refusal_reason = entry.record.refusal_reason.clone();
             settlement.reply.frame.body =
                 serde_json::to_vec(&result).expect("handoff result serializes");
+        } else if let Some((state, outcome)) = entry
+            .record
+            .handoff
+            .as_ref()
+            .and_then(HeldHandoff::pending_call)
+        {
+            // A durable hold takes precedence over the first reply's outcome:
+            // that frame can acknowledge the hold before the action is settled.
+            settlement.state = state;
+            settlement.outcome = Some(outcome.into());
+            settlement.refusal_reason = None;
+            settlement.ask_id = entry
+                .record
+                .handoff
+                .as_ref()
+                .and_then(|held| held.consent.clone());
         }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;
@@ -1497,16 +1533,15 @@ impl CallRecords {
     }
 
     /// Record that the call ended without a reply: its route closed first.
-    /// It may have acted, so it answers as `unknown` from now on.
+    /// It may have acted, so it answers as `unknown` unless a durable handoff
+    /// already records its status.
     pub fn settle_unknown(&self, ticket: CallTicket, now_ms: u64) {
         let mut inner = self.lock();
         let Some(entry) = inner.entries.get_mut(&ticket.key) else {
             return;
         };
         entry.clear_browser_request();
-        if entry.record.outcome.as_deref()
-            == Some(cortexkit_role_tool_provider::late_results::reasons::SCOPE_ENDED)
-        {
+        if entry.record.handoff.is_some() {
             return;
         }
         entry.record.state = CallState::Unknown;
@@ -2214,6 +2249,136 @@ mod tests {
             settlement.effect_status.as_deref(),
             Some("effect_indeterminate")
         );
+    }
+
+    fn last_written_call(storage: &InMemoryCallRecordStorage) -> CallRecord {
+        parse_versioned(&storage.contents().unwrap())
+            .unwrap()
+            .1
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn writer_records_held_consent_even_when_the_reply_outcome_is_ok() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let scope = ScopeIdentity {
+            owner: owner.into(),
+            reference: "scope".into(),
+            scope_epoch: 1,
+        };
+        let ticket = executed(calls.begin_scoped(owner, "held", "chat", Some(scope), 2));
+        calls.hold_consent(owner, "held", "ask-1", 3).unwrap();
+        let frame = reply(json!({
+            "structuredContent": {"outcome": "ok"},
+            "held": {"reason": "consent", "detail": {"ask_id": "ask-1"}},
+        }));
+        let settlement = Settlement::from_reply(
+            &frame,
+            DispatchEvidence {
+                commit_point: true,
+                ..DispatchEvidence::default()
+            },
+        );
+        calls.settle(ticket, settlement, 4);
+        let pending = last_written_call(&storage);
+        assert_eq!(pending.state, CallState::Asked);
+        assert_eq!(pending.outcome.as_deref(), Some("consent_pending"));
+        assert_eq!(pending.refusal_reason, None);
+        assert!(matches!(
+            pending.handoff.unwrap().phase,
+            late::Phase::Pending
+        ));
+
+        calls
+            .finish_consent("ask-1", ConsentEnding::Denied, 5)
+            .unwrap();
+        let denied = last_written_call(&storage);
+        assert_eq!(denied.state, CallState::Asked);
+        assert_eq!(denied.outcome.as_deref(), Some("denied"));
+        assert_eq!(denied.refusal_reason, None);
+    }
+
+    #[test]
+    fn writer_records_login_hold_then_its_late_result() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let scope = ScopeIdentity {
+            owner: owner.into(),
+            reference: "scope".into(),
+            scope_epoch: 1,
+        };
+        let ticket = executed(calls.begin_scoped(owner, "held", "chat", Some(scope.clone()), 2));
+        calls
+            .hold_handoff(owner, "held", "chat", scope, "https://example.com", 3)
+            .unwrap();
+        let frame = reply(json!({"outcome": "login_pending"}));
+        calls.settle(ticket, Settlement::from_reply(&frame, ran()), 4);
+        let pending = last_written_call(&storage);
+        assert_eq!(pending.state, CallState::Started);
+        assert_eq!(pending.outcome.as_deref(), Some("login_pending"));
+        assert_eq!(pending.refusal_reason, None);
+        assert!(matches!(
+            pending.handoff.unwrap().phase,
+            late::Phase::Pending
+        ));
+        assert!(matches!(
+            calls.begin(owner, "held", "chat", 4),
+            Begin::Replay(_)
+        ));
+
+        calls
+            .finish_handoff(owner, "held", HandoffEnding::LoginObserved, 5)
+            .unwrap();
+        let final_record = last_written_call(&storage);
+        assert_eq!(final_record.state, CallState::Replied);
+        assert_eq!(final_record.outcome.as_deref(), Some("login_observed"));
+        assert_eq!(final_record.refusal_reason, None);
+    }
+
+    #[test]
+    fn writer_records_consent_pending_and_never_uses_ok_as_a_refusal_reason() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let evidence = DispatchEvidence {
+            commit_point: true,
+            ..DispatchEvidence::default()
+        };
+        for (outcome, detail, state, reason) in [
+            (
+                "consent_pending",
+                json!({"ask_id": "ask-1"}),
+                CallState::Asked,
+                None,
+            ),
+            (
+                "authorization_denied",
+                json!({"detail":{"decision":"declined"}}),
+                CallState::Refused,
+                Some("denied"),
+            ),
+            ("ok", json!({}), CallState::Refused, Some("not_dispatched")),
+        ] {
+            let ticket = executed(calls.begin(owner, outcome, "chat", 2));
+            let mut body = detail;
+            body["outcome"] = json!(outcome);
+            let frame = reply(json!({"structuredContent": body}));
+            calls.settle(ticket, Settlement::from_reply(&frame, evidence), 3);
+            let record = last_written_call(&storage);
+            assert_eq!(record.state, state, "{outcome}");
+            assert_eq!(record.outcome.as_deref(), Some(outcome));
+            assert_eq!(record.refusal_reason.as_deref(), reason, "{outcome}");
+            if outcome == "consent_pending" {
+                let Lookup::Own(snapshot) = calls.lookup_exact(owner, outcome) else {
+                    panic!("missing call")
+                };
+                assert_eq!(snapshot.ask_id.as_deref(), Some("ask-1"));
+            }
+        }
     }
 
     /// `refused` only with proof nothing was dispatched; anything ambiguous is
