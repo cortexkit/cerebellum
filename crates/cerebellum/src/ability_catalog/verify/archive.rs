@@ -10,12 +10,14 @@ use super::{MANIFEST, MAX_FILES};
 const BLOCK: usize = 512;
 const NAME: usize = 100;
 const PREFIX: usize = 155;
+const TYPEFLAG: usize = 156;
 
 #[derive(Debug)]
 pub(in crate::ability_catalog) struct Error {
     pub(super) rule: &'static str,
     pub(super) offset: Option<usize>,
     pub(super) member: Option<String>,
+    pub(super) typeflag: Option<char>,
 }
 
 impl fmt::Display for Error {
@@ -23,6 +25,9 @@ impl fmt::Display for Error {
         f.write_str(self.rule)?;
         if let Some(offset) = self.offset {
             write!(f, " at byte {offset}")?;
+        }
+        if let Some(typeflag) = self.typeflag {
+            write!(f, " (typeflag {typeflag:?})")?;
         }
         Ok(())
     }
@@ -43,6 +48,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, Member<'_>>, Error> 
             rule,
             offset: Some(offset),
             member: None,
+            typeflag: None,
         };
         let header = bytes
             .get(offset..offset + BLOCK)
@@ -54,6 +60,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, Member<'_>>, Error> 
         }
         let size = check_header(header).map_err(|rule| Error {
             member: header_path(header).ok(),
+            typeflag: (rule == "member_type").then(|| char::from(header[TYPEFLAG])),
             ..fail(rule)
         })?;
         let path = header_path(header).map_err(fail)?;
@@ -89,6 +96,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<String, Member<'_>>, Error> 
             rule: "ck_json_missing",
             offset: None,
             member: Some(MANIFEST.into()),
+            typeflag: None,
         });
     }
     Ok(members)
@@ -105,6 +113,7 @@ fn check_end(bytes: &[u8], offset: usize) -> Result<(), Error> {
             rule: "terminator_missing",
             offset: Some(offset),
             member: None,
+            typeflag: None,
         });
     }
     if let Some(non_zero) = bytes[end..].iter().position(|&byte| byte != 0) {
@@ -112,6 +121,7 @@ fn check_end(bytes: &[u8], offset: usize) -> Result<(), Error> {
             rule: "trailing_data",
             offset: Some(end + non_zero),
             member: None,
+            typeflag: None,
         });
     }
     Ok(())
@@ -120,7 +130,7 @@ fn check_end(bytes: &[u8], offset: usize) -> Result<(), Error> {
 fn check_header(header: &[u8]) -> Result<u64, &'static str> {
     let checksum = header[..148]
         .iter()
-        .chain(&header[156..])
+        .chain(&header[TYPEFLAG..])
         .copied()
         .map(u64::from)
         .sum::<u64>()
@@ -131,7 +141,7 @@ fn check_header(header: &[u8]) -> Result<u64, &'static str> {
     if &header[257..265] != b"ustar\x0000" {
         return Err("magic");
     }
-    if !matches!(header[156], b'0' | 0) {
+    if !matches!(header[TYPEFLAG], b'0' | 0) {
         return Err("member_type");
     }
     octal(&header[124..136]).ok_or("size_encoding")

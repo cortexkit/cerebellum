@@ -128,6 +128,10 @@ pub(super) async fn handle(
     let mut audit = Audit::default();
     let started = Instant::now();
     let result = call.run(arguments, &mut audit).await;
+    #[cfg(all(test, ability_package_host_reviewed))]
+    let _ = OBSERVED_PROGRESS.try_with(|progress| {
+        progress.set(Some((audit.progress.host_calls, audit.progress.acted)));
+    });
     let outcome = match &result {
         Ok(_) => "ok",
         Err(Failure::Reply(body)) => body["outcome"].as_str().expect("typed refusal"),
@@ -176,6 +180,11 @@ pub(super) async fn handle(
     }
     let h = &frame.header;
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+}
+
+#[cfg(all(test, ability_package_host_reviewed))]
+tokio::task_local! {
+    pub(crate) static OBSERVED_PROGRESS: std::cell::Cell<Option<(u32, bool)>>;
 }
 
 struct Call<'a> {

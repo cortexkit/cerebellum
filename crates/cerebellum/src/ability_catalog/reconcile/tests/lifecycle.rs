@@ -540,7 +540,7 @@ async fn assert_unsupported(rig: &Rig, unsupported: Unsupported, code: &str) {
 }
 
 #[tokio::test]
-async fn reconciliation_does_not_apply_or_ack_invalid_wasm() {
+async fn reconciliation_does_not_apply_or_ack_invalid_wasm_and_clears_refusal_on_cold_recovery() {
     let home = Home::new();
     let rig = Rig::new(&home);
     let mut invalid = calendar_fixture();
@@ -584,6 +584,25 @@ async fn reconciliation_does_not_apply_or_ack_invalid_wasm() {
         )
     );
     assert!(last["offset"].as_u64().unwrap() > 0);
+
+    let (bytes, pin) = publish_fixture(calendar_fixture(), PACKAGE, VERSION, "first", true);
+    let recovery = ready(2, std::slice::from_ref(&pin), vec![bytes]);
+    assert!(!home.copy(&pin).exists());
+    run(&rig.install, &recovery, "generation-2").await.unwrap();
+    assert!(home.copy(&pin).is_dir());
+    assert!(recovery.methods().contains(&ACK));
+    assert!(rig
+        .install
+        .applied_snapshot()
+        .packages
+        .contains_key(PACKAGE));
+    let mut metrics = serde_json::Map::new();
+    rig.planes
+        .catalog
+        .as_ref()
+        .unwrap()
+        .add_package_health_metrics(&mut metrics);
+    assert!(!metrics.contains_key("ability_install_last_package_refusal"));
 }
 
 #[tokio::test]

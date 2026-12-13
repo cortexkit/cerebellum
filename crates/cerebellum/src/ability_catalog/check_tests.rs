@@ -651,12 +651,12 @@ async fn check_accepts_linux_app_reach() {
 }
 
 #[tokio::test]
-async fn check_accepts_verified_module_bytes_without_compiling_them() {
+async fn check_refuses_verified_bytes_that_are_not_wasm() {
     let mut fixture = Fixture::new();
     fixture.module = b"not a WebAssembly module".to_vec();
     Check::new(vec![fixture.publish()], None, 0)
         .await
-        .accepted()
+        .assert_row("package_invalid", "/body/ability/module")
         .await;
 }
 
@@ -682,13 +682,16 @@ async fn check_leaves_other_read_refusals_as_rpc_errors() {
 
 #[tokio::test(start_paused = true)]
 async fn check_shares_the_nineteen_second_deadline_across_packages() {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let fixture = Fixture::new().publish();
     let mut second = Fixture::new();
     second.ability["version"] = json!("1.1.0");
     second.ck["version"] = second.ability["version"].clone();
     let check = Check::new(vec![fixture, second.publish()], None, 5).await;
     let start = Instant::now();
-    let (ty, reply) = check.run().await;
+    let (ty, reply) = super::module_load::TEST_COMPILE_SLOT
+        .scope(&SLOT, check.run())
+        .await;
     assert_eq!(ty, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "action_deadline_exceeded");
     assert_eq!(start.elapsed(), Duration::from_secs(19));

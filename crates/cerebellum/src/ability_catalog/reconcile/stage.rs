@@ -12,7 +12,7 @@ use super::{
     Failure, Reconciler, DEADLINE, UNAVAILABLE,
 };
 use crate::ability_catalog::{
-    prefetch::read_for_prefetch,
+    module_load::read_loadable_package,
     reader::{CatalogReadRoute, CatalogReader, ReadError},
     remaining,
     verify::VerifyError,
@@ -51,7 +51,7 @@ impl Reconciler {
                     copy.into_hold(),
                 ),
                 None => {
-                    let verified = read_for_prefetch(&mut reader, &entry.pin, deadline)
+                    let verified = read_loadable_package(&mut reader, &entry.pin, deadline)
                         .await
                         .map_err(|error| {
                             self.copies.health.record(&entry.pin, &error);
@@ -75,6 +75,9 @@ impl Reconciler {
                         .map_err(|_| Failure::new(id, DEADLINE))?
                         .map_err(|_| Failure::new(id, UNAVAILABLE))?
                         .map_err(|code| Failure::new(id, code))?;
+                    self.copies
+                        .health
+                        .clear_staged(std::slice::from_ref(&entry.pin));
                     (package, hold)
                 }
             };

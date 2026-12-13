@@ -216,7 +216,8 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
 #[tokio::test]
 async fn install_check_package_reads_title_in_its_own_browser() {
     use crate::{
-        ability_catalog::reconcile::tests::install_and_grant, call_context::CALL_DEADLINE,
+        ability_catalog::reconcile::tests::install_and_grant, ability_use::OBSERVED_PROGRESS,
+        call_context::CALL_DEADLINE,
     };
 
     const TITLE: &str = r#"Catalog fixture · "Page title" \n"#;
@@ -235,19 +236,30 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
     let cancel = planes.cancellations.register(REQUEST);
     let input = json!({"ability":ABILITY,"action":"page.title","input":{}});
-    CALL_DEADLINE
-        .scope(
-            Instant::now() + Duration::from_secs(10),
-            crate::call_context::ROUTE_GUARD.scope(
-                Arc::new(planes.health.enter_request()),
-                crate::grant_enforcement::scope(
-                    cancel.handle.clone(),
-                    crate::ability_use::handle(&request(), &writer, &facts, &planes, Some(&input)),
-                ),
-            ),
-        )
-        .await
-        .unwrap();
+    let (host_calls, acted) = OBSERVED_PROGRESS
+        .scope(std::cell::Cell::default(), async {
+            CALL_DEADLINE
+                .scope(
+                    Instant::now() + Duration::from_secs(10),
+                    crate::call_context::ROUTE_GUARD.scope(
+                        Arc::new(planes.health.enter_request()),
+                        crate::grant_enforcement::scope(
+                            cancel.handle.clone(),
+                            crate::ability_use::handle(
+                                &request(),
+                                &writer,
+                                &facts,
+                                &planes,
+                                Some(&input),
+                            ),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap();
+            OBSERVED_PROGRESS.with(std::cell::Cell::take).unwrap()
+        })
+        .await;
     let frame = outgoing.try_recv().unwrap();
     assert_eq!(frame.header.ty, FrameType::Response);
     let result: Value = serde_json::from_slice(&frame.body).unwrap();
@@ -255,6 +267,8 @@ async fn install_check_package_reads_title_in_its_own_browser() {
         result,
         json!({"ability": ABILITY, "version":"1.0.0", "action":"page.title", "result":{"title":TITLE}})
     );
+    assert_eq!(host_calls, 1);
+    assert!(!acted);
     assert!(launcher.site.inputs.lock().unwrap().is_empty());
 
     let navigations = launcher.navigations.lock().unwrap();

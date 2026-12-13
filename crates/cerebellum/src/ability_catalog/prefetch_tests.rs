@@ -38,6 +38,17 @@ impl Prefetch {
         .await
     }
 
+    async fn health(&self) -> Value {
+        let frame = request(0, json!({"op":"health.check"}));
+        let (writer, mut outgoing) = mpsc::channel(1);
+        crate::handle_frame_for_test(frame, &writer, &self.check.planes)
+            .await
+            .unwrap();
+        let (kind, body) = decode(outgoing.try_recv().unwrap());
+        assert_eq!(kind, FrameType::Response, "{body}");
+        body["metrics"]["ability_install_last_package_refusal"].clone()
+    }
+
     fn assert_no_copies(&self) {
         assert!(self.home.path().exists());
         match fs::read_dir(&self.root) {
@@ -143,11 +154,18 @@ async fn prefetch_rejects_archive_manifest_different_from_the_pinned_blob() {
 async fn prefetch_rejects_archive_with_a_second_header_for_the_same_path() {
     let mut package = Fixture::new().publish();
     package.archive.truncate(package.archive.len() - 1024);
+    let duplicate_offset = package.archive.len();
     append_ustar(&mut package.archive, "module.wasm", MODULE);
     package.archive.extend_from_slice(&[0; 1024]);
     package.pin["archive_sha256"] = json!(digest(&package.archive));
     let prefetch = Prefetch::new(vec![package], None).await;
-    prefetch.check.assert_row("archive_invalid", "").await;
+    prefetch
+        .check
+        .assert_row(
+            "archive_invalid",
+            &format!("path_duplicate at byte {duplicate_offset}"),
+        )
+        .await;
     prefetch.assert_refused(0, "archive_invalid").await;
 }
 
@@ -180,18 +198,7 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
             std::slice::from_ref(&prefetch.packages[index]),
         )
     };
-    let health = || async {
-        let frame = request(0, json!({"op":"health.check"}));
-        let (writer, mut outgoing) = mpsc::channel(1);
-        crate::handle_frame_for_test(frame, &writer, planes)
-            .await
-            .unwrap();
-        let (kind, body) = decode(outgoing.try_recv().unwrap());
-        assert_eq!(kind, FrameType::Response, "{body}");
-        body["metrics"]["ability_install_last_package_refusal"].clone()
-    };
-
-    assert!(health().await.is_null());
+    assert!(prefetch.health().await.is_null());
     let before = crate::event_publish::unix_now_ms();
     assert_eq!(
         run(0).await,
@@ -200,7 +207,7 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
             json!({"result":{"ready":false,"refusals":[{"package":"@acme/ability-sample","reason":"archive_invalid"}]}})
         )
     );
-    let mut last = health().await;
+    let mut last = prefetch.health().await;
     let when = last
         .as_object_mut()
         .unwrap()
@@ -218,7 +225,7 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
         run(1).await.1["result"]["refusals"][0]["reason"],
         "package_mismatch"
     );
-    let last = health().await;
+    let last = prefetch.health().await;
     assert_eq!(last["version"], "1.1.0");
     assert_eq!(last["reason"], "package_mismatch");
     assert_eq!(last["rule"], "member_missing");
@@ -226,9 +233,59 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
     assert!(last["offset"].is_null());
     let ready = (FrameType::Response, json!({"result":{"ready":true}}));
     assert_eq!(run(2).await, ready);
-    assert_eq!(health().await, last);
+    assert_eq!(prefetch.health().await, last);
     assert_eq!(run(3).await, ready);
-    assert!(health().await.is_null());
+    assert!(prefetch.health().await.is_null());
+}
+
+#[tokio::test]
+async fn prefetch_health_replaces_earlier_refusal_with_size_and_rpc_failures() {
+    for (change, frame_type, reason) in [
+        (
+            Change::Chunk(ARCHIVE, |r| r["total"] = json!(10_485_761)),
+            FrameType::Response,
+            "package_too_large",
+        ),
+        (
+            Change::Refuse(ARCHIVE, "blob_io"),
+            FrameType::Error,
+            "unavailable",
+        ),
+    ] {
+        let mut invalid = Fixture::new();
+        invalid.ck["body"]["capability"]["guide"] = json!("missing.md");
+        let prefetch = Prefetch::new(
+            vec![invalid.publish(), Fixture::new().publish()],
+            Some(change),
+        )
+        .await;
+        let run = |index| {
+            call(
+                &prefetch.check.planes,
+                "catalog_consumer.prefetch",
+                std::slice::from_ref(&prefetch.packages[index]),
+            )
+        };
+        assert_eq!(
+            run(0).await.1["result"]["refusals"][0]["reason"],
+            "package_invalid"
+        );
+        assert_eq!(prefetch.health().await["reason"], "package_invalid");
+
+        let (ty, reply) = run(1).await;
+        assert_eq!(ty, frame_type);
+        if ty == FrameType::Error {
+            assert_eq!(reply["code"], reason);
+        } else {
+            assert_eq!(reply["result"]["refusals"][0]["reason"], reason);
+        }
+        let health = prefetch.health().await;
+        assert_eq!(health["package"], prefetch.packages[1]["name"]);
+        assert_eq!(health["version"], prefetch.packages[1]["version"]);
+        assert_eq!(health["reason"], reason);
+        assert_eq!(health["rule"], "archive");
+        prefetch.assert_no_copies();
+    }
 }
 
 #[tokio::test]
@@ -336,7 +393,10 @@ async fn prefetch_refuses_wasm_without_the_host_abi() {
     let mut fixture = Fixture::new();
     fixture.module = b"\0asm\x01\0\0\0".to_vec();
     let prefetch = Prefetch::new(vec![fixture.publish()], None).await;
-    prefetch.check.accepted().await;
+    prefetch
+        .check
+        .assert_row("package_invalid", "/body/ability/module")
+        .await;
     prefetch.assert_refused(0, "package_invalid").await;
 }
 

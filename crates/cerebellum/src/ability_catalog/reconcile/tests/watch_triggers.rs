@@ -326,6 +326,7 @@ async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
 // package verification and commit take on the test machine.
 #[tokio::test(start_paused = true)]
 async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let rig = Rig::new();
     let before = health(&rig)["ability_install_watch_refused"]
         .as_u64()
@@ -333,7 +334,9 @@ async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
     let (bus, mut driver) = FakeBus::new(true);
     watching(rig.consumer.clone(), bus, async {
         refused(&mut driver, &rig, before).await;
-        let flow = rig.flow().await;
+        let flow = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+            .scope(&SLOT, rig.flow())
+            .await;
         assert_eq!(flow["outcome"], "ability_grant_required", "{flow}");
         assert!(flow.get("result").is_none());
         assert!(rig
@@ -668,7 +671,8 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
         (include_str!("../mod.rs"), 0, 0, 0),
         (include_str!("../commit.rs"), 1, 1, 1),
         (include_str!("../stage.rs"), 0, 2, 0),
-        (include_str!("../../prefetch.rs"), 0, 3, 0),
+        (include_str!("../../prefetch.rs"), 0, 2, 0),
+        (include_str!("../../module_load.rs"), 0, 1, 0),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);

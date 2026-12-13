@@ -1,7 +1,7 @@
 use std::fmt;
 use wasmi::{
-    errors::LimiterError, CompilationMode, Config, Engine, ExternType, Linker, ResourceLimiter,
-    Store, ValType,
+    errors::LimiterError, CompilationMode, Config, EnforcedLimits, Engine, ExternType, Linker,
+    ResourceLimiter, Store, ValType,
 };
 
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -118,6 +118,8 @@ fn sandbox_config() -> Config {
     config
         // Eager translation keeps the first and later invocations on the same fuel budget.
         .compilation_mode(CompilationMode::Eager)
+        // Bound compiler work before a store (and its invocation fuel) exists.
+        .enforced_limits(EnforcedLimits::strict())
         .consume_fuel(true)
         .floats(true)
         .wasm_mutable_global(true)

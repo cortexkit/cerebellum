@@ -3,6 +3,7 @@
 mod check;
 pub(crate) mod copy_store;
 pub(crate) mod marker_watch;
+mod module_load;
 mod package_health;
 mod prefetch;
 pub(crate) mod reconcile;

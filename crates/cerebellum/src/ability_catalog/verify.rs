@@ -50,15 +50,16 @@ pub(super) enum VerifyError {
     Invalid(String, Diagnostic),
     ArchiveInvalid(archive::Error),
     Mismatch(String, Diagnostic),
-    TooLarge(String),
-    Rpc(ReadError),
+    TooLarge(&'static str),
+    Rpc(ReadError, Option<&'static str>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Diagnostic {
     pub(super) rule: &'static str,
     pub(super) offset: Option<usize>,
     pub(super) member: Option<String>,
+    pub(super) typeflag: Option<char>,
 }
 
 impl VerifyError {
@@ -78,6 +79,7 @@ impl VerifyError {
                 rule,
                 offset,
                 member: Some(member),
+                typeflag: None,
             },
         )
     }
@@ -94,6 +96,7 @@ impl VerifyError {
                 rule,
                 offset,
                 member,
+                typeflag: None,
             },
         )
     }
@@ -106,34 +109,39 @@ impl VerifyError {
                 (path == MANIFEST).then(|| path.into()),
                 None,
             ),
-            ReadError::TooLarge => Self::TooLarge(path.into()),
-            error => Self::Rpc(error),
+            ReadError::TooLarge => Self::TooLarge(path),
+            error => Self::Rpc(error, Some(path)),
         }
     }
 
-    pub(super) fn diagnostic(&self) -> Option<(&'static str, Diagnostic)> {
-        let detail = |reason, d: &Diagnostic| {
+    pub(super) fn diagnostic(&self) -> (&'static str, Diagnostic) {
+        let detail = |reason, path: Option<&'static str>| {
             (
                 reason,
                 Diagnostic {
-                    rule: d.rule,
-                    offset: d.offset,
-                    member: d.member.clone(),
+                    rule: path.unwrap_or(reason),
+                    offset: None,
+                    member: path.filter(|path| *path == MANIFEST).map(String::from),
+                    typeflag: None,
                 },
             )
         };
         match self {
-            Self::Invalid(_, d) => Some(detail("package_invalid", d)),
-            Self::Mismatch(_, d) => Some(detail("package_mismatch", d)),
-            Self::ArchiveInvalid(error) => Some((
+            Self::Invalid(_, d) => ("package_invalid", d.clone()),
+            Self::Mismatch(_, d) => ("package_mismatch", d.clone()),
+            Self::ArchiveInvalid(error) => (
                 "archive_invalid",
                 Diagnostic {
                     rule: error.rule,
                     offset: error.offset,
                     member: error.member.clone(),
+                    typeflag: error.typeflag,
                 },
-            )),
-            Self::TooLarge(_) | Self::Rpc(_) => None,
+            ),
+            Self::TooLarge(path) => detail("package_too_large", Some(path)),
+            Self::Rpc(ReadError::Deadline, path) => detail("action_deadline_exceeded", *path),
+            // Do not copy upstream error strings or data into health metrics.
+            Self::Rpc(_, path) => detail("unavailable", *path),
         }
     }
 
@@ -150,10 +158,10 @@ impl VerifyError {
     pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
             Self::Invalid(field, _) => ("package_invalid", field),
-            Self::ArchiveInvalid(_) => ("archive_invalid", String::new()),
+            Self::ArchiveInvalid(error) => ("archive_invalid", error.to_string()),
             Self::Mismatch(path, _) => ("package_mismatch", path),
-            Self::TooLarge(path) => ("package_too_large", path),
-            Self::Rpc(error) => return Err(error),
+            Self::TooLarge(path) => ("package_too_large", path.into()),
+            Self::Rpc(error, _) => return Err(error),
         };
         Ok((code, message))
     }
@@ -263,7 +271,9 @@ pub(super) async fn read_archived_package(
             Some(member.offset),
         ));
     }
-    // The catalog guide is Markdown; the file cap includes all of its text.
+    // The archive stores the guide as one Markdown file, not a tool-catalog
+    // object with conditional sections. `CapabilityGuide::guide` is a UTF-8
+    // string, and tool-provider's `MAX_GUIDE_BYTES` caps the combined text at 16 KiB.
     let guide = &members[&inventory.guide_path];
     std::str::from_utf8(guide.bytes).map_err(|_| {
         VerifyError::invalid_member(
@@ -280,7 +290,7 @@ pub(super) async fn read_archived_package(
 
 pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, VerifyError> {
     if ck_bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(VerifyError::TooLarge(MANIFEST.into()));
+        return Err(VerifyError::TooLarge(MANIFEST));
     }
     let ck = parse_json_with_unique_members(ck_bytes).map_err(|err| {
         VerifyError::invalid(if err.reason == PackageReason::DuplicateMember {
@@ -437,7 +447,7 @@ fn inventory(
         .as_array()
         .ok_or_else(|| VerifyError::invalid("/files"))?;
     if files.len() >= MAX_FILES {
-        return Err(VerifyError::TooLarge("/files".into()));
+        return Err(VerifyError::TooLarge("/files"));
     }
     let mut total = manifest_bytes;
     let mut inventory = BTreeMap::new();
@@ -459,7 +469,7 @@ fn inventory(
             .ok_or_else(|| VerifyError::invalid("/files/sha256"))?;
         total = total.saturating_add(bytes);
         if total > MAX_BYTES {
-            return Err(VerifyError::TooLarge("/files/bytes".into()));
+            return Err(VerifyError::TooLarge("/files/bytes"));
         }
         inventory.insert(
             path.into(),

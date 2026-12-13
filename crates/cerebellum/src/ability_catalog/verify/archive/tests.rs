@@ -69,6 +69,11 @@ fn contract_archive_vectors_check_every_rule_and_offset() {
                 expect["offset"].as_u64(),
                 "{name}"
             );
+            assert_eq!(
+                error.typeflag.map(|flag| flag.to_string()).as_deref(),
+                expect["typeflag"].as_str(),
+                "{name}"
+            );
         }
     }
 }

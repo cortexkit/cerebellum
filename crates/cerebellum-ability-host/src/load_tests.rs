@@ -33,6 +33,18 @@ fn accepts_import_free_module_and_optional_ck_call() {
 }
 
 #[test]
+fn enforces_wasmi_global_count_at_compilation() {
+    let globals = "(global i32 (i32.const 0))".repeat(1_000);
+    let at_limit = wat::parse_str(format!("(module {EXPORTS} {globals})")).unwrap();
+    assert!(Module::load(&at_limit).is_ok());
+    let over_limit = wat::parse_str(format!(
+        "(module {EXPORTS} {globals} (global i32 (i32.const 0)))"
+    ))
+    .unwrap();
+    assert_eq!(Module::load(&over_limit).unwrap_err(), super::LoadError);
+}
+
+#[test]
 fn rejects_other_imports_and_bad_ck_call_type() {
     for import in [
         r#"(import "ck" "extra" (func (param i32 i32 i32 i32) (result i64)))"#,

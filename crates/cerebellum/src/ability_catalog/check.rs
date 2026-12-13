@@ -4,12 +4,8 @@ use subc_protocol::ErrorBody;
 use tokio::time::Instant;
 
 use super::{
-    open_route, read_rpc_error,
-    reader::CatalogReader,
-    remaining,
-    review::Review,
-    route::CatalogOpener,
-    verify::{read_archived_package, Pin},
+    module_load::read_loadable_package, open_route, read_rpc_error, reader::CatalogReader,
+    remaining, review::Review, route::CatalogOpener, verify::Pin,
 };
 
 #[derive(Deserialize)]
@@ -33,7 +29,7 @@ pub(super) async fn check(
     let mut refusals = Vec::new();
     let mut review = Review::default();
     for pin in &packages {
-        let package = read_archived_package(&mut reader, pin).await;
+        let package = read_loadable_package(&mut reader, pin, deadline).await;
         remaining(deadline)?;
         match package {
             Ok(package) => review.add(&package.package, pin.root, &pin.dependency_of),
