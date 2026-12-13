@@ -565,16 +565,29 @@ mod call_record_deadline_tests {
         Arc<AtomicUsize>,
         ReleaseOnDrop,
     ) {
+        let planes = Planes::with_browser_config_journaling(
+            Arc::new(HealthState::new()),
+            None,
+            JournalPersistence::Isolated,
+        );
+        install_browser_test_bind(&planes.routes, 1, 1, &[]);
+        fixture_with_planes(block_write, planes)
+    }
+
+    fn fixture_with_planes(
+        block_write: usize,
+        mut planes: Planes,
+    ) -> (
+        Planes,
+        Arc<InMemoryCallRecordStorage>,
+        Arc<AtomicUsize>,
+        ReleaseOnDrop,
+    ) {
         let memory = Arc::new(InMemoryCallRecordStorage::new());
         // Count and block writes made by calls, not the startup header write.
         CallRecords::open(Box::new(memory.as_ref().clone()), 0);
         let writes = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(WriteBarrier::default());
-        let mut planes = Planes::with_browser_config_journaling(
-            Arc::new(HealthState::new()),
-            None,
-            JournalPersistence::Isolated,
-        );
         planes.calls = Arc::new(CallRecords::open(
             Box::new(BlockingStorage {
                 memory: memory.clone(),
@@ -584,11 +597,14 @@ mod call_record_deadline_tests {
             }),
             0,
         ));
-        install_browser_test_bind(&planes.routes, 1, 1, &[]);
         (planes, memory, writes, ReleaseOnDrop(barrier))
     }
 
     fn request(corr: u64) -> Frame {
+        keyed_request(corr, "no_such_tool", json!({}))
+    }
+
+    fn keyed_request(corr: u64, tool: &str, arguments: Value) -> Frame {
         Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -596,7 +612,7 @@ mod call_record_deadline_tests {
             1,
             corr,
             serde_json::to_vec(
-                &json!({"name": "no_such_tool", "arguments": {}, "call_key": "bounded:call"}),
+                &json!({"name": tool, "arguments": arguments, "call_key": "bounded:call"}),
             )
             .unwrap(),
         )
@@ -977,7 +993,10 @@ mod call_record_deadline_tests {
 
     #[tokio::test(start_paused = true)]
     async fn admission_timeout_refuses_late_execute_and_bounds_worker_capacity() {
-        let (planes, _, writes, release) = fixture(1);
+        let planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+        crate::install_browser_unattested_project_test_bind(&planes.routes, 1, 1);
+        let (planes, _, writes, release) = fixture_with_planes(1, planes);
+        let request = |corr| keyed_request(corr, "browser_use", json!({"action":"snapshot"}));
         let (writer, mut frames) = mpsc::channel(8);
         let first = tokio::spawn({
             let planes = planes.clone();
@@ -1079,7 +1098,7 @@ mod call_record_deadline_tests {
         handle_keyed_tool_request(request(4), &writer, &planes)
             .await
             .unwrap();
-        assert_eq!(body(&frames.recv().await.unwrap()), body(&refusal));
+        assert_eq!(frames.recv().await.unwrap().body, refusal.body);
         idle(&planes).await;
     }
 
