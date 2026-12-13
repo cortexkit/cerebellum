@@ -1,4 +1,4 @@
-use super::{fixture, window_identity_facts, window_owner, Duration, Instant, Result, Run};
+use super::{fixture, window_owner, Duration, Instant, Result, Run};
 use cerebellum_windows::{
     foreground_window_number, retain_process_handle_for_image, window_at_point, InputHooks,
     RawInputEvent,
@@ -48,32 +48,52 @@ impl Foreground {
     }
 }
 
-pub(super) async fn operator(run: &mut Run, child: &mut fixture::Process, a: u32) -> Result<bool> {
+pub(super) async fn operator(
+    run: &mut Run,
+    child: &mut fixture::Process,
+    a: u32,
+    b: u32,
+) -> Result<bool> {
     let pid = child.pid();
-    let checkpoint = run.begin_checkpoint(
-        crate::setup::Checkpoint::FixtureTitleBar,
-        format!(
-            "Click the title bar of the owned Win32 fixture (HWND {a}, PID {pid}) when it says {:?}, then leave input alone",
-            fixture::HANDOFF_TITLE,
-        ),
-        HANDOFF_BOUND,
-    )?;
-    let result = observe_click(child, a, pid).await;
+    let result = match child.handoff_prompt(a, b, true) {
+        Ok(()) => observe_click(run, a, pid).await,
+        Err(error) => Err(error.into()),
+    };
+    child.handoff_prompt(a, b, false)?;
     let observed = Foreground::observe();
-    let confirmed = matches!(result, Ok(true)) && observed.matches(a, pid);
-    run.checkpoints.record(checkpoint, confirmed);
+    let confirmed = match &result {
+        Ok((checkpoint, clicked)) => {
+            let confirmed = *clicked && observed.matches(a, pid);
+            run.checkpoints.record(*checkpoint, confirmed);
+            confirmed
+        }
+        Err(error) => {
+            run.skip_checkpoint(
+                crate::setup::Checkpoint::FixtureTitleBar,
+                format_args!("{error}"),
+            )?;
+            false
+        }
+    };
     run.line(format_args!(
         "foreground setup checkpoint ended: confirmed={confirmed} result={:?} {}; no foreground call issued",
-        result.as_ref().map_err(|error| error.to_string()),
+        result.as_ref().map(|(_, clicked)| clicked).map_err(|error| error.to_string()),
         observed.describe(),
     ))?;
     Ok(confirmed)
 }
 
-async fn observe_click(child: &mut fixture::Process, a: u32, pid: u32) -> Result<bool> {
+async fn observe_click(run: &mut Run, a: u32, pid: u32) -> Result<(usize, bool)> {
+    let [left, top, right, bottom] = fixture::title_bar(a)
+        .filter(|&[left, top, right, bottom]| {
+            left < right
+                && top < bottom
+                && window_at_point(((left + right) / 2, (top + bottom) / 2)) == Some(a)
+        })
+        .ok_or("the owned Win32 fixture's title bar is not visible")?;
     let (observed, clicks) = mpsc::sync_channel(1);
     let armed = Arc::new(AtomicBool::new(false));
-    let prompt_shown = Arc::clone(&armed);
+    let watching = Arc::clone(&armed);
     let hooks = InputHooks::start(None, Duration::from_secs(2), move |event| {
         if let RawInputEvent::Mouse {
             message: LEFT_DOWN,
@@ -82,8 +102,9 @@ async fn observe_click(child: &mut fixture::Process, a: u32, pid: u32) -> Result
             ..
         } = event
         {
-            // A title-bar hit is on the frame itself, not on one of its controls.
-            if armed.load(Ordering::Acquire)
+            if watching.load(Ordering::Acquire)
+                && (left..right).contains(&point.0)
+                && (top..bottom).contains(&point.1)
                 && window_at_point(point) == Some(a)
                 && window_owner(a).is_ok_and(|(p, _)| p == pid)
             {
@@ -92,14 +113,19 @@ async fn observe_click(child: &mut fixture::Process, a: u32, pid: u32) -> Result
         }
         false
     })?;
-    child.handoff_prompt(a, true)?;
+    armed.store(true, Ordering::Release);
+    let checkpoint = run.begin_checkpoint(
+        crate::setup::Checkpoint::FixtureTitleBar,
+        format!(
+            "Click the title bar of the large owned Win32 fixture (HWND {a}, PID {pid}) marked {:?}, then leave input alone",
+            fixture::HANDOFF_BANNER,
+        ),
+        HANDOFF_BOUND,
+    )?;
     let deadline = Instant::now() + HANDOFF_BOUND;
     let mut click = None;
     let mut confirmed = false;
     while Instant::now() < deadline {
-        if !prompt_shown.load(Ordering::Relaxed) && has_title(a, pid, fixture::HANDOFF_TITLE) {
-            prompt_shown.store(true, Ordering::Release);
-        }
         click = clicks.try_iter().last().or(click);
         let observed = Foreground::observe();
         if crate::setup::handoff_confirmed(
@@ -113,17 +139,5 @@ async fn observe_click(child: &mut fixture::Process, a: u32, pid: u32) -> Result
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(hooks);
-    child.handoff_prompt(a, false)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !has_title(a, pid, fixture::FIRST) {
-        if Instant::now() >= deadline {
-            return Err("owned fixture did not restore its title".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    Ok(confirmed)
-}
-
-fn has_title(hwnd: u32, pid: u32, title: &str) -> bool {
-    window_identity_facts(hwnd).is_ok_and(|facts| facts.pid == pid && facts.title == title)
+    Ok((checkpoint, confirmed))
 }

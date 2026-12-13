@@ -714,7 +714,8 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
     actions(run, probe, target, az, a).await?;
-    let handoff_permitted = !run.operator_handoff || handoff::operator(run, &mut child, a).await?;
+    let handoff_permitted =
+        !run.operator_handoff || handoff::operator(run, &mut child, a, b).await?;
     let front = Foreground::observe();
     if handoff_permitted && front.matches(a, child.pid()) {
         blocking_foreground_refusal(run, probe, &child, target, az, a).await?;

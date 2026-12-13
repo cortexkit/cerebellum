@@ -129,6 +129,20 @@ pub(super) fn bracket_foreground_detail(observed: Option<Option<u32>>) -> String
     }
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn handoff_frame([left, top, right, bottom]: [i32; 4], dpi: i32) -> Option<[i32; 4]> {
+    let scaled = |dip| dip * dpi / 96;
+    let (available_width, available_height) = (right - left, bottom - top);
+    let width = available_width.min(scaled(820));
+    let height = available_height.min(scaled(460));
+    (dpi > 0 && width >= scaled(600) && height >= scaled(400)).then_some([
+        left + (available_width - width) / 2,
+        top + (available_height - height) / 2,
+        width,
+        height,
+    ])
+}
+
 pub(super) fn handoff_confirmed(
     elapsed_since_click: Option<Duration>,
     expected: WindowOwner,
@@ -177,6 +191,18 @@ pub(super) fn may_transfer_foreground(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_desk_handoff_frame_is_readable_and_centered_on_its_monitor() {
+        assert_eq!(
+            super::handoff_frame([-1600, 40, 0, 900], 144),
+            Some([-1415, 125, 1230, 690]),
+        );
+        assert_eq!(
+            super::handoff_frame([0, 0, 760, 420], 96),
+            Some([0, 0, 760, 420]),
+        );
+        assert_eq!(super::handoff_frame([0, 0, 800, 600], 144), None);
+    }
     use super::*;
     use std::cell::Cell;
 

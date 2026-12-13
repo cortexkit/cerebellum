@@ -11,9 +11,13 @@ use std::{
     ptr::{null, null_mut},
 };
 
+mod prompt;
+pub(super) use prompt::title_bar;
+
 pub(super) const FIRST: &str = "CK Desk Fixture A";
 pub(super) const SECOND: &str = "CK Desk Fixture B";
 pub(super) const HANDOFF_TITLE: &str = "Click this window to continue the desk check";
+pub(super) const HANDOFF_BANNER: &str = "CLICK THIS WINDOW'S TITLE BAR";
 const COVER: &str = "CK Desk Fixture Cover";
 const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
@@ -153,8 +157,40 @@ impl Process {
         window_count(frame as Hwnd, property)
     }
 
-    pub(super) fn handoff_prompt(&mut self, frame: u32, visible: bool) -> io::Result<()> {
-        self.post(frame, HANDOFF_PROMPT, usize::from(visible), 0)
+    pub(super) fn handoff_prompt(
+        &mut self,
+        frame: u32,
+        sibling: u32,
+        visible: bool,
+    ) -> io::Result<()> {
+        if self.0.try_wait()?.is_some()
+            || !window_owner(frame).is_ok_and(|(pid, _)| pid == self.pid())
+        {
+            return Err(io::Error::other(
+                "handoff window is no longer owned by the probe fixture",
+            ));
+        }
+        let mut result = 0;
+        // SAFETY: this sends integers to the retained fixture's own window. The
+        // helper acknowledges only after it has applied or removed its prompt.
+        let replied = unsafe {
+            SendMessageTimeoutW(
+                frame as Hwnd,
+                HANDOFF_PROMPT,
+                usize::from(visible),
+                sibling as isize,
+                0x0003,
+                2_000,
+                &mut result,
+            ) // SMTO_BLOCK | SMTO_ABORTIFHUNG
+        };
+        if replied != 0 && result != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "owned fixture did not acknowledge the handoff layout",
+            ))
+        }
     }
 }
 
@@ -263,6 +299,15 @@ unsafe extern "system" {
     fn SetPropW(window: Hwnd, name: *const u16, value: Handle) -> i32;
     fn SetWindowTextW(window: Hwnd, text: *const u16) -> i32;
     fn PostMessageW(window: Hwnd, msg: u32, w: usize, l: isize) -> i32;
+    fn SendMessageTimeoutW(
+        window: Hwnd,
+        msg: u32,
+        w: usize,
+        l: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
 }
 
 #[link(name = "kernel32")]
@@ -335,15 +380,7 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
         return 0;
     }
     if message == HANDOFF_PROMPT {
-        // The helper changes only its own A window's title, without activation.
-        // SAFETY: user32 supplies this procedure's HWND and the title is terminated.
-        unsafe {
-            SetWindowTextW(
-                window,
-                wide(if w == 0 { FIRST } else { HANDOFF_TITLE }).as_ptr(),
-            )
-        };
-        return 0;
+        return isize::from(prompt::present(window, l as u32, w != 0));
     }
     let mut completed = None;
     let text = match (message, (w & 0xffff) as i32) {
