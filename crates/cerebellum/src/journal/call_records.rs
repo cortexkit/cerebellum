@@ -740,9 +740,16 @@ pub enum Begin {
     },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
+    /// A runner head has no call with this key in its stamped scope.
+    ScopeMismatch,
     /// No record can be written, so the call is not run: it could not be
     /// protected against a resend.
     Unavailable(CallRecordError),
+}
+
+pub(crate) enum CallScope {
+    Recorded(Option<ScopeIdentity>),
+    RunnerHead(ScopeIdentity),
 }
 
 /// Authorization data for the in-memory reply cache. Durable rows do not
@@ -1363,7 +1370,7 @@ impl CallRecords {
             principal,
             call_key,
             conversation_key,
-            scope,
+            CallScope::Recorded(scope),
             origin,
             now_ms,
             None,
@@ -1377,11 +1384,15 @@ impl CallRecords {
         principal: &str,
         call_key: &str,
         conversation_key: &str,
-        scope: Option<ScopeIdentity>,
+        scope: CallScope,
         origin: CallOriginRecord,
         now_ms: u64,
         replay_tool: Option<ReplayTool>,
     ) -> Begin {
+        let (scope, runner_head) = match scope {
+            CallScope::Recorded(scope) => (scope, false),
+            CallScope::RunnerHead(scope) => (Some(scope), true),
+        };
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1389,6 +1400,11 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
+            // A runner head sees keys in its own stamped scope only. Treat
+            // another scope's key as unknown before inspecting its caller.
+            if runner_head && entry.record.scope != scope {
+                return Begin::ScopeMismatch;
+            }
             // Carriers can act for multiple agents and conversations under
             // one principal. A key is not proof of the caller's authority.
             let matches_caller = match (&entry.replay_tool, &replay_tool) {

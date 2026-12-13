@@ -441,6 +441,11 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .scope
             .as_ref()
             .map(call_records::ScopeIdentity::from_stamp);
+        let scope = if facts.is_runner_head_route() {
+            call_records::CallScope::RunnerHead(scope.expect("admitted runner has a head stamp"))
+        } else {
+            call_records::CallScope::Recorded(scope)
+        };
         let agent = if ability_tool {
             crate::ability_use::agent(&facts)
         } else {
@@ -506,7 +511,10 @@ pub(super) async fn handle_keyed_tool_request_inner(
         if let Some(refusal) = action_route_refusal(action, &facts) {
             return refusal.send(writer, (ver, channel, epoch, corr)).await;
         }
-    } else if !matches!(&begun, Begin::Execute(_) | Begin::ReplayRefused) {
+    } else if !matches!(
+        &begun,
+        Begin::Execute(_) | Begin::ReplayRefused | Begin::ScopeMismatch
+    ) {
         if let Some(refusal) = session_flow_refusal(&facts) {
             return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
         }
@@ -674,6 +682,18 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 "a call with this call_key started and no reply was recorded (the module \
                  restarted or the route closed first); it may or may not have run, and it is \
                  not run again",
+            )
+            .await;
+        }
+        Begin::ScopeMismatch => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "unknown_call",
+                "no call record with this call_key belongs to this scope",
             )
             .await;
         }

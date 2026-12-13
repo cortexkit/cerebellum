@@ -1505,7 +1505,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
 #[tokio::test]
 async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
     use journal::call_records::{
-        Begin, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
+        Begin, CallScope, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
     };
     for withdraw in [false, true] {
         let planes = isolated_test_planes(&Arc::new(HealthState::new()));
@@ -1515,7 +1515,7 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
             "reserved:basal",
             "private-replay",
             &original.identity.conversation_key,
-            original.scope.as_ref().map(ScopeIdentity::from_stamp),
+            CallScope::Recorded(original.scope.as_ref().map(ScopeIdentity::from_stamp)),
             Default::default(),
             now,
             Some(ReplayTool {
@@ -1701,7 +1701,7 @@ async fn a_marker_that_cannot_be_written_fails_closed() {
 #[tokio::test]
 async fn a_replayed_own_browser_reply_marks_after_the_profile_is_replaced() {
     use journal::call_records::{
-        Begin, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
+        Begin, CallScope, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
     };
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
     let caller = scoped("route-a", ScopeKind::Head);
@@ -1719,7 +1719,7 @@ async fn a_replayed_own_browser_reply_marks_after_the_profile_is_replaced() {
         "reserved:prefrontal",
         "own-replay",
         &caller.identity.conversation_key,
-        caller.scope.as_ref().map(ScopeIdentity::from_stamp),
+        CallScope::Recorded(caller.scope.as_ref().map(ScopeIdentity::from_stamp)),
         Default::default(),
         now,
         Some(ReplayTool {
