@@ -91,6 +91,7 @@ struct Run {
     log: fs::File,
     failures: usize,
     operator_handoff: bool,
+    checkpoints: crate::setup::ManualCheckpoints,
     image_phase: Option<Duration>,
 }
 
@@ -140,6 +141,7 @@ impl Run {
             log,
             failures: 0,
             operator_handoff,
+            checkpoints: Default::default(),
             image_phase: None,
         })
     }
@@ -147,6 +149,10 @@ impl Run {
     fn line(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
         writeln!(self.log, "{message}")?;
         self.log.flush()
+    }
+
+    fn begin_checkpoint(&mut self, instruction: String, bound: Duration) -> io::Result<usize> {
+        self.checkpoints.begin(&mut self.log, instruction, bound)
     }
 
     fn trace_lines(&mut self) -> io::Result<()> {
@@ -385,6 +391,10 @@ fn run_approved() -> i32 {
     if let Err(error) = result.and_then(|()| run.trace_lines().map_err(Into::into)) {
         let _ = run.trace_lines();
         let _ = run.line(format_args!("check aborted: {error}"));
+        let _ = run.checkpoints.summary(&mut run.log);
+        return 2;
+    }
+    if run.checkpoints.summary(&mut run.log).is_err() {
         return 2;
     }
     i32::from(run.failures != 0)

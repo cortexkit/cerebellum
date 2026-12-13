@@ -1,10 +1,53 @@
 use cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS;
 use cerebellum_computer::platform::windows_principal::Principal;
 use serde_json::Value;
+use std::io::{self, Write};
 use std::time::Duration;
 
 type WindowOwner = (u32, u32);
 pub(super) const BLOCK_HOLD: Duration = Duration::from_secs(12);
+
+#[derive(Default)]
+pub(super) struct ManualCheckpoints(Vec<(String, bool)>);
+
+impl ManualCheckpoints {
+    pub(super) fn begin(
+        &mut self,
+        log: &mut impl Write,
+        instruction: String,
+        bound: Duration,
+    ) -> io::Result<usize> {
+        writeln!(
+            log,
+            ">>> ACTION NEEDED: {instruction} (wait up to {} s)",
+            bound.as_secs()
+        )?;
+        log.flush()?;
+        let index = self.0.len();
+        self.0.push((instruction, false));
+        Ok(index)
+    }
+
+    pub(super) fn record(&mut self, index: usize, confirmed: bool) {
+        self.0[index].1 = confirmed;
+    }
+
+    pub(super) fn summary(&self, log: &mut impl Write) -> io::Result<()> {
+        writeln!(log, "Manual checkpoint summary:")?;
+        if self.0.is_empty() {
+            writeln!(log, "  No manual checkpoints reached.")?;
+        }
+        for (instruction, confirmed) in &self.0 {
+            let result = if *confirmed {
+                "CONFIRMED"
+            } else {
+                "NOT CONFIRMED"
+            };
+            writeln!(log, "  {result}: {instruction}")?;
+        }
+        log.flush()
+    }
+}
 
 pub(super) fn classic_launch_target(listed: &Value) -> Option<&str> {
     if listed["outcome"] != "completed" || listed["installed_list"] != "complete" {
@@ -94,6 +137,39 @@ pub(super) fn may_transfer_foreground(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_desk_manual_checkpoint_summary_lists_each_wait_in_order() {
+        let mut checkpoints = ManualCheckpoints::default();
+        let mut log = Vec::new();
+        checkpoints.summary(&mut log).unwrap();
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut log)).unwrap(),
+            "Manual checkpoint summary:\n  No manual checkpoints reached.\n"
+        );
+
+        let bound = Duration::from_secs(90);
+        let edge = checkpoints
+            .begin(&mut log, "Select the owned Edge textarea".into(), bound)
+            .unwrap();
+        checkpoints.record(edge, true);
+        // An interrupted wait must still appear in the summary as unconfirmed.
+        checkpoints
+            .begin(&mut log, "Click the owned fixture title bar".into(), bound)
+            .unwrap();
+
+        checkpoints.summary(&mut log).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            concat!(
+                ">>> ACTION NEEDED: Select the owned Edge textarea (wait up to 90 s)\n",
+                ">>> ACTION NEEDED: Click the owned fixture title bar (wait up to 90 s)\n",
+                "Manual checkpoint summary:\n",
+                "  CONFIRMED: Select the owned Edge textarea\n",
+                "  NOT CONFIRMED: Click the owned fixture title bar\n",
+            )
+        );
+    }
 
     #[test]
     fn windows_desk_inventory_warmup_requires_a_complete_snapshot_and_stopped_fixture() {

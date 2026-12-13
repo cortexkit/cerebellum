@@ -423,13 +423,23 @@ async fn observe_owned_app_state(
     hwnd: u32,
 ) -> Result<()> {
     let before = if app == "Edge" {
-        let bound = if run.operator_handoff {
-            run.line(format_args!("  Edge focus checkpoint: select the textarea in owned HWND {hwnd} (PID {}), then leave input alone; wait bound={}s", grant.pid, EDGE_OPERATOR_FOCUS_BOUND.as_secs()))?;
-            EDGE_OPERATOR_FOCUS_BOUND
+        let (bound, checkpoint) = if run.operator_handoff {
+            let checkpoint = run.begin_checkpoint(
+                format!(
+                    "Select the textarea in the owned Edge window (HWND {hwnd}, PID {}), then leave input alone",
+                    grant.pid,
+                ),
+                EDGE_OPERATOR_FOCUS_BOUND,
+            )?;
+            (EDGE_OPERATOR_FOCUS_BOUND, Some(checkpoint))
         } else {
-            EDGE_FOCUS_BOUND
+            (EDGE_FOCUS_BOUND, None)
         };
-        match wait_for_edge_focus(grant, hwnd, bound).await {
+        let focus = wait_for_edge_focus(grant, hwnd, bound).await;
+        if let Some(checkpoint) = checkpoint {
+            run.checkpoints.record(checkpoint, focus.is_ok());
+        }
+        match focus {
             Ok(witness) => {
                 run.line(format_args!("  S Edge witness phase=before exact_hwnd={hwnd} pid={} marker_matches={} native_hwnd={:?}", grant.pid, witness.0, witness.1))?;
                 Some(witness)

@@ -50,14 +50,17 @@ impl Foreground {
 
 pub(super) async fn operator(run: &mut Run, child: &mut fixture::Process, a: u32) -> Result<bool> {
     let pid = child.pid();
-    run.line(format_args!(
-        "foreground setup checkpoint started: click the title bar of owned HWND {a} (PID {pid}), titled {:?}; wait bound={}s",
-        fixture::HANDOFF_TITLE,
-        HANDOFF_BOUND.as_secs(),
-    ))?;
+    let checkpoint = run.begin_checkpoint(
+        format!(
+            "Click the title bar of the owned Win32 fixture (HWND {a}, PID {pid}) when it says {:?}, then leave input alone",
+            fixture::HANDOFF_TITLE,
+        ),
+        HANDOFF_BOUND,
+    )?;
     let result = observe_click(child, a, pid).await;
     let observed = Foreground::observe();
     let confirmed = matches!(result, Ok(true)) && observed.matches(a, pid);
+    run.checkpoints.record(checkpoint, confirmed);
     run.line(format_args!(
         "foreground setup checkpoint ended: confirmed={confirmed} result={:?} {}; no foreground call issued",
         result.as_ref().map_err(|error| error.to_string()),
