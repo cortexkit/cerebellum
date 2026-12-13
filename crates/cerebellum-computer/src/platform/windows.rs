@@ -17,6 +17,9 @@ mod launch_queue;
 #[cfg(all(feature = "desk-probe", debug_assertions, any(windows, test)))]
 #[path = "windows/fronting/observer/desk_events.rs"]
 mod observer_desk_events;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/observer/heartbeat.rs"]
+mod observer_heartbeat;
 #[cfg(windows)]
 pub mod picture;
 use crate::capture::{

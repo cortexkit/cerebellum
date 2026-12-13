@@ -26,10 +26,16 @@ impl Diagnostics {
         })
     }
 
-    pub(super) fn observe(&self, event: RawInputEvent, our_tag: usize, used_as: Option<Use>) {
+    pub(super) fn observe(
+        &self,
+        event: RawInputEvent,
+        our_tag: usize,
+        heartbeat_tag: usize,
+        used_as: Option<Use>,
+    ) {
         let extra_info = |tag| match tag {
             0 => ExtraInfo::Unset,
-            tag if tag == our_tag => ExtraInfo::OurTag,
+            tag if tag == our_tag || tag == heartbeat_tag => ExtraInfo::OurTag,
             _ => ExtraInfo::Other,
         };
         let event = match event {
@@ -79,7 +85,7 @@ impl Diagnostics {
         let _ = self.consumed.set(phase);
     }
 
-    pub(super) fn finish(&self, callback_slow: bool, observer_lost: bool) {
+    pub(super) fn finish(&self, callback_slow: bool, observer_lost: bool, fallback_accepted: bool) {
         let Ok(mut events) = self.events.lock() else {
             return;
         };
@@ -97,7 +103,7 @@ impl Diagnostics {
             } else {
                 cerebellum_windows::desk_note!("input_observer.liveness", "stage=not_attempted callback_slow={callback_slow} observer_lost={observer_lost}");
             }
-            for line in samples.lines(self.consumed.get().copied()) {
+            for line in samples.lines(self.consumed.get().copied(), fallback_accepted) {
                 cerebellum_windows::desk_note!("input_observer.hook", "{line}");
             }
             if samples.omitted != 0 {

@@ -168,8 +168,8 @@ pub use image_file_facts::{
 pub use image_namespace::{ImageNamespace, ImageVolume};
 #[cfg(windows)]
 pub use input_facts::{
-    absolute_mouse_probe, async_key_down, input_tick, post_input, InputHooks, RawInputEvent,
-    RawInputPost,
+    absolute_mouse_probe, async_key_down, input_tick, post_input, post_tagged_input, InputHooks,
+    RawInputEvent, RawInputPost,
 };
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use junction_fixture::create_test_junction;

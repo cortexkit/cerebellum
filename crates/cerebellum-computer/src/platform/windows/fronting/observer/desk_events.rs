@@ -29,6 +29,8 @@ pub(in crate::platform::windows) struct HookReading {
 pub(in crate::platform::windows) enum Use {
     Person,
     MouseEcho,
+    MouseEchoPending,
+    MouseEchoUntagged,
     MarkerEcho,
 }
 
@@ -91,17 +93,26 @@ impl HookEvents {
         }
     }
 
-    pub fn lines(&self, consumed: Option<&'static str>) -> impl Iterator<Item = String> + '_ {
+    pub fn lines(
+        &self,
+        consumed: Option<&'static str>,
+        fallback_accepted: bool,
+    ) -> impl Iterator<Item = String> + '_ {
         let mut first_consumed = consumed;
         self.samples.iter().map(move |sample| {
-            let phase = if sample.used_as == Use::Person {
+            let used_as = match sample.used_as {
+                Use::MouseEchoPending if fallback_accepted => Use::MouseEchoUntagged,
+                Use::MouseEchoPending => Use::Person,
+                used_as => used_as,
+            };
+            let phase = if used_as == Use::Person {
                 first_consumed.take()
             } else {
                 None
             };
             let Sample {
                 hook, message, injected, lower_integrity_injected, extra_info,
-                point_delta, tick_delta_ms, used_as,
+                point_delta, tick_delta_ms, ..
             } = sample;
             format!(
                 "use={used_as:?} hook={hook:?} message={message:#06x} injected={injected} \
@@ -163,11 +174,33 @@ mod tests {
             Some(Use::Person),
         );
 
-        let lines: Vec<_> = events.lines(Some("heartbeat_echo")).collect();
+        let lines: Vec<_> = events.lines(Some("heartbeat_echo"), false).collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0], "use=MouseEcho hook=Mouse message=0x0200 injected=true lower_integrity_injected=false dwExtraInfo=OurTag point_delta=None tick_delta_ms=None consumed_phase=None");
         assert_eq!(lines[1], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=OurTag point_delta=Some((-2, 3)) tick_delta_ms=Some(2) consumed_phase=Some(\"heartbeat_echo\")");
         assert_eq!(lines[2], "use=Person hook=Keyboard message=0x0101 injected=true lower_integrity_injected=true dwExtraInfo=Other point_delta=None tick_delta_ms=Some(4) consumed_phase=None");
         assert_eq!(lines[4], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=Unset point_delta=Some((0, 0)) tick_delta_ms=Some(2) consumed_phase=None");
+    }
+
+    #[test]
+    fn desk_events_mark_a_provisional_move_only_after_heartbeat_resolution() {
+        let mut events = HookEvents::new();
+        events.observe(
+            HookReading {
+                hook: Hook::Mouse,
+                message: 0x0200,
+                injected: true,
+                lower_integrity_injected: false,
+                extra_info: ExtraInfo::Other,
+                point: Some((100, 100)),
+                tick: 1,
+            },
+            Some(Use::MouseEchoPending),
+        );
+        let line = events.lines(None, true).next().unwrap();
+        assert!(line.starts_with("use=MouseEchoUntagged hook=Mouse"));
+        let line = events.lines(Some("heartbeat_echo"), false).next().unwrap();
+        assert!(line.starts_with("use=Person hook=Mouse"));
+        assert!(line.ends_with("consumed_phase=Some(\"heartbeat_echo\")"));
     }
 }

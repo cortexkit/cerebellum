@@ -506,8 +506,10 @@ async fn send_principal_denied(
 /// - `openAppLaunchHistory`, whether optional timing history is available or
 ///   launches are using default waits after a read or write failure;
 /// - `hardwareInputObserver`, whether the
-///   timestamp-only hardware observer is running and how often it recovered
-///   from a disabled tap. Reading health never starts the observer.
+///   timestamp-only hardware observer is running and how often it re-enabled
+///   its macOS event tap. On Windows, `untagged_mouse_echo_count` counts the
+///   no-op heartbeat echoes accepted without our mouse tag since process start.
+///   Reading health never starts an observer.
 /// - `frontingLockHeldForUnsettledRelease`, how many fronting locks are kept
 ///   because a held key's release had not settled when its call replied
 ///   (`count`), and since when the oldest has been held (`oldest_since_ms`,
@@ -675,6 +677,14 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "coverage_gap_count": 0,
             "last_problem": Value::Null,
         });
+        #[cfg(windows)]
+        let observer = {
+            let mut observer = observer;
+            observer["untagged_mouse_echo_count"] = json!(
+                cerebellum_computer::platform::windows::fronting::untagged_mouse_echo_count()
+            );
+            observer
+        };
         metrics.insert("hardwareInputObserver".to_string(), observer);
         let (count, oldest_since_ms) = crate::terminal_arbiter::unsettled_release_fronting_locks();
         metrics.insert(

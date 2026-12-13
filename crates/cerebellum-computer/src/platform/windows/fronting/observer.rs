@@ -1,5 +1,9 @@
 //! Sequence-local observation of global Windows input.
+//!
+//! A program can imitate a no-op move at the cursor's own pixel within the
+//! heartbeat window; it can't hide a real move.
 
+use super::super::observer_heartbeat::Window;
 use super::super::*;
 use super::{now_ms, Observer};
 use crate::dispatch::{
@@ -8,7 +12,8 @@ use crate::dispatch::{
 };
 use cerebellum_windows::{
     absolute_mouse_probe, async_key_down, cursor_position, foreground_window_number, input_tick,
-    last_input_tick, post_input, virtual_screen, InputHooks, RawInputEvent, RawInputPost,
+    last_input_tick, post_input, post_tagged_input, virtual_screen, InputHooks, RawInputEvent,
+    RawInputPost,
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -27,6 +32,12 @@ const UNASSIGNED: u16 = 0xE8;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const NEVER: u64 = u64::MAX;
 
+static UNTAGGED_MOUSE_ECHO_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn untagged_mouse_echo_count() -> u64 {
+    UNTAGGED_MOUSE_ECHO_COUNT.load(Relaxed)
+}
+
 pub(super) const MARKER: RawInputPost = RawInputPost::VirtualKey {
     key: UNASSIGNED,
     up: true,
@@ -39,10 +50,16 @@ pub(in crate::platform::windows) fn trial_install() -> bool {
 
 struct Record {
     tag: usize,
+    heartbeat_tag: usize,
+    heartbeat: Mutex<Option<Window<PendingMove>>>,
+    fallback_ready: AtomicBool,
+    #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
+    fallback_accepted: AtomicBool,
     armed: AtomicBool,
     coverage_start: u64,
     person: AtomicU64,
     first_person: OnceLock<(u32, u32)>,
+    first_rejected_move: OnceLock<(u32, u32)>,
     payload: AtomicUsize,
     marker: AtomicUsize,
     mouse: AtomicUsize,
@@ -58,6 +75,12 @@ struct Record {
     desk: Option<desk::Diagnostics>,
 }
 
+struct PendingMove {
+    arrived_ms: u64,
+    delivery: (u32, u32),
+    first: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PointerEcho {
     pub(super) message: u32,
@@ -67,14 +90,30 @@ pub(super) struct PointerEcho {
 
 impl Record {
     fn new() -> Self {
-        static NONCE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let tag = RandomState::new().hash_one(NONCE_COUNTER.fetch_add(1, Relaxed)) as usize | 1;
+        fn fresh_tag() -> usize {
+            static NONCE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+            RandomState::new().hash_one(NONCE_COUNTER.fetch_add(1, Relaxed)) as usize | 1
+        }
+        let tag = fresh_tag();
+        // Give the one heartbeat batch a fresh private marker tag. Its marker
+        // cannot be confused with a marker from an earlier heartbeat or one
+        // used to confirm that dispatched input reached the hooks.
+        let mut heartbeat_tag = fresh_tag();
+        while heartbeat_tag == tag {
+            heartbeat_tag = fresh_tag();
+        }
         Self {
             tag,
+            heartbeat_tag,
+            heartbeat: Mutex::new(None),
+            fallback_ready: AtomicBool::new(false),
+            #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
+            fallback_accepted: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             coverage_start: now_ms(),
             person: AtomicU64::new(NEVER),
             first_person: OnceLock::new(),
+            first_rejected_move: OnceLock::new(),
             payload: AtomicUsize::new(0),
             marker: AtomicUsize::new(0),
             mouse: AtomicUsize::new(0),
@@ -94,8 +133,69 @@ impl Record {
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     fn desk_hook(&self, event: RawInputEvent, used_as: Option<Use>) {
         if let Some(desk) = &self.desk {
-            desk.observe(event, self.tag, used_as);
+            desk.observe(event, self.tag, self.heartbeat_tag, used_as);
         }
+    }
+
+    fn hold_untagged_move(&self, event: RawInputEvent) -> bool {
+        let RawInputEvent::Mouse {
+            message: WM_MOUSEMOVE,
+            injected: true,
+            point,
+            event_tick,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        // Never block the hook. If the posting thread is closing the window,
+        // the callback takes the normal person-input path instead.
+        let Ok(mut window) = self.heartbeat.try_lock() else {
+            return false;
+        };
+        let Some(window) = window.as_mut() else {
+            return false;
+        };
+        let arrived_ms = now_ms();
+        if !window.hold_move(arrived_ms, point, || PendingMove {
+            arrived_ms,
+            delivery: (event_tick, input_tick().wrapping_sub(event_tick)),
+            first: self.first_person.get().is_none(),
+        }) {
+            return false;
+        }
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        self.desk_hook(event, Some(Use::MouseEchoPending));
+        self.fallback_ready.store(window.ready(), Release);
+        true
+    }
+
+    fn finish_heartbeat(&self, posted: usize) -> Option<()> {
+        let window = self.heartbeat.lock().ok()?.take()?;
+        if let Some((pending, accepted)) = window.finish(posted) {
+            if accepted {
+                self.mouse.fetch_add(1, Release);
+                #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
+                self.fallback_accepted.store(true, Release);
+                UNTAGGED_MOUSE_ECHO_COUNT.fetch_add(1, Relaxed);
+            } else {
+                if pending.first {
+                    let _ = self.first_rejected_move.set(pending.delivery);
+                }
+                // A failed candidate is person input at its original arrival,
+                // not at the deadline, and must not overwrite any newer input.
+                let _ = self.person.try_update(AcqRel, Acquire, |last| {
+                    (last == NEVER || pending.arrived_ms > last).then_some(pending.arrived_ms)
+                });
+            }
+        }
+        Some(())
+    }
+
+    fn first_person(&self) -> Option<&(u32, u32)> {
+        self.first_rejected_move
+            .get()
+            .or_else(|| self.first_person.get())
     }
 
     fn observe(&self, event: RawInputEvent, held: &std::cell::RefCell<Vec<u32>>) -> bool {
@@ -103,6 +203,24 @@ impl Record {
             return false;
         }
         match event {
+            RawInputEvent::Keyboard {
+                tag,
+                key,
+                up: true,
+                injected: true,
+                ..
+            } if tag == self.heartbeat_tag && key == u32::from(UNASSIGNED) => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                self.desk_hook(event, Some(Use::MarkerEcho));
+                if let Ok(mut window) = self.heartbeat.try_lock() {
+                    if let Some(window) = window.as_mut() {
+                        window.marker(tag, now_ms());
+                        self.fallback_ready.store(window.ready(), Release);
+                    }
+                }
+                self.marker.fetch_add(1, Release);
+                true
+            }
             RawInputEvent::Keyboard {
                 tag,
                 key,
@@ -194,6 +312,9 @@ impl Record {
             }
             RawInputEvent::Keyboard { event_tick, .. }
             | RawInputEvent::Mouse { event_tick, .. } => {
+                if self.hold_untagged_move(event) {
+                    return true;
+                }
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 self.desk_hook(event, Some(Use::Person));
                 let _ = self
@@ -209,7 +330,8 @@ impl Record {
 #[cfg(test)]
 struct ProbeFixture {
     posts: Arc<AtomicUsize>,
-    // None scripts a keyboard-only echo while the pointer remains at its initial position.
+    // None scripts a keyboard-only echo; Some(false) scripts a rewritten tag.
+    mouse_tagged: Option<bool>,
     after: Option<(i32, i32)>,
 }
 
@@ -280,13 +402,18 @@ impl NativeObserver {
 
     #[cfg(test)]
     pub(super) fn keyboard_only_probe_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
-        Self::probe_for_test(ProbeFixture { posts, after: None })
+        Self::probe_for_test(ProbeFixture {
+            posts,
+            mouse_tagged: None,
+            after: None,
+        })
     }
 
     #[cfg(test)]
     pub(super) fn moved_pointer_probe_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
         Self::probe_for_test(ProbeFixture {
             posts,
+            mouse_tagged: Some(true),
             after: Some((ProbeFixture::START.0 + 1, ProbeFixture::START.1)),
         })
     }
@@ -351,17 +478,20 @@ impl NativeObserver {
 
     pub(super) fn post(&self, events: &[RawInputPost]) -> usize {
         #[cfg(test)]
+        assert!(self.probe_fixture.is_none(), "fixture cannot post payload");
+        post_input(self.record.tag, events)
+    }
+
+    fn post_heartbeat(&self, mouse: RawInputPost) -> usize {
+        #[cfg(test)]
         if let Some(fixture) = &self.probe_fixture {
-            assert!(matches!(
-                events,
-                [RawInputPost::AbsoluteMouseProbe { .. }, MARKER]
-            ));
-            fixture.posts.fetch_add(events.len(), Relaxed);
+            assert!(matches!(mouse, RawInputPost::AbsoluteMouseProbe { .. }));
+            fixture.posts.fetch_add(2, Relaxed);
             let held = std::cell::RefCell::new(Vec::new());
-            if fixture.after.is_some() {
+            if let Some(tagged) = fixture.mouse_tagged {
                 assert!(self.record.observe(
                     RawInputEvent::Mouse {
-                        tag: self.record.tag,
+                        tag: if tagged { self.record.tag } else { 0 },
                         message: WM_MOUSEMOVE,
                         point: ProbeFixture::START,
                         flags: 1,
@@ -373,7 +503,7 @@ impl NativeObserver {
             }
             assert!(self.record.observe(
                 RawInputEvent::Keyboard {
-                    tag: self.record.tag,
+                    tag: self.record.heartbeat_tag,
                     key: u32::from(UNASSIGNED),
                     #[cfg(all(feature = "desk-probe", debug_assertions))]
                     message: 0x0101,
@@ -384,9 +514,12 @@ impl NativeObserver {
                 },
                 &held,
             ));
-            return events.len();
+            return 2;
         }
-        post_input(self.record.tag, events)
+        post_tagged_input([
+            (self.record.tag, mouse),
+            (self.record.heartbeat_tag, MARKER),
+        ])
     }
 
     fn probe_position(&self) -> Option<(i32, i32)> {
@@ -484,7 +617,11 @@ impl Drop for NativeObserver {
         self.record.armed.store(false, Release);
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         if let Some(desk) = &self.record.desk {
-            desk.finish(self.record.callback_slow.load(Acquire), self.lost());
+            desk.finish(
+                self.record.callback_slow.load(Acquire),
+                self.lost(),
+                self.record.fallback_accepted.load(Acquire),
+            );
         }
     }
 }
@@ -501,7 +638,7 @@ impl Observer for NativeObserver {
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     fn desk_consumed(&self, phase: &'static str) {
         if let Some(desk) = &self.record.desk {
-            if self.record.first_person.get().is_some() {
+            if self.record.first_person().is_some() {
                 desk.consumed(phase);
             }
         }
@@ -510,8 +647,7 @@ impl Observer for NativeObserver {
     fn drain(&self) -> Vec<SourcedInputEvent> {
         if let Some(&(tick, platform)) = self
             .record
-            .first_person
-            .get()
+            .first_person()
             .filter(|_| !self.drained.swap(true, AcqRel))
         {
             vec![SourcedInputEvent {
@@ -559,12 +695,19 @@ impl Observer for NativeObserver {
                 self.desk_probe_result("person_before_post", None, false);
                 return None;
             }
-            let posted = self.post(&[mouse, MARKER]);
+            let deadline = stamp.saturating_add(ECHO_MS);
+            *self.record.heartbeat.lock().ok()? =
+                Some(Window::new(before, self.record.heartbeat_tag, deadline));
+            let posted = self.post_heartbeat(mouse);
             let echo = (posted == 2
-                && wait_until(stamp.saturating_add(ECHO_MS), || {
-                    self.record.mouse.load(Acquire) == 1 && self.record.marker.load(Acquire) == 1
+                && wait_until(deadline, || {
+                    let mouse = self.record.mouse.load(Acquire);
+                    self.record.marker.load(Acquire) == 1
+                        && (mouse == 1 || (mouse == 0 && self.record.fallback_ready.load(Acquire)))
                 }))
             .then(now_ms);
+            self.record.finish_heartbeat(posted)?;
+            let echo = echo.filter(|_| self.record.mouse.load(Acquire) == 1);
             let Some(after) = self.probe_position() else {
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 self.desk_probe_result("cursor_unreadable_after", Some(posted), echo.is_some());
@@ -627,5 +770,30 @@ impl Observer for NativeObserver {
                 last_input_ms: (last != NEVER).then_some(last),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritten_mouse_tag_still_proves_the_native_observers_liveness() {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let posts = Arc::new(AtomicUsize::new(0));
+            let observer = NativeObserver::probe_for_test(ProbeFixture {
+                posts: Arc::clone(&posts),
+                mouse_tagged: Some(false),
+                after: None,
+            });
+            observer.probe();
+            assert_ne!(observer.record.tag, observer.record.heartbeat_tag);
+            assert_eq!(posts.load(Relaxed), 2);
+            assert_eq!(observer.record.mouse.load(Acquire), 1);
+            assert!(observer.record.fallback_accepted.load(Acquire));
+            assert!(!observer.lost());
+            assert!(!observer.person());
+            assert!(observer.drain().is_empty());
+        });
     }
 }

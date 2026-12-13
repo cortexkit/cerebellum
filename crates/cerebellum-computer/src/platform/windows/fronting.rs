@@ -21,6 +21,7 @@ pub use background::{BackgroundForeground, BackgroundRestore};
 use bracket::Observer;
 pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;
+pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
 pub use pieces::chord_supported;
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;

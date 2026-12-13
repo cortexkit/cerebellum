@@ -246,9 +246,14 @@ pub fn absolute_mouse_probe(
 }
 
 pub fn post_input(tag: usize, events: &[RawInputPost]) -> usize {
+    post_tagged_input(events.iter().copied().map(|event| (tag, event)))
+}
+
+/// Submit one batch, with a separate extra-info tag on each entry.
+pub fn post_tagged_input(events: impl IntoIterator<Item = (usize, RawInputPost)>) -> usize {
     let raw: Vec<_> = events
-        .iter()
-        .map(|event| {
+        .into_iter()
+        .map(|(tag, event)| {
             let keyboard = |key, scan, flags| INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -275,7 +280,7 @@ pub fn post_input(tag: usize, events: &[RawInputPost]) -> usize {
                 },
             };
             let released = |up| if up { KEYEVENTF_KEYUP } else { 0 };
-            match *event {
+            match event {
                 RawInputPost::VirtualKey { key, up, extended } => keyboard(
                     key,
                     0,
