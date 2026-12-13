@@ -292,11 +292,13 @@ export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/
 export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approval-review/v1@c9386cc6"
 
 # Installed abilities from the catalog: the package host, the copy store, the
-# catalog consumer and its reconciler, and use reports. Minted by SUBC after
-# its review and re-reviews (audits/abilities-2-*.md), with Ufuk's approval of
-# the install and refusal text. The reviewed commit must stay an ancestor of
-# the release commit, and any later change under those paths goes back to SUBC.
-export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@29bedaea"
+# catalog consumer and its reconciler (including the strict archive and Wasm
+# checks before the card), and use reports. Minted by SUBC after its reviews
+# and re-reviews (audits/abilities-2-*.md, abil-paths-*.md), with Ufuk's
+# approval of the install and refusal text. The reviewed commit must stay an
+# ancestor of the release commit, and any later change under those paths goes
+# back to SUBC.
+export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
