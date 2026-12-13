@@ -197,7 +197,9 @@ lifecycle_sources = (
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
 )
+doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
 standalone_sources = {
+    "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
     "computer_grant_store_health": ("lib.rs", "computer_grants*", "durable_formats.rs"),
@@ -205,6 +207,12 @@ standalone_sources = {
     # registration, so it has no single narrow source area. Its Linux run takes
     # about 7 s once built, small enough to protect every cerebellum src change.
     "conformance": ("*",),
+    "doctor": doctor_entry_sources + ("doctor/linux*",),
+    "doctor_windows": doctor_entry_sources + (
+        "doctor/windows*", "browser_config.rs", "browser_launch.rs", "browser_launch_shared.rs",
+        "browser_launch/journal_format.rs", "browser_launch/windows_recovery*", "profile_custody/*",
+        "windows_launch/data_root.rs", "windows_launch/discovery.rs", "windows_launch/writability.rs",
+    ),
     "flow_live": browser_sources + dispatch_sources + (
         "main.rs", "computer*", "scope_watch.rs", "management*",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
@@ -236,6 +244,7 @@ standalone_sources = {
         "lib.rs", "manifest.rs", "launch_nonce.rs", "login_capture/*",
         "content_named_fixture.rs",
     ),
+    "windows_chrome_devtools_pipe": ("lib.rs", "browser_launch_readiness.rs", "cdp/mod.rs", "cdp/windows*"),
 }
 cerebellum = next((package for package in packages if package["name"] == "cerebellum"),
                   {"targets": []})
@@ -250,6 +259,21 @@ for suite, patterns in standalone_sources.items():
                 for pattern in patterns)
         for path in files
     )):
+        selected_suites.add(("cerebellum", suite))
+
+# The Windows suites exercise the platform crate's install checks and pipe
+# implementation as well as the cerebellum code that calls them.
+windows_dependency_sources = {
+    "doctor_windows": ("identity.rs", "profile_fs*", "writability*"),
+    "windows_chrome_devtools_pipe": ("devtools_pipe*", "spawn*"),
+}
+for suite, patterns in windows_dependency_sources.items():
+    if suite in cerebellum_tests and any(
+        path.startswith("crates/cerebellum-windows/src/")
+        and any(fnmatchcase(path.removeprefix("crates/cerebellum-windows/src/"), pattern)
+                for pattern in patterns)
+        for path in files
+    ):
         selected_suites.add(("cerebellum", suite))
 
 # The observer gauge is implemented in the macOS dependency, not in its

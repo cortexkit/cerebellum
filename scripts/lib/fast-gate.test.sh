@@ -150,6 +150,15 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live it || return 1
   expect_source_suites crates/cerebellum/src/browser_session.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/user_browser_bridge/session.rs \
+    bridge_peer_ci browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
+  expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1
+  expect_source_suites crates/cerebellum/src/doctor/windows/manifest.rs conformance doctor_windows it || return 1
+  expect_source_suites crates/cerebellum/src/cdp/windows.rs \
+    browser_own_golden browser_session_wire conformance flow_live it windows_chrome_devtools_pipe || return 1
+  expect_source_suites crates/cerebellum-windows/src/devtools_pipe/reader.rs windows_chrome_devtools_pipe || return 1
+  expect_source_suites crates/cerebellum-windows/src/writability.rs doctor_windows || return 1
   expect_source_suites crates/cerebellum/src/computer_grants.rs \
     computer_grant_store_health conformance flow_live format_floor it || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/mod.rs \
@@ -487,10 +496,22 @@ print('FAST GATE FINGERPRINT: head=' + '0' * 40 + ' base=' + '1' * 40 +
 PY
 }
 
+# These fixtures check macOS phase order and the exclusion of window-server
+# tests in a VM. Test-support filtering and the file-size scan need a real workspace.
+stub_workspace_checks() {
+  local script
+  printf '%s\n' 'run_test_support_checks() { return 0; }' >"$1/scripts/lib/test-support-gate.sh" || return 1
+  for script in file-size-check.test.sh file-size-check.sh; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$1/scripts/$script" &&
+      chmod +x "$1/scripts/$script" || return 1
+  done
+}
+
 mac_clippy_pipeline() {
   local fixture="$scratch/mac-fixture" calls="$scratch/mac-cargo.calls" status
   mkdir -p "$fixture/scripts/lib" "$fixture/bin" \
-    "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum-linux/src"
+    "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum/tests" \
+    "$fixture/crates/cerebellum-linux/src" "$fixture/crates/cerebellum-linux/tests"
   cp "$repo_root/scripts/fast-gate.sh" "$fixture/scripts/"
   cp "$repo_root/scripts/lib/fast-gate-phases.sh" \
     "$repo_root/scripts/lib/fast-gate-plan.sh" \
@@ -502,6 +523,7 @@ mac_clippy_pipeline() {
     "$repo_root/scripts/lib/gate-cargo-test.sh" \
     "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
     "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/"
+  stub_workspace_checks "$fixture" || return 1
   printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname"
   cat >"$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -516,6 +538,8 @@ SH
   chmod +x "$fixture/bin/cargo" "$fixture/bin/uname"
   printf 'fixture\n' >"$fixture/crates/cerebellum/src/lib.rs"
   printf 'fixture\n' >"$fixture/crates/cerebellum-linux/src/lib.rs"
+  : >"$fixture/crates/cerebellum/tests/it.rs"
+  : >"$fixture/crates/cerebellum-linux/tests/it.rs"
   (
     cd "$fixture" || exit 1
     git init -q && git config user.email fixture@example.invalid && git config user.name fixture || exit 1
@@ -524,16 +548,22 @@ SH
     FIXTURE_METADATA="$(python3 - <<'PY'
 from pathlib import Path
 import json
+
+def package(name):
+    root = Path('crates', name).resolve()
+    return {'name': name, 'manifest_path': str(root / 'Cargo.toml'), 'targets': [
+        {'name': name, 'kind': ['lib'], 'src_path': str(root / 'src/lib.rs')},
+        {'name': 'it', 'kind': ['test'], 'src_path': str(root / 'tests/it.rs')},
+    ]}
+
 print(json.dumps({'packages': [
-    {'name': name, 'manifest_path': str(Path('crates', name, 'Cargo.toml').resolve()),
-     'targets': [{'name': name, 'kind': ['lib']}, {'name': 'it', 'kind': ['test']}]}
-    for name in ('cerebellum', 'cerebellum-linux')]}))
+    package(name) for name in ('cerebellum', 'cerebellum-linux')]}))
 PY
 )"
     export FIXTURE_METADATA
     printf 'changed\n' >crates/cerebellum/src/lib.rs
     : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-pipeline" 2>&1 || exit 1
+    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-pipeline" 2>&1 || { cat "$scratch/mac-pipeline"; exit 1; }
     python3 - "$CALL_LOG" <<'PY'
 from pathlib import Path
 import sys
@@ -583,6 +613,7 @@ mac_vm_pipeline() {
     "$repo_root/scripts/lib/gate-cargo-test.sh" \
     "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
     "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/"
+  stub_workspace_checks "$fixture" || return 1
   printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname"
   cat >"$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -621,7 +652,7 @@ PY
     printf 'changed\n' >crates/cerebellum-macos/tests/preview_hide.rs
     # Control: the local form runs the desk suite and builds the desk probe.
     : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || exit 1
+    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || { cat "$scratch/mac-vm-local"; exit 1; }
     grep -Fq 'test --locked -p cerebellum-macos --test preview_hide' "$CALL_LOG" || exit 1
     grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
     # VM form: the same diff skips both with NOT VERIFIED, never silently.
