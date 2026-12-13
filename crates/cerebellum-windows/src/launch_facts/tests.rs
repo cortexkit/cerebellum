@@ -116,17 +116,21 @@ fn appx_com_reads_each_manifest_application() {
 }
 
 #[test]
-fn suspended_child_keeps_the_loaded_image_and_stays_out_of_jobs() {
-    suspended_child(false);
+fn app_creation_flags_start_suspended_without_breaking_away() {
+    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+    // Check during cross-compilation too; this test does not need a running job.
+    const _: () = {
+        assert!(APP_CREATION_FLAGS & CREATE_SUSPENDED != 0);
+        assert!(
+            APP_CREATION_FLAGS & CREATE_BREAKAWAY_FROM_JOB == 0,
+            "app launch must inherit the parent's job"
+        );
+    };
 }
 
 #[test]
-#[ignore = "requires a runner job that permits breakaway, or a test process outside a job"]
-fn suspended_child_proves_positive_breakaway_and_loaded_image() {
-    suspended_child(true);
-}
-
-fn suspended_child(require_success: bool) {
+fn suspended_child_keeps_the_loaded_image_and_inherits_job_membership() {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
@@ -154,17 +158,8 @@ fn suspended_child(require_success: bool) {
     );
     let path = crate::windows_system_directory().unwrap().join("where.exe");
     let image = lock_image_file(&path).expect("lock read-only system image");
-    let suspended = match suspended_process(&image.final_path().unwrap()) {
-        Ok(child) => child,
-        Err(error) if !require_success && error.kind() == std::io::ErrorKind::PermissionDenied => {
-            assert!(
-                current.in_job().unwrap(),
-                "breakaway denial is only expected in a job: {error}"
-            );
-            return;
-        }
-        Err(error) => panic!("start a suspended child: {error}"),
-    };
+    let suspended =
+        suspended_process(&image.final_path().unwrap()).expect("start a suspended child");
     let child = suspended.process();
     let mut duplicated = null_mut();
     let copied = unsafe {
@@ -186,7 +181,10 @@ fn suspended_child(require_success: bool) {
         io::Error::last_os_error().raw_os_error(),
         Some(ERROR_INVALID_HANDLE as i32)
     );
-    assert!(!child.in_job().expect("read job membership"));
+    assert_eq!(
+        child.in_job().expect("read child's job membership"),
+        current_process_in_job().expect("read parent's job membership")
+    );
     assert_eq!(
         child.image_mapping(&image).unwrap(),
         ImageMappingReading::SameFile(file_identity(image.read_only_handle()).unwrap())

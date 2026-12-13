@@ -456,6 +456,14 @@ where
                 }
             }
         }
+        if native_windows_app(&app) && opened.as_ref().is_ok_and(|opened| !opened.already_running) {
+            let limit =
+                "On Windows, apps opened this way close when Browser and Computer Use restarts.";
+            reply["launch_note"] = json!(match reply["launch_note"].as_str() {
+                Some(note) => format!("{note}\n{limit}"),
+                None => limit.to_owned(),
+            });
+        }
         // Only app and outcome go into the journal: no path, window content,
         // request text, pid or frontmost state is copied there.
         let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
