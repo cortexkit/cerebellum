@@ -1407,6 +1407,9 @@ impl CallRecords {
             }
             // Carriers can act for multiple agents and conversations under
             // one principal. A key is not proof of the caller's authority.
+            // If neither bind attests an agent, use the principal as the
+            // caller's identity. Ability replay still needs an attested agent
+            // so the dispatcher can check that agent's current ability grant.
             let matches_caller = match (&entry.replay_tool, &replay_tool) {
                 (Some(original), Some(caller)) => {
                     entry.record.scope == scope
@@ -1415,8 +1418,8 @@ impl CallRecords {
                         && original.agent == caller.agent
                         && entry.reply.as_ref().is_none_or(|reply| {
                             caller.name.is_some()
-                                && caller.agent.is_some()
                                 && reply.action.is_some()
+                                && (!caller.is_ability() || caller.agent.is_some())
                         })
                 }
                 // A reopened record can report that no body is retained, but

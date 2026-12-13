@@ -630,6 +630,33 @@ async fn keyed_reply_is_refused_to_a_different_agent() {
 }
 
 #[tokio::test]
+async fn keyed_reply_requires_matching_agent_attestation() {
+    for original_attested in [false, true] {
+        let planes = bound_run().await;
+        let mut original = planes.routes.get(8, 3).unwrap();
+        original.agent_project_id_attested = original_attested;
+        let mut retry = original.clone();
+        retry.agent_project_id_attested = !original_attested;
+        planes.routes.insert(8, 3, original);
+        planes.routes.insert(10, 3, retry);
+
+        let first = keyed_reply(&planes, 8, 1, flat_tools::BROWSER_USE, "first caller").await;
+        assert_eq!(first.header.ty, FrameType::Response);
+        assert_replay_refused(
+            keyed_reply(
+                &planes,
+                10,
+                2,
+                flat_tools::BROWSER_USE,
+                "changed attestation",
+            )
+            .await,
+            "call_result_not_retained",
+        );
+    }
+}
+
+#[tokio::test]
 async fn keyed_reply_is_refused_to_a_different_scope() {
     let (planes, _) = keyed_reply_fixture().await;
     let mut facts = planes.routes.get(8, 3).unwrap();
