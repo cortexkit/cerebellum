@@ -6,6 +6,9 @@ use wasmi::{
 
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 10_000;
+// Cap each encoded function body before translation: deeply nested controls
+// allocate much more compiler memory than their input bytes.
+pub(crate) const MAX_FUNCTION_BODY_BYTES: usize = 1024 * 1024;
 const ABI_PARAMS: [ValType; 4] = [ValType::I32; 4];
 
 /// A compiled ability whose imports, exports and initial state passed sandbox checks.
@@ -37,7 +40,7 @@ impl std::error::Error for LoadError {}
 impl Module {
     /// Validates and compiles binary WebAssembly without running guest code.
     pub fn load(bytes: &[u8]) -> Result<Self, LoadError> {
-        reject_start_section(bytes).ok_or(LoadError)?;
+        check_section_limits(bytes).ok_or(LoadError)?;
         let engine = Engine::new(&sandbox_config());
         let wasm = wasmi::Module::new(&engine, bytes).map_err(|_| LoadError)?;
         let module = Self {
@@ -120,6 +123,8 @@ fn sandbox_config() -> Config {
         .compilation_mode(CompilationMode::Eager)
         // Bound compiler work before a store (and its invocation fuel) exists.
         .enforced_limits(EnforcedLimits::strict())
+        // The ability ABI does not use metadata such as debug or name sections.
+        .ignore_custom_sections(true)
         .consume_fuel(true)
         .floats(true)
         .wasm_mutable_global(true)
@@ -136,23 +141,39 @@ fn sandbox_config() -> Config {
     config
 }
 
-// Wasmi does not expose start-section presence without instantiating the module.
+// Wasmi does not expose start-section presence or body sizes without compiling.
 // Only inspect section framing here; Wasmi validates the actual section contents.
-fn reject_start_section(bytes: &[u8]) -> Option<()> {
+fn check_section_limits(bytes: &[u8]) -> Option<()> {
     let mut sections = bytes.strip_prefix(b"\0asm\x01\0\0\0")?;
     while let Some((&id, rest)) = sections.split_first() {
+        sections = rest;
+        let len = read_u32_leb(&mut sections)?;
+        let payload = sections.get(..len)?;
         if id == 8 {
             return None;
         }
-        sections = rest;
-        let len = read_section_len(&mut sections)?;
+        if id == 10 {
+            check_code_section(payload)?;
+        }
         sections = sections.get(len..)?;
     }
     Some(())
 }
 
-fn read_section_len(bytes: &mut &[u8]) -> Option<usize> {
-    // Section lengths are unsigned 32-bit LEB128 (7 bits per byte, low bits first,
+fn check_code_section(mut bytes: &[u8]) -> Option<()> {
+    let bodies = read_u32_leb(&mut bytes)?;
+    for _ in 0..bodies {
+        let len = read_u32_leb(&mut bytes)?;
+        if len > MAX_FUNCTION_BODY_BYTES {
+            return None;
+        }
+        bytes = bytes.get(len..)?;
+    }
+    Some(())
+}
+
+fn read_u32_leb(bytes: &mut &[u8]) -> Option<usize> {
+    // This is an unsigned 32-bit LEB128 (7 bits per byte, low bits first,
     // high bit set on every byte but the last), including non-minimal encodings.
     let mut len = 0u32;
     for shift in (0..32).step_by(7) {

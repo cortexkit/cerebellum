@@ -1,3 +1,5 @@
+use crate::load::MAX_FUNCTION_BODY_BYTES;
+
 use super::Module;
 
 const EXPORTS: &str = r#"
@@ -30,6 +32,22 @@ fn accepts_import_free_module_and_optional_ck_call() {
     accepted(&format!(
         r#"(import "ck" "call" (func (param i32 i32 i32 i32) (result i64))) {EXPORTS}"#
     ));
+}
+
+#[test]
+fn rejects_a_function_body_over_one_mib() {
+    // A body is its local declarations, operators, and final `end` opcode.
+    for (operators, accepted) in [
+        (MAX_FUNCTION_BODY_BYTES - 2, true),
+        (MAX_FUNCTION_BODY_BYTES - 1, false),
+    ] {
+        let bytes = wat::parse_str(format!(
+            "(module {EXPORTS} (func {}))",
+            "nop ".repeat(operators)
+        ))
+        .unwrap();
+        assert_eq!(Module::load(&bytes).is_ok(), accepted, "{operators} nops");
+    }
 }
 
 #[test]

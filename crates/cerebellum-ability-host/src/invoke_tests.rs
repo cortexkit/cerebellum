@@ -75,6 +75,15 @@ fn refusal(outcome: Outcome, code: &str, host_calls: u32) {
 }
 
 #[test]
+fn discards_custom_sections_without_changing_invocation() {
+    let wasm = load(false, r#"(@custom "debug" "metadata")"#, BUMP, OK);
+    assert!(wasm.wasm.custom_sections().next().is_none());
+    let outcome = run(&wasm, &no_calls);
+    assert_eq!(outcome.host_calls, 0);
+    assert_eq!(outcome.result.unwrap(), br#"{"ok":true}"#);
+}
+
+#[test]
 fn bare_operation_and_input_reach_guest_and_reply_depends_on_host() {
     let op_prefix = i64::from_le_bytes(*b"events.l");
     let op_suffix = u16::from_le_bytes(*b"is");
