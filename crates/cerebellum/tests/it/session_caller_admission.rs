@@ -300,26 +300,26 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
     let mut other_head = head.clone();
     other_head.scope_ref = "other-head".into();
     assert_bind_acked(&bind(CHANNEL + 2, other_head).await);
-    let send_status = |channel, corr| {
+    let send_tool = |channel, corr, name| {
         frames_for(
             &planes,
             route_request_on(
                 channel,
                 corr,
                 json!({
-                    "name":"browser_use", "arguments":{"action":"status"}, "call_key":"fixture/one",
+                    "name":name, "arguments":{"action":"status"}, "call_key":"fixture/one",
                 }),
             ),
         )
     };
-    let first = send_status(CHANNEL, 211).await;
+    let first = send_tool(CHANNEL, 211, "browser_use").await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].header.ty, FrameType::Response);
-    let retry = send_status(CHANNEL + 1, 212).await;
+    let retry = send_tool(CHANNEL + 1, 212, "browser_use").await;
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].body, first[0].body);
 
-    let assert_unknown = |frames: Vec<Frame>| {
+    let decode_error = |frames: Vec<Frame>| {
         assert_eq!(frames.len(), 1);
         assert_eq!(
             frames[0].header.ty,
@@ -327,10 +327,23 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
             "{}",
             String::from_utf8_lossy(&frames[0].body)
         );
-        let error: ErrorBody = serde_json::from_slice(&frames[0].body).unwrap();
-        assert_eq!(error.code, "unknown_call");
+        serde_json::from_slice::<ErrorBody>(&frames[0].body).unwrap()
     };
-    assert_unknown(send_status(CHANNEL + 2, 213).await);
+    let assert_unknown = |frames| {
+        let error = decode_error(frames);
+        assert_eq!(error.code, "unknown_call");
+        assert_eq!(
+            error.message,
+            "no call record with this call_key belongs to this scope"
+        );
+    };
+    assert_unknown(send_tool(CHANNEL + 2, 213, "browser_use").await);
+    // A scope mismatch takes precedence over a tool mismatch for runner heads.
+    assert_unknown(send_tool(CHANNEL + 2, 214, "browser.status").await);
+    assert_eq!(
+        decode_error(send_tool(CHANNEL + 1, 215, "browser.status").await).code,
+        "call_result_not_retained"
+    );
     let mut new_chat = head;
     new_chat.scope_epoch += 1;
     assert_bind_acked(&bind(CHANNEL + 3, new_chat).await);
@@ -342,7 +355,7 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
         newer.identity.conversation_key,
         "prefrontal-head:stamp-head:2"
     );
-    assert_unknown(send_status(CHANNEL + 3, 214).await);
+    assert_unknown(send_tool(CHANNEL + 3, 216, "browser_use").await);
 }
 
 #[tokio::test]
