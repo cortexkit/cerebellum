@@ -316,11 +316,15 @@ pub(super) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
     )
 }
 
+mod install_review_vectors;
 #[path = "prefetch_tests.rs"]
 mod prefetch_tests;
 
 pub(super) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
-    let frame = consumer_request(method, packages);
+    decode(call_frame(planes, consumer_request(method, packages)).await)
+}
+
+async fn call_frame(planes: &Planes, frame: Frame) -> Frame {
     let (writer, mut outgoing) = mpsc::channel(1);
     crate::handle_route_request(frame, &writer, planes)
         .await
@@ -330,7 +334,7 @@ pub(super) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (
         (reply.header.channel, reply.header.epoch, reply.header.corr),
         (CHANNEL, EPOCH, 5)
     );
-    decode(reply)
+    reply
 }
 
 struct Check {
