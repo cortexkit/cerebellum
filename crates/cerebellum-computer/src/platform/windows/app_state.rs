@@ -416,7 +416,8 @@ impl WindowsAppStateSource {
                 .flatten();
             cerebellum_windows::desk_note!(
                 "uia.focus.active_selection",
-                "values={values} active_in_scope={} hwndFocus={:?}",
+                "values={values} unreadable_windows={} active_in_scope={} hwndFocus={:?}",
+                windows.unreadable,
                 active.is_some(),
                 active.and_then(|(_, info)| info.focus)
             );
@@ -431,9 +432,14 @@ impl WindowsAppStateSource {
                     let is_active =
                         active.is_some_and(|(active, _)| active.root.number == window.root.number);
                     root.focused_window = is_active;
-                    let focus = active
-                        .filter(|_| is_active)
-                        .and_then(|(_, info)| scope.focused(info.focus).ok().flatten());
+                    let focus = active.filter(|_| is_active).and_then(|(_, info)| {
+                        cerebellum_windows::desk_step!(
+                            "uia.focus.tree_resolution",
+                            scope.focused(info.focus)
+                        )
+                        .ok()
+                        .flatten()
+                    });
                     scope.confirm()?;
                     if is_active {
                         focused = focus;
@@ -441,6 +447,12 @@ impl WindowsAppStateSource {
                     Ok(root)
                 }),
             )?;
+            cerebellum_windows::desk_note!(
+                "uia.tree.forest",
+                "unreadable_subtrees={} read_bound_reached={}",
+                raw.unreadable_subtrees,
+                raw.read_bound_reached
+            );
             raw.focused = focused;
             Ok(raw)
         })?;
@@ -496,7 +508,13 @@ fn collect_forest(
             ) => {
                 return Err(error);
             }
-            Err(_) => raw.unreadable_subtrees += 1,
+            Err(_error) => {
+                cerebellum_windows::desk_note!(
+                    "uia.tree.unreadable",
+                    "phase=window error={_error:?}"
+                );
+                raw.unreadable_subtrees += 1;
+            }
         }
     }
     Ok(raw)

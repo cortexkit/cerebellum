@@ -7,13 +7,29 @@ use std::time::Duration;
 type WindowOwner = (u32, u32);
 pub(super) const BLOCK_HOLD: Duration = Duration::from_secs(12);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Checkpoint {
+    EdgeTextarea,
+    FixtureTitleBar,
+}
+
+impl Checkpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EdgeTextarea => "Edge textarea selection",
+            Self::FixtureTitleBar => "Win32 fixture title-bar click",
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct ManualCheckpoints(Vec<(String, bool)>);
+pub(super) struct ManualCheckpoints(Vec<(Checkpoint, Option<(String, bool)>)>);
 
 impl ManualCheckpoints {
     pub(super) fn begin(
         &mut self,
         log: &mut impl Write,
+        checkpoint: Checkpoint,
         instruction: String,
         bound: Duration,
     ) -> io::Result<usize> {
@@ -24,20 +40,46 @@ impl ManualCheckpoints {
         )?;
         log.flush()?;
         let index = self.0.len();
-        self.0.push((instruction, false));
+        self.0.push((checkpoint, Some((instruction, false))));
         Ok(index)
     }
 
     pub(super) fn record(&mut self, index: usize, confirmed: bool) {
-        self.0[index].1 = confirmed;
+        self.0[index].1.as_mut().expect("begun checkpoint").1 = confirmed;
+    }
+
+    pub(super) fn skip(
+        &mut self,
+        log: &mut impl Write,
+        checkpoint: Checkpoint,
+        reason: std::fmt::Arguments<'_>,
+    ) -> io::Result<()> {
+        if self.0.iter().any(|(seen, _)| *seen == checkpoint) {
+            return Ok(());
+        }
+        let reason = reason.to_string();
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        writeln!(
+            log,
+            ">>> NO ACTION NEEDED: {} skipped because {reason}",
+            checkpoint.name()
+        )?;
+        log.flush()?;
+        self.0.push((checkpoint, None));
+        Ok(())
     }
 
     pub(super) fn summary(&self, log: &mut impl Write) -> io::Result<()> {
         writeln!(log, "Manual checkpoint summary:")?;
-        if self.0.is_empty() {
+        let mut reached = self
+            .0
+            .iter()
+            .filter_map(|(_, reached)| reached.as_ref())
+            .peekable();
+        if reached.peek().is_none() {
             writeln!(log, "  No manual checkpoints reached.")?;
         }
-        for (instruction, confirmed) in &self.0 {
+        for (instruction, confirmed) in reached {
             let result = if *confirmed {
                 "CONFIRMED"
             } else {
@@ -150,12 +192,22 @@ mod tests {
 
         let bound = Duration::from_secs(90);
         let edge = checkpoints
-            .begin(&mut log, "Select the owned Edge textarea".into(), bound)
+            .begin(
+                &mut log,
+                Checkpoint::EdgeTextarea,
+                "Select the owned Edge textarea".into(),
+                bound,
+            )
             .unwrap();
         checkpoints.record(edge, true);
         // An interrupted wait must still appear in the summary as unconfirmed.
         checkpoints
-            .begin(&mut log, "Click the owned fixture title bar".into(), bound)
+            .begin(
+                &mut log,
+                Checkpoint::FixtureTitleBar,
+                "Click the owned fixture title bar".into(),
+                bound,
+            )
             .unwrap();
 
         checkpoints.summary(&mut log).unwrap();
@@ -169,6 +221,41 @@ mod tests {
                 "  NOT CONFIRMED: Click the owned fixture title bar\n",
             )
         );
+    }
+
+    #[test]
+    fn windows_desk_skipped_checkpoint_reports_once_without_marking_it_reached() {
+        let mut checkpoints = ManualCheckpoints::default();
+        let mut log = Vec::new();
+        checkpoints
+            .begin(
+                &mut log,
+                Checkpoint::EdgeTextarea,
+                "Select Edge textarea".into(),
+                Duration::from_secs(90),
+            )
+            .unwrap();
+        for (checkpoint, reason) in [
+            (
+                Checkpoint::FixtureTitleBar,
+                "fixture identity read\ntimed out",
+            ),
+            (
+                Checkpoint::EdgeTextarea,
+                "Edge check failed after the prompt",
+            ),
+            (Checkpoint::FixtureTitleBar, "probe subsequently aborted"),
+        ] {
+            checkpoints
+                .skip(&mut log, checkpoint, format_args!("{reason}"))
+                .unwrap();
+        }
+        checkpoints.summary(&mut log).unwrap();
+        assert_eq!(String::from_utf8(log).unwrap(), concat!(
+            ">>> ACTION NEEDED: Select Edge textarea (wait up to 90 s)\n",
+            ">>> NO ACTION NEEDED: Win32 fixture title-bar click skipped because fixture identity read timed out\n",
+            "Manual checkpoint summary:\n  NOT CONFIRMED: Select Edge textarea\n",
+        ));
     }
 
     #[test]

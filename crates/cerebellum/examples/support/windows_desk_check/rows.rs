@@ -7,6 +7,7 @@ use crate::readback::{
     app_state_readback, element_id, fixture_root_element_ids, fixture_zoom_matches,
     foreground_block_refused, password_element_id, stall_recovered, text, EDGE_FOCUS_MARKER,
 };
+use crate::setup::Checkpoint;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{
     desktop_window_numbers, desktop_z_order, input_tick, last_input_tick,
@@ -47,12 +48,15 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
     edge(run, &probe).await?;
     match fixture_rows(run, &probe).await {
         Ok(()) => {}
-        Err(error) => run.row(
-            "S/E/C/F",
-            FIXTURE,
-            false,
-            format_args!("fixture check could not continue: {error}"),
-        )?,
+        Err(error) => {
+            run.skip_checkpoint(Checkpoint::FixtureTitleBar, format_args!("{error}"))?;
+            run.row(
+                "S/E/C/F",
+                FIXTURE,
+                false,
+                format_args!("fixture check could not continue: {error}"),
+            )?;
+        }
     }
     withheld(run, &probe).await
 }
@@ -362,16 +366,14 @@ async fn app_state(
     program: &Path,
     args: &[String],
 ) -> Result<()> {
-    let setup_row = if app == "Edge" { "S.setup" } else { "S" };
     let result = Process::spawn(Command::new(program).args(args));
     let mut child = match result {
         Ok(child) => child,
         Err(error) => {
-            run.row(
-                setup_row,
+            app_setup_miss(
+                run,
                 app,
-                false,
-                format_args!("fixture readiness miss: could not start owned instance: {error}"),
+                format_args!("could not start owned instance: {error}"),
             )?;
             return Ok(());
         }
@@ -389,15 +391,14 @@ async fn app_state(
         record_identity(run, app, child.pid())?
     };
     let [window] = windows.as_slice() else {
-        run.row(setup_row, app, false, format_args!("fixture readiness miss: no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
+        app_setup_miss(run, app, format_args!("no unique HWND from the process this probe spawned; owned_count={}; a shell/package handoff is not ownership", windows.len()))?;
         return Ok(());
     };
     let Some(grant) = grant else {
-        run.row(
-            setup_row,
+        app_setup_miss(
+            run,
             app,
-            false,
-            format_args!("fixture readiness miss: one owned HWND but no identity grant for the spawned process"),
+            format_args!("one owned HWND but no identity grant for the spawned process"),
         )?;
         return Ok(());
     };
@@ -413,6 +414,21 @@ async fn app_state(
     Ok(())
 }
 
+fn app_setup_miss(run: &mut Run, app: &str, reason: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let row = if app == "Edge" {
+        run.skip_checkpoint(Checkpoint::EdgeTextarea, reason)?;
+        "S.setup"
+    } else {
+        "S"
+    };
+    run.row(
+        row,
+        app,
+        false,
+        format_args!("fixture readiness miss: {reason}"),
+    )
+}
+
 type EdgeFocus = (bool, Option<u32>);
 
 async fn observe_owned_app_state(
@@ -425,6 +441,7 @@ async fn observe_owned_app_state(
     let before = if app == "Edge" {
         let (bound, checkpoint) = if run.operator_handoff {
             let checkpoint = run.begin_checkpoint(
+                Checkpoint::EdgeTextarea,
                 format!(
                     "Select the textarea in the owned Edge window (HWND {hwnd}, PID {}), then leave input alone",
                     grant.pid,
@@ -588,12 +605,7 @@ fn edge_focus(
 
 async fn edge(run: &mut Run, probe: &Probe) -> Result<()> {
     let Some(program_files) = env::var_os("ProgramFiles(x86)") else {
-        run.row(
-            "S.setup",
-            "Edge",
-            false,
-            format_args!("fixture readiness miss: no machine-wide Edge path"),
-        )?;
+        app_setup_miss(run, "Edge", format_args!("no machine-wide Edge path"))?;
         return Ok(());
     };
     let program = PathBuf::from(program_files).join("Microsoft/Edge/Application/msedge.exe");

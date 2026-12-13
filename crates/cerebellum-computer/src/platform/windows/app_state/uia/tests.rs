@@ -348,3 +348,34 @@ fn windows_forest_counts_recoverable_subtree_failures_and_keeps_readable_sibling
         .collect();
     assert_eq!(siblings, [2, 4]);
 }
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[test]
+fn virtual_focus_trace_distinguishes_unreadable_children_from_the_tree_budget() {
+    let trace = cerebellum_windows::desk_trace::Trace::default();
+    trace.observe("computer.read_state", || {
+        for (depth, first, child) in [
+            (1, Err(ReadError::Unreadable), ReadError::Gone),
+            (1, Ok(Some(2)), ReadError::Gone),
+            (0, Ok(Some(2)), ReadError::Gone),
+        ] {
+            let (children, lost) =
+                read_children(depth, &mut 16, first, |_| Ok(None), |_, _, _| Err(child)).unwrap();
+            assert!(children.is_empty());
+            assert_eq!(lost, 1);
+        }
+    });
+    let (_, events) = trace.drain();
+    assert_eq!(events.len(), 3);
+    for (event, expected) in events.iter().zip([
+        "phase=child_navigation error=Unreadable",
+        "phase=child_read error=Gone",
+        "phase=budget depth=0 remaining_elements=16",
+    ]) {
+        let line = event.to_string();
+        assert!(
+            line.contains(": uia.tree.unreadable ") && line.ends_with(expected),
+            "{line}"
+        );
+    }
+}

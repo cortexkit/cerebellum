@@ -717,11 +717,19 @@ fn read_children<T>(
             Ok(None) => break,
             Err(error) => {
                 recoverable(error)?;
+                desk_note!(
+                    "uia.tree.unreadable",
+                    "phase=child_navigation error={error:?}"
+                );
                 unreadable += 1;
                 break;
             }
         };
         if depth == 0 || *count == 0 {
+            desk_note!(
+                "uia.tree.unreadable",
+                "phase=budget depth={depth} remaining_elements={count}"
+            );
             unreadable += 1;
             break;
         }
@@ -729,6 +737,7 @@ fn read_children<T>(
             Ok(child) => children.push(child),
             Err(error) => {
                 recoverable(error)?;
+                desk_note!("uia.tree.unreadable", "phase=child_read error={error:?}");
                 unreadable += 1;
             }
         }

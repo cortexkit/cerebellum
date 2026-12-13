@@ -1,5 +1,57 @@
 use super::*;
 
+#[cfg(all(test, target_os = "linux", feature = "desk-probe", debug_assertions))]
+use cerebellum_linux::desk_trace as read_state_desk_trace;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+use cerebellum_windows::desk_trace as read_state_desk_trace;
+
+fn spawn_read_state_worker<T: Send + 'static>(
+    read: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    // Carry the request trace into the blocking read so it reaches the
+    // Windows UI Automation worker.
+    #[cfg(all(
+        any(windows, all(test, target_os = "linux")),
+        feature = "desk-probe",
+        debug_assertions
+    ))]
+    let read = read_state_desk_trace::carry(read);
+    tokio::task::spawn_blocking(read)
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "linux"),
+    feature = "desk-probe",
+    debug_assertions
+))]
+#[tokio::test]
+async fn desk_read_state_worker_keeps_the_request_trace() {
+    let trace = read_state_desk_trace::Trace::default();
+    let value = trace
+        .scope("computer.read_state", async {
+            spawn_read_state_worker(|| {
+                #[cfg(windows)]
+                let step = read_state_desk_trace::Step::start("fixture.worker");
+                #[cfg(target_os = "linux")]
+                let step = read_state_desk_trace::Step::start("fixture.worker", "read_state");
+                step.result(Ok::<_, ()>(42))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        })
+        .await;
+    assert_eq!(value, 42);
+    let (_, events) = trace.drain();
+    assert_eq!(events.len(), 1, "the worker's trace event was lost");
+    let event = events[0].to_string();
+    assert!(
+        event.starts_with("trace computer.read_state") && event.contains("fixture.worker"),
+        "{event}"
+    );
+}
+
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 fn trace_windows_focus_reply(reply: &Value) {
     let focused = reply["focused_element_id"].as_str();
@@ -228,7 +280,7 @@ where
             sessions.zoom_expands_menus(&conversation_key, &grant, parsed.zoom.as_deref());
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
-        let read = tokio::task::spawn_blocking(move || {
+        let read = spawn_read_state_worker(move || {
             let _ax = read_work.bound_ax();
             // Expanding menus presses them, so it is a mutation: a call stopped
             // while it waited for this worker reads nothing further.

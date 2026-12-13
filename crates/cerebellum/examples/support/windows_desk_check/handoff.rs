@@ -51,6 +51,7 @@ impl Foreground {
 pub(super) async fn operator(run: &mut Run, child: &mut fixture::Process, a: u32) -> Result<bool> {
     let pid = child.pid();
     let checkpoint = run.begin_checkpoint(
+        crate::setup::Checkpoint::FixtureTitleBar,
         format!(
             "Click the title bar of the owned Win32 fixture (HWND {a}, PID {pid}) when it says {:?}, then leave input alone",
             fixture::HANDOFF_TITLE,

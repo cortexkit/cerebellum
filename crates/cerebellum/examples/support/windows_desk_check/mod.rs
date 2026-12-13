@@ -151,8 +151,25 @@ impl Run {
         self.log.flush()
     }
 
-    fn begin_checkpoint(&mut self, instruction: String, bound: Duration) -> io::Result<usize> {
-        self.checkpoints.begin(&mut self.log, instruction, bound)
+    fn begin_checkpoint(
+        &mut self,
+        checkpoint: crate::setup::Checkpoint,
+        instruction: String,
+        bound: Duration,
+    ) -> io::Result<usize> {
+        self.checkpoints
+            .begin(&mut self.log, checkpoint, instruction, bound)
+    }
+
+    fn skip_checkpoint(
+        &mut self,
+        checkpoint: crate::setup::Checkpoint,
+        reason: std::fmt::Arguments<'_>,
+    ) -> io::Result<()> {
+        if self.operator_handoff {
+            self.checkpoints.skip(&mut self.log, checkpoint, reason)?;
+        }
+        Ok(())
     }
 
     fn trace_lines(&mut self) -> io::Result<()> {
@@ -389,6 +406,10 @@ fn run_approved() -> i32 {
         run_check(&mut run, CHECK_STACK_BYTES)
     })();
     if let Err(error) = result.and_then(|()| run.trace_lines().map_err(Into::into)) {
+        use crate::setup::Checkpoint;
+        for checkpoint in [Checkpoint::EdgeTextarea, Checkpoint::FixtureTitleBar] {
+            let _ = run.skip_checkpoint(checkpoint, format_args!("the checklist aborted: {error}"));
+        }
         let _ = run.trace_lines();
         let _ = run.line(format_args!("check aborted: {error}"));
         let _ = run.checkpoints.summary(&mut run.log);
@@ -432,6 +453,7 @@ mod tests {
             log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
             failures: 0,
             operator_handoff: false,
+            checkpoints: Default::default(),
             image_phase: None,
         };
         run_check(&mut run, PROBE_LAYERS_STACK_BYTES).expect("the launch rows ran to their end");
