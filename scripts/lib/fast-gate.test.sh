@@ -43,6 +43,77 @@ shell_exit_plan() {
   if printf '%s\n' "$plan" | grep -Fxq 'A|shell-exit-traps'; then return 1; fi
 }
 
+release_script_include_plan() {
+  local metadata plan
+  metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
+  plan="$(cd "$repo_root" && plan_for_files 'scripts/release-build.sh' "$metadata")" || return 1
+  if ! grep -Fxq 'T|cerebellum-macos|probe_release_isolation' <<< "$plan"; then
+    echo 'scripts/release-build.sh did not select cerebellum-macos:probe_release_isolation'
+    return 1
+  fi
+}
+
+rust_include_plans() (
+  local fixture="$scratch/include-plans" metadata plan selected
+  mkdir -p "$fixture/fixture/src" "$fixture/fixture/tests/nested" || return 1
+  cd "$fixture" && git init -q || return 1
+  cat >fixture/src/lib.rs <<'RS'
+/* A nested comment /* ends here */, not at include_str!(unknown!()). */
+const EXAMPLE: &str = r#"include_bytes!(unknown!())"#;
+const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../library.txt"));
+RS
+  echo 'mod check;' >fixture/tests/nested/main.rs
+  cat >fixture/tests/nested/check.rs <<'RS'
+const BYTES: &[u8] = include_bytes /* a comment before the bang */ ![
+    r#"../../../assets/deleted data.bin"#,
+];
+RS
+  : >fixture/tests/other.rs
+  metadata="$(python3 - <<'PY'
+import json
+from pathlib import Path
+
+root = Path('fixture').resolve()
+print(json.dumps({'packages': [{
+    'name': 'fixture',
+    'manifest_path': str(root / 'Cargo.toml'),
+    'targets': [
+        {'name': name, 'kind': [kind], 'src_path': str(root / source)}
+        for name, kind, source in [
+            ('fixture', 'lib', 'src/lib.rs'),
+            ('nested', 'test', 'tests/nested/main.rs'),
+            ('other', 'test', 'tests/other.rs'),
+        ]
+    ],
+}]}))
+PY
+)" || return 1
+
+  # A deleted asset must still select the nested target that included it.
+  plan="$(plan_for_files 'assets/deleted data.bin' "$metadata")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != 'T|fixture|nested' ]; then
+    printf 'Expected only the nested target; selected:\n%s\n' "$selected"
+    return 1
+  fi
+
+  plan="$(plan_for_files 'library.txt' "$metadata")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != $'P|fixture\nL|fixture' ]; then
+    printf 'Expected only the library target; selected:\n%s\n' "$selected"
+    return 1
+  fi
+
+  printf '%s\n' 'const UNKNOWN: &str = include_str!(env!("GENERATED_TEST_PATH"));' >fixture/tests/other.rs
+  plan="$(plan_for_files 'possibly-generated.txt' "$metadata" 2>"$scratch/include-warning")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != $'P|fixture\nL|fixture\nT|fixture|nested\nT|fixture|other' ]; then
+    printf 'Expected all tests after an unresolved include; selected:\n%s\n' "$selected"
+    return 1
+  fi
+  grep -F 'cannot resolve include path in fixture/tests/other.rs:1; selecting all tests for fixture' "$scratch/include-warning"
+)
+
 browser_source_plan() {
   local metadata plan path
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
@@ -591,6 +662,8 @@ combined_missing() {
 
 check 'a browser-only source diff selects browser_session_wire' browser_source_plan
 check 'every scripts change selects the fail-closed EXIT source check' shell_exit_plan
+check 'a release-build.sh change selects probe_release_isolation' release_script_include_plan
+check 'Rust includes select their targets and unknown paths select the whole crate' rust_include_plans
 check 'standalone source areas select their binaries without unrelated suites' standalone_source_plans
 check 'every standalone cerebellum binary has source coverage or an unconditional phase' standalone_source_coverage
 check 'a stale lock naming a reused live pid is not refused' reused_pid_lock
