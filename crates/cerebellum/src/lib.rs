@@ -3952,19 +3952,18 @@ async fn handle_route_request(
                     || name == journal::call_records::WITHDRAW_OPERATION;
                 ability_without_agent =
                     name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
-                // A run (admitted head) acts in the person's Chrome as its head
-                // does. A codemode route with no admitted head has no head to
-                // act as, so it still cannot.
-                if facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-                    && facts.codemode_head.is_none()
-                    && name == flat_tools::BROWSER_USE
-                    && request["arguments"]["browser"] == "user"
-                {
-                    return tool_provider::send_error(ErrorBody {
-                        code: "call_mode_unsupported".into(),
-                        message: "a codemode route without an admitted head run cannot use the user-browser plane".into(),
-                        detail: Some(json!({"tool":name,"mode":"codemode","action":request["arguments"]["action"]})),
-                    }, (ver, channel, epoch, corr), writer).await;
+                if name == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user" {
+                    if let Some(error) = tool_dispatch::user_browser_call_mode_refusal(
+                        &facts,
+                        &request["arguments"]["action"],
+                    ) {
+                        return tool_provider::send_error(
+                            error,
+                            (ver, channel, epoch, corr),
+                            writer,
+                        )
+                        .await;
+                    }
                 }
                 if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
                     return tool_provider::send_error(error, (ver, channel, epoch, corr), writer)

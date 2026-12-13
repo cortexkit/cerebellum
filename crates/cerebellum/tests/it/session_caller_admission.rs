@@ -319,7 +319,7 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].body, first[0].body);
 
-    let assert_unknown = |frames: Vec<Frame>| {
+    let assert_conflict = |frames: Vec<Frame>| {
         assert_eq!(frames.len(), 1);
         assert_eq!(
             frames[0].header.ty,
@@ -328,9 +328,9 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
             String::from_utf8_lossy(&frames[0].body)
         );
         let error: ErrorBody = serde_json::from_slice(&frames[0].body).unwrap();
-        assert_eq!(error.code, "unknown_call");
+        assert_eq!(error.code, "call_result_not_retained");
     };
-    assert_unknown(send_status(CHANNEL + 2, 213).await);
+    assert_conflict(send_status(CHANNEL + 2, 213).await);
     let mut new_chat = head;
     new_chat.scope_epoch += 1;
     assert_bind_acked(&bind(CHANNEL + 3, new_chat).await);
@@ -342,7 +342,7 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
         newer.identity.conversation_key,
         "prefrontal-head:stamp-head:2"
     );
-    assert_unknown(send_status(CHANNEL + 3, 214).await);
+    assert_conflict(send_status(CHANNEL + 3, 214).await);
 }
 
 #[tokio::test]

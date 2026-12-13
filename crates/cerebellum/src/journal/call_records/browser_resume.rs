@@ -380,7 +380,10 @@ impl CallRecords {
         entry.cached_at = None;
         entry.resumed_result = true;
         if size <= CACHE_MAX_REPLY_BYTES {
-            entry.reply = Some(CachedReply { frame: reply });
+            entry.reply = Some(CachedReply {
+                frame: reply,
+                action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
+            });
             entry.reply_bytes = size;
             entry.cached_at = Some(Instant::now());
             inner.cached_bytes += size;

@@ -540,6 +540,7 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
 #[derive(Debug, Clone)]
 pub struct CachedReply {
     frame: Frame,
+    pub(crate) action: Option<ReplayAction>,
 }
 
 impl CachedReply {
@@ -613,6 +614,7 @@ impl Settlement {
         let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
         let reply = CachedReply {
             frame: frame.clone(),
+            action: None,
         };
         let is_error = frame.header.ty == FrameType::Error;
         let structured = body.get("structuredContent").unwrap_or(&body);
@@ -730,7 +732,7 @@ pub enum Begin {
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
     AbilityReplay(CachedReply, Option<crate::ability_grants::Stamp>),
-    /// The key is already in use, but its ability reply is scoped to its caller.
+    /// The recorded call does not belong to this caller and tool.
     ReplayRefused,
     /// The first call replied, and its body is no longer held.
     NotRetained {
@@ -738,16 +740,38 @@ pub enum Begin {
     },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
-    /// The caller must match the recorded scope but has no record in that scope.
-    ScopeMismatch,
     /// No record can be written, so the call is not run: it could not be
     /// protected against a resend.
     Unavailable(CallRecordError),
 }
 
-pub(crate) enum CallScope {
-    Recorded(Option<ScopeIdentity>),
-    Required(ScopeIdentity),
+/// Authorization data for the in-memory reply cache. Durable rows do not
+/// restore cached replies, so they do not need to store this identity.
+#[derive(Debug)]
+pub(crate) struct ReplayTool {
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    pub action: ReplayAction,
+}
+
+/// Route admission for the original action, not the action named on a retry.
+#[derive(Debug, Clone)]
+pub(crate) enum ReplayAction {
+    /// There is no separate route admission for ability actions or for a
+    /// flat request that could not be translated into an action.
+    NoDispatch,
+    Plane(String),
+    UserBrowser {
+        action: String,
+        capability: Option<String>,
+    },
+    Management(&'static str),
+}
+
+impl ReplayTool {
+    fn is_ability(&self) -> bool {
+        self.name.as_deref() == Some(crate::flat_tools::ABILITY_USE)
+    }
 }
 
 /// What is known about a call, for `tool.withdraw`.
@@ -814,7 +838,7 @@ type Key = (String, String);
 
 #[derive(Debug)]
 struct Entry {
-    ability_agent: Option<Option<String>>,
+    replay_tool: Option<ReplayTool>,
     ability_stamp: Option<crate::ability_grants::Stamp>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
@@ -841,11 +865,12 @@ impl Entry {
             refusal_reason: self.record.refusal_reason.clone(),
             ask_id: self.ask_id.clone(),
             // Withdraw has its own admission and does not check ability grants.
-            reply: self
-                .ability_agent
-                .is_none()
-                .then(|| self.reply.clone())
-                .flatten(),
+            reply: (!self
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_ability))
+            .then(|| self.reply.clone())
+            .flatten(),
         }
     }
 }
@@ -945,7 +970,12 @@ impl CallRecords {
         stamp: crate::ability_grants::Stamp,
     ) {
         if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
-            if entry.ability_agent.is_some() && entry.record.state == CallState::Started {
+            if entry
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_ability)
+                && entry.record.state == CallState::Started
+            {
                 entry.ability_stamp = Some(stamp);
             }
         }
@@ -1076,7 +1106,7 @@ impl CallRecords {
             inner.entries.insert(
                 key,
                 Entry {
-                    ability_agent: None,
+                    replay_tool: None,
                     ability_stamp: None,
                     browser_resume: None,
                     browser_hold: None,
@@ -1333,30 +1363,25 @@ impl CallRecords {
             principal,
             call_key,
             conversation_key,
-            CallScope::Recorded(scope),
+            scope,
             origin,
             now_ms,
             None,
         )
     }
 
-    /// `ability_agent` is present for ability calls, even if they had no
-    /// attested agent. Cached ability replies never cross tools or scopes.
+    /// Wire calls supply the tool and attested agent used to authorize a replay.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_tool(
         &self,
         principal: &str,
         call_key: &str,
         conversation_key: &str,
-        scope: CallScope,
+        scope: Option<ScopeIdentity>,
         origin: CallOriginRecord,
         now_ms: u64,
-        ability_agent: Option<Option<String>>,
+        replay_tool: Option<ReplayTool>,
     ) -> Begin {
-        let (scope, must_match) = match scope {
-            CallScope::Recorded(scope) => (scope, false),
-            CallScope::Required(scope) => (Some(scope), true),
-        };
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1364,18 +1389,27 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
-            // A runner can open routes for several chats under one principal.
-            // Check the stamped scope (including epoch) before revealing any
-            // facts about the original call or replaying its reply.
-            if must_match && entry.record.scope != scope {
-                return Begin::ScopeMismatch;
-            }
-            if (ability_agent.is_some() || entry.ability_agent.is_some())
-                && (!matches!(&ability_agent, Some(Some(_)))
-                    || entry.ability_agent != ability_agent
-                    || entry.record.scope != scope
-                    || entry.conversation_key != conversation_key)
-            {
+            // Carriers can act for multiple agents and conversations under
+            // one principal. A key is not proof of the caller's authority.
+            let matches_caller = match (&entry.replay_tool, &replay_tool) {
+                (Some(original), Some(caller)) => {
+                    entry.record.scope == scope
+                        && entry.conversation_key == conversation_key
+                        && original.name == caller.name
+                        && original.agent == caller.agent
+                        && entry.reply.as_ref().is_none_or(|reply| {
+                            caller.name.is_some()
+                                && caller.agent.is_some()
+                                && reply.action.is_some()
+                        })
+                }
+                // A reopened record can report that no body is retained, but
+                // a record lacking the wire caller's identity cannot replay.
+                (None, Some(_)) => entry.record.scope == scope && entry.reply.is_none(),
+                (Some(_), None) => false,
+                (None, None) => true,
+            };
+            if !matches_caller {
                 return Begin::ReplayRefused;
             }
             return match entry.record.state {
@@ -1383,7 +1417,7 @@ impl CallRecords {
                 CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
                 CallState::Replied | CallState::Refused | CallState::Asked | CallState::Unknown => {
                     match &entry.reply {
-                        Some(reply) if ability_agent.is_some() => {
+                        Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
                             Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
                         }
                         Some(reply) => Begin::Replay(reply.clone()),
@@ -1412,7 +1446,7 @@ impl CallRecords {
             return Begin::Unavailable(error);
         }
         let entry = Entry {
-            ability_agent,
+            replay_tool,
             ability_stamp: None,
             browser_resume: None,
             browser_hold: None,
@@ -1476,6 +1510,8 @@ impl CallRecords {
         let size = settlement.reply.frame.body.len();
         if size <= CACHE_MAX_REPLY_BYTES {
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
+                settlement.reply.action =
+                    entry.replay_tool.as_ref().map(|tool| tool.action.clone());
                 entry.reply = Some(settlement.reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());
