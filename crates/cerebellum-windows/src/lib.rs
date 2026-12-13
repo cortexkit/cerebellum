@@ -93,6 +93,9 @@ pub mod process;
 mod process_readings;
 #[cfg(windows)]
 pub mod profile_fs;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub mod raw_input_probe;
 #[cfg(windows)]
 mod registry_values;
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]

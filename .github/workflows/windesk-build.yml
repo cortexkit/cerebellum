@@ -46,6 +46,22 @@ jobs:
           name: windows-desk-check-arm64
           path: target/aarch64-pc-windows-msvc/debug/examples/windows_desk_check.exe
           retention-days: 2
+      - name: Raw Input probe (Arm64)
+        if: always() && github.ref == 'refs/heads/train/windesk'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          CK_DESK_PROBE_APPROVED: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p cerebellum-windows --target aarch64-pc-windows-msvc --features desk-probe --example windows_raw_input_probe
+          target/aarch64-pc-windows-msvc/debug/examples/windows_raw_input_probe.exe
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref == 'refs/heads/train/windesk'
+        with:
+          name: windows-raw-input-probe-arm64
+          path: target/aarch64-pc-windows-msvc/debug/examples/windows_raw_input_probe.exe
+          retention-days: 2
   production-admission-x64:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -127,3 +143,13 @@ jobs:
           cargo test --locked -p cerebellum-computer --lib launch_unbound_source_returns_default_partial_inventory
           cargo test --locked -p cerebellum-windows --lib --features desk-probe desk_trace::tests::
           cargo test --locked -p cerebellum-windows --lib shortcut_com_reads_target_and_unexpanded_arguments
+      - name: Raw Input probe (x64)
+        if: always() && github.ref == 'refs/heads/train/windesk'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          CK_DESK_PROBE_APPROVED: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p cerebellum-windows --target x86_64-pc-windows-msvc --features desk-probe --example windows_raw_input_probe
+          target/x86_64-pc-windows-msvc/debug/examples/windows_raw_input_probe.exe
