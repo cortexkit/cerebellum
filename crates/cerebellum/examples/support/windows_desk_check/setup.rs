@@ -129,6 +129,25 @@ pub(super) fn bracket_foreground_detail(observed: Option<Option<u32>>) -> String
     }
 }
 
+pub(super) fn expiry_handed_off(reply: &Value, bound_ms: u64) -> bool {
+    reply["fronting"]["fronted"] == true
+        && reply["outcome"] == "restore_failed"
+        && reply["fronting"]["restore"] == "failed"
+        && reply["interval_ms"].as_u64().is_some_and(|ms| ms > bound_ms)
+        // The reply includes this sentence only once the late watch owns the restore.
+        && reply["remedy"].as_str().is_some_and(|remedy| {
+            remedy.contains("The first restore request missed its deadline; the restore was handed off")
+        })
+}
+
+pub(super) fn late_restore_settled(record: &Value) -> bool {
+    record["cleanup"] == "restore"
+        && matches!(
+            record["restore"].as_str(),
+            Some("restored" | "skipped_person" | "skipped_coverage")
+        )
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn handoff_frame([left, top, right, bottom]: [i32; 4], dpi: i32) -> Option<[i32; 4]> {
     let scaled = |dip| dip * dpi / 96;
@@ -332,6 +351,48 @@ mod tests {
         assert_eq!(bracket_foreground_detail(None), "not_sampled");
         assert_eq!(bracket_foreground_detail(Some(None)), "no_foreground");
         assert_eq!(bracket_foreground_detail(Some(Some(8))), "8");
+    }
+
+    #[test]
+    fn windows_desk_bracket_expiry_requires_a_missed_deadline_handoff_not_early_restore() {
+        let reply = serde_json::json!({
+            "fronting": {"fronted": true, "restore": "failed"},
+            "interval_ms": 679,
+            "outcome": "restore_failed",
+            "stop": "None",
+            "remedy": "desk fixture was left in front. The first restore request missed its deadline; the restore was handed off to a short-lived watcher."
+        });
+        assert!(expiry_handed_off(&reply, 500), "run 22 reached the handoff");
+
+        let mut no_handoff = reply.clone();
+        no_handoff["remedy"] = serde_json::json!("Restore cleanup is still running; if its first request misses the deadline, a short-lived watcher can retry.");
+        assert!(!expiry_handed_off(&no_handoff, 500));
+
+        let mut early = reply.clone();
+        early["fronting"]["restore"] = serde_json::json!("restored");
+        assert!(!expiry_handed_off(&early, 500));
+        assert!(!expiry_handed_off(&reply, 679), "no measured overrun");
+
+        let mut unfronted = reply;
+        unfronted["fronting"]["fronted"] = false.into();
+        assert!(!expiry_handed_off(&unfronted, 500));
+    }
+
+    #[test]
+    fn windows_desk_bracket_expiry_requires_a_definite_late_restore_decision() {
+        for restore in ["restored", "skipped_person", "skipped_coverage"] {
+            assert!(late_restore_settled(&serde_json::json!({
+                "cleanup": "restore", "restore": restore
+            })));
+        }
+        for rejected in [
+            serde_json::json!({"cleanup": "restore", "restore": "failed"}),
+            serde_json::json!({"cleanup": "restore", "restore": "not_needed"}),
+            serde_json::json!({"restore": "restored"}),
+            Value::Null,
+        ] {
+            assert!(!late_restore_settled(&rejected));
+        }
     }
 
     #[test]

@@ -126,6 +126,7 @@ impl DeskProbeCalls {
         grant: cerebellum_computer::platform::ProcessGrant,
         bound_ms: u64,
         lose_coverage: bool,
+        late_restore: Option<mpsc::Sender<Value>>,
         mut observe: impl FnMut() + Send + 'static,
     ) -> Value {
         use crate::computer_capability::fronting::{CellHooks, FrontingLock, ObligationParts};
@@ -134,6 +135,11 @@ impl DeskProbeCalls {
 
         self.serve("computer.read_state", move |cancel| async move {
             let terminal = TerminalArbiter::current().expect("desk route has a terminal");
+            if let Some(late_restore) = late_restore {
+                terminal.set_late_fronting_recorder(Arc::new(move |result| {
+                    let _ = late_restore.try_send(result);
+                }));
+            }
             let lock = match FrontingLock::process_wide().take(&cancel).await {
                 Ok(lock) => lock,
                 Err(stop) => return json!({"native_bracket_error": format!("{stop:?}")}),

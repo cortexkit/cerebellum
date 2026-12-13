@@ -1228,9 +1228,11 @@ async fn fronting(
 ) -> Result<()> {
     for (row, duration) in [
         ("F.route_close", 0),
-        ("F.expiry", 650),
         ("F.person", 120),
         ("F.coverage", 0),
+        // The late restore can stop another bracket from starting while it still
+        // owns foreground changes. Run the row that triggers it last.
+        ("F.expiry", 650),
     ] {
         if !establish_cover_foreground(child, target, cover, previous).await? {
             run.row(
@@ -1278,18 +1280,33 @@ async fn fronting(
         let during = Arc::new(OnceLock::new());
         let callback_sample = Arc::clone(&during);
         let bound_ms = 500;
+        let (late_send, mut late_receive) = tokio::sync::mpsc::channel(1);
         let work = probe.calls.windows_native_front(
             grant.clone(),
             bound_ms,
             row == "F.coverage",
+            (row == "F.expiry").then_some(late_send),
             move || {
                 let _ = callback_sample.set(foreground_window_number());
                 std::thread::sleep(Duration::from_millis(duration));
             },
         );
         let report = run.trace.scope(row, Box::pin(work)).await;
+        let late_wait = Duration::from_millis(cerebellum::budgets::LATE_ACTIVATION_WATCH_MS);
+        let late_deadline = tokio::time::Instant::now() + late_wait;
         let observed = during.get().copied();
         let after = foreground_window_number();
+        let handed_off = row == "F.expiry" && crate::setup::expiry_handed_off(&report, bound_ms);
+        let late_restore = if handed_off {
+            // Wait from the reply for the watcher's own result. The watch
+            // itself budgets its retries from the original front request.
+            tokio::time::timeout_at(late_deadline, late_receive.recv())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let independent = match input.as_mut() {
             Some(child) => child
                 .wait_for(Duration::from_secs(4))?
@@ -1313,21 +1330,27 @@ async fn fronting(
                             .is_some_and(|restore| restore.starts_with("SkippedPerson"))
                 }
                 "F.expiry" => {
-                    report["stop"] == "Some(BoundExceeded)"
-                        && after == Some(previous)
-                        && report["interval_ms"]
-                            .as_u64()
-                            .is_some_and(|ms| ms <= bound_ms)
+                    handed_off
+                        && late_restore
+                            .as_ref()
+                            .is_some_and(crate::setup::late_restore_settled)
                 }
                 _ => report["restore"] == "Restored" && after == Some(previous),
             };
         let decision = match (pass, row) {
             (true, "F.person") => "skipped_person",
             (true, "F.coverage") => "skipped_coverage",
+            (true, "F.expiry") => "handed_off_then_settled",
             (true, _) => "restored",
             _ => "not proven",
         };
         let during_detail = crate::setup::bracket_foreground_detail(observed);
+        if row == "F.expiry" {
+            run.line(format_args!(
+                "  {row} expiry_handed_off={handed_off} late_watch_result_within_{}ms_of_reply={late_restore:?}",
+                late_wait.as_millis()
+            ))?;
+        }
         run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
         run.trace_lines()?;
     }

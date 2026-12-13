@@ -390,18 +390,21 @@ fn run<D: Desktop>(
         Ok(outcome.report)
     };
     let Some(observer) = observer else {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=missing_observer");
         return refused(hooks, BracketStop::ObserverUnavailable);
     };
     if cancelled() {
         return refused(hooks, BracketStop::Cancelled);
     }
     if !desk.safe() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=desktop_changed");
         return refused(hooks, BracketStop::ObserverUnavailable);
     }
     let Some(previous) = desk.foreground().and_then(|hwnd| desk.bind(hwnd)) else {
         return refused(hooks, BracketStop::PreviousUnknown);
     };
     if !desk.safe_integrity(&previous) {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
         return refused(hooks, BracketStop::ObserverUnavailable);
     }
     let target = Arc::new(target()?);
@@ -479,18 +482,25 @@ pub(in crate::platform::windows) fn run_native(
         return refuse(hooks, BracketStop::Cancelled);
     }
     let Some(lane) = take_foreground_lane() else {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=native_lane_busy");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     };
     // Check the input desktop and the current foreground window before
     // subscribing to input or sending probes.
     if !desktop_safe() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let Some(previous) = foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None))
     else {
         return refuse(hooks, BracketStop::PreviousUnknown);
     };
-    if !previous.safe_integrity() || !previous.is_foreground() {
+    if !previous.safe_integrity() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
+        return refuse(hooks, BracketStop::ObserverUnavailable);
+    }
+    if !previous.is_foreground() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=foreground_changed");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let picture = matches!(&work, NativeWork::Read(_));
