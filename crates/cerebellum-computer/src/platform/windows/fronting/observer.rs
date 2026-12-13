@@ -173,7 +173,9 @@ impl Record {
     fn finish_heartbeat(&self, posted: usize) -> Option<()> {
         let window = self.heartbeat.lock().ok()?.take()?;
         if let Some((pending, accepted)) = window.finish(posted) {
-            if accepted {
+            // Our batch echoes its move once. When the tagged echo already arrived,
+            // an untagged move at the same point came from someone else.
+            if accepted && self.mouse.load(Acquire) == 0 {
                 self.mouse.fetch_add(1, Release);
                 #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
                 self.fallback_accepted.store(true, Release);
@@ -332,6 +334,8 @@ struct ProbeFixture {
     posts: Arc<AtomicUsize>,
     // None scripts a keyboard-only echo; Some(false) scripts a rewritten tag.
     mouse_tagged: Option<bool>,
+    // Another program's untagged no-op move at the same point, in the same window.
+    foreign_move: bool,
     after: Option<(i32, i32)>,
 }
 
@@ -405,6 +409,7 @@ impl NativeObserver {
         Self::probe_for_test(ProbeFixture {
             posts,
             mouse_tagged: None,
+            foreign_move: false,
             after: None,
         })
     }
@@ -414,6 +419,7 @@ impl NativeObserver {
         Self::probe_for_test(ProbeFixture {
             posts,
             mouse_tagged: Some(true),
+            foreign_move: false,
             after: Some((ProbeFixture::START.0 + 1, ProbeFixture::START.1)),
         })
     }
@@ -492,6 +498,19 @@ impl NativeObserver {
                 assert!(self.record.observe(
                     RawInputEvent::Mouse {
                         tag: if tagged { self.record.tag } else { 0 },
+                        message: WM_MOUSEMOVE,
+                        point: ProbeFixture::START,
+                        flags: 1,
+                        injected: true,
+                        event_tick: 0,
+                    },
+                    &held,
+                ));
+            }
+            if fixture.foreign_move {
+                assert!(self.record.observe(
+                    RawInputEvent::Mouse {
+                        tag: 0,
                         message: WM_MOUSEMOVE,
                         point: ProbeFixture::START,
                         flags: 1,
@@ -784,6 +803,7 @@ mod tests {
             let observer = NativeObserver::probe_for_test(ProbeFixture {
                 posts: Arc::clone(&posts),
                 mouse_tagged: Some(false),
+                foreign_move: false,
                 after: None,
             });
             observer.probe();
@@ -794,6 +814,24 @@ mod tests {
             assert!(!observer.lost());
             assert!(!observer.person());
             assert!(observer.drain().is_empty());
+        });
+    }
+
+    #[test]
+    fn an_exact_untagged_move_beside_our_tagged_echo_is_person_input() {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let observer = NativeObserver::probe_for_test(ProbeFixture {
+                posts: Arc::new(AtomicUsize::new(0)),
+                mouse_tagged: Some(true),
+                foreign_move: true,
+                after: None,
+            });
+            observer.probe();
+            assert_eq!(observer.record.mouse.load(Acquire), 1);
+            // Set exactly where the acceptance counter is incremented; the global
+            // counter itself is shared with tests running in parallel.
+            assert!(!observer.record.fallback_accepted.load(Acquire));
+            assert!(observer.person());
         });
     }
 }
