@@ -871,8 +871,61 @@ fn line_with_label(id: &str, description: &ElementDescription, label: &str) -> (
     (text, truncated)
 }
 
+struct OutlineFocus<'a> {
+    id: &'a str,
+    path: Vec<&'a str>,
+    row: String,
+    reserve: usize,
+}
+
+impl<'a> OutlineFocus<'a> {
+    fn new(roots: &'a [ObservedNode], wanted: &str) -> Option<Self> {
+        fn descend<'a>(
+            node: &'a ObservedNode,
+            wanted: &str,
+            path: &mut Vec<&'a str>,
+        ) -> Option<&'a ObservedNode> {
+            let id = node.element_id.as_deref().filter(|_| !node.hazard)?;
+            path.push(id);
+            if id == wanted {
+                return Some(node);
+            }
+            if !is_closed_menu(node) {
+                if let Some(focus) = node
+                    .children
+                    .iter()
+                    .find_map(|child| descend(child, wanted, path))
+                {
+                    return Some(focus);
+                }
+            }
+            path.pop();
+            None
+        }
+
+        let mut path = Vec::new();
+        let target = roots
+            .iter()
+            .find_map(|root| descend(root, wanted, &mut path))?;
+        let id = *path.last()?;
+        let row = line(id, &target.description).0;
+        let reserve = row.len() + 1 + 2 * path.len();
+        Some(Self {
+            id,
+            path,
+            row,
+            reserve,
+        })
+    }
+}
+
+fn trace_focus_render(_branch: &'static str) {
+    #[cfg(windows)]
+    cerebellum_windows::desk_note!("uia.focus.render", "branch={_branch}");
+}
+
 /// Where rendered lines collect, held to a byte bound.
-struct Emitter {
+struct Emitter<'a> {
     text: String,
     limit: usize,
     omitted: usize,
@@ -888,9 +941,12 @@ struct Emitter {
     /// The bytes the lines leading to those take, kept free below `limit`
     /// while any of them is pending.
     content_reserve: usize,
+    focus: Option<OutlineFocus<'a>>,
+    /// An expanded focus row is charged to the hard bound, not the soft outline budget.
+    focus_bytes: usize,
 }
 
-impl Emitter {
+impl<'a> Emitter<'a> {
     fn new(limit: usize) -> Self {
         Self {
             text: String::new(),
@@ -902,7 +958,24 @@ impl Emitter {
             pages_entered: 0,
             content_pending: Vec::new(),
             content_reserve: 0,
+            focus: None,
+            focus_bytes: 0,
         }
+    }
+
+    fn reserve_focus(&mut self, roots: &'a [ObservedNode], wanted: &str) {
+        let Some(focus) = OutlineFocus::new(roots, wanted) else {
+            trace_focus_render("outside_visible_tree");
+            return;
+        };
+        // If even the header and focus row cannot both fit under the hard
+        // bound, leave the regular outline alone.
+        if self.capped || self.text.len() + focus.reserve > self.limit {
+            trace_focus_render("hard_bound_no_reserve");
+            return;
+        }
+        self.limit -= focus.reserve;
+        self.focus = Some(focus);
     }
 
     /// Add one line at `depth`; a line that does not fit is counted instead.
@@ -927,11 +1000,48 @@ impl Emitter {
                 view.node.menu_child_count
             ));
         }
-        if self.push(depth, &text) {
+        if self.push_numbered(depth, view.id, &text) {
             self.labels_truncated |= truncated;
             self.note_shown(view);
             self.content_reached(view.id);
         }
+    }
+
+    fn push_numbered(&mut self, depth: usize, id: &str, text: &str) -> bool {
+        if let Some(focus) = self.focus.as_ref().filter(|focus| focus.id == id) {
+            let cost = 2 * depth + text.len() + 1;
+            if !self.capped && self.text.len() + cost <= self.limit + focus.reserve {
+                self.limit += focus.reserve;
+                self.focus = None;
+                trace_focus_render("numbered_row");
+            }
+        }
+        self.push(depth, text)
+    }
+
+    fn expand_focus(&mut self, views: &[View<'_>], depth: usize, branch: &'static str) {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|focus| views.iter().any(|view| focus.path.contains(&view.id)))
+        {
+            self.write_reserved_focus(depth, branch);
+        }
+    }
+
+    fn write_reserved_focus(&mut self, depth: usize, branch: &'static str) {
+        let Some(focus) = self.focus.take() else {
+            return;
+        };
+        // Follow only the focused descendant through a summary. None of the
+        // sibling rows or the existing summary needs to be expanded.
+        let indent = 2 * depth.min(focus.path.len());
+        self.text.push_str(&" ".repeat(indent));
+        self.text.push_str(&focus.row);
+        self.text.push('\n');
+        self.focus_bytes = indent + focus.row.len() + 1;
+        self.limit += focus.reserve;
+        trace_focus_render(branch);
     }
 
     /// Whether `cost` more bytes still leave room below the reply's bound for
@@ -948,7 +1058,7 @@ impl Emitter {
     /// reached (a main landmark, or a page's web area when it has none; see
     /// [`content_path`]) would no longer fit after it.
     fn over_outline_budget(&self, cost: usize) -> bool {
-        self.text.len() > MAX_OUTLINE_BYTES || !self.fits_beside_content(cost)
+        self.text.len() - self.focus_bytes > MAX_OUTLINE_BYTES || !self.fits_beside_content(cost)
     }
 
     /// `id` is in the outline: when it is content the outline still had to
@@ -977,7 +1087,7 @@ enum Expand {
 
 /// Print a view and everything beneath it, summarising long runs of
 /// repeated siblings except where `expand` says.
-fn print_full(view: &View<'_>, depth: usize, expand: Expand, out: &mut Emitter) {
+fn print_full(view: &View<'_>, depth: usize, expand: Expand, out: &mut Emitter<'_>) {
     let expand = if view.node.menu_open && matches!(raw_role(view.node), "AXMenuBarItem" | "AXMenu")
     {
         Expand::Everything
@@ -997,6 +1107,7 @@ fn print_full(view: &View<'_>, depth: usize, expand: Expand, out: &mut Emitter) 
         let members = &view.children[run];
         if members.len() > REPEAT_RUN_LIMIT && expand == Expand::Nothing {
             out.push(depth + 1, &repeat_summary(members, view.id));
+            out.expand_focus(members, depth + 1, "repeated_siblings");
         } else {
             for member in members {
                 print_full(member, depth + 1, below, out);
@@ -1049,8 +1160,8 @@ fn region_summary(view: &View<'_>) -> String {
     format!("{head}{taste}, {size}")
 }
 
-fn emit_region(view: &View<'_>, depth: usize, out: &mut Emitter) {
-    if out.push(depth, &region_line(view)) {
+fn emit_region(view: &View<'_>, depth: usize, out: &mut Emitter<'_>) {
+    if out.push_numbered(depth, view.id, &region_line(view)) {
         out.labels_truncated |= view.line().1;
         out.note_shown(view);
         out.content_reached(view.id);
@@ -1083,15 +1194,17 @@ fn is_transparent(view: &View<'_>) -> bool {
 /// The outline of the top level of a window: a small element in full, a
 /// large region or named element as one line followed by the regions inside
 /// it, and a large unnamed wrapper looked through.
-fn outline(views: &[View<'_>], parent_id: &str, depth: usize, out: &mut Emitter) {
+fn outline(views: &[View<'_>], parent_id: &str, depth: usize, out: &mut Emitter<'_>) {
     for run in runs(views) {
         let members = &views[run];
         if members.len() > REPEAT_RUN_LIMIT {
             let summary = repeat_summary(members, parent_id);
             if out.fits_beside_content(2 * depth + summary.len() + 1) {
                 out.push(depth, &summary);
+                out.expand_focus(members, depth, "repeated_siblings");
             } else {
                 out.omitted += 1;
+                out.expand_focus(members, depth, "outline_budget");
             }
             continue;
         }
@@ -1113,6 +1226,7 @@ fn outline(views: &[View<'_>], parent_id: &str, depth: usize, out: &mut Emitter)
                 } else {
                     out.omitted += 1;
                 }
+                out.expand_focus(std::slice::from_ref(view), depth, "outline_budget");
             } else if is_menu_bar(view.node) {
                 out.element(depth, view);
                 for title in &view.children {
@@ -1134,6 +1248,7 @@ fn outline(views: &[View<'_>], parent_id: &str, depth: usize, out: &mut Emitter)
             } else {
                 emit_region(view, depth, out);
                 outline_regions(&view.children, view.id, depth + 1, 1, out);
+                out.expand_focus(&view.children, depth + 1, "region_summary");
             }
         }
     }
@@ -1159,7 +1274,7 @@ fn holds_web_area(view: &View<'_>) -> bool {
 /// landmark ends at its web area, summarised the same way. Whatever else
 /// the budget leaves out, a caller always sees where the content is and an
 /// id to zoom into it, never a window that looks empty.
-fn content_path(view: &View<'_>, depth: usize, out: &mut Emitter) {
+fn content_path(view: &View<'_>, depth: usize, out: &mut Emitter<'_>) {
     let main_inside = view.children.iter().any(holds_main);
     if is_main(view.node) || (raw_role(view.node) == "AXWebArea" && !main_inside) {
         emit_region(view, depth, out);
@@ -1202,7 +1317,7 @@ fn outline_regions(
     parent_id: &str,
     depth: usize,
     nesting: usize,
-    out: &mut Emitter,
+    out: &mut Emitter<'_>,
 ) {
     for run in runs(views) {
         let members = &views[run];
@@ -1211,9 +1326,13 @@ fn outline_regions(
                 let summary = repeat_summary(members, parent_id);
                 if out.fits_beside_content(2 * depth + summary.len() + 1) {
                     out.push(depth, &summary);
+                    out.expand_focus(members, depth, "repeated_siblings");
                 } else {
                     out.omitted += 1;
+                    out.expand_focus(members, depth, "outline_budget");
                 }
+            } else {
+                out.expand_focus(members, depth, "repeated_siblings_in_region");
             }
             continue;
         }
@@ -1231,16 +1350,20 @@ fn outline_regions(
                 } else {
                     out.omitted += 1;
                 }
+                out.expand_focus(std::slice::from_ref(view), depth, "outline_budget");
             } else if is_small_table(view) {
                 print_full(view, depth, Expand::Children, out);
             } else if is_region(view.node) {
                 emit_region(view, depth, out);
                 if view.bytes > INLINE_REGION_BYTES && nesting < OUTLINE_NESTING {
                     outline_regions(&view.children, view.id, depth + 1, nesting + 1, out);
-                } else if !is_main(view.node) {
-                    for child in view.children.iter().filter(|child| holds_main(child)) {
-                        content_path(child, depth + 1, out);
+                } else {
+                    if !is_main(view.node) {
+                        for child in view.children.iter().filter(|child| holds_main(child)) {
+                            content_path(child, depth + 1, out);
+                        }
                     }
+                    out.expand_focus(&view.children, depth + 1, "nested_region_summary");
                 }
             } else {
                 outline_regions(&view.children, view.id, depth, nesting, out);
@@ -1576,6 +1699,16 @@ pub fn render_state_bounded(
     request: &StateRequest<'_>,
     limit: usize,
 ) -> RenderedState {
+    render_state_with_outline_focus(head, roots, request, limit, true)
+}
+
+fn render_state_with_outline_focus(
+    head: &StateHeader<'_>,
+    roots: &[ObservedNode],
+    request: &StateRequest<'_>,
+    limit: usize,
+    preserve_focus: bool,
+) -> RenderedState {
     // Reserve the disclosure before spending the budget on content.
     let mut out = Emitter::new(limit.saturating_sub(160));
     out.push(0, &header(head, roots));
@@ -1654,6 +1787,9 @@ pub fn render_state_bounded(
             print_full(view, 0, expand, &mut out);
         }
     } else {
+        if let Some(focused) = head.focused_element_id.filter(|_| preserve_focus) {
+            out.reserve_focus(roots, focused);
+        }
         // The first window is named by the header, so its own line would say
         // nothing more; its content starts the outline. Any other window or
         // sheet is a region of its own.
@@ -1690,11 +1826,22 @@ pub fn render_state_bounded(
                     print_full(view, 0, Expand::Nothing, &mut out);
                 } else {
                     outline(&view.children, view.id, 0, &mut out);
+                    if out.focus.as_ref().is_some_and(|focus| focus.id == view.id) {
+                        out.write_reserved_focus(0, "header_window");
+                    }
                 }
             } else {
                 outline(std::slice::from_ref(view), view.id, 0, &mut out);
             }
         }
+        // A collapsed view can skip the focused node itself. The row still
+        // has its reserved space, even if a different branch hit the cap.
+        let branch = if out.capped {
+            "hard_bound"
+        } else {
+            "collapsed_view"
+        };
+        out.write_reserved_focus(0, branch);
         if out.omitted > 0 {
             out.text.push_str(&format!(
                 "… {} outline elements cut (menus and sidebars after main content); zoom or filter to see the rest\n",
@@ -1805,7 +1952,7 @@ pub fn render_change_report(
     };
     if observed.replacement || request.narrows() || request.zoom.is_some() || opened_menu.is_some()
     {
-        let state = render_state_bounded(
+        let state = render_state_with_outline_focus(
             head,
             &observed.roots,
             if opened_menu.is_some() && !observed.replacement {
@@ -1814,6 +1961,7 @@ pub fn render_change_report(
                 request
             },
             MAX_DIFF_BYTES - 32,
+            false,
         );
         RenderedChangeReport {
             text: format!(

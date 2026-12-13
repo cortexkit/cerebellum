@@ -5,9 +5,9 @@ use super::image::{
     ImageUnavailable, RetainFailure, WindowImageCapture,
 };
 use super::render::{
-    is_session_ending_title, one_line, render_state, single_filter_match, ObservedNode,
-    StateHeader, StateRequest, TruncationReason, Zoom, MAX_LABEL_CHARS, MAX_OUTLINE_BYTES,
-    MAX_STATE_TEXT_BYTES,
+    is_session_ending_title, one_line, render_state, render_state_bounded, single_filter_match,
+    ObservedNode, StateHeader, StateRequest, TruncationReason, Zoom, MAX_LABEL_CHARS,
+    MAX_OUTLINE_BYTES, MAX_STATE_TEXT_BYTES,
 };
 use super::session::{AppStateSessions, ElementResolution, StateDiff, MAX_SESSION_ELEMENTS};
 use super::source::{ElementValue, FixtureElementToken, RawAppState, RawElement};
@@ -93,6 +93,102 @@ fn tree_of(read: &super::session::SessionRead) -> String {
 /// The body of a read under a request.
 fn rendered(read: &super::session::SessionRead, request: &StateRequest<'_>) -> String {
     body(&render_state(&HEADER, &read.roots, request).text)
+}
+
+#[test]
+fn a_full_outline_keeps_the_numbered_focus_inside_a_summarized_region() {
+    let mut edit = RawElement::fixture(3, "AXTextArea").titled("CK DESK EDGE VIRTUAL");
+    edit.focused = true;
+    let focus = edit.handle.clone();
+    let mut children = vec![edit];
+    for (token, label) in [(4, "First"), (5, "Second"), (6, "Third")] {
+        children
+            .push(RawElement::fixture(token, "AXButton").titled(&label.repeat(200 / label.len())));
+    }
+    let window = RawElement::fixture(1, "AXWindow")
+        .titled("Edge fixture")
+        .with_children(vec![RawElement::fixture(2, "AXGroup")
+            .titled("Document controls")
+            .with_children(children)]);
+    let mut raw = state(vec![window]);
+    raw.focused = Some(focus);
+    let observed = read(&AppStateSessions::with_run_tag("rv"), &raw);
+    let focused = observed.focused_element_id.as_deref().unwrap();
+    let head = StateHeader {
+        focused_element_id: Some(focused),
+        ..HEADER
+    };
+    let request = StateRequest::default();
+    let old_body = rendered(&observed, &request);
+    assert!(old_body.contains("Document controls  ["), "{old_body}");
+    let with_focus = body(&render_state(&head, &observed.roots, &request).text);
+    let is_focus_row = |line: &&str| line.trim_start().starts_with(&format!("{focused} "));
+    let rows: Vec<_> = with_focus.lines().filter(is_focus_row).collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "focus must have one numbered row:\n{with_focus}"
+    );
+    assert!(rows[0].contains("CK DESK EDGE VIRTUAL"), "{with_focus}");
+    let other_rows: Vec<_> = with_focus
+        .lines()
+        .filter(|line| !is_focus_row(line))
+        .collect();
+    assert_eq!(other_rows, old_body.lines().collect::<Vec<_>>());
+
+    for request in [
+        StateRequest {
+            text: Some("First"),
+            ..Default::default()
+        },
+        StateRequest {
+            zoom: Some(Zoom::Element("rv4")),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            body(&render_state(&head, &observed.roots, &request).text),
+            rendered(&observed, &request),
+            "an explicit filter or zoom still controls which rows are returned"
+        );
+    }
+}
+
+#[test]
+fn a_full_outline_keeps_one_focused_row_beside_repeated_siblings() {
+    let edits: Vec<_> = (2..=6)
+        .map(|token| RawElement::fixture(token, "AXTextArea").titled("Same editor"))
+        .collect();
+    let focus = edits[2].handle.clone();
+    let mut raw = state(vec![RawElement::fixture(1, "AXWindow")
+        .titled("Edge fixture")
+        .with_children(edits)]);
+    raw.focused = Some(focus);
+    let observed = read(&AppStateSessions::with_run_tag("rv"), &raw);
+    let head = StateHeader {
+        focused_element_id: observed.focused_element_id.as_deref(),
+        ..HEADER
+    };
+    let request = StateRequest::default();
+    let text = render_state(&head, &observed.roots, &request).text;
+    assert!(text.contains("5 text areas"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.trim_start().starts_with("rv4 text area "))
+            .count(),
+        1,
+        "{text}"
+    );
+
+    // The limit is smaller than the header and focus row together after
+    // the renderer reserves its existing truncation disclosure.
+    let too_small = render_state_bounded(&head, &observed.roots, &request, 220);
+    assert!(
+        !too_small.text.contains("rv4 text area"),
+        "{}",
+        too_small.text
+    );
+    assert!(too_small.truncation.is_some());
 }
 
 /// A window's own controls have no title or description, so the subrole is
