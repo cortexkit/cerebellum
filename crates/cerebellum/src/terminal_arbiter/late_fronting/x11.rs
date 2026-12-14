@@ -15,6 +15,7 @@ pub(super) fn stop_matching(namespace: usize, matches: impl Fn(crate::egress::Re
 pub(super) fn stop_for_app(
     domain: usize,
     pid: u32,
+    cutoff: WatchGeneration,
     stopped: &mut Vec<WatchDone>,
     expired: &dyn Fn() -> bool,
 ) {
@@ -27,7 +28,7 @@ pub(super) fn stop_for_app(
         if space != domain {
             break;
         }
-        if target == pid || watch.previous == pid {
+        if watch.generation <= cutoff && (target == pid || watch.previous == pid) {
             request_stop(&watch.stop, 1);
             stopped.push(Arc::clone(&watch.done));
         }
@@ -56,8 +57,9 @@ impl RegisteredWatch {
         previous: u32,
         namespace: usize,
         request: crate::egress::RequestId,
-        stop: &Arc<AtomicU8>,
+        pending: &PendingRegistration,
     ) -> Self {
+        let stop = &pending.stop;
         // The registry holds an Arc until removal, so another live watch
         // cannot reuse the address even when it reuses the request key.
         let key = (target, namespace, request, Arc::as_ptr(stop) as usize);
@@ -65,6 +67,7 @@ impl RegisteredWatch {
         WATCHES.lock().unwrap().insert(
             key,
             Watch {
+                generation: pending.generation,
                 previous,
                 request,
                 route_namespace: namespace,
@@ -90,9 +93,10 @@ pub(super) fn prepare(
     previous: u32,
     request: crate::egress::RequestId,
     namespace: usize,
-    stop: Arc<AtomicU8>,
+    pending: &PendingRegistration,
 ) -> impl FnOnce() -> Option<Value> + Send + 'static {
-    let registered = RegisteredWatch::new(target, previous, namespace, request, &stop);
+    let registered = RegisteredWatch::new(target, previous, namespace, request, pending);
+    let stop = Arc::clone(&pending.stop);
     // New requests may supersede this watch while it waits. The X11 host
     // orders its final checks with the restore write at the X server.
     drop(lock);
@@ -127,12 +131,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_x11_bind_stops_only_older_watches() {
+        assert_delayed_bind_stops_only_older_watches(
+            usize::MAX - 22,
+            |pending, pid| {
+                RegisteredWatch::new(pending.key, pid, pending.key.0, (0, 0, 1), pending)
+            },
+            stop_for_app,
+        );
+    }
+
+    #[test]
     fn stopping_a_reused_request_stops_both_live_x11_watches() {
         let key = (usize::MAX, (1, 2, 3));
-        let old_stop = Arc::new(AtomicU8::new(0));
-        let new_stop = Arc::new(AtomicU8::new(0));
-        let old = RegisteredWatch::new((0, 1), 2, key.0, key.1, &old_stop);
-        let _new = RegisteredWatch::new((0, 1), 2, key.0, key.1, &new_stop);
+        let target = (usize::MAX - 23, 1);
+        let old_pending = register_pending(target.0, target.1, 2, key.0, key.1);
+        let new_pending = register_pending(target.0, target.1, 2, key.0, key.1);
+        let old = RegisteredWatch::new(target, 2, key.0, key.1, &old_pending);
+        let _new = RegisteredWatch::new(target, 2, key.0, key.1, &new_pending);
+        let old_stop = Arc::clone(&old_pending.stop);
+        let new_stop = Arc::clone(&new_pending.stop);
+        drop((old_pending, new_pending));
 
         stop_matching(key.0, |request| request == key.1);
         assert_eq!(new_stop.load(Ordering::Acquire), 1);
@@ -152,16 +171,17 @@ mod tests {
         for pid in [11, 12] {
             let pending = register_pending(domain, 11, 12, 0, (1, 2, 3));
             let stop = Arc::clone(&pending.stop);
-            let watch = RegisteredWatch::new((domain, 11), 12, 0, (1, 2, 3), &stop);
+            let watch = RegisteredWatch::new((domain, 11), 12, 0, (1, 2, 3), &pending);
             drop(pending);
 
             let mut matching = Vec::new();
-            stop_for_app(domain + 1, pid, &mut matching, &|| false);
-            stop_for_app(domain, 13, &mut matching, &|| false);
+            let cutoff = capture_watch_generation();
+            stop_for_app(domain + 1, pid, cutoff, &mut matching, &|| false);
+            stop_for_app(domain, 13, cutoff, &mut matching, &|| false);
             assert!(matching.is_empty());
             assert_eq!(stop.load(Ordering::Acquire), 0);
 
-            stop_for_app(domain, pid, &mut matching, &|| false);
+            stop_for_app(domain, pid, cutoff, &mut matching, &|| false);
             assert_eq!(stop.load(Ordering::Acquire), 1);
             assert_eq!(matching.len(), 1);
             assert!(!*matching[0].0.lock().unwrap());

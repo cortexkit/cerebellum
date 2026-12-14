@@ -1415,10 +1415,13 @@ pub(crate) use consent_execution_tests::approved_app_cards;
 pub(crate) use late_fronting::take_landings;
 pub(crate) use late_fronting::{
     cancel_late_fronting_all, cancel_late_fronting_request, cancel_late_fronting_route,
-    late_fronting_journal_failures, note_late_fronting_journal_failure, stop_late_fronting_target,
+    capture_watch_generation, late_fronting_journal_failures, note_late_fronting_journal_failure,
+    stop_late_fronting_target, WatchGeneration,
 };
 #[cfg(test)]
-pub(crate) use late_fronting::{cancel_late_fronting_target, hold_watch_for_test};
+pub(crate) use late_fronting::{
+    cancel_late_fronting_target, hold_pending_watch_for_test, hold_watch_for_test,
+};
 type LateFrontingRecorder = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// One decision shared by the route task and its workers. A worker retains this
