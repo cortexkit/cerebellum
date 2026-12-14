@@ -709,6 +709,50 @@ fn press_and_cancel_reach_the_same_audited_semantic_platform_path() {
 }
 
 #[test]
+fn a_stop_while_the_semantic_intent_is_committing_prevents_the_post() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct StopAfterAdmission(AtomicBool);
+    impl cerebellum_computer::dispatch::MutationGate for StopAfterAdmission {
+        fn begin_mutation(&self) -> bool {
+            // The admission won, then the call stopped before the journal
+            // returned the commitment to the dispatcher.
+            self.0.store(true, Ordering::Release);
+            true
+        }
+
+        fn stopped(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    let shared = Arc::new(Mutex::new(audit()));
+    let mut audit = cerebellum_computer::audit::AuditToken::new(
+        shared.clone(),
+        Arc::new(StopAfterAdmission(AtomicBool::new(false))),
+    );
+    let mut dispatcher = Dispatcher::new(
+        RecordingDriver::default(),
+        &cerebellum_computer::platform::process_event::never_cancelled,
+    );
+    let request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap());
+    assert_eq!(
+        dispatcher
+            .dispatch(&mut audit, audit_identity(), request)
+            .unwrap_err(),
+        DispatchError::DispatchStopped
+    );
+    assert_eq!(dispatcher.driver().semantic_calls, 0);
+    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
+        &shared.lock().unwrap().journal().export_bytes(),
+    )
+    .unwrap();
+    assert_eq!(entry["phase"], json!("finalized"));
+    assert_eq!(
+        decode_embedded_json(&entry["completed_result"])["outcome"],
+        json!("no_action")
+    );
+}
+
+#[test]
 fn semantic_delivery_cannot_report_a_non_semantic_rung() {
     let mut request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap());
     request.identity = None;

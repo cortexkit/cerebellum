@@ -1126,6 +1126,19 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                     .as_deref_mut()
                     .ok_or(DispatchError::AuditUnavailable)?;
                 Self::commit_audit_intent(audit, state, &intent)?;
+                // Audit contention or persistence can outlast the gate check
+                // that admitted the intent, before any platform work ran.
+                if (self.cancelled)() || audit.mutation_stopped() {
+                    let refusal = DispatchError::DispatchStopped;
+                    self.finalize_audit_outcome(
+                        audit,
+                        state,
+                        &ActuationOutcome::NoAction {
+                            refusal: refusal.clone(),
+                        },
+                    )?;
+                    return Err(refusal);
+                }
 
                 match self.driver.dispatch_semantic(semantic.clone()) {
                     Ok(result) => {

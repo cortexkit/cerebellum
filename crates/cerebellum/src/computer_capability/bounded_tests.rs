@@ -647,6 +647,135 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
     assert_eq!(binding.await.unwrap(), None);
 }
 
+#[tokio::test]
+async fn late_fronting_bind_uses_the_call_work_deadline() {
+    assert_late_fronting_bind_deadline(Duration::from_millis(100), None).await;
+}
+
+#[tokio::test]
+async fn late_fronting_bind_uses_the_earlier_route_envelope() {
+    assert_late_fronting_bind_deadline(
+        Duration::from_secs(30),
+        Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+    )
+    .await;
+}
+
+async fn assert_late_fronting_bind_deadline(
+    work_budget: Duration,
+    envelope: Option<tokio::time::Instant>,
+) {
+    let registry = Arc::new(ExecutionQuarantine::default());
+    let call = terminal();
+    let domain = Arc::as_ptr(&registry) as usize;
+    call.fronting_domain.store(domain, Ordering::Release);
+    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
+    let binding = async {
+        let work = CallWork::new(Some(call.clone()), work_budget, Some(lease), None);
+        let target = grant(42, EDITOR);
+        tokio::time::timeout(Duration::from_secs(2), work.bind(&registry, &target)).await
+    };
+    let result = match envelope {
+        Some(end) => crate::call_context::CALL_DEADLINE.scope(end, binding).await,
+        None => binding.await,
+    };
+    assert!(watch.stopped(), "bind did not reach the live watch");
+    drop(watch);
+    assert_eq!(
+        result.expect("bind waited past its call budget"),
+        Some(quarantine::stopped_before_dispatch_reply())
+    );
+    assert!(call.gate.stopped());
+}
+
+#[test]
+fn late_fronting_bind_after_the_terminal_leaves_a_younger_watch_alone() {
+    use std::{future::Future, task::Poll};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (entered, blocker_entered) = std::sync::mpsc::channel();
+    let blocker = runtime.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        blocked
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+    });
+    blocker_entered
+        .recv_timeout(crate::test_support::HANG_GUARD)
+        .unwrap();
+    let registry = Arc::new(ExecutionQuarantine::default());
+    let call = terminal();
+    let domain = Arc::as_ptr(&registry) as usize;
+    call.fronting_domain.store(domain, Ordering::Release);
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
+    let work = CallWork::new(
+        Some(call.clone()),
+        Duration::from_secs(30),
+        Some(lease),
+        None,
+    );
+    runtime.block_on(async {
+        let target = grant(42, EDITOR);
+        let binding = work.bind(&registry, &target);
+        tokio::pin!(binding);
+        // One poll queues the bind behind the only blocking worker.
+        std::future::poll_fn(|cx| {
+            assert!(binding.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        call.stop(TerminalCause::Cancelled);
+        let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), binding).await;
+        assert!(!watch.stopped(), "an answered bind stopped a younger watch");
+        assert_eq!(
+            result.unwrap(),
+            Some(quarantine::stopped_before_dispatch_reply())
+        );
+    });
+}
+
+#[tokio::test]
+async fn late_fronting_bind_stops_waiting_on_call_cancel() {
+    let registry = Arc::new(ExecutionQuarantine::default());
+    let call = terminal();
+    let domain = Arc::as_ptr(&registry) as usize;
+    call.fronting_domain.store(domain, Ordering::Release);
+    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
+    let cancel = crate::CancelHandle::pending();
+    let work = CallWork::new(
+        Some(call.clone()),
+        Duration::from_secs(30),
+        Some(lease),
+        None,
+    )
+    .with_cancel(cancel.clone());
+    let binding_registry = Arc::clone(&registry);
+    let binding =
+        tokio::spawn(async move { work.bind(&binding_registry, &grant(42, EDITOR)).await });
+    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    while !watch.stopped() && std::time::Instant::now() < end {
+        tokio::task::yield_now().await;
+    }
+    assert!(watch.stopped(), "bind did not reach the live watch");
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), binding).await;
+    drop(watch);
+    assert_eq!(
+        result.unwrap().unwrap(),
+        Some(quarantine::stopped_before_dispatch_reply())
+    );
+    assert!(call.answered_by_cancel());
+}
+
 /// An application whose field never shows the typed text and whose every
 /// read is slow, standing in for a backgrounded Electron app after a long
 /// `type`: what a worker finds once its call has already been answered.

@@ -630,7 +630,7 @@ where
                 .iter()
                 .map(|_| {
                     let mut journal = ElementJournal::new(
-                        AuditToken::new(audit.clone(), gate.clone()),
+                        audit_thread::token(audit.clone(), gate.clone(), work.dispatch_deadline()),
                         identity.clone(),
                         capability,
                         &grant,

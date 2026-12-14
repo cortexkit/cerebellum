@@ -196,6 +196,8 @@ This includes an agent's own shell commands, which run as you. On Windows and Li
 
 After an unknown result, the agent is told to read the screen again before it retries.
 
+**Late focus restoration on Linux (X11):** A new call on either app can stop and wait for an earlier focus-restoration watch. A successful wait means the watch won't send any more requests. It doesn't mean the window manager has acted on a request already sent: X11's `SendEvent` acknowledgment comes from the X server, not the window manager.
+
 ## Settings
 
 You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.

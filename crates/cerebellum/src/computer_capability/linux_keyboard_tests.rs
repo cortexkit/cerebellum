@@ -910,8 +910,10 @@ async fn native_x11_sent_return_with_a_dead_confirmation_wire_names_both_windows
     rig.background_focus(KeyboardFocus::Entry).await;
     let (_, seat) = rig.live_seat().await;
     let peer = rig.listener.reopen_proven().unwrap();
+    let desk = rig.desk.clone();
     restore_fixture::at(&seat, Checkpoint::ReturnRequested, move |wire| {
         cerebellum_linux::x11::fixture::keyboard::disconnect_observer(wire, &peer);
+        desk.replace_target_at_same_xid(b"Replacement window");
     });
 
     let reply = rig.type_text("a").await;
