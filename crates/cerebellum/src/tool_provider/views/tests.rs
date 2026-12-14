@@ -1,5 +1,7 @@
 use super::*;
 
+mod draft7;
+
 // `views.rs` imports the type only where it serves a stored definition; the
 // tests also build one when they regenerate a new pin's check document.
 use cortexkit_role_tool_provider::views::ViewTool;

@@ -1,0 +1,8 @@
+<ToolHeader icon="window"
+  title={input.action == "read_state" ? "Read app" : input.action == "press_element" || input.action == "press_point" ? "Press" : input.action == "write_text" || input.action == "type" ? "Type" : input.action == "keys" ? "Press keys" : input.action == "takeover_move" ? "Move pointer" : input.action == "takeover_drag" ? "Drag" : input.action == "takeover_scroll" ? "Scroll" : input.action == "wait" ? "Wait" : input.action == "list_apps" ? "List apps" : input.action == "open_app" ? "Open app" : Replace(input.action ?? "Computer use", "_", " ")}
+  subtitle={Lower(input.target ?? input.app ?? "") == "com.apple.finder" ? "Finder" : input.target ?? input.app ?? ""}
+  failed={(view.completion.outcome ?? view.record.outcome) == "error"}>
+<Slot width="short" needs={view.record}>
+{(view.completion.outcome ?? view.record.outcome) == "held" ? <Badge text="Asked you" tone="neutral" /> : (view.completion.outcome ?? view.record.outcome) == "error" ? <Badge text="Refused" tone="danger" /> : (view.completion.outcome ?? view.record.outcome) == "partial" ? <Badge text={(view.completion.outcome == null ? view.record.reason : view.completion.reason) == "outcome_unknown" ? "Unknown" : "Partial"} tone="warning" /> : (view.completion.outcome ?? view.record.outcome) == "success" ? <Badge text="Done" tone="neutral" /> : null}
+</Slot>
+</ToolHeader>
