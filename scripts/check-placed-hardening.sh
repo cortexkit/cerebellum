@@ -106,6 +106,22 @@ for arch in $archs; do
     problems=$((problems + 1))
   elif ! keys="$(printf '%s' "$entitlements" | python3 -c '
 import plistlib, sys
+
+# Python considers True, 1 and 1.0 equal. Plists give them distinct types,
+# and that distinction must survive comparison inside arrays and dictionaries.
+def same_plist_value(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, dict):
+        return actual.keys() == expected.keys() and all(
+            same_plist_value(actual[key], expected[key]) for key in actual
+        )
+    if isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            same_plist_value(a, e) for a, e in zip(actual, expected)
+        )
+    return actual == expected
+
 data = sys.stdin.buffer.read()
 entitlements = plistlib.loads(data) if data.strip() else {}
 if not isinstance(entitlements, dict):
@@ -115,7 +131,7 @@ if sys.argv[1]:
     with open(sys.argv[1], "rb") as reviewed:
         expected = plistlib.load(reviewed)
 print(", ".join(sorted(entitlements)) or "no entitlements")
-if entitlements != expected:
+if not same_plist_value(entitlements, expected):
     sys.exit(1)
 ' "$expected_entitlements" 2>&1)"; then
     if [ -n "$expected_entitlements" ]; then

@@ -76,6 +76,21 @@ EOF
 
 # The PIM helper's entitlements plist, and the same set plus one more key.
 PIM_ENTITLEMENTS="$SCRIPT_DIR/../crates/cerebellum-ability-pim/entitlements.plist"
+# Keep the genuine signed PIM entitlements and change only a value type in
+# the expected plist, so codesign cannot normalize the mismatched number.
+for numeric_type in integer real; do
+  python3 - "$PIM_ENTITLEMENTS" "$TMP_DIR/pim-$numeric_type.plist" "$numeric_type" <<'PY'
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as src:
+    entitlements = plistlib.load(src)
+entitlements["com.apple.security.personal-information.calendars"] = (
+    1 if sys.argv[3] == "integer" else 1.0
+)
+with open(sys.argv[2], "wb") as dst:
+    plistlib.dump(entitlements, dst)
+PY
+done
 cat > "$TMP_DIR/pim-plus-library-validation.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,6 +124,11 @@ expect "a hardened binary carrying another entitlement fails, named" 1 \
   "carries com.apple.security.cs.disable-library-validation" "$CHECK" "$TMP_DIR/no-library-validation"
 expect "the PIM helper's reviewed entitlements pass when named exactly" 0 \
   "hardened: $TMP_DIR/pim" "$CHECK" --entitlements "$PIM_ENTITLEMENTS" "$TMP_DIR/pim"
+for numeric_type in integer real; do
+  expect "a plist $numeric_type cannot stand in for the reviewed Boolean" 1 \
+    "expected exactly the entitlements in" \
+    "$CHECK" --entitlements "$TMP_DIR/pim-$numeric_type.plist" "$TMP_DIR/pim"
+done
 expect "the PIM helper's entitlements fail where none are expected" 1 \
   "carries com.apple.security.personal-information" "$CHECK" "$TMP_DIR/pim"
 expect "an entitlement beyond the reviewed set fails, named" 1 \

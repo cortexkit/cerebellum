@@ -3,12 +3,14 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
-cd "$scratch"
+mkdir "$scratch/repo"
+cd "$scratch/repo"
 # The build script's reviewed paths include .github/workflows/release.yml;
 # Cargo reruns a build script on every build while a watched path is missing.
 cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
@@ -148,22 +150,58 @@ mkdir -p "$(dirname "$script_config")"
 printf '[build]\n' > "$script_config"
 git add "$script_config"
 git commit -qm 'Add config for release script refusal'
-mkdir cargo-stub
-cat > cargo-stub/cargo <<'EOF'
+mkdir "$scratch/cargo-stub" "$scratch/cargo-home" "$scratch/home"
+cat > "$scratch/cargo-stub/cargo" <<'EOF'
 #!/bin/sh
 echo 'cargo must not run before the release config refusal' >&2
 exit 99
 EOF
-chmod +x cargo-stub/cargo
+chmod +x "$scratch/cargo-stub/cargo"
 release_preflight() {
-  PATH="$PWD/cargo-stub:$PATH" HOME="$PWD/home" CARGO_HOME="$PWD/cargo-home" \
-    bash scripts/release-build.sh --preflight
+  PATH="$scratch/cargo-stub:$PATH" HOME="$scratch/home" CARGO_HOME="$scratch/cargo-home" \
+    RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER='' \
+    "$@" bash scripts/release-build.sh --preflight
 }
 expect_refused 'release-build.sh with crate Cargo config' \
-  'release builds refuse repository Cargo config:' release_preflight
+  "release builds refuse repository Cargo config: ./$script_config" release_preflight env
 git rm -q "$script_config"
 git commit -qm 'Remove release script config fixture'
-rm -rf cargo-stub
+
+mkdir .CARGO
+printf '[build]\n' > .CARGO/CONFIG.TOML
+expect_refused 'release-build.sh with case-variant Cargo config' \
+  "$refusal" release_preflight env
+rm -r .CARGO
+
+printf '[build]\n' > "$scratch/cargo-home/config.toml"
+expect_refused 'release-build.sh with CARGO_HOME config' \
+  'cargo-home/config.toml' release_preflight env
+rm "$scratch/cargo-home/config.toml"
+
+mkdir "$scratch/home/.cargo" "$scratch/.cargo"
+printf '[build]\n' > "$scratch/home/.cargo/config"
+expect_refused 'release-build.sh with default Cargo home config' \
+  'home/.cargo/config' release_preflight env -u CARGO_HOME
+rm "$scratch/home/.cargo/config"
+printf '[build]\n' > "$scratch/.cargo/config.toml"
+expect_refused 'release-build.sh with ancestor Cargo config' \
+  "$scratch/.cargo/config.toml" release_preflight env
+rm "$scratch/.cargo/config.toml"
+
+for wrapper in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+  expect_refused "release-build.sh with $wrapper" \
+    "release builds refuse compiler wrapper $wrapper." release_preflight env "$wrapper=not-a-release-compiler"
+done
+
+release_config_arg() {
+  PATH="$scratch/cargo-stub:$PATH" HOME="$scratch/home" CARGO_HOME="$scratch/cargo-home" \
+    RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER='' \
+    bash scripts/release-build.sh --preflight "$@"
+}
+expect_refused 'release-build.sh with --config value' \
+  'release builds accept no --config arguments' release_config_arg --config 'build.rustflags=[]'
+expect_refused 'release-build.sh with --config=value' \
+  'release builds accept no --config arguments' release_config_arg '--config=build.rustflags=[]'
 
 effective_desk_probe() {
   CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda

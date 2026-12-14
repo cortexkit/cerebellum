@@ -19,7 +19,7 @@
 # that announced it is one nobody can rebuild from.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd -P "$(dirname "$0")/.."
 
 # ---------------------------------------------------------------------------
 # Minted attestations
@@ -400,6 +400,9 @@ fi
 # added later.
 for arg in "$@"; do
   case "$arg" in
+    --config | --config=*)
+      echo 'error: release builds accept no --config arguments.' >&2
+      exit 1 ;;
     --*features* | -F | -F*)
       echo "error: release builds accept no feature arguments (got: $arg)." >&2
       exit 1 ;;
@@ -414,17 +417,29 @@ if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-
   exit 1
 fi
 
+# A compiler wrapper can change the rustc invocation after Cargo has checked
+# it, so do not let the release inherit one from the caller's environment.
+for name in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+  if [[ -n ${!name:-} ]]; then
+    printf 'error: release builds refuse compiler wrapper %s.\n' "$name" >&2
+    exit 1
+  fi
+done
+
 # Cargo reads .cargo/config and .cargo/config.toml from the directory it runs
 # in and every parent, plus config and config.toml in Cargo home. Such a file
 # can add rustflags (a feature cfg included), [env] values or a linker that
 # none of the checks above see. The repository needs no Cargo configuration,
 # so a release refuses any, tracked or ignored. Probe the literal paths through
 # the filesystem as Cargo does; on APFS this catches case variants too.
-cargo_configs=()
+refuse_cargo_config() {
+  printf 'error: release builds refuse repository Cargo config: %s\n' "$1" >&2
+  exit 1
+}
 directory=$PWD
 while :; do
   for config in "$directory/.cargo/config" "$directory/.cargo/config.toml"; do
-    [[ ! -e $config && ! -L $config ]] || cargo_configs+=("$config")
+    [[ ! -e $config && ! -L $config ]] || refuse_cargo_config "$config"
   done
   [[ $directory != / ]] || break
   directory=$(dirname "$directory")
@@ -435,21 +450,14 @@ if [[ -z $cargo_home && -n ${HOME:-} ]]; then
 fi
 if [[ -n $cargo_home ]]; then
   for config in "$cargo_home/config" "$cargo_home/config.toml"; do
-    [[ ! -e $config && ! -L $config ]] || cargo_configs+=("$config")
+    [[ ! -e $config && ! -L $config ]] || refuse_cargo_config "$config"
   done
 fi
 # Also refuse committed case variants on case-sensitive filesystems, where
 # Cargo would read the same file after checkout onto case-insensitive APFS.
-while IFS= read -r config; do
-  cargo_configs+=("$config")
-done < <(find . \( -name .git -o -name target \) -prune -o \
-  \( -ipath '*/.cargo/config' -o -ipath '*/.cargo/config.toml' \) -print)
-if (( ${#cargo_configs[@]} )); then
-  for config in "${cargo_configs[@]}"; do
-    printf 'error: release builds refuse repository Cargo config: %s\n' "$config" >&2
-  done
-  exit 1
-fi
+config=$(find . \( -name .git -o -name target \) -prune -o \
+  \( -ipath '*/.cargo/config' -o -ipath '*/.cargo/config.toml' \) -print -quit)
+[[ -z $config ]] || refuse_cargo_config "$config"
 
 worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then

@@ -63,6 +63,11 @@ screen text.
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
 
+In builds that enable the macOS Mail and Messages readers, those readers
+require system SQLite 3.37 or newer. Older versions do not provide the table
+information needed to verify the stores' schema, so the readers report the
+stores as unsupported rather than reading them.
+
 On Linux, an agent can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, and wait for a change. On X11 it
 can also take pictures of an app's windows, type and send keys, and, with your
