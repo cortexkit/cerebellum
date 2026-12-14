@@ -59,6 +59,9 @@ pub mod browser_launch_service;
 #[path = "browser_launch_service/shared.rs"]
 mod browser_launch_shared;
 #[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
+#[path = "windows_launch/image_attestation.rs"]
+mod windows_image_attestation;
+#[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
 #[path = "windows_launch/session_preflight.rs"]
 mod windows_session_preflight;
 #[cfg(windows)]

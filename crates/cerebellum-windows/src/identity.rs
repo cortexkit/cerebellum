@@ -1,5 +1,6 @@
 //! Retain the executable and its ancestors across verification and process creation.
 
+use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -13,7 +14,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
     Storage::FileSystem::{
-        NtCreateFile, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        FileCaseSensitiveInformation, NtCreateFile, NtQueryInformationFile,
+        FILE_CASE_SENSITIVE_INFORMATION, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT,
     },
 };
 use windows_sys::Win32::{
@@ -144,9 +147,50 @@ impl HeldExecutable {
 
     /// Read the NT device path (`\Device\HarddiskVolumeN\...`) of the name
     /// this handle was opened through, in the same form that
-    /// [`read_process_image`] reports for a created process.
+    /// [`Self::read_spawned_image`] reports for a created process.
     pub fn read_native_image_path(&self) -> io::Result<String> {
         final_path(&self.image, VOLUME_NAME_NT)
+    }
+
+    pub fn read_parent_identity(&self) -> io::Result<crate::FileIdentity> {
+        crate::file_identity(self.install_directory())
+    }
+
+    /// Read the name and file ID reported for the process, using the retained
+    /// volume root so a drive remapping or reparse point cannot redirect the read.
+    pub fn read_spawned_image(
+        &self,
+        process: BorrowedHandle<'_>,
+    ) -> io::Result<SpawnedImageReading> {
+        self.read_image_on_held_volume(&process_native_path(process)?)
+    }
+
+    fn read_image_on_held_volume(&self, native: &str) -> io::Result<SpawnedImageReading> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        for directory in &self.ancestors {
+            check_case_insensitive_directory(directory).map_err(|_| invalid())?;
+        }
+        let root = self.ancestors.first().expect("the drive root is retained");
+        let root_path = final_path(root, VOLUME_NAME_NT)?;
+        let root_path = root_path.trim_end_matches('\\');
+        let (prefix, rest) = native
+            .split_at_checked(root_path.len())
+            .ok_or_else(invalid)?;
+        let rest = rest.strip_prefix('\\').ok_or_else(invalid)?;
+        if !ordinal_eq_ignore_case(prefix.as_ref(), root_path.as_ref())
+            || rest
+                .split('\\')
+                .any(|name| ambiguous_component(name) || name.encode_utf16().count() > 255)
+        {
+            return Err(invalid());
+        }
+        let (image, ancestors) = open_below(root, rest, FILE_READ_ATTRIBUTES | SYNCHRONIZE, |_| {})
+            .map_err(|_| invalid())?;
+        Ok(SpawnedImageReading {
+            native_path: final_path(&image, VOLUME_NAME_NT)?,
+            identity: crate::file_identity(&image)?,
+            parent_identity: crate::file_identity(ancestors.last().unwrap_or(root))?,
+        })
     }
 
     pub(crate) fn install_directory(&self) -> &File {
@@ -187,42 +231,102 @@ impl HeldExecutable {
         let root = unsafe { File::from_raw_handle(root) };
         check_attributes(&root, true)?;
         check_volume(&root)?;
-        let mut ancestors = vec![root];
+        check_case_insensitive_directory(&root)?;
         after_open_directory(drive);
-        let mut names = rest.split('\\').peekable();
-        while let Some(name) = names.next() {
-            let is_dir = names.peek().is_some();
-            let parent = ancestors.last().expect("drive root is retained");
-            let file =
-                open_component(parent, name, is_dir).map_err(OpenExecutableError::from_open)?;
-            check_attributes(&file, is_dir)?;
-            if is_dir {
-                ancestors.push(file);
-                after_open_directory(name);
-                continue;
+        let (image, directories) = open_below(&root, rest, IMAGE_ACCESS, after_open_directory)?;
+        let actual = final_path(&image, VOLUME_NAME_DOS).map_err(|_| refuse)?;
+        let paths = checked_path_forms(OsStr::new(&actual))?;
+        let read_requested = || {
+            if ordinal_eq_ignore_case(requested.stored.as_ref(), actual.as_ref()) {
+                // The original walk already proved the requested spelling is long.
+                return Ok(requested.stored.clone());
             }
-            let actual = final_path(&file, VOLUME_NAME_DOS).map_err(|_| refuse)?;
-            if !ordinal_eq_ignore_case(requested.stored.as_ref(), actual.as_ref()) {
-                return Err(refuse);
+            let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+            // Only admit aliases under the same DOS drive root, not names through a substituted drive.
+            let actual_root = final_path(&root, VOLUME_NAME_DOS)?;
+            if !ordinal_eq_ignore_case(requested.stored[..7].as_ref(), actual_root.as_ref())
+                || paths.spawn[3..].split('\\').count() != rest.split('\\').count()
+            {
+                return Err(invalid());
             }
-            let paths = checked_path_forms(OsStr::new(&actual))?;
-            return Ok(Self {
-                image: file,
-                paths,
-                ancestors,
-            });
+            // Re-read the requested spelling from the retained root, with the
+            // same no-follow checks. A renamed or replaced ancestor must not
+            // turn a different pathname into an alias of the held image.
+            let (named, named_directories) =
+                open_below(&root, rest, FILE_READ_ATTRIBUTES | SYNCHRONIZE, |_| {})
+                    .map_err(|_| invalid())?;
+            if crate::file_identity(&named)? != crate::file_identity(&image)?
+                || crate::file_identity(named_directories.last().unwrap_or(&root))?
+                    != crate::file_identity(directories.last().unwrap_or(&root))?
+            {
+                return Err(invalid());
+            }
+            final_path(&named, VOLUME_NAME_DOS)
+        };
+        if !matches!(
+            crate::read_normalized_path_order(read_requested, || Ok(paths.stored.clone())),
+            Ok(Ordering::Equal)
+        ) {
+            return Err(refuse);
         }
-        Err(refuse)
+        let mut ancestors = vec![root];
+        ancestors.extend(directories);
+        Ok(Self {
+            image,
+            paths,
+            ancestors,
+        })
     }
 }
 
-fn open_component(parent: &File, component: &str, directory: bool) -> io::Result<File> {
-    let (access, share) = if directory {
-        (DIRECTORY_ACCESS, SHARE_ALL)
-    } else {
-        (IMAGE_ACCESS, FILE_SHARE_READ)
+fn open_below(
+    root: &File,
+    rest: &str,
+    leaf_access: u32,
+    mut after_open_directory: impl FnMut(&str),
+) -> Result<(File, Vec<File>), OpenExecutableError> {
+    let mut ancestors = Vec::new();
+    let mut names = rest.split('\\').peekable();
+    while let Some(name) = names.next() {
+        let is_dir = names.peek().is_some();
+        let parent = ancestors.last().unwrap_or(root);
+        let (access, share) = if is_dir {
+            (DIRECTORY_ACCESS, SHARE_ALL)
+        } else {
+            (leaf_access, FILE_SHARE_READ)
+        };
+        let file = open_relative_component(parent, name, access, share)
+            .map_err(OpenExecutableError::from_open)?;
+        check_attributes(&file, is_dir)?;
+        if !is_dir {
+            return Ok((file, ancestors));
+        }
+        check_case_insensitive_directory(&file)?;
+        ancestors.push(file);
+        after_open_directory(name);
+    }
+    Err(OpenExecutableError::UnstablePath)
+}
+
+fn check_case_insensitive_directory(file: &File) -> Result<(), OpenExecutableError> {
+    let mut information = FILE_CASE_SENSITIVE_INFORMATION::default();
+    let mut result = IO_STATUS_BLOCK::default();
+    // The directory is held; the query fills the case flags and status block.
+    let status = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut result,
+            (&mut information as *mut FILE_CASE_SENSITIVE_INFORMATION).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFORMATION>() as u32,
+            FileCaseSensitiveInformation,
+        )
     };
-    open_relative_component(parent, component, access, share)
+    // A case-folded reopen cannot prove what was mapped if a directory is
+    // case-sensitive or the filesystem does not report its case semantics.
+    if status != 0 || information.Flags != 0 {
+        return Err(OpenExecutableError::UnstablePath);
+    }
+    Ok(())
 }
 
 pub(crate) fn open_relative_component(
@@ -390,19 +494,41 @@ pub fn read_process_image_identity(process: BorrowedHandle<'_>) -> io::Result<cr
     read_process_image(process).map(|reading| reading.identity)
 }
 
+/// Read the process's reported NT image spelling and the file identity at it.
+/// Callers comparing it to a held executable use [`HeldExecutable::read_spawned_image`]
+/// to get a long spelling through the retained namespace instead.
+pub fn read_process_image(process: BorrowedHandle<'_>) -> io::Result<ProcessImageReading> {
+    let native = process_native_path(process)?;
+    // Open the native device path without interpreting a DOS drive mapping.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(format!("\\\\?\\GLOBALROOT{native}"))?;
+    check_attributes(&file, false).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(ProcessImageReading {
+        native_path: native,
+        identity: crate::file_identity(&file)?,
+    })
+}
+
 /// The image a process was created from, as reported on that process's handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessImageReading {
-    /// `QueryFullProcessImageNameW(PROCESS_NAME_NATIVE)`: the NT device path
-    /// (`\Device\HarddiskVolumeN\...`) of the name the image was mapped through.
+    /// NT device path (`\Device\HarddiskVolumeN\...`) of the reported image.
     pub native_path: String,
     pub identity: crate::FileIdentity,
 }
 
-/// Read the image path reported on the same process handle returned by
-/// creation, and the identity of the file at that path. The caller must keep
-/// the originally opened image held.
-pub fn read_process_image(process: BorrowedHandle<'_>) -> io::Result<ProcessImageReading> {
+/// File and parent readings opened relative to the retained volume root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnedImageReading {
+    pub native_path: String,
+    pub identity: crate::FileIdentity,
+    pub parent_identity: crate::FileIdentity,
+}
+
+fn process_native_path(process: BorrowedHandle<'_>) -> io::Result<String> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     // The caller retains the live process object and the buffer is writable.
@@ -422,17 +548,7 @@ pub fn read_process_image(process: BorrowedHandle<'_>) -> io::Result<ProcessImag
     if !native.starts_with("\\Device\\") || native.contains('\0') {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    // Open the native device path without interpreting a DOS drive mapping.
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(SHARE_ALL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(format!("\\\\?\\GLOBALROOT{native}"))?;
-    check_attributes(&file, false).map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok(ProcessImageReading {
-        identity: crate::file_identity(&file)?,
-        native_path: native,
-    })
+    Ok(native)
 }
 
 use std::ffi::CStr;
@@ -657,6 +773,7 @@ mod tests {
     use std::os::windows::{
         ffi::OsStringExt,
         fs::{symlink_dir, symlink_file},
+        io::AsHandle,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -738,6 +855,233 @@ mod tests {
         });
         assert_eq!(swaps, 1);
         assert_eq!(opened.unwrap_err(), OpenExecutableError::UnstablePath);
+    }
+
+    #[test]
+    fn windows_walk_refuses_an_open_directory_replaced_by_a_junction() {
+        let fixture = Scratch::new();
+        let original = fixture.image("checked-parent");
+        let parent = original.parent().unwrap();
+        let elsewhere = fixture.0.join("moved-parent");
+        let mut swaps = 0;
+        let opened = HeldExecutable::walk(&original, |name| {
+            if name == "checked-parent" {
+                fs::rename(parent, &elsewhere).expect("move the checked directory");
+                crate::junction_fixture::create_test_junction(parent, &elsewhere)
+                    .expect("replace the original name with a junction to the same image");
+                swaps += 1;
+            }
+        });
+        assert_eq!(swaps, 1);
+        assert_eq!(opened.unwrap_err(), OpenExecutableError::UnstablePath);
+
+        let held = HeldExecutable::open(&elsewhere.join("chrome.exe")).unwrap();
+        let native_long = held.read_native_image_path().unwrap();
+        let native_parent = native_long.rsplitn(3, '\\').nth(2).unwrap();
+        let native_junction = format!(r"{native_parent}\checked-parent\chrome.exe");
+        assert_eq!(
+            held.read_image_on_held_volume(&native_junction)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "the process-image reader must not follow the junction either"
+        );
+    }
+
+    fn short_image_alias(image: &Path) -> Option<PathBuf> {
+        let dir = image.parent().unwrap();
+        let input: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut wide = [0; 264];
+        // The input is NUL-terminated and the output has the specified capacity.
+        let len = unsafe { GetShortPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) }
+            as usize;
+        assert_ne!(len, 0, "GetShortPathNameW: {}", io::Error::last_os_error());
+        assert!(len < wide.len());
+        let short = PathBuf::from(OsString::from_wide(&wide[..len]));
+        let short_name = short.file_name().unwrap();
+        if ordinal_eq_ignore_case(short_name, dir.file_name().unwrap()) {
+            crate::path_names::skip_path_fixture(
+                "8.3 alias",
+                "the temp volume did not assign a short name",
+            );
+            return None;
+        }
+        Some(
+            dir.parent()
+                .unwrap()
+                .join(short_name)
+                .join(image.file_name().unwrap()),
+        )
+    }
+
+    #[test]
+    fn windows_walk_opens_a_real_short_name() {
+        let fixture = Scratch::new();
+        let long = fixture.image("Long Chrome Installation Directory");
+        let Some(alias) = short_image_alias(&long) else {
+            return;
+        };
+        let held = HeldExecutable::open(&alias).expect("open the image through a real 8.3 alias");
+        assert_eq!(Path::new(held.paths().stored()), long);
+        assert_eq!(
+            crate::file_identity(held.image()).unwrap(),
+            crate::file_identity(&File::open(&long).unwrap()).unwrap()
+        );
+
+        // A child can report the same alias as an NT path, without a drive letter.
+        let native_long = held.read_native_image_path().unwrap();
+        let native_parent = native_long.rsplitn(3, '\\').nth(2).unwrap();
+        let short_name = alias
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let native_alias = format!(r"{native_parent}\{short_name}\chrome.exe");
+        assert_eq!(
+            held.read_image_on_held_volume(&native_alias).unwrap(),
+            SpawnedImageReading {
+                native_path: native_long,
+                identity: crate::file_identity(held.image()).unwrap(),
+                parent_identity: held.read_parent_identity().unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn windows_suspended_child_opened_by_short_name_reports_held_image() {
+        use crate::spawn::{LaunchEnvironment, PreparedSpawn};
+        use std::num::NonZeroUsize;
+
+        let fixture = Scratch::new();
+        let directory = fixture.0.join("Long Child Installation Directory");
+        fs::create_dir(&directory).unwrap();
+        let long = directory.join("alias-child.exe");
+        fs::copy(std::env::current_exe().unwrap(), &long).unwrap();
+        let Some(alias) = short_image_alias(&long) else {
+            return;
+        };
+        let held = HeldExecutable::open(&long).unwrap();
+        let alias = checked_path_forms(alias.as_os_str()).unwrap();
+        let directory = Path::new(held.paths().spawn()).parent().unwrap();
+        let pipe = crate::PreparedDevToolsPipe::new().unwrap();
+        let environment = LaunchEnvironment::from_source(
+            std::env::var_os("SystemRoot").map(|value| ("SystemRoot".into(), value)),
+        )
+        .unwrap();
+        let spawn = PreparedSpawn::new(
+            Path::new(alias.spawn()),
+            &["--remote-debugging-pipe".into(), pipe.handle_argument()],
+            directory,
+            environment,
+        )
+        .unwrap();
+        // The copied test executable never runs: the child remains suspended.
+        let (child, _write, _read) = spawn
+            .spawn(pipe, NonZeroUsize::MIN)
+            .expect("start suspended child through its 8.3 alias");
+        let process = child.process();
+        let reported = process_native_path(process.as_handle());
+        let reading = held.read_spawned_image(process.as_handle());
+        child.terminate(1).unwrap();
+        assert!(child.wait(10_000).unwrap().is_some());
+
+        let canonical = held.read_native_image_path().unwrap();
+        let reported = reported.unwrap();
+        if ordinal_eq_ignore_case(reported.as_ref(), canonical.as_ref()) {
+            eprintln!(
+                "Windows reported the long name even though the child was opened by its 8.3 alias"
+            );
+        } else {
+            let reported_parent = reported.rsplit('\\').nth(1).unwrap();
+            let alias_parent = Path::new(alias.spawn())
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap();
+            assert!(ordinal_eq_ignore_case(
+                reported_parent.as_ref(),
+                alias_parent
+            ));
+        }
+        assert_eq!(
+            reading.unwrap(),
+            SpawnedImageReading {
+                native_path: canonical,
+                identity: crate::file_identity(held.image()).unwrap(),
+                parent_identity: held.read_parent_identity().unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn windows_walk_refuses_case_sensitive_ancestry_with_hard_linked_image() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+        };
+
+        let fixture = Scratch::new();
+        let handle = OpenOptions::new()
+            .access_mode(FILE_GENERIC_WRITE | FILE_DELETE_CHILD)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&fixture.0)
+            .unwrap();
+        let flags = FILE_CASE_SENSITIVE_INFO { Flags: 1 }; // FILE_CS_FLAG_CASE_SENSITIVE_DIR
+                                                           // Only the empty test directory is changed. The input is a single flags field.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                (&flags as *const FILE_CASE_SENSITIVE_INFO).cast(),
+                size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error().map(|value| value as u32),
+                Some(
+                    ERROR_ACCESS_DENIED
+                        | ERROR_INVALID_FUNCTION
+                        | ERROR_INVALID_PARAMETER
+                        | ERROR_NOT_SUPPORTED
+                )
+            ) {
+                crate::path_names::skip_path_fixture(
+                    "case-sensitive",
+                    &format!("test volume or runner refused the directory flag: {error}"),
+                );
+                return;
+            }
+            panic!("setting case-sensitive fixture flag failed: {error}");
+        }
+        drop(handle);
+
+        let upper = fixture.image("Application");
+        let lower = fixture.0.join(r"application\chrome.exe");
+        fs::create_dir(lower.parent().unwrap()).expect("create a distinct case-sensitive parent");
+        fs::hard_link(&upper, &lower).unwrap();
+        let parent_id = |path: &Path| {
+            let directory = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path.parent().unwrap())
+                .unwrap();
+            crate::file_identity(&directory).unwrap()
+        };
+        assert_ne!(parent_id(&upper), parent_id(&lower));
+        assert_eq!(
+            crate::file_identity(&File::open(&upper).unwrap()).unwrap(),
+            crate::file_identity(&File::open(&lower).unwrap()).unwrap(),
+        );
+        for path in [upper, lower] {
+            assert_eq!(
+                HeldExecutable::open(&path).unwrap_err(),
+                OpenExecutableError::UnstablePath
+            );
+        }
     }
 
     #[test]

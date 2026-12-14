@@ -125,6 +125,54 @@ pub struct HeldRoot {
     chain: Vec<File>,
 }
 
+/// A requested prefix and the final path read from its held directory handle.
+pub struct RootPathReading<'a> {
+    requested: &'a str,
+    observed: &'a str,
+    chain: &'a [File],
+}
+
+impl RootPathReading<'_> {
+    pub fn requested(&self) -> &str {
+        self.requested
+    }
+
+    pub fn observed(&self) -> &str {
+        self.observed
+    }
+
+    /// Read (held, reopened) IDs for each requested component below the held
+    /// drive root, without following reparses or walking beneath a replacement.
+    pub fn read_alias_ids(&self) -> Result<Vec<(FileIdentity, FileIdentity)>, OpenError> {
+        let names = self.requested[7..]
+            .split('\\')
+            .filter(|name| !name.is_empty());
+        if names.clone().count() + 1 != self.chain.len() {
+            return Err(OpenError::Unstable);
+        }
+        let mut ids = Vec::new();
+        ordinary_directory(&self.chain[0])?;
+        for (name, pair) in names.zip(self.chain.windows(2)) {
+            let [parent, held] = pair else {
+                unreachable!("two adjacent handles")
+            };
+            let reopened = open_relative(
+                parent,
+                OsStr::new(name),
+                WALK_ACCESS,
+                SHARE_HELD,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                None,
+            )?;
+            ordinary_directory(&reopened)?;
+            ordinary_directory(held)?;
+            ids.push((file_identity(held)?, file_identity(&reopened)?));
+        }
+        Ok(ids)
+    }
+}
+
 impl HeldRoot {
     /// Report the requested and handle paths to `require_path` while each component is held.
     /// A refusal stops the walk before opening or creating any descendants.
@@ -151,10 +199,47 @@ impl HeldRoot {
         )
     }
 
+    /// Open a root whose caller may need handle-relative evidence for an alias.
+    pub fn open_with_alias_reading(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(RootPathReading<'_>) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        Self::open_reading_with_leaf_access(path, create_missing, require_path, WALK_ACCESS)
+    }
+
+    /// Open with alias evidence available and acquire READ_CONTROL on the leaf.
+    pub fn open_for_security_read_with_alias_reading(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(RootPathReading<'_>) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        Self::open_reading_with_leaf_access(
+            path,
+            create_missing,
+            require_path,
+            WALK_ACCESS | READ_CONTROL,
+        )
+    }
+
     fn open_with_leaf_access(
         path: &Path,
         create_missing: bool,
         require_path: impl Fn(&str, &str) -> Result<(), OpenError>,
+        leaf_access: u32,
+    ) -> Result<Self, OpenError> {
+        Self::open_reading_with_leaf_access(
+            path,
+            create_missing,
+            |reading| require_path(reading.requested(), reading.observed()),
+            leaf_access,
+        )
+    }
+
+    fn open_reading_with_leaf_access(
+        path: &Path,
+        create_missing: bool,
+        require_path: impl Fn(RootPathReading<'_>) -> Result<(), OpenError>,
         leaf_access: u32,
     ) -> Result<Self, OpenError> {
         let input = path.to_str().ok_or(OpenError::Unstable)?;
@@ -195,8 +280,17 @@ impl HeldRoot {
         ordinary_directory(&drive)?;
         check_volume(&drive)?;
         let mut expected = paths.stored()[..7].to_owned();
-        require_path(&expected, &final_path(&drive)?)?;
         let mut chain = vec![drive];
+        let read_path = |requested: &str, chain: &[File]| -> Result<String, OpenError> {
+            let observed = final_path(chain.last().expect("drive root is held"))?;
+            require_path(RootPathReading {
+                requested,
+                observed: &observed,
+                chain,
+            })?;
+            Ok(observed)
+        };
+        read_path(&expected, &chain)?;
         while let Some(name) = names.next() {
             let parent = chain.last().expect("drive root is held");
             let access = if names.peek().is_none() {
@@ -209,11 +303,10 @@ impl HeldRoot {
                 expected.push('\\');
             }
             expected.push_str(name);
-            require_path(&expected, &final_path(&directory)?)?;
             chain.push(directory);
+            read_path(&expected, &chain)?;
         }
-        let actual = final_path(chain.last().expect("drive root is held"))?;
-        require_path(paths.stored(), &actual)?;
+        let actual = read_path(paths.stored(), &chain)?;
         Ok(Self {
             path: PathBuf::from(actual),
             chain,
@@ -500,8 +593,8 @@ fn wide_z(name: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// Read the long spelling of an existing Windows path without canonicalizing it through a handle.
-pub fn read_long_path(path: &str) -> io::Result<String> {
+#[cfg(test)]
+fn read_long_path(path: &str) -> io::Result<String> {
     let input = wide_z(OsStr::new(path))?;
     // MAX_PATH plus the verbatim prefix.
     let mut wide = [0; 264];

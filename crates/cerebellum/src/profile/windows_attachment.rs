@@ -16,7 +16,7 @@ impl super::HeldManagedRoot {
         path: &Path,
         create_missing: bool,
     ) -> Result<Self, super::RootError> {
-        let native = super::windows_fs::HeldRoot::open_for_security_read(
+        let native = super::windows_fs::HeldRoot::open_for_security_read_with_alias_reading(
             path,
             create_missing,
             super::require_windows_root_path,
