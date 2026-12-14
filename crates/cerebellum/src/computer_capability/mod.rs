@@ -461,6 +461,14 @@ impl Servable {
     }
 }
 
+pub(crate) fn cancel_before_dispatch(capability: Servable) -> Value {
+    let mut reply = json!({"outcome": "cancelled"});
+    if matches!(capability.0, Served::Wait) {
+        reply["attempts"] = json!(0);
+    }
+    serialize::refused_in_queue(capability, reply)
+}
+
 /// The computer-plane capabilities this module can actually serve.
 ///
 /// Returns the capability rather than a boolean so a caller cannot ask about one
@@ -1003,7 +1011,7 @@ where
             .collect()
     }
 
-    fn finish_reply(
+    pub(crate) fn finish_reply(
         &self,
         capability: ComputerCapability,
         reply: Value,
