@@ -3846,12 +3846,35 @@ async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outco
     use cerebellum_computer::audit::{AuditWriter, ComputerTerminalKind};
     use cerebellum_core::journal::{InMemoryJournalStorage, JournalStorage};
 
-    for action in ["read_state", "write_text", "press_element"] {
-        let desk = if action == "write_text" {
+    let cases = [
+        ("read_state", ComputerCapability::ReadState, false),
+        ("write_text", ComputerCapability::WriteText, false),
+        ("press_element", ComputerCapability::PressElement, false),
+        // Native Linux temporarily fronts for keys and then restores the previous
+        // app. Windows does not grant permission to bring the app forward here.
+        #[cfg(target_os = "macos")]
+        ("type", ComputerCapability::Type, false),
+        #[cfg(target_os = "macos")]
+        ("keys", ComputerCapability::Keys, false),
+        #[cfg(target_os = "macos")]
+        ("write_text", ComputerCapability::WriteText, true),
+    ];
+    let mut missing = Vec::new();
+    for (action, capability, web) in cases {
+        let desk = if matches!(action, "write_text" | "type" | "keys") {
             support::focused_text_desk()
         } else {
             mail_desk()
         };
+        if action == "write_text" {
+            let mut state = desk.state();
+            let field = state.roots[0].children.remove(0).titled("Composer");
+            state.roots[0].children = vec![if web {
+                RawElement::fixture(90, "AXWebArea").with_children(vec![field])
+            } else {
+                field
+            }];
+        }
         let mut rig = rig(AppUse::Background, desk).await;
         let storage = InMemoryJournalStorage::new();
         Arc::get_mut(&mut rig.plane).unwrap().audit =
@@ -3859,19 +3882,28 @@ async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outco
         let args = match action {
             "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
             "press_element" => json!({"element_id": rig.send_id().await}),
-            _ => {
+            "type" | "keys" => {
+                rig.read().await;
+                if action == "type" {
+                    json!({"target": support::TARGET_BUNDLE_ID, "text": "hi"})
+                } else {
+                    json!({"target": support::TARGET_BUNDLE_ID, "keys": ["escape"]})
+                }
+            }
+            "write_text" => {
                 let shown = rig.read().await;
                 let id = shown["state_text"]
                     .as_str()
                     .unwrap()
                     .lines()
-                    .nth(2)
+                    .find(|line| line.contains("Composer"))
                     .unwrap()
                     .split_whitespace()
                     .next()
                     .unwrap();
                 json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
             }
+            _ => unreachable!(),
         };
         let sequence = rig.plane.journal_entry_count().await;
         let rig = rig.with_mode(AppUse::Foreground);
@@ -3885,18 +3917,39 @@ async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outco
                     reopened
                         .read_computer_audit_record(sequence)
                         .ok()
-                        .and_then(|entry| entry.terminal_kind),
+                        .map(|entry| (entry.descriptor.capability, entry.terminal_kind)),
                 )
                 .unwrap();
         })));
         let reply = rig.call(&format!("computer.{action}"), args).await;
-        assert_eq!(rig.screen.log(), ["front:4242"], "{action}: {reply}");
+        let log = rig.screen.log();
         assert_eq!(
-            recovered.recv_timeout(HANG_GUARD).unwrap(),
-            Some(ComputerTerminalKind::DispatchOutcomeUnknown),
-            "{action}: the foreground request must have a recoverable row"
+            log.first().map(String::as_str),
+            Some("front:4242"),
+            "{action} web={web}: {reply}; {log:?}"
         );
+        if web {
+            assert!(
+                reply["remedy"]
+                    .as_str()
+                    .is_some_and(|remedy| remedy.contains("whole selection can be verified")),
+                "web replacement did not reach the keyboard path: {reply}"
+            );
+        }
+        let row = recovered.recv_timeout(HANG_GUARD).unwrap();
+        if row
+            != Some((
+                capability,
+                Some(ComputerTerminalKind::DispatchOutcomeUnknown),
+            ))
+        {
+            missing.push((action, web, row));
+        }
     }
+    assert!(
+        missing.is_empty(),
+        "foreground requests without the expected recovery row (action, web, row): {missing:?}"
+    );
 }
 
 /// A foreground front followed by a refusal before the action wrote any row

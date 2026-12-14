@@ -432,7 +432,7 @@ pub(crate) fn element_disabled_reply(
     })
 }
 
-fn audit_unavailable_reply(acted: bool) -> Value {
+pub(super) fn audit_unavailable_reply(acted: bool) -> Value {
     if acted {
         json!({
             "outcome": "audit_unavailable",

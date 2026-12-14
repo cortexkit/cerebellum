@@ -1338,14 +1338,20 @@ where
         super::parse_synthetic_request(capability, arguments)
     }
 
-    pub(super) async fn front_for_keyboard(&self, call: FrontCall<'_>) -> Option<ForegroundFront> {
+    pub(super) async fn front_for_keyboard(
+        &self,
+        call: FrontCall<'_>,
+        capability: super::ComputerCapability,
+        identity: super::JournalIdentity,
+    ) -> Result<Option<ForegroundFront>, bool> {
         // Linux keys always use the temporary bracket for a non-active
         // window. A one-way front here would bypass the grab preflight.
         #[cfg(target_os = "linux")]
         if self.linux_session.is_some() {
-            return None;
+            return Ok(None);
         }
-        self.front_for_foreground_with_latch(call, None).await
+        self.front_for_foreground_audited(call, capability, identity)
+            .await
     }
 
     pub(super) async fn keyboard_route(

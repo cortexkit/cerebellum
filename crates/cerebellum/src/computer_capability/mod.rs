@@ -1732,16 +1732,33 @@ where
                 return unposted(reply);
             }
         }
-        let foreground = self
-            .front_for_keyboard(fronting::FrontCall {
-                grant: &grant,
-                consent: &consent,
-                cancel: &cancel,
-                management,
-                conversation_key: &identity.conversation_key,
-                input_follows: true,
-            })
-            .await;
+        let front_capability = if replacement.is_some() {
+            ComputerCapability::WriteText
+        } else {
+            capability
+        };
+        let foreground = match self
+            .front_for_keyboard(
+                fronting::FrontCall {
+                    grant: &grant,
+                    consent: &consent,
+                    cancel: &cancel,
+                    management,
+                    conversation_key: &identity.conversation_key,
+                    input_follows: true,
+                },
+                front_capability,
+                identity.clone(),
+            )
+            .await
+        {
+            Ok(front) => front,
+            Err(requested) => {
+                let mut reply = element_actions::audit_unavailable_reply(requested);
+                admission.decorate(&mut reply);
+                return unposted(reply);
+            }
+        };
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
