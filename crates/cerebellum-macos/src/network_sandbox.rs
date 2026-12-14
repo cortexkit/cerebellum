@@ -86,8 +86,13 @@ const CONTACTS_WRITES: &str = r##"
     (require-all
         (subpath (param "CONTACTS_SOURCES"))
         (regex (string-append "^" (param "CONTACTS_SOURCES_REGEX") "/[A-Fa-f0-9-]+/Metadata/\\.info$")))
-    (subpath (param "CONTACTS_PEOPLE"))
-    (subpath (param "CONTACTS_LOCKS")))
+    (subpath (param "CONTACTS_PEOPLE")))
+"##;
+
+// Added only when the per-user temporary directory passes
+// `verified_user_temp_root`.
+const CONTACTS_LOCK_WRITES: &str = r##"
+(allow file-write* (subpath (param "CONTACTS_LOCKS")))
 "##;
 
 /// Apply a helper's process-wide Seatbelt profile. It denies direct networking,
@@ -104,12 +109,17 @@ pub fn apply_helper_sandbox(kind: HelperSandbox) -> io::Result<()> {
         // SAFETY: geteuid has no arguments or borrowed memory.
         let uid = unsafe { libc::geteuid() };
         let home = crate::passwd::home(uid)?.canonicalize()?;
-        return apply_pim_with_contacts_paths(profile, &home, &user_temp_directory()?);
+        let temp = user_temp_directory(uid);
+        return apply_pim_with_contacts_paths(profile, &home, temp.as_deref());
     }
     apply_profile(&CString::new(profile)?, &[])
 }
 
-fn apply_pim_with_contacts_paths(mut profile: String, home: &Path, temp: &Path) -> io::Result<()> {
+fn apply_pim_with_contacts_paths(
+    mut profile: String,
+    home: &Path,
+    temp: Option<&Path>,
+) -> io::Result<()> {
     let address_book = home.join("Library/Application Support/AddressBook");
     let sources = address_book.join("Sources");
     let mut sources_regex = Vec::new();
@@ -119,7 +129,7 @@ fn apply_pim_with_contacts_paths(mut profile: String, home: &Path, temp: &Path) 
         }
         sources_regex.push(byte);
     }
-    let parameters = [
+    let mut parameters = vec![
         c"CONTACTS_INFO".to_owned(),
         path_parameter(&address_book.join("Metadata/.info"))?,
         c"CONTACTS_SOURCES".to_owned(),
@@ -128,10 +138,13 @@ fn apply_pim_with_contacts_paths(mut profile: String, home: &Path, temp: &Path) 
         CString::new(sources_regex)?,
         c"CONTACTS_PEOPLE".to_owned(),
         path_parameter(&home.join("Library/Images/People"))?,
-        c"CONTACTS_LOCKS".to_owned(),
-        path_parameter(&temp.join(".AddressBookLocks"))?,
     ];
     profile.push_str(CONTACTS_WRITES);
+    if let Some(temp) = temp {
+        parameters.push(c"CONTACTS_LOCKS".to_owned());
+        parameters.push(path_parameter(&temp.join(".AddressBookLocks"))?);
+        profile.push_str(CONTACTS_LOCK_WRITES);
+    }
     apply_profile(&CString::new(profile)?, &parameters)
 }
 
@@ -139,7 +152,36 @@ fn path_parameter(path: &Path) -> io::Result<CString> {
     Ok(CString::new(path.as_os_str().as_bytes())?)
 }
 
-fn user_temp_directory() -> io::Result<PathBuf> {
+/// The per-user Darwin temporary directory, or `None` when the lookup returned
+/// anything else. Apple's libc falls back to a writable `TMPDIR` and then to
+/// `/var/tmp/` when the per-user lookup fails, and other users can share
+/// those directories, so the lock exception is left out rather than granted
+/// there.
+fn user_temp_directory(uid: libc::uid_t) -> Option<PathBuf> {
+    let reported = darwin_user_temp_dir().ok()?;
+    verified_user_temp_root(&reported, uid, Path::new("/private/var/folders"))
+}
+
+/// `path` resolved, if it is `<folders>/<bucket>/<user>/T`, a real directory
+/// owned by `uid` with mode 0700, which is the shape of the per-user
+/// directory macOS creates.
+fn verified_user_temp_root(path: &Path, uid: libc::uid_t, folders: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    let path = path.canonicalize().ok()?;
+    let relative = path.strip_prefix(folders).ok()?;
+    let components: Vec<_> = relative.components().collect();
+    match components.as_slice() {
+        [Component::Normal(_), Component::Normal(_), Component::Normal(last)] if *last == "T" => {}
+        _ => return None,
+    }
+    // The resolved path is not a symlink, so this describes the directory.
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    (metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o7777 == 0o700)
+        .then_some(path)
+}
+
+fn darwin_user_temp_dir() -> io::Result<PathBuf> {
     let mut path = [0u8; libc::MAXPATHLEN as usize];
     // SAFETY: path is a writable buffer of the size passed. confstr returns
     // the required length, including the terminating NUL.
@@ -160,7 +202,7 @@ fn user_temp_directory() -> io::Result<PathBuf> {
     if !directory.is_absolute() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    directory.canonicalize()
+    Ok(directory.to_owned())
 }
 
 fn apply_profile(profile: &CStr, parameters: &[CString]) -> io::Result<()> {
@@ -203,5 +245,94 @@ pub(crate) fn apply_uncompilable_test_profile() -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn apply_pim_fixture_home(home: &Path) -> io::Result<()> {
-    apply_pim_with_contacts_paths(format!("{COMMON}{PIM}"), home, home)
+    apply_pim_with_contacts_paths(format!("{COMMON}{PIM}"), home, Some(home))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn private_dir(path: &Path) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .unwrap();
+    }
+
+    /// The live lookup on this Mac yields a verified per-user directory, so
+    /// the Calendar, Reminders and Contacts helper keeps its lock exception here.
+    #[test]
+    fn this_macs_user_temp_directory_is_verified() {
+        // SAFETY: geteuid has no arguments or borrowed memory.
+        let uid = unsafe { libc::geteuid() };
+        let verified = user_temp_directory(uid).expect("verified per-user temp root");
+        assert!(verified.starts_with("/private/var/folders"), "{verified:?}");
+    }
+
+    /// Every shape other than an owner-only `<folders>/<bucket>/<user>/T`
+    /// directory owned by the expected user is refused.
+    #[test]
+    fn only_an_owner_only_per_user_temp_root_is_accepted() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let root =
+            Path::new("/tmp").join(format!("ck-temp-root-{}-{nanos:09}", std::process::id()));
+        private_dir(&root);
+        let scratch = Scratch(root.clone());
+        let root = root.canonicalize().unwrap();
+        let folders = root.join("folders");
+        // SAFETY: geteuid has no arguments or borrowed memory.
+        let uid = unsafe { libc::geteuid() };
+        let accept = |path: &Path| verified_user_temp_root(path, uid, &folders);
+
+        let good = folders.join("ab/user/T");
+        private_dir(&good);
+        assert_eq!(accept(&good), Some(good.clone()));
+
+        // Owned by someone else.
+        assert_eq!(verified_user_temp_root(&good, uid + 1, &folders), None);
+        // Group or world access, or a sticky shared directory.
+        for mode in [0o755, 0o770, 0o1700, 0o1777] {
+            fs::set_permissions(&good, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(accept(&good), None, "mode {mode:o}");
+        }
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o700)).unwrap();
+        // The fallbacks: a TMPDIR elsewhere and the shared /var/tmp.
+        let elsewhere = root.join("tmpdir/ab/user/T");
+        private_dir(&elsewhere);
+        assert_eq!(accept(&elsewhere), None);
+        assert_eq!(accept(Path::new("/var/tmp")), None);
+        // Wrong depth or a last component other than T.
+        for wrong in ["ab/T", "ab/user/extra/T", "ab/user/C", "ab/user"] {
+            let wrong = folders.join(wrong);
+            private_dir(&wrong);
+            assert_eq!(accept(&wrong), None, "{wrong:?}");
+        }
+        // A file in the right place.
+        let file_root = folders.join("cd/user");
+        private_dir(&file_root);
+        fs::write(file_root.join("T"), b"").unwrap();
+        assert_eq!(accept(&file_root.join("T")), None);
+        // A symlink is judged by what it resolves to.
+        let link = folders.join("ef/user");
+        private_dir(&link);
+        symlink(&elsewhere, link.join("T")).unwrap();
+        assert_eq!(accept(&link.join("T")), None);
+        // A missing directory.
+        assert_eq!(accept(&folders.join("gh/user/T")), None);
+        drop(scratch);
+    }
 }
