@@ -1,0 +1,245 @@
+//! The parts of the public, reverse-engineered chat.db and Envelope Index
+//! schemas that the reader uses. Additional tables and columns are immaterial.
+//! Sources: github.com/johnlarkin1/imessage-schema, the Envelope Index schema
+//! at kb.macfor.io/docs/communication/mail/envelope-index, and the on-disk
+//! layout in redpop/apple-mail-mcp's docs/architecture.md (Reading a body).
+
+use std::path::PathBuf;
+
+use cerebellum_ability::{ids::apple_nanoseconds_to_unix_ms, Token};
+use cerebellum_macos::ability_store::{SqliteReader, SqliteResult};
+
+pub(crate) struct Table {
+    pub(crate) columns: &'static [&'static str],
+    pub(crate) info: &'static str,
+    pub(crate) name: &'static str,
+}
+
+macro_rules! table {
+    ($name:ident: $($column:ident),+ $(,)?) => {
+        Table {
+            columns: &[$(stringify!($column)),+],
+            info: concat!("PRAGMA main.table_info(", stringify!($name), ")"),
+            name: stringify!($name),
+        }
+    };
+}
+
+// Message id = message.guid, conversation id = chat.guid. Foreign keys use
+// the SQLite row ids, not the public ids.
+const MESSAGES: &[Table] = &[
+    table!(chat: ROWID, guid, display_name, chat_identifier, service_name),
+    table!(handle: ROWID, id),
+    table!(chat_handle_join: chat_id, handle_id),
+    table!(message: ROWID, guid, date, is_from_me, handle_id, text, attributedBody),
+    table!(chat_message_join: chat_id, message_id),
+];
+
+// Mailbox id = mailboxes.url, message id = messages.ROWID in decimal. The
+// latter names the .emlx file and is distinct from the RFC Message-ID.
+const MAIL: &[Table] = &[
+    table!(mailboxes: ROWID, url),
+    table!(messages: ROWID, mailbox, date_received, sender, subject, read, flagged, deleted),
+    table!(addresses: ROWID, address, comment),
+    table!(subjects: ROWID, subject),
+    table!(recipients: message, address, type, position),
+];
+
+pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
+    match token {
+        Token::Messages => Some(MESSAGES),
+        Token::Mail => Some(MAIL),
+        _ => None,
+    }
+}
+
+pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {
+    let Some(tables) = tables(token) else {
+        return Ok(false);
+    };
+    for table in tables {
+        let mut exists = false;
+        reader.query(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+            [table.name],
+            |_| {
+                exists = true;
+                Ok(())
+            },
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let mut columns = Vec::new();
+        reader.query(table.info, [], |row| {
+            columns.push(row.get::<_, String>(1)?);
+            Ok(())
+        })?;
+        if !table.columns.iter().all(|required| {
+            columns
+                .iter()
+                .any(|present| present.eq_ignore_ascii_case(required))
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+macro_rules! chats {
+    ($last_date:literal, $where:literal) => {
+        concat!(
+            "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
+            $last_date,
+            " FROM main.chat c
+              LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
+              LEFT JOIN main.handle h ON h.ROWID = ch.handle_id ",
+            $where,
+            " ORDER BY c.ROWID"
+        )
+    };
+}
+
+pub(crate) const CHAT_CHOICES: &str = chats!("NULL", "");
+pub(crate) const CHAT_BY_GUID: &str = chats!(
+    "(SELECT max(m.date) FROM main.chat_message_join cm
+        JOIN main.message m ON m.ROWID = cm.message_id
+        WHERE cm.chat_id = c.ROWID AND m.date <> 0)",
+    "WHERE c.guid = ?1 COLLATE BINARY"
+);
+pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
+pub(crate) const MAILBOX_BY_URL: &str =
+    "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
+
+pub const MESSAGES_IN_CHAT: &str =
+    "SELECT m.guid, m.date, m.is_from_me, h.id, m.text, m.attributedBody
+    FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    LEFT JOIN main.handle h ON h.ROWID = m.handle_id
+    WHERE c.guid = ?1 COLLATE BINARY";
+
+pub const MAIL_SUMMARY_COLUMNS_AND_JOINS: &str = "SELECT m.ROWID, b.url, m.date_received,
+        a.address, a.comment, s.subject, m.read, m.flagged
+    FROM main.messages m
+    JOIN main.mailboxes b ON b.ROWID = m.mailbox
+    LEFT JOIN main.addresses a ON a.ROWID = m.sender
+    LEFT JOIN main.subjects s ON s.ROWID = m.subject";
+
+// Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
+pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r
+    JOIN main.addresses a ON a.ROWID = r.address
+    WHERE r.message = ?1 AND r.type IN (0, 1) ORDER BY r.type, r.position";
+
+/// chat.db dates are nanoseconds since 2001-01-01. Zero is absent.
+pub fn chat_date_ms(raw: i64) -> Option<i64> {
+    apple_nanoseconds_to_unix_ms(raw)
+}
+
+/// Envelope Index dates are Unix seconds. Zero is absent.
+pub fn mail_date_ms(raw: i64) -> Option<i64> {
+    if raw == 0 {
+        return None;
+    }
+    raw.checked_mul(1_000)
+}
+
+struct MailboxUrl<'a> {
+    scheme: &'a str,
+    authority: &'a str,
+    path: &'a str,
+}
+
+fn mailbox_url(url: &str) -> Option<MailboxUrl<'_>> {
+    let (scheme, tail) = url.split_once("://")?;
+    let mut scheme_bytes = scheme.bytes();
+    if !scheme_bytes.next()?.is_ascii_alphabetic()
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let tail = tail.split(['?', '#']).next()?;
+    let (authority, path) = tail.split_once('/').unwrap_or((tail, ""));
+    Some(MailboxUrl {
+        scheme,
+        authority,
+        path,
+    })
+}
+
+pub(crate) fn mailbox_label(url: &str) -> Option<(String, String)> {
+    let url = mailbox_url(url)?;
+    let account = if url.authority.is_empty() {
+        url.scheme
+    } else {
+        url.authority
+    };
+    Some((percent_decode(url.path)?, account.to_owned()))
+}
+
+/// A route from one Envelope Index row, relative to the selected V<n> root.
+/// Only `mailbox_dir` needs enumeration: its UUID children are the store
+/// directories. None of the derived paths may be opened outside that root.
+pub struct EmlxLocation {
+    pub mailbox_dir: PathBuf,
+    rowid: i64,
+}
+
+impl EmlxLocation {
+    /// An empty authority does not identify a disk account. Never guess one
+    /// by scanning the root or matching a mailbox name in another account.
+    pub fn from_row(url: &str, rowid: i64) -> Option<Self> {
+        let url = mailbox_url(url)?;
+        if rowid <= 0 || url.path.is_empty() {
+            return None;
+        }
+        let mut mailbox_dir = PathBuf::from(path_component(url.authority)?);
+        for part in url.path.split('/') {
+            mailbox_dir.push(format!("{}.mbox", path_component(part)?));
+        }
+        Some(Self { mailbox_dir, rowid })
+    }
+
+    /// The full and partial paths for a UUID entry of the exact mailbox.
+    pub fn files_in_store(&self, store: &str) -> Option<(PathBuf, PathBuf)> {
+        if store.len() != 36
+            || !store.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return None;
+        }
+        let mut dir = self.mailbox_dir.join(store).join("Data");
+        let partition = self.rowid / 1_000;
+        if partition > 0 {
+            dir.extend(partition.to_string().chars().rev().map(|c| c.to_string()));
+        }
+        dir.push("Messages");
+        Some((
+            dir.join(format!("{}.emlx", self.rowid)),
+            dir.join(format!("{}.partial.emlx", self.rowid)),
+        ))
+    }
+}
+
+fn path_component(value: &str) -> Option<String> {
+    let decoded = percent_decode(value)?;
+    (!matches!(decoded.as_str(), "" | "." | "..") && !decoded.contains(['/', '\0']))
+        .then_some(decoded)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut input = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = input.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(input.next()?).to_digit(16)?;
+            let low = char::from(input.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}

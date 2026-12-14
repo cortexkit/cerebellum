@@ -389,6 +389,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerebellum-ability-fda"
+version = "0.1.0"
+dependencies = [
+ "cerebellum-ability",
+ "cerebellum-macos",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "cerebellum-ability-host"
 version = "0.1.0"
 dependencies = [
