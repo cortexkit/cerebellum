@@ -3,8 +3,8 @@ use crate::agent_grants::{AgentGrant, GrantSubject};
 use crate::browser::document_network::{address_is_public, DocumentNetwork};
 use std::sync::atomic::Ordering;
 
-/// Enable with a release whose extension reports `remote_ip_address` in `frame_mappings`.
-pub(super) const REQUIRE_USER_BROWSER_PUBLIC_PEERS: bool = false;
+/// Revision 14 reports `remote_ip_address` in `frame_mappings`.
+pub(super) const REQUIRE_USER_BROWSER_PUBLIC_PEERS: bool = true;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PeerScope {

@@ -220,14 +220,38 @@ async fn strict_all_sites_rechecks_the_redirect_and_new_tab_landing_peer() {
 }
 
 #[tokio::test]
-async fn all_sites_peer_check_is_off_by_default() {
+async fn all_sites_default_refuses_rebinding_and_loopback_dns_names() {
     let store = store();
     seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
     let fixture = Fixture::with_agent_grants(None, Some(store));
     let tab = fixture.claim(1).await;
-    let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert!(cards.is_empty());
+    for (url, peer, allowed) in [
+        ("http://example.com", "8.8.8.8", true),
+        ("http://example.com", "192.168.0.4", false),
+        ("http://127.0.0.1.nip.io", "127.0.0.1", false),
+    ] {
+        assert!(crate::browser_standing_grants::origin_is_public(url));
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            let document = state.tabs.get_mut(&tab).unwrap();
+            document.url = url.into();
+            document.loader += 1;
+            state.main_peer = Some(peer);
+            state.captures.clear();
+        }
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert!(cards.is_empty(), "{url}: {cards:?}");
+        if allowed {
+            assert_eq!(reply["outcome"], "ok", "{url}: {reply}");
+        } else {
+            assert_eq!(
+                reply["reason"], "landing_site_not_authorized",
+                "{url}: {reply}"
+            );
+            assert!(fixture.state.lock().unwrap().captures.is_empty(), "{url}");
+        }
+    }
 }
 
 #[tokio::test]

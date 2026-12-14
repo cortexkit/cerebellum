@@ -191,7 +191,12 @@ async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
         (GrantSubject::AllSites, "https://example.net:8443", false),
     ] {
         let fixture = Fixture::new();
-        fixture.state.lock().unwrap().child_url_override = Some(origin.into());
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.child_url_override = Some(origin.into());
+            state.main_peer = Some("8.8.8.8");
+            state.child_peer = Some("8.8.4.4");
+        }
         agent_enforcement::seed_level(
             fixture.planes.management.unified_agent_grants().unwrap(),
             BrowserTarget::UserBrowser,

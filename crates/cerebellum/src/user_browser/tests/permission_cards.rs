@@ -24,13 +24,9 @@ async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclu
         features.option_group = true;
         features.card_picks = true;
     }
-    let (approved, cards) = fixture
-        .call(
-            1,
-            ask(1, json!([]), "https://example.com"),
-            "allow_all_sites_30m",
-        )
-        .await;
+    let tab = fixture.claim(1).await;
+    fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+    let (approved, cards) = fixture.snapshot(1, &tab, "allow_all_sites_30m").await;
     assert_eq!(approved["outcome"], "ok", "{approved}");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["require_presence"], true);
@@ -41,9 +37,13 @@ async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclu
     assert_eq!(row.subject, GrantSubject::AllSites);
     assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
 
-    let (second, cards) = fixture
-        .call(1, ask(1, json!([]), "https://example.org"), "deny")
-        .await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let document = state.tabs.get_mut(&tab).unwrap();
+        document.url = "https://example.org".into();
+        document.loader += 1;
+    }
+    let (second, cards) = fixture.snapshot(1, &tab, "deny").await;
     assert_eq!(second["outcome"], "ok", "{second}");
     assert!(
         cards.is_empty(),
@@ -556,7 +556,7 @@ async fn apply_detached_site_answer(
     choice: &str,
     tier: u8,
     hazards: Value,
-) {
+) -> Value {
     fixture.state.lock().unwrap().top_level_only = true;
     let args = if tier == 1 {
         let tab = fixture.claim(1).await;
@@ -579,7 +579,7 @@ async fn apply_detached_site_answer(
                 json!({"elicitation_id":"el_late_site","state":"pending","detached":true}),
             ),
         );
-    let reply = fixture.finish(fixture.start_arbitrated(args)).await;
+    let reply = fixture.finish(fixture.start_arbitrated(args.clone())).await;
     assert_eq!(reply["outcome"], "consent_pending", "{reply}");
     assert!(rows(fixture).is_empty());
     // The observer may be replaced while consent is detached. The retry's new
@@ -602,6 +602,7 @@ async fn apply_detached_site_answer(
             .count(),
         1
     );
+    args
 }
 
 #[tokio::test(start_paused = true)]
@@ -624,7 +625,10 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
             .write()
             .unwrap()
             .user_browser_all_sites = true;
-        apply_detached_site_answer(&fixture, &script, choice, 3, json!([])).await;
+        // A public peer is only known for a committed document. Ask from a
+        // snapshot, not open_grant, which explicitly asks for one site.
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        let args = apply_detached_site_answer(&fixture, &script, choice, 1, json!([])).await;
         let before = rows(&fixture);
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].subject, GrantSubject::AllSites);
@@ -654,9 +658,7 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
                     json!({"elicitation_id":"el_new_site","state":"pending","detached":true}),
                 ),
             );
-        let reply = fixture
-            .finish(fixture.start_arbitrated(ask(3, json!([]), "https://example.com")))
-            .await;
+        let reply = fixture.finish(fixture.start_arbitrated(args)).await;
         // Inspect the store before the reply: using the cached answer as fresh
         // either renews the timestamp or recreates the withdrawn grant.
         assert_eq!(
