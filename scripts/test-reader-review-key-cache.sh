@@ -140,6 +140,31 @@ for config in \
   git commit -qm 'Remove Cargo configuration'
 done
 
+# Exercise the shell script's own refusal, not only the build scripts it
+# invokes. A crate-level extensionless config is invisible to the ancestor
+# probes, so this case specifically defends the repository find expression.
+script_config=crates/cerebellum-ability-pim/.cargo/config
+mkdir -p "$(dirname "$script_config")"
+printf '[build]\n' > "$script_config"
+git add "$script_config"
+git commit -qm 'Add config for release script refusal'
+mkdir cargo-stub
+cat > cargo-stub/cargo <<'EOF'
+#!/bin/sh
+echo 'cargo must not run before the release config refusal' >&2
+exit 99
+EOF
+chmod +x cargo-stub/cargo
+release_preflight() {
+  PATH="$PWD/cargo-stub:$PATH" HOME="$PWD/home" CARGO_HOME="$PWD/cargo-home" \
+    bash scripts/release-build.sh --preflight
+}
+expect_refused 'release-build.sh with crate Cargo config' \
+  'release builds refuse repository Cargo config:' release_preflight
+git rm -q "$script_config"
+git commit -qm 'Remove release script config fixture'
+rm -rf cargo-stub
+
 effective_desk_probe() {
   CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda
 }
