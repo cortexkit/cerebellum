@@ -23,12 +23,20 @@ pub(crate) struct ConnectionDeadlines {
     pub(crate) pending: std::sync::Mutex<std::collections::BTreeMap<RequestId, PendingDelivery>>,
     pub(crate) changed: tokio::sync::Notify,
     display: OnceLock<Arc<crate::tool_display::Records>>,
+    writer_stopped: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct PendingDelivery {
     end: tokio::time::Instant,
     display_read: Option<DisplayReadReply>,
     ready_prefetch: Option<([u8; 32], Arc<Triggers>)>,
+    reply_flush: Option<ReplyFlush>,
+}
+
+struct ReplyFlush {
+    ty: FrameType,
+    body_digest: [u8; 32],
+    receipt: tokio::sync::oneshot::Sender<()>,
 }
 
 struct DisplayReadReply {
@@ -55,6 +63,7 @@ impl ConnectionDeadlines {
                 end,
                 display_read: None,
                 ready_prefetch: None,
+                reply_flush: None,
             });
         self.changed.notify_waiters();
     }
@@ -95,6 +104,41 @@ impl ConnectionDeadlines {
         let (expected, triggers) = pending.get(&request_id(frame))?.ready_prefetch.as_ref()?;
         let digest: [u8; 32] = Sha256::digest(&frame.body).into();
         (digest == *expected).then(|| triggers.clone())
+    }
+
+    /// Only the finalized terminal frame can acknowledge this receipt.
+    pub(crate) fn track_reply_flush(
+        &self,
+        reply: &Frame,
+        receipt: tokio::sync::oneshot::Sender<()>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut pending = self.pending.lock().unwrap();
+        if receipt.is_closed() || self.writer_stopped.load(Relaxed) {
+            return;
+        }
+        if let Some(delivery) = pending.get_mut(&request_id(reply)) {
+            delivery.reply_flush = Some(ReplyFlush {
+                ty: reply.header.ty,
+                body_digest: Sha256::digest(&reply.body).into(),
+                receipt,
+            });
+        }
+    }
+
+    pub(crate) fn abandon_reply_flush(&self, request: RequestId) {
+        if let Some(delivery) = self.pending.lock().unwrap().get_mut(&request) {
+            delivery.reply_flush.take();
+        }
+    }
+
+    fn prepare_reply_flush(&self, frame: &Frame) -> Option<tokio::sync::oneshot::Sender<()>> {
+        let mut pending = self.pending.lock().unwrap();
+        let delivery = pending.get_mut(&request_id(frame))?;
+        let receipt = delivery.reply_flush.as_ref()?;
+        let digest: [u8; 32] = Sha256::digest(&frame.body).into();
+        (frame.header.ty == receipt.ty && digest == receipt.body_digest)
+            .then(|| delivery.reply_flush.take().unwrap().receipt)
     }
 
     pub(crate) fn delivered(&self, requests: &[RequestId]) {
@@ -149,6 +193,20 @@ impl ConnectionDeadlines {
     }
 }
 
+struct WriterLifetime(Arc<ConnectionDeadlines>);
+
+impl Drop for WriterLifetime {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        self.0
+            .writer_stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for delivery in pending.values_mut() {
+            delivery.reply_flush.take();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn drain_writer<W>(
     write_half: W,
@@ -165,11 +223,26 @@ where
 /// `closing` resolves the queue stops admitting frames, even while a detached
 /// worker still holds a sender, and what is already queued gets one final
 /// write and flush bounded by [`EGRESS_SEND_MS`].
-pub(crate) async fn drain_writer_until<W>(
+pub(crate) fn drain_writer_until<W>(
     write_half: W,
-    mut rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<Frame>,
     deadlines: Arc<ConnectionDeadlines>,
     closing: impl std::future::Future<Output = ()>,
+) -> impl std::future::Future<Output = Result<(), ModuleError>>
+where
+    W: AsyncWrite + Unpin,
+{
+    // Drop outstanding receipts even if the writer is aborted before its
+    // first poll or before it reaches the reply in the queue.
+    let lifetime = WriterLifetime(deadlines);
+    async move { drain_writer_inner(write_half, rx, closing, lifetime).await }
+}
+
+async fn drain_writer_inner<W>(
+    write_half: W,
+    mut rx: mpsc::Receiver<Frame>,
+    closing: impl std::future::Future<Output = ()>,
+    lifetime: WriterLifetime,
 ) -> Result<(), ModuleError>
 where
     W: AsyncWrite + Unpin,
@@ -191,7 +264,7 @@ where
         };
         bounded(
             final_flush,
-            write_batch(&mut writer, frame, &mut rx, &deadlines),
+            write_batch(&mut writer, frame, &mut rx, &lifetime.0),
         )
         .await?;
     }
@@ -229,8 +302,10 @@ where
     let mut displays = Vec::new();
     let mut display_reads = Vec::new();
     let mut ready_prefetches = Vec::new();
+    let mut reply_flushes = Vec::new();
     if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
         delivered.push(request_id(&frame));
+        reply_flushes.extend(deadlines.prepare_reply_flush(&frame));
         ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
         if let Some(display) = deadlines.display.get() {
             displays.extend(display.prepare(&frame));
@@ -249,6 +324,7 @@ where
         };
         if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
             delivered.push(request_id(&frame));
+            reply_flushes.extend(deadlines.prepare_reply_flush(&frame));
             ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
             if let Some(display) = deadlines.display.get() {
                 displays.extend(display.prepare(&frame));
@@ -264,6 +340,9 @@ where
         .await
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     deadlines.delivered(&delivered);
+    for receipt in reply_flushes {
+        let _ = receipt.send(());
+    }
     for triggers in ready_prefetches {
         triggers.prefetch_sent();
     }
