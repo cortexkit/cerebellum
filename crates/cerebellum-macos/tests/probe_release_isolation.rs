@@ -42,7 +42,11 @@ fn release_build_does_not_enable_the_cft_parent_probe() {
         .expect("the default computer-use feature is defined");
     assert!(
         computer_use.split(',').map(str::trim).all(|entry| {
-            entry.starts_with("\"dep:") || entry == "\"objc2-core-foundation/default\""
+            entry.starts_with("\"dep:")
+                || matches!(
+                    entry,
+                    "\"objc2-core-foundation/default\"" | "\"objc2-foundation/default\""
+                )
         }),
         "the default computer-use feature must enable only dependencies, not probe features"
     );
