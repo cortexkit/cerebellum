@@ -18,6 +18,7 @@ const READ_METHODS = new Set([
 // for the exact native focus-check function documented as HAS_FOCUS in PROTOCOL.md.
 const INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded"]);
 export const NATIVE_SELECT_METHOD = "Extension.chooseNativeOption";
+export const FRAME_RECTS_METHOD = "Extension.frameRects";
 
 export function classifyCommand(command) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the extension together");
@@ -28,6 +29,13 @@ export function classifyCommand(command) {
   if (command.method === "Extension.settle") {
     const { ms, quiet_ms } = command.params;
     if (command.frame_id || Object.keys(command.params).length !== 2 || !Number.isSafeInteger(ms) || ms < 0 || ms > 30000 || !Number.isSafeInteger(quiet_ms) || quiet_ms < 1 || quiet_ms > 2000) throw new Refusal("invalid_command");
+    return "read";
+  }
+  if (command.method === FRAME_RECTS_METHOD) {
+    const { frames, hidden } = command.params;
+    const id = value => typeof value === "string" && value.length > 0 && value.length <= 256;
+    if (command.frame_id || Object.keys(command.params).length !== 2 || !Array.isArray(frames) || !frames.length || frames.length > 256 || !Array.isArray(hidden) || hidden.length >= frames.length
+        || !frames.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(id)) || !hidden.every(id)) throw new Refusal("invalid_command");
     return "read";
   }
   if (command.method === NATIVE_SELECT_METHOD) {

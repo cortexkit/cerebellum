@@ -36,6 +36,8 @@ Refs last while their element exists on the same page. They go stale when the pa
 - `browser: "user"` is the person's signed-in Chrome, through the CortexKit extension. You see only tabs in its Agent group: ones the person hands you and ones you open. `open_tab` opens a background tab (with a `url`, the site is checked first). `status` lists handed tabs; `claim_tab` with a `tab` handle takes one. Every page action there needs `tab`. `close` takes no arguments; it releases your tabs and never closes them. `launch`, `present`, `resume`, `import_login`, `capture_login` and `fill_login` refuse here.
 - Both browsers support `wait: "settle"` on navigate, snapshot and screenshot. A timeout does not mean input failed; the page may still be changing. Approvals in the person's Chrome are separate from your own browser's.
 - Prefer asking the person to hand you a tab over opening their private sites in your own browser.
+- In the person's Chrome, text reads mask some field values as a help, not a promise: a picture can still show them. Ask the person to approve the embedded site if you need to read it.
+- When a page in the person's Chrome asks them to sign in or confirm (for example a password or sudo prompt), tell the person and wait for them to do it; never fill it in or navigate away to avoid it.
 
 ## Approval levels
 

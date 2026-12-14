@@ -16,5 +16,6 @@
   "DOM.getNodeForLocation",
   "DOM.getFrameOwner",
   "Runtime.enable",
-  "Extension.settle"
+  "Extension.settle",
+  "Extension.frameRects"
 ]

@@ -345,6 +345,10 @@ impl FrameReadFailure {
         refusal(&format!("frame_{}", self.label()))
     }
 
+    fn marker(self) -> String {
+        format!("[embedded frame not readable: {}]", self.label())
+    }
+
     fn from_reply(reply: &Value) -> Option<Self> {
         match reply["reason"].as_str()? {
             "frame_ambiguous" => Some(Self::Ambiguous),
@@ -1738,7 +1742,7 @@ fn collect_frames(
         unreadable.insert(id.clone(), reason);
     }
     // Sandboxed documents can have an opaque origin even at an HTTPS URL.
-    // Reads belong to the top-page grant; input must use Chrome's actual origin.
+    // Reads and input both use Chrome's effective origin, not just the URL.
     let frame_origin = if let Some(security_origin) = frame["securityOrigin"].as_str() {
         origin(security_origin).unwrap_or_else(|_| "null".into())
     } else if matches!(url.as_str(), "about:blank" | "about:srcdoc") {
@@ -2913,7 +2917,15 @@ async fn serve_inner(
         } else {
             None
         };
-        let mut reply = capture(&context, tab, args, &observed, &once, zoom.as_ref()).await?;
+        let mut reply = capture(
+            &context,
+            tab,
+            args,
+            &observed,
+            (&once).into(),
+            zoom.as_ref(),
+        )
+        .await?;
         if let Some(settled) = settlement {
             state_text::action_report::mark_settlement(&mut reply, settled);
         }
@@ -3064,7 +3076,7 @@ async fn read_landed_page(
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
     bind_observer_continuity(landed.observer_continuity);
-    let refused = match capture(context, tab, args, &landed, once, None).await {
+    let refused = match capture(context, tab, args, &landed, once.into(), None).await {
         Err(refused) if refused["reason"] == "observer_unavailable" => refused,
         read => return read,
     };
@@ -3073,7 +3085,7 @@ async fn read_landed_page(
         return Err(refused);
     }
     bind_observer_continuity(again.observer_continuity);
-    capture(context, tab, args, &again, once, None).await
+    capture(context, tab, args, &again, once.into(), None).await
 }
 
 fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
@@ -3113,13 +3125,13 @@ async fn capture(
     tab: &str,
     args: &Value,
     document: &Document,
-    once: &InvocationGrant,
+    grants: frame_privacy::ReadGrants<'_>,
     zoom: Option<&Snapshot>,
 ) -> Result<Value, Value> {
     let mut retry_document = None;
     for attempt in 0..2 {
         let current = retry_document.as_ref().unwrap_or(document);
-        let result = capture_attempt(context, tab, args, current, once, zoom, attempt != 0)
+        let result = capture_attempt(context, tab, args, current, grants, zoom, attempt != 0)
             .await
             .map_err(|mut reply| {
                 if args.get("zoom").is_some() && reply["reason"] == "cdp_error" {
@@ -3154,12 +3166,12 @@ fn mark_unreadable_frame(
     facts: &mut HashMap<String, state_text::NodeFacts>,
     frame_id: &str,
     owner_index: Option<usize>,
-    reason: FrameReadFailure,
+    name: String,
 ) {
     let marker = crate::snapshot_store::AxRecord {
         depth: owner_index.map_or(1, |index| records[index].depth),
         role: "StaticText".into(),
-        name: format!("[embedded frame not readable: {}]", reason.label()),
+        name,
         value: None,
         reference: None,
     };
@@ -3190,7 +3202,7 @@ async fn capture_attempt(
     tab: &str,
     args: &Value,
     document: &Document,
-    once: &InvocationGrant,
+    grants: frame_privacy::ReadGrants<'_>,
     zoom: Option<&Snapshot>,
     allow_partial_change: bool,
 ) -> Result<Value, Value> {
@@ -3211,6 +3223,9 @@ async fn capture_attempt(
     let mut zoom_target = None;
     let mut zoom_notice = String::new();
     let mut omitted_frames = 0;
+    let top_origin = origin(&document.committed.url)?;
+    let hidden = frame_privacy::hidden(context, document, grants);
+    let mut excluded = BTreeSet::new();
     let zoom_ref = args["zoom"].as_str();
     let expected_zoom =
         zoom.and_then(|snapshot| zoom_ref.and_then(|reference| snapshot.refs.get(reference)));
@@ -3231,26 +3246,21 @@ async fn capture_attempt(
         return Err(refusal("frame_changed"));
     }
     for frame in &document.frames {
-        if frame.parent_id.as_ref().is_some_and(|id| {
-            document.unreadable_frames.contains_key(id)
-                && document
-                    .frames
-                    .iter()
-                    .any(|parent| &parent.frame_id == id && parent.parent_id.is_some())
-        }) {
+        if frame
+            .parent_id
+            .as_deref()
+            .is_some_and(|id| excluded.contains(id))
+        {
+            excluded.insert(frame.frame_id.as_str());
             continue;
         }
         if records.len() >= crate::snapshot_store::MAX_REFS {
             refs_truncated = true;
         }
-        if !context.granted(
-            &origin(&document.committed.url)?,
-            Severity::new(1, false, false),
-            &BTreeSet::new(),
-            Some(once),
-        ) {
-            continue;
+        if !grants.covers(context, &top_origin) {
+            return Err(refusal("landing_site_not_authorized"));
         }
+        let denied = hidden.get(frame.frame_id.as_str()).and_then(Option::as_ref);
         let owner_index = {
             if let Some(parent_id) = &frame.parent_id {
                 let parent = document
@@ -3279,8 +3289,11 @@ async fn capture_attempt(
                             &mut facts,
                             &frame.frame_id,
                             None,
-                            FrameReadFailure::from_reply(&reply).unwrap(),
+                            denied.cloned().unwrap_or_else(|| {
+                                FrameReadFailure::from_reply(&reply).unwrap().marker()
+                            }),
                         );
+                        excluded.insert(frame.frame_id.as_str());
                         omitted_frames += 1;
                         continue;
                     }
@@ -3315,15 +3328,17 @@ async fn capture_attempt(
             }
         }
         if frame.parent_id.is_some() {
-            if let Some(reason) = document
-                .unreadable_frames
-                .get(&frame.frame_id)
-                .copied()
-                .or_else(|| {
-                    (owner_index.is_none() || records.len() >= crate::snapshot_store::MAX_REFS)
-                        .then_some(FrameReadFailure::Stale)
-                })
-            {
+            if let Some(marker) = denied.cloned().or_else(|| {
+                document
+                    .unreadable_frames
+                    .get(&frame.frame_id)
+                    .copied()
+                    .or_else(|| {
+                        (owner_index.is_none() || records.len() >= crate::snapshot_store::MAX_REFS)
+                            .then_some(FrameReadFailure::Stale)
+                    })
+                    .map(FrameReadFailure::marker)
+            }) {
                 mark_unreadable_frame(
                     &mut records,
                     &mut record_frames,
@@ -3331,8 +3346,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    reason,
+                    marker,
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3368,8 +3384,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    FrameReadFailure::from_reply(&reply).unwrap(),
+                    FrameReadFailure::from_reply(&reply).unwrap().marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3406,8 +3423,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    FrameReadFailure::Stale,
+                    FrameReadFailure::Stale.marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3434,8 +3452,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     Some(index),
-                    FrameReadFailure::Stale,
+                    FrameReadFailure::Stale.marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3654,7 +3673,7 @@ async fn capture_attempt(
                 &mut facts,
                 &frame_id,
                 Some(index),
-                FrameReadFailure::Stale,
+                FrameReadFailure::Stale.marker(),
             );
             omitted_frames += 1;
         }
@@ -3665,14 +3684,25 @@ async fn capture_attempt(
             .unreadable_frames
             .contains_key(&reference.frame.frame_id)
             || records.iter().zip(&record_frames).any(|(record, frame)| {
-                frame == &reference.frame.frame_id
-                    && record.name.starts_with("[embedded frame not readable:")
+                frame == &reference.frame.frame_id && frame_privacy::is_marker(&record.name)
             })
+            || hidden.contains_key(reference.frame.frame_id.as_str())
     });
     let observed = context.document(tab).await?;
     observed.check_observer(Some(document.observer_continuity))?;
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
+    }
+    if !grants.covers(context, &top_origin)
+        || !document
+            .frames
+            .iter()
+            .filter(|frame| {
+                frame.parent_id.is_some() && !excluded.contains(frame.frame_id.as_str())
+            })
+            .all(|frame| grants.covers(context, &frame.origin))
+    {
+        return Err(refusal("frame_tree_changed"));
     }
     if let Some(requested) = zoom_ref.filter(|_| zoom_target.is_none() && !omitted_zoom) {
         let text = state_text::missing_zoom(
@@ -3773,7 +3803,7 @@ async fn capture_attempt(
                 &mut facts,
                 &frame.frame_id,
                 owner_index,
-                reason,
+                reason.marker(),
             );
         }
         let mut markers = BTreeSet::new();
@@ -3782,8 +3812,7 @@ async fn capture_attempt(
             .zip(std::mem::take(&mut record_frames));
         for (record, owner) in pairs {
             if !changed.contains(&owner)
-                || (record.name.starts_with("[embedded frame not readable:")
-                    && markers.insert(owner.clone()))
+                || (frame_privacy::is_marker(&record.name) && markers.insert(owner.clone()))
             {
                 records.push(record);
                 record_frames.push(owner);
@@ -3863,7 +3892,7 @@ async fn capture_attempt(
         snapshot.outline = Some(outline);
     }
     let filter_matched = rendered.filter_matched;
-    let (text, text_truncated) = if args["mode"] == "dom_full" {
+    let (mut text, mut text_truncated) = if args["mode"] == "dom_full" {
         let mut seen = BTreeSet::new();
         let mut documents = Vec::new();
         for frame in document.frames.iter().chain(&observed.frames) {
@@ -3874,8 +3903,7 @@ async fn capture_attempt(
                 continue;
             }
             if let Some((marker, _)) = records.iter().zip(&record_frames).find(|(record, owner)| {
-                *owner == &frame.frame_id
-                    && record.name.starts_with("[embedded frame not readable:")
+                *owner == &frame.frame_id && frame_privacy::is_marker(&record.name)
             }) {
                 documents.push(marker.name.as_str());
             } else if let Some((_, html)) = html.iter().find(|(owner, _)| owner == &frame.frame_id)
@@ -3885,7 +3913,7 @@ async fn capture_attempt(
         }
         for (record, frame) in records.iter().zip(&record_frames) {
             if !seen.contains(frame)
-                && record.name.starts_with("[embedded frame not readable:")
+                && frame_privacy::is_marker(&record.name)
                 && expected_zoom.is_none_or(|reference| &reference.frame.frame_id == frame)
             {
                 documents.push(record.name.as_str());
@@ -3896,18 +3924,31 @@ async fn capture_attempt(
             .filter_map(|record| {
                 let reference = record.reference.as_ref()?;
                 snapshot.refs.get(reference)?;
-                Some(DomLandmark {
-                    role: &record.role,
+                Some((
+                    record,
                     reference,
-                    markup: landmark_html.get(reference)?,
-                })
+                    dom_layout::strip_frame_owners(
+                        landmark_html.get(reference)?,
+                        omitted_frames != 0,
+                    ),
+                ))
+            })
+            .collect();
+        let landmarks: Vec<_> = landmarks
+            .iter()
+            .map(|(record, reference, markup)| DomLandmark {
+                role: &record.role,
+                reference,
+                markup,
             })
             .collect();
         while zoom_notice.len() > max_bytes {
             zoom_notice.pop();
         }
         let max_bytes = max_bytes.saturating_sub(zoom_notice.len());
-        let layout = dom_layout::lay_out(&documents.join("\n"), &landmarks, max_bytes);
+        let documents = documents.join("\n");
+        let documents = dom_layout::strip_frame_owners(&documents, omitted_frames != 0);
+        let layout = dom_layout::lay_out(&documents, &landmarks, max_bytes);
         snapshot
             .refs
             .retain(|reference, _| layout.named_refs.contains(reference));
@@ -3926,6 +3967,17 @@ async fn capture_attempt(
             rendered.cut_bytes > 0 || rendered.cut_lines > 0,
         )
     };
+    let approval_markers = records
+        .iter()
+        .zip(&record_frames)
+        .filter_map(|(record, frame)| {
+            hidden
+                .get(frame.as_str())
+                .and_then(Option::as_deref)
+                .filter(|marker| *marker == record.name)
+        });
+    text_truncated |=
+        frame_privacy::disclose_missing_markers(&mut text, approval_markers, max_bytes);
     let truncated = ax_truncated || refs_truncated || text_truncated;
     context.target().retain(id.clone(), snapshot);
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"state_text":text,"input_dispatched":false,"truncated":truncated,"refs_truncated":refs_truncated});
@@ -3943,6 +3995,8 @@ async fn capture_attempt(
         reply["remedy"] = json!(state_text::capture_cut_notice(&filters));
     } else if truncated {
         reply["remedy"] = json!(state_text::BYTE_CUT_NOTICE);
+    } else if hidden.values().any(Option::is_some) {
+        reply["remedy"] = json!(frame_privacy::APPROVAL_REMEDY);
     } else if args["mode"] != "dom_full"
         && records.iter().all(|record| record.role == "RootWebArea")
     {
@@ -4491,6 +4545,7 @@ mod revision;
 mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
+mod frame_privacy;
 mod input;
 mod navigation_guard;
 mod observer;

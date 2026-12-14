@@ -299,6 +299,7 @@ async fn passive_row_descendant_does_not_intercept_but_other_controls_do() {
 #[tokio::test]
 async fn point_in_child_checks_top_screenshot_viewport_and_reports_actual_resize() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
     let tab = fixture.claim(1).await;
     let (image, _) = fixture
         .call(

@@ -1,6 +1,7 @@
 import { bounded, Refusal } from "./errors.mjs";
 
 const frameUrl = frame => frame.url + (frame.urlFragment && !frame.url.includes("#") ? frame.urlFragment : "");
+const layoutChanges = new Set(["DOM.documentUpdated", "DOM.attributeModified", "DOM.attributeRemoved", "DOM.characterDataModified", "DOM.childNodeInserted", "DOM.childNodeRemoved", "DOM.childNodeCountUpdated", "DOM.shadowRootPushed", "DOM.shadowRootPopped", "DOM.distributedNodesUpdated"]);
 
 // Frame ids from CDP and webNavigation are unrelated. A URL alone is not an
 // identity: sibling frames can load the same page, including after navigation.
@@ -42,8 +43,10 @@ export class Frames {
     this.sessions = new Map();
     this.pending = new Set();
     this.failures = new Set();
+    this.layoutRevision = 0;
     this.listener = (source, method, params) => {
       if (source.tabId !== state.tabId || source.sessionId && ![...this.sessions.values()].some(session => session.sessionId === source.sessionId)) return;
+      if (layoutChanges.has(method)) this.layoutRevision++;
       if (method === "Target.detachedFromTarget") {
         this.navigationGuard?.forget(params.sessionId);
         for (const [id, session] of this.sessions) if (session.sessionId === params.sessionId) this.sessions.delete(id);
@@ -161,7 +164,9 @@ export class Frames {
         if (parent?.unreadable_reason) frame.unreadable_reason = parent.unreadable_reason;
       }
     }
-    return { tree, mappings };
+    const complete = !treeChanged && signature(before) === signature(after) && Array.isArray(after)
+      && mappings.length === after.length && mappings.every(frame => !frame.unreadable_reason);
+    return { tree, mappings, complete };
   }
 
   async resolve(command, rootRead = false) {

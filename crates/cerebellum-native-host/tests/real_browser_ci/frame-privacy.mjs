@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Frames } from "../../../../extension/frames.mjs";
+import { screenshotFrameRects } from "../../../../extension/screenshot-frames.mjs";
+
+async function serve(t, host, markup) {
+  const server = createServer((_, response) => {
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end(markup);
+  });
+  server.listen(0, host);
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return `http://${host}:${server.address().port}/`;
+}
+
+// Adapt real Chrome DevTools Protocol sessions to the extension's debugger API.
+// The webNavigation fixture inventory is separate from Chrome's iframe targets.
+function debuggerPipe(browser, navigation) {
+  const pending = new Map();
+  const events = new EventEmitter();
+  let serial = 0;
+  let rootSession;
+  let buffer = "";
+  browser.stdio[4].setEncoding("utf8").on("data", chunk => {
+    buffer += chunk;
+    let end;
+    while ((end = buffer.indexOf("\0")) >= 0) {
+      const message = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (message.id) {
+        const reply = pending.get(message.id);
+        pending.delete(message.id);
+        if (reply) message.error ? reply.reject(new Error(JSON.stringify(message.error))) : reply.resolve(message.result);
+      } else {
+        const source = { tabId: 1, sessionId: message.sessionId === rootSession ? undefined : message.sessionId };
+        events.emit("cdp", source, message.method, message.params);
+      }
+    }
+  });
+  function send(method, params, sessionId) {
+    const id = ++serial;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0", error => {
+        if (error) { pending.delete(id); reject(error); }
+      });
+    });
+  }
+  browser.once("exit", () => {
+    for (const reply of pending.values()) reply.reject(new Error("Chrome exited"));
+    pending.clear();
+  });
+  return {
+    async attach() {
+      const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+      ({ sessionId: rootSession } = await send("Target.attachToTarget", { targetId, flatten: true }));
+    },
+    debugger: {
+      sendCommand: (target, method, params) => send(method, params, target.sessionId ?? rootSession),
+      onEvent: { addListener: fn => events.on("cdp", fn), removeListener: fn => events.off("cdp", fn) },
+    },
+    webNavigation: { getAllFrames: async () => navigation },
+  };
+}
+
+test("Chrome cross-origin iframe has verified screenshot pixels and rejects a transform", { timeout: 25_000 }, async t => {
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  const fixture = process.env.CK_FRAME_MASK_FIXTURE;
+  assert.ok(fixture);
+  const childUrl = await serve(t, "127.0.0.2", '<!doctype html><body style="background:lime"></body>');
+  const rootUrl = await serve(t, "127.0.0.1", `<!doctype html><body style="background:red"><iframe src="${childUrl}" style="position:absolute;left:20px;top:20px;width:50px;height:50px;border:0"></iframe></body>`);
+  const profile = await mkdtemp(join(tmpdir(), "ck-frame-privacy-"));
+  const browser = spawn("/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
+    "--disable-background-networking", "--no-proxy-server", "--site-per-process", "--remote-debugging-pipe",
+    `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  t.after(async () => {
+    if (browser.exitCode === null && browser.signalCode === null && browser.pid) {
+      browser.kill();
+      await once(browser, "exit");
+    }
+    await rm(profile, { force: true, recursive: true });
+  });
+  const chrome = debuggerPipe(browser, [{ frameId: 0, parentFrameId: -1, url: rootUrl }, { frameId: 1, parentFrameId: 0, url: childUrl }]);
+  await chrome.attach();
+  const state = { tabId: 1 };
+  const frames = new Frames(chrome, state, async () => {});
+  t.after(() => frames.close());
+  const send = (method, params) => chrome.debugger.sendCommand(state, method, params);
+  await frames.start();
+  await send("Page.navigate", { url: rootUrl });
+  let mapping;
+  for (let tries = 0; tries < 100; tries++) {
+    if ((await send("Runtime.evaluate", { expression: "document.readyState", returnByValue: true })).result.value === "complete") {
+      const candidate = await frames.read();
+      if (candidate.complete && candidate.mappings.some(frame => frame.parent_id)) { mapping = candidate; break; }
+    }
+    await sleep(50);
+  }
+  assert.ok(mapping, "Chrome never exposed the committed iframe");
+  const child = mapping.mappings.find(frame => frame.parent_id);
+  assert.notEqual(child.session_id, "root", "the fixture must capture an out-of-process iframe");
+  const expected = { frames: mapping.mappings.map(frame => [frame.frame_id, frame.loader_id]), hidden: [child.frame_id] };
+  const before = await screenshotFrameRects(frames, expected);
+  assert.deepEqual(before.rects, [[20, 20, 70, 70]]);
+  const shot = (x, y, size) => send("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false, clip: { x, y, width: size, height: size, scale: 1 } });
+  const whole = (await shot(0, 0, 100)).data;
+  const region = (await shot(45, 45, 50)).data;
+  assert.deepEqual(await screenshotFrameRects(frames, expected), before);
+  await send("Runtime.evaluate", { expression: "document.querySelector('iframe').style.transform='rotate(5deg)'" });
+  await assert.rejects(screenshotFrameRects(frames, expected), { reason: "screenshot_not_ready" });
+  await writeFile(fixture, JSON.stringify({ whole, region }));
+});

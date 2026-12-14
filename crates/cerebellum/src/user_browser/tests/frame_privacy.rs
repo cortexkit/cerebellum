@@ -1,0 +1,255 @@
+use super::*;
+use crate::agent_grants::{BrowserTarget, GrantSubject};
+use base64::Engine as _;
+
+pub(super) const CHILD_URL: &str = "https://ungranted.example/secret";
+const MARKER: &str = "[Embedded content from ungranted.example — not approved]";
+
+pub(super) fn seed_child(fixture: &Fixture, level: u8) {
+    agent_enforcement::seed_level(
+        fixture.planes.management.unified_agent_grants().unwrap(),
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin("https://ungranted.example".into()),
+        level,
+    );
+}
+
+pub(super) fn picture_rects(command: &Value, moving: bool, result_index: usize) -> Value {
+    let left = if moving && result_index > 1 { 21 } else { 20 };
+    let rects: Vec<_> = command["params"]["hidden"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| {
+            assert_eq!(frame, "foreign");
+            [left, 20, 70, 70]
+        })
+        .collect();
+    json!({"rects": rects})
+}
+
+#[tokio::test]
+async fn unapproved_frame_is_hidden_across_text_modes_and_filters() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(CHILD_URL.into());
+        state.outer_html.insert(("main".into(), 1), (
+            "<main>top markup<iframe srcdoc='inline private child'>fallback private child</iframe></main>"
+        ).into());
+    }
+    let tab = fixture.claim(1).await;
+    for mode in ["actionable", "ax", "dom_full"] {
+        let (reply, _) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"snapshot","tab":tab,"mode":mode}),
+                "allow_30m",
+            )
+            .await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains(MARKER), "{mode}: {text}");
+        assert!(!text.contains("Child message"), "{mode}: {text}");
+        assert!(!text.contains("child field value"), "{mode}: {text}");
+        assert!(!text.contains("private child"), "{mode}: {text}");
+    }
+    let (filtered, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"snapshot","tab":tab,"text_filter":"Child message"}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(filtered["outcome"], "ok", "{filtered}");
+    let text = filtered["state_text"].as_str().unwrap();
+    assert!(text.contains(MARKER), "{text}");
+    assert!(!fixture
+        .state
+        .lock()
+        .unwrap()
+        .captures
+        .contains(&"foreign".into()));
+}
+
+#[tokio::test]
+async fn action_readback_never_repeats_a_frame_whose_approval_was_revoked() {
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
+    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let child = agent_enforcement::seed_level(
+        store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin("https://ungranted.example".into()),
+        authorization::OBSERVE,
+    );
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert!(snapshot["state_text"]
+        .as_str()
+        .unwrap()
+        .contains("Child message"));
+    store.revoke(&child, store.now_ms()).unwrap();
+    let (reply, cards) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "deny",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert!(cards.is_empty());
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains(MARKER), "{text}");
+    assert!(!text.contains("Child message"), "{text}");
+}
+
+#[tokio::test]
+async fn separately_approved_cross_origin_fields_are_readable_and_zoomable() {
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
+    seed_child(&fixture, authorization::OBSERVE);
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(snapshot["omitted_frames"].is_null());
+    let text = snapshot["state_text"].as_str().unwrap();
+    assert!(text.contains("Child message"));
+    assert!(text.contains("child field value"));
+    assert!(!text.contains("FOREIGN"));
+    for label in ["Child message", "Embedded page"] {
+        let (zoom, cards) = fixture.call(1, json!({"browser":"user","action":"snapshot","tab":tab,"zoom":reference(&snapshot,label)}), "deny").await;
+        assert_eq!(zoom["outcome"], "ok", "{zoom}");
+        assert!(cards.is_empty());
+        assert!(zoom["state_text"]
+            .as_str()
+            .unwrap()
+            .contains("Child message"));
+    }
+    let state = fixture.planes.user_browser.target().state();
+    let retained = &state.snapshots[snapshot["snapshot_id"].as_str().unwrap()];
+    assert!(retained
+        .refs
+        .values()
+        .any(
+            |reference| reference.frame.parent_id.as_deref() == Some("main")
+                && reference.frame.frame_id == "foreign"
+                && reference.frame.session_id == "child-target"
+        ));
+}
+
+#[tokio::test]
+async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
+    for (subject, origin, visible) in [
+        (
+            GrantSubject::Domain("example.com".into()),
+            "https://child.example.com",
+            true,
+        ),
+        (GrantSubject::AllSites, "https://example.net", true),
+        (GrantSubject::AllSites, "https://192.168.1.1", false),
+        (GrantSubject::AllSites, "https://example.net:8443", false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().child_url_override = Some(origin.into());
+        agent_enforcement::seed_level(
+            fixture.planes.management.unified_agent_grants().unwrap(),
+            BrowserTarget::UserBrowser,
+            subject,
+            authorization::OBSERVE,
+        );
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert!(cards.is_empty());
+        assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+        assert_eq!(
+            snapshot["state_text"]
+                .as_str()
+                .unwrap()
+                .contains("Child message"),
+            visible,
+            "{origin}: {snapshot}"
+        );
+    }
+}
+
+fn red_png(size: u32) -> String {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, size, size);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&[255, 0, 0].repeat((size * size) as usize))
+        .unwrap();
+    writer.finish().unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn pixel(reply: &Value, x: usize, y: usize) -> [u8; 3] {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(reply["image"]["data_b64"].as_str().unwrap())
+        .unwrap();
+    let mut reader = png::Decoder::new(bytes.as_slice()).read_info().unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    let channels = info.color_type.samples();
+    assert!(matches!(channels, 3 | 4));
+    bytes[y * info.line_size + channels * x..][..3]
+        .try_into()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
+    let fixture = Fixture::new();
+    let inputs = std::env::var_os("CK_FRAME_MASK_FIXTURE")
+        .map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap());
+    let whole_png = inputs
+        .as_ref()
+        .map_or_else(|| red_png(100), |v| v["whole"].as_str().unwrap().into());
+    let region_png = inputs
+        .as_ref()
+        .map_or_else(|| red_png(50), |v| v["region"].as_str().unwrap().into());
+    if inputs.is_some() {
+        assert_eq!(
+            pixel(&json!({"image":{"data_b64":whole_png}}), 40, 35),
+            [0, 255, 0],
+            "the real capture must contain the child pixel before painting"
+        );
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(CHILD_URL.into());
+        state.screenshot_viewport = Some((100, 100));
+        state.screenshot_images = [whole_png, region_png, red_png(100)].into();
+    }
+    let tab = fixture.claim(1).await;
+    let whole = json!({"browser":"user","action":"screenshot","tab":tab});
+    let (image, _) = fixture.call(1, whole.clone(), "allow_30m").await;
+    assert_eq!(image["outcome"], "ok", "{image}");
+    assert_eq!(pixel(&image, 40, 35), [0, 0, 0]);
+    assert_eq!(pixel(&image, 10, 10), [255, 0, 0]);
+    let clip = fixture
+        .state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .find(|step| step["method"] == "Page.captureScreenshot")
+        .unwrap()["params"]["clip"]
+        .clone();
+    assert_eq!(
+        clip,
+        json!({"x":0.0,"y":0.0,"width":100.0,"height":100.0,"scale":1.0})
+    );
+    let (region, _) = fixture.call(1, json!({"browser":"user","action":"screenshot","tab":tab,"snapshot_id":image["snapshot_id"],"region":{"x":45,"y":45,"width":50,"height":50}}), "deny").await;
+    assert_eq!(region["outcome"], "ok", "{region}");
+    assert_eq!(pixel(&region, 0, 0), [0, 0, 0]);
+    assert_eq!(pixel(&region, 30, 30), [255, 0, 0]);
+    fixture.state.lock().unwrap().moving_child = true;
+    let (refused, _) = fixture.call(1, whole, "deny").await;
+    assert_eq!(refused["reason"], "screenshot_not_ready", "{refused}");
+    assert!(refused.get("image").is_none());
+    assert!(refused.get("snapshot_id").is_none());
+}

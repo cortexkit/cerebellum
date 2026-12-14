@@ -251,6 +251,7 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
 - `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
+- `Extension.frameRects` (local read-only screenshot geometry check)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -282,6 +283,14 @@ and its iframe targets before dispatch, and disables it at the end of settle
 or on cleanup. Each redirect hop is checked independently. The reply reports
 `navigation_settled`; a confirmed block instead refuses with
 `navigation_blocked` and the target's HTTP(S) `origin`, never its URL path.
+
+`Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
+expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
+iframe in each hidden branch. The adapter verifies its live frame inventory and
+layout owners, then returns top-viewport CSS rectangles for the named frames.
+The paired reads around screenshot capture must agree, including the observed
+DOM mutation counter. Cerebellum paints the returned rectangles on the PNG.
+The adapter does not hide or alter elements in the person's tab.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.

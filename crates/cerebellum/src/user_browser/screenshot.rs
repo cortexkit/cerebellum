@@ -1,6 +1,17 @@
 use super::*;
 use crate::browser::navigation::{screenshot_clip_scale, SCREENSHOT_SCALE_STEPS};
 use crate::browser::screenshot_frame::{clip_params, fits_model, PixelRegion};
+use base64::Engine as _;
+
+pub(super) const FRAME_RECTS: &str = "Extension.frameRects";
+const GEOMETRY_REMEDY: &str =
+    "Chrome could not verify the bounds of hidden embedded content. Read a text snapshot instead.";
+
+fn geometry_unavailable() -> Value {
+    let mut reply = refusal("screenshot_not_ready");
+    reply["remedy"] = json!(GEOMETRY_REMEDY);
+    reply
+}
 
 pub(super) async fn capture(
     context: &Context<'_>,
@@ -9,14 +20,20 @@ pub(super) async fn capture(
     document: &Document,
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
-    if !context.granted(
-        &origin(&document.committed.url)?,
-        Severity::new(1, false, false),
-        &BTreeSet::new(),
-        Some(once),
-    ) {
+    let grants = frame_privacy::ReadGrants::from(once);
+    let top_origin = origin(&document.committed.url)?;
+    if !grants.covers(context, &top_origin) {
         return Err(refusal("landing_site_not_authorized"));
     }
+    let hidden = frame_privacy::hidden(context, document, grants);
+    let roots: Vec<_> = hidden
+        .iter()
+        .filter_map(|(id, name)| name.as_ref().map(|_| id))
+        .collect();
+    let rect_params = json!({
+        "frames":document.frames.iter().map(|frame| (&frame.frame_id, &frame.loader_id)).collect::<Vec<_>>(),
+        "hidden":roots,
+    });
     let metrics = context
         .cdp(
             tab,
@@ -73,7 +90,9 @@ pub(super) async fn capture(
         };
         let scale = initial_scale * step;
         let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
-        if region.is_some() || scale < 1.0 {
+        // An unclipped surface can include scrollbars outside the CSS viewport.
+        // Pin the bitmap to the same CSS bounds whenever we have to paint it.
+        if region.is_some() || scale < 1.0 || !roots.is_empty() {
             let page_origin = (
                 viewport["pageX"].as_f64().ok_or_else(|| {
                     protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageX")
@@ -91,18 +110,28 @@ pub(super) async fn capture(
                 Some(document.interaction),
                 vec![
                     command("Page.getLayoutMetrics", json!({})),
+                    command(FRAME_RECTS, rect_params.clone()),
                     command("Page.captureScreenshot", params),
+                    command(FRAME_RECTS, rect_params.clone()),
                     command("Page.getLayoutMetrics", json!({})),
                 ],
             )
             .await?;
-        for read in [&capture.results[0], &capture.results[2]] {
+        for read in [&capture.results[0], &capture.results[4]] {
             check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
+        }
+        if capture.results[1] != capture.results[3] {
+            return Err(geometry_unavailable());
+        }
+        let rects: Vec<[f64; 4]> = serde_json::from_value(capture.results[1]["rects"].clone())
+            .map_err(|_| geometry_unavailable())?;
+        if rects.len() != roots.len() {
+            return Err(geometry_unavailable());
         }
         // Chrome normally returns PNG data without a CSS rectangle; the bitmap
         // alone cannot prove its offset. If a rectangle is supplied it must
         // describe the requested clip, independent of the PNG's resolution.
-        if let (Some(requested), Some(actual)) = (&requested_clip, capture.results[1].get("clip")) {
+        if let (Some(requested), Some(actual)) = (&requested_clip, capture.results[2].get("clip")) {
             if ["x", "y", "width", "height"]
                 .into_iter()
                 .any(|key| requested[key].as_f64() != actual[key].as_f64())
@@ -110,15 +139,24 @@ pub(super) async fn capture(
                 return Err(refusal("screenshot_not_ready"));
             }
         }
-        let bitmap = capture.results[1]["data"]
+        let bitmap = capture.results[2]["data"]
             .as_str()
             .ok_or_else(|| protocol_field_error("Page.captureScreenshot", "data"))?;
         let decoded = crate::coordinate::validate_png_base64_dimensions(bitmap)
             .map_err(|_| refusal("screenshot_not_ready"))?;
         let (w, h) = (decoded.width_px(), decoded.height_px());
         let fits = fits_model(w, h);
-        if fits && bitmap.len() <= max_bytes {
-            break (bitmap.to_owned(), scale, u64::from(w), u64::from(h));
+        if fits {
+            let bitmap = if rects.is_empty() {
+                bitmap.to_owned()
+            } else {
+                let painted =
+                    paint_png(&decoded, frame, &rects).ok_or_else(geometry_unavailable)?;
+                base64::engine::general_purpose::STANDARD.encode(painted)
+            };
+            if bitmap.len() <= max_bytes {
+                break (bitmap, scale, u64::from(w), u64::from(h));
+            }
         }
         if !fits && !inferred_scale {
             // Legacy metrics can omit device-pixel dimensions. Use the actual
@@ -132,6 +170,13 @@ pub(super) async fn capture(
         }
     };
     confirm(context, tab, document).await?;
+    if !grants.covers(context, &top_origin)
+        || frame_privacy::hidden(context, document, grants)
+            .keys()
+            .ne(hidden.keys())
+    {
+        return Err(geometry_unavailable());
+    }
     let id = opaque("ui");
     let mut snapshot = baseline(context, tab, document);
     snapshot.image = Some(Image {
@@ -149,4 +194,64 @@ pub(super) async fn capture(
         ));
     }
     Ok(reply)
+}
+
+fn paint_png(
+    png: &crate::coordinate::ValidatedPng,
+    frame: crate::coordinate::TransformInputs,
+    rects: &[[f64; 4]],
+) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(png.as_bytes());
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    if info.width != png.width_px() || info.height != png.height_px() {
+        return None;
+    }
+    let color: &[u8] = match info.color_type {
+        png::ColorType::Grayscale => &[0],
+        png::ColorType::GrayscaleAlpha => &[0, 255],
+        png::ColorType::Rgb => &[0, 0, 0],
+        png::ColorType::Rgba => &[0, 0, 0, 255],
+        png::ColorType::Indexed => return None,
+    };
+    for &[left, top, right, bottom] in rects {
+        if ![left, top, right, bottom].into_iter().all(f64::is_finite)
+            || left >= right
+            || top >= bottom
+        {
+            return None;
+        }
+        let x = |p| (p - frame.x_input_css) * f64::from(info.width) / frame.width_input_css;
+        let y = |p| (p - frame.y_input_css) * f64::from(info.height) / frame.height_input_css;
+        // Round outward and include the shared edge pixel where Chrome's clip
+        // and compositor may round CSS coordinates differently.
+        let bounds = |start: f64, end: f64, limit: u32| {
+            let limit = f64::from(limit);
+            let start = (start.floor() - 1.0).clamp(0.0, limit) as usize;
+            let end = (end.ceil() + 1.0).clamp(0.0, limit) as usize;
+            start..end
+        };
+        let columns = bounds(x(left), x(right), info.width);
+        for row in bounds(y(top), y(bottom), info.height) {
+            let offset = row * info.line_size;
+            for pixel in pixels
+                [offset + columns.start * color.len()..offset + columns.end * color.len()]
+                .chunks_exact_mut(color.len())
+            {
+                pixel.copy_from_slice(color);
+            }
+        }
+    }
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, info.width, info.height);
+    encoder.set_color(info.color_type);
+    encoder.set_depth(info.bit_depth);
+    let mut writer = encoder.write_header().ok()?;
+    writer
+        .write_image_data(&pixels[..info.buffer_size()])
+        .ok()?;
+    writer.finish().ok()?;
+    Some(output)
 }
