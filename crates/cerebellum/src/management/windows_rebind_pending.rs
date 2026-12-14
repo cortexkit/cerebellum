@@ -400,7 +400,7 @@ pub(crate) mod fixture {
             {"elicitation_id":"assigned-by-cingulate", "state":"answered", "answered_choice_id":"allow"},
             {"elicitation_id":"next-answer", "state":"answered", "answered_choice_id":"allow"}
         ]}))).then(wire::CONSENT_ACK, Reply::Result(json!({})));
-        let desk = ConsentDesk::with_store(peer.clone(), registry);
+        let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry);
         let drain = ConsentDrain::default();
         drain.register(
             CardKind::ProfileReidentification,
