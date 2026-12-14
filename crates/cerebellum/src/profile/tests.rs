@@ -1071,12 +1071,6 @@ fn windows_profile_pin_refuses_replacement_before_adoption() {
     ));
     assert_broad_inherited(&path);
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
-    let bytes = fs::read(scratch.join(REGISTRY_FILE)).unwrap();
-    assert!(matches!(
-        registry.preview_rebind(),
-        Err(RebindRefusal::UnsupportedRegistrySchema)
-    ));
-    assert_eq!(fs::read(scratch.join(REGISTRY_FILE)).unwrap(), bytes);
     drop(registry);
     fs::remove_dir_all(scratch).unwrap();
 }

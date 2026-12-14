@@ -11,9 +11,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 const ENTRY_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-/// One entry directly inside a directory. Its attributes are read on a handle
-/// opened with `FILE_OPEN_REPARSE_POINT`, so a symbolic link or junction
-/// reports itself rather than its target.
+/// One entry directly inside a directory, with the attributes of the entry
+/// itself rather than any target of a symbolic link or junction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntryReading {
     pub name: OsString,
@@ -21,6 +20,10 @@ pub struct DirectoryEntryReading {
 }
 
 impl DirectoryEntryReading {
+    pub fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
     pub fn is_reparse_point(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }

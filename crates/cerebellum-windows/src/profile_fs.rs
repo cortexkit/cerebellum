@@ -327,33 +327,25 @@ impl HeldRoot {
 
     /// Read the owner and DACL on a root opened with `open_for_security_read`.
     pub fn owner_and_dacl(&self) -> io::Result<String> {
-        self.security_descriptor(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?
-            .owner_and_dacl()
+        owner_and_dacl(self.file())
     }
 
     /// Read the owner SID on a root opened with `open_for_security_read`.
     pub fn owner_sid(&self) -> io::Result<String> {
-        let descriptor = self.security_descriptor(OWNER_SECURITY_INFORMATION)?;
-        // The returned SID points into `descriptor`, which stays live here.
-        unsafe { sid_text(descriptor.owner()?) }
+        owner_sid(self.file())
     }
 
-    fn security_descriptor(&self, information: u32) -> io::Result<Descriptor> {
-        let mut descriptor = null_mut();
-        // The returned descriptor owns the requested security fields.
-        win32_result(unsafe {
-            GetSecurityInfo(
-                self.file().as_raw_handle(),
-                SE_FILE_OBJECT,
-                information,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut descriptor,
-            )
-        })?;
-        Ok(Descriptor(descriptor))
+    /// Open an existing directory read-only to enumerate entries and read owner and DACL.
+    pub fn inspect_profile_for_security_read(
+        &self,
+        relative: &Path,
+    ) -> Result<Option<HeldProfile>, OpenError> {
+        self.profile_entry(
+            relative,
+            false,
+            WALK_ACCESS | FILE_LIST_DIRECTORY | READ_CONTROL,
+            || {},
+        )
     }
 
     fn profile_parent<'a>(
@@ -480,6 +472,21 @@ impl HeldProfile {
 
     pub fn read_final_path(&self) -> Result<String, OpenError> {
         Ok(final_path(&self.file)?)
+    }
+
+    /// Read the owner SID on a profile opened for security inspection.
+    pub fn owner_sid(&self) -> io::Result<String> {
+        owner_sid(&self.file)
+    }
+
+    /// Read the owner and DACL on a profile opened for security inspection.
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        owner_and_dacl(&self.file)
+    }
+
+    /// Read the names and attributes reported by the held directory's enumeration.
+    pub fn read_entries(&self) -> io::Result<Vec<DirectoryEntryReading>> {
+        directory_entry_readings(&self.file)
     }
 
     /// Apply a private access-control list to the held directory, then open a
@@ -819,6 +826,35 @@ fn open_relative(
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
+fn owner_and_dacl(file: &File) -> io::Result<String> {
+    security_descriptor(file, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?
+        .owner_and_dacl()
+}
+
+fn owner_sid(file: &File) -> io::Result<String> {
+    let descriptor = security_descriptor(file, OWNER_SECURITY_INFORMATION)?;
+    // The returned SID points into `descriptor`, which stays live here.
+    unsafe { sid_text(descriptor.owner()?) }
+}
+
+fn security_descriptor(file: &File, information: u32) -> io::Result<Descriptor> {
+    let mut descriptor = null_mut();
+    // The returned descriptor owns the requested security fields.
+    win32_result(unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            information,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    })?;
+    Ok(Descriptor(descriptor))
+}
+
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // GetSecurityInfo and the SDDL converter allocate with LocalAlloc.
@@ -977,6 +1013,13 @@ fn remove_children(directory: &File, after_listing: impl FnOnce()) -> Result<(),
 }
 
 fn directory_entries(file: &File) -> io::Result<Vec<std::ffi::OsString>> {
+    Ok(directory_entry_readings(file)?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect())
+}
+
+fn directory_entry_readings(file: &File) -> io::Result<Vec<DirectoryEntryReading>> {
     use std::os::windows::ffi::OsStringExt;
     const NAME_OFFSET: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
     // A fixed, aligned buffer is reused for each batch. Each batch is copied
@@ -1028,7 +1071,10 @@ fn directory_entries(file: &File) -> io::Result<Vec<std::ffi::OsString>> {
             let name =
                 unsafe { std::slice::from_raw_parts(base.add(start).cast::<u16>(), len / 2) };
             if name != [0x2e] && name != [0x2e, 0x2e] {
-                entries.push(std::ffi::OsString::from_wide(name));
+                entries.push(DirectoryEntryReading {
+                    name: std::ffi::OsString::from_wide(name),
+                    attributes: info.FileAttributes,
+                });
             }
             if next == 0 {
                 break;
@@ -1105,3 +1151,7 @@ mod tests;
 
 mod entries;
 pub use entries::{read_directory_entries, replace_file_no_follow, DirectoryEntryReading};
+
+#[cfg(feature = "spawn-test-fixtures")]
+#[doc(hidden)]
+pub mod rebind_test_fixture;

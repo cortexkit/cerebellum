@@ -1,0 +1,393 @@
+use super::*;
+use crate::management::{
+    windows_rebind_pending::fixture as pending, ManagementPlane, PlatformResolver,
+};
+use crate::profile::{
+    stamped_bind_context, BindFacts, HeldManagedRoot, ProfileLifecycle, RegistryConfig,
+    RegistryRecord, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
+};
+use std::fs;
+use std::os::windows::fs::{symlink_dir, symlink_file};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+
+struct Fixture {
+    scratch: PathBuf,
+    old: PathBuf,
+    restored: PathBuf,
+    records: Vec<RegistryRecord>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let scratch = std::env::temp_dir().join(format!(
+            "ck-profile-rebind-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir(&scratch).unwrap();
+        let scratch = fs::canonicalize(scratch).unwrap();
+        let old = scratch.join("old");
+        let restored = scratch.join("restored");
+        let held = HeldManagedRoot::open_windows(&old, true).unwrap();
+        let registry = ProfileRegistry::from_held_root(
+            held,
+            RegistryConfig {
+                uuid_protocol_compatible: true,
+                ..RegistryConfig::default()
+            },
+        )
+        .unwrap();
+        let records = ["project-one", "project-two"]
+            .iter()
+            .map(|project| {
+                let context = stamped_bind_context(BindFacts {
+                    principal: "direct:agent".into(),
+                    conversation_key: "conversation".into(),
+                    agent_project_id: (*project).into(),
+                    session_kind: Some("primary".into()),
+                    session_kind_attested: true,
+                    profile_disposition: Some("durable".into()),
+                    effective_capability_scope: Some(vec!["browser.navigate".into()]),
+                    provenance: "daemon_attested_spec_a".into(),
+                })
+                .unwrap();
+                let (record, held) = registry.create_durable_record(&context).unwrap();
+                fs::write(held.path().join("Preferences"), project.as_bytes()).unwrap();
+                record
+            })
+            .collect();
+        Self {
+            scratch,
+            old,
+            restored,
+            records,
+        }
+    }
+
+    fn move_root(&self) {
+        fs::rename(&self.old, &self.restored).unwrap();
+    }
+
+    fn copy_root(&self) {
+        let root = HeldManagedRoot::open_windows(&self.restored, true).unwrap();
+        for record in &self.records {
+            let path = Path::new(&record.target);
+            let profile = root.native.create_profile(path).unwrap();
+            fs::copy(
+                self.old.join(path).join("Preferences"),
+                profile.path().join("Preferences"),
+            )
+            .unwrap();
+        }
+        fs::copy(
+            self.old.join(REGISTRY_FILE),
+            self.restored.join(REGISTRY_FILE),
+        )
+        .unwrap();
+    }
+
+    fn open(&self) -> ProfileRegistry {
+        ProfileRegistry::open(&self.restored).unwrap()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(self.restored.join(REGISTRY_FILE)).unwrap()
+    }
+
+    fn assert_opens(&self, registry: &ProfileRegistry) {
+        let document = registry.read_document().unwrap().unwrap();
+        assert_eq!(document.records.len(), self.records.len());
+        for original in &self.records {
+            let record = &document.records[&original.project_id];
+            let held = registry.open_pinned_profile(record, false).unwrap();
+            let mut unchanged = original.clone();
+            unchanged.windows_pin = record.windows_pin.clone();
+            unchanged.integrity = record_integrity(&unchanged);
+            assert_eq!(record, &unchanged);
+            assert_eq!(
+                fs::read(held.path().join("Preferences")).unwrap(),
+                original.project_id.as_bytes()
+            );
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.scratch);
+    }
+}
+
+fn provenance() -> RebindProvenance {
+    RebindProvenance {
+        ask_id: "actual-ask".into(),
+        conversation_key: "conversation".into(),
+        at_unix_ms: 42,
+    }
+}
+
+#[test]
+fn windows_rebind_moved_root_keeps_profiles_and_records_the_pins() {
+    let fixture = Fixture::new();
+    fixture.move_root();
+    fs::write(
+        fixture.restored.join("profiles/desktop.ini"),
+        b"ordinary file",
+    )
+    .unwrap();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    assert_eq!(preview.record_count, 2);
+    assert_eq!(preview.old_identity.file_id, preview.new_identity.file_id);
+    assert_ne!(preview.old_identity.path, preview.new_identity.path);
+    let first = fixture.restored.join(&fixture.records[0].target);
+    let parked = fixture.scratch.join("parked");
+    fs::rename(&first, &parked).unwrap();
+    fs::rename(&parked, &first).unwrap();
+    registry
+        .commit_windows_rebind(&provenance(), &preview, |file| {
+            assert!(
+                fs::rename(&first, &parked).is_err(),
+                "approval holds the profile through provenance sync"
+            );
+            file.sync_all()
+        })
+        .unwrap();
+    fixture.assert_opens(&registry);
+    let log: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.restored.join(PROFILE_ROOT_REBINDS_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(log["schema"], "ck-browser-profile-root-rebind/v2");
+    assert_eq!(log["elicited"]["ask_id"], "actual-ask");
+    assert_eq!(log["elicited"]["conversation_key"], "conversation");
+    assert_eq!(log["generation_before"], preview.generation_before);
+    assert_eq!(log["generation_after"], preview.generation_after);
+    let pins = log["profiles"].as_array().unwrap();
+    assert_eq!(pins.len(), 2);
+    for (original, pins) in fixture.records.iter().zip(pins) {
+        assert_eq!(pins["record_id"], original.project_id);
+        assert_eq!(
+            pins["old_pin"],
+            serde_json::to_value(&original.windows_pin).unwrap()
+        );
+        let expected = registry.read_document().unwrap().unwrap().records[&original.project_id]
+            .windows_pin
+            .clone();
+        assert_eq!(pins["new_pin"], serde_json::to_value(expected).unwrap());
+    }
+    assert!(matches!(
+        registry.preview_rebind(),
+        Err(RebindRefusal::AlreadyBound)
+    ));
+}
+
+#[test]
+fn windows_rebind_copied_root_accepts_new_file_ids() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    assert_ne!(preview.new_identity.file_id, preview.old_identity.file_id);
+    assert!(preview
+        .profiles
+        .iter()
+        .all(|pair| pair.old_pin.file_id != pair.new_pin.file_id));
+    registry
+        .rebind_managed_root_from_preview(&provenance(), &preview)
+        .unwrap();
+    fixture.assert_opens(&registry);
+}
+
+#[test]
+fn windows_rebind_names_missing_and_unlisted_directories() {
+    let fixture = Fixture::new();
+    fixture.move_root();
+    let target = &fixture.records[0].target;
+    let missing_name = basename(target).unwrap();
+    fs::rename(
+        fixture.restored.join(target),
+        fixture.restored.join("profiles/unlisted"),
+    )
+    .unwrap();
+    // A same-named plain file cannot satisfy the record.
+    fs::write(fixture.restored.join(target), b"not a profile").unwrap();
+    let before = fixture.bytes();
+    let registry = fixture.open();
+    assert!(
+        matches!(registry.preview_rebind(), Err(RebindRefusal::ProfileDirectoryMismatch { missing, unaccounted, record_count }) if missing == [missing_name] && unaccounted == ["unlisted"] && record_count == 2)
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+}
+
+#[test]
+fn windows_rebind_refuses_directory_and_file_reparse_points() {
+    let fixture = Fixture::new();
+    fixture.move_root();
+    let before = fixture.bytes();
+    let profile = fixture.restored.join(&fixture.records[0].target);
+    let parked = fixture.scratch.join("parked");
+    fs::rename(&profile, &parked).unwrap();
+    symlink_dir(&parked, &profile).unwrap();
+    let registry = fixture.open();
+    assert!(matches!(
+        registry.preview_rebind(),
+        Err(RebindRefusal::RootUnstable)
+    ));
+    fs::remove_dir(&profile).unwrap();
+    fs::rename(&parked, &profile).unwrap();
+    let ordinary_file = fixture.restored.join("profiles/desktop.ini");
+    symlink_file(profile.join("Preferences"), &ordinary_file).unwrap();
+    assert!(matches!(
+        registry.preview_rebind(),
+        Err(RebindRefusal::RootUnstable)
+    ));
+    fs::remove_file(ordinary_file).unwrap();
+    assert_eq!(registry.preview_rebind().unwrap().record_count, 2);
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_refuses_profile_replaced_after_preview() {
+    let fixture = Fixture::new();
+    fixture.move_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let target = Path::new(&fixture.records[0].target);
+    fs::rename(
+        fixture.restored.join(target),
+        fixture.scratch.join("parked"),
+    )
+    .unwrap();
+    drop(registry.root.native.create_profile(target).unwrap());
+    assert!(matches!(
+        registry.rebind_managed_root_from_preview(&provenance(), &preview),
+        Err(RebindRefusal::RootUnstable)
+    ));
+    assert_eq!(fixture.bytes(), before);
+    assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+}
+
+#[test]
+fn windows_rebind_does_not_change_the_registry_if_provenance_sync_fails() {
+    let fixture = Fixture::new();
+    fixture.move_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    assert!(
+        matches!(registry.commit_windows_rebind(&provenance(), &preview, |_| Err(io::Error::other("injected provenance sync failure"))), Err(RebindRefusal::Io(error)) if error.to_string() == "injected provenance sync failure")
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(registry.preview_rebind().unwrap(), preview);
+}
+
+#[test]
+fn windows_rebind_names_the_foreign_owned_root_without_rewriting_security() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    windows_fs::rebind_test_fixture::set_fixture_owner_to_system(&fixture.restored)
+        .expect("the native Windows fixture requires SeRestorePrivilege");
+    let read = windows_fs::HeldRoot::open_for_security_read_with_alias_reading(
+        &fixture.restored,
+        false,
+        require_windows_root_path,
+    )
+    .unwrap();
+    assert_eq!(read.owner_sid().unwrap(), "S-1-5-18");
+    let security = read.owner_and_dacl().unwrap();
+    let before = fixture.bytes();
+    let registry = fixture.open();
+    assert!(
+        matches!(registry.preview_rebind(), Err(RebindRefusal::Io(error)) if error.to_string() == "restored: its owner is not the signed-in user")
+    );
+    assert_eq!(read.owner_and_dacl().unwrap(), security);
+    assert_eq!(fixture.bytes(), before);
+}
+
+fn management(fixture: &Fixture) -> ManagementPlane {
+    ManagementPlane::with_profile_lifecycle(
+        Arc::new(PlatformResolver::new()),
+        Arc::new(ProfileLifecycle::open(&fixture.restored).unwrap()),
+    )
+    .with_isolated_storage(true)
+}
+
+async fn save_question_for_restart(fixture: &Fixture) -> u64 {
+    let plane = management(fixture);
+    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    let question = question.unwrap();
+    assert!(question.body["params"]["prompt"]
+        .as_str()
+        .unwrap()
+        .ends_with("\nKeeps 2 browser profiles."));
+    for record in &fixture.records {
+        assert!(!question
+            .body
+            .to_string()
+            .contains(basename(&record.target).unwrap()));
+    }
+    pending::save(&fixture.scratch, &question, 1000);
+    1000 + u64::try_from(question.deadline.as_millis()).unwrap()
+}
+
+#[tokio::test]
+async fn windows_rebind_uses_the_saved_card_after_restart() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let restarted = management(&fixture);
+    assert_eq!(restarted.profile_root_rebind_pending_count().await, 0);
+    assert!(pending::allow(&fixture.scratch, &restarted, expires - 1));
+    fixture.assert_opens(&fixture.open());
+    let log: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.restored.join(PROFILE_ROOT_REBINDS_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(log["elicited"]["ask_id"], "assigned-by-cingulate");
+    assert!(!pending::allow(&fixture.scratch, &restarted, expires - 1));
+}
+
+#[tokio::test]
+async fn windows_rebind_after_restart_does_not_apply_to_a_changed_profile() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let registry = fixture.open();
+    let path = Path::new(&fixture.records[0].target);
+    fs::rename(fixture.restored.join(path), fixture.scratch.join("parked")).unwrap();
+    drop(registry.root.native.create_profile(path).unwrap());
+    drop(registry);
+
+    let before = fixture.bytes();
+    let restarted = management(&fixture);
+    assert!(pending::allow(&fixture.scratch, &restarted, expires - 1));
+    assert_eq!(fixture.bytes(), before);
+    assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+    let (reply, question) = restarted
+        .open_profile_root_rebind("conversation", true)
+        .await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(question.is_some(), "the replacement needs a fresh approval");
+}
+
+#[tokio::test]
+async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let before = fixture.bytes();
+    assert!(!pending::allow(
+        &fixture.scratch,
+        &management(&fixture),
+        expires
+    ));
+    assert_eq!(fixture.bytes(), before);
+    assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+}

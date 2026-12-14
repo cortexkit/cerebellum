@@ -17,7 +17,7 @@
     "algorithm": "sha256",
     "bundle": "ck-browser-profile-registry-implementation-bundle/v1",
     "member_order": "unsigned_utf8_identifier",
-    "value": "8429bc7d2c97022c65b89f9ca1298917fda8373d22b9a86d96bac70ce97a9652"
+    "value": "5cabdbe36fed67cd24b4eb83b08469d7e2e464131baeba3c72944b521eb2eeb5"
   },
   "schemas": {
     "registry": {

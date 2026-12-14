@@ -39,7 +39,9 @@ use crate::computer_grants::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::computer_grants::{AppIdentity, AppIdentityUnreadable};
 use crate::launch_recovery::{ClearFailure, ClearPreview, LaunchRecoveryRegistry};
-use crate::profile::{ProfileLifecycle, RebindProvenance, RebindRefusal, RebindReport};
+#[cfg(any(not(windows), test))]
+use crate::profile::RebindReport;
+use crate::profile::{ActiveRebindReport, ProfileLifecycle, RebindProvenance, RebindRefusal};
 use crate::CancelHandle;
 
 /// Settle an application's app grant ahead of any action on it.
@@ -692,9 +694,14 @@ fn ending_from_answer(answer: &Value) -> Ending {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    windows,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct PendingProfileRootRebind {
     conversation_key: String,
-    preview: RebindReport,
+    preview: ActiveRebindReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1691,7 +1698,7 @@ impl ManagementPlane {
                 .lock()
                 .unwrap()
                 .get(ask_id)
-                .map(|p| subject::profile_reidentification(&p.conversation_key)),
+                .map(PendingProfileRootRebind::subject),
             CardKind::StuckProfileClearance => self
                 .pending_launch_recovery_clears
                 .lock()
@@ -1818,7 +1825,7 @@ impl ManagementPlane {
         }
     }
 
-    fn profile_lifecycle_for_rebind(&self) -> Result<Arc<ProfileLifecycle>, &'static str> {
+    fn profile_lifecycle_for_lookup(&self) -> Result<Arc<ProfileLifecycle>, &'static str> {
         if let Some(lifecycle) = self.profile_lifecycle.as_ref() {
             return Ok(Arc::clone(lifecycle));
         }
@@ -1837,6 +1844,26 @@ impl ManagementPlane {
         }
     }
 
+    fn profile_lifecycle_for_rebind(&self) -> Result<Arc<ProfileLifecycle>, Value> {
+        let unavailable =
+            |stage: &'static str| json!({"outcome": "internal_failure", "stage": stage});
+        #[cfg(windows)]
+        if self.profile_lifecycle.is_none() && !self.isolated_storage {
+            use crate::profile::{RegistryError, RootError};
+            use crate::windows_launch::data_root::DataRootError;
+            return crate::windows_launch::data_root::open_for_rebind()
+                .map_err(|error| match error {
+                    DataRootError::Registry(RegistryError::Root(
+                        RootError::SymlinkNotAllowed | RootError::Unstable,
+                    )) => rebind_refusal_reply(RebindRefusal::RootUnstable),
+                    _ => unavailable("profile_registry_unavailable"),
+                })?
+                .map(Arc::new)
+                .ok_or_else(|| unavailable("profile_registry_platform_unavailable"));
+        }
+        self.profile_lifecycle_for_lookup().map_err(unavailable)
+    }
+
     /// Resolve the existing durable profile selected by the route's project identity.
     pub fn durable_login_profile_location(
         &self,
@@ -1850,7 +1877,7 @@ impl ManagementPlane {
         &self,
         project_id: &str,
     ) -> Result<Option<(crate::login_import::DurableProfileLocation, String)>, &'static str> {
-        let lifecycle = self.profile_lifecycle_for_rebind()?;
+        let lifecycle = self.profile_lifecycle_for_lookup()?;
         let registry = lifecycle.registry();
         let resolution = registry
             .resolve_durable(project_id)
@@ -1885,7 +1912,7 @@ impl ManagementPlane {
     ) -> (Value, Option<Question>) {
         let lifecycle = match self.profile_lifecycle_for_rebind() {
             Ok(lifecycle) => lifecycle,
-            Err(stage) => return (json!({"outcome": "internal_failure", "stage": stage}), None),
+            Err(reply) => return (reply, None),
         };
         let root_path = lifecycle
             .registry()
@@ -1931,7 +1958,10 @@ impl ManagementPlane {
                 conversation_key: conversation_key.to_string(),
                 preview: preview.clone(),
             }),
+            #[cfg(not(windows))]
             body: profile_root_rebind_question(&root_path, &preview),
+            #[cfg(windows)]
+            body: windows_profile_root_rebind_question(&root_path, &preview),
             deadline: PHONE_CONSENT_DEADLINE,
         };
         let mut reply = json!({
@@ -1989,6 +2019,16 @@ impl ManagementPlane {
         else {
             return false;
         };
+        self.apply_profile_root_rebind_answer(ask_id, pending, ending);
+        true
+    }
+
+    fn apply_profile_root_rebind_answer(
+        &self,
+        ask_id: &str,
+        pending: PendingProfileRootRebind,
+        ending: Option<&Ending>,
+    ) {
         note_reachability(
             &self.unreached_profile_root_rebinds,
             pending.conversation_key.clone(),
@@ -1997,16 +2037,16 @@ impl ManagementPlane {
         );
         let decision = ending.and_then(ending_choice);
         if decision != Some("allow") {
-            return true;
+            return;
         }
         let Ok(lifecycle) = self.profile_lifecycle_for_rebind() else {
-            return true;
+            return;
         };
         let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return true;
+            return;
         };
         let Ok(at_unix_ms) = u64::try_from(elapsed.as_millis()) else {
-            return true;
+            return;
         };
         let provenance = RebindProvenance {
             ask_id: ask_id.to_string(),
@@ -2016,7 +2056,6 @@ impl ManagementPlane {
         let _ = lifecycle
             .registry()
             .rebind_managed_root_from_preview(&provenance, &pending.preview);
-        true
     }
 
     pub async fn profile_root_rebind_pending_count(&self) -> usize {
@@ -2518,18 +2557,23 @@ fn browser_grant_scope(
     }
 }
 
-pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
+fn profile_root_rebind_card(
+    root_path: &str,
+    record_count: usize,
+    prompt: String,
+    scope: crate::consent_card::Scope,
+) -> Value {
     use crate::consent_card::*;
     ConsentCard {
         title: "Browser profiles moved".into(),
-        prompt: "Let the agent use its browser profiles at their new location?".into(),
+        prompt,
         target: Target {
             kind: TargetKind::Machine,
             label: "the agent's browser profiles".into(),
         },
         facts: vec![
             Fact::new("Location", root_path),
-            Fact::new("Profiles affected", preview.record_count.to_string()),
+            Fact::new("Profiles affected", record_count.to_string()),
             Fact::new(
                 "Limit",
                 "Only the agent's own browser profiles are affected.",
@@ -2543,15 +2587,46 @@ pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindRepo
         // Asked ahead: the management call replies consent_pending without
         // waiting for the answer, so no tool call is blocked on the person.
         urgency: Urgency::Normal,
-        scope: profile_root_rebind_scope(preview),
+        scope,
     }
     .render()
+}
+
+const REBIND_PROMPT: &str = "Let the agent use its browser profiles at their new location?";
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
+    profile_root_rebind_card(
+        root_path,
+        preview.record_count,
+        REBIND_PROMPT.into(),
+        profile_root_rebind_scope(preview),
+    )
+}
+
+#[cfg(windows)]
+fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindReport) -> Value {
+    let facts_without_path = |pin: &crate::profile::WindowsDirectoryPin| json!({"volume_serial": pin.volume_serial, "file_id": pin.file_id, "creation_time": pin.creation_time});
+    let scope = crate::consent_card::Scope::new()
+        .with("old_identity", facts_without_path(&preview.old_identity))
+        .with("new_identity", facts_without_path(&preview.new_identity))
+        .with("generation", preview.generation_before);
+    profile_root_rebind_card(
+        root_path,
+        preview.record_count,
+        format!(
+            "{REBIND_PROMPT}\nKeeps {} browser profiles.",
+            preview.record_count
+        ),
+        scope,
+    )
 }
 
 /// The registry transition an allowing answer applies only if it still holds:
 /// the stored identity, the identity recorded in its place, and the registry
 /// generation. The root's path is left out of both identities; the rest of
 /// each is what the registry compares, and the reply already discloses them.
+#[cfg(any(not(windows), test))]
 fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Scope {
     let facts_without_path = |facts: &crate::profile::RootIdentityFacts| {
         json!({
@@ -2678,6 +2753,18 @@ fn rebind_refusal_reply(refusal: RebindRefusal) -> Value {
             "unaccounted": unaccounted,
             "remedy": "the operator must move or account for these directories before the root can be re-identified; rebind_profile_root will never adopt them",
         }),
+        #[cfg(windows)]
+        RebindRefusal::ProfileDirectoryMismatch {
+            missing,
+            unaccounted,
+            record_count,
+        } => {
+            let mut reply =
+                rebind_refusal_reply(RebindRefusal::PossiblyManagedPath { unaccounted });
+            reply["missing"] = json!(missing);
+            reply["record_count"] = json!(record_count);
+            reply
+        }
         RebindRefusal::RootUnstable => json!({
             "outcome": "refused",
             "reason": "root_unstable",
@@ -2723,14 +2810,21 @@ impl Question {
                 &pending.conversation_key,
                 &pending.authorized_origins,
             ),
-            PreparedConsent::Rebind(pending) => {
-                subject::profile_reidentification(&pending.conversation_key)
-            }
+            PreparedConsent::Rebind(pending) => pending.subject(),
             PreparedConsent::Clear(pending) => subject::stuck_profile_clearance(
                 &pending.preview.agent_project_id,
                 pending.preview.sequence,
             ),
         }
+    }
+}
+
+impl PendingProfileRootRebind {
+    fn subject(&self) -> String {
+        #[cfg(not(windows))]
+        return crate::cingulate_client::subject::profile_reidentification(&self.conversation_key);
+        #[cfg(windows)]
+        windows_rebind_pending::subject(self)
     }
 }
 
@@ -3653,3 +3747,5 @@ mod agent_enforcement;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;
+#[cfg(windows)]
+pub(crate) mod windows_rebind_pending;

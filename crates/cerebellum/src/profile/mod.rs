@@ -1683,11 +1683,11 @@ enum DocumentRootIdentity {
 #[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct WindowsDirectoryPin {
-    path: String,
-    volume_serial: u64,
-    file_id: [u8; 16],
-    creation_time: u64,
+pub struct WindowsDirectoryPin {
+    pub(crate) path: String,
+    pub(crate) volume_serial: u64,
+    pub(crate) file_id: [u8; 16],
+    pub(crate) creation_time: u64,
 }
 
 #[cfg(windows)]
@@ -1728,16 +1728,21 @@ pub struct RebindProvenance {
 }
 
 /// The exact registry transition a root rebind performed or would perform.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RebindReport {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindReport<Old = ManagedRootIdentity, New = RootIdentityFacts> {
     /// What the registry recorded, in whichever formula it was written.
-    pub old_identity: ManagedRootIdentity,
-    /// What the rebind records: always the current fact-based formula.
-    pub new_identity: RootIdentityFacts,
+    pub old_identity: Old,
+    /// What the rebind records in its place.
+    pub new_identity: New,
     pub generation_before: u64,
     pub generation_after: u64,
     pub record_count: usize,
 }
+
+#[cfg(not(windows))]
+pub type ActiveRebindReport = RebindReport;
+#[cfg(windows)]
+pub use windows_rebind::WindowsRebindReport as ActiveRebindReport;
 
 /// Closed reasons a managed-root identity rebind can refuse.
 #[derive(Debug)]
@@ -1758,6 +1763,12 @@ pub enum RebindRefusal {
     PossiblyManagedPath {
         unaccounted: Vec<String>,
     },
+    #[cfg(windows)]
+    ProfileDirectoryMismatch {
+        missing: Vec<String>,
+        unaccounted: Vec<String>,
+        record_count: usize,
+    },
     /// The held root failed revalidation, or -- when a rebind is applied to a
     /// preview taken earlier -- the registry no longer matches what the
     /// person was shown. An elicited answer arrives minutes after its
@@ -1777,7 +1788,6 @@ pub enum RebindRefusal {
 /// fact-based object, and `old_identity` is either that object or, for a
 /// migration from the hash-only formula, the old digest string. Version 1
 /// lines (both identities as digest strings) remain in older files untouched.
-#[cfg(not(windows))]
 const PROFILE_ROOT_REBIND_RECORD_SCHEMA: &str = "ck-browser-profile-root-rebind/v2";
 
 #[cfg(not(windows))]
@@ -1793,7 +1803,6 @@ struct DurableRebindRecord<'a> {
     elicited: DurableRebindElicitation<'a>,
 }
 
-#[cfg(not(windows))]
 #[derive(Serialize)]
 struct DurableRebindElicitation<'a> {
     ask_id: &'a str,
@@ -1918,9 +1927,10 @@ fn empty_artifact_report() -> ArtifactGateReport {
     }
 }
 
-#[cfg(not(windows))]
 fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     match error {
+        #[cfg(windows)]
+        RootError::UnsupportedVolume => RebindRefusal::RootUnstable,
         RootError::Io(error) => RebindRefusal::Io(error),
         RootError::NotDirectory
         | RootError::SymlinkNotAllowed
@@ -1930,7 +1940,6 @@ fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     }
 }
 
-#[cfg(not(windows))]
 fn rebind_registry_error(error: RegistryError) -> RebindRefusal {
     match error {
         RegistryError::Root(error) => rebind_root_refusal(error),
@@ -2149,12 +2158,10 @@ impl ProfileRegistry {
         Ok(slot)
     }
 
-    #[cfg(not(windows))]
     fn acquire_rebind_slot_lock(&self) -> Result<RegistryLock, RebindRefusal> {
         self.acquire_slot_lock().map_err(rebind_registry_error)
     }
 
-    #[cfg(not(windows))]
     fn read_rebind_document(&self) -> Result<RegistryDocument, RebindRefusal> {
         let path = self
             .root
@@ -2288,7 +2295,15 @@ impl ProfileRegistry {
                 conversation_key: &provenance.conversation_key,
             },
         };
-        let mut bytes = serde_json::to_vec(&record).map_err(|error| {
+        self.append_rebind_record(&record, File::sync_all)
+    }
+
+    fn append_rebind_record(
+        &self,
+        record: &impl Serialize,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), RebindRefusal> {
+        let mut bytes = serde_json::to_vec(record).map_err(|error| {
             RebindRefusal::Io(io::Error::new(io::ErrorKind::InvalidData, error))
         })?;
         bytes.push(b'\n');
@@ -2302,7 +2317,7 @@ impl ProfileRegistry {
             .open(path)
             .map_err(RebindRefusal::Io)?;
         file.write_all(&bytes).map_err(RebindRefusal::Io)?;
-        file.sync_all().map_err(RebindRefusal::Io)
+        sync(&file).map_err(RebindRefusal::Io)
     }
 
     #[cfg(not(windows))]
@@ -2324,20 +2339,10 @@ impl ProfileRegistry {
         Ok(report)
     }
 
-    #[cfg(windows)]
-    fn rebind_managed_root_checked(
-        &self,
-        _provenance: &RebindProvenance,
-        _expected: Option<&RebindReport>,
-    ) -> Result<RebindReport, RebindRefusal> {
-        // Rebinding the root alone would leave every stored profile path out of date.
-        Err(RebindRefusal::UnsupportedRegistrySchema)
-    }
-
     /// Read and validate the rebind situation without writing provenance or registry state.
-    pub fn preview_rebind(&self) -> Result<RebindReport, RebindRefusal> {
+    pub fn preview_rebind(&self) -> Result<ActiveRebindReport, RebindRefusal> {
         #[cfg(windows)]
-        return Err(RebindRefusal::UnsupportedRegistrySchema);
+        return self.preview_windows_rebind();
         #[cfg(not(windows))]
         {
             let _lock = self.acquire_rebind_slot_lock()?;
@@ -2354,6 +2359,7 @@ impl ProfileRegistry {
     ///
     /// The durable provenance record is synced before the registry starts trusting
     /// the new identity. Unaccounted profile paths always refuse rather than being adopted.
+    #[cfg(not(windows))]
     pub fn rebind_managed_root(
         &self,
         provenance: &RebindProvenance,
@@ -2364,8 +2370,11 @@ impl ProfileRegistry {
     pub(crate) fn rebind_managed_root_from_preview(
         &self,
         provenance: &RebindProvenance,
-        expected: &RebindReport,
-    ) -> Result<RebindReport, RebindRefusal> {
+        expected: &ActiveRebindReport,
+    ) -> Result<ActiveRebindReport, RebindRefusal> {
+        #[cfg(windows)]
+        return self.commit_windows_rebind(provenance, expected, File::sync_all);
+        #[cfg(not(windows))]
         self.rebind_managed_root_checked(provenance, Some(expected))
     }
 
@@ -4915,3 +4924,5 @@ fn hex(bytes: &[u8]) -> String {
 mod tests;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) mod windows_attachment;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_rebind;

@@ -194,6 +194,11 @@ pub(crate) async fn raise(
             crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
             return Ok((card.elicitation_id, completion));
         }
+        #[cfg(windows)]
+        if management.has_saved_windows_rebind(&card) {
+            crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
+            return Ok((card.elicitation_id, Completion::new()));
+        }
         return Err(Ending::DeliveryFailed);
     }
     management
@@ -223,6 +228,19 @@ pub(crate) async fn raise(
         session.raise(card, &subject).await?
     };
     crate::codemode::prepare_consent(&ask_id, kind).await?;
+    #[cfg(windows)]
+    if management.uses_saved_windows_rebind(kind) {
+        // The returned id and the preview must both survive before reporting
+        // that this detached question can be answered after a restart.
+        let recorded = desk.save().is_ok()
+            && desk
+                .raised(&ask_id)
+                .is_some_and(|raised| management.save_windows_rebind(&raised, question).is_ok());
+        if !recorded {
+            let _ = session.withdraw(&ask_id).await;
+            return Err(Ending::DeliveryFailed);
+        }
+    }
     management.record_prepared_consent(question, &ask_id);
     let completion = Completion::new();
     management
@@ -381,6 +399,11 @@ struct BrowserEffects(Weak<ManagementPlane>);
 impl ConsentEffects for BrowserEffects {
     fn has_pending(&self, card: &RaisedCard) -> bool {
         self.0.upgrade().is_some_and(|management| {
+            #[cfg(windows)]
+            if management.uses_saved_windows_rebind(card.kind) {
+                // Include expired previews so settlement can remove them.
+                return true;
+            }
             let state = management.browser_consent.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
         })
@@ -397,6 +420,32 @@ impl ConsentEffects for BrowserEffects {
                 completion: None,
             });
         };
+        #[cfg(windows)]
+        if management.uses_saved_windows_rebind(card.kind) {
+            let state = management.browser_consent.state.lock().unwrap();
+            if state.creating.contains(&card.subject) {
+                return Err(ApplyFailed(
+                    "the browser card is still being recorded".into(),
+                ));
+            }
+            drop(state);
+            let handled = management.settle_saved_windows_rebind(card, ending)?;
+            let completion = management
+                .browser_consent
+                .state
+                .lock()
+                .unwrap()
+                .open
+                .remove(&card.elicitation_id);
+            return Ok(AppliedSettlement {
+                effect: if handled {
+                    Apply::Applied
+                } else {
+                    Apply::NoRecord
+                },
+                completion: completion.map(|completion| Arc::clone(&completion.done)),
+            });
+        }
         let completion = management
             .browser_consent
             .state

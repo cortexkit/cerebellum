@@ -965,7 +965,7 @@ impl ConsentDesk {
         );
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         let _saving = lock(&self.saving);
         prune_finished(&mut lock(&self.registry));
         if !self.readable {
