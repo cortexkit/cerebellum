@@ -349,6 +349,12 @@ if [ "$part" = mac ] && ! run_mac_clippy; then
   exit 1
 fi
 
+if [ "$part" = mac ] && ! run_mac_desk_probe_build; then
+  phase_failed=1
+  finish_gate
+  exit 1
+fi
+
 if [ "${#lib_packages[@]}" -gt 0 ]; then
   test_args=(--locked)
   for package in "${lib_packages[@]}"; do test_args+=(-p "$package"); done
