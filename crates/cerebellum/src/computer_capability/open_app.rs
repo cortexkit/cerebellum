@@ -411,7 +411,7 @@ where
             let changed: Option<super::fronting::Fronting> = None;
             (opened, changed, refused_before_launch)
         };
-        let opening = match reservation.submit(latch, &work, &context.cancel, open) {
+        let opening = match reservation.submit(latch.clone(), &work, &context.cancel, open) {
             Ok(opening) => opening,
             Err(reservation) => return reservation.stop(work, &context.cancel).await,
         };
@@ -560,14 +560,17 @@ where
             if opened.already_running || opened.has_window {
                 if let Some(grant) = context.management.process_for_pid(opened.pid) {
                     let front = self
-                        .front_for_foreground(super::fronting::FrontCall {
-                            grant: &grant,
-                            consent: &context.consent,
-                            cancel: &context.cancel,
-                            management: context.management,
-                            conversation_key: &conversation_key,
-                            input_follows: false,
-                        })
+                        .front_for_foreground_with_latch(
+                            super::fronting::FrontCall {
+                                grant: &grant,
+                                consent: &context.consent,
+                                cancel: &context.cancel,
+                                management: context.management,
+                                conversation_key: &conversation_key,
+                                input_follows: false,
+                            },
+                            Some(latch),
+                        )
                         .await;
                     // The launch's own row, reserved before the launch and
                     // finalized below, records the outcome after this front.

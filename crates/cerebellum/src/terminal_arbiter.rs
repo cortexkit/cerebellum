@@ -1653,6 +1653,16 @@ impl TerminalArbiter {
         self.state.lock().unwrap().reply_finalized = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn chosen_body_for_test(&self) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .chosen
+            .as_ref()
+            .map(|frame| serde_json::from_slice(&frame.body).unwrap())
+    }
+
     pub fn set_step(&self, step: CallStep) {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_none() {
@@ -1742,7 +1752,7 @@ impl TerminalArbiter {
         if state.chosen.is_some() {
             return false;
         }
-        let launch_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
+        let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
         let dispatched = self.gate.stop();
         let committed = self.witness.committed();
         self.witness_committed
@@ -1761,9 +1771,9 @@ impl TerminalArbiter {
         // audited act even though it has not yet run the application.
         #[cfg(any(windows, test))]
         let possible = state.windows_launch.may_have_resumed().unwrap_or(possible);
-        // The journal commitment precedes the native launch. Only the latch
-        // can tell a stop whether the launch request may have been issued.
-        let possible = launch_possible.unwrap_or(possible);
+        // The journal commitment precedes native work. The latch distinguishes
+        // it from an admitted launch request or one-way foreground write.
+        let possible = open_app_possible.unwrap_or(possible);
         #[cfg(ability_package_host_reviewed)]
         let possible = state
             .ability_blocks

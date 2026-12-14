@@ -596,13 +596,13 @@ pub(crate) fn front_one_way(
         });
     }
     observe_before_front(host, estimator)?;
-    if let Some(stop) = admit() {
-        return Err(stop);
-    }
     let requested_at = host.now_ms();
     #[cfg(target_os = "linux")]
     let _front =
         cerebellum_linux::x11::bracket_scope(Instant::now() + Duration::from_millis(FRONT_WAIT_MS));
+    if let Some(stop) = admit() {
+        return Err(stop);
+    }
     if !host.request_granted_front(grant) {
         return Err(FrontingStop::FrontFailed);
     }
@@ -1432,6 +1432,14 @@ where
         &self,
         call: FrontCall<'_>,
     ) -> Option<ForegroundFront> {
+        self.front_for_foreground_with_latch(call, None).await
+    }
+
+    pub(super) async fn front_for_foreground_with_latch(
+        &self,
+        call: FrontCall<'_>,
+        launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
+    ) -> Option<ForegroundFront> {
         let admission = self.fronting_admission(call.consent, false);
         if admission.mode != AppUse::Foreground {
             return None;
@@ -1489,6 +1497,11 @@ where
                     Some(FrontingStop::Cancelled)
                 } else if work.stopped() || !work.process_live(&grant) {
                     Some(FrontingStop::DispatchGateClosed)
+                } else if launch
+                    .as_ref()
+                    .is_some_and(|latch| !latch.admit_foreground())
+                {
+                    Some(FrontingStop::Cancelled)
                 } else {
                     None
                 }

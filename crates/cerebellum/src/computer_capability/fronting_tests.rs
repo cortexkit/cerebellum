@@ -468,6 +468,7 @@ struct ScreenState {
     observer: bool,
     comes_forward: bool,
     replacement_during_foreground_resolution: bool,
+    after_granted_front: Option<support::DeskHook>,
     front_delay_ms: Option<u64>,
     pending_front_at: Option<u64>,
     late_watch_gate: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -576,6 +577,7 @@ impl Screen {
                 observer: true,
                 comes_forward: true,
                 replacement_during_foreground_resolution: false,
+                after_granted_front: None,
                 front_delay_ms: None,
                 pending_front_at: None,
                 late_watch_gate: None,
@@ -826,7 +828,14 @@ impl FrontingSession for FakeSession {
             self.0.state().log.push("resolved replacement".into());
             return false;
         }
-        *grant == expected && self.0.front("front", grant.pid)
+        if *grant != expected || !self.0.front("front", grant.pid) {
+            return false;
+        }
+        let hook = self.0.state().after_granted_front.take();
+        if let Some(hook) = hook {
+            (hook.0)();
+        }
+        true
     }
     fn our_pid(&self) -> i64 {
         OUR_PID
@@ -2756,6 +2765,49 @@ async fn open_app_fronts_a_running_or_launched_app_only_in_foreground_mode() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn cancelled_open_app_reports_an_admitted_focus_write_without_launch() {
+    cancelled_focus_reports_possible_dispatch(under_terminal()).await;
+}
+
+#[cfg(ability_package_host_reviewed)]
+#[tokio::test]
+async fn cancelled_open_app_block_reports_an_admitted_focus_write_without_launch() {
+    let terminal = under_terminal();
+    assert!(terminal.begin_ability_block(crate::fixture_dispatch_witness()));
+    cancelled_focus_reports_possible_dispatch(terminal).await;
+}
+
+async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+    use cerebellum_computer::app_state::source::RunningAppInstance;
+
+    let management = apps_management();
+    Who::fixture()
+        .grant(&management, support::TARGET_BUNDLE_ID)
+        .await;
+    let desk = installed_desk(true);
+    let mut second_copy = desk.state().installed.apps[0].clone();
+    second_copy.path = "/Users/fixture/Applications/Safari.app".into();
+    desk.state().installed.apps.push(second_copy);
+    desk.state().running_instances = vec![RunningAppInstance {
+        process: support::grant(),
+        executable_path: PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari"),
+    }];
+    let rig = rig_with(AppUse::Foreground, desk, management);
+    let stopping = terminal.clone();
+    rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
+        assert!(stopping.stop(crate::TerminalCause::Cancelled));
+    })));
+    rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"}))
+        .await;
+
+    assert_eq!(rig.screen.log(), ["front:4242"]);
+    assert!(rig.desk.state().opens.is_empty());
+    let reply = terminal.chosen_body_for_test().unwrap();
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
 }
 
 // ---------------------------------------------------------------------------

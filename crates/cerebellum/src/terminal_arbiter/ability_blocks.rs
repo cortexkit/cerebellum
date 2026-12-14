@@ -22,7 +22,7 @@ impl Blocks {
     pub(super) fn active_may_have_acted(&self, state: &TerminalState, gate: &DispatchGate) -> bool {
         self.active.as_ref().is_some_and(|witness| {
             if let Some(latch) = &state.open_app_launch {
-                return latch.started();
+                return latch.may_have_acted();
             }
             state.block_launch_dispatch().unwrap_or_else(|| {
                 witness.committed() || gate.0.load(Ordering::SeqCst) & BLOCK_MUTATION_BEGUN != 0
@@ -58,6 +58,9 @@ impl TerminalArbiter {
     ) -> (bool, bool) {
         let (cards, launch, dispatched, guarded_launch) = {
             let mut state = self.state.lock().unwrap();
+            if let Some(latch) = &state.open_app_launch {
+                latch.stop();
+            }
             let launch_dispatch = state.block_launch_dispatch();
             let dispatched = launch_dispatch.unwrap_or(progress_dispatched);
             let guarded_launch = launch_dispatch.is_some();
@@ -74,9 +77,7 @@ impl TerminalArbiter {
                     || blocks.active_may_have_acted(&state, &self.gate)
             });
             let launch = state.launch_execution();
-            if let Some(latch) = state.open_app_launch.take() {
-                latch.stop();
-            }
+            state.open_app_launch = None;
             #[cfg(any(windows, test))]
             {
                 use super::windows_launch::{CreationCleanup, WindowsLaunch};
