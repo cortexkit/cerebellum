@@ -29,6 +29,18 @@ extern "C" {
         -> c_int;
     static mach_task_self_: u32;
     fn task_info(task: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    // UNDECLARED SYSTEM CALL WRAPPER. libsystem_kernel exports it, but the
+    // public SDK headers do not declare it. The prototype is from xnu's
+    // bsd/sys/codesign.h. The kernel refuses a token whose pid version no
+    // longer names the running process (ESRCH), so the flags it returns belong
+    // to the same process image as the audit token.
+    fn csops_audittoken(
+        pid: c_int,
+        ops: u32,
+        useraddr: *mut c_void,
+        usersize: usize,
+        token: *const [u32; 8],
+    ) -> c_int;
 }
 
 /// The main Google Chrome executable signed by Google's Developer ID.
@@ -254,6 +266,10 @@ pub enum ParentPeerError {
     NotTheParent,
     /// The parent has run exec since it spawned this process.
     ParentExecuted,
+    /// The parent's running code was not signed with the hardened runtime.
+    NotHardened,
+    /// The kernel marked the parent's code as debugged.
+    Debugged,
     CodeSigning(CodeSigningError),
     NotSatisfied(i32),
     /// The parent relationship changed during the signing check.
@@ -268,6 +284,8 @@ impl std::fmt::Display for ParentPeerError {
             Self::NoOriginalParentVersion => formatter.write_str("no original parent version"),
             Self::NotTheParent => formatter.write_str("the socket peer is not the parent"),
             Self::ParentExecuted => formatter.write_str("the parent ran exec after spawning"),
+            Self::NotHardened => formatter.write_str("the parent lacks the hardened runtime"),
+            Self::Debugged => formatter.write_str("the parent's code is marked as debugged"),
             Self::CodeSigning(error) => write!(formatter, "running-code check failed: {error:?}"),
             Self::NotSatisfied(status) => write!(
                 formatter,
@@ -294,6 +312,10 @@ impl std::error::Error for ParentPeerError {}
 /// - the socket's peer token names this process's parent pid;
 /// - the token's pid version is the one the parent had when it spawned this
 ///   process, so the parent has not exec'd since;
+/// - the kernel's code-signing flags for that same token show the hardened
+///   runtime and no debugging. Without the hardened runtime another process
+///   could inject code into a correctly signed parent, and Security.framework
+///   does not refuse such a parent by itself;
 /// - Security.framework accepts the code named by that same token;
 /// - the parent pid is unchanged after that check.
 ///
@@ -313,8 +335,35 @@ pub fn parent_peer_satisfies_requirement<R: AsRef<str>>(
             unsafe { getppid() as u32 }
         },
         || local_socket_peer_audit_token(socket),
+        code_status_flags,
         |token| audit_token_satisfies_requirement(token, requirement()?.as_ref(), timeout),
     )
+}
+
+// Code-signing status flags from xnu's osfmk/kern/cs_blobs.h.
+const CS_OPS_STATUS: u32 = 0;
+const CS_RUNTIME: u32 = 0x0001_0000;
+const CS_DEBUGGED: u32 = 0x1000_0000;
+
+/// The kernel's code-signing status flags for the process image named by
+/// `token`.
+fn code_status_flags(token: [u32; 8]) -> io::Result<u32> {
+    let mut flags = 0u32;
+    // SAFETY: flags is writable for the size passed, and the token is a live
+    // eight-word audit_token_t that the kernel only reads.
+    let status = unsafe {
+        csops_audittoken(
+            token[TOKEN_PID] as c_int,
+            CS_OPS_STATUS,
+            (&raw mut flags).cast(),
+            std::mem::size_of::<u32>(),
+            &token,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
 }
 
 // audit_token_t: val[5] is the pid and val[7] the pid version.
@@ -339,6 +388,7 @@ fn parent_peer_check_with(
     own_token: impl FnOnce() -> io::Result<[u32; 8]>,
     mut parent: impl FnMut() -> u32,
     peer_token: impl FnOnce() -> io::Result<[u32; 8]>,
+    code_flags: impl FnOnce([u32; 8]) -> io::Result<u32>,
     check: impl FnOnce([u32; 8]) -> Result<RequirementCheck, CodeSigningError>,
 ) -> Result<(), ParentPeerError> {
     // The canary checks size and p_idversion against the public audit token.
@@ -362,6 +412,16 @@ fn parent_peer_check_with(
     }
     if token[TOKEN_PID_VERSION] != own.original_parent_version as u32 {
         return Err(ParentPeerError::ParentExecuted);
+    }
+    // These flags decide before the signature is read. The signature read can
+    // also fail for an unhardened parent, but whether it does depends on where
+    // the parent's executable lives, so it is not a dependable refusal.
+    let flags = code_flags(token).map_err(ParentPeerError::Reading)?;
+    if flags & CS_RUNTIME == 0 {
+        return Err(ParentPeerError::NotHardened);
+    }
+    if flags & CS_DEBUGGED != 0 {
+        return Err(ParentPeerError::Debugged);
     }
     let result = check(token).map_err(ParentPeerError::CodeSigning)?;
     if parent() != parent_pid {
@@ -661,6 +721,16 @@ mod tests {
         peer: io::Result<[u32; 8]>,
         result: Result<RequirementCheck, CodeSigningError>,
     ) -> (Result<(), ParentPeerError>, bool) {
+        parent_check_with_flags(own, parents, peer, Ok(CS_RUNTIME), result)
+    }
+
+    fn parent_check_with_flags(
+        own: UniqueIdentity,
+        parents: &[u32],
+        peer: io::Result<[u32; 8]>,
+        flags: io::Result<u32>,
+        result: Result<RequirementCheck, CodeSigningError>,
+    ) -> (Result<(), ParentPeerError>, bool) {
         let mut parents = parents.iter().copied();
         let mut checked = false;
         let outcome = parent_peer_check_with(
@@ -668,6 +738,10 @@ mod tests {
             || Ok(token(1000, 9)),
             || parents.next().expect("parent read at most twice"),
             || peer,
+            |token| {
+                assert_eq!(token[TOKEN_PID], 42);
+                flags
+            },
             |token| {
                 checked = true;
                 assert_eq!(token[TOKEN_PID], 42);
@@ -771,9 +845,31 @@ mod tests {
                 || Ok(token(1000, 9)),
                 || panic!("no parent read after a failed reading"),
                 || panic!("no peer read after a failed reading"),
+                |_| panic!("no flag read after a failed reading"),
                 |_| panic!("no signature check after a failed reading"),
             ),
             Err(ParentPeerError::Reading(_))
+        ));
+    }
+
+    /// The signature is not even read for a parent without the hardened
+    /// runtime or with code the kernel marked as debugged.
+    #[test]
+    fn an_unhardened_or_debugged_parent_is_refused_before_its_signature_is_read() {
+        let ok = || Ok(RequirementCheck::Satisfied);
+        let parent = |flags| parent_check_with_flags(OWN, &[42], Ok(token(42, 5)), flags, ok());
+        // Ad hoc and linker-signed, as Cargo leaves a test executable.
+        assert!(matches!(
+            parent(Ok(0x0002_0002)),
+            (Err(ParentPeerError::NotHardened), false)
+        ));
+        assert!(matches!(
+            parent(Ok(CS_RUNTIME | CS_DEBUGGED)),
+            (Err(ParentPeerError::Debugged), false)
+        ));
+        assert!(matches!(
+            parent(Err(io::Error::from_raw_os_error(3))),
+            (Err(ParentPeerError::Reading(_)), false)
         ));
     }
 
@@ -788,6 +884,16 @@ mod tests {
         assert_eq!(own.pid_version as u32, token[TOKEN_PID_VERSION]);
         assert_eq!(token[TOKEN_PID], std::process::id());
         assert!(own.original_parent_version > 0);
+    }
+
+    /// The live flag reading works on this macOS. Cargo leaves this test
+    /// executable without the hardened runtime, so a parent built the same way
+    /// is refused.
+    #[test]
+    fn this_test_executable_reads_as_unhardened() {
+        let flags = code_status_flags(own_audit_token().unwrap()).unwrap();
+        assert_eq!(flags & CS_RUNTIME, 0, "{flags:#x}");
+        assert_eq!(flags & CS_DEBUGGED, 0, "{flags:#x}");
     }
 
     #[test]

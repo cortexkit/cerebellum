@@ -152,6 +152,7 @@ fn fixture(child_test: &str) -> Fixture {
 const PEER_OK: &str = concat!(module_path!(), "::peer_ok_child");
 const PEER_OK_PIM: &str = concat!(module_path!(), "::peer_ok_pim_child");
 const PEER_AD_HOC: &str = concat!(module_path!(), "::ad_hoc_child");
+const PEER_UNHARDENED: &str = concat!(module_path!(), "::unhardened_peer_child");
 const PEER_WRONG_ID: &str = concat!(module_path!(), "::wrong_identifier_child");
 const PEER_WRONG_LEAF: &str = concat!(module_path!(), "::wrong_leaf_child");
 const HARDENED_LAUNCHER: &str = concat!(module_path!(), "::hardened_launcher_fixture");
@@ -207,6 +208,8 @@ enum PeerCase {
     Accept,
     AdHocSelf,
     Reject(&'static str),
+    /// The peer satisfies the requirement but runs without the hardened runtime.
+    Unhardened,
 }
 
 fn serve_child(case: PeerCase, profile: HelperSandbox) {
@@ -238,7 +241,7 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
             let (pid, expected_requirement) = expected.split_once('\n').unwrap();
             assert_eq!(peer, pid.parse::<u32>().unwrap());
             let requirement = match case {
-                PeerCase::Accept => expected_requirement,
+                PeerCase::Accept | PeerCase::Unhardened => expected_requirement,
                 PeerCase::Reject(requirement) => requirement,
                 PeerCase::AdHocSelf => panic!("ad-hoc self check must not reach peer verification"),
             };
@@ -254,6 +257,11 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
             }
             if matches!(case, PeerCase::Reject(_)) {
                 assert!(matches!(checked, Err(ParentPeerError::NotSatisfied(_))));
+            }
+            if matches!(case, PeerCase::Unhardened) {
+                // Refused for the missing hardened runtime, which also shows
+                // that the peer really lacks it.
+                assert!(matches!(checked, Err(ParentPeerError::NotHardened)));
             }
             accepted
         },
@@ -271,6 +279,12 @@ fn peer_ok_child() {
 #[ignore = "started by the ability launcher fixture"]
 fn peer_ok_pim_child() {
     serve_child(PeerCase::Accept, HelperSandbox::Pim);
+}
+
+#[test]
+#[ignore = "started by the ability launcher fixture"]
+fn unhardened_peer_child() {
+    serve_child(PeerCase::Unhardened, HelperSandbox::Fda);
 }
 
 #[test]
@@ -369,11 +383,12 @@ async fn linker_signed_fd3_peers_refuse_and_close_at_exit() {
     let image = TestImage::new();
     let requirement = designated_requirement(std::process::id());
     assert_fd3_case(&image.path(), PEER_AD_HOC, requirement.clone(), false).await;
-    // The launcher disclaims privacy responsibility so prompts name the
-    // helper. With this launch configuration macOS refused peer signature
-    // reads for linker-signed images, even with the correct requirement.
-    // The helper must refuse rather than admit an unverifiable peer.
-    assert_fd3_case(&image.path(), PEER_OK, requirement, false).await;
+    // This test process is the peer: Cargo leaves it linker-signed, without
+    // the hardened runtime. The child holds the correct requirement, so only
+    // the hardened-runtime check refuses it; the child asserts that reason.
+    // Whether macOS lets the child read this peer's signature depends on where
+    // the executable lives, so that read is not what refuses it.
+    assert_fd3_case(&image.path(), PEER_UNHARDENED, requirement, false).await;
 }
 
 #[test]

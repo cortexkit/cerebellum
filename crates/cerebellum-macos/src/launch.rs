@@ -1752,18 +1752,13 @@ mod tests {
         let child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         socket.write_all(&[1]).unwrap();
-        // The process checks pass and the signature check runs. macOS refuses
-        // signature reads of this linker-signed image from a disclaimed child
-        // (EPERM, 100001); the hardened fd-3 test in the cerebellum crate
-        // shows the full pass against a re-signed parent.
+        // The process checks pass and the code-signing flags are read. Cargo
+        // leaves this test executable without the hardened runtime, so the
+        // check refuses it before reading the signature; the hardened fd-3
+        // test in the cerebellum crate shows the full pass against a
+        // re-signed parent.
         let report = read_report(&mut socket);
-        assert!(
-            matches!(
-                report.as_str(),
-                "passed" | "CodeSigning(NoSuchCode(100001))"
-            ),
-            "{report}"
-        );
+        assert_eq!(report, "NotHardened");
         child.wait().unwrap();
 
         // A different live child does the last I/O on this process's end.
