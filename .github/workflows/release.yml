@@ -100,7 +100,6 @@ jobs:
           CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION: ${{ github.event_name == 'push' && vars.CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION || '' }}
           CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: ${{ github.event_name == 'push' && vars.CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION || '' }}
           CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY || '' }}
-          CARGO_FEATURE_BRIDGE_TEST_IDENTITIES: ${{ vars.CARGO_FEATURE_BRIDGE_TEST_IDENTITIES }}
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -118,6 +117,8 @@ jobs:
               CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY=${der:24}
             fi
           fi
+          # The hosted runner can fetch public dependencies for the preflight's
+          # peer-trailer check in its fresh Cargo home.
           bash scripts/release-build.sh --preflight
           open=$(jq -nc \
             --arg linux "$CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION" \
@@ -291,6 +292,7 @@ jobs:
             printf '%s\n' "BRIDGE_PUBLIC_KEY=$public" "BRIDGE_PEER_SIGNING_FINGERPRINT=$pin" >> "$GITHUB_ENV"
           fi
 
+      # Use the hosted runner's network for fresh, locked dependency downloads.
       # No private checkout credential belongs in the public release build.
       - name: Build attested release binaries
         shell: bash

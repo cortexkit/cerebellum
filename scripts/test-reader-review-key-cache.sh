@@ -55,9 +55,10 @@ git config user.email 'reader-review@example.invalid'
 git add .
 git commit -qm 'Reviewed reader fixture'
 key="fixture@$(git rev-parse HEAD)"
+build_output="$PWD/build-output"
 reader_build() {
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
-    cargo check --target-dir "$PWD/build-output" --lib --offline --locked --verbose "$@"
+    cargo check --target-dir "$build_output" --lib --offline --locked --verbose "$@"
 }
 reject_stale_reader_build() {
   local description=$1 output
@@ -106,7 +107,7 @@ rm rust-toolchain.fixture
 helper_build() {
   local role=$1
   shift
-  cargo check --target-dir "$PWD/build-output" --release --offline --locked \
+  cargo check --target-dir "$build_output" --release --offline --locked \
     -p "cerebellum-ability-$role" --bin "ck-cerebellum-$role" "$@"
 }
 helper_build fda
@@ -157,51 +158,53 @@ echo 'cargo must not run before the release config refusal' >&2
 exit 99
 EOF
 chmod +x "$scratch/cargo-stub/cargo"
+# Preflight compiles the shared scanner with rustc. If Cargo was launched via
+# rustup, use the selected toolchain directly with the fixture's isolated HOME.
+release_path="$PATH"
+if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
+  release_path="$(dirname "$toolchain_rustc"):$PATH"
+fi
 release_preflight() {
-  PATH="$scratch/cargo-stub:$PATH" HOME="$scratch/home" CARGO_HOME="$scratch/cargo-home" \
-    RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER='' \
-    "$@" bash scripts/release-build.sh --preflight
+  PATH="$scratch/cargo-stub:$release_path" HOME="$scratch/home" \
+    bash scripts/release-build.sh --preflight "$@"
 }
 expect_refused 'release-build.sh with crate Cargo config' \
-  "release builds refuse repository Cargo config: ./$script_config" release_preflight env
+  "release builds refuse repository Cargo config: $script_config" release_preflight
 git rm -q "$script_config"
 git commit -qm 'Remove release script config fixture'
 
 mkdir .CARGO
 printf '[build]\n' > .CARGO/CONFIG.TOML
 expect_refused 'release-build.sh with case-variant Cargo config' \
-  "$refusal" release_preflight env
+  "$refusal" release_preflight
 rm -r .CARGO
 
+# Build in a fresh target so Cargo cannot reuse a build-script result from
+# before the machine-level config was installed.
+key="fixture@$(git rev-parse HEAD)"
+release_builds_accept_machine_config() {
+  local build_output="$build_output/$1"
+  reader_build --release
+  helper_build fda
+  helper_build pim
+  printf 'ok   build scripts with %s config\n' "$1"
+}
+
 printf '[build]\n' > "$scratch/cargo-home/config.toml"
-expect_refused 'release-build.sh with CARGO_HOME config' \
-  'cargo-home/config.toml' release_preflight env
+CARGO_HOME="$scratch/cargo-home" release_builds_accept_machine_config CARGO_HOME
 rm "$scratch/cargo-home/config.toml"
 
-mkdir "$scratch/home/.cargo" "$scratch/.cargo"
-printf '[build]\n' > "$scratch/home/.cargo/config"
-expect_refused 'release-build.sh with default Cargo home config' \
-  'home/.cargo/config' release_preflight env -u CARGO_HOME
-rm "$scratch/home/.cargo/config"
+mkdir "$scratch/.cargo"
 printf '[build]\n' > "$scratch/.cargo/config.toml"
 expect_refused 'release-build.sh with ancestor Cargo config' \
-  "$scratch/.cargo/config.toml" release_preflight env
+  "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml" release_preflight
+release_builds_accept_machine_config ancestor
 rm "$scratch/.cargo/config.toml"
 
-for wrapper in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
-  expect_refused "release-build.sh with $wrapper" \
-    "release builds refuse compiler wrapper $wrapper." release_preflight env "$wrapper=not-a-release-compiler"
-done
-
-release_config_arg() {
-  PATH="$scratch/cargo-stub:$PATH" HOME="$scratch/home" CARGO_HOME="$scratch/cargo-home" \
-    RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER='' \
-    bash scripts/release-build.sh --preflight "$@"
-}
 expect_refused 'release-build.sh with --config value' \
-  'release builds accept no --config arguments' release_config_arg --config 'build.rustflags=[]'
+  'release builds accept no --config arguments' release_preflight --config 'build.rustflags=[]'
 expect_refused 'release-build.sh with --config=value' \
-  'release builds accept no --config arguments' release_config_arg '--config=build.rustflags=[]'
+  'release builds accept no --config arguments' release_preflight '--config=build.rustflags=[]'
 
 effective_desk_probe() {
   CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda

@@ -38,7 +38,7 @@ if [ "$#" -eq 3 ] && [ "$1" = --entitlements ] && [ -n "$2" ]; then
   shift 2
 fi
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-  echo "usage: $0 [--entitlements <plist>] <path to binary>" >&2
+  echo "usage: $0 [--entitlements <xml-plist>] <path to binary>" >&2
   exit 2
 fi
 binary="$1"
@@ -106,6 +106,18 @@ for arch in $archs; do
     problems=$((problems + 1))
   elif ! keys="$(printf '%s' "$entitlements" | python3 -c '
 import plistlib, sys
+import xml.etree.ElementTree as ET
+
+def load_entitlements(data):
+    # Check each XML dictionary before plistlib can collapse repeated keys.
+    for dictionary in ET.fromstring(data).iter("dict"):
+        seen = set()
+        for element in dictionary.findall("key"):
+            key = "".join(element.itertext())
+            if key in seen:
+                sys.exit(f"duplicate entitlement key: {key}")
+            seen.add(key)
+    return plistlib.loads(data, fmt=plistlib.FMT_XML)
 
 # Python considers True, 1 and 1.0 equal. Plists give them distinct types,
 # and that distinction must survive comparison inside arrays and dictionaries.
@@ -123,13 +135,13 @@ def same_plist_value(actual, expected):
     return actual == expected
 
 data = sys.stdin.buffer.read()
-entitlements = plistlib.loads(data) if data.strip() else {}
+entitlements = load_entitlements(data) if data.strip() else {}
 if not isinstance(entitlements, dict):
     sys.exit("a value that is not an entitlement dictionary")
 expected = {}
 if sys.argv[1]:
     with open(sys.argv[1], "rb") as reviewed:
-        expected = plistlib.load(reviewed)
+        expected = load_entitlements(reviewed.read())
 print(", ".join(sorted(entitlements)) or "no entitlements")
 if not same_plist_value(entitlements, expected):
     sys.exit(1)

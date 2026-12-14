@@ -6,18 +6,40 @@ release_script=${1:-$here/release-build.sh}
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
-mkdir "$scratch/scripts"
-cp "$release_script" "$scratch/scripts/release-build.sh"
-cat > "$scratch/scripts/check-repo-path-deps.sh" <<'EOF'
+mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" \
+  "$scratch/repo/crates" "$scratch/machine-home/.cargo"
+cd "$scratch/repo"
+# The fixture has its own Git history. Keep testing the exemption for the
+# capture review key, but do not require the fixture to contain other reviewed commits.
+while IFS= read -r line; do
+  case "$line" in
+    'export CEREBELLUM_CAPTURE_REVIEW_REVISION='*) ;;
+    'export CEREBELLUM_'*'_REVIEW_REVISION='*) continue ;;
+  esac
+  printf '%s\n' "$line"
+done < "$release_script" > scripts/release-build.sh
+cp "$here/lib/fail-closed-exit.sh" scripts/lib/
+cp "$here/release/check-cargo-config.rs" scripts/release/
+cp "$here/../crates/release-cargo-config.rs" crates/
+cat > scripts/check-repo-path-deps.sh <<'EOF'
 #!/usr/bin/env bash
+if [[ ${LANG:-} == C ]]; then
+  for name in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL; do
+    [[ ${!name+x} != x ]] || { printf 'inherited %s\n' "$name"; exit 1; }
+  done
+  [[ -n ${CARGO_HOME:-} && -d $CARGO_HOME ]] || { echo 'no isolated Cargo home'; exit 1; }
+  shopt -s dotglob nullglob
+  entries=("$CARGO_HOME"/*)
+  [[ ${#entries[@]} == 0 ]] || { echo 'Cargo home is not empty'; exit 1; }
+  printf 'isolated-cargo-home=%s\n' "$CARGO_HOME"
+fi
 printf 'preflight-reached (%s)\n' "${CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION-<unset>}"
 EOF
-chmod +x "$scratch/scripts/check-repo-path-deps.sh"
-cd "$scratch"
+chmod +x scripts/check-repo-path-deps.sh
 git init -q
 git config user.name 'Release gate test'
 git config user.email 'release-gate@example.invalid'
-git add scripts
+git add scripts crates
 git commit -qm 'Fixture tree'
 review_commit=$(git rev-parse HEAD)
 git commit --allow-empty -qm 'Build commit'
@@ -27,25 +49,33 @@ later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed d
 key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
+release_path="$PATH"
+if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
+  release_path="$(dirname "$toolchain_rustc"):$PATH"
+fi
 preflight() {
-  env -i PATH="$PATH" "$@" bash scripts/release-build.sh --preflight
+  env -i PATH="$release_path" HOME="$scratch/machine-home" "$@" bash "$PWD/scripts/release-build.sh" --preflight
 }
+failures=0
+checks=0
 accepts() {
   local expected=$1 output status=0
   shift
+  checks=$((checks + 1))
   output=$(preflight "$@" 2>&1) || status=$?
   if [[ $status != 0 || $output != "$expected" ]]; then
     printf 'Expected success with %q, got status %s:\n%s\n' "$expected" "$status" "$output" >&2
-    exit 1
+    failures=$((failures + 1))
   fi
 }
 refuses() {
   local expected=$1 output status=0
   shift
+  checks=$((checks + 1))
   output=$(preflight "$@" 2>&1) || status=$?
   if [[ $status != 1 || $output != *"$expected"* || $output == *preflight-reached* ]]; then
     printf 'Expected refusal containing %q, got status %s:\n%s\n' "$expected" "$status" "$output" >&2
-    exit 1
+    failures=$((failures + 1))
   fi
 }
 
@@ -72,6 +102,46 @@ touch untracked
 refuses 'release builds require a clean Git worktree'
 rm untracked
 
+printf '[build]\n' > "$scratch/machine-home/.cargo/config.toml"
+expect_isolated_environment() {
+  local output status=0 isolated
+  checks=$((checks + 1))
+  output=$(preflight LANG=C HOME="$scratch/machine-home" "$@" 2>&1) || status=$?
+  isolated=${output%%$'\n'*}
+  if [[ $status != 0 || $isolated != isolated-cargo-home=* ||
+        $output != *'preflight-reached (<unset>)' || -e ${isolated#*=} ]]; then
+    printf 'Expected an empty, temporary Cargo home and filtered environment, got status %s:\n%s\n' "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+}
+expect_isolated_environment
+expect_isolated_environment CARGO_HOME="$scratch/machine-home/.cargo"
+rm "$scratch/machine-home/.cargo/config.toml"
+expect_isolated_environment \
+  RUSTC=compiler CARGO_BUILD_RUSTC=other-compiler CARGO_BUILD_RUSTFLAGS=flags \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=target-flags \
+  CARGO_ENCODED_RUSTFLAGS=encoded-flags RUSTFLAGS=plain-flags CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+expect_isolated_environment RUSTC_WRAPPER=wrapper RUSTC_WORKSPACE_WRAPPER=workspace-wrapper \
+  CARGO_BUILD_RUSTC_WRAPPER=build-wrapper CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=build-workspace-wrapper
+
+mkdir -p crates/probe "$scratch/linked-config" "$scratch/.cargo" cached/.cargo target/fixture/.cargo
+printf '[build]\n' > "$scratch/linked-config/config"
+ln -s "$scratch/linked-config" crates/probe/.cargo
+refuses 'release builds refuse repository Cargo config: crates/probe/.cargo/config'
+rm crates/probe/.cargo
+printf '[build]\n' > "$scratch/.cargo/config.toml"
+refuses "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml"
+rm "$scratch/.cargo/config.toml"
+touch cached/CACHEDIR.TAG cached/.cargo/config
+git add cached
+git commit -qm 'Fixture cache directory'
+accepts 'preflight-reached (<unset>)'
+touch target/fixture/.cargo/config
+refuses 'release builds refuse repository Cargo config: target/fixture/.cargo/config'
+rm -r cached target
+git add -u
+git commit -qm 'Remove Cargo scan fixtures'
+
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
 # The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a
@@ -86,5 +156,6 @@ git add scripts/release-build.sh
 git commit -qm 'Change capture key'
 refuses "CEREBELLUM_CAPTURE_REVIEW_REVISION (cerebellum-capture-review/v1@$later_commit) does not name an ancestor"
 
-echo 'Release review key preflight: 13 cases passed'
+[[ $failures == 0 ]] || exit 1
+echo "Release review key preflight: $checks cases passed"
 finished=1

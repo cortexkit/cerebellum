@@ -581,10 +581,28 @@ mod dep_info {
             .map(|package| (package.id, package.manifest_path))
             .collect();
         let registry_sources = cargo_registry_sources(root);
+        let messages = String::from_utf8(output.stdout).unwrap();
+        collect_release_inputs(
+            root,
+            Path::new(target_dir),
+            registry_sources.as_deref(),
+            &manifests,
+            messages
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap()),
+        )
+    }
+
+    fn collect_release_inputs(
+        root: &Path,
+        target_dir: &Path,
+        registry_sources: Option<&Path>,
+        manifests: &BTreeMap<String, PathBuf>,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> ReleaseInputs {
         let mut script_runs = BTreeMap::<_, Vec<_>>::new();
         let mut artifacts = Vec::new();
-        for line in String::from_utf8(output.stdout).unwrap().lines() {
-            let message: Message = serde_json::from_str(line).unwrap();
+        for message in messages {
             match message.reason.as_str() {
                 "compiler-artifact" => artifacts.push(message),
                 "build-script-executed" => script_runs.entry(message.package_id).or_default().push(
@@ -603,9 +621,7 @@ mod dep_info {
             let manifest = manifest
                 .canonicalize()
                 .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
-            if !manifest.starts_with(root) {
-                continue;
-            }
+            // A dependency outside the checkout can still watch a file in it.
             for out_dir in runs {
                 release
                     .build_script
@@ -617,8 +633,8 @@ mod dep_info {
                 dep_info_for_artifact(&message, || {
                     can_omit_dep_info(
                         root,
-                        Path::new(target_dir),
-                        registry_sources.as_deref(),
+                        target_dir,
+                        registry_sources,
                         manifests.get(&message.package_id).map(PathBuf::as_path),
                         script_runs.get(&message.package_id).map(Vec::as_slice),
                         &message,
@@ -642,11 +658,12 @@ mod dep_info {
                 Ok(stdout) => {
                     return Ok(stdout
                         .lines()
+                        .map(str::trim)
                         .filter_map(|line| {
                             line.strip_prefix("cargo:rerun-if-changed=")
                                 .or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
                         })
-                        .map(|path| package_root.join(path))
+                        .map(|path| package_root.join(path.trim_end()))
                         .collect());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -819,7 +836,7 @@ mod dep_info {
         assert!(check(&cached_registry, Some(&manifest), Some(&runs)).is_err());
         fs::write(
             second_run.join("output"),
-            format!("cargo::rerun-if-changed={}\n", repo_file.display()),
+            format!(" \tcargo::rerun-if-changed={}  \t\n", repo_file.display()),
         )
         .unwrap();
         assert!(check(&cached_registry, Some(&manifest), Some(&runs)).is_err());
@@ -839,8 +856,8 @@ mod dep_info {
             fs::write(
                 &output,
                 format!(
-                    "cargo:rerun-if-changed=probe-bs.txt\n\
-                     cargo::rerun-if-changed={}\n\
+                    " \tcargo:rerun-if-changed=probe-bs.txt \t\n\
+                     \tcargo::rerun-if-changed={}   \n\
                      cargo:rerun-if-changed=src\n\
                      cargo:rerun-if-env-changed=IGNORED\n",
                     package.join("absolute.txt").display()
@@ -853,6 +870,55 @@ mod dep_info {
             );
             fs::remove_file(output).unwrap();
         }
+    }
+
+    #[test]
+    fn external_build_script_with_dep_info_can_still_watch_a_repository_file() {
+        let fixture = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-external-watch");
+        let root = fixture.join("repo");
+        let package = fixture.join("registry/index/probe-1.0.0");
+        let target = fixture.join("target");
+        let run_dir = target.join("release/build/probe-run");
+        for dir in [&root, &package, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let policy = root.join("policy.txt");
+        let manifest = package.join("Cargo.toml");
+        fs::write(&policy, "read by a dependency's build script").unwrap();
+        fs::write(&manifest, "").unwrap();
+        fs::write(
+            run_dir.join("output"),
+            format!("cargo:rerun-if-changed={}\n", policy.display()),
+        )
+        .unwrap();
+        let artifact = run_dir.join("build-script-build");
+        let dep_info = artifact.with_extension("d");
+        fs::write(&dep_info, "").unwrap();
+        let id = "registry+https://github.com/rust-lang/crates.io-index#probe@1.0.0";
+        let artifact = artifact_message(id, "custom-build", true, artifact);
+        let run = Message {
+            reason: "build-script-executed".to_owned(),
+            out_dir: Some(run_dir.join("out")),
+            ..artifact_message(id, "custom-build", true, PathBuf::new())
+        };
+        let root = root.canonicalize().unwrap();
+        let target = target.canonicalize().unwrap();
+        let release = collect_release_inputs(
+            &root,
+            &target,
+            None,
+            &BTreeMap::from([(id.to_owned(), manifest)]),
+            [artifact, run],
+        );
+        assert_eq!(release.dep_info, vec![dep_info]);
+        assert_eq!(
+            release
+                .build_script
+                .iter()
+                .filter_map(|path| repository_input(&root, &target, path))
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("policy.txt")]
+        );
     }
 
     fn repository_input(root: &Path, target_dir: &Path, input: &Path) -> Option<PathBuf> {

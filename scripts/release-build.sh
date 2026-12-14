@@ -19,8 +19,6 @@
 # that announced it is one nobody can rebuild from.
 set -euo pipefail
 
-cd -P "$(dirname "$0")/.."
-
 # ---------------------------------------------------------------------------
 # Minted attestations
 # ---------------------------------------------------------------------------
@@ -359,22 +357,8 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
 )
 
-# A misspelled export sets a variable the compiler never reads, so the gate it
-# was meant to satisfy reports a missing input and the capability is withheld.
-# That fails closed, which is why it is dangerous: the build succeeds, ships
-# less than intended, and the report blames an absent attestation for one that
-# was supplied. Caught here rather than left to be noticed.
-for exported in $(compgen -v | grep '^CEREBELLUM_' || true); do
-  known=no
-  for name in "${ATTESTATIONS[@]}"; do
-    [[ "$exported" == "$name" ]] && known=yes && break
-  done
-  if [[ "$known" == no ]]; then
-    echo "error: $exported is set and the compiler reads no such attestation." >&2
-    echo "       Compare it against the names in compiled_release_inputs." >&2
-    exit 1
-  fi
-done
+release_main() {
+cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Whether this build carries the macOS readers key, for the scripts that decide
 # whether the two reader helpers ship. A build without the key never launches
@@ -411,53 +395,32 @@ for arg in "$@"; do
       exit 1 ;;
   esac
 done
-if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-test-identities* ||
-      ${CARGO_ENCODED_RUSTFLAGS:-} == *bridge-test-identities* ]]; then
-  echo 'error: bridge-test-identities is forbidden in a release build.' >&2
-  exit 1
-fi
-
-# A compiler wrapper can change the rustc invocation after Cargo has checked
-# it, so do not let the release inherit one from the caller's environment.
-for name in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
-  if [[ -n ${!name:-} ]]; then
-    printf 'error: release builds refuse compiler wrapper %s.\n' "$name" >&2
-    exit 1
-  fi
-done
-
-# Cargo reads .cargo/config and .cargo/config.toml from the directory it runs
-# in and every parent, plus config and config.toml in Cargo home. Such a file
-# can add rustflags (a feature cfg included), [env] values or a linker that
-# none of the checks above see. The repository needs no Cargo configuration,
-# so a release refuses any, tracked or ignored. Probe the literal paths through
-# the filesystem as Cargo does; on APFS this catches case variants too.
-refuse_cargo_config() {
-  printf 'error: release builds refuse repository Cargo config: %s\n' "$1" >&2
-  exit 1
-}
+# Cargo walks up from the checkout even with an empty Cargo home. Check real
+# parents, probing the literal names to catch case-insensitive lookup too.
 directory=$PWD
-while :; do
-  for config in "$directory/.cargo/config" "$directory/.cargo/config.toml"; do
-    [[ ! -e $config && ! -L $config ]] || refuse_cargo_config "$config"
-  done
-  [[ $directory != / ]] || break
+while [[ $directory != / ]]; do
   directory=$(dirname "$directory")
-done
-cargo_home=${CARGO_HOME:-}
-if [[ -z $cargo_home && -n ${HOME:-} ]]; then
-  cargo_home=$HOME/.cargo
-fi
-if [[ -n $cargo_home ]]; then
-  for config in "$cargo_home/config" "$cargo_home/config.toml"; do
-    [[ ! -e $config && ! -L $config ]] || refuse_cargo_config "$config"
+  cargo_directory=${directory%/}/.cargo
+  for config in "$cargo_directory/config" "$cargo_directory/config.toml" "$cargo_directory"/config*; do
+    if [[ -e $config || -L $config ]]; then
+      printf 'error: release builds refuse ancestor Cargo config: %s\n' "$config" >&2
+      exit 1
+    fi
   done
-fi
-# Also refuse committed case variants on case-sensitive filesystems, where
-# Cargo would read the same file after checkout onto case-insensitive APFS.
-config=$(find . \( -name .git -o -name target \) -prune -o \
-  \( -ipath '*/.cargo/config' -o -ipath '*/.cargo/config.toml' \) -print -quit)
-[[ -z $config ]] || refuse_cargo_config "$config"
+done
+
+# A new private home makes Cargo download registry crates and verify the
+# Cargo.lock checksums rather than trust an already unpacked source tree.
+release_tmp=$(mktemp -d)
+source scripts/lib/fail-closed-exit.sh
+trap 'fail_closed_exit rm -rf -- "$release_tmp"' EXIT
+export CARGO_HOME="$release_tmp/cargo-home"
+mkdir -- "$CARGO_HOME"
+
+# Compile the same repository walk used by the crate build scripts, without
+# invoking Cargo before the walk has checked the checkout for configuration.
+rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$release_tmp/check-cargo-config"
+"$release_tmp/check-cargo-config"
 
 worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then
@@ -511,6 +474,7 @@ if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBL
   cargo run --locked -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
 fi
 if $preflight_only; then
+  finished=1
   exit 0
 fi
 
@@ -540,12 +504,11 @@ done
 
 if [[ "$target" == *-linux-* ]]; then
   source scripts/release/linux-zigbuild.sh
-  zig_tools=$(mktemp -d)
-  source scripts/lib/fail-closed-exit.sh
-  trap 'fail_closed_exit rm -rf -- "$zig_tools"' EXIT
+  zig_tools="$release_tmp/zig"
+  mkdir -- "$zig_tools"
   install_release_zigbuild "$zig_tools" "$target"
 
-  cargo_target_dir=${CARGO_TARGET_DIR:-target}
+  cargo_target_dir=target
   packages=(cerebellum)
   if $build_host; then
     packages+=(cerebellum-native-host)
@@ -582,3 +545,34 @@ echo "==> what this build advertises"
 # a capability the build does not actually offer.
 cargo run --release --locked -q -p cerebellum --example what_ships
 finished=1
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  # Only pass tool discovery, home/temp directories, locale, Windows runtime
+  # directories and the documented release inputs above. CI supplies the same
+  # release inputs as a local build; no other CI environment is needed here.
+  release_env=("PATH=$PATH")
+  while IFS= read -r name; do
+    case "$name" in
+      HOME | LANG | LC_* | TMPDIR)
+        release_env+=("$name=${!name}") ;;
+      SystemRoot | SYSTEMROOT | WINDIR | windir | USERPROFILE | APPDATA | LOCALAPPDATA | TEMP | TMP)
+        if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then release_env+=("$name=${!name}"); fi ;;
+      CEREBELLUM_*)
+        for attestation in "${ATTESTATIONS[@]}"; do
+          if [[ $name == "$attestation" ]]; then
+            release_env+=("$name=${!name}")
+            continue 2
+          fi
+        done
+        printf 'error: %s is set and the compiler reads no such attestation.\n' "$name" >&2
+        exit 1 ;;
+    esac
+  done < <(compgen -e)
+
+  # Sourcing defines the entry point without dispatching a second time. No
+  # caller-supplied argument or environment marker can skip env -i.
+  script=$(cd -P "$(dirname "$0")" && pwd)/${0##*/}
+  exec env -i "${release_env[@]}" "$BASH" --noprofile --norc -c \
+    'script=$1; shift; source "$script"; release_main "$@"' release-build "$script" "$@"
+fi

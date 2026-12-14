@@ -1,19 +1,12 @@
-//! Refuse a release build when the repository or Cargo's own lookup supplies
-//! a Cargo configuration file.
-//!
-//! Cargo reads `.cargo/config` and `.cargo/config.toml` from the directory it
-//! runs in and every parent, and `config` or `config.toml` from Cargo home.
-//! Such a file can add `rustflags` (for example a
-//! `--cfg 'feature="desk-probe"'` that no feature argument shows), `[env]`
-//! values or a different linker, all without touching a reviewed source path.
-//! The repository needs no Cargo configuration, so a release refuses any.
-//! `scripts/release-build.sh` checks the same before it builds; checking here
-//! too covers a release build that skips the script.
+//! The repository needs no Cargo configuration. A config in the checkout
+//! can change the compiler, linker or flags without changing reviewed code.
+//! Both the crate build scripts and `scripts/release-build.sh` use this walk.
+//! Only the release entry point constrains the build environment and checks
+//! above the checkout; ordinary Cargo builds can use machine configuration.
 
 use std::path::{Path, PathBuf};
 
-/// Panics in a release build when Cargo can see a configuration file through
-/// its ancestor or Cargo-home lookup, or anywhere in the repository.
+/// Panics in a release build when the repository contains Cargo config.
 pub fn refuse_repository_cargo_config() {
     if std::env::var("PROFILE").as_deref() != Ok("release") {
         return;
@@ -25,37 +18,27 @@ pub fn refuse_repository_cargo_config() {
         .join("../..")
         .canonicalize()
         .expect("canonicalize repository root");
+    if let Err(error) = check_repository_cargo_config(&root) {
+        panic!("{error}");
+    }
+}
+
+pub fn check_repository_cargo_config(root: &Path) -> Result<(), String> {
     let mut found = Vec::new();
-    cargo_configs(&root, &root, &mut found);
-
-    // Cargo probes these literal paths with the filesystem. On a
-    // case-insensitive filesystem this also catches case variants, exactly as
-    // Cargo's own lookup does. The repository walk catches variants by name
-    // even on a case-sensitive filesystem.
-    let current = std::env::current_dir().expect("read build script directory");
-    for directory in current.ancestors() {
-        direct_cargo_configs(&root, directory, &mut found);
-    }
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
-    if let Some(cargo_home) = cargo_home {
-        for config in ["config", "config.toml"] {
-            record_config(&root, cargo_home.join(config), &mut found);
-        }
-    }
-
+    cargo_configs(root, root, &mut found);
     found.sort_unstable();
     found.dedup();
-    assert!(
-        found.is_empty(),
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
         "release builds refuse repository Cargo config: {}",
         found
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
-    );
+    ))
 }
 
 fn record_config(root: &Path, candidate: PathBuf, found: &mut Vec<PathBuf>) {
@@ -82,8 +65,8 @@ fn cargo_configs(root: &Path, directory: &Path, found: &mut Vec<PathBuf>) {
         let entry = entry.expect("read repository entry");
         let path = entry.path();
         let name = entry.file_name();
-        // Symbolic links are not followed: a directory reached through one
-        // lies outside the repository's own tree.
+        // Do not walk directory symlinks, but probe the literal Cargo lookup
+        // paths even through a .cargo symlink, just as Cargo does.
         let kind = entry.file_type().expect("read repository entry type");
         let cargo_directory = name
             .to_str()
@@ -91,8 +74,8 @@ fn cargo_configs(root: &Path, directory: &Path, found: &mut Vec<PathBuf>) {
         if cargo_directory {
             direct_cargo_configs(root, directory, found);
             if kind.is_dir() {
-                // Probe literally as Cargo does, and also compare names so a
-                // committed case variant is refused on every filesystem.
+                // Compare names too, so a case variant is refused even on a
+                // filesystem where the literal lookup would not find it.
                 for config in std::fs::read_dir(&path)
                     .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
                 {
