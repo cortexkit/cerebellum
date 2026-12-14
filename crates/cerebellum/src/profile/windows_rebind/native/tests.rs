@@ -3,8 +3,8 @@ use crate::management::{
     windows_rebind_pending::fixture as pending, ManagementPlane, PlatformResolver,
 };
 use crate::profile::{
-    stamped_bind_context, BindFacts, HeldManagedRoot, ProfileLifecycle, RegistryConfig,
-    RegistryRecord, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
+    stamped_bind_context, BindFacts, HeldManagedRoot, ProfileLifecycle, ProfileState,
+    RegistryConfig, RegistryRecord, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
 };
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
@@ -325,6 +325,130 @@ fn windows_rebind_names_the_foreign_owned_root_without_rewriting_security() {
         matches!(registry.preview_rebind(), Err(RebindRefusal::Io(error)) if error.to_string() == "restored: its owner is not the signed-in user")
     );
     assert_eq!(read.owner_and_dacl().unwrap(), security);
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_refuses_same_owner_profile_with_wrong_dacl() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let profile = Path::new(&fixture.records[0].target);
+    windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&fixture.restored.join(profile))
+        .unwrap();
+    let registry = fixture.open();
+    let held = registry
+        .root
+        .native
+        .inspect_profile_for_security_read(profile)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.owner_sid().unwrap(),
+        PrivateDirectories::read().unwrap().user
+    );
+    let before = fixture.bytes();
+    assert!(
+        matches!(registry.preview_rebind(), Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_checks_owner_and_dacl_on_a_root_with_no_records() {
+    let fixture = Fixture::new();
+    let root = HeldManagedRoot::open_windows(&fixture.restored, true).unwrap();
+    let registry = ProfileRegistry::from_held_root(root, RegistryConfig::default()).unwrap();
+    let original = ProfileRegistry::open(&fixture.old).unwrap();
+    let mut empty = original.read_document().unwrap().unwrap();
+    empty.records.clear();
+    registry.write_document(empty).unwrap();
+    assert_eq!(registry.preview_rebind().unwrap().record_count, 0);
+    let before = fixture.bytes();
+    windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&fixture.restored).unwrap();
+    assert!(
+        matches!(registry.preview_rebind(), Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    windows_fs::rebind_test_fixture::set_fixture_owner_to_system(&fixture.restored)
+        .expect("the native Windows fixture requires SeRestorePrivilege");
+    assert!(
+        matches!(registry.preview_rebind(), Err(RebindRefusal::Io(error)) if error.to_string() == "restored: its owner is not the signed-in user")
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_refuses_linked_provenance_without_appending() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let shared = fixture.scratch.join("multi-link-fixture");
+    drop(cerebellum_core::private_fs::create_new_file(&shared).unwrap());
+    fs::hard_link(&shared, fixture.restored.join(PROFILE_ROOT_REBINDS_FILE)).unwrap();
+    assert!(matches!(
+        registry.rebind_managed_root_from_preview(&provenance(), &preview),
+        Err(RebindRefusal::Io(_))
+    ));
+    assert_eq!(fs::metadata(shared).unwrap().len(), 0);
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_refuses_same_owner_provenance_with_wrong_dacl() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let log = fixture.restored.join(PROFILE_ROOT_REBINDS_FILE);
+    drop(cerebellum_core::private_fs::create_new_file(&log).unwrap());
+    windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&log).unwrap();
+    assert!(
+        matches!(registry.rebind_managed_root_from_preview(&provenance(), &preview), Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fs::metadata(log).unwrap().len(), 0);
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_never_reuses_existing_registry_staging_file() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let legacy_staging = fixture.restored.join(".ck-browser-profile-registry-v1.tmp");
+    fs::write(&legacy_staging, b"leftover staging bytes").unwrap();
+    registry
+        .rebind_managed_root_from_preview(&provenance(), &preview)
+        .unwrap();
+    assert_eq!(fs::read(legacy_staging).unwrap(), b"leftover staging bytes");
+    let security = windows_fs::rebind_test_fixture::read_fixture_file_security(
+        &fixture.restored.join(REGISTRY_FILE),
+    )
+    .unwrap();
+    assert!(security.split_once("D:").unwrap().1.starts_with('P'));
+    assert!(
+        !security.contains(";ID;"),
+        "registry must not carry inherited ACEs"
+    );
+}
+
+#[test]
+fn windows_rebind_uses_the_ordinary_registry_semantic_checks() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let mut document = registry.read_rebind_document().unwrap();
+    let record = document.records.values_mut().next().unwrap();
+    record.state = ProfileState::DeletionFailed;
+    record.integrity = record_integrity(record);
+    registry.write_document(document).unwrap();
+    let before = fixture.bytes();
+    assert!(matches!(
+        registry.preview_rebind(),
+        Err(RebindRefusal::Io(_))
+    ));
     assert_eq!(fixture.bytes(), before);
 }
 

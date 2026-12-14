@@ -22,6 +22,14 @@ pub fn set_fixture_dacl_user_only(path: &Path) -> io::Result<()> {
     Descriptor::new(&format!("D:P(A;;FA;;;{user})"))?.apply_dacl(&file)
 }
 
+pub fn read_fixture_file_security(path: &Path) -> io::Result<String> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    owner_and_dacl(&file)
+}
+
 pub fn set_fixture_owner_to_system(path: &Path) -> io::Result<()> {
     struct Impersonation;
     impl Drop for Impersonation {
