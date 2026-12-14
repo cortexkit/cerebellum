@@ -239,10 +239,14 @@ fn reads_only(context: AuthContext<'_>) -> Authorization {
         } => pragma_name.eq_ignore_ascii_case("encoding"),
         AuthAction::Pragma {
             pragma_name,
-            pragma_value: Some(_),
+            pragma_value: Some(argument),
         } => {
             pragma_name.eq_ignore_ascii_case("table_info")
                 || pragma_name.eq_ignore_ascii_case("table_xinfo")
+                || (context.database_name == Some("main")
+                    && argument.eq_ignore_ascii_case("recipients")
+                    && (pragma_name.eq_ignore_ascii_case("table_list")
+                        || pragma_name.eq_ignore_ascii_case("index_list")))
         }
         AuthAction::Function { function_name } => matches!(
             function_name.to_ascii_lowercase().as_str(),

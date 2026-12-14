@@ -1066,11 +1066,39 @@ mod tests {
         for (recipients, expected) in [
             (
                 "CREATE TABLE recipients (message, address, type, position,
+                    PRIMARY KEY (message, address, type, position)) WITHOUT /* option */ ROWID",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (message, address, type, position,
                     PRIMARY KEY (message, address, type, position)) WITHOUT ROWID",
                 "format_unrecognized",
             ),
             (
                 "CREATE TABLE recipients (ROWID, message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID INTEGER GENERATED ALWAYS AS (1),
+                    message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID TEXT PRIMARY KEY, message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID INT PRIMARY KEY, message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY DESC,
+                    message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY,
+                    message, address, type, position) WITHOUT ROWID",
                 "format_unrecognized",
             ),
             (

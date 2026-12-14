@@ -45,8 +45,7 @@ const MAIL: &[Table] = &[
     RECIPIENTS,
 ];
 
-// The mail page query also selects these rows by ROWID; see
-// `rowid_names_one_row`.
+// The mail page query also selects these rows by ROWID.
 const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
 pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
@@ -98,47 +97,53 @@ pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bo
         }
     }
     // The mail page query selects recipients by ROWID.
-    Ok(token != Token::Mail || rowid_names_one_row(reader, &RECIPIENTS)?)
+    Ok(token != Token::Mail || recipients_have_unique_rowids(reader)?)
 }
 
-/// Whether `ROWID` in `table` resolves to exactly one row. It does when the
-/// table keeps SQLite's implicit rowid, or when it declares a column named
-/// ROWID that is its whole primary key. A `WITHOUT ROWID` table without such
-/// a column has no ROWID at all, and any other declared ROWID column may
-/// repeat.
-fn rowid_names_one_row(reader: &SqliteReader, table: &Table) -> SqliteResult<bool> {
-    let mut declared_key = None;
+/// The page join is bounded only if `recipients.ROWID` is the implicit rowid
+/// or an alias of it. A declared column of that name shadows the implicit key.
+fn recipients_have_unique_rowids(reader: &SqliteReader) -> SqliteResult<bool> {
+    let mut rowid_table = false;
+    reader.query("PRAGMA main.table_list('recipients')", [], |row| {
+        // type and wr (WITHOUT ROWID) in SQLite's table list.
+        rowid_table = row.get::<_, String>(2)? == "table" && row.get::<_, i64>(4)? == 0;
+        Ok(())
+    })?;
+    if !rowid_table {
+        return Ok(false);
+    }
+
+    let mut declared_alias = None;
     let mut key_columns = 0;
-    // table_info rows: cid, name, type, notnull, dflt_value, pk.
-    reader.query(table.info, [], |row| {
+    // table_xinfo includes generated columns, which can also shadow ROWID.
+    reader.query("PRAGMA main.table_xinfo('recipients')", [], |row| {
         let key = row.get::<_, i64>(5)?;
         if key > 0 {
             key_columns += 1;
         }
         if row.get::<_, String>(1)?.eq_ignore_ascii_case("rowid") {
-            declared_key = Some(key);
+            let integer = row.get::<_, String>(2)?.eq_ignore_ascii_case("INTEGER");
+            let ordinary = row.get::<_, i64>(6)? == 0;
+            declared_alias = Some(key == 1 && integer && ordinary);
         }
         Ok(())
     })?;
-    if let Some(key) = declared_key {
-        return Ok(key == 1 && key_columns == 1);
+    let Some(alias_candidate) = declared_alias else {
+        return Ok(true);
+    };
+    if !alias_candidate || key_columns != 1 {
+        return Ok(false);
     }
-    let mut sql = String::new();
-    reader.query(
-        "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
-        [table.name],
-        |row| {
-            sql = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-            Ok(())
-        },
-    )?;
-    // Any mention of the clause is refused, even inside a comment or default,
-    // so unusual spelling can only make the store unrecognized.
-    let compact: String = sql
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    Ok(!compact.to_ascii_uppercase().contains("WITHOUTROWID"))
+
+    // A real alias uses the rowid B-tree, not a separate primary-key index.
+    // In particular, SQLite's column-level INTEGER PRIMARY KEY DESC is not
+    // an alias even though table_xinfo shows INTEGER and a single key column.
+    let mut separate_key = false;
+    reader.query("PRAGMA main.index_list('recipients')", [], |row| {
+        separate_key |= row.get::<_, String>(3)? == "pk";
+        Ok(())
+    })?;
+    Ok(!separate_key)
 }
 
 macro_rules! chats {
