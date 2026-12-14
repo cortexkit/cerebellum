@@ -1294,6 +1294,14 @@ impl ImageCustody for ScriptedCustody {
             Ok(())
         }
     }
+    fn commit_capture(&mut self, _: &()) -> Result<(), CustodyStepFailed> {
+        self.calls.push("commit".into());
+        if self.fail == Some("commit") {
+            Err(CustodyStepFailed)
+        } else {
+            Ok(())
+        }
+    }
     fn retain(
         &mut self,
         _: (),
@@ -1339,7 +1347,10 @@ fn an_image_is_released_only_after_custody_retains_it_and_its_record_is_final() 
     let mut custody = ScriptedCustody::default();
     let released = release_through_custody(&mut custody, || Ok(captured())).unwrap();
     assert_eq!((released.width_px, released.height_px), (1250, 750));
-    assert_eq!(custody.calls, ["reserve", "prepare", "retain", "finalize"]);
+    assert_eq!(
+        custody.calls,
+        ["reserve", "prepare", "commit", "retain", "finalize"]
+    );
 
     for failure in [
         RetainFailure::NotRetained,
@@ -1360,6 +1371,19 @@ fn an_image_is_released_only_after_custody_retains_it_and_its_record_is_final() 
         release_through_custody(&mut custody, || Ok(captured())),
         Err(ImageUnavailable::AuditUnavailable)
     );
+}
+
+#[test]
+fn a_capture_never_calls_the_backend_when_its_dispatch_marker_fails() {
+    let mut custody = ScriptedCustody {
+        fail: Some("commit"),
+        ..Default::default()
+    };
+    let result = release_through_custody(&mut custody, || {
+        panic!("capture ran without a persisted dispatch marker")
+    });
+    assert_eq!(result, Err(ImageUnavailable::AuditUnavailable));
+    assert_eq!(custody.calls, ["reserve", "prepare", "commit"]);
 }
 
 /// Every declared reason for a missing image is reachable, and each one

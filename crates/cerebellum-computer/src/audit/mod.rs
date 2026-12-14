@@ -1329,6 +1329,7 @@ mod gate_tests {
                     unreadable_subtrees: 0,
                 },
                 finalized: false,
+                capture_dispatch: None,
                 image_evidence: &evidence,
             };
             let reservation = read.reserve().unwrap();
@@ -1601,10 +1602,10 @@ pub const fn recovery_entry_class(capability: ComputerCapability) -> ComputerRec
     match capability {
         ComputerCapability::Screenshot
         | ComputerCapability::Wait
-        | ComputerCapability::ReadState
         | ComputerCapability::ListApps
         | ComputerCapability::OpenApp => ComputerRecoveryEntryClass::Capture,
-        ComputerCapability::Click
+        ComputerCapability::ReadState
+        | ComputerCapability::Click
         | ComputerCapability::Type
         | ComputerCapability::Keys
         | ComputerCapability::Scroll

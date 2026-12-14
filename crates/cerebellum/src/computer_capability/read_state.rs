@@ -933,6 +933,7 @@ where
                 now_ms,
                 summary,
                 finalized: false,
+                capture_dispatch: None,
                 image_evidence: &trace.evidence,
             };
             let Some(backend) = backend else {

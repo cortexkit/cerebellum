@@ -19,11 +19,14 @@ pub mod source;
 #[cfg(any(windows, test))]
 pub(crate) mod suspended_launch;
 
-use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_core::journal::{
+    DispatchCommitmentToken, JournalIdentity, JournalStorage, Redactor, ReservationHandle,
+    SeverityTaxonomy,
+};
 
 use crate::audit::{
     ComputerCapability, ComputerPlaneDescriptor, ObservationState, SharedAudit,
-    TypedCaptureDispatch,
+    TypedCaptureDispatch, TypedDispatchMaterial,
 };
 use crate::capture_custody::{CaptureScope, CustodyUnavailable, PixelArtifact};
 use crate::grounding::ContainmentRung;
@@ -46,6 +49,7 @@ where
     pub now_ms: u64,
     pub summary: ReadStateSummary,
     pub finalized: bool,
+    pub capture_dispatch: Option<DispatchCommitmentToken>,
     pub image_evidence: &'a std::cell::RefCell<ImageReadEvidence>,
 }
 
@@ -87,7 +91,7 @@ where
     T: SeverityTaxonomy + Send + 'static,
     S: JournalStorage + Send + 'static,
 {
-    type Reservation = cerebellum_core::journal::ReservationHandle;
+    type Reservation = ReservationHandle;
     type Admission = crate::capture_custody::CaptureAdmissionToken;
 
     fn reserve(&mut self) -> Result<Self::Reservation, CustodyStepFailed> {
@@ -123,6 +127,43 @@ where
             .wait(self.audit_deadline)
             .map_err(|_| CustodyStepFailed)?
             .map_err(|_| CustodyStepFailed)
+    }
+
+    fn commit_capture(&mut self, reservation: &Self::Reservation) -> Result<(), CustodyStepFailed> {
+        let dispatch = match self.read_dispatch() {
+            Ok(dispatch) => dispatch,
+            Err(error) => {
+                let reservation = *reservation;
+                self.audit.finalize(
+                    reservation.action_obligation_id(),
+                    self.audit_deadline,
+                    move |audit, _| {
+                        audit
+                            .finalize_actuation_no_action(
+                                reservation,
+                                &crate::dispatch::DispatchError::DispatchStopped,
+                            )
+                            .map(drop)
+                    },
+                );
+                return Err(error);
+            }
+        };
+        let mut abandoned = self.result();
+        abandoned["image_returned"] = serde_json::json!(false);
+        let claim = self
+            .audit
+            .commit_capture(
+                self.audit_deadline,
+                *reservation,
+                dispatch,
+                abandoned.to_string().into_bytes(),
+                self.context(),
+            )
+            .wait(self.audit_deadline)
+            .map_err(|_| CustodyStepFailed)?;
+        self.capture_dispatch = Some(claim.take());
+        Ok(())
     }
 
     fn retain(
@@ -176,25 +217,24 @@ impl<
 {
     pub fn finalize_read(
         &mut self,
-        reservation: cerebellum_core::journal::ReservationHandle,
+        reservation: ReservationHandle,
         image_returned: bool,
     ) -> Result<(), CustodyStepFailed> {
         self.finalize_read_row(reservation, image_returned)
     }
 
-    fn finalize_read_row(
-        &mut self,
-        reservation: cerebellum_core::journal::ReservationHandle,
-        image_returned: bool,
-    ) -> Result<(), CustodyStepFailed> {
-        let dispatch = TypedCaptureDispatch::new(
+    fn read_dispatch(&self) -> Result<TypedDispatchMaterial, CustodyStepFailed> {
+        Ok(TypedCaptureDispatch::new(
             ComputerCapability::ReadState,
             ContainmentRung::PidStructural,
             ObservationState::HumanUnobserved,
         )
         .dispatch_material(
             serde_json::to_vec(&self.summary.grant_identity).map_err(|_| CustodyStepFailed)?,
-        );
+        ))
+    }
+
+    fn result(&self) -> serde_json::Value {
         let mut result = serde_json::json!({
             "element_count": self.summary.element_count,
             "unreadable_subtrees": self.summary.unreadable_subtrees,
@@ -217,23 +257,43 @@ impl<
             result["dock_overlay_window_id"] = serde_json::json!(exemption.window_id);
             result["dock_overlay_sample_count"] = serde_json::json!(exemption.sample_count);
         }
-        let context = self
-            .summary
+        result
+    }
+
+    fn context(&self) -> Vec<u8> {
+        self.summary
             .grant_identity
             .bundle_identity
             .as_bytes()
-            .to_vec();
+            .to_vec()
+    }
+
+    fn finalize_read_row(
+        &mut self,
+        reservation: ReservationHandle,
+        image_returned: bool,
+    ) -> Result<(), CustodyStepFailed> {
+        let committed = self.capture_dispatch.take();
+        let dispatch = committed
+            .is_none()
+            .then(|| self.read_dispatch())
+            .transpose()?;
+        let mut result = self.result();
+        let context = self.context();
         self.audit
             .finalize(
                 reservation.action_obligation_id(),
                 self.audit_deadline,
                 move |audit, live| {
-                    let token = audit.commit_dispatched(
-                        reservation,
-                        &dispatch,
-                        b"app_grant".to_vec(),
-                        None,
-                    )?;
+                    let token = match committed {
+                        Some(token) => token,
+                        None => audit.commit_dispatched(
+                            reservation,
+                            &dispatch.expect("a read without a capture needs a dispatch marker"),
+                            b"app_grant".to_vec(),
+                            None,
+                        )?,
+                    };
                     // This authorizes release, not delivery. A waiter that left before
                     // the append begins cannot get an image; a write already in storage
                     // cannot be changed if its acknowledgment is late.

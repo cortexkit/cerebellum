@@ -1574,6 +1574,45 @@ fn crash_orphaned_capture_is_finalized_by_startup_reconciliation() {
     );
 }
 
+#[test]
+fn restarting_during_state_image_capture_preserves_an_unknown_read_outcome() {
+    use cerebellum_computer::app_state::image::{release_through_custody, ImageUnavailable};
+    use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
+    use cerebellum_computer::audit::AuditWriter;
+    use cerebellum_core::journal::JournalStorage;
+
+    let storage = InMemoryJournalStorage::new();
+    let writer = AuditWriter::start(ordering_audit(storage.clone()));
+    let mut custody = AuditImageCustody {
+        audit: &writer,
+        audit_deadline: None,
+        identity: identity(),
+        now_ms: 10,
+        summary: ReadStateSummary {
+            grant_identity: target_grant(),
+            element_count: 7,
+            unreadable_subtrees: 1,
+        },
+        finalized: false,
+        capture_dispatch: None,
+        image_evidence: &Default::default(),
+    };
+    let result = release_through_custody(&mut custody, || {
+        // Simulate process loss in the native callback, before the original
+        // writer can account for the capture's result.
+        let snapshot = InMemoryJournalStorage::from_snapshot(storage.load().unwrap());
+        let mut restarted = ordering_audit(snapshot);
+        restarted.startup_reconcile(11).unwrap();
+        let entry = ComputerJournalCodec::decode_entry(&restarted.journal().export_bytes())
+            .expect("an interrupted image capture has a readable recovery row");
+        assert_eq!(entry["phase"], "recovery_terminal");
+        assert_eq!(entry["terminal_kind"], "dispatch_outcome_unknown");
+        assert_eq!(entry["settled"], false);
+        Err(ImageUnavailable::CaptureFailed)
+    });
+    assert_eq!(result.unwrap_err(), ImageUnavailable::CaptureFailed);
+}
+
 /// A journal written before `click` and `screenshot` were retired still loads.
 ///
 /// The fixture is a real `computer.json`, written by the journal code as it

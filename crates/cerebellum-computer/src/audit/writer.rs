@@ -87,6 +87,13 @@ type Job<R, T, S> = Box<dyn FnOnce(&mut ComputerAudit<R, T, S>) + Send>;
 type Final<R, T, S, X> =
     Box<dyn FnOnce(&mut ComputerAudit<R, T, S>, X) -> Result<(), ComputerAuditError> + Send>;
 
+struct CommitCleanup {
+    rejected: Vec<u8>,
+    abandoned: Vec<u8>,
+    context: Vec<u8>,
+    use_reserved_slot: bool,
+}
+
 /// Holds one queue slot through completion, even if the caller goes away.
 struct Slot {
     occupied: Arc<AtomicUsize>,
@@ -388,6 +395,57 @@ where
         rejected: Vec<u8>,
         abandoned: Vec<u8>,
     ) -> AuditReply<Claim<DispatchCommitmentToken>> {
+        self.commit(
+            deadline,
+            handle,
+            step,
+            CommitCleanup {
+                rejected,
+                abandoned,
+                context: Vec::new(),
+                use_reserved_slot: false,
+            },
+        )
+    }
+
+    pub(crate) fn commit_capture(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        handle: ReservationHandle,
+        dispatch: super::TypedDispatchMaterial,
+        abandoned: Vec<u8>,
+        context: Vec<u8>,
+    ) -> AuditReply<Claim<DispatchCommitmentToken>> {
+        self.commit(
+            deadline,
+            handle,
+            move |audit| audit.commit_dispatched(handle, &dispatch, b"app_grant".to_vec(), None),
+            CommitCleanup {
+                rejected: br#"{"outcome":"dispatch_stopped"}"#.to_vec(),
+                abandoned,
+                context,
+                use_reserved_slot: true,
+            },
+        )
+    }
+
+    fn commit(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        handle: ReservationHandle,
+        step: impl FnOnce(
+                &mut ComputerAudit<R, T, S>,
+            ) -> Result<DispatchCommitmentToken, ComputerAuditError>
+            + Send
+            + 'static,
+        cleanup: CommitCleanup,
+    ) -> AuditReply<Claim<DispatchCommitmentToken>> {
+        let CommitCleanup {
+            rejected,
+            abandoned,
+            context,
+            use_reserved_slot,
+        } = cleanup;
         let id = handle.action_obligation_id();
         let writer = self.clone();
         let reject = move || {
@@ -395,15 +453,29 @@ where
                 audit.finalize_rejected(handle, rejected).map(drop)
             });
         };
-        let slot = self.slot();
+        let slot = if use_reserved_slot {
+            self.finals.lock().unwrap().remove(&id)
+        } else {
+            self.slot()
+        };
         if slot.is_none() {
-            reject();
+            if !use_reserved_slot {
+                reject();
+            }
             return self.submit(None, |_, _, _| unreachable!(), deadline);
         }
         let writer = self.clone();
         self.submit(
             slot,
-            move |audit, live, _slot| {
+            move |audit, live, slot| {
+                // A capture borrows its terminal slot for the dispatch marker.
+                // Return ownership before any result can enqueue a terminal step.
+                let _ordinary_slot = if use_reserved_slot {
+                    writer.finals.lock().unwrap().insert(id, slot);
+                    None
+                } else {
+                    Some(slot)
+                };
                 if !live() || writer.failed.load(Ordering::Acquire) {
                     reject();
                     return Err(UNAVAILABLE);
@@ -415,7 +487,7 @@ where
                             id,
                             Box::new(move |audit, token| {
                                 audit
-                                    .finalize_dispatched(token, abandoned, Vec::new())
+                                    .finalize_dispatched(token, abandoned, context)
                                     .map(drop)
                             }),
                         );

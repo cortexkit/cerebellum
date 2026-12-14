@@ -850,6 +850,7 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
                     unreadable_subtrees: 0,
                 },
                 finalized: false,
+                capture_dispatch: None,
                 image_evidence: &Default::default(),
             };
             image_entering.send(()).unwrap();
@@ -1155,10 +1156,12 @@ fn image_custody_final_survives_a_stalled_writer_without_authorizing_release() {
             unreadable_subtrees: 1,
         },
         finalized: false,
+        capture_dispatch: None,
         image_evidence: &Default::default(),
     };
     let handle = custody.reserve().unwrap();
     let admission = custody.prepare(&handle).unwrap();
+    custody.commit_capture(&handle).unwrap();
     custody
         .retain(
             admission,
