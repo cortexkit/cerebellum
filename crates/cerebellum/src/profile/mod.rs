@@ -1927,10 +1927,14 @@ fn empty_artifact_report() -> ArtifactGateReport {
     }
 }
 
-fn rebind_root_refusal(error: RootError) -> RebindRefusal {
+pub(crate) fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     match error {
         #[cfg(windows)]
         RootError::UnsupportedVolume => RebindRefusal::RootUnstable,
+        #[cfg(windows)]
+        RootError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            RebindRefusal::RootUnstable
+        }
         RootError::Io(error) => RebindRefusal::Io(error),
         RootError::NotDirectory
         | RootError::SymlinkNotAllowed
@@ -1940,7 +1944,7 @@ fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     }
 }
 
-fn rebind_registry_error(error: RegistryError) -> RebindRefusal {
+pub(crate) fn rebind_registry_error(error: RegistryError) -> RebindRefusal {
     match error {
         RegistryError::Root(error) => rebind_root_refusal(error),
         RegistryError::Io(error) => RebindRefusal::Io(error),

@@ -648,6 +648,9 @@ pub enum Apply {
     /// settlement is still acknowledged, so it is not read again, and no
     /// grant is ever made from it.
     NoRecord,
+    /// The flow consumed the answer but refused to perform the approved operation.
+    #[cfg(any(windows, test))]
+    RefusedAtDispatch,
 }
 
 /// What one pass over the answers feed did.
@@ -1910,6 +1913,18 @@ impl DeskSession<'_> {
                     // Not acknowledged: the next call reads it again.
                     Err(ApplyFailed(_)) => return Ok(report),
                 };
+                #[cfg(any(windows, test))]
+                let execution = if applied == Apply::RefusedAtDispatch
+                    && record.state == CardState::Answered
+                    && matches!(ending, Ending::Granted { .. })
+                {
+                    Some(ExecutionReport {
+                        execution: Execution::ApprovedNotExecuted,
+                        reason: Some(ExecutionReason::RefusedAtDispatch),
+                    })
+                } else {
+                    execution
+                };
                 if applied == Apply::Applied
                     // A Chrome site card always writes a lasting grant. The
                     // answers feed already recorded it, so a retry must use
@@ -1933,7 +1948,7 @@ impl DeskSession<'_> {
                 {
                     return Ok(report);
                 }
-                if turn_on && record.state == CardState::Answered {
+                if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
                 }
                 if !turn_on && stored(&card, &ending).is_err() {
@@ -1970,6 +1985,7 @@ impl DeskSession<'_> {
                         card.kind,
                         CardKind::ProfileReidentification | CardKind::StuckProfileClearance
                     )
+                    && applied == Apply::Applied
                     && matches!(ending, Ending::Granted { .. })
                 {
                     let _ =
@@ -1979,6 +1995,10 @@ impl DeskSession<'_> {
                 match applied {
                     Apply::Applied => report.applied.push(card.elicitation_id.clone()),
                     Apply::NoRecord => report.without_effect.push(card.elicitation_id.clone()),
+                    #[cfg(any(windows, test))]
+                    Apply::RefusedAtDispatch => {
+                        report.without_effect.push(card.elicitation_id.clone())
+                    }
                 }
             }
             match page.continuation {

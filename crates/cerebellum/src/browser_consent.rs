@@ -429,7 +429,7 @@ impl ConsentEffects for BrowserEffects {
                 ));
             }
             drop(state);
-            let handled = management.settle_saved_windows_rebind(card, ending)?;
+            let effect = management.settle_saved_windows_rebind(card, ending)?;
             let completion = management
                 .browser_consent
                 .state
@@ -438,11 +438,7 @@ impl ConsentEffects for BrowserEffects {
                 .open
                 .remove(&card.elicitation_id);
             return Ok(AppliedSettlement {
-                effect: if handled {
-                    Apply::Applied
-                } else {
-                    Apply::NoRecord
-                },
+                effect,
                 completion: completion.map(|completion| Arc::clone(&completion.done)),
             });
         }

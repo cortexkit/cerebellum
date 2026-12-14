@@ -920,6 +920,52 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn consumed_profile_rebind_refusal_is_not_reported_as_executed() {
+        struct RefusedRebind;
+        impl ConsentEffects for RefusedRebind {
+            fn has_pending(&self, _: &RaisedCard) -> bool {
+                true
+            }
+            fn apply(
+                &self,
+                _: &RaisedCard,
+                _: &Record,
+                _: &Ending,
+            ) -> Result<AppliedSettlement, ApplyFailed> {
+                Ok(AppliedSettlement {
+                    effect: Apply::RefusedAtDispatch,
+                    completion: None,
+                })
+            }
+        }
+
+        let cingulate = ScriptedCingulate::new().accept_execution_reports();
+        feed(&cingulate);
+        let (planes, _dir, store) = planes(
+            &[card(CardKind::ProfileReidentification)],
+            Arc::new(cingulate.clone()),
+        );
+        planes
+            .consent_drain
+            .register(CardKind::ProfileReidentification, Arc::new(RefusedRebind));
+        ordinary_reply(&invoke(&planes, 1).await);
+        let card = store.load().unwrap().pop().unwrap();
+        assert!(card.applied && card.lifecycle.acked);
+        assert_eq!(
+            card.lifecycle.final_report,
+            Some(crate::cingulate_client::desk::ExecutionReport {
+                execution: wire::Execution::ApprovedNotExecuted,
+                reason: Some(wire::ExecutionReason::RefusedAtDispatch),
+            })
+        );
+        assert!(cingulate.calls().iter().any(|(method, params)| {
+            method == wire::CONSENT_REPORT_EXECUTION
+                && params["execution"] == "approved_not_executed"
+                && params["reason"] == "refused_at_dispatch"
+        }));
+    }
+
     async fn deadline_in_wait(hold: bool) {
         let cingulate = ScriptedCingulate::new();
         cingulate.then(wire::CONSENT_AWAIT, Reply::Hang);

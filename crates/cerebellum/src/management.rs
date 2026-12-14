@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
@@ -535,6 +535,8 @@ pub struct ManagementPlane {
     /// holding the ask id that was never put, so the next rebind request from
     /// that conversation can say the previous question was shown to nobody.
     unreached_profile_root_rebinds: SyncMutex<BTreeMap<String, String>>,
+    #[cfg(windows)]
+    refused_profile_root_rebinds: SyncMutex<BTreeMap<String, Value>>,
 }
 
 /// What a consent question settled by `ask_id` is reported as on the next
@@ -870,6 +872,8 @@ impl ManagementPlane {
             launch_recovery_settlements: SyncMutex::new(BTreeMap::new()),
             unreached_browser_grants: SyncMutex::new(BTreeMap::new()),
             unreached_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
+            #[cfg(windows)]
+            refused_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
         }
     }
 
@@ -1849,15 +1853,8 @@ impl ManagementPlane {
             |stage: &'static str| json!({"outcome": "internal_failure", "stage": stage});
         #[cfg(windows)]
         if self.profile_lifecycle.is_none() && !self.isolated_storage {
-            use crate::profile::{RegistryError, RootError};
-            use crate::windows_launch::data_root::DataRootError;
             return crate::windows_launch::data_root::open_for_rebind()
-                .map_err(|error| match error {
-                    DataRootError::Registry(RegistryError::Root(
-                        RootError::SymlinkNotAllowed | RootError::Unstable,
-                    )) => rebind_refusal_reply(RebindRefusal::RootUnstable),
-                    _ => unavailable("profile_registry_unavailable"),
-                })?
+                .map_err(|error| rebind_refusal_reply(windows_rebind_pending::open_refusal(error)))?
                 .map(Arc::new)
                 .ok_or_else(|| unavailable("profile_registry_platform_unavailable"));
         }
@@ -1910,6 +1907,15 @@ impl ManagementPlane {
         conversation_key: &str,
         can_raise_card: bool,
     ) -> (Value, Option<Question>) {
+        #[cfg(windows)]
+        if let Some(reply) = self
+            .refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .remove(conversation_key)
+        {
+            return (reply, None);
+        }
         let lifecycle = match self.profile_lifecycle_for_rebind() {
             Ok(lifecycle) => lifecycle,
             Err(reply) => return (reply, None),
@@ -2019,7 +2025,7 @@ impl ManagementPlane {
         else {
             return false;
         };
-        self.apply_profile_root_rebind_answer(ask_id, pending, ending);
+        let _ = self.apply_profile_root_rebind_answer(ask_id, pending, ending);
         true
     }
 
@@ -2028,34 +2034,32 @@ impl ManagementPlane {
         ask_id: &str,
         pending: PendingProfileRootRebind,
         ending: Option<&Ending>,
-    ) {
+    ) -> Result<bool, Value> {
         note_reachability(
             &self.unreached_profile_root_rebinds,
             pending.conversation_key.clone(),
             ask_id,
             ending,
         );
-        let decision = ending.and_then(ending_choice);
-        if decision != Some("allow") {
-            return;
+        if !matches!(ending, Some(Ending::Granted { choice_id }) if choice_id == "allow") {
+            return Ok(false);
         }
-        let Ok(lifecycle) = self.profile_lifecycle_for_rebind() else {
-            return;
-        };
-        let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return;
-        };
-        let Ok(at_unix_ms) = u64::try_from(elapsed.as_millis()) else {
-            return;
-        };
+        let lifecycle = self.profile_lifecycle_for_rebind()?;
+        let at_unix_ms = crate::wall_clock_ms();
         let provenance = RebindProvenance {
             ask_id: ask_id.to_string(),
             conversation_key: pending.conversation_key,
             at_unix_ms,
         };
-        let _ = lifecycle
+        lifecycle
             .registry()
-            .rebind_managed_root_from_preview(&provenance, &pending.preview);
+            .rebind_managed_root_from_preview(&provenance, &pending.preview)
+            .map(|_| true)
+            .map_err(|refusal| {
+                #[cfg(windows)]
+                let refusal = windows_rebind_pending::commit_refusal(refusal);
+                rebind_refusal_reply(refusal)
+            })
     }
 
     pub async fn profile_root_rebind_pending_count(&self) -> usize {

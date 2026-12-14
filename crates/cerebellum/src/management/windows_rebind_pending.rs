@@ -1,7 +1,9 @@
 //! Windows rebind authority kept beside the raised-card registry, not in the card.
 
 use super::{ManagementPlane, PendingProfileRootRebind, PreparedConsent, Question};
-use crate::cingulate_client::desk::{ApplyFailed, Ending, RaisedCard};
+use crate::cingulate_client::desk::{Apply, ApplyFailed, Ending, RaisedCard};
+use crate::profile::RebindRefusal;
+use crate::windows_launch::data_root::DataRootError;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use cerebellum_core::private_fs;
 use cerebellum_windows::profile_fs::{read_bounded_no_follow, rename_write_through};
@@ -14,6 +16,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const DIRECTORY: &str = "windows-profile-root-rebind-pending";
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
+    match error {
+        DataRootError::Registry(error) => crate::profile::rebind_registry_error(error),
+        DataRootError::MissingDataHome => RebindRefusal::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "browser data home is unavailable",
+        )),
+    }
+}
+
+pub(super) fn commit_refusal(refusal: RebindRefusal) -> RebindRefusal {
+    match refusal {
+        RebindRefusal::Io(_) => refusal,
+        _ => RebindRefusal::RootUnstable,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,7 +192,7 @@ impl ManagementPlane {
         &self,
         card: &RaisedCard,
         ending: &Ending,
-    ) -> Result<bool, ApplyFailed> {
+    ) -> Result<Apply, ApplyFailed> {
         let store = Store::production().map_err(|error| ApplyFailed(error.to_string()))?;
         self.settle_windows_rebind_at(&store, card, ending, crate::wall_clock_ms())
             .map_err(|error| ApplyFailed(error.to_string()))
@@ -185,18 +204,31 @@ impl ManagementPlane {
         card: &RaisedCard,
         ending: &Ending,
         now: u64,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Apply> {
         let pending = store.load(card, now)?;
-        let found = pending.is_some();
-        if let Some(pending) = pending {
-            self.apply_profile_root_rebind_answer(&card.elicitation_id, pending, Some(ending));
-        }
         store.remove(&card.elicitation_id)?;
         self.pending_profile_root_rebinds
             .lock()
             .unwrap()
             .remove(&card.elicitation_id);
-        Ok(found)
+        let Some(pending) = pending else {
+            return Ok(Apply::NoRecord);
+        };
+        let conversation = pending.conversation_key.clone();
+        Ok(
+            match self.apply_profile_root_rebind_answer(&card.elicitation_id, pending, Some(ending))
+            {
+                Ok(true) => Apply::Applied,
+                Ok(false) => Apply::NoRecord,
+                Err(reply) => {
+                    self.refused_profile_root_rebinds
+                        .lock()
+                        .unwrap()
+                        .insert(conversation, reply);
+                    Apply::RefusedAtDispatch
+                }
+            },
+        )
     }
 }
 
@@ -270,7 +302,7 @@ pub(crate) mod fixture {
         save_question(&Store(directory.join(DIRECTORY)), &card, question, now).unwrap();
     }
 
-    pub(crate) fn allow(directory: &Path, plane: &ManagementPlane, now: u64) -> bool {
+    pub(crate) fn allow(directory: &Path, plane: &ManagementPlane, now: u64) -> Apply {
         let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
             .load()
             .unwrap();

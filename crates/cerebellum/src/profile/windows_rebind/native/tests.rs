@@ -1,4 +1,5 @@
 use super::*;
+use crate::cingulate_client::desk::Apply;
 use crate::management::{
     windows_rebind_pending::fixture as pending, ManagementPlane, PlatformResolver,
 };
@@ -486,14 +487,20 @@ async fn windows_rebind_uses_the_saved_card_after_restart() {
     let expires = save_question_for_restart(&fixture).await;
     let restarted = management(&fixture);
     assert_eq!(restarted.profile_root_rebind_pending_count().await, 0);
-    assert!(pending::allow(&fixture.scratch, &restarted, expires - 1));
+    assert_eq!(
+        pending::allow(&fixture.scratch, &restarted, expires - 1),
+        Apply::Applied
+    );
     fixture.assert_opens(&fixture.open());
     let log: serde_json::Value = serde_json::from_slice(
         &fs::read(fixture.restored.join(PROFILE_ROOT_REBINDS_FILE)).unwrap(),
     )
     .unwrap();
     assert_eq!(log["elicited"]["ask_id"], "assigned-by-cingulate");
-    assert!(!pending::allow(&fixture.scratch, &restarted, expires - 1));
+    assert_eq!(
+        pending::allow(&fixture.scratch, &restarted, expires - 1),
+        Apply::NoRecord
+    );
 }
 
 #[tokio::test]
@@ -509,9 +516,18 @@ async fn windows_rebind_after_restart_does_not_apply_to_a_changed_profile() {
 
     let before = fixture.bytes();
     let restarted = management(&fixture);
-    assert!(pending::allow(&fixture.scratch, &restarted, expires - 1));
+    assert_eq!(
+        pending::allow(&fixture.scratch, &restarted, expires - 1),
+        Apply::RefusedAtDispatch
+    );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+    let (reply, question) = restarted
+        .open_profile_root_rebind("conversation", true)
+        .await;
+    assert_eq!(reply["outcome"], "refused");
+    assert_eq!(reply["reason"], "root_unstable");
+    assert!(question.is_none());
     let (reply, question) = restarted
         .open_profile_root_rebind("conversation", true)
         .await;
@@ -525,11 +541,10 @@ async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
     fixture.copy_root();
     let expires = save_question_for_restart(&fixture).await;
     let before = fixture.bytes();
-    assert!(!pending::allow(
-        &fixture.scratch,
-        &management(&fixture),
-        expires
-    ));
+    assert_eq!(
+        pending::allow(&fixture.scratch, &management(&fixture), expires),
+        Apply::NoRecord
+    );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
 }
