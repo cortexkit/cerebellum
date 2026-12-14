@@ -7,6 +7,9 @@ use cerebellum_linux::identity::IdentityReader;
 use cerebellum_linux::session::Environment;
 use cerebellum_linux::{spawn_desktop_barred, DesktopChild, DesktopExit, ProcessGeneration};
 
+mod program;
+pub use program::program_from_readings;
+
 pub struct Released {
     child: DesktopChild,
     pid: u32,

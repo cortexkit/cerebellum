@@ -111,10 +111,12 @@ pub struct Program {
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
-struct ExecArguments {
-    argv: Vec<OsString>,
-    has_field_codes: bool,
+pub struct ExecArguments {
+    pub argv: Vec<OsString>,
+    pub has_field_codes: bool,
 }
+
+pub type ProgramPolicy = fn(ProgramReader<'_>, &ExecArguments) -> Result<Program, LaunchRefusal>;
 
 /// A consent answer is for one resolved entry and one program. Hold both
 /// original descriptors so unlinking their paths cannot recycle their inodes.
@@ -126,6 +128,7 @@ pub struct Snapshot {
     _entry: File,
     program: Program,
     arguments: ExecArguments,
+    program_policy: ProgramPolicy,
 }
 
 impl Snapshot {
@@ -158,8 +161,11 @@ impl Snapshot {
         if entry_subject(reader, root, &mut entry).as_deref() != Ok(self.subject()) {
             return Err(StaleReference);
         }
-        let program = program_at(reader, root, self.executable(), &self.arguments)
-            .map_err(|_| ImageReplacedSinceLaunch)?;
+        let program = (self.program_policy)(
+            ProgramReader::new(reader, root, self.executable()),
+            &self.arguments,
+        )
+        .map_err(|_| ImageReplacedSinceLaunch)?;
         if program.key != self.program.key || program.subject != self.subject() {
             return Err(ImageReplacedSinceLaunch);
         }
@@ -211,9 +217,10 @@ pub fn resolve(
     env: &Environment,
     target: &str,
     stopped: &dyn Fn() -> bool,
+    program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
     let mut scan = Scan::new(stopped);
-    resolve_scanned(reader, env, target, &mut scan)
+    resolve_scanned(reader, env, target, &mut scan, program_policy)
 }
 
 fn resolve_scanned(
@@ -221,10 +228,11 @@ fn resolve_scanned(
     env: &Environment,
     target: &str,
     scan: &mut Scan<'_>,
+    program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
     scan.check()?;
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
-    resolve_at(reader, &root, env, target.trim(), scan)
+    resolve_at(reader, &root, env, target.trim(), scan, program_policy)
 }
 
 #[cfg(feature = "desk-probe")]
@@ -238,9 +246,10 @@ pub mod desk_probe {
         env: &Environment,
         target: &str,
         stopped: &dyn Fn() -> bool,
+        program_policy: ProgramPolicy,
     ) -> (Result<Snapshot, LaunchRefusal>, usize, u64) {
         let mut scan = Scan::new(stopped);
-        let outcome = resolve_scanned(reader, env, target, &mut scan);
+        let outcome = resolve_scanned(reader, env, target, &mut scan, program_policy);
         (
             outcome,
             DISCOVERY_ENTRIES - scan.remaining,
@@ -249,10 +258,14 @@ pub mod desk_probe {
     }
 
     /// Parse a literal desktop Exec line and check its executable without running it.
-    pub fn check_program(reader: &IdentityReader, exec: &str) -> Result<(), LaunchRefusal> {
+    pub fn check_program(
+        reader: &IdentityReader,
+        exec: &str,
+        program_policy: ProgramPolicy,
+    ) -> Result<(), LaunchRefusal> {
         let (program, arguments) = exec_line(exec)?;
         let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
-        program_at(reader, &root, &program, &arguments).map(|_| ())
+        program_policy(ProgramReader::new(reader, &root, &program), &arguments).map(|_| ())
     }
 }
 
@@ -262,6 +275,7 @@ fn resolve_at(
     env: &Environment,
     target: &str,
     scan: &mut Scan<'_>,
+    program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
     let qualified = is_subject(target);
     let mut seen = HashSet::new();
@@ -357,7 +371,7 @@ fn resolve_at(
                 named.push((entry, name));
             } else {
                 scan.check()?;
-                let candidate = snapshot(reader, root, entry, name);
+                let candidate = snapshot(reader, root, entry, name, program_policy);
                 scan.check()?;
                 if let Ok(snapshot) = candidate {
                     if snapshot.subject() == target && found.replace(snapshot).is_some() {
@@ -371,7 +385,7 @@ fn resolve_at(
         named = by_id;
     }
     finish_candidates(found, named, scan, |(entry, name)| {
-        snapshot(reader, root, entry, name)
+        snapshot(reader, root, entry, name, program_policy)
     })
 }
 
@@ -613,6 +627,7 @@ fn snapshot(
     root: &File,
     mut entry: Entry,
     name: String,
+    program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
     let fields = fields(&entry.bytes);
     if fields.get("Type") != Some(&"Application") || flag(&fields, "Terminal") {
@@ -621,15 +636,16 @@ fn snapshot(
     let exec = fields.get("Exec").map(|exec| exec_line(exec));
     let entry_subject = entry_subject(reader, root, &mut entry)?;
     let (path, arguments) = exec.ok_or(LaunchRefusal::Unsupported)??;
+    let read = |path| program_policy(ProgramReader::new(reader, root, path), &arguments);
     let program = if path.is_absolute() {
-        program_at(reader, root, &path, &arguments)?
+        read(&path)?
     } else {
         let usr = Path::new("/usr/bin").join(&path);
         match walk(root, &usr, true) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                program_at(reader, root, &Path::new("/bin").join(path), &arguments)?
+                read(&Path::new("/bin").join(path))?
             }
-            _ => program_at(reader, root, &usr, &arguments)?,
+            _ => read(&usr)?,
         }
     };
     // A grant for the executable's package must not let other packages
@@ -645,6 +661,7 @@ fn snapshot(
         _entry: entry.file,
         program,
         arguments,
+        program_policy,
     })
 }
 
@@ -721,148 +738,99 @@ pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> io::Result<Sy
     })
 }
 
-fn launch_wrapper(name: &str) -> bool {
-    // The grant belongs to the executable's package, not the application
-    // named in the desktop entry. A shared launcher cannot identify that app.
-    name.starts_with("kioclient")
-        || matches!(
-            name,
-            "env"
-                | "busybox"
-                | "fish"
-                | "ksh"
-                | "csh"
-                | "tcsh"
-                | "ash"
-                | "pkexec"
-                | "sudo"
-                | "su"
-                | "doas"
-                | "systemd-run"
-                | "flatpak"
-                | "snap"
-                | "gio"
-                | "gtk-launch"
-                | "xdg-open"
-                | "setsid"
-                | "nohup"
-                | "nice"
-                | "ionice"
-                | "chrt"
-                | "taskset"
-                | "timeout"
-                | "stdbuf"
-                | "firejail"
-        )
+/// A requested path and the handles needed to read it within the discovery root.
+pub struct ProgramReader<'a> {
+    identity: &'a IdentityReader,
+    root: &'a File,
+    path: &'a Path,
 }
 
-fn terminal_window_flags(name: &str) -> Option<&'static [&'static str]> {
-    // A terminal that runs a supplied command no longer identifies the approved app.
-    Some(match name {
-        "gnome-terminal" | "gnome-terminal.real" | "xfce4-terminal" | "mate-terminal" => {
-            &["--window", "--tab"]
+impl<'a> ProgramReader<'a> {
+    fn new(identity: &'a IdentityReader, root: &'a File, path: &'a Path) -> Self {
+        Self {
+            identity,
+            root,
+            path,
         }
-        "ptyxis" => &["--new-window", "--tab"],
-        "konsole" => &["--new-tab"],
-        "kgx"
-        | "lxterminal"
-        | "qterminal"
-        | "tilix"
-        | "terminator"
-        | "xterm"
-        | "uxterm"
-        | "urxvt"
-        | "rxvt"
-        | "kitty"
-        | "alacritty"
-        | "wezterm"
-        | "foot"
-        | "st"
-        | "x-terminal-emulator" => &[],
-        _ => return None,
-    })
+    }
+
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    /// Resolve and pin a path through root-owned system files and directories.
+    pub fn program_at(self) -> io::Result<ProgramPathReading<'a>> {
+        let leaf = walk(self.root, self.path, true)?;
+        let resolved_path = fs::read_link(fd_path(&leaf))?;
+        Ok(ProgramPathReading {
+            reader: self,
+            leaf,
+            resolved_path,
+        })
+    }
 }
 
-fn check_program_path(
-    path: &Path,
-    leaf: &File,
-    arguments: &ExecArguments,
-) -> Result<(), LaunchRefusal> {
-    let actual = fs::read_link(fd_path(leaf)).map_err(|_| LaunchRefusal::Unsupported)?;
-    for path in [path, actual.as_path()] {
-        if path.starts_with("/snap")
-            || path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(launch_wrapper)
-        {
-            return Err(LaunchRefusal::Unsupported);
+pub struct ProgramPathReading<'a> {
+    reader: ProgramReader<'a>,
+    leaf: File,
+    pub resolved_path: PathBuf,
+}
+
+impl<'a> ProgramPathReading<'a> {
+    pub fn read_file(self) -> io::Result<ProgramFileReading<'a>> {
+        let file = regular_read(&self.leaf)?;
+        let before = file.metadata()?;
+        Ok(ProgramFileReading {
+            path: self,
+            file,
+            mode: before.mode(),
+            before: image_key(&before),
+        })
+    }
+}
+
+pub struct ProgramFileReading<'a> {
+    path: ProgramPathReading<'a>,
+    file: File,
+    pub mode: u32,
+    pub before: ImageKey,
+}
+
+impl ProgramFileReading<'_> {
+    pub fn read_magic(&mut self) -> io::Result<[u8; 4]> {
+        let mut magic = [0; 4];
+        self.file.read_exact(&mut magic)?;
+        Ok(magic)
+    }
+
+    pub fn read_package(&mut self) -> Result<Option<PackageReading>, Refusal> {
+        let ProgramReader {
+            identity,
+            root,
+            path,
+        } = self.path.reader;
+        identity
+            .packages
+            .lock()
+            .map_err(|_| AppIdentityUnproven)?
+            .launch_package_reading(root, path, &mut self.file, |file, key, algorithm| {
+                identity.digest(file, key, algorithm)
+            })
+    }
+
+    pub fn image(&self) -> io::Result<ImageKey> {
+        self.file.metadata().map(|meta| image_key(&meta))
+    }
+
+    /// Keep the original descriptor pinned once the caller has chosen a subject.
+    pub fn into_program(self, subject: String) -> Program {
+        Program {
+            path: self.path.reader.path.to_owned(),
+            _file: self.file,
+            key: self.before,
+            subject,
         }
-        check_basename(path).map_err(|reason| match reason {
-            InterpreterHostedImage => LaunchRefusal::Unsupported,
-            other => other.into(),
-        })?;
     }
-    let terminal_flags = |path: &Path| {
-        path.file_name()
-            .and_then(OsStr::to_str)
-            .and_then(terminal_window_flags)
-    };
-    // The safe window flags depend on the resolved executable, not the alias used to reach it.
-    let flags = terminal_flags(&actual).or_else(|| terminal_flags(path).map(|_| &[][..]));
-    if flags.is_some_and(|flags| {
-        arguments.has_field_codes
-            || arguments
-                .argv
-                .iter()
-                .any(|arg| !flags.iter().any(|flag| arg == OsStr::new(flag)))
-    }) {
-        return Err(LaunchRefusal::Unsupported);
-    }
-    Ok(())
-}
-
-fn program_at(
-    reader: &IdentityReader,
-    root: &File,
-    path: &Path,
-    arguments: &ExecArguments,
-) -> Result<Program, LaunchRefusal> {
-    if path.starts_with("/snap") || path.components().any(|part| part == Component::ParentDir) {
-        return Err(LaunchRefusal::Unsupported);
-    }
-    let leaf = walk(root, path, true).map_err(|_| LaunchRefusal::Unsupported)?;
-    check_program_path(path, &leaf, arguments)?;
-    let mut file = regular_read(&leaf).map_err(|_| LaunchRefusal::Unsupported)?;
-    let meta = file.metadata().map_err(|_| LaunchRefusal::Unsupported)?;
-    let key = image_key(&meta);
-    let mut magic = [0; 4];
-    if meta.mode() & 0o111 == 0 || file.read_exact(&mut magic).is_err() || magic != *b"\x7fELF" {
-        return Err(LaunchRefusal::Unsupported);
-    }
-    let subject = reader
-        .packages
-        .lock()
-        .map_err(|_| AppIdentityUnproven)?
-        .launch_subject(root, path, &mut file, |file, key, algorithm| {
-            reader.digest(file, key, algorithm)
-        })?
-        .ok_or(LaunchRefusal::Unsupported)?;
-    if subject
-        .split_once(':')
-        .is_some_and(|(_, name)| name.eq_ignore_ascii_case("alfonso"))
-    {
-        return Err(OperatorAppBlocked.into());
-    }
-    if image_key(&file.metadata().map_err(|_| ImageReplacedSinceLaunch)?) != key {
-        return Err(ImageReplacedSinceLaunch.into());
-    }
-    Ok(Program {
-        path: path.to_owned(),
-        _file: file,
-        key,
-        subject,
-    })
 }
 
 fn unescape(text: &str) -> Option<String> {
@@ -965,6 +933,13 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
+    pub(super) fn no_program_expected(
+        _: ProgramReader<'_>,
+        _: &ExecArguments,
+    ) -> Result<Program, LaunchRefusal> {
+        panic!("a discovery-only fixture reached program policy")
+    }
+
     fn discover_sized_entries(name: &str, sizes: &[u64]) -> Option<LaunchRefusal> {
         let temp = std::env::temp_dir().join(format!("ck-discovery-{name}-{}", std::process::id()));
         fs::create_dir(&temp).unwrap();
@@ -989,7 +964,14 @@ mod tests {
             "XDG_DATA_DIRS".into(),
             format!("{}:{}", roots[0].display(), roots[1].display()),
         )]);
-        resolve(&IdentityReader::new().unwrap(), &env, "Fixture", &|| false).err()
+        resolve(
+            &IdentityReader::new().unwrap(),
+            &env,
+            "Fixture",
+            &|| false,
+            no_program_expected,
+        )
+        .err()
     }
 
     fn full_byte_budget() -> Vec<u64> {
@@ -1123,117 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_launchers_cannot_identify_the_approved_application() {
-        let wrappers = [
-            "pkexec",
-            "sudo",
-            "su",
-            "doas",
-            "systemd-run",
-            "flatpak",
-            "snap",
-            "env",
-            "gio",
-            "gtk-launch",
-            "kioclient",
-            "kioclient5",
-            "kioclient6",
-            "xdg-open",
-            "setsid",
-            "nohup",
-            "nice",
-            "ionice",
-            "chrt",
-            "taskset",
-            "timeout",
-            "stdbuf",
-            "firejail",
-        ];
-        let allowed: Vec<_> = wrappers
-            .into_iter()
-            .filter(|name| !launch_wrapper(name))
-            .collect();
-        assert!(allowed.is_empty(), "shared launchers allowed: {allowed:?}");
-        assert!(!launch_wrapper("gio-viewer"));
-    }
-
-    #[test]
-    fn terminal_exec_accepts_only_documented_window_or_tab_flags() {
-        use std::os::unix::fs::symlink;
-
-        let temp = Path::new("/tmp").join(format!("ck-terminal-entry-{}", std::process::id()));
-        fs::create_dir(&temp).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(temp.clone());
-        fs::create_dir_all(temp.join("usr/bin")).unwrap();
-        fs::create_dir_all(temp.join("etc/alternatives")).unwrap();
-        for name in ["gnome-terminal", "konsole", "ptyxis", "xterm", "viewer"] {
-            File::create(temp.join("usr/bin").join(name)).unwrap();
-        }
-        for (link, target) in [
-            (
-                "usr/bin/x-terminal-emulator",
-                "/etc/alternatives/x-terminal-emulator",
-            ),
-            (
-                "etc/alternatives/x-terminal-emulator",
-                "/usr/bin/gnome-terminal",
-            ),
-            ("usr/bin/terminal-alias", "/usr/bin/x-terminal-emulator"),
-        ] {
-            symlink(target, temp.join(link)).unwrap();
-        }
-
-        let root = open_path(&temp).unwrap();
-        let mut unexpected = Vec::new();
-        for (exec, allowed) in [
-            ("gnome-terminal -- sh -c x", false),
-            ("konsole -e x", false),
-            ("xterm -e x", false),
-            ("gnome-terminal -x x", false),
-            ("gnome-terminal --command=x", false),
-            ("gnome-terminal -c x", false),
-            ("gnome-terminal --exec x", false),
-            ("gnome-terminal x", false),
-            ("gnome-terminal --window --unknown", false),
-            ("gnome-terminal --window=x", false),
-            ("gnome-terminal %U", false),
-            ("xterm --window", false),
-            ("x-terminal-emulator -e x", false),
-            ("terminal-alias -- x", false),
-            ("gnome-terminal", true),
-            ("gnome-terminal --window --tab", true),
-            ("konsole --new-tab", true),
-            ("ptyxis --new-window", true),
-            ("x-terminal-emulator --window", true),
-            ("viewer --unknown x", true),
-        ] {
-            let (path, arguments) = exec_line(exec).unwrap();
-            let path = Path::new("/usr/bin").join(path);
-            // Test the Exec check without requiring root-owned files and package records.
-            let leaf = walk(&root, &path, false).unwrap();
-            let result = check_program_path(&path, &leaf, &arguments);
-            let expected = if allowed {
-                Ok(())
-            } else {
-                Err(LaunchRefusal::Unsupported)
-            };
-            if result != expected {
-                unexpected.push((exec, result, expected));
-            }
-        }
-        assert!(
-            unexpected.is_empty(),
-            "unexpected Exec checks: {unexpected:?}"
-        );
-    }
-
-    #[test]
     fn exec_is_literal_and_removes_file_codes_without_adding_empty_arguments() {
         assert_eq!(
             exec_line(r#"fixture --view "a file" %U %% --scale=100%% """#).unwrap(),
@@ -1303,7 +1174,7 @@ mod tests {
             for target in ["org.example.Fixture", "Fixture"] {
                 let mut scan = Scan::new(&|| false);
                 assert_eq!(
-                    resolve_at(&reader, &root, &env, target, &mut scan).err(),
+                    resolve_at(&reader, &root, &env, target, &mut scan, no_program_expected).err(),
                     Some(AppIdentityUnproven.into()),
                     "{data}: {target}"
                 );

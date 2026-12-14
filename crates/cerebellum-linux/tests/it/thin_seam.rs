@@ -21,6 +21,8 @@
 //!    name appears in this crate's source.
 //! 3. [`no_function_here_claims_to_judge`] fails if a function is named for a
 //!    verdict rather than for a reading.
+//! 4. [`desktop_program_at_returns_readings`] keeps desktop executable
+//!    arguments and launch refusals out of the path reader.
 //!
 //! They run on every host, including the ones where the crate itself compiles
 //! to nothing, because they read text rather than linking Linux facilities.
@@ -143,4 +145,19 @@ fn no_function_here_claims_to_judge() {
             }
         }
     }
+}
+
+#[test]
+fn desktop_program_at_returns_readings() {
+    let source = std::fs::read_to_string(crate_root().join("src/desktop_entry.rs"))
+        .expect("the desktop entry reader is readable");
+    let signature = source
+        .split_once("fn program_at(")
+        .and_then(|(_, rest)| rest.split_once('{'))
+        .map(|(signature, _)| signature)
+        .expect("the desktop program path reader has a signature");
+    assert!(
+        !signature.contains("ExecArguments") && !signature.contains("LaunchRefusal"),
+        "program_at must report path readings, not take arguments or return a launch verdict: {signature}"
+    );
 }
