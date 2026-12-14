@@ -32,9 +32,108 @@ fn bind_macos_ability_readers_review() {
             || std::env::var("PROFILE").as_deref() != Ok("release"),
         "{KEY}: desk-check-only/ values must not be used in a release build"
     );
+    if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
+        if let Err(message) = check_reviewed_readers_commit(revision) {
+            panic!("{KEY} ({revision}): {message}");
+        }
+    }
     if !revision.is_empty() {
         println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
     }
+}
+
+/// The paths the macOS readers review covers. A change to any of them after
+/// the reviewed commit makes the key stale: the build refuses it until the
+/// changed code is reviewed and a new key is minted.
+const READERS_REVIEWED_PATHS: &[&str] = &[
+    "crates/cerebellum-ability-fda",
+    "crates/cerebellum-ability-pim",
+    "crates/cerebellum-ability/src/helper_server.rs",
+    "crates/cerebellum-ability/src/helper_server",
+    "crates/cerebellum-macos/src/ability_store",
+    "crates/cerebellum-macos/src/code_signing.rs",
+    "crates/cerebellum-macos/src/inherited_socket.rs",
+    "crates/cerebellum-macos/src/launch.rs",
+    "crates/cerebellum-macos/src/network_sandbox.rs",
+    "crates/cerebellum-macos/src/peer_attestation.rs",
+    "crates/cerebellum/src/ability/helper.rs",
+    "crates/cerebellum/src/ability_helper.rs",
+    "crates/cerebellum/src/ability_helper",
+];
+
+/// A reviewed readers key names the reviewed commit as `<name>@<sha>`. That
+/// commit must be an ancestor of the commit being built, and none of the
+/// reviewed paths may differ from it, committed or not. release-build.sh
+/// checks the ancestry too; checking here as well means a build that skips
+/// the script cannot carry a stale key either.
+fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
+    let sha = revision
+        .rsplit_once('@')
+        .filter(|(name, sha)| {
+            !name.is_empty()
+                && !name.contains('@')
+                && (4..=64).contains(&sha.len())
+                && sha
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(|(_, sha)| sha)
+        .ok_or("must have the form <name>@<commit sha>")?;
+    let commit = git_output(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{sha}^{{commit}}"),
+    ])
+    .filter(|commit| commit.starts_with(sha))
+    .ok_or("names an unknown or ambiguous commit, or Git is unavailable")?;
+    if !git_succeeds(&["merge-base", "--is-ancestor", &commit, "HEAD"]) {
+        return Err(format!(
+            "{commit} is not an ancestor of the commit being built"
+        ));
+    }
+    let mut diff = vec!["diff", "--quiet", commit.as_str(), "--"];
+    diff.extend_from_slice(READERS_REVIEWED_PATHS);
+    if !git_succeeds(&diff) {
+        return Err(format!(
+            "the reviewed reader paths changed after {commit}; the key is stale until they are reviewed again"
+        ));
+    }
+    Ok(())
+}
+
+fn git_command(args: &[&str]) -> std::process::Command {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this standalone build script runs Git and never links the browser launcher"
+    )]
+    let mut command = std::process::Command::new("git");
+    // Build scripts start in the package directory; the reviewed paths are
+    // relative to the workspace root.
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        command.current_dir(std::path::Path::new(&manifest).join("../.."));
+    }
+    command.args(["--no-optional-locks"]).args(args);
+    command
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = git_command(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn git_succeeds(args: &[&str]) -> bool {
+    git_command(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn bind_ability_package_host_review() {
