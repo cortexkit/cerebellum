@@ -63,7 +63,6 @@ struct CfDictionaryValueCallbacks {
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     static kSecGuestAttributePid: CfStringRef;
-    #[cfg(feature = "desk-probe")]
     static kSecGuestAttributeAudit: CfStringRef;
     static kSecCodeInfoIdentifier: CfStringRef;
     static kSecCodeInfoTeamIdentifier: CfStringRef;
@@ -129,7 +128,6 @@ extern "C" {
     fn CFDataGetLength(data: CfTypeRef) -> isize;
     fn CFDataGetBytePtr(data: CfTypeRef) -> *const u8;
     fn CFRelease(value: CfTypeRef);
-    #[cfg(feature = "desk-probe")]
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> CfTypeRef;
 }
 
@@ -471,10 +469,19 @@ fn check_requirement(pid: u32, requirement: &str) -> Result<RequirementCheck, Co
     }
 }
 
-/// The candidate intentionally uses the entire kernel token, including pidversion,
-/// rather than converting it to a pid and losing its identity across an exec.
-#[cfg(feature = "desk-probe")]
-pub(crate) fn audit_token_satisfies_requirement(
+/// Validate the running code named by a kernel audit token. Its pid version
+/// distinguishes the process image from a later exec or PID reuse. Use a token
+/// read from the kernel, not one supplied by the peer being verified.
+pub fn audit_token_satisfies_requirement(
+    token: [u32; 8],
+    requirement: &str,
+    timeout: Duration,
+) -> Result<RequirementCheck, CodeSigningError> {
+    let requirement = requirement.to_owned();
+    bounded(timeout, move || check_audit_token(token, &requirement))
+}
+
+fn check_audit_token(
     token: [u32; 8],
     requirement: &str,
 ) -> Result<RequirementCheck, CodeSigningError> {

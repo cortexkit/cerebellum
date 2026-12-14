@@ -193,10 +193,12 @@ impl Default for AbilityPlane {
             Platform::Linux => Arc::new(eds::EdsSource::production()),
             Platform::MacOs => Arc::new(UnavailableSource(platform())),
         };
-        let mut plane = Self::new(platform(), source, true);
-        if plane.platform == Platform::MacOs {
-            plane.helpers = Some(helper::Helpers::unverified());
-        }
+        let plane = Self::new(platform(), source, true);
+        #[cfg(target_os = "macos")]
+        let plane = Self {
+            helpers: Some(helper::Helpers::at_startup(false)),
+            ..plane
+        };
         plane
     }
 }
@@ -506,5 +508,25 @@ impl Refusal {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn default_helpers_resolve_beside_the_kernel_executable_path() {
+    let executable = cerebellum_macos::process_executable_path(std::process::id())
+        .unwrap()
+        .unwrap();
+    let installed = executable.parent().unwrap();
+    let plane = AbilityPlane::default();
+    let helpers = plane.helpers.unwrap();
+    for (unit, name) in [
+        (UnitKind::Pim, "ck-cerebellum-pim"),
+        (UnitKind::Fda, "ck-cerebellum-fda"),
+    ] {
+        assert_eq!(
+            helpers.for_unit(unit).executable_path().unwrap(),
+            installed.join(name)
+        );
+    }
+}
 #[cfg(test)]
 pub(crate) use tests::fake_calendar_plane;

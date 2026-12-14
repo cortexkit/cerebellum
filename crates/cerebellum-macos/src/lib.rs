@@ -63,6 +63,8 @@ pub use applications::{
 mod code_signing;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod event_tap;
+#[cfg(target_os = "macos")]
+pub mod inherited_socket;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod input;
 #[cfg(target_os = "macos")]
@@ -242,9 +244,9 @@ pub use ax_state::{
 };
 #[cfg(target_os = "macos")]
 pub use code_signing::{
-    bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
-    code_signing_identity, current_process_leaf_sha1, CodeSigningError, CodeSigningIdentity,
-    RequirementCheck,
+    audit_token_satisfies_requirement, bundle_code_satisfies_requirement,
+    bundle_code_signing_identity, code_satisfies_requirement, code_signing_identity,
+    current_process_leaf_sha1, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
@@ -288,8 +290,8 @@ pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 pub use network_sandbox::apply_network_sandbox;
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
-    local_socket_peer_pid, parent_satisfies_chrome_requirement, peer_satisfies_requirement,
-    ProcessRequirementError, CHROME_PARENT_REQUIREMENT,
+    local_socket_peer_audit_token, local_socket_peer_pid, parent_satisfies_chrome_requirement,
+    peer_satisfies_requirement, ProcessRequirementError, CHROME_PARENT_REQUIREMENT,
 };
 #[cfg(all(target_os = "macos", feature = "chrome-for-testing-parent-probe"))]
 pub use peer_attestation::{

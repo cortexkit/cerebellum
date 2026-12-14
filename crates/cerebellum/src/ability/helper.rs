@@ -1,7 +1,10 @@
 //! Async helper serving keeps exclusive use of the helper's request queue
 //! through prompt teardown and the journal commit, without parking a pool thread.
 
-use std::{io, path::Path, sync::Arc};
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+use std::{io, path::Path};
 
 use cerebellum_ability::{
     cursor::CursorContext,
@@ -21,12 +24,17 @@ use super::{
 };
 use crate::{
     ability_grants::card_picks::PickRequest,
-    ability_helper::{
-        Completion, ErrorCode, Failure, HelperFuture, Launcher, Manager, PermissionStatus, Process,
-        Reply, Request,
-    },
+    ability_helper::{Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request},
     ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
     terminal_arbiter::TerminalArbiter,
+};
+
+#[cfg(any(target_os = "macos", test))]
+use crate::ability_helper::Launcher;
+#[cfg(target_os = "macos")]
+use crate::ability_helper::{
+    macos::{installed_directory, AbilityHelperLauncher},
+    HelperFuture, Process,
 };
 
 #[cfg(test)]
@@ -42,6 +50,7 @@ pub(super) struct Helpers {
 }
 
 impl Helpers {
+    #[cfg(test)]
     pub(super) fn new(commit: String, launcher: Arc<dyn Launcher>) -> Self {
         Self {
             pim: Arc::new(Manager::new(
@@ -53,8 +62,26 @@ impl Helpers {
         }
     }
 
-    pub(super) fn unverified() -> Self {
-        Self::new(env!("CEREBELLUM_BUILD_REV").into(), Arc::new(Unverified))
+    #[cfg(target_os = "macos")]
+    pub(super) fn at_startup(verified_launcher_enabled: bool) -> Self {
+        let directory = installed_directory();
+        let launcher: Arc<dyn Launcher> = if verified_launcher_enabled {
+            Arc::new(AbilityHelperLauncher::default())
+        } else {
+            Arc::new(Unverified)
+        };
+        let manager = |kind| {
+            Arc::new(Manager::with_directory(
+                kind,
+                env!("CEREBELLUM_BUILD_REV").into(),
+                launcher.clone(),
+                directory.clone(),
+            ))
+        };
+        Self {
+            pim: manager(UnitKind::Pim),
+            fda: manager(UnitKind::Fda),
+        }
     }
 
     pub(super) fn for_unit(&self, kind: UnitKind) -> Arc<Manager> {
@@ -74,9 +101,9 @@ impl Helpers {
     }
 }
 
-// The concrete macOS identity-verified launcher is supplied by the platform
-// adapter. Until the adapter installs the launcher, both helpers fail closed.
+#[cfg(target_os = "macos")]
 struct Unverified;
+#[cfg(target_os = "macos")]
 impl Launcher for Unverified {
     fn start<'a>(
         &'a self,
