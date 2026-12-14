@@ -347,3 +347,199 @@ fn non_reader_declarations_have_reasons() {
         );
     }
 }
+
+/// The bound crate trees and other inputs are meant to close over every file
+/// the release packages compile. Rather than assume it, read rustc's
+/// dependency files from a Darwin release check of each release binary and
+/// refuse any in-repository input that no bound path or non-reader
+/// declaration covers. Registry and toolchain sources lie outside the
+/// repository and are ignored.
+///
+/// macOS only, for this Mac's own Darwin target: the Linux build hosts have
+/// no Darwin standard library to check against.
+#[cfg(target_os = "macos")]
+mod dep_info {
+    use super::*;
+
+    const RELEASE_BINARIES: &[(&str, &str)] = &[
+        ("cerebellum", "ck-cerebellum"),
+        ("cerebellum-ability-pim", "ck-cerebellum-pim"),
+        ("cerebellum-ability-fda", "ck-cerebellum-fda"),
+    ];
+
+    #[derive(Deserialize)]
+    struct Message {
+        reason: String,
+        #[serde(default)]
+        filenames: Vec<PathBuf>,
+    }
+
+    fn darwin_target() -> &'static str {
+        match std::env::consts::ARCH {
+            "aarch64" => "aarch64-apple-darwin",
+            "x86_64" => "x86_64-apple-darwin",
+            other => panic!("no Darwin release target for {other}"),
+        }
+    }
+
+    /// The dependency files rustc wrote for every unit of one release check.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test type-checks the release packages to read rustc's dependency files; it runs only their build scripts"
+    )]
+    fn release_dep_info(
+        root: &Path,
+        target_dir: &str,
+        package: &str,
+        binary: &str,
+        target: &str,
+    ) -> Vec<PathBuf> {
+        let mut command = Command::new(env!("CARGO"));
+        command.current_dir(root).args([
+            "check",
+            "--release",
+            "--locked",
+            "--message-format",
+            "json",
+            "--target",
+            target,
+            "--target-dir",
+            target_dir,
+            "-p",
+            package,
+            "--bin",
+            binary,
+        ]);
+        // A review key's CI value refuses a release build, and a real key
+        // checks the worktree against its commit. Neither changes which files
+        // compile on macOS, so check with no review keys.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| {
+                name.starts_with("CEREBELLUM_") && name.ends_with("_REVIEW_REVISION")
+            }) {
+                command.env_remove(name);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "release check of {package} on {target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut files = Vec::new();
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let message: Message = serde_json::from_str(line).unwrap();
+            if message.reason != "compiler-artifact" {
+                continue;
+            }
+            // rustc writes <crate>-<hash>.d beside the unit's output, which
+            // may carry a lib prefix; a build script's hashed copy has one too.
+            let found: Vec<_> = message
+                .filenames
+                .iter()
+                .flat_map(|output| {
+                    let stem = output.file_stem().unwrap().to_str().unwrap();
+                    [stem, stem.strip_prefix("lib").unwrap_or(stem)]
+                        .map(|stem| output.with_file_name(format!("{stem}.d")))
+                })
+                .filter(|candidate| candidate.is_file())
+                .collect();
+            assert!(
+                !found.is_empty(),
+                "no dependency file beside {:?}",
+                message.filenames
+            );
+            files.extend(found);
+        }
+        files
+    }
+
+    /// The input files in one rustc dependency file. After the first rule,
+    /// rustc writes each input as its own empty rule, `<path>:`, escaping
+    /// spaces with a backslash; comment lines carry environment inputs.
+    fn inputs(dep_info: &Path) -> Vec<PathBuf> {
+        fs::read_to_string(dep_info)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.strip_suffix(':'))
+            .map(|path| PathBuf::from(path.replace("\\ ", " ")))
+            .collect()
+    }
+
+    fn covered(input: &Path) -> bool {
+        let bound = readers_review_paths::reviewed_paths().any(|path| input.starts_with(path))
+            || input.parent() == Some(Path::new(""))
+                && input
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX));
+        let excluded = readers_review_paths::EXCLUDED
+            .iter()
+            .any(|(path, _)| input.starts_with(path));
+        let declared = readers_review_paths::NON_READER_INPUTS
+            .iter()
+            .any(|(path, _)| input == Path::new(path));
+        (bound && !excluded) || declared
+    }
+
+    #[test]
+    fn every_release_compile_input_in_the_repository_is_bound() {
+        let root = workspace_root();
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-dep-info");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_dir = target_dir.canonicalize().unwrap();
+        let mut repository_inputs = BTreeSet::new();
+        for (package, binary) in RELEASE_BINARIES {
+            let dep_info = release_dep_info(
+                &root,
+                target_dir.to_str().unwrap(),
+                package,
+                binary,
+                darwin_target(),
+            );
+            for file in dep_info {
+                for input in inputs(&file) {
+                    // Cargo passes workspace sources to rustc relative to
+                    // the workspace root and others as absolute paths.
+                    let input = root
+                        .join(&input)
+                        .canonicalize()
+                        .unwrap_or_else(|error| panic!("{}: {error}", input.display()));
+                    // Build-script output generated under the target directory
+                    // is derived from the inputs checked here.
+                    if input.starts_with(&target_dir) {
+                        continue;
+                    }
+                    if let Ok(relative) = input.strip_prefix(&root) {
+                        repository_inputs.insert(relative.to_owned());
+                    }
+                }
+            }
+        }
+        for known in [
+            "crates/cerebellum-ability-fda/src/main.rs",
+            "crates/cerebellum/src/lib.rs",
+            "engram-catalog.json",
+        ] {
+            assert!(
+                repository_inputs.contains(Path::new(known)),
+                "the dependency files did not list {known}; is the reading broken?"
+            );
+        }
+        let unbound: Vec<_> = repository_inputs
+            .iter()
+            .filter(|input| !covered(input))
+            .collect();
+        let stale: Vec<_> = readers_review_paths::NON_READER_INPUTS
+            .iter()
+            .map(|(path, _)| path)
+            .filter(|path| !repository_inputs.contains(Path::new(path)))
+            .collect();
+        assert!(
+            unbound.is_empty() && stale.is_empty(),
+            "bind or declare these release compile inputs: {unbound:?}; \
+             declared non-reader inputs that are no longer compiled: {stale:?}"
+        );
+    }
+}

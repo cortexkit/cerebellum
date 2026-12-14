@@ -30,6 +30,13 @@ const READERS_METADATA_QUERY: &str = r#"
         ])
         .output()
 "#;
+const READERS_DEP_INFO_CHECK: &str = r#"
+    Command::new(env!("CARGO"));
+    command.current_dir(root).args([
+        "check", "--release", "--locked", "--message-format", "json", "--target", target,
+        "--target-dir", target_dir, "-p", package, "--bin", binary,
+    ]);
+"#;
 const X11_DECODER_SPAWN: &str = r#"
     Command::new("/usr/bin/timeout")
         .args(["5s", &std::env::var("CK_X11_DECODE_PICTURE").unwrap()])
@@ -562,6 +569,10 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         // not Cargo commands that could build or start a browser fixture.
         let reader_metadata = path == READERS_INVENTORY_TEST
             && token_positions(&tokens, READERS_METADATA_QUERY).eq([index]);
+        // The macOS inventory type-checks the release packages to read rustc's
+        // dependency files. That runs their build scripts, never a browser.
+        let reader_dep_info = path == READERS_INVENTORY_TEST
+            && token_positions(&tokens, READERS_DEP_INFO_CHECK).eq([index]);
         if !fixed_cli
             && !self_reexec
             && !relocated_fixture
@@ -571,6 +582,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !x11_decoder
             && !macos_peer_fixture
             && !reader_metadata
+            && !reader_dep_info
         {
             found.push(format!(
                 "{}: Command executable must use a reviewed fixture or test_browser",
@@ -613,6 +625,23 @@ fn readers_inventory_approval_is_tied_to_cargo_metadata() {
     );
     let runs_code = READERS_METADATA_QUERY.replace("\"metadata\"", "\"run\"");
     assert_eq!(violations(READERS_INVENTORY_TEST, &runs_code).len(), 1);
+}
+
+#[test]
+fn readers_dep_info_approval_is_tied_to_a_release_check() {
+    assert!(violations(READERS_INVENTORY_TEST, READERS_DEP_INFO_CHECK).is_empty());
+    assert_eq!(
+        violations("cerebellum/tests/other.rs", READERS_DEP_INFO_CHECK).len(),
+        1
+    );
+    for (from, to) in [("\"check\"", "\"run\""), ("\"--bin\"", "\"--example\"")] {
+        let changed = READERS_DEP_INFO_CHECK.replace(from, to);
+        assert_eq!(
+            violations(READERS_INVENTORY_TEST, &changed).len(),
+            1,
+            "{to}"
+        );
+    }
 }
 
 #[test]
