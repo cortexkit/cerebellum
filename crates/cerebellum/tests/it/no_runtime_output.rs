@@ -29,9 +29,39 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "`--manifest` answers before module startup, for the placement gate inspecting the binary",
     ),
     (
+        "crates/cerebellum/src/main.rs",
+        "println!(\"{usage}\");",
+        "`--help` prints one-shot usage before startup, for the person reading the binary",
+    ),
+    (
+        "crates/cerebellum/src/main.rs",
+        "eprintln!(\"unknown option \\\"{option}\\\"\");",
+        "an unknown top-level flag names itself in one stderr line instead of falling through",
+    ),
+    (
+        "crates/cerebellum/src/main.rs",
+        "eprintln!(\"See 'ck-cerebellum --help' for usage.\");",
+        "an unknown top-level flag points at `--help` on the next stderr line",
+    ),
+    (
         "crates/cerebellum-native-host/src/main.rs",
-        "println!(\"ck-cerebellum-native-host {}\", env!(\"CARGO_PKG_VERSION\"));",
+        "println!(\"{version}{suffix}\");",
         "exact `--version` answers before the relay starts, for setup checking the installed binary",
+    ),
+    (
+        "crates/cerebellum-native-host/src/main.rs",
+        "println!(\"{usage}\");",
+        "`--help` answers before the relay starts, for setup checking the installed binary",
+    ),
+    (
+        "crates/cerebellum-native-host/src/main.rs",
+        "eprintln!(\"{reason}\");",
+        "a bad command line names itself in one stderr line instead of starting the relay",
+    ),
+    (
+        "crates/cerebellum-native-host/src/main.rs",
+        "eprintln!(\"See 'ck-cerebellum-native-host --help' for usage.\");",
+        "a bad command line points at `--help` on the next stderr line",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",

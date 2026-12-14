@@ -41,8 +41,12 @@ mod macos {
     }
 
     fn register(home: &Path) -> Output {
+        run(home, &["--register"])
+    }
+
+    fn run(home: &Path, args: &[&str]) -> Output {
         Command::new(binary())
-            .arg("--register")
+            .args(args)
             .env("HOME", home)
             .output()
             .expect("run native-host registration")
@@ -105,6 +109,43 @@ mod macos {
         assert!(metadata.file_type().is_file());
         assert_eq!(metadata.nlink(), 1);
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn registration_with_an_extra_argument_reports_it_without_starting_the_relay() {
+        let scratch = Scratch::new("extra-argument");
+        for (extra, reason) in [
+            ("--bogus", "unknown option"),
+            ("bogus", "unexpected argument"),
+        ] {
+            let output = run(scratch.home(), &["--register", extra]);
+
+            assert_eq!(output.status.code(), Some(2), "refusal: {output:?}");
+            assert!(output.stdout.is_empty(), "a refusal wrote stdout");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr.lines().next(),
+                Some(format!("{reason} \"{extra}\"").as_str()),
+                "refusal did not name the extra argument: {stderr:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(scratch.home()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn registration_reports_the_path_and_os_error_when_its_target_folder_is_a_file() {
+        let scratch = Scratch::new("blocked-directory");
+        let path = manifest_path(scratch.home());
+        let directory = path.parent().unwrap();
+        fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        fs::write(directory, b"keep these bytes").unwrap();
+        let error = fs::symlink_metadata(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+
+        let output = register(scratch.home());
+
+        assert_refusal(&output, &format!("{path:?}: {error}"));
+        assert_eq!(fs::read(directory).unwrap(), b"keep these bytes");
     }
 
     #[test]

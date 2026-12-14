@@ -84,9 +84,9 @@ Every `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
 `EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding
-anything else. Revision 7 pins the `CHOOSE_OPTION` function that checks whether
-the selection persists after page event handlers run. Native option selection
-requires revision 7; other operations still accept revision 4. A missing or
+anything else. Revision 8 runs native option selection and confirmation in an
+isolated world so it reads the browser's selection, not page-supplied properties.
+Native option selection requires revision 8; other operations still accept revision 4. A missing or
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Raise both
@@ -250,6 +250,14 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
+- `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
+- `Extension.chooseNativeOption` (frame-scoped input, described below)
+
+`Extension.chooseNativeOption` requires a verified frame scope and exactly
+`params:{backendNodeId:<positive integer>}`. The extension creates an isolated
+world in that frame and resolves the option node there. After checking the input
+epoch, it runs the fixed `CHOOSE_OPTION` function on the isolated node and returns
+the CDP function result. The caller cannot supply a world, object ID or function.
 
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
@@ -259,6 +267,11 @@ command to the page. Cancellation, detach, or a connection change wakes it
 immediately; the runner checks liveness and claimed-tab eligibility before
 continuing. It remains absent from `terminal-read-only-methods.json`: time spent
 attached can allow the page to change, so terminal accounting remains mutating.
+
+`Extension.settle` takes `params:{ms,quiet_ms}` in milliseconds and returns a
+`settled` boolean. It sends `Network.enable` only on the claimed tab's debugger
+and observes its load status and requests until quiet or the deadline. It does
+not send input or establish a new interaction baseline.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.
@@ -272,9 +285,28 @@ document and its outermost content/chrome landmarks. Cerebellum uses the shared
 main-first layout when the markup exceeds `max_bytes` and retains the refs named
 in its cut/omission comments. A `dom_full` zoom reads that ref's outerHTML in the
 same verified frame session, under the same layout and byte limit; `ax` still
-refuses zoom. Markup within the limit, including frame separators, is unchanged.
-These reads need no additional CDP methods or extension revision: the contract
-remains revision 2.
+refuses zoom. SVG drawing contents are omitted before layout; the SVG element,
+its attributes and a text title are retained.
+
+A planned mouse release can internally enable `Page.downloadWillBegin` on its
+debugger session. A matching session, frame and URL
+tie the download to a navigation started by that click without a new document
+commit. That navigation does not increment the person-interaction epoch; an
+unmatched navigation still does. Starting with extension revision 9, the CDP
+plan reply carries `download` with an optional `suggested_filename` basename.
+Revision 10 also reports a matching debugger event when Chrome sent no
+navigation notification. An unmatched navigation still counts. The internal
+`download_observation` code distinguishes an event, a navigation, a commit, or
+the absence of a signal; no path, URL, or file content is reported.
+
+A plan containing only `Emulation.setFocusEmulationEnabled(true)` prepares
+the addressed document for physical input. The adapter waits at most a
+second for Chrome's buffered first-paint timing in an isolated world. This
+is not a caller evaluation command and consumes no mouse or key input. After
+cerebellum rechecks the target and position, the actual input plan checks the
+paint entry without waiting for another frame. An unpainted document refuses
+without sending the press or key; focus emulation alone is not reported as
+dispatched input. A paint entry does not prove a later event was delivered.
 
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
@@ -293,9 +325,10 @@ by this contract and cannot be sent unchanged.
 resolving to one), a string `functionDeclaration`, and `returnByValue:true`, with
 no other parameters. SHA-256 is computed over the exact UTF-8 declaration, without
 whitespace normalization. The digest must occur in `RUNTIME_FUNCTION_SHA256` in
-`runtime-functions.mjs` and in the list below. A test compares the executable and
-documented lists, independently hashes all four declarations, and refuses a
-one-byte change. The browser adapter uses the matching declarations in
+`runtime-functions.mjs` and in the JSON list below. A test compares the
+executable and documented lists, hashes the declarations independently, and
+refuses a one-byte change. The extension's internal `CHOOSE_OPTION` function is
+not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
 `crates/cerebellum/src/user_browser/functions.rs`. All admitted function calls are
 conservatively modifying steps and require a fresh input baseline.
 
@@ -311,8 +344,7 @@ conservatively modifying steps and require a fresh input baseline.
 [
   "5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689",
   "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7",
-  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe",
-  "eae97f8d3f26c34bb4a39b2e00f70260a5600ffa934904ac9d423862bf7cc738"
+  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe"
 ]
 ```
 <!-- /runtime-function-sha256 -->
@@ -373,6 +405,10 @@ by that frame's sentinel, since every live frame must answer a sample) or the
 back button walking a frame's history start it, and its new document changes
 continuity when it commits.
 Missing observer/frame coverage and changed document identity invalidate input.
+A dropped message reply can be sampled once more in the same Chrome document.
+Only the existing observer with a continuous event sequence preserves the saved
+input baseline. Unavailable replies in revision 10 carry a closed
+`observer_problem` code explaining the failed check, not a URL or page value.
 
 **Sentinel lifetime across extension reloads.**
 

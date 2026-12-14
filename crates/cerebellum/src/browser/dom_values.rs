@@ -226,47 +226,86 @@ fn doctype_end(markup: &str, start: usize) -> usize {
     markup.len()
 }
 
-/// Mask only field tokens. Comments, raw text and ordinary element text are
-/// copied unchanged; Chrome has already escaped entities in attribute values.
-/// `noscript` is treated as markup because either browser can disable scripting,
-/// allowing real form controls inside that container.
-pub(super) fn mask_field_values(markup: &str) -> Cow<'_, str> {
-    let mut changes = Vec::new();
-    let mut at = 0;
-    while let Some(next) = markup[at..].find('<') {
-        at += next;
-        if markup[at..].starts_with("<!--") {
-            at = comment_end(markup, at);
-            continue;
-        }
-        if markup.as_bytes()[at..]
+fn next_tag<'a>(markup: &'a str, at: &mut usize) -> Option<(usize, Tag<'a>)> {
+    while let Some(next) = markup[*at..].find('<') {
+        *at += next;
+        let start = *at;
+        if markup[start..].starts_with("<!--") {
+            *at = comment_end(markup, start);
+        } else if markup.as_bytes()[start..]
             .get(..9)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
         {
-            at = doctype_end(markup, at);
-            continue;
-        }
-        if markup[at..].starts_with("<![CDATA[") {
-            at = markup[at + 9..]
+            *at = doctype_end(markup, start);
+        } else if markup[start..].starts_with("<![CDATA[") {
+            *at = markup[start + 9..]
                 .find("]]>")
-                .map_or(markup.len(), |end| at + 9 + end + 3);
-            continue;
-        }
-        if markup[at..].starts_with("<!") || markup[at..].starts_with("<?") {
-            at = markup[at..]
+                .map_or(markup.len(), |end| start + 9 + end + 3);
+        } else if markup[start..].starts_with("<!") || markup[start..].starts_with("<?") {
+            *at = markup[start..]
                 .find('>')
-                .map_or(markup.len(), |end| at + end + 1);
+                .map_or(markup.len(), |end| start + end + 1);
+        } else if let Some(tag) = tag_at(markup, start) {
+            *at = tag.end;
+            return Some((start, tag));
+        } else {
+            *at += 1;
+        }
+    }
+    None
+}
+
+fn svg_body<'a>(markup: &'a str, at: &mut usize) -> (usize, Option<&'a str>) {
+    let mut depth = 0usize;
+    let mut svg_depth = 0usize;
+    let mut title = None;
+    while let Some((start, tag)) = next_tag(markup, at) {
+        let svg = tag.name.eq_ignore_ascii_case("svg");
+        if tag.closing {
+            if svg && svg_depth == 0 {
+                *at = start;
+                return (start, title);
+            }
+            svg_depth -= usize::from(svg);
+            depth = depth.saturating_sub(1);
             continue;
         }
-        let Some(tag) = tag_at(markup, at) else {
-            at += 1;
+        if markup[start..tag.end].ends_with("/>") {
             continue;
-        };
-        at = tag.end;
+        }
+        if tag.name.eq_ignore_ascii_case("title") {
+            let end = raw_end(markup, tag.end, tag.name);
+            if let Some(close) = tag_at(markup, end).filter(|close| close.closing) {
+                if depth == 0 && title.is_none() && !markup[tag.end..end].contains('<') {
+                    title = Some(&markup[start..close.end]);
+                }
+                *at = close.end;
+                continue;
+            }
+        } else if tag.name.eq_ignore_ascii_case("script") {
+            *at = script_end(markup, tag.end);
+        }
+        svg_depth += usize::from(svg);
+        depth += 1;
+    }
+    (markup.len(), title)
+}
+
+/// Mask field values and omit SVG drawing data before HTML is displayed.
+/// Comments, raw text and ordinary element text are copied unchanged; Chrome
+/// has already escaped entities in attribute values. `noscript` remains
+/// markup because it can contain real controls when scripting is disabled.
+pub(super) fn mask_field_values(markup: &str) -> Cow<'_, str> {
+    let mut changes = Vec::new();
+    let mut at = 0;
+    while let Some((start, tag)) = next_tag(markup, &mut at) {
         if tag.closing {
             continue;
         }
-        if tag.name.eq_ignore_ascii_case("input") {
+        if tag.name.eq_ignore_ascii_case("svg") && !markup[start..tag.end].ends_with("/>") {
+            let (end, title) = svg_body(markup, &mut at);
+            changes.push((tag.end..end, title.unwrap_or_default()));
+        } else if tag.name.eq_ignore_ascii_case("input") {
             let kind = tag
                 .attributes
                 .iter()
@@ -427,7 +466,7 @@ mod tests {
         );
         let expected = concat!(
             "<!DOCTYPE html SYSTEM \"<input value='not-a-field'>\">",
-            r#"<svg><![CDATA[> <input value="not-a-field">]]></svg>"#,
+            "<svg></svg>",
             r#"<input value="(hidden)">"#,
         );
         assert_eq!(mask_field_values(markup), expected);

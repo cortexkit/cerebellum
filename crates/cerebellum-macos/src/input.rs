@@ -316,7 +316,44 @@ mod framework {
     };
     use crate::OwnedCgEvent;
 
-    fn event_source() -> Result<CFRetained<CGEventSource>, InputEventConstructionError> {
+    #[cfg(any(test, feature = "test-support"))]
+    mod test_source {
+        use std::{cell::Cell, marker::PhantomData, rc::Rc};
+
+        std::thread_local! {
+            pub(super) static DETACHED_SOURCE: Cell<bool> = const { Cell::new(false) };
+        }
+
+        /// Restores the previous event source on the same thread when dropped.
+        #[must_use]
+        pub struct DetachedEventSourceGuard(bool, PhantomData<Rc<()>>);
+
+        impl Drop for DetachedEventSourceGuard {
+            fn drop(&mut self) {
+                DETACHED_SOURCE.set(self.0);
+            }
+        }
+
+        /// Construct events with no HID source for tests that inspect but never post them.
+        pub fn detached_event_source_for_test() -> DetachedEventSourceGuard {
+            DetachedEventSourceGuard(DETACHED_SOURCE.replace(true), PhantomData)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub use test_source::{detached_event_source_for_test, DetachedEventSourceGuard};
+
+    fn event_source() -> Result<Option<CFRetained<CGEventSource>>, InputEventConstructionError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if test_source::DETACHED_SOURCE.get() {
+            // With an HID source, the constructors can block waiting on a
+            // graphical session even when nothing is ever posted.
+            return Ok(None);
+        }
+        hid_event_source().map(Some)
+    }
+
+    fn hid_event_source() -> Result<CFRetained<CGEventSource>, InputEventConstructionError> {
         CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .ok_or(InputEventConstructionError::EventSourceUnavailable)
     }
@@ -351,7 +388,7 @@ mod framework {
     /// It uses the current pointer location so the liveness probe cannot move the
     /// cursor before the observer has proved it can see input.
     pub fn heartbeat_marker_event(nonce: u64) -> Result<OwnedCgEvent, InputEventConstructionError> {
-        let source = event_source()?;
+        let source = hid_event_source()?;
         let current = CGEvent::new(Some(&source))
             .ok_or(InputEventConstructionError::HeartbeatMarkerUnavailable)?;
         let marker = CGEvent::new_mouse_event(
@@ -421,13 +458,13 @@ mod framework {
     }
 
     fn keyboard_event(
-        source: &CGEventSource,
+        source: Option<&CGEventSource>,
         key_code: u16,
         key_down: bool,
         flags: CGEventFlags,
         failure: InputEventConstructionError,
     ) -> Result<OwnedCgEvent, InputEventConstructionError> {
-        let event = CGEvent::new_keyboard_event(Some(source), key_code, key_down).ok_or(failure)?;
+        let event = CGEvent::new_keyboard_event(source, key_code, key_down).ok_or(failure)?;
         // Every keyboard event receives its complete flag set. CoreGraphics may
         // initialize an HID-state source from physical modifier state, so merely
         // omitting flags would not mean "no modifiers" and could turn later
@@ -453,14 +490,14 @@ mod framework {
             let mut utf16 = [0_u16; 2];
             let utf16 = character.encode_utf16(&mut utf16);
             let down = keyboard_event(
-                &source,
+                source.as_deref(),
                 0,
                 true,
                 CGEventFlags::empty(),
                 InputEventConstructionError::TextKeyDownUnavailable { character_index },
             )?;
             let up = keyboard_event(
-                &source,
+                source.as_deref(),
                 0,
                 false,
                 CGEventFlags::empty(),
@@ -491,14 +528,14 @@ mod framework {
         let source = event_source()?;
         let flags = modifier_flags(modifiers);
         let down = keyboard_event(
-            &source,
+            source.as_deref(),
             key.key_code(),
             true,
             flags,
             InputEventConstructionError::KeyCombinationDownUnavailable,
         )?;
         let up = keyboard_event(
-            &source,
+            source.as_deref(),
             key.key_code(),
             false,
             flags,
@@ -517,7 +554,7 @@ mod framework {
             ScrollUnit::Line => CGScrollEventUnit::Line,
             ScrollUnit::Pixel => CGScrollEventUnit::Pixel,
         };
-        let event = CGEvent::new_scroll_wheel_event2(Some(&source), unit, 1, delta, 0, 0)
+        let event = CGEvent::new_scroll_wheel_event2(source.as_deref(), unit, 1, delta, 0, 0)
             .ok_or(InputEventConstructionError::ScrollUnavailable)?;
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         Ok(event)
@@ -538,7 +575,7 @@ mod framework {
             ScrollUnit::Line => CGScrollEventUnit::Line,
             ScrollUnit::Pixel => CGScrollEventUnit::Pixel,
         };
-        let event = CGEvent::new_scroll_wheel_event2(Some(&source), unit, 2, 0, delta, 0)
+        let event = CGEvent::new_scroll_wheel_event2(source.as_deref(), unit, 2, 0, delta, 0)
             .ok_or(InputEventConstructionError::ScrollUnavailable)?;
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         Ok(event)
@@ -550,7 +587,7 @@ mod framework {
     ) -> Result<OwnedCgEvent, InputEventConstructionError> {
         let source = event_source()?;
         let event = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::MouseMoved,
             CGPoint::new(point.x, point.y),
             CGMouseButton::Left,
@@ -566,14 +603,14 @@ mod framework {
     ) -> Result<[OwnedCgEvent; 2], InputEventConstructionError> {
         let source = event_source()?;
         let press = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::LeftMouseDown,
             CGPoint::new(point.x, point.y),
             CGMouseButton::Left,
         )
         .ok_or(InputEventConstructionError::ClickPressUnavailable)?;
         let release = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::LeftMouseUp,
             CGPoint::new(point.x, point.y),
             CGMouseButton::Left,
@@ -593,21 +630,21 @@ mod framework {
     ) -> Result<[OwnedCgEvent; 3], InputEventConstructionError> {
         let source = event_source()?;
         let press = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::LeftMouseDown,
             CGPoint::new(from.x, from.y),
             CGMouseButton::Left,
         )
         .ok_or(InputEventConstructionError::DragPressUnavailable)?;
         let drag = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::LeftMouseDragged,
             CGPoint::new(to.x, to.y),
             CGMouseButton::Left,
         )
         .ok_or(InputEventConstructionError::DragMoveUnavailable)?;
         let release = CGEvent::new_mouse_event(
-            Some(&source),
+            source.as_deref(),
             CGEventType::LeftMouseUp,
             CGPoint::new(to.x, to.y),
             CGMouseButton::Left,
@@ -627,6 +664,9 @@ pub use framework::{
     mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
     seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
 };
+
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+pub use framework::{detached_event_source_for_test, DetachedEventSourceGuard};
 
 #[cfg(test)]
 mod platform_neutral_tests {
@@ -679,9 +719,32 @@ mod framework_tests {
     use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType};
 
     use super::{
-        key_combination_events, mouse_click_events, mouse_drag_events, mouse_move_event,
-        scroll_wheel_event, text_input_events, EventPoint, KeyModifiers, ScrollUnit, VirtualKey,
+        detached_event_source_for_test, key_combination_events, mouse_click_events,
+        mouse_drag_events, mouse_move_event, scroll_wheel_event, text_input_events, EventPoint,
+        EventSourceStateTable, KeyModifiers, ScrollUnit, VirtualKey,
     };
+
+    #[test]
+    fn hid_source_constructs_keyboard_mouse_and_scroll_events() {
+        if crate::test_support::skip_without_gui_session(concat!(
+            module_path!(),
+            "::hid_source_constructs_keyboard_mouse_and_scroll_events"
+        )) {
+            return;
+        }
+
+        let keys = key_combination_events(VirtualKey::A, KeyModifiers::NONE)
+            .expect("construct HID keyboard events");
+        let mouse =
+            mouse_move_event(EventPoint { x: 10.0, y: 20.0 }).expect("construct HID mouse event");
+        let scroll = scroll_wheel_event(ScrollUnit::Line, 1).expect("construct HID scroll event");
+        for event in [&keys[0], &keys[1], &mouse, &scroll] {
+            assert_eq!(
+                CGEvent::integer_value_field(Some(event), CGEventField::EventSourceStateID),
+                i64::from(EventSourceStateTable::HidSystem.raw_id())
+            );
+        }
+    }
 
     fn unicode_string(event: &CGEvent) -> String {
         let mut length = 0;
@@ -712,6 +775,7 @@ mod framework_tests {
 
     #[test]
     fn text_events_round_trip_unicode_types_and_plain_flags() {
+        let _source = detached_event_source_for_test();
         let events = text_input_events("a—é").expect("construct text events");
         assert_eq!(events.len(), 6);
 
@@ -727,6 +791,7 @@ mod framework_tests {
 
     #[test]
     fn key_combination_events_carry_the_keycode_type_and_exact_modifiers() {
+        let _source = detached_event_source_for_test();
         let events = key_combination_events(
             VirtualKey::K,
             KeyModifiers {
@@ -755,6 +820,7 @@ mod framework_tests {
 
     #[test]
     fn a_command_modifier_is_absent_from_the_next_plain_combination() {
+        let _source = detached_event_source_for_test();
         let command = key_combination_events(
             VirtualKey::C,
             KeyModifiers {
@@ -774,6 +840,7 @@ mod framework_tests {
 
     #[test]
     fn scroll_events_carry_type_unit_and_delta() {
+        let _source = detached_event_source_for_test();
         for (unit, delta, delta_field, continuous) in [
             (
                 ScrollUnit::Line,
@@ -809,6 +876,7 @@ mod framework_tests {
     /// vertical one still, so it scrolls sideways and never up or down.
     #[test]
     fn horizontal_scroll_moves_only_the_second_wheel() {
+        let _source = detached_event_source_for_test();
         let event = super::horizontal_scroll_wheel_event(ScrollUnit::Line, -4)
             .expect("construct horizontal scroll event");
         assert_eq!(CGEvent::r#type(Some(&event)), CGEventType::ScrollWheel);
@@ -825,6 +893,7 @@ mod framework_tests {
 
     #[test]
     fn mouse_move_carries_its_type_point_and_plain_flags() {
+        let _source = detached_event_source_for_test();
         let point = EventPoint {
             x: 123.5,
             y: 456.25,
@@ -838,6 +907,7 @@ mod framework_tests {
 
     #[test]
     fn drag_carries_press_move_release_types_points_and_plain_flags() {
+        let _source = detached_event_source_for_test();
         let from = EventPoint { x: 10.0, y: 20.0 };
         let to = EventPoint { x: 90.0, y: 120.0 };
         let events = mouse_drag_events(from, to).expect("construct drag events");
@@ -861,6 +931,7 @@ mod framework_tests {
 
     #[test]
     fn click_carries_only_down_up_at_one_point_with_click_count_one() {
+        let _source = detached_event_source_for_test();
         let point = EventPoint { x: 10.0, y: 20.0 };
         let events = mouse_click_events(point).expect("construct click events");
         assert_eq!(events.len(), 2);

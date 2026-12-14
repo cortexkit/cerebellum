@@ -12,6 +12,7 @@ use subc_protocol::{Flags, Principal, Priority, PROTOCOL_VERSION};
 
 #[derive(Default)]
 struct ServiceState {
+    card_picks: bool,
     defer_awaits: bool,
     requests: Vec<Value>,
     consumed: usize,
@@ -30,6 +31,10 @@ pub(crate) struct CardService {
 }
 
 impl CardService {
+    fn enable_card_picks(&self) {
+        lock(&self.state).card_picks = true;
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         Self::new_in(std::env::temp_dir())
     }
@@ -200,6 +205,8 @@ impl CingulateRoute for ServiceRoute {
             single_use: false,
             no_expiry: false,
             secret_use_approval: false,
+            card_picks: lock(&self.0.state).card_picks,
+            card_presence: false,
         })
     }
     fn call<'a>(
@@ -828,12 +835,17 @@ async fn revoked_login_cards_cannot_reappear_after_registry_restart() {
     assert!(fixture.vault.request_params().is_empty());
 }
 
-struct TestCarrier {
+pub(crate) struct TestCarrier {
     desk: Arc<ConsentDesk>,
     guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
+    scope: ScopeStamp,
 }
 impl TestCarrier {
-    fn new(service: &Arc<CardService>) -> Arc<Self> {
+    pub(crate) fn new(service: &Arc<CardService>) -> Arc<Self> {
+        Self::with_scope(service, stamp("test-project"))
+    }
+
+    pub(crate) fn with_scope(service: &Arc<CardService>, scope: ScopeStamp) -> Arc<Self> {
         let clock = cerebellum_core::clock::FakeClock::new();
         let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
         Arc::new(Self {
@@ -844,6 +856,7 @@ impl TestCarrier {
                 )),
             )),
             guard: Arc::new(timing.enter(&clock)),
+            scope,
         })
     }
 }
@@ -852,15 +865,11 @@ impl QuestionCarrier for TestCarrier {
         self.desk.clone()
     }
     fn live(&self) -> Result<LiveCall, NotLive> {
-        LiveCall::from_inbound(
-            Some(&stamp("test-project")),
-            &self.guard,
-            Arc::new(AlwaysOpenRoute),
-        )
+        LiveCall::from_inbound(Some(&self.scope), &self.guard, Arc::new(AlwaysOpenRoute))
     }
 }
 
-fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
+pub(crate) fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
     let (tx, drain) = watch::channel(false);
     std::mem::forget(tx);
     let mut caller = GrantCaller::new("conversation".into(), "test-project".into(), true);

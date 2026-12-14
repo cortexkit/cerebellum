@@ -70,10 +70,30 @@ impl Key {
             | Self::PageUp
             | Self::PageDown
             | Self::Backspace
-            | Self::Delete => crate::classification::type_field_reason(record)
-                .filter(|reason| matches!(*reason, "credential_field" | "payment_field")),
-            Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => None,
+            | Self::Delete => {}
+            // Chrome can clear a search input on Escape or write a value through
+            // an open picker. We know the control, not whether its picker is open.
+            // The page's own script could still swap the element between the last
+            // check and the key event, but a page can write its own fields anyway;
+            // this guard only stops the agent from changing them.
+            Self::Escape
+                if record.native_select
+                    || matches!(
+                        record.effective_input_type.as_deref(),
+                        Some(
+                            "search"
+                                | "date"
+                                | "time"
+                                | "month"
+                                | "week"
+                                | "datetime-local"
+                                | "color"
+                        )
+                    ) => {}
+            Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => return None,
         }
+        crate::classification::type_field_reason(record)
+            .filter(|reason| matches!(*reason, "credential_field" | "payment_field"))
     }
 
     pub(crate) fn policy(
@@ -156,4 +176,117 @@ pub struct KeyTarget {
     pub(crate) node: crate::snapshot_store::BackendNodeIdentity,
     pub(crate) origin: String,
     pub(crate) expected: NonTypeClassificationRecord,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(tag: &str, attributes: &[&str]) -> NonTypeClassificationRecord {
+        let dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":tag,
+             "attributes":attributes}
+        ]});
+        let target = crate::snapshot_store::BackendNodeIdentity::new("target", "frame", 2).unwrap();
+        crate::browser::navigation::classify_flattened_document(
+            dom.as_object().unwrap(),
+            &target,
+            0,
+            "https://example.com",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn escape_refuses_a_credential_search_input_before_focus() {
+        let input = field(
+            "input",
+            &[
+                "type",
+                "search",
+                "autocomplete",
+                "one-time-code",
+                "value",
+                "123456",
+            ],
+        );
+        assert_eq!(Key::Escape.field_refusal(&input), Some("credential_field"));
+        assert!(!Key::Escape.matches_classification(&input, &input));
+    }
+
+    #[test]
+    fn escape_refuses_a_payment_search_input_before_focus() {
+        let input = field(
+            "input",
+            &[
+                "type",
+                "search",
+                "autocomplete",
+                "cc-number",
+                "value",
+                "example",
+            ],
+        );
+        assert_eq!(Key::Escape.field_refusal(&input), Some("payment_field"));
+        assert!(!Key::Escape.matches_classification(&input, &input));
+    }
+
+    #[test]
+    fn escape_refuses_sensitive_input_pickers_before_focus() {
+        for kind in ["month", "date", "time", "week", "datetime-local", "color"] {
+            let input = field("input", &["type", kind, "autocomplete", "cc-exp"]);
+            assert_eq!(
+                Key::Escape.field_refusal(&input),
+                Some("payment_field"),
+                "{kind}"
+            );
+            assert!(
+                !Key::Escape.matches_classification(&input, &input),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_refuses_a_sensitive_select_before_focus() {
+        let select = field(
+            "select",
+            &["autocomplete", "cc-exp-month", "role", "textbox"],
+        );
+        assert_eq!(Key::Escape.field_refusal(&select), Some("payment_field"));
+        assert!(!Key::Escape.matches_classification(&select, &select));
+    }
+
+    #[test]
+    fn native_select_tag_does_not_change_the_frozen_click_record() {
+        let select = field("select", &["autocomplete", "cc-exp-month"]);
+        assert!(select.native_select);
+        let without_tag = select.clone().with_native_select(false);
+        assert_eq!(
+            select.canonical_bytes().unwrap(),
+            without_tag.canonical_bytes().unwrap()
+        );
+        assert_eq!(select.fingerprint(), without_tag.fingerprint());
+        assert_eq!(select, without_tag);
+    }
+
+    #[test]
+    fn escape_still_accepts_ordinary_pickers_and_sensitive_non_picker_controls() {
+        for control in [
+            field("input", &["type", "search", "value", "example"]),
+            field("input", &["type", "month"]),
+            field("select", &[]),
+            field("input", &["type", "number", "autocomplete", "cc-exp-month"]),
+            field("input", &["type", "text", "autocomplete", "one-time-code"]),
+            field("input", &["type", "tel", "autocomplete", "cc-number"]),
+            field(
+                "textarea",
+                &["autocomplete", "cc-number", "role", "combobox"],
+            ),
+        ] {
+            assert_eq!(Key::Escape.field_refusal(&control), None, "{control:?}");
+            assert!(Key::Escape.matches_classification(&control, &control));
+        }
+    }
 }

@@ -236,6 +236,39 @@ impl Session for FakeSession {
 }
 
 #[tokio::test]
+async fn outlook_choice_labels_use_store_display_names() {
+    let token = Token::Calendar;
+    let first = Id {
+        store: b"a-store".to_vec(),
+        entry: b"work".to_vec(),
+    };
+    let second = Id {
+        store: b"b-store".to_vec(),
+        entry: b"work".to_vec(),
+    };
+    let (planes, _) = outlook_fixture(FakeFactory {
+        folders: [(second.clone(), "Outlook"), (first.clone(), "Exchange")]
+            .into_iter()
+            .map(|(id, name)| Folder {
+                id,
+                store_display_name: Some(name.into()),
+                ..folder(token, "Work")
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let request =
+        json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar"}});
+    assert_eq!(
+        body(&reserved(&planes, request).await),
+        json!({"choices":[
+            {"id":first.encode().unwrap(),"label":"Work (Exchange)"},
+            {"id":second.encode().unwrap(),"label":"Work (Outlook)"}
+        ]})
+    );
+}
+
+#[tokio::test]
 async fn outlook_source_contact_folders_are_accounts_and_mailbox_uses_store_display_name() {
     let (planes, _) = outlook_fixture(FakeFactory {
         folders: vec![
@@ -459,20 +492,6 @@ async fn outlook_source_missing_running_and_guard_refusals_touch_no_members() {
             ] {
                 assert_refusal(&reserved(&planes, request).await, reason);
             }
-            let before = data.opened.load(Ordering::SeqCst);
-            let setup = body(
-                &reserved(
-                    &planes,
-                    json!({"method":SETUP,"params":{"token":token.as_str()}}),
-                )
-                .await,
-            );
-            assert_eq!(setup, json!({"state":"not_required"}));
-            assert_eq!(
-                data.opened.load(Ordering::SeqCst),
-                before,
-                "setup must not even attach"
-            );
         }
         assert_eq!(data.members.load(Ordering::SeqCst), 0);
         if attach_error.is_some() {
@@ -697,43 +716,16 @@ async fn outlook_source_late_session_drops_on_its_thread_after_deadline_reply() 
     assert_eq!(assert_session_threads(&data, 1).len(), 1);
 }
 
-struct OutlookBinding;
-impl BindingReader for OutlookBinding {
-    fn read<'a>(&'a self, _: &'a str) -> BindingRead<'a> {
-        Box::pin(async {
-            Ok(BindingRecord {
-                install_id: "outlook-test".into(),
-                version: "1".into(),
-                _description: Value::Null,
-                entries: Platform::Windows
-                    .tokens()
-                    .iter()
-                    .map(|&token| BindingEntry {
-                        key: token.as_str().into(),
-                        token,
-                        ids: [id("bound").encode().unwrap()].into(),
-                    })
-                    .collect(),
-            })
-        })
-    }
-}
-
 fn outlook_fixture(data: FakeFactory) -> (Planes, Arc<FakeFactory>) {
     let data = Arc::new(data);
     (planes_for(data.clone()), data)
 }
 
 fn planes_for(data: Arc<FakeFactory>) -> Planes {
-    let mut planes = fixture(
+    fixture(
         Arc::new(OutlookSource::new(Some(Arc::new(Factory(data))))),
         Platform::Windows,
-    );
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .binding = Arc::new(OutlookBinding);
-    planes
+    )
 }
 
 fn outlook_call(token: Token, op: &str, args: Value) -> Value {

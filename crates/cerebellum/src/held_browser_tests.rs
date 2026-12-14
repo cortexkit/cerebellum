@@ -97,6 +97,7 @@ impl OwnedBrowserProcess for Browser {
         _: u64,
     ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
         Ok(BrowserSnapshotObservation {
+            documents: None,
             records: vec![AxRecord {
                 depth: 0,
                 role: "document".into(),
@@ -516,6 +517,46 @@ async fn approval_while_held_runs_navigate_and_returns_its_page_without_persisti
 }
 
 #[tokio::test]
+async fn call_record_shows_the_resumed_browser_result_after_reopening() {
+    use journal::call_records::{CallRecords, CallState, Lookup};
+
+    let (planes, consent, _page, storage) = fixture().await;
+    start_navigation(&planes).await;
+    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    let observed = late_key(&planes, 9, "held-navigation").await;
+    assert_eq!(
+        observed["entries"][0]["result"]["structuredContent"]["outcome"],
+        "ok"
+    );
+
+    let reopened = CallRecords::open(Box::new(storage), wall_clock_ms());
+    let Lookup::Own(snapshot) = reopened.lookup_exact("reserved:basal", "held-navigation") else {
+        panic!("missing browser call record");
+    };
+    assert_eq!(snapshot.state, CallState::Replied);
+    assert_eq!(snapshot.outcome.as_deref(), Some("ok"));
+    assert_eq!(snapshot.refusal_reason, None);
+    assert!(snapshot.reply.is_none());
+}
+
+#[tokio::test]
+async fn held_navigation_can_use_its_own_answer_before_the_revoke_drain() {
+    let (planes, consent, page, _) = fixture().await;
+    let bus = crate::grant_revokes::tests::offline(&planes);
+    start_navigation(&planes).await;
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    let reply = late_key(&planes, 9, "held-navigation").await;
+    assert_eq!(
+        reply["entries"][0]["result"]["structuredContent"]["outcome"], "ok",
+        "{reply}"
+    );
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+    assert!(!planes.management.agent_grants().revoke_drain.ready());
+    bus.abort();
+}
+
+#[tokio::test]
 async fn stale_ref_after_held_approval_names_stale_snapshot_without_input() {
     let (planes, consent, page, _) = fixture().await;
     let identity = &planes.routes.get(8, 3).unwrap().identity;
@@ -837,7 +878,7 @@ async fn resume_and_withdrawal_race_produce_exactly_one_result() {
                     "reserved:basal",
                     "held-navigation",
                     result,
-                    false,
+                    Default::default(),
                     wall_clock_ms(),
                 )
                 .unwrap();
@@ -991,6 +1032,155 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
     assert_eq!(planes.calls.browser_request_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain() {
+    use agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+    use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
+
+    for (recover, subject) in [
+        (false, GrantSubject::Origin("https://example.com".into())),
+        (true, GrantSubject::AllSites),
+    ] {
+        let (planes, consent, page, _) =
+            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        let facts = planes.routes.get(8, 3).unwrap();
+        let holder = crate::permission_scope::authorizing_holder(&facts).unwrap();
+        let store = planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder,
+                    subject,
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("previous-answer".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        consent.script.then(
+            CONSENT_AWAIT,
+            cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        );
+        let reader = if recover {
+            crate::grant_revokes::tests::recovering(&planes)
+        } else {
+            crate::grant_revokes::tests::offline(&planes)
+        };
+        let start = tokio::time::Instant::now();
+        let mut request = navigate_request();
+        request.as_object_mut().unwrap().remove("call_key");
+        let reply = decode(exchange(&planes, 8, 3, request).await);
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            consent
+                .script
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == CONSENT_REQUEST)
+                .count(),
+            usize::from(!recover)
+        );
+        if recover {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(store.revoke_drain.ready());
+        } else {
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(!store.revoke_drain.ready());
+        }
+        reader.abort();
+    }
+}
+
+#[tokio::test]
+async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check() {
+    use cingulate_client::features::CingulateFeatures;
+    use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
+    let (planes, consent, page, _) =
+        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+    {
+        let mut settings = planes.approvals.write().unwrap();
+        settings.browser_all_sites = true;
+        settings.device_check = true;
+    }
+    let mut request = navigate_request();
+    request.as_object_mut().unwrap().remove("call_key");
+
+    consent.script.report_features(None);
+    let refused = decode(exchange(&planes, 8, 2, request.clone()).await);
+    assert_eq!(refused["outcome"], "consent_unavailable", "{refused}");
+    assert!(refused["remedy"].as_str().unwrap().contains("device check"));
+    assert!(!consent
+        .script
+        .methods()
+        .iter()
+        .any(|method| method == CONSENT_REQUEST));
+
+    consent.script.report_features(Some(CingulateFeatures {
+        option_group: true,
+        card_picks: true,
+        ..Default::default()
+    }));
+    consent.script.then(
+        CONSENT_AWAIT,
+        cingulate_client::Reply::Result(answered("browser-card", "allow_all_sites_30m")),
+    );
+    let reply = decode(exchange(&planes, 8, 3, request.clone()).await);
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let calls = consent.script.calls();
+    let params = &calls
+        .iter()
+        .find(|(method, _)| method == CONSENT_REQUEST)
+        .unwrap()
+        .1;
+    assert_eq!(params["require_presence"], true);
+    assert_eq!(params["options"][0]["id"], "allow_all_sites_30m");
+    assert_eq!(params["options"][0]["group"], "danger");
+
+    request["arguments"]["url"] = json!("https://example.org/second");
+    let second = decode(exchange(&planes, 8, 4, request).await);
+    assert_eq!(second["outcome"], "ok", "{second}");
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 2);
+    let store = planes.management.agent_grants();
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.subject, agent_grants::GrantSubject::AllSites);
+    let second_site = |hazards| agent_grants::GrantDemand::Browser {
+        target: agent_grants::BrowserTarget::AgentProfile,
+        origin: "https://example.org".into(),
+        severity: authorization::Severity::new(1, false, false),
+        hazards,
+    };
+    assert!(store
+        .authorize(&row.holder, second_site(Default::default()))
+        .is_some());
+    assert!(store
+        .authorize(
+            &row.holder,
+            second_site([authorization::HazardClass::CredentialFormSubmit].into())
+        )
+        .is_none());
+    assert_eq!(
+        consent
+            .script
+            .methods()
+            .iter()
+            .filter(|method| method.as_str() == CONSENT_REQUEST)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

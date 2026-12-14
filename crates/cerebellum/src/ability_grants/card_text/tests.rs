@@ -1,0 +1,139 @@
+use super::*;
+use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
+
+struct Entorhinal(Option<&'static [u8]>);
+
+impl CookieVault for Entorhinal {
+    fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+        Box::pin(async { Ok(Box::new(Entorhinal(self.0)) as Box<dyn VaultRoute>) })
+    }
+}
+
+impl VaultRoute for Entorhinal {
+    fn call<'a>(
+        &'a mut self,
+        request: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+        Box::pin(async move {
+            assert_eq!(request, br#"{"method":"agent.fleet_identity","params":{}}"#);
+            self.0
+                .map(<[u8]>::to_vec)
+                .ok_or(VaultReachError::CallFailed { code: None })
+        })
+    }
+}
+
+#[tokio::test]
+async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
+    let response = br#"{"result":{"token":"fleet","agents":[{"agentId":"a","displayName":"Ada"},{"agentId":"b","displayName":"Lin"}]}}"#;
+    let name = read_name(&Entorhinal(Some(response)), "b").await;
+    assert_eq!(title("Calendar", name.as_deref()), "Let Lin use Calendar?");
+    assert_eq!(
+        summary("Calendar", name.as_deref()),
+        "Turn on Calendar for Lin"
+    );
+
+    for (reply, agent) in [
+        (None, "b"),
+        (Some(response.as_slice()), "absent"),
+        (Some(b"invalid".as_slice()), "b"),
+    ] {
+        let name = read_name(&Entorhinal(reply), agent).await;
+        assert_eq!(title("Calendar", name.as_deref()), "Allow Calendar?");
+        assert_eq!(
+            summary("Calendar", name.as_deref()),
+            "Turn on Calendar for this Alfonso"
+        );
+    }
+}
+
+#[test]
+fn publisher_and_authority_lines_have_exact_wording() {
+    assert_eq!(
+        prompt("@cortexkit", "1.2.3", false),
+        ["@cortexkit · version 1.2.3", "It can read."]
+    );
+    assert_eq!(
+        prompt("@another", "2.0.0", true),
+        [
+            "@another · version 2.0.0",
+            "Not audited by CortexKit.",
+            "It can read, and press, fill and type."
+        ]
+    );
+    assert_eq!((ALLOW, DECLINE), ("Allow", "Decline"));
+    assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page.");
+}
+
+#[test]
+fn app_labels_use_the_full_platform_identity() {
+    let signed = MacosIdentity {
+        bundle_id: "com.test.editor".into(),
+        team_id: Some("EDITTEAM".into()),
+    };
+    let unsigned = MacosIdentity {
+        team_id: None,
+        ..signed.clone()
+    };
+    let windows = WindowsIdentity {
+        publisher: "Example Publisher".into(),
+        exe: "app.exe".into(),
+    };
+    let linux = LinuxIdentity {
+        desktop_id: "org.example.Editor.desktop".into(),
+    };
+    assert_eq!(
+        app_option(AppIdentity::MacOs(&signed), Some("Editor")),
+        "Editor · com.test.editor (EDITTEAM)"
+    );
+    assert_eq!(
+        app_option(AppIdentity::MacOs(&unsigned), None),
+        "com.test.editor"
+    );
+    assert_eq!(
+        app_option(AppIdentity::Windows(&windows), Some("Editor")),
+        "Editor · Example Publisher app.exe"
+    );
+    assert_eq!(
+        app_option(AppIdentity::Linux(&linux), None),
+        "org.example.Editor.desktop"
+    );
+}
+
+#[test]
+fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
+    fn labels(inputs: &[(&str, Option<&str>)]) -> Vec<String> {
+        let choices = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (label, account))| ScopeChoice {
+                id: i.to_string(),
+                label: (*label).into(),
+                account: account.map(str::to_owned),
+                kind: None,
+            })
+            .collect::<Vec<_>>();
+        store_options(&choices)
+    }
+    assert_eq!(
+        labels(&[("Work", None), ("Work", Some("")), ("Work · 1", None)]),
+        ["Work · 2", "Work · 3", "Work · 1"]
+    );
+    assert_eq!(
+        labels(&[("Work", Some("Home")), ("Work", Some("Office"))]),
+        ["Work · Home", "Work · Office"]
+    );
+    assert_eq!(
+        labels(&[("Work", Some("iCloud")), ("Work", Some("iCloud"))]),
+        ["Work · iCloud · 1", "Work · iCloud · 2"]
+    );
+    assert_eq!(
+        labels(&[
+            ("Work", Some("Home")),
+            ("Work", Some("Office")),
+            ("Work · Home", None)
+        ]),
+        ["Work · Home · 1", "Work · Office", "Work · Home · 2"]
+    );
+    assert_eq!(labels(&[("Work", Some("Home"))]), ["Work"]);
+}

@@ -10,6 +10,8 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
+pub(crate) mod shared_bus;
+
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Prepared {
@@ -63,6 +65,8 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
     missing_features: &'a str,
+    #[cfg(not(test))]
+    shared_bus: Option<&'a shared_bus::SharedBus>,
 }
 
 impl ConnectionControl<'_> {
@@ -72,6 +76,10 @@ impl ConnectionControl<'_> {
         }
         if let Some(session) = self.settings {
             session.annotate_health(report);
+        }
+        #[cfg(not(test))]
+        if let Some(bus) = self.shared_bus {
+            bus.annotate_health(report);
         }
     }
 }
@@ -115,6 +123,8 @@ pub(super) async fn run(
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
             missing_features: &missing_features,
+            #[cfg(not(test))]
+            shared_bus: None,
         };
         let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
@@ -188,6 +198,24 @@ pub(super) async fn run(
         };
         let planes = prepared.planes.clone();
         *ready_slot = Some(prepared);
+        #[cfg(not(test))]
+        let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
+        #[cfg(not(test))]
+        let _install_watch = bus
+            .as_ref()
+            .zip(planes.catalog.as_ref())
+            .map(|(bus, consumer)| {
+                ability_catalog::marker_watch::start(consumer.clone(), bus.clone())
+            });
+        #[cfg(not(test))]
+        let _grant_revokes = bus
+            .as_ref()
+            .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
+        #[cfg(not(test))]
+        let connection_control = ConnectionControl {
+            shared_bus: bus.as_deref(),
+            ..connection_control
+        };
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));
         let serve = Box::pin(serve_registered(
             incoming,
@@ -360,12 +388,7 @@ pub(super) async fn offer_control(
         return Ok(true);
     }
     if control::is_health_request(frame) {
-        let mut report = control::health_report(
-            &planes.health,
-            &planes.routes,
-            Some(&planes.call_record_workers),
-            Some(&planes.private_content),
-        );
+        let mut report = control::health_report(&planes.health, &planes.routes, Some(planes));
         connection_control.annotate_health(&mut report);
         control::send_control_response(frame, writer, report).await?;
         return Ok(true);
@@ -378,12 +401,19 @@ pub(super) async fn offer_control(
 }
 
 fn apply_live(planes: &Planes, settings: LiveSettings) {
+    #[cfg(takeover_timed_approval_reviewed)]
+    planes
+        .management
+        .computer_grants()
+        .set_takeover_timed(settings.approvals.takeover_timed);
+    *planes
+        .approvals
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = settings.approvals;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(computer) = &planes.computer {
         computer.apply_live_settings(settings);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = (planes, settings);
 }
 
 #[cfg(test)]

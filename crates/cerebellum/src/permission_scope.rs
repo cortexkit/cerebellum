@@ -7,6 +7,7 @@ use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlRespon
 use crate::agent_grants::GrantHolder;
 use crate::scope_watch::{ControlAnswer, ScopeKey};
 
+#[derive(Clone)]
 pub(crate) struct ResolvedWorker {
     parent: ScopeKey,
     worker: ScopeKey,

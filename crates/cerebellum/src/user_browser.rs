@@ -289,6 +289,8 @@ struct PlanReply {
     results: Vec<CommandResult>,
     interaction_epoch: u64,
     observer_available: bool,
+    #[serde(default)]
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     connection_epoch: u64,
     #[serde(default)]
@@ -297,6 +299,16 @@ struct PlanReply {
     frame_mappings: Vec<FrameMapping>,
     #[serde(default)]
     interaction_cause: Option<String>,
+    #[serde(default)]
+    download: Option<DownloadStarted>,
+    #[serde(default, rename = "download_observation")]
+    _download_observation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadStarted {
+    suggested_filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +365,7 @@ struct Image {
     width: u64,
     height: u64,
     viewport: Value,
+    frame: crate::coordinate::TransformInputs,
 }
 
 #[derive(Clone)]
@@ -364,8 +377,13 @@ struct Snapshot {
     observer_continuity: u64,
     document: CommittedDocument,
     refs: BTreeMap<String, ShownRef>,
+    outline: Option<Arc<state_text::action_report::Outline>>,
+    /// Identities used to keep report lines stable, not admitted as input refs.
+    outline_refs: Arc<StableOutlineRefs>,
     image: Option<Image>,
 }
+
+type StableOutlineRefs = HashMap<(String, u64), (String, FrameDocument)>;
 
 #[derive(Default)]
 struct State {
@@ -570,7 +588,27 @@ impl UserBrowser {
         }
         if let Some(reference) = args.get("ref").and_then(Value::as_str) {
             if !snapshot.refs.contains_key(reference) {
-                return Err(refusal("ref_scope_mismatch"));
+                // A filtered view may omit a previously shown ref, but it does
+                // not refresh that ref across a person interaction or an observer gap.
+                let shown = state
+                    .snapshot_order
+                    .iter()
+                    .rev()
+                    .filter_map(|id| state.snapshots.get(id))
+                    .filter(|prior| {
+                        snapshot.image.is_none()
+                            && prior.route == route
+                            && prior.tab == tab
+                            && prior.connection == connection
+                            && prior.document == snapshot.document
+                            && prior.interaction == snapshot.interaction
+                            && prior.observer_continuity == snapshot.observer_continuity
+                    })
+                    .find_map(|prior| prior.refs.get(reference))
+                    .ok_or_else(|| refusal("ref_scope_mismatch"))?;
+                let mut snapshot = snapshot.clone();
+                snapshot.refs.insert(reference.into(), shown.clone());
+                return Ok(snapshot);
             }
         }
         Ok(snapshot.clone())
@@ -612,7 +650,7 @@ impl UserBrowser {
         }
     }
 
-    fn prior_refs(&self, snapshot: &Snapshot) -> HashMap<(String, u64), (String, FrameDocument)> {
+    fn prior_refs(&self, snapshot: &Snapshot) -> StableOutlineRefs {
         let state = self.state();
         let mut refs = HashMap::new();
         for previous in state
@@ -634,6 +672,9 @@ impl UserBrowser {
                     shown.identity.backend_node_id,
                 ))
                 .or_insert_with(|| (name.clone(), shown.frame.clone()));
+            }
+            for (key, value) in previous.outline_refs.iter() {
+                refs.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
         refs
@@ -711,7 +752,14 @@ fn classification_failure(
         format!("frame_url_scheme={scheme}; node_resolved_in_capture={resolved}; cause={cause}");
     let mut reply = refusal("classification_unavailable");
     reply["detail"] = json!({"step":step,"problem":problem});
-    reply["remedy"] = json!(format!("Classification failed at {step}: {problem}. No further input was sent. Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."));
+    let advice = if step == CLICK_HIT_CLASSIFICATION_STEP && node_resolved == Some(false) {
+        "The node at the click position was not in the live DOM capture. Take a fresh snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
+    } else {
+        "Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."
+    };
+    reply["remedy"] = json!(format!(
+        "Classification failed at {step}: {problem}. No further input was sent. {advice}"
+    ));
     reply
 }
 
@@ -868,12 +916,6 @@ fn decode<T: serde::de::DeserializeOwned>(step: &str, raw: Value) -> Result<T, V
     serde_json::from_value(raw).map_err(|error| protocol_error(step, Some(&error)))
 }
 
-fn observer_unavailable() -> Value {
-    let mut reply = refusal("observer_unavailable");
-    reply["remedy"] = json!("The interaction observer is unavailable; take a fresh read after the page commits. If it stays unavailable, restore extension access or reload the page.");
-    reply
-}
-
 fn read_again(input_dispatched: bool) -> Value {
     json!({"browser":"user", "outcome":"refused", "reason":"state_changed_by_person", "remedy":"read again", "input_dispatched":input_dispatched})
 }
@@ -977,7 +1019,7 @@ pub(crate) fn site_question(
                 | crate::management::BrowserGrantChoice::OriginAlways
         )
     });
-    site_question_with_choices(origin, tier, hazards, &choices)
+    site_question_with_choices(origin, tier, hazards, &choices, false)
 }
 
 pub(crate) fn site_question_with_choices(
@@ -985,6 +1027,7 @@ pub(crate) fn site_question_with_choices(
     tier: u8,
     hazards: &BTreeSet<HazardClass>,
     choices: &[crate::management::BrowserGrantChoice],
+    all_sites: bool,
 ) -> Value {
     use crate::consent_card::*;
     let tier = site_grant_tier(tier);
@@ -1015,13 +1058,7 @@ pub(crate) fn site_question_with_choices(
     );
     let options = choices
         .iter()
-        .filter(|choice| {
-            matches!(
-                choice,
-                crate::management::BrowserGrantChoice::SiteThirtyMinutes
-                    | crate::management::BrowserGrantChoice::OriginAlways
-            )
-        })
+        .filter(|choice| all_sites || !choice.all_sites())
         .map(|choice| {
             let option = crate::management::browser_grant_option(
                 *choice,
@@ -1212,6 +1249,12 @@ impl ConsentEffects for SiteCardEffects {
             let choice = match choice_id.as_str() {
                 "allow_30m" => Some(crate::management::BrowserGrantChoice::SiteThirtyMinutes),
                 "allow_origin_always" => Some(crate::management::BrowserGrantChoice::OriginAlways),
+                "allow_all_sites_30m" => {
+                    Some(crate::management::BrowserGrantChoice::AllSitesThirtyMinutes)
+                }
+                "allow_all_sites_always" => {
+                    Some(crate::management::BrowserGrantChoice::AllSitesAlways)
+                }
                 _ => None,
             };
             if let Some(choice) = choice {
@@ -1224,6 +1267,7 @@ impl ConsentEffects for SiteCardEffects {
                     intent,
                     &card.elicitation_id,
                     choice,
+                    card.grant_ids.iter().any(|id| id == choice_id),
                 )
                 .map_err(|_| ApplyFailed("site grant could not be recorded".into()))?;
             }
@@ -1256,7 +1300,7 @@ async fn invoke(
     cancel: &CancelHandle,
     action: &str,
     mut command: Value,
-) -> Result<Value, Value> {
+) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
     // An outdated refusal names the revision this operation needs.
@@ -1264,7 +1308,13 @@ async fn invoke(
         if command["commands"].as_array().is_some_and(|commands| {
             commands
                 .iter()
-                .any(|command| command["params"]["functionDeclaration"] == functions::CHOOSE_OPTION)
+                .any(|command| command["method"] == settle::METHOD)
+        }) {
+            (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
+        } else if command["commands"].as_array().is_some_and(|commands| {
+            commands
+                .iter()
+                .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
         }) {
             (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
         } else {
@@ -1297,7 +1347,7 @@ async fn invoke(
         if action == "status" {
             result["extension_revision"] = json!(revision);
         }
-        return Ok(result);
+        return Ok((result, outcome.input_dispatched));
     }
     // A current extension encodes every refusal as JSON carrying its
     // revision, so a refusal without one (or with another) comes from an
@@ -1334,12 +1384,22 @@ async fn invoke(
                 if let Some(remedy) = detail["remedy"].as_str() {
                     reply["remedy"] = json!(remedy);
                 }
+                if reply["reason"] == "observer_unavailable" {
+                    if let Ok(problem) = serde_json::from_value(detail["observer_problem"].clone())
+                    {
+                        reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
+                    }
+                }
             }
             _ => reply["reason"] = json!(reason),
         }
     }
     if let Some(remedy) = outcome.remedy {
-        reply["remedy"] = json!(remedy);
+        let why = reply["remedy"]
+            .as_str()
+            .filter(|_| reply["reason"] == "observer_unavailable");
+        reply["remedy"] =
+            json!(why.map_or_else(|| remedy.to_string(), |why| format!("{remedy} {why}")));
     }
     if reply["reason"] == "state_changed_by_person" {
         reply["remedy"] = json!("read again");
@@ -1352,8 +1412,10 @@ struct Plan {
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     popup: bool,
+    download: Option<DownloadStarted>,
     frame_mappings: Vec<FrameMapping>,
 }
 
@@ -1383,7 +1445,7 @@ async fn plan(
                 method.starts_with("Input.")
                     || method == "DOM.focus"
                     || method == "Runtime.callFunctionOn"
-                    || method == "Emulation.setFocusEmulationEnabled"
+                    || method == input::NATIVE_SELECT_METHOD
                     // A click scrolls its target into view only to measure
                     // it, before any input. For a scroll action, scrolling
                     // is the action itself, so once Chrome has done it the
@@ -1409,15 +1471,24 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
-    let raw = invoke(bridge, route, cancel, "cdp", command).await?;
-    let reply: PlanReply = decode("cdp_reply", raw)?;
+    let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command).await?;
+    // The extension prepares and sends native selection in one step. If the
+    // step fails, only its final reply can confirm that no input was sent.
+    let mut dispatched = input_acknowledged != Some(false)
+        && methods
+            .iter()
+            .any(|method| method == input::NATIVE_SELECT_METHOD);
+    let reply: PlanReply =
+        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, dispatched))?;
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
     let mut results = Vec::new();
-    let mut dispatched = false;
     if reply.results.len() > count {
-        return Err(protocol_field_error("cdp_reply", "results"));
+        return Err(prior_input(
+            protocol_field_error("cdp_reply", "results"),
+            dispatched,
+        ));
     }
     for (index, result) in reply.results.into_iter().enumerate() {
         match result {
@@ -1440,14 +1511,14 @@ async fn plan(
         return Err(read_again(dispatched));
     }
     let navigates = methods.iter().any(|method| method == "Page.navigate");
-    if interaction.is_some() && !reply.observer_available && !navigates {
-        return Err(prior_input(observer_unavailable(), dispatched));
-    }
-    if !navigates
-        && interaction.is_some()
-        && observer_continuity.is_some_and(|expected| expected != reply.observer_continuity)
-    {
-        return Err(prior_input(observer_unavailable(), dispatched));
+    if !navigates && interaction.is_some() {
+        observer::require(
+            reply.observer_available,
+            reply.observer_continuity,
+            observer_continuity,
+            reply.observer_problem,
+        )
+        .map_err(|reply| prior_input(reply, dispatched))?;
     }
     let interaction_cause = recognized_cause(reply.interaction_cause);
     if !navigates && interaction.is_some_and(|expected| expected != reply.interaction_epoch) {
@@ -1464,8 +1535,10 @@ async fn plan(
         interaction: reply.interaction_epoch,
         interaction_cause,
         observer_available: reply.observer_available,
+        observer_problem: reply.observer_problem,
         observer_continuity: reply.observer_continuity,
         popup: reply.popup_activated_briefly,
+        download: reply.download,
         frame_mappings: reply.frame_mappings,
     })
 }
@@ -1517,8 +1590,20 @@ struct Document {
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
+    observer_problem: Option<observer::Problem>,
     observer_continuity: u64,
     unreadable_frames: BTreeMap<String, FrameReadFailure>,
+}
+
+impl Document {
+    fn check_observer(&self, continuity: Option<u64>) -> Result<(), Value> {
+        observer::require(
+            self.observer_available,
+            self.observer_continuity,
+            continuity,
+            self.observer_problem,
+        )
+    }
 }
 
 async fn document(
@@ -1567,6 +1652,7 @@ async fn document(
         interaction: plan.interaction,
         interaction_cause: plan.interaction_cause,
         observer_available: plan.observer_available,
+        observer_problem: plan.observer_problem,
         observer_continuity: plan.observer_continuity,
         unreadable_frames,
     })
@@ -1782,6 +1868,9 @@ fn note_settlement_once(target: &UserBrowser, reply: &Value) {
     if reply["settled"] != false {
         return;
     }
+    if reply["settlement_reason"] == state_text::action_report::SETTLEMENT_UNCONFIRMED {
+        return;
+    }
     let Some(tab) = reply["tab"].as_str() else {
         return;
     };
@@ -1831,20 +1920,6 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     // a page without bypassing site consent.
     if action == "open_tab" {
         fields.insert("url".into(), json!({"type":"string","minLength":1}));
-    }
-    // The shared `wait` field asks for page settlement before reading, but the
-    // person's browser reports command results only, never the network quiet
-    // that settlement is judged by. `none` is exactly what a read here does,
-    // so it is accepted; `settle` is refused by name rather than treated as an
-    // unknown field or silently ignored.
-    if matches!(action, "snapshot" | "screenshot") {
-        if object.get("wait").is_some_and(|wait| wait == "settle") {
-            let mut reply = refusal("unsupported_on_user_browser");
-            reply["detail"] = json!({"field":"wait","reason_code":"unsupported_value"});
-            reply["remedy"] = json!(format!("wait: settle doesn't apply to {action} on the user browser: page settlement isn't observed there, so a read returns the page as it is now. Omit wait or pass none, and read again if the page is still loading."));
-            return Err(reply);
-        }
-        fields.insert("wait".into(), json!({"type":"string","enum":["none"]}));
     }
     if action == "open_grant" {
         fields.insert(
@@ -1915,7 +1990,18 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
                 continue;
             }
             if object.contains_key(field) {
-                return Err(invalid(field, "unsupported_value"));
+                if field == "zoom" {
+                    return Err(invalid(field, "unsupported_value"));
+                }
+                let mode = object
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("this mode");
+                let mut reply = invalid(field, "unsupported_mode");
+                reply["remedy"] = json!(format!(
+                    "{field} is not accepted in {mode} mode. Use actionable mode or omit {field}."
+                ));
+                return Err(reply);
             }
         }
     }
@@ -2035,6 +2121,7 @@ struct Context<'a> {
     connection: u64,
     action: &'a str,
     key: Option<crate::browser::keys::Key>,
+    waited_for_revoke_drain: std::sync::atomic::AtomicBool,
 }
 
 impl Context<'_> {
@@ -2103,17 +2190,29 @@ impl Context<'_> {
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
             let holder = crate::permission_scope::authorizing_holder(self.facts);
-            if let Some(used) = holder.as_ref().and_then(|holder| {
-                store.authorize(
-                    holder,
-                    crate::agent_grants::GrantDemand::Browser {
-                        target: crate::agent_grants::BrowserTarget::UserBrowser,
-                        origin: origin.into(),
-                        severity,
-                        hazards: grant.hazards.clone(),
-                    },
-                )
-            }) {
+            let demand = crate::agent_grants::GrantDemand::Browser {
+                target: crate::agent_grants::BrowserTarget::UserBrowser,
+                origin: origin.into(),
+                severity,
+                hazards: grant.hazards.clone(),
+            };
+            let mut used = holder
+                .as_ref()
+                .and_then(|holder| store.authorize(holder, demand.clone()));
+            if used.is_none()
+                && holder
+                    .as_ref()
+                    .is_some_and(|holder| store.covered_while_draining(holder, &demand))
+                && !self
+                    .waited_for_revoke_drain
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                store.revoke_drain.wait().await;
+                used = holder
+                    .as_ref()
+                    .and_then(|holder| store.authorize(holder, demand));
+            }
+            if let Some(used) = used {
                 crate::grant_enforcement::track(&used);
                 grant.authorizing_row = Some(used);
                 return Ok(grant);
@@ -2135,14 +2234,22 @@ impl Context<'_> {
             |store| store.can_record(),
         );
         let holder = crate::permission_scope::minting_holder(self.facts);
+        let approvals = self.planes.approval_settings();
         let choices = crate::permission_cards::user_browser_choices(
             &[origin.into()],
             &grant.hazards,
             severity,
             holder.as_ref(),
             can_record,
+            approvals.user_browser_all_sites,
         );
-        let body = site_question_with_choices(origin, severity.tier, &grant.hazards, &choices);
+        let body = site_question_with_choices(
+            origin,
+            severity.tier,
+            &grant.hazards,
+            &choices,
+            approvals.user_browser_all_sites,
+        );
         crate::permission_cards::require_grant_choice(&body, holder.as_ref())
             .map_err(|error| refusal(error.reason()))?;
         register(self.planes);
@@ -2154,7 +2261,8 @@ impl Context<'_> {
             None,
             None,
         )
-        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?;
+        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
+        .with_device_check(approvals.device_check);
         let live = crate::browser_consent::live(
             self.facts,
             self.planes,
@@ -2168,11 +2276,18 @@ impl Context<'_> {
             .session(&live)
             .await
             .map_err(|error| consent_unavailable(&Ending::of_refusal(&error)))?;
-        let subject = format!(
+        session
+            .check_device_presence(approvals.device_check)
+            .map_err(|ending| consent_unavailable(&ending))?;
+        let mut subject = format!(
             "{}:demand={}",
             subject::user_browser_site(origin),
             json!([severity.tier, grant.hazards])
         );
+        if choices.first().is_some_and(|choice| choice.all_sites()) {
+            subject.push_str(":all_sites=true");
+        }
+        let subject = subject::with_device_check(subject, approvals.device_check);
         if self
             .planes
             .consent
@@ -2181,27 +2296,6 @@ impl Context<'_> {
             return Err(
                 json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
             );
-        }
-        if let Some((ask_id, choice_id)) = self
-            .planes
-            .consent
-            .take_single_use_approval(live.session(), &subject)
-        {
-            let Some(choice) = choices
-                .iter()
-                .find(|choice| choice.option_id() == choice_id)
-            else {
-                let _ = self.planes.consent.finish_execution(
-                    &ask_id,
-                    crate::cingulate_client::wire::Execution::ApprovedNotExecuted,
-                    Some(crate::cingulate_client::wire::ExecutionReason::RefusedAtDispatch),
-                );
-                return Err(refusal("unrecognized_answer"));
-            };
-            if let Some(terminal) = crate::TerminalArbiter::current() {
-                terminal.track_consent(Arc::clone(&self.planes.consent), &ask_id);
-            }
-            return self.record_agent_answer(grant, &ask_id, *choice);
         }
         // Count this call as holding the card before raising it, so a drain
         // run by another call of this session never mistakes the card for an
@@ -2508,6 +2602,7 @@ async fn serve_inner(
     };
     target.synchronize(connection);
     let context = Context {
+        waited_for_revoke_drain: Default::default(),
         planes,
         facts,
         route,
@@ -2521,7 +2616,7 @@ async fn serve_inner(
         key: request_key(action, args),
     };
     if action == "status" {
-        let mut raw = invoke(bridge, route, &context.cancel, "status", json!({})).await?;
+        let (mut raw, _) = invoke(bridge, route, &context.cancel, "status", json!({})).await?;
         let running = raw
             .as_object_mut()
             .and_then(|raw| raw.remove("extension_revision"));
@@ -2615,7 +2710,7 @@ async fn serve_inner(
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
-        let raw = invoke(bridge, route, &context.cancel, action, command.clone()).await?;
+        let (raw, _) = invoke(bridge, route, &context.cancel, action, command.clone()).await?;
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
             return Err(read_again(false));
@@ -2710,8 +2805,8 @@ async fn serve_inner(
     let created_blank = action == "navigate"
         && current.committed.url == "about:blank"
         && target.state().unobserved_blank.contains(tab);
-    if !current.observer_available && !created_blank {
-        return Err(observer_unavailable());
+    if !created_blank {
+        current.check_observer(None)?;
     }
     if matches!(action, "snapshot" | "screenshot" | "navigate") {
         let site = if action == "navigate" {
@@ -2730,17 +2825,22 @@ async fn serve_inner(
             return navigate(&context, tab, args, &current, &once).await;
         }
         let observed = context.document(tab).await?;
-        if !observed.observer_available
-            || observed.observer_continuity != current.observer_continuity
-        {
-            return Err(observer_unavailable());
-        }
+        observed.check_observer(Some(current.observer_continuity))?;
         if observed.committed != current.committed || observed.interaction != current.interaction {
             return Err(read_again(false));
         }
         bind_observer_continuity(observed.observer_continuity);
+        let settlement = if args["wait"] == "settle" {
+            Some(settle::observe(&context, tab, &observed).await?)
+        } else {
+            None
+        };
         if action == "screenshot" {
-            return screenshot(&context, tab, args, &observed, &once).await;
+            let mut reply = screenshot::capture(&context, tab, args, &observed, &once).await?;
+            if let Some(settled) = settlement {
+                state_text::action_report::mark_settlement(&mut reply, settled);
+            }
+            return Ok(reply);
         }
         let known_zoom = args["zoom"].as_str().is_some_and(|reference| {
             target
@@ -2754,7 +2854,11 @@ async fn serve_inner(
         } else {
             None
         };
-        return capture(&context, tab, args, &observed, &once, zoom.as_ref()).await;
+        let mut reply = capture(&context, tab, args, &observed, &once, zoom.as_ref()).await?;
+        if let Some(settled) = settlement {
+            state_text::action_report::mark_settlement(&mut reply, settled);
+        }
+        return Ok(reply);
     }
     if action == "scroll" {
         return scroll(&context, tab, args, &current).await;
@@ -2781,12 +2885,9 @@ async fn navigate(
     // An openerless agent-created blank document may not have an observer
     // before an HTTP document commits. Only explicit initial navigation may lack
     // observation; reference input and handed tabs never receive this exception.
-    if !created_blank
-        && (!current.observer_available
-            || !observed.observer_available
-            || current.observer_continuity != observed.observer_continuity)
-    {
-        return Err(observer_unavailable());
+    if !created_blank {
+        current.check_observer(None)?;
+        observed.check_observer(Some(current.observer_continuity))?;
     }
     if !created_blank
         && (current.committed != observed.committed || current.interaction != observed.interaction)
@@ -2851,6 +2952,17 @@ async fn navigate(
     reply["settlement_reason"] = json!("settlement isn't observed on the person's browser");
     reply["remedy"] =
         json!("Read the page before acting; only its committed document was confirmed.");
+    if args["wait"] == "settle" && landed.observer_available {
+        bind_observer_continuity(landed.observer_continuity);
+        let settled = settle::observe(context, tab, &landed)
+            .await
+            .unwrap_or(false);
+        reply
+            .as_object_mut()
+            .expect("reply object")
+            .remove("remedy");
+        state_text::action_report::mark_settlement(&mut reply, settled);
+    }
     if navigation.popup {
         reply["popup_activated_briefly"] = json!(true);
     }
@@ -2860,7 +2972,7 @@ async fn navigate(
         reply["observer_available"] = json!(false);
         reply["remedy"] = json!("The page changed; take a snapshot before acting.");
         if args["read_page"] == true {
-            reply["read_page"] = observer_unavailable();
+            reply["read_page"] = observer::unavailable(landed.observer_problem);
         }
         return Ok(reply);
     }
@@ -2916,16 +3028,15 @@ fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
         observer_continuity: document.observer_continuity,
         document: document.committed.clone(),
         refs: BTreeMap::new(),
+        outline: None,
+        outline_refs: Default::default(),
         image: None,
     }
 }
 
 async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<(), Value> {
     let observed = context.document(tab).await?;
-    if !observed.observer_available || observed.observer_continuity != expected.observer_continuity
-    {
-        return Err(observer_unavailable());
-    }
+    observed.check_observer(Some(expected.observer_continuity))?;
     if observed.committed != expected.committed
         || observed.interaction != expected.interaction
         || observed.frames.len() != expected.frames.len()
@@ -3502,10 +3613,7 @@ async fn capture_attempt(
             })
     });
     let observed = context.document(tab).await?;
-    if !observed.observer_available || observed.observer_continuity != document.observer_continuity
-    {
-        return Err(observer_unavailable());
-    }
+    observed.check_observer(Some(document.observer_continuity))?;
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
     }
@@ -3662,7 +3770,7 @@ async fn capture_attempt(
             .into_iter()
             .collect();
     }
-    let rendered = state_text::render_with_capture_status(
+    let (rendered, outline) = state_text::action_report::render(
         &RenderInput {
             records: &records,
             facts: &facts,
@@ -3675,8 +3783,28 @@ async fn capture_attempt(
             filters: &filters,
             max_bytes,
         },
+        &document.committed.loader_id,
         ax_truncated || refs_truncated,
+        omitted_frames > 0 || zoom_ref.is_some(),
     );
+    if zoom_ref.is_none() {
+        snapshot.outline_refs = Arc::new(
+            outline
+                .refs()
+                .filter_map(|reference| {
+                    let shown = snapshot.refs.get(reference)?;
+                    Some((
+                        (
+                            shown.identity.frame_id.clone(),
+                            shown.identity.backend_node_id,
+                        ),
+                        (reference.to_owned(), shown.frame.clone()),
+                    ))
+                })
+                .collect(),
+        );
+        snapshot.outline = Some(outline);
+    }
     let filter_matched = rendered.filter_matched;
     let (text, text_truncated) = if args["mode"] == "dom_full" {
         let mut seen = BTreeSet::new();
@@ -3765,92 +3893,6 @@ async fn capture_attempt(
     }
     if popup {
         reply["popup_activated_briefly"] = json!(true);
-    }
-    Ok(reply)
-}
-
-async fn screenshot(
-    context: &Context<'_>,
-    tab: &str,
-    args: &Value,
-    document: &Document,
-    once: &InvocationGrant,
-) -> Result<Value, Value> {
-    if !context.granted(
-        &origin(&document.committed.url)?,
-        Severity::new(1, false, false),
-        &BTreeSet::new(),
-        Some(once),
-    ) {
-        return Err(refusal("landing_site_not_authorized"));
-    }
-    let metrics = context
-        .cdp(
-            tab,
-            Some(document.interaction),
-            vec![command("Page.getLayoutMetrics", json!({}))],
-        )
-        .await?;
-    let viewport = &metrics.results[0]["cssVisualViewport"];
-    let transform = viewport_transform(viewport)?;
-    let max_bytes = args["max_bytes"].as_u64().unwrap_or(262144) as usize;
-    let mut image = String::new();
-    let mut captured_scale = 1.0;
-    for scale in crate::browser::navigation::SCREENSHOT_SCALE_STEPS {
-        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
-        if scale < 1.0 {
-            params["clip"] = json!({
-                "x":viewport["pageX"].as_f64().ok_or_else(|| protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageX"))?,
-                "y":viewport["pageY"].as_f64().ok_or_else(|| protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageY"))?,
-                "width":transform.width_input_css,"height":transform.height_input_css,"scale":scale
-            });
-        }
-        let capture = context
-            .cdp(
-                tab,
-                Some(document.interaction),
-                vec![
-                    command("Page.getLayoutMetrics", json!({})),
-                    command("Page.captureScreenshot", params),
-                    command("Page.getLayoutMetrics", json!({})),
-                ],
-            )
-            .await?;
-        if viewport != &capture.results[0]["cssVisualViewport"]
-            || viewport != &capture.results[2]["cssVisualViewport"]
-        {
-            return Err(refusal("viewport_changed"));
-        }
-        image = capture.results[1]["data"]
-            .as_str()
-            .ok_or_else(|| protocol_field_error("Page.captureScreenshot", "data"))?
-            .into();
-        captured_scale = scale;
-        if image.len() <= max_bytes {
-            break;
-        }
-    }
-    if image.len() > max_bytes {
-        let mut reply = refusal("image_too_large");
-        reply["remedy"] = json!("The screenshot still exceeds max_bytes at the smallest scale (1/16 of the initial linear size); increase max_bytes or request a text snapshot.");
-        return Err(reply);
-    }
-    let decoded = crate::coordinate::validate_png_base64_dimensions(&image)
-        .map_err(|_| refusal("screenshot_not_ready"))?;
-    let width = u64::from(decoded.width_px());
-    let height = u64::from(decoded.height_px());
-    confirm(context, tab, document).await?;
-    let id = opaque("ui");
-    let mut snapshot = baseline(context, tab, document);
-    snapshot.image = Some(Image {
-        width,
-        height,
-        viewport: viewport.clone(),
-    });
-    context.target().retain(id.clone(), snapshot);
-    let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"image":{"mime":"image/png","data_b64":image,"width_px":width,"height_px":height},"image_width_px":width,"image_height_px":height,"input_dispatched":false});
-    if captured_scale < 1.0 {
-        reply["remedy"] = json!(format!("Image scaled to {:.2}% of the initial linear size ({width}×{height} pixels) to fit max_bytes.", captured_scale * 100.0));
     }
     Ok(reply)
 }
@@ -4001,9 +4043,7 @@ async fn scroll(
             .target()
             .latest_read(context.route, tab, context.connection)?,
     };
-    if !current.observer_available || snapshot.observer_continuity != current.observer_continuity {
-        return Err(observer_unavailable());
-    }
+    current.check_observer(Some(snapshot.observer_continuity))?;
     bind_observer_continuity(snapshot.observer_continuity);
     if snapshot.document != current.committed {
         return Err(document_moved(
@@ -4154,10 +4194,9 @@ async fn input_document(
         .document(tab)
         .await
         .map_err(|reply| prior_input(reply, dispatched))?;
-    if !observed.observer_available || observed.observer_continuity != snapshot.observer_continuity
-    {
-        return Err(prior_input(observer_unavailable(), dispatched));
-    }
+    observed
+        .check_observer(Some(snapshot.observer_continuity))
+        .map_err(|reply| prior_input(reply, dispatched))?;
     if observed.interaction != snapshot.interaction {
         return Err(epoch_moved(
             dispatched,
@@ -4393,6 +4432,9 @@ mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
 mod input;
+mod observer;
+mod screenshot;
+mod settle;
 mod typing;
 
 #[cfg(test)]
@@ -4418,29 +4460,70 @@ fn viewport_transform(viewport: &Value) -> Result<crate::coordinate::TransformIn
     Ok(transform)
 }
 
+fn check_screenshot_viewport(expected: &Value, live: &Value) -> Result<(), Value> {
+    viewport_transform(live)?;
+    let changes = [
+        ("offsetX", "horizontal visual offset"),
+        ("offsetY", "vertical visual offset"),
+        ("pageX", "horizontal page offset"),
+        ("pageY", "vertical page offset"),
+        ("clientWidth", "width"),
+        ("clientHeight", "height"),
+        ("scale", "visual scale"),
+        ("zoom", "page zoom"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let before = expected[key].as_f64();
+        let after = live[key].as_f64();
+        (before != after).then(|| {
+            let value = |n: Option<f64>| n.map_or_else(|| "unavailable".into(), |n| n.to_string());
+            format!("{label}: {} → {}", value(before), value(after))
+        })
+    })
+    .collect::<Vec<_>>();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut reply = refusal("viewport_changed");
+    reply["remedy"] = json!(format!(
+        "The screenshot's top-level viewport changed ({}). Take a fresh screenshot.",
+        changes.join("; ")
+    ));
+    Err(reply)
+}
+
+const CLICK_HIT_CLASSIFICATION_STEP: &str = "verify_click_position.classify_flattened_document";
+
 async fn verify_click_position(
     context: &Context<'_>,
     tab: &str,
     snapshot: &Snapshot,
     frame: &FrameDocument,
+    requested: &BackendNodeIdentity,
     expected: &NonTypeClassificationRecord,
     position: (f64, f64),
-    dispatched: bool,
 ) -> Result<(), Value> {
     let (x, y) = position;
     // User-agent shadow roots are excluded for the reason given at the own
     // browser's `document_hit_params`: an input button's centre would resolve
     // to its internal shadow root, which the flattened document never lists.
-    let result = context.cdp_frame(tab, Some(snapshot.interaction), frame, vec![command("Page.getLayoutMetrics", json!({})), command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await.map_err(|mut reply| { if dispatched { reply["input_dispatched"] = json!(true); } reply })?;
+    let result = context.cdp_frame(tab, Some(snapshot.interaction), frame, vec![command("Page.getLayoutMetrics", json!({})), command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
     let viewport = &result.results[0]["cssVisualViewport"];
-    if snapshot
-        .image
-        .as_ref()
-        .is_some_and(|image| &image.viewport != viewport)
-    {
-        let mut reply = refusal("viewport_changed");
-        reply["input_dispatched"] = json!(dispatched);
-        return Err(reply);
+    if let Some(image) = &snapshot.image {
+        // The image covers the top-level viewport; a child has its own bounds.
+        if frame.parent_id.is_some() {
+            let top = context
+                .cdp(
+                    tab,
+                    Some(snapshot.interaction),
+                    vec![command("Page.getLayoutMetrics", json!({}))],
+                )
+                .await?;
+            check_screenshot_viewport(&image.viewport, &top.results[0]["cssVisualViewport"])?;
+        } else {
+            check_screenshot_viewport(&image.viewport, viewport)?;
+        }
     }
     let transform = viewport_transform(viewport)?;
     let rect = transform.input_rect();
@@ -4453,7 +4536,9 @@ async fn verify_click_position(
     }
     let hit = &result.results[1];
     if hit["frameId"] != frame.frame_id {
-        return Err(refusal("element_intercepted"));
+        let mut reply = refusal("element_intercepted");
+        reply["remedy"] = json!("A different frame is at the click position. Take a frame-aware snapshot before choosing a ref.");
+        return Err(reply);
     }
     let backend = hit["backendNodeId"]
         .as_u64()
@@ -4463,16 +4548,29 @@ async fn verify_click_position(
     let dom = context
         .cdp_frame(tab, Some(snapshot.interaction), frame, flattened_document())
         .await?;
-    let (_, record) = classify_frame_capture(
+    let (capture, record) = classify_frame_capture(
         dom.results.last(),
         &identity,
         frame,
         snapshot.interaction,
-        "verify_click_position.classify_flattened_document",
+        CLICK_HIT_CLASSIFICATION_STEP,
     )?;
-    if record.activation_target_identity != expected.activation_target_identity {
+    if record.activation_target_identity == expected.activation_target_identity {
+        return Ok(());
+    }
+    let hit = crate::browser::navigation::ClickHit::from_capture(
+        capture,
+        backend,
+        requested.backend_node_id,
+    );
+    if !hit
+        .as_ref()
+        .is_some_and(|hit| hit.reaches(expected, &record))
+    {
         let mut reply = refusal("element_intercepted");
-        reply["input_dispatched"] = json!(dispatched);
+        if let Some(hit) = hit {
+            reply["remedy"] = json!(format!("{} is at the click position. Take a fresh snapshot and choose a ref with a clear click position.", hit.description));
+        }
         return Err(reply);
     }
     Ok(())
@@ -4490,7 +4588,13 @@ fn dispatched_outcome(mut reply: Value) -> Value {
         // A refusal promises that nothing ran. Once input was sent, failed
         // observation cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
-        reply["remedy"] = json!("Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.");
+        let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
+        let remedy = if reply["reason"] == "observer_unavailable" {
+            format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())
+        } else {
+            warning.into()
+        };
+        reply["remedy"] = json!(remedy);
     }
     reply
 }

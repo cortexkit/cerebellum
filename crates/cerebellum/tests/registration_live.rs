@@ -31,7 +31,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use subc_control::{ClientControlRequest, ClientControlResponse, ConsumerIdentity};
+use subc_control::{
+    CatalogState, ClientControlRequest, ClientControlResponse, ConsumerIdentity,
+    RegistrationMethod, SupervisorModuleProvenance, SupervisorModuleProvenanceExt,
+};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeSelector};
 use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -378,13 +381,18 @@ impl Fixture {
         // The nonce launch runs it under a launcher that withholds the channel,
         // as a daemon that offers none would, so it dials the daemon and
         // presents its launch nonce.
+        let program = if registration_channel {
+            module_binary()
+        } else {
+            support::nonce_launcher()
+        };
         let cerebellum = if registration_channel {
-            json!({"program":module_binary(), "env":module_env, "reserved":true,
+            json!({"program":program, "env":module_env, "reserved":true,
                 "registration_channel":true})
         } else {
             let mut launcher_env = module_env.clone();
             launcher_env.insert("NONCE_LAUNCH_PROGRAM".into(), module_binary());
-            json!({"program":support::nonce_launcher(), "env":launcher_env, "reserved":true})
+            json!({"program":program, "env":launcher_env, "reserved":true})
         };
         modules.insert("cerebellum".into(), cerebellum);
         // Head routes carry the agent's project as admission facts, which the
@@ -489,12 +497,14 @@ impl Fixture {
             display,
             ckbus,
         };
-        fixture.await_registration(registration_channel).await;
+        fixture
+            .await_registration(registration_channel, &program)
+            .await;
         fixture
     }
 
-    /// Wait until the daemon lists cerebellum, then check which path it used.
-    async fn await_registration(&self, registration_channel: bool) {
+    /// Wait for the live registration, then check the daemon's launch and registration records.
+    async fn await_registration(&self, registration_channel: bool, program: &Path) {
         timeout(HANG_GUARD, async {
             loop {
                 let mut probe = connect(&self.connection).await;
@@ -506,8 +516,15 @@ impl Fixture {
                     },
                 )
                 .await;
-                if String::from_utf8_lossy(&catalog.body).contains("\"cerebellum\"") {
-                    break;
+                if let ClientControlResponse::CatalogList { modules, .. } =
+                    serde_json::from_slice(&catalog.body).unwrap()
+                {
+                    if modules.iter().any(|entry| {
+                        entry.module_id == "cerebellum"
+                            && entry.state == Some(CatalogState::Running)
+                    }) {
+                        break;
+                    }
                 }
                 sleep(Duration::from_millis(20)).await;
             }
@@ -533,13 +550,26 @@ impl Fixture {
             })
             .unwrap_or_else(|| panic!("provenance lists cerebellum: {body}"));
         let expected = if registration_channel {
-            "channel"
+            RegistrationMethod::Channel
         } else {
-            "nonce"
+            RegistrationMethod::Nonce
         };
         assert_eq!(
-            entry["registration"], expected,
+            SupervisorModuleProvenanceExt::read_from(entry)
+                .unwrap()
+                .registration,
+            Some(expected),
             "the daemon registered cerebellum on the path this test configured: {entry}"
+        );
+        let observed: SupervisorModuleProvenance = serde_json::from_value(entry.clone()).unwrap();
+        let spawned_from = observed
+            .daemon_observed
+            .spawned_from
+            .expect("the daemon reports the executable it spawned");
+        assert_eq!(
+            fs::canonicalize(spawned_from).unwrap(),
+            fs::canonicalize(program).unwrap(),
+            "the daemon spawned the configured executable: {entry}"
         );
     }
 

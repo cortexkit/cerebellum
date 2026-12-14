@@ -96,10 +96,12 @@ export class BrowserEvents {
         return;
       }
       if (info.frameId === 0 && info.url && info.url !== "about:blank") this.agent.blankNavigations.delete(info.tabId);
+      if (this.agent.noteClickNavigation(info)) return;
       this.epochs.bump(info.tabId, info.frameId);
     });
     this.chrome.webNavigation.onCommitted.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
+      this.agent.noteClickCommit(info);
       const navigation = this.agent.navigation.get(info.tabId);
       if (navigation?.started && navigation.state.epoch === this.agent.connectionEpoch && navigation.deadline >= Date.now() && navigation.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
       // A commit invalidates document continuity, not proof of a person's input.
@@ -111,6 +113,9 @@ export class BrowserEvents {
     });
     this.chrome.runtime.onMessage.addListener((message, sender) => {
       if (message?.kind === "agent-interaction") void this.epochs.observe(message, sender).catch(() => {});
+    });
+    this.chrome.debugger.onEvent.addListener((source, method, params) => {
+      if (method === "Page.downloadWillBegin") this.agent.noteClickDownload(source, params);
     });
     this.chrome.debugger.onDetach.addListener(source => {
       for (const state of this.agent.active) {

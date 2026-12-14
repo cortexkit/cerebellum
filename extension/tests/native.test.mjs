@@ -134,6 +134,7 @@ test("native reconnect is a new epoch and never replays an old dispatch", async 
   let dispatches = 0;
   const cleanup = [];
   f.chrome.debugger.sendCommand = async (...args) => {
+    if (args[1] !== "Input.dispatchMouseEvent") return sendCommand(...args);
     if (args[2].type === "mouseReleased") {
       cleanup.push(args[2]);
       return sendCommand(...args);
@@ -254,6 +255,7 @@ test("native reply deadline cancels a stalled press and sends only its cleanup r
   const cleanup = [];
   const sendCommand = f.chrome.debugger.sendCommand;
   f.chrome.debugger.sendCommand = async (...args) => {
+    if (args[1] !== "Input.dispatchMouseEvent") return sendCommand(...args);
     if (args[2].type === "mouseReleased") {
       cleanup.push(args[2]);
       return sendCommand(...args);

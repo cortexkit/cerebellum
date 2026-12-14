@@ -131,6 +131,8 @@ run_mac_remote_part() {
 # - touched --lib tests: run in VM. The launch_recovery_clear subtests read the
 #   process table; where that table is unreadable the gate already skips them
 #   with a NOT VERIFIED line (see configure_lib_tests).
+# - cerebellum test-support Clippy and --lib tests: run in VM, with the same
+#   process-table exception as the touched --lib tests.
 # - touched integration suites: run in VM, EXCEPT the window-server desk tests
 #   below, which are LOCAL ONLY: without a window-server session they cannot
 #   check what they promise (the preview and cursor hide, cursor motion

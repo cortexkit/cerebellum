@@ -63,6 +63,42 @@ pub(super) struct DomClassificationBatch {
     work: Work,
 }
 impl DomClassificationBatch {
+    pub(super) fn checkable_label(&self, backend: u64) -> Option<u64> {
+        let document = self
+            .documents
+            .get(self.roots_by_backend.get(&backend)?)?
+            .as_ref()
+            .ok()?;
+        let control = *document.by_backend.get(&backend)?;
+        let node = &document.nodes[control];
+        if node.local_name != "input"
+            || node.attributes.contains_key("disabled")
+            || !node.attributes.get("type").is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+            })
+        {
+            return None;
+        }
+        let association =
+            |index: usize| document.indexes.label_controls.get(&index) == Some(&control);
+        let mut ancestor = node.parent_id;
+        for _ in 0..document.nodes.len() {
+            let Some(index) = ancestor.and_then(|id| document.by_node.get(&id).copied()) else {
+                break;
+            };
+            if association(index) {
+                return Some(document.nodes[index].backend_node_id);
+            }
+            ancestor = document.nodes[index].parent_id;
+        }
+        document
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(index, _)| association(*index))
+            .map(|(_, label)| label.backend_node_id)
+    }
+
     pub(super) fn new(nodes: &[RawDomNode]) -> Self {
         let work = Work;
         let counted = CountedNodes::new(nodes, &work);

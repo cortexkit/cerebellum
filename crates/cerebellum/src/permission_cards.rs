@@ -77,21 +77,23 @@ pub(crate) fn browser_choices(
     choices
 }
 
-/// The person's Chrome contains real logins; it is never offered an all-sites grant.
+pub(crate) fn prioritize_all_sites(choices: &mut [BrowserGrantChoice]) {
+    choices.sort_by_key(|choice| !choice.all_sites());
+}
+
 pub(crate) fn user_browser_choices(
     origins: &[String],
     hazards: &BTreeSet<HazardClass>,
     severity: Severity,
     holder: Option<&GrantHolder>,
     can_record: bool,
+    all_sites: bool,
 ) -> Vec<BrowserGrantChoice> {
-    browser_choices(origins, hazards, severity, holder, can_record)
-        .into_iter()
-        .filter(|choice| {
-            matches!(
-                choice,
-                BrowserGrantChoice::SiteThirtyMinutes | BrowserGrantChoice::OriginAlways
-            )
-        })
-        .collect()
+    let mut choices = browser_choices(origins, hazards, severity, holder, can_record);
+    if all_sites {
+        prioritize_all_sites(&mut choices);
+    } else {
+        choices.retain(|choice| !choice.all_sites());
+    }
+    choices
 }

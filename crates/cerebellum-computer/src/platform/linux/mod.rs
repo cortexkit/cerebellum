@@ -1,4 +1,9 @@
 //! Epoch-bound AT-SPI application and element identities.
+//!
+//! Registry peers on the selected bus that prove the same PID and process generation form one app's window set.
+//! Every connection in a same-process union belongs to one proven process; a connection can still mis-describe its own windows, as a single connection can.
+//! A peer on a different accessibility bus is not present in the selected bus's registry and cannot join the union.
+//! A registry entry whose connection credentials and daemon PID lookup both fail is not attributed to any app; it cannot be read or targeted, and it does not block other apps.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -14,8 +19,18 @@ use serde::{Deserialize, Serialize};
 use super::{DriverError, ProcessGrant};
 use crate::app_state::source::{ElementHandle, ElementToken, RawAppState, RawElement, ReadBounds};
 
+macro_rules! desk_step {
+    ($function:expr, $request:expr, $result:expr) => {{
+        #[cfg(feature = "desk-probe")]
+        let result = cerebellum_linux::desk_step!($function, $request, $result);
+        #[cfg(not(feature = "desk-probe"))]
+        let result = $result;
+        result
+    }};
+}
+
 mod actions;
-pub use actions::KeyboardFocus;
+pub use actions::{ClassifiedFocus, KeyboardFocus};
 pub mod input;
 pub mod launch;
 pub mod picture;
@@ -50,6 +65,9 @@ pub trait Session: Send + Sync {
         generation: &str,
         subject: &str,
     ) -> Result<VerifiedApp, identity::Refusal>;
+
+    #[cfg(feature = "test-support")]
+    fn record_write_setter_ack_for_test(&self, _elapsed: Duration) {}
 }
 
 #[derive(Clone)]
@@ -134,7 +152,88 @@ pub struct Application {
 struct Open {
     live: Live,
     root: Object,
+    roots: Vec<Object>,
     app: VerifiedApp,
+}
+
+impl Open {
+    fn select_peer(&mut self, peer: &str) -> Result<(), &'static str> {
+        self.root = self
+            .roots
+            .iter()
+            .find(|root| root.peer == peer)
+            .ok_or(STALE)?
+            .clone();
+        Ok(())
+    }
+
+    async fn match_process_peers(&self, pid: u32) -> Result<(), Error> {
+        let current = process_peers(&self.live.bus, &self.root, pid).await?;
+        if current.len() != self.roots.len()
+            || current.iter().any(|root| !self.roots.contains(root))
+        {
+            return desk_step!(
+                "AT-SPI app peers",
+                "require unchanged same-process peer set",
+                Err(Error::Stale)
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn process_peers(bus: &Bus, anchor: &Object, pid: u32) -> Result<Vec<Object>, Error> {
+    let registry = desk_step!(
+        "AT-SPI app peers",
+        "read registry",
+        bus.applications().await
+    )?;
+    if !registry.contains(anchor) {
+        return desk_step!(
+            "AT-SPI app peers",
+            "require bound peer in registry",
+            Err(Error::Stale)
+        );
+    }
+    let mut seen = HashSet::from([anchor.clone()]);
+    let mut peers = vec![anchor.clone()];
+    for root in registry {
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        match bus.pid(&root).await {
+            Ok(actual) if actual == pid => {
+                #[cfg(feature = "desk-probe")]
+                atspi_peer_note("admit peer with matching daemon credentials", &root);
+                peers.push(root);
+            }
+            Err(Error::Timeout) => return Err(Error::Timeout),
+            Err(_) => {
+                // A Unix PID alone can rule out a peer, but cannot admit it.
+                // Without either reading there is no proof it is unrelated.
+                let unix_pid = bus.unix_pid(&root).await;
+                if unix_pid == Err(Error::Timeout) {
+                    return Err(Error::Timeout);
+                }
+                if !matches!(unix_pid, Ok(other) if other != 0 && other != pid) {
+                    #[cfg(feature = "desk-probe")]
+                    atspi_peer_note("refuse peer without proof it is unrelated", &root);
+                    return Err(Error::Unreadable);
+                }
+            }
+            Ok(_) => (),
+        }
+    }
+    Ok(peers)
+}
+
+#[cfg(feature = "desk-probe")]
+fn atspi_peer_note(decision: &'static str, root: &Object) {
+    cerebellum_linux::desk_trace::note(
+        "AT-SPI app peers",
+        decision,
+        format_args!("peer={}", root.peer),
+    );
 }
 
 impl Source {
@@ -213,7 +312,12 @@ impl Source {
             return Err(STALE);
         }
         let root = binding.root();
-        let actual_pid = atspi::bounded(deadline, live.bus.pid(&root)).map_err(reason)?;
+        let actual_pid = desk_step!(
+            "AT-SPI app peers",
+            "prove bound peer's daemon credentials",
+            atspi::bounded(deadline, live.bus.pid(&root))
+        )
+        .map_err(reason)?;
         if actual_pid != grant.pid {
             return Err(STALE);
         }
@@ -226,7 +330,33 @@ impl Source {
                 &grant.bundle_identity,
             )
             .map_err(|e| e.reason())?;
-        Ok(Open { live, root, app })
+        let roots = desk_step!(
+            "AT-SPI app peers",
+            "resolve same-process peer set",
+            atspi::bounded(deadline, process_peers(&live.bus, &root, grant.pid))
+        )
+        .map_err(reason)?;
+        for _peer in roots.iter().skip(1) {
+            #[cfg(feature = "desk-probe")]
+            atspi_peer_note("verify executable for additional peer", _peer);
+            desk_step!(
+                "AT-SPI app peers",
+                "reprove same-process peer executable",
+                self.0.reprove(
+                    &live.bus,
+                    grant.pid,
+                    &binding.generation,
+                    &grant.bundle_identity,
+                )
+            )
+            .map_err(|error| error.reason())?;
+        }
+        Ok(Open {
+            live,
+            root,
+            roots,
+            app,
+        })
     }
 
     pub fn verify(&self, grant: &ProcessGrant) -> Result<(), &'static str> {
@@ -257,10 +387,8 @@ impl Source {
         deadline: Instant,
     ) -> Result<(&'a Token, Open), &'static str> {
         let token = element.as_any().downcast_ref::<Token>().ok_or(STALE)?;
-        let open = self.open(&token.grant, deadline)?;
-        if token.object.peer != open.root.peer {
-            return Err(STALE);
-        }
+        let mut open = self.open(&token.grant, deadline)?;
+        open.select_peer(&token.object.peer)?;
         Ok((token, open))
     }
 
@@ -271,12 +399,13 @@ impl Source {
         bounds: ReadBounds,
     ) -> Result<RawAppState, &'static str> {
         let deadline = Instant::now() + bounds.timeout;
-        let open = self.open(target, deadline)?;
+        let mut open = self.open(target, deadline)?;
         let object = if let Some(handle) = element {
             let token = handle.as_any().downcast_ref::<Token>().ok_or(STALE)?;
-            if &token.grant != target || token.object.peer != open.root.peer {
+            if &token.grant != target {
                 return Err(STALE);
             }
+            open.select_peer(&token.object.peer)?;
             &token.object
         } else {
             &open.root

@@ -4,17 +4,20 @@
 use crate::*;
 use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::catalog::{
-    composition_digest, schema_digest, session_capabilities, CatalogAnswer, CatalogRequest,
-    CatalogTool, Reply,
+    check_capability_guides, composition_digest, schema_digest, select_direct, select_tools,
+    session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
 use cortexkit_role_tool_provider::ops;
 use cortexkit_role_tool_provider::result::ResultFormat;
-use cortexkit_role_tool_provider::{check_capability_tag, errors, PROVIDES};
+use cortexkit_role_tool_provider::{
+    check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES,
+};
 use serde_json::Map;
 use subc_protocol::call_mode::CallMode;
 
+mod capability_guides;
 mod views;
 
 pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
@@ -65,19 +68,28 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
     [
         (
             flat_tools::computer_tool(computer_names),
-            "computer.use/v1",
+            capability_guides::COMPUTER_TAG,
             budgets::COMPUTER_REPLY_MAX_MS,
         ),
         (
             flat_tools::browser_tool(browser_names),
-            "browser.use/v1",
+            capability_guides::BROWSER_TAG,
+            budgets::BROWSER_REPLY_MAX_MS,
+        ),
+        (
+            Some(flat_tools::ability_tool()),
+            flat_tools::ABILITY_USE_CAPABILITY,
             budgets::BROWSER_REPLY_MAX_MS,
         ),
     ]
     .into_iter()
     .filter_map(|(tool, tag, max_ms)| {
         let tool = tool?;
-        let tags = vec![tag.to_string(), format!("cerebellum:{tag}")];
+        let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
+            vec![tag.to_string()]
+        } else {
+            vec![tag.to_string(), format!("cerebellum:{tag}")]
+        };
         for tag in &tags {
             check_capability_tag(tag).expect("provider capability tag is valid");
         }
@@ -91,6 +103,9 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
         )
         .with_capabilities(tags)
         .with_reply(Reply::new(max_ms));
+        if tag == flat_tools::ABILITY_USE_CAPABILITY {
+            definition = definition.with_emits_events(false);
+        }
         definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
         definition.result_format = Some(ResultFormat::ToolResultV1);
         cortexkit_role_tool_provider::catalog::check_modes(&definition)
@@ -129,7 +144,10 @@ pub(crate) fn check_call_mode(
     Ok(())
 }
 
-fn catalog(arguments: &Map<String, Value>, planes: &Planes) -> Result<Value, ErrorBody> {
+fn catalog(
+    arguments: &Map<String, Value>,
+    admitted_tools: impl FnOnce() -> Vec<CatalogTool>,
+) -> Result<Value, ErrorBody> {
     for field in arguments.keys() {
         if !matches!(
             field.as_str(),
@@ -160,18 +178,42 @@ fn catalog(arguments: &Map<String, Value>, planes: &Planes) -> Result<Value, Err
     }
     let request: CatalogRequest = serde_json::from_value(Value::Object(arguments.clone()))
         .map_err(|error| errors::invalid_request("arguments", error.to_string()))?;
-    if !request.params.is_empty() {
+    if request
+        .params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "tools" | "direct"))
+    {
         return Err(errors::invalid_request(
             "params",
-            "no catalog params are defined",
+            "only tools and direct are supported catalog params",
         ));
     }
+    let tools = admitted_tools();
+    let tools = if request.params.is_empty() {
+        tools
+    } else {
+        // Check shape and admission together so the first unserved name is
+        // refused even if a later entry is malformed.
+        let selected = select_tools(&request.params, &tools)?;
+        select_direct(&request.params, &selected)?
+            .into_iter()
+            .cloned()
+            .collect()
+    };
     let mut answer = CatalogAnswer::new("", "")
-        .with_tools(catalog_tools(planes))
+        .with_tools(tools)
         .with_capabilities(Map::from_iter([(
             session_capabilities::LATE_RESULTS.into(),
             json!(true),
         )]));
+    // Guides go only to callers that send params.tools. A request without it gets
+    // exactly the catalog bytes and digest it got before guides existed, so heads
+    // already pinned to that digest keep their plan.
+    if request.params.contains_key("tools") {
+        let guides = capability_guides::for_tools(&answer.tools);
+        answer = answer.with_capability_guides(guides);
+        check_capability_guides(&answer).expect("shipped capability guides match the catalog");
+    }
     if let Some(composition) = request.composition {
         answer.composition_digest = Some(
             composition_digest(&Value::Object(composition))
@@ -220,12 +262,11 @@ fn windows_browser_unbound_catalog_pin() {
     );
     assert!(planes.runtime_browser.is_none());
     assert!(planes.launch_service.is_none());
-    let actual = catalog(&Map::new(), &planes).unwrap();
+    let actual = catalog(&Map::new(), || catalog_tools(&planes)).unwrap();
     assert_eq!(
-        catalog(
-            &Map::new(),
+        catalog(&Map::new(), || catalog_tools(
             &planes.clone().with_synthetic_browser_dispatch()
-        )
+        ))
         .unwrap(),
         actual
     );
@@ -236,13 +277,16 @@ fn windows_browser_unbound_catalog_pin() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert!(
-        tool_names.is_empty(),
-        "unbound Windows catalog included {tool_names:?} (catalog digest {})",
-        actual["catalog_digest"]
-    );
+    assert_eq!(tool_names, [flat_tools::ABILITY_USE]);
+    let legacy = catalog(&Map::new(), || {
+        catalog_tools(&planes)
+            .into_iter()
+            .filter(|tool| tool.name != flat_tools::ABILITY_USE)
+            .collect()
+    })
+    .unwrap();
     assert_eq!(
-        format!("{}\n", serde_json::to_string_pretty(&actual).unwrap()),
+        format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap()),
         expected
     );
     let configured = serialize_manifest_with_browser_configuration(
@@ -450,12 +494,14 @@ pub(crate) async fn serve(
                     )
                     .with_capabilities(vec![
                         cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.into(),
+                        CATALOG_TOOLS.into(),
+                        CATALOG_DIRECT.into(),
                     ]),
                 )
                 .expect("role description serializes"))
             }
         }
-        ops::TOOL_CATALOG => catalog(arguments, planes),
+        ops::TOOL_CATALOG => catalog(arguments, || catalog_tools(planes)),
         ops::TOOL_VIEWS => views::answer(arguments),
         ops::LATE_RESULTS | ops::LATE_RESULTS_ACK => {
             let allowed = if name == ops::LATE_RESULTS {
@@ -565,18 +611,127 @@ pub(crate) async fn serve(
 mod tests {
     use super::*;
 
+    // SHA-256 of each approved Markdown part: main, codemode, then classify.
+    const APPROVED_GUIDE_HASHES: [(&str, [&str; 3]); 2] = [
+        (
+            "browser.use/v1",
+            [
+                "b0489f4f95061fa095d9d069527fea4c2b191c2e752b12c0d4553ed71b8580d3",
+                "9103703319a0a57f36629f31a939b62b695eb3663676e4e93aaf0a25fff2ddc2",
+                "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
+            ],
+        ),
+        (
+            "computer.use/v1",
+            [
+                "9b27e8d0885d0ffe4b5af781fcabd0935cdf5a21bc75f6d78c979613a4574c6f",
+                "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
+                "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
+            ],
+        ),
+    ];
+
+    #[test]
+    fn catalog_ships_approved_capability_guide_parts() {
+        let arguments = json!({"params":{"tools":["browser_use","computer_use"]}});
+        let answer = catalog(arguments.as_object().unwrap(), || {
+            definitions(
+                &[crate::browser::NAVIGATE.to_owned()],
+                &["computer.wait".to_owned()],
+            )
+        })
+        .unwrap();
+        let answer: CatalogAnswer = serde_json::from_value(answer).unwrap();
+        check_capability_guides(&answer).unwrap();
+        assert_eq!(answer.capability_guides.len(), APPROVED_GUIDE_HASHES.len());
+        for (tag, hashes) in APPROVED_GUIDE_HASHES {
+            let entry = &answer.capability_guides[tag];
+            let [codemode, classify] = entry.sections.as_slice() else {
+                panic!("{tag}: expected exactly two sections");
+            };
+            assert_eq!(codemode.requires, ["basal:codemode/v1"]);
+            assert_eq!(classify.requires, ["basal:codemode/v1", "llm.classify/v1"]);
+            let parts = [&entry.guide, &codemode.text, &classify.text];
+            let bytes: usize = parts.iter().map(|part| part.len()).sum();
+            assert!(bytes <= 16_384, "{tag}: {bytes} bytes exceeds 16 KiB");
+            for ((part, hash), name) in parts
+                .into_iter()
+                .zip(hashes)
+                .zip(["main", "codemode", "classify"])
+            {
+                assert_eq!(manifest::sha256_hex(part.as_bytes()), hash, "{tag}/{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_tools_and_direct_match_shared_vectors() {
+        use cortexkit_role_tool_provider::vectors::{CATALOG_DIRECT_JSON, CATALOG_TOOLS_JSON};
+
+        for vectors in [CATALOG_TOOLS_JSON, CATALOG_DIRECT_JSON] {
+            let vectors: Value = serde_json::from_str(vectors).unwrap();
+            let schema = json!({"type":"object"});
+            let tools: Vec<_> = vectors["served"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| {
+                    let name = name.as_str().unwrap();
+                    let mut tool =
+                        CatalogTool::new(name, schema_digest(&schema).unwrap(), 1, schema.clone());
+                    tool.description = Some(format!("Description for {name}"));
+                    tool
+                })
+                .collect();
+
+            for case in vectors["accept"].as_array().unwrap() {
+                let arguments = json!({"params":case["params"]});
+                let answer = catalog(arguments.as_object().unwrap(), || tools.clone())
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+                let expected: Vec<_> = case["selected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| {
+                        tools
+                            .iter()
+                            .find(|tool| name.as_str() == Some(tool.name.as_str()))
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(answer["tools"], json!(expected), "{}", case["name"]);
+            }
+            for case in vectors["refuse"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(vectors.get("unserved"))
+            {
+                let arguments = json!({"params":case["params"]});
+                let error = catalog(arguments.as_object().unwrap(), || tools.clone()).unwrap_err();
+                assert_eq!(json!(error.code), case["error"]["code"], "{}", case["name"]);
+                assert_eq!(
+                    json!(error.detail),
+                    case["error"]["detail"],
+                    "{}",
+                    case["name"]
+                );
+            }
+        }
+    }
+
     #[test]
     fn catalog_declares_each_tools_formula_derived_reply_bound() {
         let definitions = definitions(
             &[crate::browser::NAVIGATE.to_owned()],
             &["computer.wait".to_owned()],
         );
-        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions.len(), 3);
         for tool in definitions {
             cortexkit_role_tool_provider::catalog::check_reply(&tool).unwrap();
             let max_ms = match tool.name.as_str() {
                 "computer_use" => budgets::COMPUTER_REPLY_MAX_MS,
-                "browser_use" => budgets::BROWSER_REPLY_MAX_MS,
+                "browser_use" | "ability_use" => budgets::BROWSER_REPLY_MAX_MS,
                 _ => panic!("unexpected tool: {}", tool.name),
             };
             let mut serialized = serde_json::to_value(&tool).unwrap();
@@ -630,7 +785,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "1f33b4c3d9a05107374be1cadc3454099d72b9140d5de831cd77eb66759dce01"
+                        "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
@@ -668,10 +823,29 @@ mod tests {
     fn computer_catalog_carries_exact_capability_tags() {
         let names = vec!["computer.wait".to_string()];
         let tools = definitions(&[], &names);
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(
             tools[0].capabilities,
             ["computer.use/v1", "cerebellum:computer.use/v1"]
+        );
+    }
+
+    #[test]
+    fn ability_catalog_is_fixed_without_browser_or_computer_tools() {
+        let reply = catalog(&Map::new(), || definitions(&[], &[])).unwrap();
+        let tools = reply["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool["name"], "ability_use");
+        assert_eq!(tool["capabilities"], json!(["ability.use/v1"]));
+        assert_eq!(tool["emits_events"], false);
+        assert_eq!(tool["modes"], json!(["classic", "codemode", "flow"]));
+        assert_eq!(tool["description"], "Run an operation of an ability the person turned on for you. Each ability does a multi-step job in one call. Name the ability, the action and its input.");
+        assert_eq!(
+            tool["input_schema"],
+            json!({"type":"object", "properties":{
+            "ability":{"type":"string"}, "action":{"type":"string"}, "input":{"type":"object"}},
+            "required":["ability", "action", "input"], "additionalProperties":false})
         );
     }
 }

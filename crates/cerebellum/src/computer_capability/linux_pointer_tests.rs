@@ -11,7 +11,9 @@ fn private_display() -> (String, String) {
 }
 
 fn measurement_seat(display: &str, authority: &str) -> Arc<Seat> {
-    Arc::new(Seat::open(display, Some(std::path::Path::new(authority))).unwrap())
+    let server =
+        x11::ProvenX11Server::for_fixture(display, Some(std::path::Path::new(authority))).unwrap();
+    Arc::new(Seat::open_proven(&server).unwrap())
 }
 
 fn press_record(seat: &Arc<Seat>, target: u32, leaf: u32) -> PointerPress {
@@ -22,6 +24,13 @@ fn press_record(seat: &Arc<Seat>, target: u32, leaf: u32) -> PointerPress {
         Arc::new(seat.record(leaf).unwrap())
     };
     PointerPress::new(target_window, leaf_window).unwrap()
+}
+
+fn post_down(x: &x11::Connection, button: u8) -> x11::PointerRelease<'_> {
+    let mut debt = None;
+    x.post_pointer_press(x.prepare_pointer_press(button), &mut debt)
+        .unwrap();
+    debt.unwrap()
 }
 
 fn all_up(masters: &[(u16, Vec<u32>)]) -> bool {
@@ -42,26 +51,29 @@ fn window_releases(trace: &[(&'static str, u32, u32)]) -> Vec<(&'static str, u32
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_takeover_wire_matrix() {
-    takeover_wire_matrix(true, None).await;
+    // This matrix checks which window receives the button events. On hosted
+    // runners, AT-SPI checks of the target and sensitive controls can take
+    // more than 300 ms. The cutoff gate has separate tests for late posts.
+    takeover_wire_matrix(true, None, Some(3_000)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(debug_assertions)]
 #[ignore = "requires private Xvfb with XTEST enabled"]
 async fn native_x11_without_record_does_not_complete_a_release() {
-    takeover_wire_matrix(false, None).await;
+    takeover_wire_matrix(false, None, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_foreign_grab_does_not_complete_a_release() {
-    takeover_wire_matrix(true, Some("foreign")).await;
+    takeover_wire_matrix(true, Some("foreign"), None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_catcher_failure_still_releases_button() {
-    takeover_wire_matrix(true, Some("catcher_failure")).await;
+    takeover_wire_matrix(true, Some("catcher_failure"), None).await;
 }
 
 fn assert_pointer_refusal(reply: &Value) {
@@ -98,13 +110,20 @@ async fn current_seat(planes: &crate::Planes) -> Arc<Seat> {
     epoch.x11.as_ref().unwrap().seat.as_ref().unwrap().clone()
 }
 
-async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<&str>) {
+async fn takeover_wire_matrix(
+    record_available: bool,
+    only_release_case: Option<&str>,
+    pointer_fronting_interval_ms: Option<u64>,
+) {
     let (display, authority) = private_display();
     let desk = Arc::new(Desk::open(&display));
     desk.expand_frame();
     desk.place_window(desk.third, 300, 10);
     desk.place_window(desk.previous, 300, 180);
-    let x = x11::Connection::open(&display, Some(std::path::Path::new(&authority))).unwrap();
+    let server =
+        x11::ProvenX11Server::for_fixture(&display, Some(std::path::Path::new(&authority)))
+            .unwrap();
+    let x = x11::Connection::open_proven(&server).unwrap();
     let (left, top) = x.translate(desk.target, x.root()).unwrap();
     let rect = x.facts(desk.target).unwrap().rect;
     let point = |dx: i16, dy: i16| (left as i16 + dx, top as i16 + dy);
@@ -129,6 +148,7 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                 session.capture_reviewed = true;
                 session.fronting_reviewed = front;
                 session.takeover_reviewed = true;
+                session.pointer_fronting_interval_ms_for_test = pointer_fronting_interval_ms;
                 let admitted = Arc::make_mut(&mut session.admitted);
                 admitted.extend(
                     [
@@ -359,6 +379,7 @@ async fn takeover_wire_matrix(record_available: bool, only_release_case: Option<
                     _ => {}
                 }
                 let reply = wire(&planes, "takeover_click", click(40)).await;
+                x.reopen_proven().unwrap().check().unwrap();
                 let trace = button::finish_recording(&seat.connection);
                 let buttons_up = all_up(&x.all_master_pointer_buttons().unwrap());
                 let app = desk.button_events();
@@ -439,12 +460,13 @@ fn native_x11_down_gesture_recovery_measurement() {
     let press = || {
         x.post_pointer_motion((left as i16 + 20, top as i16 + 20))
             .unwrap();
-        x.post_pointer_button(1, true).unwrap();
+        let debt = post_down(x, 1);
         assert_eq!(desk.button_events(), [(desk.target, 1, true)]);
         assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
+        debt
     };
-    let release = |name| {
-        record.release(1).unwrap();
+    let release = |name, mut debt| {
+        record.release(&mut debt).unwrap();
         let buttons = x.all_master_pointer_buttons().unwrap();
         let owner_events = desk.button_events();
         println!("{name}: release post returned; XIQueryPointer buttons={buttons:?}; press-owner events={owner_events:?}");
@@ -452,15 +474,15 @@ fn native_x11_down_gesture_recovery_measurement() {
         owner_events == [(desk.target, 1, false)]
     };
 
-    press();
+    let debt = press();
     desk.place_window(desk.target, 300, 10);
-    assert!(release("moved"));
+    assert!(release("moved", debt));
     desk.place_window(desk.target, 10, 10);
 
-    press();
+    let debt = press();
     desk.focus(Some(desk.previous));
     x.post_pointer_motion((500, 400)).unwrap();
-    assert!(release("focus lost"));
+    assert!(release("focus lost", debt));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -570,7 +592,7 @@ fn measure_closed_window_releases(codes: &[u8]) -> bool {
         let (left, top) = x.translate(target, x.root()).unwrap();
         x.post_pointer_motion((left as i16 + 20, top as i16 + 20))
             .unwrap();
-        x.post_pointer_button(code, true).unwrap();
+        let mut debt = post_down(x, code);
         assert_eq!(owner_events(), [(target, code, true)]);
         assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
         if mid_drag {
@@ -587,7 +609,7 @@ fn measure_closed_window_releases(codes: &[u8]) -> bool {
             frame.unwrap_or(x.root())
         );
         button::start_recording(x);
-        press.release(code).unwrap();
+        press.release(&mut debt).unwrap();
         let buttons = x.all_master_pointer_buttons().unwrap();
         let trace = catcher.trace();
         let releases = window_releases(&trace);
@@ -619,7 +641,7 @@ fn native_x11_destroyed_press_child_release_measurement() {
         let press = press_record(&seat, owner.window, child);
         x.post_pointer_motion((left as i16 + 40, top as i16 + 40))
             .unwrap();
-        x.post_pointer_button(1, true).unwrap();
+        let mut debt = post_down(x, 1);
         assert_eq!(owner.button_events(), [(child, 1, true)]);
         let (end, recipient) = if over_foreign {
             (foreign_point, foreign.window)
@@ -632,7 +654,7 @@ fn native_x11_destroyed_press_child_release_measurement() {
         assert!(x.window_attributes(owner.window).is_ok());
         let _ = catcher.trace();
         button::start_recording(x);
-        press.release(1).unwrap();
+        press.release(&mut debt).unwrap();
         let buttons = x.all_master_pointer_buttons().unwrap();
         let ours = button::finish_recording(x).releases;
         let original = owner.button_events();
@@ -687,7 +709,7 @@ fn native_x11_unmapped_press_release_containment() {
         let (left, top) = x.translate(leaf, x.root()).unwrap();
         x.post_pointer_motion((left as i16 + 10, top as i16 + 10))
             .unwrap();
-        x.post_pointer_button(code, true).unwrap();
+        let mut debt = post_down(x, code);
         let owner_press = owner_events();
         assert_eq!(owner_press, [(leaf, code, true)]);
         assert!(!all_up(&x.all_master_pointer_buttons().unwrap()));
@@ -704,7 +726,7 @@ fn native_x11_unmapped_press_release_containment() {
         assert_eq!(x.window_at(foreign_point).unwrap(), foreign.window);
         let _ = catcher.trace();
         button::start_recording(x);
-        press.release(code).unwrap();
+        press.release(&mut debt).unwrap();
         let trace = button::finish_recording(x);
         let foreign_events = foreign.buttons();
         let owner_release = owner_events();
@@ -742,13 +764,13 @@ fn native_x11_release_tooltip_order() {
     let tooltip = Arc::new(Tooltip::open(&display, point));
     let catcher = ReleaseCatcher::open(&display, None);
     x.post_pointer_motion(point).unwrap();
-    x.post_pointer_button(1, true).unwrap();
+    let mut debt = post_down(x, 1);
     assert_eq!(owner.button_events(), [(owner.window, 1, true)]);
     owner.destroy();
     let racing_client = tooltip.clone();
     button::after_next_server_grab(x, move || racing_client.queue_map());
     button::start_recording(x);
-    press.release(1).unwrap();
+    press.release(&mut debt).unwrap();
     let tooltip_events = tooltip.buttons();
     let trace = catcher.trace();
     let ours = button::finish_recording(x).releases;
@@ -786,12 +808,12 @@ fn native_x11_release_grab_timings() {
             let owner = PeerWindow::open(&display, Some(x.root()));
             let press = press_record(&seat, owner.window, owner.window);
             x.post_pointer_motion((45, 45)).unwrap();
-            x.post_pointer_button(code, true).unwrap();
+            let mut debt = post_down(x, code);
             assert_eq!(owner.button_events(), [(owner.window, code, true)]);
             if orphaned {
                 owner.destroy();
             }
-            press.release(code).unwrap();
+            press.release(&mut debt).unwrap();
             if orphaned {
                 assert!(owner.button_events().is_empty());
             } else {
@@ -828,15 +850,15 @@ fn native_x11_release_contains_pointer_motion_and_unwinds() {
     foreign.queue_map();
     assert!(foreign.buttons().is_empty());
     x.post_pointer_motion((45, 45)).unwrap();
-    x.post_pointer_button(1, true).unwrap();
+    let mut debt = post_down(x, 1);
     assert_eq!(owner.button_events(), [(owner.window, 1, true)]);
     owner.destroy();
 
     let _ = catcher.trace();
     // Move after the catcher was checked but before FakeInput sends the up.
-    button::before_next_button_release(x, move |x| x.post_pointer_motion(end).unwrap());
+    button::move_during_next_release(x, end);
     button::start_recording(x);
-    press.release(1).unwrap();
+    press.release(&mut debt).unwrap();
     let trace = catcher.trace();
     let ours = button::finish_recording(x).releases;
     assert!(matches!(ours.as_slice(), [(_, _, 1)]));
@@ -903,7 +925,8 @@ async fn native_x11_openbox_gtk_takeover() {
     let image = reply["image"]["image_id"]
         .as_str()
         .unwrap_or_else(|| panic!("no GTK client image: {reply}"));
-    let x = x11::Connection::open(&display, None).unwrap();
+    let server = x11::ProvenX11Server::for_fixture(&display, None).unwrap();
+    let x = x11::Connection::open_proven(&server).unwrap();
     let window = x.active_window().unwrap().unwrap();
     assert_eq!(
         x.owner_pid(window).unwrap(),

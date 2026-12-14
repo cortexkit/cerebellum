@@ -187,6 +187,19 @@ pub fn lay_out(markup: &str, landmarks: &[DomLandmark<'_>], max_bytes: usize) ->
     }
 }
 
+#[test]
+fn inline_svg_keeps_names_without_spending_the_budget_on_paths() {
+    let path = "M 1 1 L 5 5 ".repeat(500);
+    let markup = format!("<main><!-- <svg>example</svg> --><SVG viewBox='0 0 5 5'><title>Status &amp; alerts</title><g><svg><path d='{path}'/></svg></g></SVG><svg aria-label=\"Success\"><path d='{path}'/></svg><p>Final application row</p></main>");
+    let rendered = lay_out(&markup, &[], 512);
+    assert_eq!(rendered.omitted_bytes, 0, "{rendered:?}");
+    assert!(rendered.text.contains("<title>Status &amp; alerts</title>"));
+    assert!(rendered.text.contains("aria-label=\"Success\""));
+    assert!(rendered.text.contains("<!-- <svg>example</svg> -->"));
+    assert!(rendered.text.contains("Final application row"));
+    assert!(!rendered.text.contains("<path"));
+}
+
 /// The longest prefix of `part`'s body that fits in `room` bytes together
 /// with a newline and the comment saying what was cut, and that comment.
 /// The prefix ends after a tag when one closes in its second half, so the

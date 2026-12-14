@@ -57,6 +57,8 @@ fn accepted() -> AcceptedBindFacts {
             origin: Default::default(),
         },
         principal: Some(subc_protocol::Principal::Direct),
+        operator_app: None,
+        peer_build: None,
         agent_project_id_attested: true,
         acts_as_agent: true,
         session_kind_attested: true,

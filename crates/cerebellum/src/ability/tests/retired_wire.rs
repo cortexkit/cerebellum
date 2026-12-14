@@ -1,0 +1,79 @@
+use super::*;
+
+async fn management(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
+    let (writer, mut reader) = tokio::sync::mpsc::channel(2);
+    crate::handle_management_request(request(inputs), &writer, facts, planes)
+        .await
+        .unwrap();
+    let response = reader.recv().await.unwrap();
+    assert_eq!(
+        (
+            response.header.channel,
+            response.header.epoch,
+            response.header.corr
+        ),
+        (19, 1, 7)
+    );
+    assert!(reader.try_recv().is_err(), "more than one reply");
+    response
+}
+
+#[tokio::test]
+async fn retired_ability_methods_are_unknown_before_field_validation_on_core_and_basal_routes() {
+    let source = Arc::new(FakeStatus::default());
+    let planes = fixture(source.clone(), Platform::MacOs);
+    let journal = planes.browser.journal_export_for_test().await;
+    for (method, params) in [
+        ("ability.describe", json!({})),
+        (
+            "ability.scope_choices",
+            json!({"token":"cap/calendar.read@1", "key":"calendar"}),
+        ),
+        ("ability.setup", json!({"token":"cap/calendar.read@1"})),
+        (
+            "ability.call",
+            json!({"key":"family_calendar", "token":"cap/calendar.read@1",
+            "op":"calendars.list", "scope":{"calendar":["bound"]}, "args":{}}),
+        ),
+    ] {
+        assert!(!crate::dispatchable_management_operation(method));
+        assert!(crate::management::call_limits(method).is_none());
+        for route in [facts("prefrontal"), flow()] {
+            for envelope in [
+                json!({"method":method, "params":params}),
+                json!({"method":method, "params":params, "origin":"https://example.test"}),
+                json!({"method":method, "params":null, "origin":null, "extra":true}),
+            ] {
+                let reply = management(&planes, &route, envelope.clone()).await;
+                assert_eq!(reply.header.ty, FrameType::Error, "{envelope}");
+                assert_eq!(
+                    body(&reply),
+                    json!({"code":"unknown_method", "message":format!("unknown method '{method}'")}),
+                    "{envelope}"
+                );
+            }
+        }
+    }
+    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(planes.browser.journal_export_for_test().await, journal);
+}
+
+#[tokio::test]
+async fn live_management_methods_reject_top_level_origin() {
+    let planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
+    for method in crate::management::OPERATIONS {
+        let reply = management(
+            &planes,
+            &facts("prefrontal"),
+            json!({"method":method,"params":{},"origin":null}),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Response, "{method}");
+        assert_eq!(body(&reply)["outcome"], "invalid_request", "{method}");
+        assert_eq!(
+            body(&reply)["detail"],
+            json!({"field":"origin", "reason_code":"unknown_field"}),
+            "{method}"
+        );
+    }
+}

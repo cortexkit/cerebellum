@@ -119,7 +119,13 @@ export function fakeChrome() {
       onEvent: new Event(), onDetach: new Event(),
       async attach(target, version) { calls.push(["attach", target, version]); },
       async detach(target) { calls.push(["detach", target]); },
-      async sendCommand(target, method, params) { calls.push(["cdp", target, method, params]); return method === "Page.getFrameTree" ? { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } } : { method }; },
+      async sendCommand(target, method, params) {
+        calls.push(["cdp", target, method, params]);
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };
+        if (method === "Runtime.evaluate") return { result: { value: true } };
+        return { method };
+      },
     },
     action: { onClicked: new Event(),
       async setBadgeText(options) { calls.push(["badge", options]); },

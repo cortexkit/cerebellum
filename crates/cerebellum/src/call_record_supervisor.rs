@@ -565,14 +565,29 @@ mod call_record_deadline_tests {
         Arc<AtomicUsize>,
         ReleaseOnDrop,
     ) {
-        let memory = Arc::new(InMemoryCallRecordStorage::new());
-        let writes = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(WriteBarrier::default());
-        let mut planes = Planes::with_browser_config_journaling(
+        let planes = Planes::with_browser_config_journaling(
             Arc::new(HealthState::new()),
             None,
             JournalPersistence::Isolated,
         );
+        install_browser_test_bind(&planes.routes, 1, 1, &[]);
+        fixture_with_planes(block_write, planes)
+    }
+
+    fn fixture_with_planes(
+        block_write: usize,
+        mut planes: Planes,
+    ) -> (
+        Planes,
+        Arc<InMemoryCallRecordStorage>,
+        Arc<AtomicUsize>,
+        ReleaseOnDrop,
+    ) {
+        let memory = Arc::new(InMemoryCallRecordStorage::new());
+        // Count and block writes made by calls, not the startup header write.
+        CallRecords::open(Box::new(memory.as_ref().clone()), 0);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(WriteBarrier::default());
         planes.calls = Arc::new(CallRecords::open(
             Box::new(BlockingStorage {
                 memory: memory.clone(),
@@ -582,11 +597,14 @@ mod call_record_deadline_tests {
             }),
             0,
         ));
-        install_browser_test_bind(&planes.routes, 1, 1, &[]);
         (planes, memory, writes, ReleaseOnDrop(barrier))
     }
 
     fn request(corr: u64) -> Frame {
+        keyed_request(corr, "no_such_tool", json!({}))
+    }
+
+    fn keyed_request(corr: u64, tool: &str, arguments: Value) -> Frame {
         Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -594,7 +612,7 @@ mod call_record_deadline_tests {
             1,
             corr,
             serde_json::to_vec(
-                &json!({"name": "no_such_tool", "arguments": {}, "call_key": "bounded:call"}),
+                &json!({"name": tool, "arguments": arguments, "call_key": "bounded:call"}),
             )
             .unwrap(),
         )
@@ -605,12 +623,84 @@ mod call_record_deadline_tests {
         serde_json::from_slice(&frame.body).unwrap()
     }
 
+    #[tokio::test]
+    async fn a_failed_startup_header_refuses_keyed_calls_without_changing_health() {
+        struct UnwritableStorage(Arc<AtomicUsize>);
+
+        impl CallRecordStorage for UnwritableStorage {
+            fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+                Ok(None)
+            }
+
+            fn append(&self, _: &[u8], _: u64) -> Result<(), CallRecordError> {
+                panic!("a call must not append without a durable header")
+            }
+
+            fn replace(&self, _: &[u8], _: u64) -> Result<(), CallRecordError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(CallRecordError::WriteFailed("test disk is full".into()))
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut planes = Planes::new(Arc::new(HealthState::new()));
+        planes.calls = Arc::new(CallRecords::open(
+            Box::new(UnwritableStorage(attempts.clone())),
+            0,
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        install_browser_test_bind(&planes.routes, 1, 1, &[]);
+        let (writer, mut frames) = mpsc::channel(8);
+        for corr in [1, 2] {
+            handle_keyed_tool_request(request(corr), &writer, &planes)
+                .await
+                .unwrap();
+            let refusal = frames.try_recv().unwrap();
+            assert_eq!(body(&refusal)["code"], "call_record_unavailable");
+            assert!(body(&refusal)["message"]
+                .as_str()
+                .unwrap()
+                .contains("call records could not be written: test disk is full"));
+            assert!(refused_before_dispatch(&refusal));
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "no retries during calls"
+        );
+
+        // A refused call's record worker can drop its guard just after the
+        // refusal is sent, and until then health counts it as detached. Wait
+        // for every worker to finish before reading health.
+        idle(&planes).await;
+        let health = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            0,
+            0,
+            3,
+            br#"{"op":"health.check"}"#.to_vec(),
+        )
+        .unwrap();
+        crate::handle_frame(health, &writer, &planes).await.unwrap();
+        let response = frames.try_recv().unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        let ModuleControlResponse::HealthCheck {
+            status, metrics, ..
+        } = serde_json::from_slice(&response.body).unwrap()
+        else {
+            panic!("expected a health reply");
+        };
+        assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+        assert_eq!(metrics.unwrap()["detachedCallRecordWorkers"], 0);
+    }
+
     /// Another call's record write can sit in a slow disk sync while holding
     /// the call-record mutex. A CANCEL must still reach its live request and
     /// the wire loop must keep answering, without waiting for that write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_and_ping_do_not_wait_for_a_stuck_record_write() {
-        // Write 1 creates the file; write 2 is an unrelated admission.
+        // Block the second admission's write while the first stays in flight.
         let (planes, _memory, _writes, release) = fixture(2);
         assert!(matches!(
             planes.calls.begin("direct", "first", "c", 1),
@@ -774,6 +864,7 @@ mod call_record_deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn held_workers_refuse_admission_only_at_the_deadline() {
         let (planes, memory, writes, _) = fixture(usize::MAX);
+        let before = memory.contents();
         let held = planes
             .call_record_workers
             .permits
@@ -813,7 +904,7 @@ mod call_record_deadline_tests {
             0
         );
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        assert!(memory.load().unwrap().is_none());
+        assert_eq!(memory.contents(), before);
         drop(admission);
         drop(held);
         idle(&planes).await;
@@ -827,6 +918,7 @@ mod call_record_deadline_tests {
     #[tokio::test(start_paused = true)]
     async fn cancelled_and_dropped_admissions_leave_no_permit_waiter_or_record() {
         let (planes, memory, writes, _) = fixture(usize::MAX);
+        let before = memory.contents();
         let held = planes
             .call_record_workers
             .permits
@@ -861,7 +953,7 @@ mod call_record_deadline_tests {
             budgets::MAX_CALL_RECORD_WORKERS
         );
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        assert!(memory.load().unwrap().is_none());
+        assert_eq!(memory.contents(), before);
         assert!(frames.try_recv().is_err());
     }
 
@@ -901,7 +993,10 @@ mod call_record_deadline_tests {
 
     #[tokio::test(start_paused = true)]
     async fn admission_timeout_refuses_late_execute_and_bounds_worker_capacity() {
-        let (planes, _, writes, release) = fixture(1);
+        let planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+        crate::install_browser_unattested_project_test_bind(&planes.routes, 1, 1);
+        let (planes, _, writes, release) = fixture_with_planes(1, planes);
+        let request = |corr| keyed_request(corr, "browser_use", json!({"action":"snapshot"}));
         let (writer, mut frames) = mpsc::channel(8);
         let first = tokio::spawn({
             let planes = planes.clone();
@@ -1003,7 +1098,7 @@ mod call_record_deadline_tests {
         handle_keyed_tool_request(request(4), &writer, &planes)
             .await
             .unwrap();
-        assert_eq!(body(&frames.recv().await.unwrap()), body(&refusal));
+        assert_eq!(frames.recv().await.unwrap().body, refusal.body);
         idle(&planes).await;
     }
 

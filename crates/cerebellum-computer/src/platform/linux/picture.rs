@@ -36,11 +36,13 @@ impl Desktop {
     }
 
     pub fn active_pid(&self) -> Option<u32> {
+        let _operation = x11::operation_scope();
         let id = self.connection.active_window().ok()??;
         eligible_pid(&self.connection, id).ok()?
     }
 
     pub fn window_owner_pids(&self) -> Result<BTreeSet<u32>, x11::Error> {
+        let _operation = x11::operation_scope();
         let mut pids = BTreeSet::new();
         for id in self.connection.client_stack()? {
             match eligible_pid(&self.connection, id) {
@@ -169,7 +171,7 @@ fn missing(reason: Missing) -> BackendError {
 impl From<x11::Error> for BackendError {
     fn from(error: x11::Error) -> Self {
         missing(match error {
-            x11::Error::Connection => Missing::BackendUnavailable,
+            x11::Error::Connection | x11::Error::SessionUnproven => Missing::BackendUnavailable,
             x11::Error::WindowGone | x11::Error::Unreadable => Missing::PictureUnattributable,
         })
     }
@@ -447,6 +449,7 @@ impl Backend {
         now_ms: u64,
         fence: &AcquisitionFence,
     ) -> Result<PendingVisionWindowFrame, BackendError> {
+        let _operation = x11::operation_scope();
         self.acquired = None;
         let desktop = self.desktop.as_ref().map_err(|&reason| missing(reason))?;
         check_fence(fence)?;
@@ -695,6 +698,7 @@ impl CaptureBackend for Backend {
         request: &WindowCaptureRequest,
         fence: &AcquisitionFence,
     ) -> Result<PendingVisionWindowFrame, BackendError> {
+        let _operation = x11::operation_scope();
         self.acquired = None;
         self.decision = ImageDecision::Unknown;
         let desktop = self.desktop.as_ref().map_err(|&reason| missing(reason))?;

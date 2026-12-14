@@ -27,7 +27,8 @@ use cerebellum_computer::app_state::person::SeenMarks;
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::app_state::source::AppStateSource;
 use cerebellum_computer::audit::{
-    FrontingRecord, FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore,
+    ComputerCapability, FrontingRecord, FrontingRecordMode, FrontingRecordPurpose,
+    FrontingRecordRestore,
 };
 use cerebellum_computer::dispatch::{
     begin_observed_sequence, heartbeat_liveness, not_fronted_reason, AbortReason, BracketOutcome,
@@ -599,6 +600,9 @@ pub(crate) fn front_one_way(
         return Err(stop);
     }
     let requested_at = host.now_ms();
+    #[cfg(target_os = "linux")]
+    let _front =
+        cerebellum_linux::x11::bracket_scope(Instant::now() + Duration::from_millis(FRONT_WAIT_MS));
     if !host.request_granted_front(grant) {
         return Err(FrontingStop::FrontFailed);
     }
@@ -701,8 +705,17 @@ impl RestoreHost for PlatformRestoreHost {
         &mut self,
         confirmed: bool,
         permit: &mut dyn FnMut() -> bool,
-    ) -> Option<cerebellum_computer::dispatch::RestoreOutcome> {
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision> {
         self.host.restore_x11(confirmed, permit)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_late_x11(
+        &mut self,
+        bound: Duration,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::LateRestore> {
+        self.host.watch_late_x11(bound, stopped)
     }
 
     fn now_ms(&mut self) -> u64 {
@@ -1312,6 +1325,16 @@ where
         ))
     }
 
+    pub(super) fn app_grant_keyboard_bound(&self, capability: ComputerCapability) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.linux_session.is_some() && capability == ComputerCapability::Type {
+            return crate::budgets::X11_TYPING_FRONTING_BRACKET_MS;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = capability;
+        crate::budgets::FRONTING_BRACKET_MS
+    }
+
     pub(super) fn keyboard_row(&self, capability: &str) -> Option<FrozenDispatchRow> {
         let row = FrozenDispatchRow::for_capability(capability)?;
         #[cfg(target_os = "linux")]
@@ -1384,7 +1407,7 @@ where
         let work = super::quarantine::CallWork::current();
         // Checked before any guard reads the application: a call whose
         // authorization was lost while it waited reads nothing more.
-        if !work.begin_mutation() {
+        if !work.begin_fronting_work() {
             return Some(ForegroundFront::stopped(FrontingStop::DispatchGateClosed));
         }
         if !held_input_confirmed(&self.held_input) {
@@ -1418,7 +1441,7 @@ where
             let front = front_one_way(&mut session, &mut estimator, &grant, &mut || {
                 if cancel.is_cancelled() {
                     Some(FrontingStop::Cancelled)
-                } else if work.stopped() {
+                } else if work.stopped() || !work.process_live(&grant) {
                     Some(FrontingStop::DispatchGateClosed)
                 } else {
                     None

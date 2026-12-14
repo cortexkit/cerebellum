@@ -95,9 +95,26 @@ jobs:
         run: node extension/test-gate.mjs
 
       # CI and local contributors use the same verification script so their
-      # definitions cannot drift apart.
+      # definitions cannot drift apart. The gate also runs cerebellum's
+      # test-support library tests, reusing this job's workspace build tree.
       - name: Rust test gate
         run: ./scripts/rust-test-gate.sh
+
+      - name: Timed takeover approval tests (review key bound)
+        env:
+          CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION: takeover-timed-approval-ci
+        run: |
+          cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
+          cargo test --locked -p cerebellum --test it computer_takeover::timed::
+
+      # Installed-ability code compiles only with its review key, so the gate's
+      # unkeyed build never runs it. The `-ci` value is refused by release builds.
+      - name: Installed-ability tests (review key bound)
+        env:
+          CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION: ability-package-host-ci
+        run: |
+          cargo test --locked -p cerebellum --lib -- ability
+          cargo test --locked -p cerebellum --features test-support --lib -- ability
 
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1
@@ -298,6 +315,13 @@ jobs:
 
       - name: Native Rust workspace tests
         run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
+
+      - name: Packaged-ability library tests (test-support)
+        run: |
+          $filters = @( & python scripts/lib/test-support-filters.py )
+          if ($LASTEXITCODE -ne 0) { throw 'deriving the test-support-only tests failed' }
+          if (-not $filters -or $filters.Count -eq 0) { throw 'the derived test-support-only list is empty; refusing to pass nothing' }
+          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'test-support', '--lib') -TestArgs ($filters + @('--exact'))
 
   real-browser:
     name: Real browser predicates (${{ matrix.image }})

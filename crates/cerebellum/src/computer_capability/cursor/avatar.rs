@@ -142,18 +142,29 @@ fn read_tint(bytes: &[u8], avatar_type: &str, version: u32) -> Option<AvatarTint
 
 impl Cache {
     fn render(&mut self, row: &AvatarRow) -> Option<Rendered> {
-        let (length, default_version) = match row.avatar_type.as_str() {
-            "creature.wild" => (16_384, 1),
-            "creature.classic" => (1_024, 2),
-            _ => return None,
+        let (length, version) = match row.avatar_type.as_str() {
+            // The library still draws classic v2, but omits it from the
+            // catalogue because classic is no longer offered for new avatars.
+            avatar::CLASSIC => {
+                let version = row.version.unwrap_or(2);
+                if version != 2 {
+                    return None;
+                }
+                (1_024, version)
+            }
+            avatar_type => {
+                let info = avatar::types()
+                    .iter()
+                    .find(|info| info.wire == avatar_type)?;
+                // Only legacy wild rows can omit their version. Use the
+                // catalogue's draw versions, not the version it writes today.
+                let version = row.version.or((avatar_type == avatar::WILD).then_some(1))?;
+                if !info.versions.contains(&version) {
+                    return None;
+                }
+                (16_384, version)
+            }
         };
-        let version = row.version.unwrap_or(default_version);
-        if !matches!(
-            (row.avatar_type.as_str(), version),
-            ("creature.wild", 1 | 2) | ("creature.classic", 2)
-        ) {
-            return None;
-        }
         let hex = row.genome.as_bytes();
         if hex.len() != length * 2
             || !hex
@@ -355,6 +366,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stored_avatar_versions_newer_than_the_write_version_draw_badges() {
+        let genome = REAL_GENOME.trim();
+        let mut cache = Cache::default();
+        for (avatar_type, version) in [(avatar::WILD, 4), (avatar::SPROUTS, 2)] {
+            let reply = serde_json::to_vec(&serde_json::json!({
+                "result": {
+                    "avatars": [{"agentId": "agent-a", "genome": genome, "type": avatar_type, "version": version}],
+                    "generation": 1,
+                    "incarnation": "0123456789abcdef"
+                }
+            }))
+            .unwrap();
+            let row = decode_reply(&reply, "agent-a").unwrap();
+            let pixels = cache
+                .render(&row)
+                .unwrap_or_else(|| panic!("{avatar_type} v{version} did not render"))
+                .pixels;
+            assert_eq!(pixels.len(), (AVATAR_SIZE * AVATAR_SIZE * 4) as usize);
+            assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        }
+    }
+
     fn fixture(agent: &str) -> AvatarRow {
         AvatarRow {
             agent_id: agent.into(),
@@ -520,7 +554,7 @@ mod tests {
     fn unsupported_type_or_version_is_quietly_plain() {
         let mut cache = Cache::default();
         let mut row = fixture("agent-a");
-        for version in [0, 3, 999] {
+        for version in [0, 999] {
             row.version = Some(version);
             assert!(cache.render(&row).is_none());
         }

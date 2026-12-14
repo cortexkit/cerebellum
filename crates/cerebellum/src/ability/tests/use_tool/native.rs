@@ -1,0 +1,514 @@
+use super::*;
+
+const BUILTINS: [(Token, &str, &str); 5] = [
+    (Token::Calendar, CALENDAR, "calendars.list"),
+    (
+        Token::Reminders,
+        "@cortexkit/ability-reminders",
+        "lists.list",
+    ),
+    (
+        Token::Contacts,
+        "@cortexkit/ability-contacts",
+        "groups.list",
+    ),
+    (
+        Token::Messages,
+        "@cortexkit/ability-messages",
+        "conversations.list",
+    ),
+    (Token::Mail, "@cortexkit/ability-mail", "mailboxes.list"),
+];
+
+impl Fixture {
+    fn flow(&self) {
+        self.bind(
+            CHANNEL,
+            "native-flow",
+            true,
+            Some(AGENT),
+            true,
+            ABILITY_USE_CAPABILITY,
+        );
+    }
+
+    async fn native(&self, ability: &str, action: &str, input: Value) -> Value {
+        let (kind, reply) = self.call(CHANNEL, ability, action, input, None).await;
+        assert_eq!(kind, FrameType::Response, "{reply}");
+        reply
+    }
+}
+
+#[tokio::test]
+async fn message_container_outside_picks_is_refused_before_source_status() {
+    let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    fixture.flow();
+    for (token, ability) in [
+        (Token::Messages, "@cortexkit/ability-messages"),
+        (Token::Mail, "@cortexkit/ability-mail"),
+    ] {
+        fixture.seed_picks(AGENT, token, &["first"]);
+        assert_eq!(
+            fixture
+                .native(
+                    ability,
+                    "messages.list",
+                    json!({token.info().scope_key: "outside"})
+                )
+                .await,
+            json!({"outcome":"ability_out_of_reach", "detail":{"kind":"store"}})
+        );
+    }
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_builtins_use_platform_tokens_and_the_grants_bound_scope() {
+    for (platform, expected_count) in [
+        (Platform::MacOs, 5),
+        (Platform::Windows, 4),
+        (Platform::Linux, 3),
+    ] {
+        let fixture = Fixture::with_source(platform, FakeStore::default());
+        fixture.flow();
+        let mut expected = Vec::new();
+        for (token, ability, action) in BUILTINS {
+            let unavailable = matches!(
+                (platform, token),
+                (Platform::Windows | Platform::Linux, Token::Messages)
+                    | (Platform::Linux, Token::Mail)
+            );
+            if unavailable {
+                // The grant dispatcher cannot turn on a built-in unsupported on this platform.
+                let reply = fixture.native(ability, action, json!({})).await;
+                assert_eq!(
+                    reply["outcome"], "ability_unknown",
+                    "{platform:?} {ability}"
+                );
+                continue;
+            }
+            fixture.seed_picks(AGENT, token, &["second", "first"]);
+            let reply = fixture.native(ability, action, json!({})).await;
+            assert_eq!(
+                reply,
+                json!({"ability":ability, "version":"1.0.0", "action":action, "result":{"items":[]}}),
+                "{platform:?}"
+            );
+            expected.push((token, action));
+
+            // The grant can cover the ability even when this store has no picks.
+            fixture.seed_picks(AGENT, token, &[]);
+            assert_eq!(
+                fixture.native(ability, action, json!({})).await,
+                json!({"outcome":"ability_out_of_reach", "detail":{"kind":"store"}})
+            );
+        }
+        let seen = fixture.source.scopes.lock().unwrap();
+        assert_eq!(seen.len(), expected_count);
+        for ((scope, limit, op), (token, expected_op)) in seen.iter().zip(expected) {
+            assert_eq!(scope.token(), token);
+            assert_eq!(op, expected_op);
+            assert_eq!(
+                scope.as_json(),
+                json!({token.info().scope_key:["first", "second"]})
+            );
+            assert_eq!(*limit, 100);
+        }
+        assert_eq!(
+            *fixture.source.steps.lock().unwrap(),
+            ["status", "read"].repeat(expected_count)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_builtin_resolves_even_when_its_source_needs_setup() {
+    let fixture = Fixture::new(Some("permission_missing"));
+    fixture.flow();
+    assert_eq!(
+        fixture.native(CALENDAR, "calendars.list", json!({})).await["outcome"],
+        "ability_grant_required"
+    );
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+
+    fixture.seed(AGENT);
+    let reply = fixture.native(CALENDAR, "calendars.list", json!({})).await;
+    assert_eq!(reply["outcome"], "permission_missing");
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status"]);
+    assert_eq!(fixture.service.opens(), 0);
+}
+
+#[tokio::test]
+async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source() {
+    let fixture = Fixture::new(None);
+    fixture.seed_picks(AGENT, Token::Calendar, &["first", "second"]);
+    let store = fixture.planes.management.ability_grants.as_ref().unwrap();
+    let version =
+        AbilityVersion::from_package(&parse_builtin(builtin_manifest(Token::Calendar)).unwrap());
+    let snapshot = store.snapshot(AGENT, CALENDAR).unwrap();
+    let guard = InvocationGuard::bind(
+        store,
+        &snapshot.row.unwrap(),
+        snapshot.stamp,
+        version,
+        None,
+        None,
+    )
+    .unwrap();
+    let route = flow();
+    async fn read(
+        fixture: &Fixture,
+        route: &AcceptedBindFacts,
+        guard: &InvocationGuard,
+        call: StoreCall<'_>,
+    ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        fixture
+            .planes
+            .management
+            .abilities
+            .read_guarded(
+                &fixture.planes.browser,
+                route,
+                Arc::new(TerminalArbiter::new(request(json!({})))),
+                call,
+                guard,
+                || {},
+            )
+            .await
+    }
+
+    for (scope, code) in [
+        (
+            json!({"calendar":["first","outside"]}),
+            "ability_out_of_reach",
+        ),
+        (json!({"calendar":[]}), "ability_request_invalid"),
+        (json!({"calendar":"first"}), "ability_request_invalid"),
+    ] {
+        let call = StoreCall::prepare(Token::Calendar, "calendars.list", &json!({}), Some(&scope))
+            .unwrap();
+        assert_eq!(
+            read(&fixture, &route, &guard, call).await.unwrap_err().0,
+            code
+        );
+    }
+    for (op, args) in [
+        ("lists.list", json!({})),
+        ("calendars.list", json!({"limit":0})),
+    ] {
+        assert!(matches!(
+            StoreCall::prepare(Token::Calendar, op, &args, None),
+            Err(("ability_request_invalid", _))
+        ));
+    }
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+
+    let narrower = json!({"calendar":["first"]});
+    for scope in [None, Some(&narrower)] {
+        let call =
+            StoreCall::prepare(Token::Calendar, "calendars.list", &json!({}), scope).unwrap();
+        assert_eq!(
+            read(&fixture, &route, &guard, call).await.unwrap(),
+            Some(json!({"items":[]}))
+        );
+    }
+    let seen = fixture.source.scopes.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0.as_json(), json!({"calendar":["first","second"]}));
+    assert_eq!(seen[1].0.as_json(), narrower);
+}
+
+fn event(id: &str, calendar: &str, start_ms: i64) -> Event {
+    Event {
+        id: id.into(),
+        calendar: calendar.into(),
+        title: Some(format!("Fixture {id}")),
+        start_ms: Some(start_ms),
+        end_ms: Some(start_ms + 5),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_private_content() {
+    let fixture = Fixture::with_source(
+        Platform::Linux,
+        FakeStore {
+            events: vec![
+                event("outside-private-title", "outside", 1),
+                event("event-b", "bound", 20),
+                event("event-a", "bound", 10),
+            ],
+            ..Default::default()
+        },
+    );
+    fixture.head();
+    fixture.seed_picks(AGENT, Token::Calendar, &["bound"]);
+    let input = json!({"from_ms":0, "to_ms":100, "limit":1});
+    let first = fixture.native(CALENDAR, "events.list", input.clone()).await;
+    let pinned =
+        include_str!("../../../../tests/vectors/ability-access-v1/calendar-use.reply.json");
+    assert_eq!(
+        format!("{}\n", serde_json::to_string_pretty(&first).unwrap()),
+        pinned
+    );
+    // The pinned result includes the first page and cursor from the retired ability.call method.
+    let pinned: Value = serde_json::from_str(pinned).unwrap();
+
+    let mut next = input;
+    next["cursor"] = first["result"]["next_cursor"].clone();
+    let second = fixture.native(CALENDAR, "events.list", next.clone()).await;
+    let mut next_event = pinned["result"]["items"][0].clone();
+    next_event["id"] = json!("event-b");
+    next_event["title"] = json!("Fixture event-b");
+    next_event["start_ms"] = json!(20);
+    next_event["end_ms"] = json!(25);
+    assert_eq!(second["result"], json!({"items":[next_event]}));
+    let (heads, runs) = fixture.planes.private_content.state_for_test();
+    assert!(heads.is_empty() && runs.is_empty());
+
+    fixture.seed_picks(AGENT, Token::Calendar, &["first"]);
+    assert_eq!(
+        fixture.native(CALENDAR, "events.list", next).await["outcome"],
+        "ability_args_invalid"
+    );
+    assert_eq!(
+        *fixture.source.steps.lock().unwrap(),
+        ["status", "read", "status", "read"]
+    );
+    let journal = fixture.planes.browser.journal_export_for_test().await;
+    for content in [
+        "outside-private-title",
+        "Fixture event-a",
+        "Fixture event-b",
+        first["result"]["next_cursor"].as_str().unwrap(),
+    ] {
+        assert!(
+            !journal.contains(content),
+            "journal contains private content: {content}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reader_errors_keep_the_old_codes_and_audit_the_started_read() {
+    for (error, code) in [
+        (Refusal::SourceFailed, "ability_source_failed"),
+        (Refusal::ItemNotFound, "ability_item_not_found"),
+        (Refusal::ScopeStale, "ability_scope_stale"),
+        (
+            Refusal::RecurrenceUnsupported,
+            "ability_recurrence_unsupported",
+        ),
+    ] {
+        let fixture = Fixture::with_source(
+            Platform::Linux,
+            FakeStore {
+                read_error: Some(error),
+                ..Default::default()
+            },
+        );
+        fixture.flow();
+        fixture.seed(AGENT);
+        let reply = fixture.native(CALENDAR, "calendars.list", json!({})).await;
+        assert_eq!(reply["outcome"], code);
+        assert_eq!(
+            reply["ability_progress"],
+            json!({"host_calls":1,"acted":false})
+        );
+        let rows = ability_audits(&fixture).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["outcome"], code);
+        assert_eq!(rows[0]["host_calls"], 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_source_returns_the_reader_timeout() {
+    let blocked = Arc::new(Block::default());
+    let _release = Release(blocked.clone());
+    let fixture = Fixture::with_source(
+        Platform::Linux,
+        FakeStore {
+            block_read: Some(blocked.clone()),
+            ..Default::default()
+        },
+    );
+    fixture.flow();
+    fixture.seed(AGENT);
+    let call = fixture.call_with_timeout(
+        CHANNEL,
+        CALENDAR,
+        "calendars.list",
+        json!({}),
+        None,
+        std::time::Duration::from_secs(30),
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        () = blocked.started.notified() => {},
+        reply = &mut call => panic!("a blocked source must start before replying: {reply:?}"),
+    }
+    tokio::time::advance(crate::ability_source::SOURCE_LIMIT).await;
+    let (kind, reply) = call.await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(reply["outcome"], "ability_source_timeout");
+    assert_eq!(
+        reply["ability_progress"],
+        json!({"host_calls":1,"acted":false})
+    );
+    let rows = ability_audits(&fixture).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "ability_source_timeout");
+    assert_eq!(rows[0]["host_calls"], 1);
+    assert!(rows[0]["duration_ms"].as_u64().unwrap() >= 10_000);
+}
+
+async fn ability_audits(fixture: &Fixture) -> Vec<Value> {
+    fixture
+        .planes
+        .browser
+        .journal_export_for_test()
+        .await
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["detail"]["event"] == ABILITY_USE)
+        .map(|mut row| row["detail"].take())
+        .collect()
+}
+
+struct DataHome(std::path::PathBuf);
+
+impl DataHome {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "ability-use-journal-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&home).unwrap();
+        Self(home)
+    }
+
+    fn grants_path(&self) -> std::path::PathBuf {
+        self.0
+            .join("cortexkit/cerebellum/journal/ability-grants.json")
+    }
+}
+
+impl Drop for DataHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
+    let home = DataHome::new();
+    let mut fixture = Fixture::with_source(
+        Platform::Linux,
+        FakeStore {
+            events: vec![event("page-private-marker", "second", 10)],
+            ..Default::default()
+        },
+    );
+    let path = home.grants_path();
+    let corrupt_on_reserve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
+    management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
+        &home.0,
+        Some("fixture-machine".into()),
+    )));
+    management.abilities.after_reserve = Some(Arc::new({
+        let path = path.clone();
+        let corrupt_on_reserve = corrupt_on_reserve.clone();
+        move |_| {
+            if corrupt_on_reserve.load(Ordering::Relaxed) {
+                std::fs::write(&path, "store-private-marker").unwrap();
+            }
+        }
+    }));
+    fixture.flow();
+    fixture.seed(AGENT);
+
+    assert_eq!(
+        fixture
+            .native(
+                "@fixture/ability-name-private-marker",
+                "action-private-marker",
+                json!({"text":"typed-private-marker"})
+            )
+            .await["outcome"],
+        "ability_unknown"
+    );
+    assert_eq!(
+        fixture
+            .native(CALENDAR, "action-private-marker", json!({}))
+            .await["outcome"],
+        "ability_unknown_action"
+    );
+    assert_eq!(
+        fixture
+            .native(CALENDAR, "events.get", json!({"id":"page-private-marker"}))
+            .await["result"]["item"]["title"],
+        "Fixture page-private-marker"
+    );
+
+    let readable = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "store-private-marker").unwrap();
+    assert_eq!(
+        fixture.native(CALENDAR, "calendars.list", json!({})).await["outcome"],
+        "ability_grants_unavailable"
+    );
+    std::fs::write(&path, readable).unwrap();
+    corrupt_on_reserve.store(true, Ordering::Relaxed);
+    assert_eq!(
+        fixture.native(CALENDAR, "calendars.list", json!({})).await["outcome"],
+        "ability_grants_unavailable"
+    );
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
+
+    let rows = ability_audits(&fixture).await;
+    assert_eq!(rows.len(), 5);
+    let digest = parse_builtin(builtin_manifest(Token::Calendar))
+        .unwrap()
+        .package_digest()
+        .to_owned();
+    for (mut entry, (outcome, resolved, operation, count)) in rows.into_iter().zip([
+        ("ability_unknown", false, None, 0),
+        ("ability_unknown_action", true, None, 0),
+        ("ok", true, Some("events.get"), 1),
+        ("ability_grants_unavailable", false, None, 0),
+        (
+            "ability_grants_unavailable",
+            true,
+            Some("calendars.list"),
+            0,
+        ),
+    ]) {
+        let duration = entry
+            .as_object_mut()
+            .unwrap()
+            .remove("duration_ms")
+            .unwrap();
+        assert!(duration.is_u64());
+        let mut expected = json!({"event":ABILITY_USE, "outcome":outcome});
+        if resolved {
+            expected["ability"] = json!(CALENDAR);
+            expected["version"] = json!("1.0.0");
+            expected["package_digest"] = json!(digest);
+            expected["host_calls"] = json!(count);
+        }
+        if let Some(operation) = operation {
+            expected["operation"] = json!(operation);
+        }
+        assert_eq!(entry, expected);
+    }
+    assert!(!fixture
+        .planes
+        .browser
+        .journal_export_for_test()
+        .await
+        .contains("private-marker"));
+}

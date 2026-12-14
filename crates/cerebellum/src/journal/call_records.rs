@@ -256,16 +256,15 @@ mod rename_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallState {
-    /// Accepted and running in this process.
+    /// Accepted and running, or waiting for a login handoff to finish.
     Started,
     /// A dispatch was committed and the reply is final: the action ran.
     Replied,
     /// Nothing was dispatched, and that is proven (see [`DispatchEvidence`]):
     /// the action never ran.
     Refused,
-    /// Nothing was dispatched: the call stopped to ask a person
-    /// (`consent_pending`). It never ran, and never will, since cerebellum
-    /// holds no call to run later.
+    /// The call stopped to ask a person without dispatching. A held browser
+    /// call may resume after approval; an ordinary consent reply cannot.
     Asked,
     /// It may or may not have run: a dispatch was committed and its effect is
     /// indeterminate, or nothing proves that no dispatch was committed, or no
@@ -285,7 +284,7 @@ pub struct CallRecord {
     #[serde(default)]
     pub scope: Option<ScopeIdentity>,
     pub state: CallState,
-    /// The reply's `outcome`, or the error frame's code.
+    /// The reply's `outcome`, the error frame's code, or the held call's status.
     #[serde(default)]
     pub outcome: Option<String>,
     /// Why a refused call was refused, as `tool.withdraw` reports it.
@@ -309,6 +308,14 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
+    fn set_pending_handoff(&mut self, held: HeldHandoff) {
+        let (state, outcome) = held.pending_call().expect("a new hold is pending");
+        self.state = state;
+        self.outcome = Some(outcome.into());
+        self.refusal_reason = None;
+        self.handoff = Some(held);
+    }
+
     fn required_version(&self) -> u64 {
         match &self.handoff {
             Some(handoff) if handoff.requires_reader_6() => CALL_RECORD_VERSION,
@@ -332,6 +339,8 @@ pub enum CallRecordError {
     /// Written by a newer build: this one does not read it and must not
     /// overwrite it.
     UnknownVersion(u64),
+    /// The minimum reader version could not be recorded before writing.
+    FormatFloorFailed(String),
     WriteFailed(String),
 }
 
@@ -341,7 +350,7 @@ impl CallRecordError {
             Self::Unreadable(_) => "call_records_unreadable",
             Self::Corrupt(_) => "call_records_corrupt",
             Self::UnknownVersion(_) => "call_records_version_unknown",
-            Self::WriteFailed(_) => "call_records_write_failed",
+            Self::FormatFloorFailed(_) | Self::WriteFailed(_) => "call_records_write_failed",
         }
     }
 }
@@ -355,7 +364,7 @@ impl std::fmt::Display for CallRecordError {
                 formatter,
                 "call records are version {found}; this build reads version {CALL_RECORD_VERSION}"
             ),
-            Self::WriteFailed(detail) => {
+            Self::FormatFloorFailed(detail) | Self::WriteFailed(detail) => {
                 write!(formatter, "call records could not be written: {detail}")
             }
         }
@@ -458,7 +467,7 @@ impl FilesystemCallRecordStorage {
                 CALL_RECORD_FORMAT.name,
                 version,
             ))
-            .map_err(|error| CallRecordError::WriteFailed(error.to_string()))
+            .map_err(|error| CallRecordError::FormatFloorFailed(error.to_string()))
     }
 
     fn directory(&self) -> PathBuf {
@@ -538,6 +547,7 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
 #[derive(Debug, Clone)]
 pub struct CachedReply {
     frame: Frame,
+    pub(crate) action: Option<ReplayAction>,
 }
 
 impl CachedReply {
@@ -611,6 +621,7 @@ impl Settlement {
         let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
         let reply = CachedReply {
             frame: frame.clone(),
+            action: None,
         };
         let is_error = frame.header.ty == FrameType::Error;
         let structured = body.get("structuredContent").unwrap_or(&body);
@@ -621,7 +632,10 @@ impl Settlement {
         };
         let effect_status = code(structured.get("effect_status"));
         let indeterminate = is_error
-            || outcome.as_deref() == Some("dispatch_outcome_unknown")
+            || matches!(
+                outcome.as_deref(),
+                Some("dispatch_outcome_unknown" | "outcome_unknown")
+            )
             || effect_status.as_deref() == Some("effect_indeterminate");
         let never_dispatched = !evidence.gate_dispatched
             && !evidence.committed
@@ -644,19 +658,25 @@ impl Settlement {
         // plane words it (a refused authorization whose question was declined).
         let denied = outcome.as_deref() == Some("consent_denied")
             || (outcome.as_deref() == Some("authorization_denied")
-                && body.pointer("/detail/decision").and_then(Value::as_str) == Some("declined"));
+                && structured
+                    .pointer("/detail/decision")
+                    .and_then(Value::as_str)
+                    == Some("declined"));
         let refusal_reason = (state == CallState::Refused).then(|| {
             if denied {
                 "denied".to_string()
             } else {
                 outcome
-                    .clone()
+                    .as_deref()
+                    .filter(|outcome| *outcome != "ok")
+                    .map(str::to_owned)
                     .unwrap_or_else(|| "not_dispatched".to_string())
             }
         });
         let ask_id = (state == CallState::Asked)
             .then(|| {
-                body.get("ask_id")
+                structured
+                    .get("ask_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
@@ -727,13 +747,54 @@ pub enum Begin {
     InFlight,
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
+    AbilityReplay(CachedReply, Option<crate::ability_grants::Stamp>),
+    /// The recorded call does not belong to this caller and tool.
+    ReplayRefused,
     /// The first call replied, and its body is no longer held.
-    NotRetained { outcome: Option<String> },
+    NotRetained {
+        outcome: Option<String>,
+    },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
+    /// A runner head has no call with this key in its stamped scope.
+    ScopeMismatch,
     /// No record can be written, so the call is not run: it could not be
     /// protected against a resend.
     Unavailable(CallRecordError),
+}
+
+pub(crate) enum CallScope {
+    Recorded(Option<ScopeIdentity>),
+    RunnerHead(ScopeIdentity),
+}
+
+/// Authorization data for the in-memory reply cache. Durable rows do not
+/// restore cached replies, so they do not need to store this identity.
+#[derive(Debug)]
+pub(crate) struct ReplayTool {
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    pub action: ReplayAction,
+}
+
+/// Route admission for the original action, not the action named on a retry.
+#[derive(Debug, Clone)]
+pub(crate) enum ReplayAction {
+    /// There is no separate route admission for ability actions or for a
+    /// flat request that could not be translated into an action.
+    NoDispatch,
+    Plane(String),
+    UserBrowser {
+        action: String,
+        capability: Option<String>,
+    },
+    Management(&'static str),
+}
+
+impl ReplayTool {
+    fn is_ability(&self) -> bool {
+        self.name.as_deref() == Some(crate::flat_tools::ABILITY_USE)
+    }
 }
 
 /// What is known about a call, for `tool.withdraw`.
@@ -780,8 +841,8 @@ pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
                 .or_else(|| snapshot.outcome.clone())
                 .unwrap_or_else(|| "refused".to_string()),
         }),
-        // The call only asked a person and never acted. Cerebellum holds no
-        // call to run later, so it is guaranteed never to run.
+        // The call only asked a person. The withdrawal handler releases any
+        // pending browser continuation before returning this answer.
         CallState::Asked => json!({"answer": "withdrawn"}),
         CallState::Replied => match snapshot.reply.as_ref().and_then(CachedReply::result) {
             Some(result) => {
@@ -800,6 +861,8 @@ type Key = (String, String);
 
 #[derive(Debug)]
 struct Entry {
+    replay_tool: Option<ReplayTool>,
+    ability_stamp: Option<crate::ability_grants::Stamp>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -824,7 +887,13 @@ impl Entry {
             outcome: self.record.outcome.clone(),
             refusal_reason: self.record.refusal_reason.clone(),
             ask_id: self.ask_id.clone(),
-            reply: self.reply.clone(),
+            // Withdraw has its own admission and does not check ability grants.
+            reply: (!self
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_ability))
+            .then(|| self.reply.clone())
+            .flatten(),
         }
     }
 }
@@ -834,7 +903,6 @@ struct Inner {
     /// Why the durable file cannot be used, if it cannot. Keyed calls are then
     /// refused rather than run unprotected.
     broken: Option<CallRecordError>,
-    header_written: bool,
     /// The header actually written, not the highest version this build reads.
     /// It increases only when a record needs newer fields, and never decreases.
     file_version: u64,
@@ -918,6 +986,23 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
 }
 
 impl CallRecords {
+    pub(crate) fn bind_ability_stamp(
+        &self,
+        principal: String,
+        key: String,
+        stamp: crate::ability_grants::Stamp,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            if entry
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_ability)
+                && entry.record.state == CallState::Started
+            {
+                entry.ability_stamp = Some(stamp);
+            }
+        }
+    }
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -944,7 +1029,6 @@ impl CallRecords {
             storage: Box::new(InMemoryCallRecordStorage::new()),
             inner: Mutex::new(Inner {
                 broken: Some(error),
-                header_written: false,
                 file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
@@ -968,6 +1052,8 @@ impl CallRecords {
     ///
     /// Apart from truncating a torn tail, files with headers 1 or 2 stay
     /// unchanged until a record is written.
+    /// If there is no header, write an ordinary version 2 header now so the
+    /// first keyed call appends rather than creating the journal.
     /// Ordinary writes keep version 2 (migrating v1 as before), which builds
     /// with version 2 readers can still read. Present requires reader 3 and
     /// capture requires reader 4. Saving that minimum reader in the format
@@ -1004,9 +1090,16 @@ impl CallRecords {
                 Ok((end != 0).then_some((version, records)))
             }
         });
-        let (records, existed, file_version) = match loaded {
-            Ok(Some((version, records))) => (records, true, version),
-            Ok(None) => (Vec::new(), false, ORDINARY_CALL_RECORD_VERSION),
+        let opened = loaded.and_then(|loaded| match loaded {
+            Some((version, records)) => Ok((records, true, version)),
+            None => {
+                let version = ORDINARY_CALL_RECORD_VERSION;
+                storage.replace(&header(version), version)?;
+                Ok((Vec::new(), false, version))
+            }
+        });
+        let (records, existed, file_version) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 let mut broken = Self::broken(error, events);
                 broken.storage = storage;
@@ -1015,7 +1108,6 @@ impl CallRecords {
         };
         let mut inner = Inner {
             broken: None,
-            header_written: existed,
             file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
@@ -1037,6 +1129,8 @@ impl CallRecords {
             inner.entries.insert(
                 key,
                 Entry {
+                    replay_tool: None,
+                    ability_stamp: None,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1140,6 +1234,19 @@ impl CallRecords {
         dropped
     }
 
+    fn check_journal_write(
+        inner: &mut Inner,
+        result: Result<(), CallRecordError>,
+    ) -> Result<(), CallRecordError> {
+        result.inspect_err(|error| {
+            // Raising the floor happens before touching the journal. A journal
+            // write failure, by contrast, can leave a partial row on disk.
+            if !matches!(error, CallRecordError::FormatFloorFailed(_)) {
+                inner.broken = Some(error.clone());
+            }
+        })
+    }
+
     /// Rewrite the file as one line per kept record.
     fn compact(&self, inner: &mut Inner, version: u64) -> Result<(), CallRecordError> {
         self.compact_with(inner, version, None)
@@ -1178,8 +1285,7 @@ impl CallRecords {
         for record in records {
             bytes.extend(line(record)?);
         }
-        self.storage.replace(&bytes, version)?;
-        inner.header_written = true;
+        Self::check_journal_write(inner, self.storage.replace(&bytes, version))?;
         inner.file_version = version;
         inner.appended_since_compaction = 0;
         Ok(())
@@ -1191,15 +1297,10 @@ impl CallRecords {
         record: &CallRecord,
         now_ms: u64,
     ) -> Result<(), CallRecordError> {
-        let version = inner.file_version.max(record.required_version());
-        if !inner.header_written {
-            let mut bytes = header(version);
-            bytes.extend(line(record)?);
-            self.storage.replace(&bytes, version)?;
-            inner.header_written = true;
-            inner.file_version = version;
-            return Ok(());
+        if let Some(error) = &inner.broken {
+            return Err(error.clone());
         }
+        let version = inner.file_version.max(record.required_version());
         // Upgrade only for fields the incoming record needs. An unnecessary
         // version 3 header would record minimum reader 3 in the format floor,
         // making staging reject an otherwise compatible version 2 build just
@@ -1207,7 +1308,8 @@ impl CallRecords {
         if inner.file_version < version {
             self.compact(inner, version)?;
         }
-        self.storage.append(&line(record)?, inner.file_version)?;
+        let bytes = line(record)?;
+        Self::check_journal_write(inner, self.storage.append(&bytes, version))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
             let key: Key = (record.principal.clone(), record.call_key.clone());
@@ -1280,6 +1382,33 @@ impl CallRecords {
         origin: CallOriginRecord,
         now_ms: u64,
     ) -> Begin {
+        self.begin_tool(
+            principal,
+            call_key,
+            conversation_key,
+            CallScope::Recorded(scope),
+            origin,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Wire calls supply the tool and attested agent used to authorize a replay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_tool(
+        &self,
+        principal: &str,
+        call_key: &str,
+        conversation_key: &str,
+        scope: CallScope,
+        origin: CallOriginRecord,
+        now_ms: u64,
+        replay_tool: Option<ReplayTool>,
+    ) -> Begin {
+        let (scope, runner_head) = match scope {
+            CallScope::Recorded(scope) => (scope, false),
+            CallScope::RunnerHead(scope) => (Some(scope), true),
+        };
         let mut inner = self.lock();
         if let Some(error) = inner.broken.clone() {
             return Begin::Unavailable(error);
@@ -1287,17 +1416,55 @@ impl CallRecords {
         let key: Key = (principal.to_string(), call_key.to_string());
         Self::expire_reply(&mut inner, &key);
         if let Some(entry) = inner.entries.get(&key) {
-            return match entry.record.state {
-                CallState::Started => Begin::InFlight,
-                CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
-                CallState::Replied | CallState::Refused | CallState::Asked | CallState::Unknown => {
-                    match &entry.reply {
-                        Some(reply) => Begin::Replay(reply.clone()),
-                        None => Begin::NotRetained {
-                            outcome: entry.record.outcome.clone(),
-                        },
-                    }
+            // A runner head sees keys in its own stamped scope only. Treat
+            // another scope's key as unknown before inspecting its caller.
+            if runner_head && entry.record.scope != scope {
+                return Begin::ScopeMismatch;
+            }
+            // Carriers can act for multiple agents and conversations under
+            // one principal. A key is not proof of the caller's authority.
+            // If neither bind attests an agent, use the principal as the
+            // caller's identity. Ability replay still needs an attested agent
+            // so the dispatcher can check that agent's current ability grant.
+            let matches_caller = match (&entry.replay_tool, &replay_tool) {
+                (Some(original), Some(caller)) => {
+                    entry.record.scope == scope
+                        && entry.conversation_key == conversation_key
+                        && original.name == caller.name
+                        && original.agent == caller.agent
+                        && entry.reply.as_ref().is_none_or(|reply| {
+                            caller.name.is_some()
+                                && reply.action.is_some()
+                                && (!caller.is_ability() || caller.agent.is_some())
+                        })
                 }
+                // A reopened record can report that no body is retained, but
+                // a record lacking the wire caller's identity cannot replay.
+                (None, Some(_)) => entry.record.scope == scope && entry.reply.is_none(),
+                (Some(_), None) => false,
+                (None, None) => true,
+            };
+            if !matches_caller {
+                return Begin::ReplayRefused;
+            }
+            return match entry.record.state {
+                CallState::Started | CallState::Asked if entry.record.settled_at_ms.is_none() => {
+                    Begin::InFlight
+                }
+                CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
+                CallState::Started
+                | CallState::Replied
+                | CallState::Refused
+                | CallState::Asked
+                | CallState::Unknown => match &entry.reply {
+                    Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
+                        Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
+                    }
+                    Some(reply) => Begin::Replay(reply.clone()),
+                    None => Begin::NotRetained {
+                        outcome: entry.record.outcome.clone(),
+                    },
+                },
             };
         }
         let record = CallRecord {
@@ -1318,6 +1485,8 @@ impl CallRecords {
             return Begin::Unavailable(error);
         }
         let entry = Entry {
+            replay_tool,
+            ability_stamp: None,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1340,8 +1509,8 @@ impl CallRecords {
     /// the frame only within its settlement budget; a late write preserves the
     /// same terminal reply while a retry may still find the call in flight.
     ///
-    /// A failed write leaves `started` on disk, which a later start reads as
-    /// `unknown`: never re-run, only less informative.
+    /// A failed journal write stops keyed admissions until the store is reopened.
+    /// If only `started` reached disk, reopening reads the key as `unknown`.
     pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -1359,6 +1528,22 @@ impl CallRecords {
             settlement.refusal_reason = entry.record.refusal_reason.clone();
             settlement.reply.frame.body =
                 serde_json::to_vec(&result).expect("handoff result serializes");
+        } else if let Some((state, outcome)) = entry
+            .record
+            .handoff
+            .as_ref()
+            .and_then(HeldHandoff::pending_call)
+        {
+            // A durable hold takes precedence over the first reply's outcome:
+            // that frame can acknowledge the hold before the action is settled.
+            settlement.state = state;
+            settlement.outcome = Some(outcome.into());
+            settlement.refusal_reason = None;
+            settlement.ask_id = entry
+                .record
+                .handoff
+                .as_ref()
+                .and_then(|held| held.consent.clone());
         }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;
@@ -1380,6 +1565,8 @@ impl CallRecords {
         let size = settlement.reply.frame.body.len();
         if size <= CACHE_MAX_REPLY_BYTES {
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
+                settlement.reply.action =
+                    entry.replay_tool.as_ref().map(|tool| tool.action.clone());
                 entry.reply = Some(settlement.reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());
@@ -1401,16 +1588,15 @@ impl CallRecords {
     }
 
     /// Record that the call ended without a reply: its route closed first.
-    /// It may have acted, so it answers as `unknown` from now on.
+    /// It may have acted, so it answers as `unknown` unless a durable handoff
+    /// already records its status.
     pub fn settle_unknown(&self, ticket: CallTicket, now_ms: u64) {
         let mut inner = self.lock();
         let Some(entry) = inner.entries.get_mut(&ticket.key) else {
             return;
         };
         entry.clear_browser_request();
-        if entry.record.outcome.as_deref()
-            == Some(cortexkit_role_tool_provider::late_results::reasons::SCOPE_ENDED)
-        {
+        if entry.record.handoff.is_some() {
             return;
         }
         entry.record.state = CallState::Unknown;
@@ -1521,6 +1707,89 @@ mod tests {
             Begin::Execute(ticket) => ticket,
             other => panic!("expected to execute, got {other:?}"),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PartialAppendStorage {
+        storage: InMemoryCallRecordStorage,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CallRecordStorage for PartialAppendStorage {
+        fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+            self.storage.load()
+        }
+
+        fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                self.storage.append(&bytes[..bytes.len() / 2], version)?;
+                Err(CallRecordError::WriteFailed("partial append".into()))
+            } else {
+                self.storage.append(bytes, version)
+            }
+        }
+
+        fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            self.storage.replace(bytes, version)
+        }
+    }
+
+    #[test]
+    fn a_partial_admission_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let _earlier = executed(live.begin("direct", "earlier", "c", 1_000));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        let error = CallRecordError::WriteFailed("partial append".into());
+        assert!(matches!(
+            live.begin("direct", "failed", "c", 1_001),
+            Begin::Unavailable(ref actual) if *actual == error
+        ));
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_002);
+        assert!(
+            matches!(next, Begin::Unavailable(ref actual) if *actual == error),
+            "{next:?}"
+        );
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_001));
+    }
+
+    #[test]
+    fn a_partial_settlement_append_refuses_the_next_key_until_restart() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let ticket = executed(live.begin("direct", "running", "c", 1_001));
+        let other = executed(live.begin("direct", "also-running", "c", 1_002));
+        storage.fail_next.store(true, Ordering::SeqCst);
+        live.settle(
+            ticket,
+            Settlement::from_reply(&reply(json!({"outcome":"ok"})), ran()),
+            1_003,
+        );
+        let torn = storage.storage.contents().unwrap();
+        assert_ne!(torn.last(), Some(&b'\n'));
+
+        let next = live.begin("direct", "next", "c", 1_004);
+        assert!(
+            matches!(next, Begin::Unavailable(CallRecordError::WriteFailed(ref error)) if error == "partial append"),
+            "{next:?}"
+        );
+        live.settle_unknown(other, 1_005);
+        assert_eq!(storage.storage.contents().unwrap(), torn);
+        drop(live);
+
+        let reopened = CallRecords::open(Box::new(storage), 2_000);
+        assert!(matches!(
+            reopened.begin("direct", "running", "c", 2_001),
+            Begin::OutcomeUnknown
+        ));
+        let _ticket = executed(reopened.begin("direct", "next", "c", 2_002));
     }
 
     #[test]
@@ -1925,11 +2194,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_store_writes_its_header_on_open_and_appends_the_first_call() {
+        #[derive(Clone, Default)]
+        struct RecordingStorage {
+            file: InMemoryCallRecordStorage,
+            writes: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+
+        impl CallRecordStorage for RecordingStorage {
+            fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+                self.file.load()
+            }
+
+            fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("append", version));
+                self.file.append(bytes, version)
+            }
+
+            fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push(("replace", version));
+                self.file.replace(bytes, version)
+            }
+        }
+
+        let storage = RecordingStorage::default();
+        let records = CallRecords::open(Box::new(storage.clone()), 0);
+        assert_eq!(*storage.writes.lock().unwrap(), [("replace", 2)]);
+        assert_eq!(
+            storage.file.contents().as_deref(),
+            Some(b"{\"format\":\"call-records\",\"version\":2}\n".as_slice())
+        );
+        let _ticket = executed(records.begin("reserved:prefrontal", "a", "c", 10));
+        assert_eq!(
+            *storage.writes.lock().unwrap(),
+            [("replace", 2), ("append", 2)]
+        );
+    }
+
+    #[test]
     fn an_empty_journal_does_not_activate_the_capture_format() {
         let storage = InMemoryCallRecordStorage::new();
         storage.replace(b"", 2).unwrap();
         let records = CallRecords::open(Box::new(storage.clone()), 0);
-        assert_eq!(storage.contents().unwrap(), b"");
+        assert_eq!(
+            storage.contents().unwrap(),
+            b"{\"format\":\"call-records\",\"version\":2}\n"
+        );
         let _ticket = executed(records.begin("reserved:prefrontal", "pf:ordinary", "c", 10));
         let written = String::from_utf8(storage.contents().unwrap()).unwrap();
         assert_eq!(
@@ -1994,6 +2304,136 @@ mod tests {
             settlement.effect_status.as_deref(),
             Some("effect_indeterminate")
         );
+    }
+
+    fn last_written_call(storage: &InMemoryCallRecordStorage) -> CallRecord {
+        parse_versioned(&storage.contents().unwrap())
+            .unwrap()
+            .1
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn writer_records_held_consent_even_when_the_reply_outcome_is_ok() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let scope = ScopeIdentity {
+            owner: owner.into(),
+            reference: "scope".into(),
+            scope_epoch: 1,
+        };
+        let ticket = executed(calls.begin_scoped(owner, "held", "chat", Some(scope), 2));
+        calls.hold_consent(owner, "held", "ask-1", 3).unwrap();
+        let frame = reply(json!({
+            "structuredContent": {"outcome": "ok"},
+            "held": {"reason": "consent", "detail": {"ask_id": "ask-1"}},
+        }));
+        let settlement = Settlement::from_reply(
+            &frame,
+            DispatchEvidence {
+                commit_point: true,
+                ..DispatchEvidence::default()
+            },
+        );
+        calls.settle(ticket, settlement, 4);
+        let pending = last_written_call(&storage);
+        assert_eq!(pending.state, CallState::Asked);
+        assert_eq!(pending.outcome.as_deref(), Some("consent_pending"));
+        assert_eq!(pending.refusal_reason, None);
+        assert!(matches!(
+            pending.handoff.unwrap().phase,
+            late::Phase::Pending
+        ));
+
+        calls
+            .finish_consent("ask-1", ConsentEnding::Denied, 5)
+            .unwrap();
+        let denied = last_written_call(&storage);
+        assert_eq!(denied.state, CallState::Asked);
+        assert_eq!(denied.outcome.as_deref(), Some("denied"));
+        assert_eq!(denied.refusal_reason, None);
+    }
+
+    #[test]
+    fn writer_records_login_hold_then_its_late_result() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let scope = ScopeIdentity {
+            owner: owner.into(),
+            reference: "scope".into(),
+            scope_epoch: 1,
+        };
+        let ticket = executed(calls.begin_scoped(owner, "held", "chat", Some(scope.clone()), 2));
+        calls
+            .hold_handoff(owner, "held", "chat", scope, "https://example.com", 3)
+            .unwrap();
+        let frame = reply(json!({"outcome": "login_pending"}));
+        calls.settle(ticket, Settlement::from_reply(&frame, ran()), 4);
+        let pending = last_written_call(&storage);
+        assert_eq!(pending.state, CallState::Started);
+        assert_eq!(pending.outcome.as_deref(), Some("login_pending"));
+        assert_eq!(pending.refusal_reason, None);
+        assert!(matches!(
+            pending.handoff.unwrap().phase,
+            late::Phase::Pending
+        ));
+        assert!(matches!(
+            calls.begin(owner, "held", "chat", 4),
+            Begin::Replay(_)
+        ));
+
+        calls
+            .finish_handoff(owner, "held", HandoffEnding::LoginObserved, 5)
+            .unwrap();
+        let final_record = last_written_call(&storage);
+        assert_eq!(final_record.state, CallState::Replied);
+        assert_eq!(final_record.outcome.as_deref(), Some("login_observed"));
+        assert_eq!(final_record.refusal_reason, None);
+    }
+
+    #[test]
+    fn writer_records_consent_pending_and_never_uses_ok_as_a_refusal_reason() {
+        let storage = InMemoryCallRecordStorage::new();
+        let calls = CallRecords::open(Box::new(storage.clone()), 1);
+        let owner = "reserved:basal";
+        let evidence = DispatchEvidence {
+            commit_point: true,
+            ..DispatchEvidence::default()
+        };
+        for (outcome, detail, state, reason) in [
+            (
+                "consent_pending",
+                json!({"ask_id": "ask-1"}),
+                CallState::Asked,
+                None,
+            ),
+            (
+                "authorization_denied",
+                json!({"detail":{"decision":"declined"}}),
+                CallState::Refused,
+                Some("denied"),
+            ),
+            ("ok", json!({}), CallState::Refused, Some("not_dispatched")),
+        ] {
+            let ticket = executed(calls.begin(owner, outcome, "chat", 2));
+            let mut body = detail;
+            body["outcome"] = json!(outcome);
+            let frame = reply(json!({"structuredContent": body}));
+            calls.settle(ticket, Settlement::from_reply(&frame, evidence), 3);
+            let record = last_written_call(&storage);
+            assert_eq!(record.state, state, "{outcome}");
+            assert_eq!(record.outcome.as_deref(), Some(outcome));
+            assert_eq!(record.refusal_reason.as_deref(), reason, "{outcome}");
+            if outcome == "consent_pending" {
+                let Lookup::Own(snapshot) = calls.lookup_exact(owner, outcome) else {
+                    panic!("missing call")
+                };
+                assert_eq!(snapshot.ask_id.as_deref(), Some("ask-1"));
+            }
+        }
     }
 
     /// `refused` only with proof nothing was dispatched; anything ambiguous is

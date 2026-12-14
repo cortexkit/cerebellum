@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { classifyCommand, resolveParams, runtimeDigest, verifyRuntime } from "../commands.mjs";
-import { RUNTIME_FUNCTION_SHA256 } from "../runtime-functions.mjs";
+import { CHOOSE_OPTION, RUNTIME_FUNCTION_SHA256 } from "../runtime-functions.mjs";
 import { bounded } from "../errors.mjs";
 
 const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
@@ -66,10 +66,10 @@ test("the exact admitted CDP subset excludes broader driver commands", () => {
 });
 
 
-test("browser-adapter declarations match all four pins and a one-byte change refuses", async () => {
+test("caller Runtime declarations match their pins and a one-byte change refuses", async () => {
   const { DECLARATIONS } = await import("./functions-fixture.mjs");
   const protocol = await readFile(new URL("../PROTOCOL.md", import.meta.url), "utf8");
-  const names = ["SELECT", "APPEND_CARET", "HAS_FOCUS", "CHOOSE_OPTION"];
+  const names = ["SELECT", "APPEND_CARET", "HAS_FOCUS"];
   assert.equal(RUNTIME_FUNCTION_SHA256.length, names.length);
   for (const [index, name] of names.entries()) {
     const declaration = DECLARATIONS[name];
@@ -89,13 +89,24 @@ test("browser-adapter declarations match all four pins and a one-byte change ref
   }
 });
 
+test("the isolated-world selection function matches the browser adapter's documented pin", async () => {
+  const { DECLARATIONS } = await import("./functions-fixture.mjs");
+  const protocol = await readFile(new URL("../PROTOCOL.md", import.meta.url), "utf8");
+  const documented = protocol.match(/const CHOOSE_OPTION = ("[^"\n]*");/);
+  assert.equal(CHOOSE_OPTION, DECLARATIONS.CHOOSE_OPTION);
+  assert.equal(CHOOSE_OPTION, JSON.parse(documented[1]));
+  const digest = createHash("sha256").update(CHOOSE_OPTION, "utf8").digest("hex");
+  assert.ok(protocol.includes(`| CHOOSE_OPTION | \`${digest}\` |`));
+  assert.ok(!RUNTIME_FUNCTION_SHA256.includes(digest));
+});
+
 test("terminal read accounting covers frame queries without admitting target mutations", async () => {
   const readOnly = JSON.parse(await readFile(new URL("../terminal-read-only-methods.json", import.meta.url), "utf8"));
   for (const method of ["Accessibility.enable", "DOM.enable", "Runtime.enable", "DOM.getFrameOwner", "DOM.getOuterHTML", "DOM.getContentQuads", "DOM.getNodeForLocation"]) {
     assert.ok(readOnly.includes(method), `${method} must not mark a child read dispatched`);
     assert.equal(classifyCommand({ method, params: {} }), "read");
   }
-  for (const method of ["Input.dispatchMouseEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded", "Extension.wait", "Runtime.callFunctionOn", "Target.setAutoAttach", "Page.createIsolatedWorld", "DOM.newReadMethod"]) {
+  for (const method of ["Input.dispatchMouseEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded", "Extension.wait", "Extension.chooseNativeOption", "Runtime.callFunctionOn", "Target.setAutoAttach", "Page.createIsolatedWorld", "DOM.newReadMethod"]) {
     assert.ok(!readOnly.includes(method), `${method} must not become unconditionally read-only`);
   }
 });

@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/properties/value/uniqueItems",
+  "reason": "schema_unique_items"
+}

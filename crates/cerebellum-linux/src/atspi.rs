@@ -2,13 +2,14 @@
 //! service, enables accessibility, or uses a well-known name for an app.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -35,6 +36,9 @@ const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
 pub const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
+mod focus_history;
+pub use focus_history::{FloorChanges, FocusHistory, FocusReading};
+
 pub type Attributes = HashMap<String, String>;
 type WireObject = (String, OwnedObjectPath);
 type CollectionRule = (
@@ -49,6 +53,8 @@ type CollectionRule = (
     bool,
 );
 pub const STATE_FOCUSED: usize = 12;
+/// Each node needs two calls; one batch can have at most 64 calls in flight.
+pub const MAX_TREE_BATCH_NODES: usize = 32;
 
 #[cfg(feature = "atspi-test-support")]
 pub mod fixture;
@@ -60,6 +66,11 @@ pub(crate) mod reply_fixture;
 pub struct Object {
     pub peer: String,
     pub path: String,
+}
+
+pub struct TreeNodeReading {
+    pub state: Vec<u32>,
+    pub children: Vec<Option<Object>>,
 }
 
 impl Object {
@@ -115,6 +126,17 @@ fn reply_sender(destination: &str, sender: Option<&str>) -> Result<(), Error> {
 pub(crate) enum CallError {
     Method(zbus::names::OwnedErrorName),
     Unreadable,
+    Timeout,
+}
+
+tokio::task_local! {
+    static REPLY_BUDGET: std::time::Duration;
+}
+
+/// Apply a timeout to each D-Bus reply in this read, including batched calls.
+/// The caller still supplies a deadline for the complete operation.
+pub async fn with_reply_budget<T>(budget: std::time::Duration, read: impl Future<Output = T>) -> T {
+    REPLY_BUDGET.scope(budget, read).await
 }
 
 pub(crate) async fn guarded_call<B, R>(
@@ -130,10 +152,15 @@ where
     R: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
     call_destination(destination).map_err(|_| CallError::Unreadable)?;
-    let (reply, error) = match connection
-        .call_method(Some(destination), path, Some(interface), method, body)
-        .await
-    {
+    let response = connection.call_method(Some(destination), path, Some(interface), method, body);
+    let result = if let Ok(budget) = REPLY_BUDGET.try_with(|budget| *budget) {
+        tokio::time::timeout(budget, response)
+            .await
+            .map_err(|_| CallError::Timeout)?
+    } else {
+        response.await
+    };
+    let (reply, error) = match result {
         Ok(reply) => (reply, None),
         Err(zbus::Error::MethodError(name, _, reply)) => (reply, Some(name)),
         // zbus converts standard freedesktop.org D-Bus errors (including
@@ -174,6 +201,7 @@ pub(crate) async fn unique_owner(connection: &Connection, name: &str) -> Result<
 impl From<CallError> for Error {
     fn from(error: CallError) -> Self {
         match error {
+            CallError::Timeout => Self::Timeout,
             CallError::Method(name)
                 if matches!(
                     name.as_str(),
@@ -205,6 +233,12 @@ pub fn bounded<T>(
 
 #[derive(Clone, Debug)]
 pub struct Bus(Connection, DaemonPeer, Arc<SocketPeerProcess>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DaemonImage {
+    pub executable: VerifiedApp,
+    pub deleted_library: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonPeer {
@@ -334,8 +368,13 @@ impl Bus {
         self.2.procfs.read_thread_group_ids()
     }
 
-    pub fn read_daemon_identity(&self, identity: &IdentityReader) -> Result<VerifiedApp, Refusal> {
-        self.2.read(|proc| identity.prove_in(proc))
+    pub fn read_daemon_image(&self, identity: &IdentityReader) -> Result<DaemonImage, Refusal> {
+        self.2
+            .read(|proc| identity.read_daemon_image(proc))
+            .map(|(executable, deleted_library)| DaemonImage {
+                executable,
+                deleted_library,
+            })
     }
 
     pub fn read_app_identity(
@@ -453,11 +492,16 @@ impl Bus {
         if !object.is_unique() {
             return Err(Error::Unreadable);
         }
+        #[cfg(feature = "atspi-test-support")]
+        if fixture::credentials_fail(self.1.pid, &object.peer) {
+            return Err(Error::Unreadable);
+        }
         let mut credentials: HashMap<String, OwnedVariant> = match self
             .daemon("GetConnectionCredentials", &(&object.peer,))
             .await
         {
             Ok(credentials) => credentials,
+            Err(Error::Timeout) => return Err(Error::Timeout),
             Err(error) => {
                 // Daemons can use different error names for missing
                 // credentials. Only absence of the unique name proves
@@ -473,8 +517,21 @@ impl Bus {
             .ok_or(Error::Unreadable)
     }
 
+    /// Read the daemon's Unix PID without requesting its full credential record.
+    pub async fn unix_pid(&self, object: &Object) -> Result<u32, Error> {
+        if !object.is_unique() {
+            return Err(Error::Unreadable);
+        }
+        self.daemon("GetConnectionUnixProcessID", &(&object.peer,))
+            .await
+    }
+
     pub async fn children(&self, object: &Object) -> Result<Vec<Option<Object>>, Error> {
-        let children: Vec<WireObject> = self.object(object, ACCESSIBLE, "GetChildren", &()).await?;
+        let children: Vec<WireObject> = desk_step!(
+            "AT-SPI",
+            "Accessible.GetChildren",
+            self.object(object, ACCESSIBLE, "GetChildren", &()).await
+        )?;
         Ok(children
             .into_iter()
             .map(|child| Object::from_wire(child, &object.peer))
@@ -482,7 +539,11 @@ impl Bus {
     }
 
     pub async fn parent(&self, object: &Object) -> Result<Option<Object>, Error> {
-        let value: OwnedVariant = self.property(object, ACCESSIBLE, "Parent").await?;
+        let value: OwnedVariant = desk_step!(
+            "AT-SPI",
+            "Properties.Get(Accessible.Parent)",
+            self.property(object, ACCESSIBLE, "Parent").await
+        )?;
         let value = WireObject::try_from(value).map_err(|_| Error::Unreadable)?;
         Ok(Object::from_wire(value, &object.peer))
     }
@@ -491,9 +552,22 @@ impl Bus {
         self.property(object, ACCESSIBLE, "Name").await
     }
 
+    pub async fn toolkit_name(&self, root: &Object) -> Result<String, Error> {
+        self.property(root, "org.a11y.atspi.Application", "ToolkitName")
+            .await
+    }
+
     pub async fn role(&self, object: &Object) -> Result<(u32, String), Error> {
-        let raw = self.object(object, ACCESSIBLE, "GetRole", &()).await?;
-        let name: String = self.object(object, ACCESSIBLE, "GetRoleName", &()).await?;
+        let raw = desk_step!(
+            "AT-SPI",
+            "Accessible.GetRole",
+            self.object(object, ACCESSIBLE, "GetRole", &()).await
+        )?;
+        let name: String = desk_step!(
+            "AT-SPI",
+            "Accessible.GetRoleName",
+            self.object(object, ACCESSIBLE, "GetRoleName", &()).await
+        )?;
         if raw == 0 || name.is_empty() {
             return Err(Error::Unreadable);
         }
@@ -501,11 +575,66 @@ impl Bus {
     }
 
     pub async fn attributes(&self, object: &Object) -> Result<Attributes, Error> {
-        self.object(object, ACCESSIBLE, "GetAttributes", &()).await
+        desk_step!(
+            "AT-SPI",
+            "Accessible.GetAttributes",
+            self.object(object, ACCESSIBLE, "GetAttributes", &()).await
+        )
     }
 
     pub async fn state(&self, object: &Object) -> Result<Vec<u32>, Error> {
-        self.object(object, ACCESSIBLE, "GetState", &()).await
+        desk_step!(
+            "AT-SPI",
+            "Accessible.GetState",
+            self.object(object, ACCESSIBLE, "GetState", &()).await
+        )
+    }
+
+    /// Return raw state and child references in input order. Keep the calls in
+    /// this future so dropping it at the caller's deadline stops the batch.
+    pub async fn read_tree_batch(
+        &self,
+        objects: &[&Object],
+    ) -> Result<Vec<TreeNodeReading>, Error> {
+        if objects.len() > MAX_TREE_BATCH_NODES {
+            return Err(Error::Unreadable);
+        }
+        let mut batch: Vec<_> = objects
+            .iter()
+            .map(|&object| {
+                let call = Box::pin(async move {
+                    let (state, children) =
+                        tokio::try_join!(self.state(object), self.children(object))?;
+                    Ok::<_, Error>(TreeNodeReading { state, children })
+                });
+                (Some(call), None)
+            })
+            .collect();
+        poll_fn(|cx| {
+            let mut waiting = false;
+            for (call, reply) in &mut batch {
+                if let Some(pending) = call {
+                    match pending.as_mut().poll(cx) {
+                        Poll::Pending => waiting = true,
+                        Poll::Ready(result) => {
+                            *reply = Some(result?);
+                            *call = None;
+                        }
+                    }
+                }
+            }
+            if waiting {
+                Poll::Pending
+            } else {
+                Poll::Ready(
+                    batch
+                        .iter_mut()
+                        .map(|(_, reply)| reply.take().ok_or(Error::Unreadable))
+                        .collect(),
+                )
+            }
+        })
+        .await
     }
 
     /// Ask for up to two matches so callers can distinguish sole focus from ambiguity.
@@ -525,14 +654,17 @@ impl Bus {
             MATCH_ALL,
             false,
         );
-        let references: Vec<WireObject> = self
-            .object(
+        let references: Vec<WireObject> = desk_step!(
+            "AT-SPI",
+            "Collection.GetMatches",
+            self.object(
                 root,
                 COLLECTION,
                 "GetMatches",
                 &(rule, SORT_CANONICAL, 2_i32, true),
             )
-            .await?;
+            .await
+        )?;
         Ok(references
             .into_iter()
             .map(|object| Object::from_wire(object, &root.peer))
@@ -664,6 +796,18 @@ mod tests {
                 assert_eq!(result, Err(Error::Unreadable), "sender {sender:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "atspi-test-support")]
+    async fn selected_bus_id_mismatch_refuses_an_otherwise_proven_daemon() {
+        let selected = fixture::TestAtspiBus::start().await;
+        let unrelated = fixture::TestAtspiBus::start().await;
+        assert!(Bus::connect(&selected.selected).await.is_ok());
+        assert_ne!(selected.selected.id, unrelated.selected.id);
+        let mut mismatched = selected.selected.clone();
+        mismatched.id = unrelated.selected.id.clone();
+        assert!(matches!(Bus::connect(&mismatched).await, Err(Error::Stale)));
     }
 
     #[tokio::test]

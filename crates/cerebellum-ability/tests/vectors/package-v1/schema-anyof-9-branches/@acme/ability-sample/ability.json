@@ -1,0 +1,115 @@
+{
+  "format": "ck-ability/1",
+  "name": "@acme/ability-sample",
+  "version": "1.0.0",
+  "title": "Package sample",
+  "operations": [
+    {
+      "name": "sample.read",
+      "title": "Read the sample",
+      "summary": "Returns an empty result.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "enum": [
+                  0
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  1
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  2
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  3
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  4
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  5
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  6
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  7
+                ]
+              },
+              {
+                "type": "integer",
+                "enum": [
+                  8
+                ]
+              }
+            ]
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "reach": {
+    "apps": [
+      {
+        "title": "Alpha",
+        "windows": {
+          "publisher": "Acme",
+          "exe": "alpha.exe"
+        }
+      },
+      {
+        "title": "Zulu",
+        "linux": {
+          "desktop_id": "zulu.desktop"
+        }
+      }
+    ],
+    "sites": [
+      "https://localhost",
+      "https://example.com:8443",
+      "https://192.0.2.1"
+    ],
+    "stores": [
+      "cap/mail.read@1",
+      "cap/calendar.read@1"
+    ]
+  },
+  "platforms": [
+    "linux",
+    "windows"
+  ]
+}

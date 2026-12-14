@@ -1,12 +1,31 @@
 import { bounded, Refusal } from "./errors.mjs";
 import { diagnosticErrorMessage, diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 
-export const observerUnavailable = () => new Refusal("observer_unavailable", "The interaction observer is unavailable; take a fresh read after the page commits. If it stays unavailable, restore extension access or reload the page.");
-const markUnavailable = record => {
+const observerProblems = new Map(Object.entries({
+  baseline_changed: "The observer no longer matches the saved read.",
+  document_changed: "The tab's frame documents changed during observation.",
+  frame_list_unavailable: "Chrome did not supply a usable frame list.",
+  history_gap: "The observer could not account for all recorded input.",
+  host_access_unavailable: "The extension could not access a live frame.",
+  no_receiver: "Chrome found no interaction observer in a live frame.",
+  observer_replaced: "The observer instance changed instead of continuing the saved observation.",
+  port_closed: "The observer's message port closed before it answered.",
+  sample_failed: "Chrome could not sample a live frame's interaction observer.",
+  sample_timeout: "A live frame's interaction observer did not answer before the deadline.",
+}));
+export const observerUnavailable = (problem = "baseline_changed") => new Refusal("observer_unavailable", `${observerProblems.get(problem)} Take a fresh read before sending input. If the observer still cannot answer, check the extension's site access or reload the page.`, { observer_problem: problem });
+const markUnavailable = (record, problem = "sample_failed") => {
   if (!record.coverageLost) record.continuity += 1;
   record.coverageLost = true;
   record.available = false;
+  record.observerProblem = problem;
 };
+
+const problemForMessage = reason => ({
+  no_receiver: "no_receiver", port_closed: "port_closed", frame_removed: "document_changed",
+  host_permission_missing: "host_access_unavailable", access_denied: "host_access_unavailable",
+  dispatch_deadline: "sample_timeout",
+})[reason] ?? "sample_failed";
 
 // The trusted event types sentinel.js counts. Keep this list identical to its
 // `types` (a test compares them): a cause code names only one of these.
@@ -69,8 +88,13 @@ export class InteractionEpochs {
   async observe(message, sender) {
     if (!sender.tab || sender.id !== this.chrome.runtime.id) return;
     try { await this.tabs.eligible(sender.tab.id); } catch { return; }
+    const record = this.record(sender.tab.id);
+    const confirmed = record.confirmedDocuments.get(sender.frameId);
+    // Chrome can deliver a message from the previous document after the new
+    // document answered a read. Only a direct sample can confirm a new document.
+    if (confirmed && sender.documentId && sender.documentId !== confirmed) return;
     try { this.accept(sender.tab.id, sender.frameId, message); }
-    catch (error) { markUnavailable(this.record(sender.tab.id)); throw error; }
+    catch (error) { markUnavailable(record, "history_gap"); throw error; }
   }
 
   accept(tabId, frameId, observation) {
@@ -105,22 +129,22 @@ export class InteractionEpochs {
     record.documents.set(frameId, { documentId: observation.documentId, sequence, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
   }
 
-    async sample(tabId, stage = "sample", recover = false) {
+  async sample(tabId, stage = "sample", recover = false) {
     await this.tabs.eligible(tabId);
     const record = this.record(tabId);
-    if (!recover && record.coverageLost) throw observerUnavailable();
+    if (!recover && record.coverageLost) throw observerUnavailable(record.observerProblem);
     const generation = record.navigationGeneration;
     let frames;
     try { frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch"); }
     catch (error) {
       probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_list", reason: diagnosticReason(error) });
-      markUnavailable(record);
-      throw observerUnavailable();
+      markUnavailable(record, "frame_list_unavailable");
+      throw observerUnavailable(record.observerProblem);
     }
     if (!frames?.length || frames.length > 256 || frames.some(frame => !Number.isSafeInteger(frame.frameId) || frame.frameId < 0)) {
-      markUnavailable(record);
+      markUnavailable(record, "frame_list_unavailable");
       probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_list", reason: frames?.length ? "observer_unavailable" : "no_frames", frameCount: frames?.length ?? 0 });
-      throw observerUnavailable();
+      throw observerUnavailable(record.observerProblem);
     }
     const live = new Set(frames.map(frame => frame.frameId));
     for (const id of record.documents.keys()) {
@@ -128,43 +152,65 @@ export class InteractionEpochs {
     }
     for (const frame of frames) {
       await this.tabs.eligible(tabId);
-      const request = () => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch");
+      const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+      const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
       catch (error) {
-        const reason = diagnosticReason(error);
+        let reason = diagnosticReason(error);
         probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_message", frameId: frame.frameId, reason });
-        markUnavailable(record);
-        // A fresh read may repair a missing receiver once. Input checks never
-        // reinstall: events since the saved read may have gone unobserved, so
-        // only a new successful read may establish another input baseline.
-        if (!recover || !["no_receiver", "port_closed"].includes(reason)) throw observerUnavailable();
-        await this.install(tabId, frame.frameId, frame.documentId, true);
-        try { observation = await request(); }
-        catch (retryError) {
-          probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_message", frameId: frame.frameId, reason: diagnosticReason(retryError) });
-          throw observerUnavailable();
+        const transient = ["no_receiver", "port_closed"].includes(reason);
+        if (transient && frame.documentId && saved && record.confirmedDocuments.get(frame.frameId) === frame.documentId && !record.coverageLost) {
+          // A dropped reply is not necessarily lost coverage. Ask the same
+          // Chrome document once, without injecting or rebinding its observer.
+          await this.tabs.eligible(tabId);
+          try { observation = await request(250); }
+          catch (retryError) { reason = diagnosticReason(retryError); }
+          if (observation && observation.documentId !== saved.documentId) {
+            markUnavailable(record, "observer_replaced");
+            throw observerUnavailable(record.observerProblem);
+          }
+          if (observation && (observation.sequence < saved.sequence || observation.observedAt < saved.observedAt)) {
+            markUnavailable(record, "history_gap");
+            throw observerUnavailable(record.observerProblem);
+          }
+        }
+        if (!observation) {
+          markUnavailable(record, problemForMessage(reason));
+          // Only a new read may repair a missing receiver and establish a new
+          // baseline. Input never reinstalls an observer.
+          if (!recover || !["no_receiver", "port_closed"].includes(reason)) throw observerUnavailable(record.observerProblem);
+          if (!await this.install(tabId, frame.frameId, frame.documentId, true)) throw observerUnavailable(record.observerProblem);
+          await this.tabs.eligible(tabId);
+          try { observation = await request(); }
+          catch (retryError) {
+            probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_message", frameId: frame.frameId, reason: diagnosticReason(retryError) });
+            markUnavailable(record, problemForMessage(diagnosticReason(retryError)));
+            throw observerUnavailable(record.observerProblem);
+          }
         }
       }
       const previous = record.documents.get(frame.frameId);
       try { this.accept(tabId, frame.frameId, observation); }
       catch (error) {
-        markUnavailable(record);
+        markUnavailable(record, "history_gap");
         probeReadDiagnostic("sample_failed", { tabId, stage, step: "observation", frameId: frame.frameId,
           reason: diagnosticReason(error), enabled: observation?.enabled, sequence: observation?.sequence,
           previousSequence: previous?.sequence, historyLength: Array.isArray(observation?.interactions) ? observation.interactions.length : undefined,
           sameDocument: typeof observation?.documentId === "string" && observation.documentId === previous?.documentId });
-        throw observerUnavailable();
+        throw observerUnavailable(record.observerProblem);
       }
     }
     await this.tabs.eligible(tabId);
     if (generation !== record.navigationGeneration) {
-      markUnavailable(record);
-      throw observerUnavailable();
+      markUnavailable(record, "document_changed");
+      throw observerUnavailable(record.observerProblem);
     }
+    if (!recover && record.coverageLost) throw observerUnavailable(record.observerProblem);
     record.available = true;
     record.confirmedDocuments = new Map(frames.map(frame => [frame.frameId, frame.documentId]));
     if (recover) record.coverageLost = false;
+    delete record.observerProblem;
     const sampledThrough = Math.min(...[...record.documents.values()].map(document => document.observedAt));
     record.actions = record.actions.filter(action => action.end === null || action.end > sampledThrough);
     return record.epoch;
@@ -176,7 +222,7 @@ export class InteractionEpochs {
     if (frameId === undefined) {
       let frames;
       try { frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch"); }
-      catch { markUnavailable(record); return false; }
+      catch { markUnavailable(record, "frame_list_unavailable"); return false; }
       if (!frames?.length || frames.length > 256 || frames.some(frame => !Number.isSafeInteger(frame.frameId) || frame.frameId < 0)) { markUnavailable(record); return false; }
       const installed = await Promise.all(frames.map(frame => this.install(tabId, frame.frameId, frame.documentId)));
       return installed.every(Boolean);
@@ -218,7 +264,7 @@ export class InteractionEpochs {
           if (["http:", "https:"].includes(url.protocol)) allowed = await bounded(this.chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }), "dispatch");
         } catch { /* Unknown host access cannot authorize injection. */ }
         probeReadDiagnostic("observer_access", { tabId, frameId, documentKind, allowed, attempt: attempts.count });
-        if (!allowed) { markUnavailable(record); return false; }
+        if (!allowed) { markUnavailable(record, "host_access_unavailable"); return false; }
         await this.tabs.eligible(tabId);
         if (this.records.get(tabId) !== record || record.installAttempts.get(slot) !== attempts) return false;
         attempts.count += 1;
@@ -230,7 +276,7 @@ export class InteractionEpochs {
           attempts.installed = true;
           return true;
         } catch (error) {
-          if (record.installAttempts.get(slot) === attempts) markUnavailable(record);
+          if (record.installAttempts.get(slot) === attempts) markUnavailable(record, problemForMessage(diagnosticReason(error)));
           // A late injection may finish after withdrawal's first disable. This
           // release-only cleanup targets that document and reads no page state.
           if (!this.tabs.tabs.has(tabId)) {
@@ -256,7 +302,7 @@ export class InteractionEpochs {
     if (documentId) {
       let frames;
       try { frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch"); }
-      catch { markUnavailable(record); return false; }
+      catch { markUnavailable(record, "frame_list_unavailable"); return false; }
       const live = frames?.find(frame => frame.frameId === frameId);
       if (live?.documentId && live.documentId !== documentId) return false;
     }
@@ -267,7 +313,7 @@ export class InteractionEpochs {
       return this.install(tabId, frameId, documentId);
     }
     record.navigationGeneration += 1;
-    markUnavailable(record);
+    markUnavailable(record, "document_changed");
     // Coverage is tab-wide: a new child document invalidates the saved read,
     // but only that child's receiver is installed. The parent is not disabled.
     probeReadDiagnostic("observer_commit", { tabId, frameId, invalidated: true, continuity: record.continuity });

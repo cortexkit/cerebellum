@@ -185,6 +185,11 @@ person_metadata_test!(
     "open_grant",
     json!({"browser":"user","outcome":"ok","origin":"https://requested.example"})
 );
+person_metadata_test!(
+    person_action_report_kind_does_not_mark,
+    "click",
+    json!({"browser":"user","outcome":"ok","input_dispatched":true,"state_report":"diff"})
+);
 
 macro_rules! person_content_test {
     ($name:ident, $action:literal, $payload:expr) => {
@@ -218,6 +223,12 @@ person_content_test!(
     person_snapshot_marks,
     "snapshot",
     json!({"browser":"user","outcome":"ok","state_text":"private page"})
+);
+person_content_test!(
+    person_action_report_text_marks,
+    "click",
+    json!({"browser":"user","outcome":"ok","input_dispatched":true,
+        "state_report":"diff","state_text":"+ heading private page text"})
 );
 person_content_test!(
     person_screenshot_marks,
@@ -794,7 +805,7 @@ async fn legacy_private_content_mark_answers_for_the_current_prefrontal_session(
         stamp.owner = principal("prefrontal").unwrap();
         let new = facts("prefrontal").with_scope(Some(stamp));
         assert!(new.agent_project_id_attested);
-        let scope_ref = private_content::capture_scope(&new).unwrap();
+        let scope_ref = new.scope.as_ref().unwrap().scope_ref.clone();
         planes.routes.insert(1, 1, new);
         assert_eq!(
             query(&planes, &scope_ref).await,
@@ -1074,8 +1085,7 @@ async fn a_corrupt_store_is_never_written_over_and_stays_marked() {
         &tx,
         &planes.health,
         &planes.routes,
-        None,
-        Some(&planes.private_content),
+        Some(&planes),
     )
     .await
     .unwrap();
@@ -1301,8 +1311,7 @@ async fn broca_bind_is_management_only_and_queries_do_not_wait_for_browser_work(
             &tx,
             &planes.health,
             &planes.routes,
-            None,
-            Some(&planes.private_content),
+            Some(&planes),
         )
         .await
         .unwrap();
@@ -1419,7 +1428,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             .record("fixture", "default", "https://example.com")
             .unwrap();
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        mint_image_handle(&planes, &capture_facts, &mut image);
+        crate::image_handles::mint_reply(&planes, &capture_facts, &mut image);
         let handle = image["image_handle"]
             .as_str()
             .expect("minted handle")
@@ -1449,7 +1458,8 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
         assert_eq!(query(&planes, "head").await["sources"], json!([source]));
 
         planes.routes.insert(8, 1, facts("broca"));
-        handle_route_request(
+        assert!(planes.scopes.control.connect(&tx));
+        let dispatch = handle_route_request(
             request(
                 8,
                 json!({"method":"image.resolve", "params":{
@@ -1458,9 +1468,33 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             ),
             &tx,
             &planes,
-        )
-        .await
-        .unwrap();
+        );
+        let answer_describes = async {
+            for scope_ref in ["withheld", "head"] {
+                let query = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (query.header.ty, query.header.channel),
+                    (FrameType::Request, 0)
+                );
+                let request: Value = serde_json::from_slice(&query.body).unwrap();
+                assert_eq!(request["ref"], scope_ref);
+                assert!(planes.scopes.control.deliver(
+                    query.header.corr,
+                    scope_watch::ControlAnswer::Response(json!({
+                        "op":"scope.describe", "status":"live", "scope_epoch":1,
+                        "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                        "scope": ScopeStamp::new(
+                            principal("prefrontal").unwrap(), scope_ref, 1, ScopeKind::Head,
+                        ),
+                    }))
+                ));
+            }
+        };
+        let (dispatched, ()) = tokio::join!(dispatch, answer_describes);
+        dispatched.unwrap();
         let resolved = rx.recv().await.unwrap();
         assert!(resolved.header.flags.is_binary());
         assert!(resolved.body.ends_with(b"pixels"));
@@ -1470,74 +1504,83 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
 
 #[tokio::test]
 async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
-    use journal::call_records::{Begin, DispatchEvidence, ScopeIdentity, Settlement};
-    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
-    let original = run(&planes, "original-run", 2);
-    run(&planes, "receiving-run", 3);
-    let now = wall_clock_ms();
-    let Begin::Execute(ticket) = planes.calls.begin_scoped(
-        "reserved:basal",
-        "private-replay",
-        "conversation",
-        original.scope.as_ref().map(ScopeIdentity::from_stamp),
-        now,
-    ) else {
-        panic!("new call")
+    use journal::call_records::{
+        Begin, CallScope, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
     };
-    let stored = Frame::build(
-        FrameType::Response,
-        control_flags(),
-        2,
-        1,
-        1,
-        serde_json::to_vec(&json!({"outcome":"ok","browser":"user","state_text":"retained page"}))
+    for withdraw in [false, true] {
+        let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        let original = run(&planes, "original-run", 2);
+        let now = wall_clock_ms();
+        let Begin::Execute(ticket) = planes.calls.begin_tool(
+            "reserved:basal",
+            "private-replay",
+            &original.identity.conversation_key,
+            CallScope::Recorded(original.scope.as_ref().map(ScopeIdentity::from_stamp)),
+            Default::default(),
+            now,
+            Some(ReplayTool {
+                name: Some(flat_tools::BROWSER_USE.into()),
+                agent: Some(original.identity.agent_project_id.clone()),
+                action: ReplayAction::UserBrowser {
+                    action: "snapshot".into(),
+                    capability: Some(browser::SNAPSHOT.into()),
+                },
+            }),
+        ) else {
+            panic!("new call")
+        };
+        let stored = Frame::build(
+            FrameType::Response,
+            control_flags(),
+            2,
+            1,
+            1,
+            serde_json::to_vec(
+                &json!({"outcome":"ok","browser":"user","state_text":"retained page"}),
+            )
             .unwrap(),
-    )
-    .unwrap();
-    planes.calls.settle(
-        ticket,
-        Settlement::from_reply(
-            &stored,
-            DispatchEvidence {
-                committed: true,
-                ..Default::default()
-            },
-        ),
-        now,
-    );
-    let (tx, mut rx) = mpsc::channel(8);
-    handle_keyed_tool_request(request(3, json!({"name":"browser_use","call_key":"private-replay","arguments":{"browser":"user","action":"snapshot"}})), &tx, &planes).await.unwrap();
-    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
-    assert_eq!(
-        query(&planes, "receiving-run").await["sources"],
-        json!(["person_browser"])
-    );
-    // The receiving run's read also marks the head both runs belong to, so
-    // the original run now inherits it through that head.
-    assert_eq!(
-        query(&planes, "head").await["sources"],
-        json!(["person_browser"])
-    );
-    let own_runs = || planes.private_content.state_for_test().1;
-    assert!(!own_runs().contains(&"original-run".to_owned()));
-    for _ in 0..2 {
-        handle_keyed_tool_request(
-            request(
-                2,
-                json!({"name":"tool.withdraw","arguments":{"call_key":"private-replay"}}),
-            ),
-            &tx,
-            &planes,
         )
-        .await
         .unwrap();
-        let answer: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
-        assert_eq!(answer["answer"], "completed");
+        planes.calls.settle(
+            ticket,
+            Settlement::from_reply(
+                &stored,
+                DispatchEvidence {
+                    committed: true,
+                    ..Default::default()
+                },
+            ),
+            now,
+        );
+        let call = if withdraw {
+            json!({"name":"tool.withdraw","arguments":{"call_key":"private-replay"}})
+        } else {
+            json!({"name":"browser_use","call_key":"private-replay","arguments":{"browser":"user","action":"snapshot"}})
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        for _ in 0..2 {
+            handle_keyed_tool_request(request(2, call.clone()), &tx, &planes)
+                .await
+                .unwrap();
+            let frame = rx.recv().await.unwrap();
+            assert_eq!(frame.header.ty, FrameType::Response);
+            let answer: Value = serde_json::from_slice(&frame.body).unwrap();
+            if withdraw {
+                assert_eq!(answer["answer"], "completed");
+            } else {
+                assert_eq!(answer["state_text"], "retained page");
+            }
+        }
+        assert_eq!(
+            query(&planes, "head").await["sources"],
+            json!(["person_browser"])
+        );
+        assert!(planes
+            .private_content
+            .state_for_test()
+            .1
+            .contains(&"original-run".to_owned()));
     }
-    assert!(
-        own_runs().contains(&"original-run".to_owned()),
-        "the withdraw answer marks the run that received it"
-    );
 }
 
 fn marker(scratch: &Scratch) -> PathBuf {
@@ -1653,41 +1696,37 @@ async fn a_marker_that_cannot_be_written_fails_closed() {
     );
 }
 
-/// Retained replies are found by principal and call key alone, so a reply
-/// read through a signed-in profile can be replayed on a route whose own
-/// profile is clean. It still marks as a signed-in site.
+/// A retained reply still marks as signed-in content when the original
+/// caller has since replaced the signed-in profile with a clean one.
 #[tokio::test]
-async fn a_replayed_own_browser_reply_marks_whatever_the_receiving_profile() {
-    use journal::call_records::{Begin, DispatchEvidence, ScopeIdentity, Settlement};
+async fn a_replayed_own_browser_reply_marks_after_the_profile_is_replaced() {
+    use journal::call_records::{
+        Begin, CallScope, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
+    };
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
-    let mut signed_in = scoped("route-a", ScopeKind::Head);
-    signed_in.principal = principal("basal");
-    signed_in.identity.agent_project_id = "agent-a".into();
-    let mut clean = scoped("route-b", ScopeKind::Head);
-    clean.principal = principal("basal");
-    clean.identity.agent_project_id = "agent-b".into();
-    planes.routes.insert(2, 1, signed_in.clone());
-    planes.routes.insert(3, 1, clean.clone());
+    let caller = scoped("route-a", ScopeKind::Head);
+    let agent = &caller.identity.agent_project_id;
     planes
         .signed_in
-        .initialize_profile("agent-a", "default", "uuid-a", true)
+        .initialize_profile(agent, "default", "uuid-a", true)
         .unwrap();
     planes
         .signed_in
-        .record("agent-a", "default", "https://accounts.example.com")
-        .unwrap();
-    // An explicit record of a fresh profile: known to hold no login.
-    planes
-        .signed_in
-        .initialize_profile("agent-b", "default", "uuid-b", true)
+        .record(agent, "default", "https://accounts.example.com")
         .unwrap();
     let now = wall_clock_ms();
-    let Begin::Execute(ticket) = planes.calls.begin_scoped(
-        "reserved:basal",
+    let Begin::Execute(ticket) = planes.calls.begin_tool(
+        "reserved:prefrontal",
         "own-replay",
-        "conversation",
-        signed_in.scope.as_ref().map(ScopeIdentity::from_stamp),
+        &caller.identity.conversation_key,
+        CallScope::Recorded(caller.scope.as_ref().map(ScopeIdentity::from_stamp)),
+        Default::default(),
         now,
+        Some(ReplayTool {
+            name: Some(flat_tools::BROWSER_USE.into()),
+            agent: Some(agent.clone()),
+            action: ReplayAction::Plane(browser::SNAPSHOT.into()),
+        }),
     ) else {
         panic!("new call")
     };
@@ -1714,6 +1753,12 @@ async fn a_replayed_own_browser_reply_marks_whatever_the_receiving_profile() {
         ),
         now,
     );
+    planes
+        .signed_in
+        .initialize_profile(agent, "default", "uuid-b", true)
+        .unwrap();
+    assert!(!planes.signed_in.has_login_evidence(agent, "default"));
+    planes.routes.insert(3, 1, caller);
     let (tx, mut rx) = mpsc::channel(8);
     handle_keyed_tool_request(
         request(
@@ -1731,7 +1776,7 @@ async fn a_replayed_own_browser_reply_marks_whatever_the_receiving_profile() {
         "{delivered}"
     );
     assert_eq!(
-        query(&planes, "route-b").await["sources"],
+        query(&planes, "route-a").await["sources"],
         json!(["signed_in_site"])
     );
 }

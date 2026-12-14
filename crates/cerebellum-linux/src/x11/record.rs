@@ -5,7 +5,7 @@ use x11rb::protocol::xproto::{self, ButtonPressEvent};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse as _;
 
-use super::{BoundedStream, Connection, Error};
+use super::{operation_scope, BoundedStream, Connection, Error};
 
 #[cfg(test)]
 #[path = "record_tests.rs"]
@@ -40,6 +40,7 @@ pub struct ButtonDelivery {
 
 impl Connection {
     pub fn button_recorder(&self) -> Result<ButtonRecorder, Error> {
+        let _operation = operation_scope();
         #[cfg(all(feature = "x11-test-support", debug_assertions))]
         if self.button_probe.lock().unwrap().omit_record {
             return Err(Error::Connection);
@@ -50,7 +51,14 @@ impl Connection {
         if version.major_version != 1 || version.minor_version < 13 {
             return Err(Error::Unreadable);
         }
-        let (data, _) = Self::open_wire(&self.display, self.authority.as_deref())?;
+        #[cfg(not(test))]
+        let super::WireSource::Proven(server) = &self.source;
+        #[cfg(test)]
+        let super::WireSource::Proven(server) = &self.source
+        else {
+            return Err(Error::Connection);
+        };
+        let (data, _) = Self::open_wire(server)?;
         Ok(ButtonRecorder(data))
     }
 }
@@ -110,6 +118,10 @@ impl Drop for Context<'_> {
 }
 
 impl ButtonCapture<'_> {
+    pub(super) fn controlled_by(&self, connection: &Connection) -> bool {
+        std::ptr::eq(self.context.control, connection)
+    }
+
     pub fn stop(&mut self) -> Result<(), Error> {
         self.context.stop()
     }

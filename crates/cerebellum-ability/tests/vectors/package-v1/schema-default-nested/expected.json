@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/properties/value/properties/inner/default",
+  "reason": "schema_default_placement"
+}

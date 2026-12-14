@@ -1931,13 +1931,23 @@ pub trait PlatformDriver {
 /// read there can be compared with it.
 pub trait FrontingRestoreHost: Send {
     /// Linux restores exact window records, not the process named in the
-    /// obligation. Returning a decision consumes the obligation's only restore.
+    /// request. If the request is unconfirmed, a bounded watch can still
+    /// look for the delayed window activation after the reply.
     #[cfg(target_os = "linux")]
     fn restore_x11(
         &mut self,
         _confirmed: bool,
         _permit: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::dispatch::RestoreOutcome> {
+    ) -> Option<linux::input::bracket::X11RestoreDecision> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_late_x11(
+        &mut self,
+        _bound: std::time::Duration,
+        _stopped: &dyn Fn() -> bool,
+    ) -> Option<linux::input::bracket::LateRestore> {
         None
     }
 

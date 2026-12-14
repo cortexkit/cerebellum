@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::snapshot_store::{
-    AxRecord, BackendNodeIdentity, BrowserSnapshotStore, CommittedDocument, RefRecord,
+    AxRecord, BackendNodeIdentity, BrowserSnapshotStore, CommittedDocument, RefRecord, TextSnapshot,
 };
 
 use super::state_text::NodeFacts;
@@ -213,6 +213,27 @@ impl StableRefs {
 
     pub fn shown(&self, reference: &str) -> Option<&ShownRef> {
         self.shown.get(reference)
+    }
+
+    pub fn action_ref<'a>(
+        &'a self,
+        snapshot: &'a TextSnapshot,
+        reference: &str,
+    ) -> Option<&'a RefRecord> {
+        snapshot
+            .refs
+            .iter()
+            .find(|record| record.captured.reference == reference)
+            .or_else(|| {
+                let shown = self.shown(reference)?;
+                // Only printed, retained refs may cross views. Keep the original
+                // classification so input still has to revalidate that exact target.
+                (shown.epoch == snapshot.document_epoch
+                    && snapshot.source_document.is_some()
+                    && shown.record.backend_identity.is_some()
+                    && shown.document == snapshot.source_document)
+                    .then_some(&shown.record)
+            })
     }
 
     pub fn resolves(

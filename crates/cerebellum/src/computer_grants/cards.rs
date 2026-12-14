@@ -45,7 +45,11 @@ impl ComputerGrants {
     }
 }
 
-pub(super) fn render_options(need: &GrantNeed, offered: &[&str]) -> Vec<ConsentOption> {
+pub(super) fn render_options(
+    need: &GrantNeed,
+    offered: &[&str],
+    #[cfg(takeover_timed_approval_reviewed)] timed_app: Option<&str>,
+) -> Vec<ConsentOption> {
     let app = match need {
         GrantNeed::App { display_name, .. } => display_name.as_str(),
         GrantNeed::Takeover => "the computer",
@@ -61,14 +65,21 @@ pub(super) fn render_options(need: &GrantNeed, offered: &[&str]) -> Vec<ConsentO
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),
-                ALLOW_ONCE => ConsentOption::grant(
-                    *id,
-                    if matches!(need, GrantNeed::Takeover) {
+                ALLOW_ONCE => {
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    if let Some(app) = timed_app {
+                        return Some(ConsentOption::grant(
+                            *id,
+                            format!("Allow in {app} for 30 minutes"),
+                        ));
+                    }
+                    let label = if matches!(need, GrantNeed::Takeover) {
                         "Allow this takeover once"
                     } else {
                         "Allow this call once"
-                    },
-                ),
+                    };
+                    ConsentOption::grant(*id, label)
+                }
                 COMPUTER_30M => ConsentOption::grant(*id, "Use the whole computer for 30 minutes")
                     .with_detail("Covers every app, including taking over your mouse and keyboard.")
                     .danger(),
@@ -97,6 +108,8 @@ pub(super) fn subject(
             Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity)
         }
         Subject::Takeover { .. } => Ok(GrantSubject::WholeComputer),
+        #[cfg(takeover_timed_approval_reviewed)]
+        Subject::TimedTakeover { .. } => Ok(GrantSubject::WholeComputer),
         Subject::Login { .. } => Err(crate::agent_grants::AgentGrantStoreError::NoMachineIdentity),
     }
 }

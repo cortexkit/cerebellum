@@ -1,0 +1,14 @@
+[package]
+name = "cerebellum-ability-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "WebAssembly sandbox for installable abilities"
+
+[dependencies]
+wasmi = { version = "=2.0.5", default-features = false, features = ["auto-dispatch", "std", "validate"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+wat = "=1.264.0"

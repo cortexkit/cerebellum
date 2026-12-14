@@ -24,6 +24,11 @@ pub(crate) use session::{ApplyReport, Session};
 const PATH: &str = "/browser/executable_path";
 const IDENTITY: &str = "/browser/expected_identity";
 const APP_USE: &str = "/computer_use/app_use";
+const BROWSER_WEBSITE_APPROVAL: &str = "/browser/website_approval";
+const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
+const APP_APPROVAL: &str = "/computer_use/app_approval";
+const TAKEOVER_APPROVAL: &str = "/computer_use/takeover_approval";
+const DEVICE_CHECK: &str = "/approvals/device_check";
 // After a day, a stale queue or idle browser should already have expired.
 const MAX_STALE_OR_IDLE_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -61,6 +66,44 @@ fn schema_declaration() -> Value {
     fn group(title: &str, properties: Value) -> Value {
         json!({"type": "object", "title": title, "unevaluatedProperties": false, "properties": properties})
     }
+    // The desktop Settings switch (Simple · Advanced · Expert) reads this tag.
+    // A setting inherits the nearest tagged group above it, so only groups
+    // and settings more technical than their group carry it.
+    fn level(mut value: Value, level: &str) -> Value {
+        value["x-ck-level"] = json!(level);
+        value
+    }
+    fn safety_presets<T: serde::Serialize>(presets: [(T, &str); 4]) -> Value {
+        let [open, balanced, careful, locked] =
+            presets.map(|(value, line)| json!({"value": value, "line": line}));
+        json!({"open": open, "balanced": balanced, "careful": careful, "locked": locked})
+    }
+    fn bounded_approval(
+        title: &str,
+        description: &str,
+        order: Value,
+        default: Value,
+        safety: Value,
+    ) -> Value {
+        let boolean = default.is_boolean();
+        let kind = if boolean { "boolean" } else { "string" };
+        let mut value = level(
+            field(kind, title, description, default, ApplyKind::Live),
+            "simple",
+        );
+        value["x-ck-bound"] = json!("raise_only");
+        value["x-ck-ordering"] = order.clone();
+        value["x-ck-safety"] = safety;
+        if !boolean {
+            value["enum"] = order;
+        }
+        value
+    }
+    // Limits a setting to the systems where it does anything; apps hide it elsewhere.
+    fn platforms(mut value: Value, platforms: &[&str]) -> Value {
+        value["x-ck-platforms"] = json!(platforms);
+        value
+    }
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field(
         "string",
@@ -70,6 +113,40 @@ fn schema_declaration() -> Value {
         Live,
     );
     app_use["enum"] = json!(AppUse::ALLOWED);
+    let each_app = ("each_app", "Each new app asks you");
+    let computer_use = json!({
+        // The agent cursor overlay is drawn only on macOS.
+        "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
+        "app_use": app_use,
+        "app_approval": bounded_approval(
+            "App approval",
+            "Choose whether each app asks or signed apps are allowed without asking.",
+            json!(["signed_apps", "each_app"]),
+            json!("each_app"),
+            safety_presets([("signed_apps", "Signed apps don't ask"), each_app, each_app, each_app]),
+        ),
+    });
+    #[cfg(takeover_timed_approval_reviewed)]
+    let computer_use = {
+        let mut properties = computer_use;
+        let timed = (
+            "timed",
+            "One approval lets an agent use your mouse in an app for 30 minutes",
+        );
+        properties["takeover_approval"] = bounded_approval(
+            "Takeover approval",
+            "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
+            json!(["timed", "each_action"]),
+            json!("each_action"),
+            safety_presets([
+                timed,
+                timed,
+                timed,
+                ("each_action", "Each use of your mouse asks you"),
+            ]),
+        );
+        properties
+    };
     #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let (executable_path, expected_identity) = (
         field(
@@ -103,27 +180,56 @@ fn schema_declaration() -> Value {
             group("Expected browser identity", json!({"windows_publisher": identity})),
         )
     };
+    let each_site = ("each_site", "Each new website asks you");
+    let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
+    let tap = (false, "Approve with a tap");
+    let device_check = (true, "Approve with Face ID or Touch ID");
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Browser and desktop control",
         "type": "object", "unevaluatedProperties": false,
         "properties": {
-            "health": group("Health checks", json!({
+            "health": level(group("Health checks", json!({
                 "dispatch_heartbeat_stale_ms": integer("Report a stuck action after", "Milliseconds an action may go without progress before health reports it stuck.", config::DEFAULT_DISPATCH_HEARTBEAT_STALE_MS, 1, MAX_STALE_OR_IDLE_MS),
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
+            })), "expert"),
+            "computer_use": level(group("Desktop control", computer_use), "simple"),
+            "browser": level(group("Agent browser", json!({
+                "website_approval": bounded_approval(
+                    "Website approval",
+                    "Choose whether one approval covers public websites or each website asks separately.",
+                    json!(["all_sites", "each_site"]),
+                    json!("each_site"),
+                    safety_presets([("all_sites", "One approval covers every website"), each_site, each_site, each_site]),
+                ),
+                "executable_path": level(executable_path, "advanced"),
+                "expected_identity": level(expected_identity, "advanced"),
+                "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
+                "termination_grace_period_ms": level(integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
+                "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without agent activity before the agent browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
+                "browser_exit_observation_deadline_ms": level(integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
+                "navigation_settle_deadline_ms": level(integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
+            })), "simple"),
+            "user_browser": group("Your Chrome tabs", json!({
+                "website_approval": bounded_approval(
+                    "Website approval in your Chrome tabs",
+                    "Choose whether one approval covers public websites in tabs you hand over or each website asks separately.",
+                    json!(["all_sites", "each_site"]),
+                    json!("each_site"),
+                    safety_presets([
+                        ("all_sites", "One approval covers every website in tabs you hand over"),
+                        each_chrome_site, each_chrome_site, each_chrome_site,
+                    ]),
+                ),
             })),
-            "computer_use": group("Desktop control", json!({
-                "agent_cursor": field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart),
-                "app_use": app_use
-            })),
-            "browser": group("Agent browser", json!({
-                "executable_path": executable_path,
-                "expected_identity": expected_identity,
-                "launch_handshake_deadline_ms": integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS),
-                "termination_grace_period_ms": integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
-                "browser_idle_timeout_ms": integer("Close an unused browser after", "Milliseconds without agent activity before the agent browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS),
-                "browser_exit_observation_deadline_ms": integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS),
-                "navigation_settle_deadline_ms": integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS)
+            "approvals": group("Approvals", json!({
+                "device_check": bounded_approval(
+                    "Device check for approvals",
+                    "Verify it's you when approving website access, app access, or mouse and keyboard control.",
+                    json!([false, true]),
+                    json!(false),
+                    safety_presets([tap, tap, device_check, device_check]),
+                ),
             }))
         }
     })
@@ -217,16 +323,18 @@ fn review(
             .and_then(|text| subc_jsonc::jsonc_to_json(text).ok())
             .and_then(|json| serde_json::from_str::<Value>(&json).ok())
             .ok_or_else(|| refusal("value_invalid", &[], "malformed"))?;
-        config::parse_config_value(&value).map_err(core_refusal)?;
-
         // Keep browser_config's refusal reasons (such as PathNotAbsolute), but
         // fill managed defaults before checking the five required deadlines.
         // An explicitly empty path or identity is still invalid.
-        let mut candidate = value.clone();
+        let mut candidate = without_approval_leaves(&value);
+        config::parse_config_value(&candidate).map_err(core_refusal)?;
         if let Some(browser) = candidate.get_mut("browser").and_then(Value::as_object_mut) {
             let defaults = schema.defaults();
             for (key, value) in defaults["browser"].as_object().expect("browser defaults") {
-                if key != "executable_path" && key != "expected_identity" {
+                if !matches!(
+                    key.as_str(),
+                    "executable_path" | "expected_identity" | "website_approval"
+                ) {
                     browser.entry(key).or_insert_with(|| value.clone());
                 }
             }
@@ -265,7 +373,15 @@ fn review(
         if old == Some(new) && old_source == new_source {
             continue;
         }
-        let apply = if path == APP_USE {
+        let apply = if matches!(
+            path.as_str(),
+            APP_USE
+                | BROWSER_WEBSITE_APPROVAL
+                | USER_BROWSER_WEBSITE_APPROVAL
+                | APP_APPROVAL
+                | TAKEOVER_APPROVAL
+                | DEVICE_CHECK
+        ) {
             ApplyKind::Live
         } else {
             ApplyKind::ModuleRestart
@@ -288,6 +404,70 @@ fn review(
 pub(crate) struct LiveSettings {
     pub(crate) app_use: AppUse,
     pub(crate) approved: bool,
+    pub(crate) approvals: ApprovalSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ApprovalSettings {
+    pub(crate) browser_all_sites: bool,
+    pub(crate) user_browser_all_sites: bool,
+    pub(crate) signed_apps: bool,
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) takeover_timed: bool,
+    pub(crate) device_check: bool,
+}
+
+impl ApprovalSettings {
+    fn from_effective(effective: &Value) -> Result<Self, String> {
+        let choice = |path, open, default| match effective.pointer(path).map(Value::as_str) {
+            Some(Some(value)) if value == open => Ok(true),
+            Some(Some(value)) if value == default => Ok(false),
+            None => Ok(false),
+            _ => Err(format!("settings delivery has an invalid value for {path}")),
+        };
+        #[cfg(not(takeover_timed_approval_reviewed))]
+        if effective.pointer(TAKEOVER_APPROVAL).is_some() {
+            return Err(format!(
+                "settings delivery has an invalid value for {TAKEOVER_APPROVAL}"
+            ));
+        }
+        Ok(Self {
+            browser_all_sites: choice(BROWSER_WEBSITE_APPROVAL, "all_sites", "each_site")?,
+            user_browser_all_sites: choice(
+                USER_BROWSER_WEBSITE_APPROVAL,
+                "all_sites",
+                "each_site",
+            )?,
+            signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
+            #[cfg(takeover_timed_approval_reviewed)]
+            takeover_timed: choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
+            device_check: match effective.pointer(DEVICE_CHECK) {
+                Some(Value::Bool(required)) => *required,
+                None => false,
+                _ => {
+                    return Err(format!(
+                        "settings delivery has an invalid value for {DEVICE_CHECK}"
+                    ))
+                }
+            },
+        })
+    }
+}
+
+// Approval choices are interpreted here, not by the legacy browser launch
+// and desktop configuration parsers. Keep all other members for their checks.
+fn without_approval_leaves(effective: &Value) -> Value {
+    let mut value = effective.clone();
+    for (group, leaf) in [
+        ("browser", "website_approval"),
+        ("computer_use", "app_approval"),
+        ("computer_use", "takeover_approval"),
+    ] {
+        if let Some(object) = value.get_mut(group).and_then(Value::as_object_mut) {
+            object.remove(leaf);
+        }
+    }
+    value
 }
 
 pub(crate) struct StartupSettings {
@@ -321,9 +501,8 @@ pub(crate) fn config_apply(view: &ConfigView) -> Result<LiveSettings, String> {
 impl StartupSettings {
     pub(crate) fn from_view(view: &ConfigView) -> Result<Self, String> {
         validate_view(view)?;
-        let core =
-            config::parse_config_value(&view.effective).map_err(|error| error.to_string())?;
-        let mut value = view.effective.clone();
+        let mut value = without_approval_leaves(&view.effective);
+        let core = config::parse_config_value(&value).map_err(|error| error.to_string())?;
         if let Some(browser) = value.get_mut("browser").and_then(Value::as_object_mut) {
             for (path, key) in [(PATH, "executable_path"), (IDENTITY, "expected_identity")] {
                 if view.sources.get(path) == Some(&Layer::Default)
@@ -345,6 +524,7 @@ impl StartupSettings {
             live: LiveSettings {
                 app_use: core.computer_use.app_use,
                 approved: matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending),
+                approvals: ApprovalSettings::from_effective(&view.effective)?,
             },
         })
     }
@@ -376,7 +556,9 @@ fn browser_surface(
     let available = |browser: &browser_config::BrowserConfig| {
         if browser_config::WINDOWS_DISCOVERS_CHROME {
             view.sources.iter().any(|(path, layer)| {
-                *layer != Layer::Default && (path == "/browser" || path.starts_with("/browser/"))
+                *layer != Layer::Default
+                    && path != BROWSER_WEBSITE_APPROVAL
+                    && (path == "/browser" || path.starts_with("/browser/"))
             })
         } else {
             browser.executable_path.is_some()

@@ -2563,7 +2563,7 @@ mod generation_liveness_tests {
 #[cfg(test)]
 mod executable_identity_launch_tests {
     use super::*;
-    use cerebellum_core::identity::{RouteIdentity, RouteSurface, SessionKind};
+    use cerebellum_core::identity::{RouteIdentity, SessionKind};
 
     #[test]
     fn linux_browser_launch_environment_allows_only_display_prerequisites() {
@@ -2797,18 +2797,18 @@ mod executable_identity_launch_tests {
                 profile_disposition: ProfileDisposition::Durable,
                 origin: Default::default(),
             },
-            principal: None,
             agent_project_id_attested: true,
             acts_as_agent: true,
             session_kind_attested: true,
-            control_operations: Vec::new(),
-            effective_capability_scope: None,
-            consumer_capabilities: Vec::new(),
-            surface: RouteSurface::Tools,
-            scope: None,
-            call_mode: subc_protocol::call_mode::CallMode::Classic,
-            codemode_head: None,
-            flow_id: None,
+            ..AcceptedBindFacts::from_bind(
+                &subc_protocol::BindIdentity::new("test", "conversation-1"),
+                None,
+                None,
+                None,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "cerebellum".into(),
+                },
+            )
         }
     }
 
@@ -4031,9 +4031,7 @@ mod orphan_recovery_tests {
         };
         use crate::management::{ClearSettlement, ManagementPlane, TargetResolver};
         use crate::test_support::HANG_GUARD;
-        use cerebellum_core::identity::{
-            AcceptedBindFacts, RouteIdentity, RouteSurface, SessionKind,
-        };
+        use cerebellum_core::identity::{AcceptedBindFacts, RouteIdentity, SessionKind};
         use cerebellum_core::journal::InMemoryJournalStorage;
         use std::collections::{HashMap, HashSet};
 
@@ -4314,18 +4312,18 @@ mod orphan_recovery_tests {
                     profile_disposition: ProfileDisposition::Durable,
                     origin: Default::default(),
                 },
-                principal: Some(subc_protocol::Principal::Direct),
                 agent_project_id_attested: true,
                 acts_as_agent: true,
                 session_kind_attested: true,
-                control_operations: Vec::new(),
-                effective_capability_scope: None,
-                consumer_capabilities: Vec::new(),
-                surface: RouteSurface::Tools,
-                scope: None,
-                call_mode: subc_protocol::call_mode::CallMode::Classic,
-                codemode_head: None,
-                flow_id: None,
+                ..AcceptedBindFacts::from_bind(
+                    &subc_protocol::BindIdentity::new("test", "conversation-2"),
+                    Some(subc_protocol::Principal::Direct),
+                    None,
+                    None,
+                    &subc_protocol::RouteTarget::ToolProvider {
+                        module_id: "cerebellum".into(),
+                    },
+                )
             }
         }
 

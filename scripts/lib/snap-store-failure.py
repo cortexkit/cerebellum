@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 HEADER = 'error: cannot perform the following tasks:'
-SNAP = r'(?:chromium|core[a-z0-9-]*)'
+# Chromium and the base and graphics snaps the Chromium snap pulls in with it.
+SNAP = r'(?:chromium|core[a-z0-9-]*|mesa-\d+)'
 NETWORK_ERROR = (
     r'(?:context deadline exceeded|(?:net/http: )?request canceled(?: while waiting for connection)?)'
     r'(?: \(Client\.Timeout exceeded while awaiting headers\))?'
@@ -15,11 +16,15 @@ NETWORK_ERROR = (
     r'|(?:dial tcp \S+: )?i/o timeout|(?:net/http: )?TLS handshake timeout'
 )
 STORE = r'https://api\.snapcraft\.io/'
+# The Store answered, but only with a timeout or a server error (never a
+# refusal such as 403 or 404, which says something about the request).
+STORE_UNAVAILABLE = r'got unexpected HTTP status code (?:408|429|5\d\d) via GET to'
 TASK = re.compile(
     rf'- (?:Download snap "{SNAP}" \(\d+\) from channel "[^"]+" '
     rf'\(Get "{STORE}api/v1/snaps/download/[^"\s]+": (?:{NETWORK_ERROR})\)'
     rf'|Fetch and check assertions for snap "{SNAP}" \(\d+\) '
-    rf'\(Get "{STORE}v2/assertions/[^"\s]+": (?:{NETWORK_ERROR})\)'
+    rf'\((?:Get "{STORE}v2/assertions/[^"\s]+": (?:{NETWORK_ERROR})'
+    rf'|cannot fetch assertion: {STORE_UNAVAILABLE} "{STORE}v2/assertions/[^"\s]+")\)'
     rf'|Ensure prerequisites for "chromium" are available '
     rf'\(cannot install prerequisite "[a-z0-9-]+": Post "{STORE}v2/snaps/refresh": (?:{NETWORK_ERROR})\))'
 )
@@ -105,6 +110,9 @@ def self_test():
     prerequisite = ('- Ensure prerequisites for "chromium" are available '
                     '(cannot install prerequisite "gnome-core26": Post '
                     '"https://api.snapcraft.io/v2/snaps/refresh": context deadline exceeded)')
+    assertion_status = ('- Fetch and check assertions for snap "mesa-2604" (123) '
+                        '(cannot fetch assertion: got unexpected HTTP status code 408 via GET to '
+                        '"https://api.snapcraft.io/v2/assertions/snap-revision/revision?max-format=0")')
     archive = '/var/cache/apt/archives/chromium-browser_2%3a1snap1-0ubuntu2_amd64.deb'
     preamble = [
         'Reading package lists...', 'The following NEW packages will be installed:', '  chromium-browser',
@@ -125,6 +133,10 @@ def self_test():
         ('download reset', [*preamble, header, download, *unpack], True),
         ('assertion request canceled', [header, assertion, *unpack], True),
         ('prerequisite deadline', [header, prerequisite, *unpack], True),
+        ('graphics snap assertion timeout', [header, assertion_status, *unpack], True),
+        ('assertion server error', [header, assertion_status.replace('code 408', 'code 503'), *unpack], True),
+        ('assertion refused', [header, assertion_status.replace('code 408', 'code 404'), *unpack], False),
+        ('unknown snap assertion timeout', [header, assertion_status.replace('"mesa-2604"', '"snapd"'), *unpack], False),
         ('network timeout during configure', [header, download.replace(
             'read tcp 192.0.2.1:43364->192.0.2.2:443: read: connection reset by peer', 'i/o timeout'), *configure], True),
         ('hostname alone', ['curl: (28) Failed to connect to api.snapcraft.io: timeout', *unpack], False),

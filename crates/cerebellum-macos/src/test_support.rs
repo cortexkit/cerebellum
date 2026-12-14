@@ -1,14 +1,57 @@
-//! Shared permission gates for tests that exercise live macOS services.
+//! Shared preflights for tests that exercise macOS frameworks.
 //!
-//! The preflight is supplied by the caller so tests can use this module without
-//! adding another framework path. The module is available to this crate's tests
-//! and to dependent tests that explicitly enable the `test-support` feature.
+//! Permission preflights are supplied by the caller. The module is available to
+//! this crate's tests and to dependent tests that explicitly enable the
+//! `test-support` feature.
 //! Live operations run only with CEREBELLUM_DESK_TESTS=1; ordinary tests print
 //! SKIPPED instead of depending on grants held by the process that built them.
-#![allow(dead_code)] // Each test target uses only the permission helpers it needs.
+#![allow(dead_code)] // Each test target uses only the preflight helpers it needs.
 
 const DESK_TEST_RUN_SWITCH: &str = "CEREBELLUM_DESK_TESTS";
 const DESK_TEST_DISABLED: &str = "desk test not enabled";
+
+/// Report a skip before calling CoreGraphics event constructors from outside
+/// a graphical login session, even when the test never posts those events.
+#[cfg(target_os = "macos")]
+pub fn skip_without_gui_session(test_name: &str) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(value: *const c_void);
+    }
+
+    // SAFETY: this takes no arguments and returns a retained object or null.
+    let session = unsafe { CGSessionCopyCurrentDictionary() };
+    let has_session = !session.is_null();
+    if has_session {
+        // SAFETY: the non-null dictionary was retained for this caller.
+        unsafe { CFRelease(session) };
+    }
+    report_gui_session_skip(test_name, has_session, std::io::stderr().lock())
+}
+
+#[cfg(target_os = "macos")]
+fn report_gui_session_skip(
+    test_name: &str,
+    has_session: bool,
+    mut out: impl std::io::Write,
+) -> bool {
+    if has_session {
+        return false;
+    }
+    // Bypass libtest output capture so the gate can report NOT VERIFIED even
+    // though libtest treats an early return as a success.
+    let _ = writeln!(
+        out,
+        "\ntest {test_name} ... SKIPPED: no macOS graphical login session"
+    );
+    true
+}
 
 #[derive(Clone, Copy)]
 pub enum Permission {
@@ -96,6 +139,28 @@ pub fn run_after_permission_preflight<T>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gui_session_skip_names_the_test_and_does_not_skip_with_a_session() {
+        let mut output = Vec::new();
+        assert!(!super::report_gui_session_skip(
+            "fixture",
+            true,
+            &mut output
+        ));
+        assert!(output.is_empty());
+
+        assert!(super::report_gui_session_skip(
+            "fixture",
+            false,
+            &mut output
+        ));
+        assert_eq!(
+            output,
+            b"\ntest fixture ... SKIPPED: no macOS graphical login session\n"
+        );
+    }
+
     #[test]
     fn a_live_operation_without_desk_opt_in_is_not_reached() {
         let reached = std::cell::Cell::new(false);

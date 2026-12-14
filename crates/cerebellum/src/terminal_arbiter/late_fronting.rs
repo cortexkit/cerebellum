@@ -71,6 +71,9 @@ struct Watch {
 
 static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(Mutex::default);
 
+#[cfg(target_os = "linux")]
+mod x11;
+
 struct RegisteredWatch {
     key: (usize, u32),
     stop: Arc<AtomicU8>,
@@ -134,6 +137,8 @@ pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egr
             request_stop(&watch.stop, 1);
         }
     }
+    #[cfg(target_os = "linux")]
+    x11::stop_matching(namespace, |id| id == request);
 }
 
 pub(crate) fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: u32) {
@@ -153,6 +158,8 @@ pub(crate) fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: 
             request_stop(&watch.stop, 2);
         }
     }
+    #[cfg(target_os = "linux")]
+    x11::stop_matching(namespace, |id| (id.0, id.1) == (channel, epoch));
 }
 
 pub(crate) fn cancel_late_fronting_all(namespace: usize) {
@@ -168,6 +175,8 @@ pub(crate) fn cancel_late_fronting_all(namespace: usize) {
             request_stop(&watch.stop, 2);
         }
     }
+    #[cfg(target_os = "linux")]
+    x11::stop_matching(namespace, |_| true);
 }
 
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -191,6 +200,8 @@ pub(super) fn start(
     cause: Option<TerminalCause>,
     recorder: Option<LateFrontingRecorder>,
 ) {
+    #[cfg(target_os = "linux")]
+    let is_x11 = cell.inner().x11_late_pending;
     let (mut host, lock, since, already_restored) = {
         let mut inner = cell.inner();
         let Some(since) = inner.pending_since.take() else {
@@ -207,6 +218,11 @@ pub(super) fn start(
         Some(TerminalCause::RouteClosed) => request_stop(&stop, 2),
         Some(TerminalCause::Cancelled) => request_stop(&stop, 1),
         _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    if is_x11 {
+        x11::start(host, lock, request, route_namespace, stop, recorder);
+        return;
     }
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     {

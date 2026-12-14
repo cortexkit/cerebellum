@@ -63,6 +63,9 @@ mod stable_refs;
 mod browser_queue;
 #[path = "support/permissions.rs"]
 mod permission_support;
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+#[path = "browser_session_wire/runner_lifecycle.rs"]
+mod runner_lifecycle;
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/turn_stop_browser.rs"]
 mod turn_stop_browser;
@@ -258,6 +261,28 @@ fn first_ref(snapshot: &Value) -> String {
         .unwrap_or_else(|| panic!("no ref in state_text: {snapshot}"))
 }
 
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+fn assert_click_readback(before: &Value, clicked: &Value) {
+    assert_eq!(clicked["state_report"], "diff", "{clicked}");
+    let text = clicked["state_text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no readback: {clicked}"));
+    assert!(
+        text.lines()
+            .any(|line| line == "+ heading Click probe after"),
+        "{clicked}"
+    );
+    assert!(!text.contains("Click probe before"), "{clicked}");
+    let id = clicked["snapshot_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no readback snapshot id: {clicked}"));
+    assert!(
+        cerebellum::snapshot_store::valid_snapshot_id(id),
+        "{clicked}"
+    );
+    assert_ne!(clicked["snapshot_id"], before["snapshot_id"]);
+}
+
 fn snapshot_observation(
     clicked: bool,
     hazardous: bool,
@@ -304,6 +329,7 @@ fn snapshot_observation(
         "Click probe before"
     };
     BrowserSnapshotObservation {
+        documents: None,
         records: vec![
             AxRecord {
                 depth: 0,
@@ -1435,9 +1461,10 @@ async fn wire_snapshot_mints_the_ref_that_wire_click_dispatches() {
     .await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&before, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 
     let after = invoke(&planes, 32, "browser.snapshot", json!({"mode": "ax"})).await;
@@ -1499,9 +1526,10 @@ async fn wire_click_dispatches_a_ref_read_from_the_page_text() {
     .await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&snapshot, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 }
 
@@ -1632,7 +1660,11 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
         ["snapshot"],
-        "a refused click dispatched input"
+        "a refused click dispatched input or read back the page"
+    );
+    assert!(
+        refused.get("state_report").is_none() && refused.get("state_text").is_none(),
+        "{refused}"
     );
 
     // Both the source and the declared landing origin must be authorized.
@@ -1644,13 +1676,23 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         landing["detail"]["attempted_origin"],
         "http://127.0.0.1:8080"
     );
+    assert_eq!(
+        launcher.effects.lock().unwrap().as_slice(),
+        ["snapshot"],
+        "{landing}"
+    );
+    assert!(
+        landing.get("state_report").is_none() && landing.get("state_text").is_none(),
+        "{landing}"
+    );
     open_grant_and_allow(&planes, 65, landing["detail"]["grant_request"].clone()).await;
     let clicked = invoke_existing(&planes, 66, "browser.click", click).await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+    assert_click_readback(&snapshot, &clicked);
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
-        ["snapshot", "input_press", "input_release"]
+        ["snapshot", "input_press", "input_release", "snapshot"]
     );
 }
 
@@ -2957,7 +2999,7 @@ fn build_an_isolated_plane_with_a_launcher() {
 ))]
 fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path::Path) {
     use cerebellum_core::identity::{
-        AcceptedBindFacts, ProfileDisposition, RouteIdentity, RouteSurface, SessionKind,
+        AcceptedBindFacts, ProfileDisposition, RouteIdentity, SessionKind,
     };
 
     let config = cerebellum::browser_config::BrowserConfig {
@@ -2991,20 +3033,18 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
             profile_disposition: ProfileDisposition::Durable,
             origin: Default::default(),
         },
-        // The bind validator refuses an empty principal before the registry
-        // is opened.
-        principal: Some(subc_protocol::Principal::Direct),
         agent_project_id_attested: true,
         acts_as_agent: true,
         session_kind_attested: true,
-        control_operations: Vec::new(),
-        effective_capability_scope: None,
-        flow_id: None,
-        consumer_capabilities: Vec::new(),
-        surface: RouteSurface::Tools,
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        codemode_head: None,
-        scope: None,
+        ..AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "isolated-conversation"),
+            Some(Principal::Direct),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
     };
     // A refusal before opening the registry would also leave the data home empty.
     let profile_directory = service
@@ -4381,6 +4421,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
         )
         .expect("the link on the page classifies");
         Ok(BrowserSnapshotObservation {
+            documents: None,
             records: vec![AxRecord {
                 depth: 0,
                 role: "link".into(),
@@ -10695,9 +10736,7 @@ async fn flow_browser_missing_permission_roundtrip_and_private_journal() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn only_profile_creation_marks_signed_in_coverage_complete() {
-    use cerebellum_core::identity::{
-        AcceptedBindFacts, ProfileDisposition, RouteSurface, SessionKind,
-    };
+    use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition, SessionKind};
     let scratch = cortexkit_test_support::ScratchDir::new("profile-sign-in-coverage");
     let signed_in = Arc::new(cerebellum::browser_signed_in::SignedInDomains::open(
         scratch.join("signed-in-domains.json"),
@@ -10718,18 +10757,18 @@ fn only_profile_creation_marks_signed_in_coverage_complete() {
             profile_disposition: ProfileDisposition::Durable,
             origin: Default::default(),
         },
-        principal: Some(subc_protocol::Principal::Direct),
         agent_project_id_attested: true,
         acts_as_agent: true,
         session_kind_attested: true,
-        control_operations: vec![],
-        effective_capability_scope: None,
-        flow_id: None,
-        consumer_capabilities: vec![],
-        surface: RouteSurface::Tools,
-        call_mode: subc_protocol::call_mode::CallMode::Classic,
-        codemode_head: None,
-        scope: None,
+        ..AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "coverage-legacy"),
+            Some(Principal::Direct),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
     };
     let legacy = service
         .take_and_return_profile_custody(&accepted, "before-coverage-tracking")
@@ -10933,7 +10972,7 @@ async fn an_own_browser_screenshot_carries_a_resolvable_handle() {
         .unwrap();
     let resolved = planes
         .image_handle_store()
-        .resolve(
+        .resolve_for_test(
             &handle,
             &["screenshot-scope"],
             cerebellum::wall_clock_ms_for_test(),

@@ -31,7 +31,11 @@ impl DiskWorker {
         }
     }
 
-    pub(in crate::event_publish) fn start(&self, sender: mpsc::Sender<Event>, gauges: Arc<Gauges>) {
+    pub(in crate::event_publish) fn start(
+        &self,
+        sender: mpsc::Sender<Queued>,
+        gauges: Arc<Gauges>,
+    ) {
         if let Some((records, receiver)) = self.pending.lock().unwrap().take() {
             tokio::spawn(run(records, receiver, sender, gauges));
         }
@@ -72,7 +76,7 @@ impl DiskWorker {
 async fn run(
     mut records: Records,
     mut commands: mpsc::Receiver<Command>,
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::Sender<Queued>,
     gauges: Arc<Gauges>,
 ) {
     let mut retry_expiry = None;

@@ -15,6 +15,7 @@ pub fn post_observed_pointer(
     primitives: PointerPrimitives,
     observation: crate::dispatch::ObservedUnit<'_, cerebellum_macos::SessionEventTap>,
 ) -> Result<crate::dispatch::UnitPosted, SequencePostFailure> {
+    let _source = cerebellum_macos::detached_event_source_for_test();
     let marker = observation.probe.marker;
     let mut host = MacBracketHost {
         pointer_primitives: Some(primitives),

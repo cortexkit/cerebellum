@@ -1,5 +1,25 @@
 use super::*;
 
+/// Page data extracted by the session-owned CDP driver.
+///
+/// The caller retains this separately from the driver so the pipe and request
+/// correlator remain owned by the browser session rather than by snapshot state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSnapshotObservation {
+    pub records: Vec<AxRecord>,
+    pub dom_text: Option<String>,
+    pub refs: Vec<RefRecord>,
+    pub ax_truncated: bool,
+    pub refs_truncated: bool,
+    /// What the page text prints beside an element's role and name (its
+    /// states, a link's URL, whether a field holds a credential), keyed by
+    /// ref. Empty for an observation that carries none.
+    pub facts: HashMap<String, NodeFacts>,
+    /// Documents that contributed to this capture, including those without
+    /// refs. Only set after the driver rechecks their committed identities.
+    pub documents: Option<Vec<crate::snapshot_store::FrameDocument>>,
+}
+
 /// Wall-clock phases of the most recent frame capture, excluding wire encoding.
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotTimings {

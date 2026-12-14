@@ -9,66 +9,81 @@
 //! Read here instead, so a reused target directory reports the commit it was
 //! actually compiled from.
 
-use std::path::Path;
-use std::process::Command;
+#[path = "../build-provenance.rs"]
+mod build_provenance;
 
 fn main() {
     bind_windows_agent_browser_review();
+    bind_takeover_timed_approval_review();
+    bind_ability_package_host_review();
 
-    // Rebuild when the checked-out commit moves. Without these, a rebuild after
-    // a commit can reuse the cached crate and report the previous rev -- the
-    // exact staleness this exists to catch, produced by the catcher.
-    //
-    // Paths come from `git rev-parse --git-path`, never `../../.git/...`: in a
-    // worktree `.git` is a file, so those paths do not exist, and the watch
-    // either names a missing path (cargo then reruns this script on every
-    // build) or silently watches nothing. Watched: HEAD, the branch it points
-    // at, packed-refs (where a moved ref can live instead), and the index
-    // (staging and committing both rewrite it). A missing one is never named.
-    let mut watched = Vec::new();
-    for name in ["HEAD", "packed-refs", "index"] {
-        watched.extend(git_path(name));
+    build_provenance::bind();
+}
+
+fn bind_ability_package_host_review() {
+    const KEY: &str = "CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(ability_package_host_reviewed)");
+    let revision = std::env::var(KEY).unwrap_or_default();
+    if let Err(message) = check_ability_package_host_review(
+        &revision,
+        std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
+        std::env::var("PROFILE").as_deref() == Ok("release"),
+    ) {
+        panic!("{KEY}: {message}");
     }
-    if let Some(branch) = git(["symbolic-ref", "-q", "HEAD"]) {
-        watched.extend(git_path(&branch));
+    if !revision.trim().is_empty() {
+        println!("cargo:rustc-cfg=ability_package_host_reviewed");
     }
-    for path in watched {
-        if Path::new(&path).exists() {
-            println!("cargo:rerun-if-changed={path}");
+}
+
+fn check_ability_package_host_review(
+    revision: &str,
+    test_support: bool,
+    release: bool,
+) -> Result<(), &'static str> {
+    match revision.trim() {
+        "" => Ok(()),
+        "ability-package-host-ci" if release => {
+            Err("ability-package-host-ci is for tests only and must not be used in a release build")
         }
+        "ability-package-host-ci" => Ok(()),
+        _ if test_support => {
+            Err("test-support cannot be combined with a reviewed ability package host")
+        }
+        _ => Ok(()),
     }
+}
 
-    let rev = git(["rev-parse", "HEAD"]);
+#[cfg(test)]
+mod tests {
+    use super::check_ability_package_host_review as check;
 
-    // "unknown" rather than a failed build: a source tarball with no git
-    // directory is a legitimate way to build this, and it should produce a
-    // binary that says it cannot name its commit. Staging refuses that value,
-    // so the honest answer still cannot be published by accident.
-    let rev = rev.unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=CEREBELLUM_BUILD_REV={rev}");
+    #[test]
+    fn reviewed_ability_package_host_cannot_compile_test_support() {
+        for release in [false, true] {
+            assert!(check("ability-package-host-review/v1@reviewed", true, release).is_err());
+            assert!(check("ability-package-host-review/v1@reviewed", false, release).is_ok());
+            assert!(check("", true, release).is_ok());
+        }
+        assert!(check("ability-package-host-ci", true, false).is_ok());
+        assert!(check(" ability-package-host-ci ", false, true).is_err());
+    }
+}
 
-    // Whether the tree had uncommitted changes at build time. A clean rev is
-    // not enough on its own: a dirty tree produces bytes that no commit
-    // describes, and the rev it reports would name a commit that does not
-    // contain them.
-    // `--no-optional-locks`: a plain status refreshes the index's stat cache
-    // and rewrites the index, which is watched above, so every build would
-    // dirty the next one and this crate would never be fresh.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "this standalone build script runs Git and never links the browser launcher"
-    )]
-    let dirty = Command::new("git")
-        .args(["--no-optional-locks", "status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| !out.stdout.is_empty())
-        .unwrap_or(false);
-    println!(
-        "cargo:rustc-env=CEREBELLUM_BUILD_TREE={}",
-        if dirty { "dirty" } else { "clean" }
-    );
+fn bind_takeover_timed_approval_review() {
+    const KEY: &str = "CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(takeover_timed_approval_reviewed)");
+    let revision = std::env::var(KEY).unwrap_or_default();
+    if !revision.trim().is_empty() {
+        assert!(
+            revision != "takeover-timed-approval-ci"
+                || std::env::var("PROFILE").as_deref() != Ok("release"),
+            "{KEY}=takeover-timed-approval-ci is for CI tests only and must not be used in a release build"
+        );
+        println!("cargo:rustc-cfg=takeover_timed_approval_reviewed");
+    }
 }
 
 fn bind_windows_agent_browser_review() {
@@ -84,26 +99,4 @@ fn bind_windows_agent_browser_review() {
         );
         println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
     }
-}
-
-/// One trimmed line of git output, or `None` when git fails or prints nothing.
-fn git<const N: usize>(args: [&str; N]) -> Option<String> {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "this standalone build script runs Git and never links the browser launcher"
-    )]
-    let output = Command::new("git").args(args).output();
-    output
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-}
-
-/// Where `name` lives for this checkout, as an absolute path, so a worktree
-/// resolves into its own git directory and the shared one as git does.
-fn git_path(name: &str) -> Option<String> {
-    let path = git(["rev-parse", "--path-format=absolute", "--git-path", name])?;
-    Some(path)
 }

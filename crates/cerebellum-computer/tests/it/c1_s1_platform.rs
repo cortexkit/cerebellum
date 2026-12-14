@@ -15,7 +15,7 @@ use cerebellum_computer::platform::{MacOs26PlatformDriver, StartupProbeInput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v40.json");
+const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v41.json");
 const V33_ARTIFACT_SHA256: &str =
     "bec5b6cad004606960c684bafea3c7b219fc780cec9630158c29ff935833c849";
 const V34_ARTIFACT_SHA256: &str =
@@ -30,6 +30,8 @@ const V38_ARTIFACT_SHA256: &str =
     "ef93079a444aae23f5302d9ab72bee0b3a3cb22da729eec3c15123e786a4879a";
 const V39_ARTIFACT_SHA256: &str =
     "32cb9e4ea8197dd8f4ec5abd6085af47ee1812ba9e8908d903bada9263f154ea";
+const V40_ARTIFACT_SHA256: &str =
+    "d85ac37325ee0f2c38cf277584deb7ec8c35c64f675886f78ef92bbb21de4f12";
 /// The digests of retained historical artifacts: operator-app refusal, image
 /// handles and terminal-keystroke result envelopes, respectively.
 const V30_ARTIFACT_SHA256: &str =
@@ -169,6 +171,8 @@ fn every_repository_vocabulary_mirror_names_the_current_revision() {
                 V38_ARTIFACT_SHA256
             } else if path.ends_with("v39.json") {
                 V39_ARTIFACT_SHA256
+            } else if path.ends_with("v40.json") {
+                V40_ARTIFACT_SHA256
             } else {
                 panic!("{path} is a vocabulary artifact with no pinned digest")
             };
@@ -251,6 +255,29 @@ fn historical_v39() -> Value {
         .expect("read the historical v39 artifact");
     assert_eq!(hex_digest(&bytes), V39_ARTIFACT_SHA256);
     serde_json::from_slice(&bytes).expect("v39 is valid JSON")
+}
+
+fn historical_v40() -> Value {
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let revision = historical_revision(40);
+    let bytes = std::fs::read(resources.join(format!("{}.json", revision.as_str().unwrap())))
+        .expect("read the historical v40 artifact");
+    assert_eq!(hex_digest(&bytes), V40_ARTIFACT_SHA256);
+    serde_json::from_slice(&bytes).expect("v40 is valid JSON")
+}
+
+#[test]
+fn v41_only_describes_the_session_restart_reason() {
+    let previous = historical_v40();
+    let mut current: Value = serde_json::from_str(VOCABULARY).unwrap();
+    current["revision"] = previous["revision"].clone();
+    for row in current["rows"].as_array_mut().unwrap() {
+        let description = &mut row["result_schema"]["properties"]["reason"]["description"];
+        *description = json!(description.as_str().unwrap().strip_suffix(
+            " session_restart_required: the desktop accessibility service still maps a system library that was replaced."
+        ).unwrap());
+    }
+    assert_eq!(current, previous);
 }
 
 fn artifact_words(artifact: &str) -> BTreeSet<&str> {
@@ -927,7 +954,9 @@ fn the_minted_artifact_is_the_generator_output_from_v12() {
         vocabulary_mint::v38_from_v37(&generated, historical_revision(38).as_str().unwrap());
     let generated =
         vocabulary_mint::v39_from_v38(&generated, historical_revision(39).as_str().unwrap());
-    let generated = vocabulary_mint::v40_from_v39(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
+    let generated =
+        vocabulary_mint::v40_from_v39(&generated, historical_revision(40).as_str().unwrap());
+    let generated = vocabulary_mint::v41_from_v40(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
     let bytes = canonical_json_bytes(&generated).unwrap();
     assert!(
         bytes == VOCABULARY.as_bytes(),
@@ -2180,7 +2209,7 @@ fn v33_only_adds_the_optional_development_diagnostic_to_results() {
 fn mint_current_vocabulary_artifact() {
     let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let revision = COMPUTER_ACTION_VOCABULARY_REVISION;
-    let generated = vocabulary_mint::v40_from_v39(&historical_v39(), revision);
+    let generated = vocabulary_mint::v41_from_v40(&historical_v40(), revision);
     let bytes = canonical_json_bytes(&generated).unwrap();
     std::fs::write(resources.join(format!("{revision}.json")), &bytes).unwrap();
     let source_lock = resources.join("../../cerebellum/resources/implementation-source-lock.json");

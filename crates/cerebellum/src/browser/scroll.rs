@@ -63,6 +63,12 @@ impl BrowserPlane {
         let (operation, source) = self
             .read_live_document(identity, operation, deadline_ms)
             .await?;
+        let invocation = crate::grant_enforcement::current_invocation();
+        let refusals = crate::ability_runtime::CommitRefusals::current();
+        if let Some(guard) = &invocation {
+            ability_reach::check_committed_site(guard, Some(&source))
+                .map_err(|refusal| ability_reach::refuse_site(&refusals, refusal))?;
+        }
         self.authorize_read(identity, BrowserCapability::Scroll, &source)
             .await?;
         let (target, frame) = if let Some(requested) = requested {
@@ -97,9 +103,16 @@ impl BrowserPlane {
             .await?;
         self.commit(identity, BrowserCapability::Scroll).await?;
         let route = identity.conversation_key.clone();
+        let expected = invocation.as_ref().map(|_| source.clone());
         let (operation, driven, after) = tokio::task::spawn_blocking(move || {
             let mut operation = operation;
             let driven = (|| {
+                if let Some(guard) = &invocation {
+                    let live = operation.committed_document(&route, deadline_ms);
+                    ability_reach::check_committed_site(guard, live.as_ref().ok())
+                        .map_err(|refusal| ability_reach::refuse_site(&refusals, refusal))?;
+                    check_snapshot_document(expected.as_ref(), live)?;
+                }
                 // A printed element reference belongs to one document. Check its
                 // frame before scrolling; moving the viewport does not activate
                 // the referenced control, so the page's read grant is sufficient.

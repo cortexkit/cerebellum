@@ -17,7 +17,6 @@ use cerebellum_ability::{
     time::SourceTimeZone,
     vcard, BoundScope, Item, Token, ValidatedArgs,
 };
-use serde_json::Value;
 
 use super::{
     serving::{self, ReadAccess, ReadRequest, SourceRead, SourceRecord},
@@ -62,6 +61,7 @@ pub(super) struct Source {
     pub uid: String,
     pub kind: Kind,
     pub label: String,
+    pub account: Option<String>,
 }
 
 /// No activation operation is exposed. The native implementation must set
@@ -136,7 +136,7 @@ impl StatusSource for EdsSource {
         }
     }
 
-    fn request(&self, request: ReadRequest) -> Result<Option<Value>, Refusal> {
+    fn request(&self, request: ReadRequest) -> serving::ReadResult {
         let gate = request.gate.clone();
         if gate.gate.stopped() {
             return Ok(None);
@@ -218,6 +218,7 @@ impl ReadAccess for Access {
             .map(|s| serving::ScopeChoice {
                 id: s.uid,
                 label: s.label,
+                account: s.account,
                 kind: (token == Token::Contacts).then_some(GroupKind::Account),
             })
             .collect())

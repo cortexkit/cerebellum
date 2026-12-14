@@ -979,23 +979,32 @@ pub fn publish_record(
     let mut file = File::create_new(temporary)?;
     let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = result.and_then(|()| {
-        let flags = MOVEFILE_WRITE_THROUGH
-            | if replace {
-                MOVEFILE_REPLACE_EXISTING
-            } else {
-                0
-            };
-        // Both names are NUL-terminated. No copy fallback is permitted.
-        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    });
+    let result = result.and_then(|()| move_write_through(&source, &target, replace));
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
     }
     result
+}
+
+/// Rename a synced file or directory on the same volume without a copy fallback.
+pub fn rename_write_through(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    let source = wide_z(source.as_os_str())?;
+    let target = wide_z(destination.as_os_str())?;
+    move_write_through(&source, &target, replace)
+}
+
+fn move_write_through(source: &[u16], target: &[u16], replace: bool) -> io::Result<()> {
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    // Both names come from wide_z. No copy fallback is permitted.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

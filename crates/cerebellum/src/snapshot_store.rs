@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::browser::state_text::{one_line, short_url, NodeFacts};
+use crate::browser::state_text::{
+    is_actionable, is_text_field, one_line, printable_value, NodeFacts,
+};
 use crate::coordinate::ScreenshotSnapshot;
 
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -806,9 +808,9 @@ pub struct AxText {
 /// prints except the ones that repeat text already shown (see below).
 ///
 /// A value prints under the default snapshot's rules: a link shows where it
-/// points, a numeric control (slider, progress bar, ...) its level, and a text
-/// field its contents only when `facts` show its DOM node is neither a
-/// credential nor a payment field. Below a text field only controls print,
+/// points, a non-sensitive position control its level, and a text-entry field
+/// its contents only when `facts` establish that it is not sensitive. Below a
+/// text-entry field only controls print,
 /// because Chrome's inner editor there names its text with the field's value.
 ///
 /// The text is cut at a whole line so that it fits `max_bytes`, and the
@@ -908,74 +910,12 @@ pub fn render_ax_text(
     Ok(rendered)
 }
 
-/// The value an `ax` line shows, by the default snapshot's value rules
-/// (`Tree::shown_value` in `crate::browser::state_text`).
 fn ax_shown_value(record: &AxRecord, facts: &HashMap<String, NodeFacts>) -> Option<String> {
     let facts = record
         .reference
         .as_deref()
         .and_then(|reference| facts.get(reference));
-    let value = record.value.as_deref();
-    if record.role == "link" {
-        facts
-            .and_then(|facts| facts.url.as_deref())
-            .and_then(short_url)
-    } else if is_text_field(&record.role) {
-        // What a person typed prints only when the field's DOM node is known
-        // to be neither a credential nor a payment field. No facts, or no
-        // verdict in them, withholds it.
-        value
-            .filter(|_| facts.and_then(|facts| facts.credential) == Some(false))
-            .map(one_line)
-    } else if is_value_control(&record.role) {
-        value.map(one_line)
-    } else {
-        None
-    }
-}
-
-// The three role sets below copy the default snapshot's private ones in
-// `crate::browser::state_text` (`is_text_field`, `is_value_control`,
-// `is_actionable`), so both views withhold the same values. The test
-// `ax_value_rules_match_the_default_snapshot` renders the same nodes through
-// both and fails if the copies drift apart.
-
-fn is_text_field(role: &str) -> bool {
-    matches!(role, "textbox" | "searchbox" | "combobox")
-}
-
-fn is_value_control(role: &str) -> bool {
-    matches!(
-        role,
-        "slider" | "spinbutton" | "progressbar" | "meter" | "scrollbar"
-    )
-}
-
-fn is_actionable(role: &str) -> bool {
-    matches!(
-        role,
-        "link"
-            | "button"
-            | "textbox"
-            | "searchbox"
-            | "combobox"
-            | "listbox"
-            | "option"
-            | "checkbox"
-            | "radio"
-            | "slider"
-            | "spinbutton"
-            | "switch"
-            | "tab"
-            | "menuitem"
-            | "menuitemcheckbox"
-            | "menuitemradio"
-            | "treeitem"
-            | "PopUpButton"
-            | "ToggleButton"
-            | "MenuListOption"
-            | "ListBoxOption"
-    )
+    printable_value(&record.role, record.value.as_deref(), facts)
 }
 
 pub fn encode_dom_text(content: &str, max_bytes: usize) -> (String, bool) {
@@ -1229,7 +1169,7 @@ mod tests {
     #[test]
     fn ax_text_never_prints_a_credential_fields_value() {
         const SECRET: &str = "hunter2-4111111111111111";
-        for role in ["textbox", "searchbox", "combobox"] {
+        for role in ["textbox", "searchbox", "combobox", "spinbutton"] {
             for verdict in [Some(true), None, Some(false)] {
                 let records = vec![
                     ax(0, "RootWebArea", "Pay", Some("e1")),
@@ -1265,9 +1205,24 @@ mod tests {
         }
     }
 
-    /// The `ax` view copies the default snapshot's private role sets; this
-    /// renders the same nodes through both and fails when they disagree on a
-    /// value shown or on an element printed inside a text field.
+    #[test]
+    fn ax_position_controls_honor_a_sensitive_dom_verdict() {
+        for role in ["slider", "progressbar", "meter", "scrollbar"] {
+            let records = [valued(ax(0, role, "Level", Some("e1")), "123456")];
+            for verdict in [Some(true), None, Some(false)] {
+                let facts = HashMap::from([("e1".to_owned(), credential(verdict))]);
+                let text = render_ax_text(&records, &facts, usize::MAX).unwrap().text;
+                assert_eq!(
+                    text.contains(", Value: 123456"),
+                    verdict != Some(true),
+                    "{role} {verdict:?}: {text}"
+                );
+            }
+        }
+    }
+
+    /// Both views must apply the same rules to printed values and to nodes
+    /// inside a text field, even though their layout and folding differ.
     #[test]
     fn ax_value_rules_match_the_default_snapshot() {
         use crate::browser::state_text::{render, Filters, RenderInput, Zoom};
@@ -1348,7 +1303,7 @@ mod tests {
                     "{role} {verdict:?}"
                 );
             }
-            for field in ["textbox", "searchbox", "combobox"] {
+            for field in ["textbox", "searchbox", "combobox", "spinbutton"] {
                 let records = vec![
                     ax(0, "RootWebArea", "Page", Some("e1")),
                     ax(1, field, "Field", Some("e2")),

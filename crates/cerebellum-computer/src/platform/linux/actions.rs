@@ -4,6 +4,7 @@ use crate::app_state::source::{
 };
 
 use super::*;
+use cerebellum_linux::{session::AccessibilityBus, x11};
 
 const FOCUS_UNREADABLE: &str = "focus_unreadable";
 
@@ -43,20 +44,300 @@ fn press_index(actions: &[String]) -> Option<i32> {
 pub struct KeyboardFocus {
     open: Open,
     grant: ProcessGrant,
+    qt: bool,
+    window: Option<Object>,
+}
+
+pub struct ClassifiedFocus<'a> {
+    open: &'a Open,
+    object: Object,
+    qt_anchor_sequence: Option<u64>,
+    role: (u32, String),
+    window_ancestor: Option<Object>,
+    pid: u32,
+}
+
+/// What one per-down sensitive-field check (the floor) read: the field's
+/// ancestry, where roles and attributes were checked, and the nodes the
+/// uniqueness proof depended on.
+pub(super) struct FloorReads {
+    lineage: Vec<Object>,
+    uniqueness: tree::UniquenessReads,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FocusProofError {
+    AppBusy,
+    Refused(&'static str),
+}
+
+impl FocusProofError {
+    pub(super) fn refusal(self) -> &'static str {
+        match self {
+            Self::AppBusy => FOCUS_UNREADABLE,
+            Self::Refused(reason) => reason,
+        }
+    }
+
+    fn app_reply(error: atspi::Error) -> Self {
+        if error == atspi::Error::Timeout {
+            Self::AppBusy
+        } else {
+            Self::Refused(FOCUS_UNREADABLE)
+        }
+    }
+}
+
+impl From<&'static str> for FocusProofError {
+    fn from(reason: &'static str) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl ClassifiedFocus<'_> {
+    pub(super) fn await_app_reply(&self, deadline: Instant) -> Result<(), &'static str> {
+        // After a short proof reply times out, give the toolkit time to finish
+        // its X work before spending another attempt on a fresh floor.
+        desk_step!(
+            "keyboard",
+            "pre-grab app GetState round trip",
+            atspi::bounded(deadline, self.open.live.bus.state(&self.object))
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        (Instant::now() < deadline)
+            .then_some(())
+            .ok_or(FOCUS_UNREADABLE)
+    }
+
+    pub(super) fn verify_peer_set(
+        &self,
+        deadline: Instant,
+        budget: Duration,
+    ) -> Result<(), FocusProofError> {
+        atspi::bounded(
+            deadline,
+            atspi::with_reply_budget(budget, self.open.match_process_peers(self.pid)),
+        )
+        .map_err(FocusProofError::app_reply)
+    }
+
+    pub(super) fn verify_floor(
+        &self,
+        history: &mut atspi::FocusHistory,
+        deadline: Instant,
+        budget: Duration,
+    ) -> Result<(FloorReads, Instant), FocusProofError> {
+        // Check uniqueness first: the Qt scan can take many round trips. Read
+        // the field's current classification and state after the scan so that
+        // a silent change to a sensitive field has less time to go unseen.
+        let result = desk_step!(
+            "keyboard",
+            "complete pre-grab sensitive-field proof",
+            atspi::bounded(
+                deadline,
+                atspi::with_reply_budget(budget, async {
+                    Ok(async {
+                        let uniqueness = tree::verify_keyboard_focus_uniqueness(
+                            self.open,
+                            &self.object,
+                            self.qt_anchor_sequence.is_some(),
+                        )
+                        .await?;
+                        let lineage = tree::reclassify_keyboard_focus(
+                            self.open,
+                            &self.object,
+                            &self.role,
+                            self.window_ancestor.as_ref(),
+                        )
+                        .await?;
+                        let last_reply = self.verify_focus_history(history).await?;
+                        Ok((
+                            FloorReads {
+                                lineage,
+                                uniqueness,
+                            },
+                            last_reply,
+                        ))
+                    }
+                    .await)
+                })
+            )
+        )
+        .map_err(FocusProofError::app_reply)?;
+        if Instant::now() >= deadline {
+            return Err(FOCUS_UNREADABLE.into());
+        }
+        result
+    }
+
+    /// Withhold the down if the bus routed an invalidating event after the
+    /// pre-grab field checks began: a state change or legacy Focus from any
+    /// watched peer, a Qt activation, a role, name, parent or attributes
+    /// property change, new attributes on the field or its ancestry (where
+    /// the payment and secure hints were read), or new children on a node
+    /// read by the uniqueness or ancestry checks.
+    pub(super) fn verify_announced_floor(
+        &self,
+        history: &mut atspi::FocusHistory,
+        reads: &FloorReads,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let changes = desk_step!(
+            "keyboard",
+            "drain announced AT-SPI changes under X11 grab",
+            atspi::bounded(deadline, history.drain_keyboard_floor())
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        let property_changed = changes.properties.iter().any(|kind| {
+            matches!(
+                kind.strip_prefix("accessible-").unwrap_or(kind),
+                "role" | "name" | "parent" | "attributes"
+            )
+        });
+        if changes.state_changed
+            || changes.focus_or_activation_changed
+            || property_changed
+            || changes
+                .attributes
+                .iter()
+                .any(|node| reads.lineage.contains(node))
+            || changes
+                .children
+                .iter()
+                .any(|node| reads.lineage.contains(node) || reads.uniqueness.includes(node))
+            || self.anchor_changed(history)
+        {
+            return Err(input::FOCUS);
+        }
+        Ok(())
+    }
+
+    /// The last check before a down is sent: fence the bus once more and
+    /// withhold the key on any watched signal routed since the drain above,
+    /// whatever object it names. A signal routed after this fence's reply
+    /// is still unseen; the range notes describe that residual.
+    pub(super) fn require_no_late_floor_change(
+        &self,
+        history: &mut atspi::FocusHistory,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let changes = desk_step!(
+            "keyboard",
+            "fence AT-SPI changes before XTEST down",
+            atspi::bounded(deadline, history.fence_keyboard_send())
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
+        if !changes.is_empty() || self.anchor_changed(history) {
+            return Err(input::FOCUS);
+        }
+        Ok(())
+    }
+
+    pub(super) fn extents_before_grab(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<tree::ScreenExtents>, &'static str> {
+        desk_step!(
+            "keyboard",
+            "pre-grab AT-SPI extents deadline",
+            atspi::bounded(deadline, async {
+                Ok(tree::focus_extents(
+                    &self.open.live.bus,
+                    &self.object,
+                    self.window_ancestor.as_ref(),
+                )
+                .await)
+            })
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?
+    }
+
+    async fn verify_focus_history(
+        &self,
+        history: &mut atspi::FocusHistory,
+    ) -> Result<Instant, FocusProofError> {
+        let reading = desk_step!(
+            "keyboard",
+            "ordered AT-SPI focus events, GetRole and GetState",
+            history.read(&self.object, None).await
+        )
+        .map_err(FocusProofError::app_reply)?;
+        let last_reply = Instant::now();
+        let changed = if self.qt_anchor_sequence.is_some() {
+            self.anchor_changed(history)
+        } else {
+            reading.event_seen
+        };
+        if changed {
+            Err(input::FOCUS.into())
+        } else if reading.role == tree::PASSWORD_ROLE
+            || matches!(
+                reading.role_name.as_deref(),
+                Some("password text" | "AXSecureTextField")
+            )
+        {
+            Err("secure_field_focused".into())
+        } else if reading.role != self.role.0
+            || !tree::focused_and_live(&reading.state)
+            || (self.qt_anchor_sequence.is_some()
+                && (!tree::has_editable_state(&reading.state)
+                    || reading.role_name.as_deref() != Some(self.role.1.as_str())))
+        {
+            Err(FOCUS_UNREADABLE.into())
+        } else {
+            Ok(last_reply)
+        }
+    }
+
+    fn anchor_changed(&self, history: &atspi::FocusHistory) -> bool {
+        self.qt_anchor_sequence.is_some_and(|anchor| {
+            history.last_focus_change() != anchor
+                || self.window_ancestor.as_ref().is_some_and(|window| {
+                    history
+                        .last_window_activation(window)
+                        .is_some_and(|activation| activation >= anchor)
+                })
+        })
+    }
 }
 
 impl KeyboardFocus {
-    /// Read and classify the granted application's sole AT-SPI focus.
+    pub fn requires_focus_anchor(&self) -> bool {
+        self.qt
+    }
+
+    /// Subscribe only if the selected bus has the daemon already checked for this focus.
+    pub fn subscribe(
+        &self,
+        selected: &AccessibilityBus,
+        deadline: Instant,
+    ) -> Option<atspi::FocusHistory> {
+        if self.open.live.bus.daemon_peer() != &selected.daemon {
+            return None;
+        }
+        atspi::bounded(
+            deadline,
+            atspi::FocusHistory::subscribe_process(
+                selected,
+                &self.open.root,
+                &self.open.roots,
+                self.qt,
+            ),
+        )
+        .ok()
+    }
+
+    /// Read and classify the granted application's AT-SPI typing focus.
     pub fn read(
         &self,
         target: &input::bracket::Target<'_>,
         cutoff: Option<Instant>,
         read_before: bool,
-    ) -> Result<(ElementHandle, Option<String>), &'static str> {
-        // GTK and Qt mark only the focus widget of the active toplevel as
-        // FOCUSED. Check X input focus against the exact client around the
-        // read, so a sibling toplevel cannot supply that flag. GTK 4 may omit
-        // the toplevel's ACTIVE state and usable screen extents.
+        history: Option<&atspi::FocusHistory>,
+    ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
+        // The bracket records X focus events before these samples. Passing
+        // both samples is not enough: posting revalidates the object path
+        // before grabbing X and checks for announced changes under the grab.
         if target.grant != &self.grant {
             return Err(STALE);
         }
@@ -69,7 +350,42 @@ impl KeyboardFocus {
             target.check()?;
             target.require_active()?;
         }
-        let focus = self.read_accessibility(cutoff, read_before);
+        if let Some(window) = &self.window {
+            let deadline = Instant::now() + QUERY_LIMIT;
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            let x = &target.seat.connection;
+            atspi::bounded(deadline, self.open.match_process_peers(self.grant.pid))
+                .map_err(|_| FOCUS_UNREADABLE)?;
+            let rect = pointer::client_geometry(x, target.window.id, &self.grant)
+                .map_err(|_| FOCUS_UNREADABLE)?;
+            let (now, _) = pointer::match_window(
+                &self.open,
+                x,
+                target.window.id,
+                self.grant.pid,
+                rect,
+                deadline,
+            )
+            .map_err(|_| FOCUS_UNREADABLE)?;
+            if &now != window {
+                return Err(FOCUS_UNREADABLE);
+            }
+        }
+        let focus = self.read_accessibility(cutoff, read_before, history);
+        if cutoff.is_some_and(|end| Instant::now() >= end) {
+            // An expired X request can break the connection needed to restore
+            // the prior window. The caller refuses the press at its cutoff.
+            return Err(FOCUS_UNREADABLE);
+        }
+        #[cfg(feature = "desk-probe")]
+        if cerebellum_linux::desk_trace::is_recording() {
+            let title = target.seat.connection.net_wm_name(target.window.id);
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "classified X window name",
+                format_args!("_NET_WM_NAME={title:?}"),
+            );
+        }
         #[cfg(feature = "desk-probe")]
         let _guard =
             cerebellum_linux::desk_trace::phase("keyboard", "recheck X input focus after AT-SPI");
@@ -81,24 +397,105 @@ impl KeyboardFocus {
         &self,
         cutoff: Option<Instant>,
         read_before: bool,
-    ) -> Result<(ElementHandle, Option<String>), &'static str> {
+        history: Option<&atspi::FocusHistory>,
+    ) -> Result<(ClassifiedFocus<'_>, ElementHandle, Option<String>), &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
         let open = &self.open;
-        let object = atspi::bounded(deadline, tree::focused(open)).map_err(|_| FOCUS_UNREADABLE)?;
+        let qt_anchor = if self.qt {
+            let history = history.ok_or(FOCUS_UNREADABLE)?;
+            let anchor = history.latest_focus_gain();
+            #[cfg(feature = "desk-probe")]
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "Qt focus anchor",
+                format_args!(
+                    "focus_gain={:?}; last_focus_change={}",
+                    anchor.map(|(_, n)| n),
+                    history.last_focus_change()
+                ),
+            );
+            let (field, sequence) = anchor.ok_or(FOCUS_UNREADABLE)?;
+            if field.peer != open.root.peer
+                || (open.roots.len() > 1 && history.last_focus_change() != sequence)
+            {
+                return Err(FOCUS_UNREADABLE);
+            }
+            Some((field, sequence))
+        } else {
+            None
+        };
+        let object = desk_step!(
+            "keyboard",
+            "select AT-SPI focus",
+            tree::focused_before_grab(open, deadline, qt_anchor.map(|(object, _)| object))
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?;
         #[cfg(feature = "desk-probe")]
         let _classify = cerebellum_linux::desk_trace::phase(
             "keyboard",
             "classify focused field and capture optional readback",
         );
-        atspi::bounded(deadline, async {
-            Ok(tree::floor(open, &object, true).await)
-        })
-        .map_err(|_| FOCUS_UNREADABLE)??;
+        let floor = desk_step!(
+            "keyboard",
+            "classify AT-SPI field and ancestry",
+            atspi::bounded(deadline, async {
+                Ok(tree::keyboard_floor(open, &object)
+                    .await
+                    .map_err(FocusProofError::refusal))
+            })
+            .map_err(|_| FOCUS_UNREADABLE)
+            .flatten()
+        )?;
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|window| floor.window_ancestor.as_ref() != Some(window))
+        {
+            return Err(FOCUS_UNREADABLE);
+        }
+        if let (Some((_, anchor)), Some(history)) = (qt_anchor, history) {
+            let window = floor.window_ancestor.as_ref().ok_or(FOCUS_UNREADABLE)?;
+            let activation = history.last_window_activation(window);
+            #[cfg(feature = "desk-probe")]
+            cerebellum_linux::desk_trace::note(
+                "keyboard",
+                "Qt window activation",
+                format_args!(
+                    "activation={activation:?}; focus_gain={anchor}; fronted={}",
+                    cutoff.is_some()
+                ),
+            );
+            // Fronting requires a confirmed activation for the same toplevel
+            // as the recipient, not merely a fresh event from a window sibling.
+            if activation.is_some_and(|activation| activation >= anchor)
+                || (cutoff.is_some() && activation.is_none())
+            {
+                return Err(FOCUS_UNREADABLE);
+            }
+        }
         let before = read_before
             .then(|| atspi::bounded(deadline, open.live.bus.text(&object)).ok())
             .flatten();
+        #[cfg(feature = "desk-probe")]
+        if cerebellum_linux::desk_trace::is_recording() {
+            tree::trace_keyboard_classification(
+                open,
+                &object,
+                &floor.role,
+                floor.window_ancestor.as_ref(),
+                deadline,
+            );
+        }
         Ok((
+            ClassifiedFocus {
+                open,
+                object: object.clone(),
+                qt_anchor_sequence: qt_anchor.map(|(_, sequence)| sequence),
+                role: floor.role,
+                window_ancestor: floor.window_ancestor,
+                pid: self.grant.pid,
+            },
             Arc::new(Token {
                 object,
                 grant: self.grant.clone(),
@@ -116,12 +513,32 @@ impl Source {
         &self,
         grant: &ProcessGrant,
         live: Live,
+        x: &x11::Connection,
+        xid: u32,
     ) -> Result<KeyboardFocus, &'static str> {
         let binding = Binding::decode(&grant.process_generation_evidence)?;
-        let open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
+        let mut open = self.open_live(grant, binding, live, Instant::now() + QUERY_LIMIT)?;
+        let window = if open.roots.len() == 1 {
+            None
+        } else {
+            let rect = pointer::client_geometry(x, xid, grant).map_err(|_| FOCUS_UNREADABLE)?;
+            let (window, _) =
+                pointer::match_window(&open, x, xid, grant.pid, rect, Instant::now() + QUERY_LIMIT)
+                    .map_err(|_| FOCUS_UNREADABLE)?;
+            open.select_peer(&window.peer)?;
+            Some(window)
+        };
+        let qt = atspi::bounded(
+            Instant::now() + QUERY_LIMIT,
+            open.live.bus.toolkit_name(&open.root),
+        )
+        .map_err(|_| FOCUS_UNREADABLE)?
+            == "Qt";
         Ok(KeyboardFocus {
             open,
             grant: grant.clone(),
+            qt,
+            window,
         })
     }
 
@@ -195,10 +612,17 @@ impl AppStateSource for Source {
         let apps = self
             .inventory()
             .map_err(|_| AppStateReadError::Unreadable)?;
+        let mut processes = HashSet::new();
         Ok(apps
             .into_iter()
             .filter_map(|app| {
                 let grant = app.grant?;
+                if !processes.insert((
+                    grant.pid,
+                    kernel_generation(&grant.process_generation_evidence),
+                )) {
+                    return None;
+                }
                 Some(RunningApp {
                     name: app.name,
                     bundle_identity: grant.bundle_identity,
@@ -383,10 +807,14 @@ impl AppStateSource for Source {
         };
         self.action_floor(element, true).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
-        post_result(atspi::bounded(
-            Instant::now() + QUERY_LIMIT,
+        let started = Instant::now();
+        let result = post_result(atspi::bounded(
+            started + QUERY_LIMIT,
             open.live.bus.set_text(&token.object, &text),
-        ))
+        ));
+        #[cfg(feature = "test-support")]
+        self.0.record_write_setter_ack_for_test(started.elapsed());
+        result
     }
 
     fn focused_element(

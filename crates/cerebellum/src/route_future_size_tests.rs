@@ -171,3 +171,63 @@ async fn route_futures_stay_small_enough_to_build_on_a_thread_stack() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_serve_and_dispatch_future_sizes() {
+    use crate::{computer_capability, computer_grants, ComputerReleaseInputs};
+    use cerebellum_core::{identity::SessionKind, journal::JournalIdentity};
+
+    let planes = planes();
+    let mut inputs = ComputerReleaseInputs::default();
+    inputs.linux.semantic = Some("fixture-review".into());
+    let computer =
+        computer_capability::linux::plane(&inputs, Arc::default(), JournalPersistence::Isolated)
+            .unwrap();
+    let call = CallObservation::new();
+    let (writer, _reader) = mpsc::channel(4);
+    let context = computer_capability::ServeContext {
+        cancel: crate::CancelHandle::pending(),
+        grantee: "fixture-project",
+        identity: JournalIdentity {
+            witness: call.dispatch.clone(),
+            principal: "fixture".into(),
+            conversation_key: "fixture-session".into(),
+            agent_project_id: "fixture-project".into(),
+            session_kind: SessionKind::Primary,
+            origin: Default::default(),
+            computer_order: None,
+        },
+        management: &planes.management,
+        consent: computer_grants::ConsentContext::without_carrier(
+            computer_grants::GrantCaller::new(
+                "fixture-session".into(),
+                "fixture-project".into(),
+                false,
+            ),
+        ),
+        clock: planes.lease_clock.as_ref(),
+        now_ms: 0,
+    };
+
+    let mut sizes = route_future_sizes();
+    sizes.extend(computer_capability::future_size_tests::sizes(
+        &computer,
+        &json!({"target": "fixture", "text": "a"}),
+        context,
+    ));
+    sizes.push((
+        "handle_tool_request_enforced",
+        std::mem::size_of_val(&crate::handle_tool_request_enforced(
+            request(),
+            &writer,
+            &planes,
+            &call,
+        )),
+    ));
+    sizes.push(("run_entry", std::mem::size_of_val(&crate::run_entry())));
+    sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    for (name, size) in sizes {
+        println!("{name}: {size} bytes");
+    }
+}

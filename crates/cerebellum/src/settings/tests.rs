@@ -29,7 +29,163 @@ fn defaults(status: ConfigStatus) -> ConfigView {
 #[test]
 fn managed_settings_schema_passes_canonical_validation() {
     let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
-    Schema::new(declaration.schema).unwrap().digest().unwrap();
+    subc_config::Schema::new(declaration.schema)
+        .unwrap()
+        .digest()
+        .unwrap();
+}
+
+#[test]
+fn settings_schema_refuses_a_looser_locked_safety_preset() {
+    let mut declaration = schema_declaration();
+    let presets =
+        &mut declaration["properties"]["browser"]["properties"]["website_approval"]["x-ck-safety"];
+    assert_eq!(presets["locked"]["value"], "each_site");
+    presets["locked"]["value"] = json!("all_sites");
+    let refusal = subc_config::Schema::new(declaration).unwrap_err();
+    assert_eq!(refusal.code, subc_config::RefusalCode::SchemaInvalid);
+    assert_eq!(refusal.path, BROWSER_WEBSITE_APPROVAL);
+}
+
+#[test]
+fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
+    let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
+    let schema = Schema::new(declaration.schema).unwrap();
+    for (group, name, order, default, presets) in [
+        (
+            "browser",
+            "website_approval",
+            json!(["all_sites", "each_site"]),
+            json!("each_site"),
+            json!({
+                "open": {"value": "all_sites", "line": "One approval covers every website"},
+                "balanced": {"value": "each_site", "line": "Each new website asks you"},
+                "careful": {"value": "each_site", "line": "Each new website asks you"},
+                "locked": {"value": "each_site", "line": "Each new website asks you"},
+            }),
+        ),
+        (
+            "user_browser",
+            "website_approval",
+            json!(["all_sites", "each_site"]),
+            json!("each_site"),
+            json!({
+                "open": {"value": "all_sites", "line": "One approval covers every website in tabs you hand over"},
+                "balanced": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+                "careful": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+                "locked": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
+            }),
+        ),
+        (
+            "computer_use",
+            "app_approval",
+            json!(["signed_apps", "each_app"]),
+            json!("each_app"),
+            json!({
+                "open": {"value": "signed_apps", "line": "Signed apps don't ask"},
+                "balanced": {"value": "each_app", "line": "Each new app asks you"},
+                "careful": {"value": "each_app", "line": "Each new app asks you"},
+                "locked": {"value": "each_app", "line": "Each new app asks you"},
+            }),
+        ),
+        #[cfg(takeover_timed_approval_reviewed)]
+        (
+            "computer_use",
+            "takeover_approval",
+            json!(["timed", "each_action"]),
+            json!("each_action"),
+            json!({
+                "open": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "balanced": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "careful": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "locked": {"value": "each_action", "line": "Each use of your mouse asks you"},
+            }),
+        ),
+        (
+            "approvals",
+            "device_check",
+            json!([false, true]),
+            json!(false),
+            json!({
+                "open": {"value": false, "line": "Approve with a tap"},
+                "balanced": {"value": false, "line": "Approve with a tap"},
+                "careful": {"value": true, "line": "Approve with Face ID or Touch ID"},
+                "locked": {"value": true, "line": "Approve with Face ID or Touch ID"},
+            }),
+        ),
+    ] {
+        let leaf = &schema.normalized()["properties"][group]["properties"][name];
+        assert_eq!(leaf["x-ck-bound"], "raise_only", "{group}.{name}");
+        assert_eq!(leaf["x-ck-ordering"], order);
+        assert_eq!(leaf["x-ck-level"], "simple");
+        assert_eq!(leaf["x-ck-apply"], "live");
+        assert_eq!(leaf["default"], default);
+        assert_eq!(leaf["x-ck-safety"], presets, "{group}.{name}");
+
+        for value in order.as_array().unwrap() {
+            let text = json!({group: {name: value}}).to_string();
+            let reply = review_text(&text, Some(defaults(ConfigStatus::Active)));
+            assert!(reply.refusals.is_empty(), "{text}: {:?}", reply.refusals);
+            assert_eq!(reply.fields.len(), 1, "{text}");
+            assert_eq!(reply.fields[0].path, format!("/{group}/{name}"));
+            assert_eq!(reply.fields[0].apply, ApplyKind::Live);
+        }
+    }
+
+    let layers = [LayerValue::new(
+        Layer::User,
+        json!({
+            "browser": {"website_approval":"all_sites"},
+            "user_browser": {"website_approval":"all_sites"},
+            "computer_use": {"app_approval":"signed_apps"},
+            "approvals": {"device_check":true}
+        }),
+    )];
+    let tuple = schema
+        .review_tuple(&layers, &ValidationContext::default())
+        .unwrap();
+    let view = ConfigView::new(
+        0,
+        tuple.effective,
+        tuple.sources,
+        vec![],
+        ConfigStatus::Active,
+    );
+    let startup = StartupSettings::from_view(&view).unwrap();
+    assert!(matches!(startup.browser, BrowserSurface::NotConfigured));
+    assert_eq!(
+        startup.live.approvals,
+        ApprovalSettings {
+            browser_all_sites: true,
+            user_browser_all_sites: true,
+            signed_apps: true,
+            #[cfg(takeover_timed_approval_reviewed)]
+            takeover_timed: false,
+            device_check: true,
+        }
+    );
+}
+
+#[test]
+fn takeover_setting_only_offers_timed_in_reviewed_builds() {
+    let properties = &SCHEMA.1.normalized()["properties"]["computer_use"]["properties"];
+    let mut view = defaults(ConfigStatus::Active);
+    view.effective["computer_use"]["takeover_approval"] = json!("timed");
+    #[cfg(not(takeover_timed_approval_reviewed))]
+    {
+        assert!(properties.get("takeover_approval").is_none());
+        assert!(config_apply(&view).unwrap_err().contains(TAKEOVER_APPROVAL));
+        let reply = review_text(r#"{"computer_use":{"takeover_approval":"timed"}}"#, None);
+        assert!(!reply.refusals.is_empty());
+    }
+    #[cfg(takeover_timed_approval_reviewed)]
+    {
+        assert_eq!(
+            properties["takeover_approval"]["enum"],
+            json!(["timed", "each_action"])
+        );
+        assert!(config_apply(&view).unwrap().approvals.takeover_timed);
+    }
 }
 
 #[test]
@@ -79,7 +235,10 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     let legacy = include_str!("../../tests/fixtures/legacy-macos-settings.jsonc");
     let reply = review_text(legacy, None);
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
-    assert_eq!(reply.fields.len(), 11);
+    assert_eq!(
+        reply.fields.len(),
+        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
+    );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
         .unwrap();
@@ -156,7 +315,10 @@ fn review_reports_every_changed_field_and_source() {
         same_value_new_source.fields[0].new
     );
     let new_install = review_text("{}", None);
-    assert_eq!(new_install.fields.len(), 11);
+    assert_eq!(
+        new_install.fields.len(),
+        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
+    );
     assert!(new_install
         .fields
         .iter()
@@ -269,6 +431,7 @@ fn effective_app_use_tracks_delivery_status() {
         assert_eq!(
             config_apply(&view).unwrap(),
             LiveSettings {
+                approvals: ApprovalSettings::default(),
                 app_use: AppUse::Foreground,
                 approved: status != ConfigStatus::Unstamped,
             }
@@ -339,40 +502,207 @@ fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discov
     }
 }
 
-/// The public module page documents every setting under its own heading, so a
-/// setting added to the schema can't ship without one. A heading is the key
-/// path in a code span, `### `/group/key``; array indexes are left out, so a
-/// key under `/a/0/b` is documented as `/a/b`.
+/// The desktop Settings switch (Simple · Advanced · Expert) reads `x-ck-level`:
+/// a setting inherits the nearest tagged group above it, and a child may repeat
+/// its group's level or declare a more technical one, never a simpler one. A
+/// tagged union or array is one setting: it carries the tag, never its branches
+/// or items.
 #[test]
-fn every_declared_setting_has_a_heading_in_the_module_page() {
-    fn leaves(schema: &Value, pointer: &str, out: &mut Vec<String>) {
-        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for (key, child) in properties {
-                leaves(child, &format!("{pointer}/{key}"), out);
-            }
-        } else if let Some(items) = schema.get("items") {
-            leaves(items, pointer, out);
-        } else {
-            out.push(pointer.to_owned());
+fn every_leaf_setting_resolves_to_its_intended_level() {
+    use std::collections::BTreeMap;
+
+    fn rank(level: &str) -> u8 {
+        match level {
+            "simple" => 0,
+            "advanced" => 1,
+            "expert" => 2,
+            unknown => panic!("unknown x-ck-level {unknown:?}"),
         }
     }
-    let page = include_str!("../../../../docs/module/cerebellum.md");
-    let headings: Vec<&str> = page
-        .lines()
-        .filter_map(|line| line.strip_prefix("### `")?.strip_suffix('`'))
-        .collect();
-    let mut declared = Vec::new();
-    leaves(&schema_declaration(), "", &mut declared);
-    assert!(
-        declared.len() >= 11,
-        "the schema walk found too few settings: {declared:?}"
+
+    fn visit(
+        node: &Value,
+        path: &str,
+        setting: bool,
+        inherited: Option<(String, u8)>,
+        leaves: &mut BTreeMap<String, String>,
+    ) {
+        let mut current = inherited;
+        if let Some(level) = node.get("x-ck-level").and_then(Value::as_str) {
+            let declared = rank(level);
+            if let Some((parent, parent_rank)) = &current {
+                assert!(
+                    !setting || declared >= *parent_rank,
+                    "{path} declares x-ck-level {level:?}, simpler than its group {parent:?}"
+                );
+            }
+            current = Some((level.to_owned(), declared));
+        }
+        let union_or_list = node.get("oneOf").is_some()
+            || node.get("anyOf").is_some()
+            || node.get("type").and_then(Value::as_str) == Some("array");
+        if !union_or_list {
+            if let Some(properties) = node.get("properties").and_then(Value::as_object) {
+                for (key, child) in properties {
+                    visit(
+                        child,
+                        &format!("{path}/{key}"),
+                        true,
+                        current.clone(),
+                        leaves,
+                    );
+                }
+                return;
+            }
+        }
+        if setting {
+            let (level, _) = current.expect("every setting has a tagged group above it");
+            leaves.insert(path.to_owned(), level);
+        }
+    }
+
+    let mut leaves = BTreeMap::new();
+    visit(SCHEMA.1.normalized(), "", false, None, &mut leaves);
+    let mut expected = BTreeMap::from([
+        (
+            "/health/dispatch_heartbeat_stale_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        ("/health/queue_age_stale_ms".to_owned(), "expert".to_owned()),
+        ("/computer_use/agent_cursor".to_owned(), "simple".to_owned()),
+        ("/computer_use/app_use".to_owned(), "simple".to_owned()),
+        ("/computer_use/app_approval".to_owned(), "simple".to_owned()),
+        #[cfg(takeover_timed_approval_reviewed)]
+        (TAKEOVER_APPROVAL.to_owned(), "simple".to_owned()),
+        ("/browser/website_approval".to_owned(), "simple".to_owned()),
+        (
+            "/user_browser/website_approval".to_owned(),
+            "simple".to_owned(),
+        ),
+        ("/approvals/device_check".to_owned(), "simple".to_owned()),
+        ("/browser/executable_path".to_owned(), "advanced".to_owned()),
+        (
+            "/browser/launch_handshake_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/termination_grace_period_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/browser_idle_timeout_ms".to_owned(),
+            "advanced".to_owned(),
+        ),
+        (
+            "/browser/browser_exit_observation_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+        (
+            "/browser/navigation_settle_deadline_ms".to_owned(),
+            "expert".to_owned(),
+        ),
+    ]);
+    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+    expected.insert(
+        "/browser/expected_identity".to_owned(),
+        "advanced".to_owned(),
     );
-    let missing: Vec<&String> = declared
-        .iter()
-        .filter(|leaf| !headings.contains(&leaf.as_str()))
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    expected.insert(
+        "/browser/expected_identity/windows_publisher".to_owned(),
+        "advanced".to_owned(),
+    );
+    assert_eq!(leaves, expected);
+}
+
+/// The cursor overlay exists only on macOS, so only that setting carries
+/// `x-ck-platforms`. Every other setting applies on every system.
+#[test]
+fn agent_cursor_is_macos_only() {
+    let declaration = schema_declaration();
+    let schema = Schema::new(declaration.clone()).unwrap();
+    assert_eq!(
+        declaration["properties"]["computer_use"]["properties"]["agent_cursor"]["x-ck-platforms"],
+        json!(["macos"])
+    );
+    assert_eq!(
+        schema.normalized()["properties"]["computer_use"]["properties"]["agent_cursor"]
+            ["x-ck-platforms"],
+        json!(["macos"])
+    );
+    fn visit(node: &Value, path: &str) {
+        if let Some(object) = node.as_object() {
+            if path == "/computer_use/agent_cursor" {
+                assert_eq!(
+                    object.get("x-ck-platforms"),
+                    Some(&json!(["macos"])),
+                    "{path} must stay macOS-only"
+                );
+            } else {
+                assert!(
+                    !object.contains_key("x-ck-platforms"),
+                    "{path} must apply on every system"
+                );
+            }
+            for hint in ["x-ck-requires", "x-ck-shown-when", "x-ck-hidden"] {
+                assert!(!object.contains_key(hint), "{path} carries no {hint}");
+            }
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                for (key, child) in properties {
+                    visit(child, &format!("{path}/{key}"));
+                }
+            }
+            for (key, child) in object {
+                if key == "properties" {
+                    continue;
+                }
+                if child.is_object() || child.is_array() {
+                    visit(child, path);
+                }
+            }
+        } else if let Some(items) = node.as_array() {
+            for child in items {
+                visit(child, path);
+            }
+        }
+    }
+    visit(&declaration, "");
+}
+
+/// The public module page documents every setting under its own heading, so a
+/// setting added to the schema can't ship without one. A heading is the key
+/// path in a code span, `### `/group/key``, inside the `## Settings` section;
+/// array indexes and map keys are left out, so a key under `/a/0/b` is
+/// documented as `/a/b`. Containers may have headings but don't need them.
+#[test]
+fn every_declared_setting_has_a_heading_in_the_module_page() {
+    let page = include_str!("../../../../docs/module/cerebellum.md");
+    // The page documents every platform. The publisher setting exists only in
+    // Windows builds with the agent-browser review key bound, so other builds
+    // report its heading as unknown. Filter exactly it, after proving it is
+    // still on the page so the filter can't go stale if the page drops it.
+    const WINDOWS_ONLY_KEY: &str = "/browser/expected_identity/windows_publisher";
+    assert!(
+        page.contains(&format!("### `{WINDOWS_ONLY_KEY}`")),
+        "docs/module/cerebellum.md lost its Windows-only heading; update the filter"
+    );
+    let coverage = subc_config::settings_coverage(&schema_declaration(), page)
+        .expect("the settings schema root is an object");
+    assert!(
+        coverage.missing.is_empty(),
+        "docs/module/cerebellum.md has no `### `<key>`` heading for {:?}",
+        coverage.missing
+    );
+    let unknown: Vec<String> = coverage
+        .unknown
+        .into_iter()
+        .filter(|heading| {
+            heading != WINDOWS_ONLY_KEY
+                && (cfg!(takeover_timed_approval_reviewed) || heading != TAKEOVER_APPROVAL)
+        })
         .collect();
     assert!(
-        missing.is_empty(),
-        "docs/module/cerebellum.md has no `### `<key>`` heading for {missing:?}"
+        unknown.is_empty(),
+        "docs/module/cerebellum.md has a `### `<key>`` heading for no setting: {unknown:?}"
     );
 }

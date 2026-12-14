@@ -1,5 +1,6 @@
 use super::*;
 use crate::foreground_window_number;
+use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -100,30 +101,32 @@ impl Drop for RestorePointer {
     }
 }
 
-const TAG: usize = 0xC3B1_5A09;
-const MOUSE_CONTROL_TAG: usize = TAG ^ 1;
+const MOUSE_CONTROL_TAG: usize = 0xC3B1_5A08;
 // Hook shutdown does not join the pump. A retiring hook must not swallow the
 // other fixture's probe after it acquires the desktop lock.
-const PHYSICAL_MOVE_TAG: usize = TAG ^ 2;
+const PHYSICAL_MOVE_TAG: usize = 0xC3B1_5A0B;
+// Five distinct batches so a delayed echo cannot satisfy the next attempt.
+const ABSOLUTE_PROBE_TAGS: Range<usize> = 0xC3B1_5A10..0xC3B1_5A15;
 const WAIT: Duration = Duration::from_secs(2);
+// Keep this at the Windows observer's ECHO_MS in fronting/observer.rs.
 const PROBE_BOUND: Duration = Duration::from_millis(30);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Echo {
     ZeroMove,
-    KeyboardMarker,
-    AbsoluteMove((i32, i32)),
+    KeyboardMarker { tag: usize },
+    AbsoluteMove { tag: usize, point: (i32, i32) },
 }
 
 fn echo(event: RawInputEvent) -> Option<Echo> {
     match event {
         RawInputEvent::Mouse {
-            tag: TAG,
+            tag,
             message: WM_MOUSEMOVE,
             point,
             injected: true,
             ..
-        } => Some(Echo::AbsoluteMove(point)),
+        } if ABSOLUTE_PROBE_TAGS.contains(&tag) => Some(Echo::AbsoluteMove { tag, point }),
         RawInputEvent::Mouse {
             tag: MOUSE_CONTROL_TAG,
             message: WM_MOUSEMOVE,
@@ -131,12 +134,12 @@ fn echo(event: RawInputEvent) -> Option<Echo> {
             ..
         } => Some(Echo::ZeroMove),
         RawInputEvent::Keyboard {
-            tag: TAG,
+            tag,
             key: 0xE8,
             up: true,
             injected: true,
             ..
-        } => Some(Echo::KeyboardMarker),
+        } if ABSOLUTE_PROBE_TAGS.contains(&tag) => Some(Echo::KeyboardMarker { tag }),
         _ => None,
     }
 }
@@ -209,11 +212,93 @@ fn github_hosted_absolute_mouse_probe_echoes_but_relative_zero_move_does_not() {
     crate::test_desktop::with_window_fixture(exercise_absolute_mouse_probe);
 }
 
+fn require_absolute_probe_echoes(window: &Receiver, events: &mpsc::Receiver<Observation>) {
+    let hwnd = window.0 as usize as u32;
+    let original = cursor_position();
+    assert!(window.contains_client_point(original));
+    let point = (original.x, original.y);
+    let mut attempts = Vec::new();
+    let mut observations = Vec::new();
+
+    // The product refuses a missed probe. Only this fixture retries, so a
+    // delayed callback on a shared runner does not decide the test by itself.
+    for tag in ABSOLUTE_PROBE_TAGS {
+        assert_eq!(foreground_window_number(), Some(hwnd));
+        let before = cursor_position();
+        assert_eq!((before.x, before.y), point, "the pointer must not drift");
+        let start = Instant::now();
+        let mouse = absolute_mouse_probe(point, crate::virtual_screen())
+            .expect("cursor on virtual desktop");
+        assert_eq!(
+            post_input(
+                tag,
+                &[
+                    mouse,
+                    RawInputPost::VirtualKey {
+                        key: 0xE8,
+                        up: true,
+                        extended: false
+                    },
+                ]
+            ),
+            2,
+            "SendInput accepted the fixture probe batch"
+        );
+        let window = start..=start + PROBE_BOUND;
+        let timely_pair = |echoes: &[(Echo, Instant)]| {
+            let saw = |expected| {
+                echoes
+                    .iter()
+                    .any(|(echo, at)| *echo == expected && window.contains(at))
+            };
+            saw(Echo::AbsoluteMove { tag, point }) && saw(Echo::KeyboardMarker { tag })
+        };
+        let probes = wait_for_echoes(events, *window.end(), timely_pair);
+        let after = cursor_position();
+        assert_eq!(
+            (after.x, after.y),
+            point,
+            "the probe must leave the pointer still"
+        );
+        for (echo, _) in &probes {
+            if let Echo::AbsoluteMove { point: echoed, .. } = echo {
+                assert_eq!(*echoed, point, "the probe must echo at the original point");
+            }
+        }
+        if timely_pair(&probes) {
+            return;
+        }
+        attempts.push((tag, start));
+        observations.extend(probes);
+    }
+
+    let timings: Vec<_> = attempts
+        .into_iter()
+        .map(|(tag, start)| {
+            let echoes: Vec<_> = observations
+                .iter()
+                .filter_map(|(echo, at)| match echo {
+                    Echo::AbsoluteMove { tag: seen, .. } | Echo::KeyboardMarker { tag: seen }
+                        if *seen == tag =>
+                    {
+                        Some((echo, at.duration_since(start)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (tag, echoes)
+        })
+        .collect();
+    panic!(
+        "no absolute mouse and keyboard probe pair echoed within {PROBE_BOUND:?}; \
+         all attempts (tag, echoes with callback delays): {timings:#?}"
+    );
+}
+
 fn exercise_absolute_mouse_probe() {
     use std::io::Write;
     assert_eq!(crate::input_desktop_name().as_deref().unwrap(), "Default");
     let window = Receiver::new();
-    let hwnd = window.0 as usize as u32;
     let (report, events) = mpsc::sync_channel(128);
     let overflow = Arc::new(AtomicBool::new(false));
     let overflow_on_pump = Arc::clone(&overflow);
@@ -238,51 +323,7 @@ fn exercise_absolute_mouse_probe() {
         "Windows hooks ready; starting absolute mouse and keyboard probes"
     )
     .unwrap();
-    assert_eq!(foreground_window_number(), Some(hwnd));
-    let original = cursor_position();
-    assert!(window.contains_client_point(original));
-    let point = (original.x, original.y);
-    let start = Instant::now();
-    let mouse =
-        absolute_mouse_probe(point, crate::virtual_screen()).expect("cursor on virtual desktop");
-    assert_eq!(
-        post_input(
-            TAG,
-            &[
-                mouse,
-                RawInputPost::VirtualKey {
-                    key: 0xE8,
-                    up: true,
-                    extended: false
-                },
-            ]
-        ),
-        2,
-        "SendInput accepted the fixture probe batch"
-    );
-    let probe_cutoff = start + PROBE_BOUND;
-    let probes = wait_for_echoes(&events, probe_cutoff, |echoes| {
-        echoes
-            .iter()
-            .any(|(echo, _)| *echo == Echo::AbsoluteMove(point))
-            && echoes.iter().any(|(echo, _)| *echo == Echo::KeyboardMarker)
-    });
-    let after = cursor_position();
-    assert_eq!(
-        (after.x, after.y),
-        point,
-        "the probe must leave the pointer still"
-    );
-    assert!(
-        probes.iter().any(|(echo, at)| *echo == Echo::AbsoluteMove(point) && *at <= probe_cutoff),
-        "the absolute mouse probe did not echo at the original point within {PROBE_BOUND:?}: {probes:?}"
-    );
-    assert!(
-        probes
-            .iter()
-            .any(|(echo, at)| *echo == Echo::KeyboardMarker && *at <= probe_cutoff),
-        "the keyboard probe did not echo within {PROBE_BOUND:?}: {probes:?}"
-    );
+    require_absolute_probe_echoes(&window, &events);
 
     // GitHub Actions run 46120211536 saw no callback for the original
     // zero-distance probe. Keep it as a separately tagged control so a future

@@ -25,8 +25,12 @@ pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 
 mod ability;
+mod ability_catalog;
+pub mod ability_grants;
 pub mod ability_helper;
+mod ability_runtime;
 pub mod ability_source;
+mod ability_use;
 mod agent_data;
 pub mod agent_grants;
 pub mod authorization;
@@ -123,6 +127,7 @@ mod egress;
 mod event_publish;
 pub mod flat_tools;
 mod grant_enforcement;
+mod grant_revokes;
 mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;
@@ -155,6 +160,7 @@ pub mod profile_custody;
 pub mod public_suffix;
 mod registration;
 mod release_inputs;
+pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
 #[cfg(test)]
 mod result_negotiation_tests;
 #[cfg(test)]
@@ -1131,32 +1137,7 @@ pub fn dispatchable_tool(name: &str) -> Option<&str> {
     dispatchable_tool_with_browser(name, false)
 }
 
-/// Whether the management dispatcher has an explicit arm for this operation.
-pub fn dispatchable_management_operation(name: &str) -> bool {
-    name == private_content::QUERY
-        || name == cortexkit_role_tool_display::DISPLAY_READ
-        || name == image_handles::RESOLVE
-        || permissions::is_operation(name)
-        || ability::is_operation(name)
-        || matches!(
-            name,
-            management::OPEN_TARGET
-                | management::WOULD_ASK
-                | management::LIST_APP_GRANTS
-                | management::REVOKE_APP_GRANT
-                | management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::REBIND_PROFILE_ROOT
-                | management::CAPTURE_LOGIN
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REVOKE_ACCESS
-                | management::REVOKE_GRANT
-                | management::LIST_GRANTS
-                | management::SESSION_TURN_ENDED
-        )
-        || (matches!(name, management::PRESENT | management::RESUME)
-            && browser::has_wire_dispatch_route(name))
-}
+pub use management_dispatch::dispatchable_management_operation;
 
 /// The operator's own management operations: the ones served to a caller that
 /// is not admitted to act in a conversation, and served to it outside any
@@ -1308,7 +1289,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     let computer = cfg!(any(target_os = "macos", target_os = "windows"))
         && management::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
-    (browser || computer).then_some(name)
+    (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
 
 /// What this system reports about the permissions the computer plane needs, and
@@ -1478,12 +1459,10 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
 /// loop, and is the only watcher of its scope (see
 /// [`scope_watch::ScopeRevocation::note_closed`]).
 ///
-/// Only a definitive end ends anything (see [`scope_watch::classify`]). While
-/// the answer is unresolved everything stays, and the scope is asked about
-/// again when another route under it closes, or once per
-/// [`scope_watch::SCOPE_RECHECK_INTERVAL`], but only while a
-/// live process approval needs revocation, or while no route is bound and a
-/// browser or pending consent or held call still belongs to the scope.
+/// A definitive end revokes the scope (see [`scope_watch::classify`]). While
+/// unresolved, images and approvals keep the watch alive even when other
+/// routes remain bound. Browsers, consent and held calls also keep the watch
+/// alive when their scope has no bound route.
 async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_watch::ScopeKey) {
     let mut drain = planes.drain_signal.subscribe();
     let closed_again = planes.scopes.closed_again(&key);
@@ -1496,12 +1475,27 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         let answer = planes.scopes.describe(&writer, &key).await;
         let ended = scope_watch::classify(answer.as_ref(), key.scope_epoch)
             == scope_watch::ScopeVerdict::Ended;
+        if ended {
+            planes.scopes.record_watched_end(&key, answer.as_ref());
+        }
+        let mut capture_keys = planes.scopes.epoch_conversations(&key);
+        capture_keys.extend(planes.scopes.conversations(&key));
+        if ended {
+            capture_keys.extend(planes.routes.conversations_under_scope(&key));
+            for conversation_key in &capture_keys {
+                planes.image_handles.end_conversation(conversation_key);
+            }
+        }
         #[cfg(any(windows, test))]
         if ended {
             planes
                 .management
                 .computer_grants()
                 .revoke_process_scopes(|scope| scope == &key);
+        }
+        #[cfg(takeover_timed_approval_reviewed)]
+        if ended {
+            scope_watch::end_timed_takeover(&planes, &key, answer.as_ref());
         }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
@@ -1522,8 +1516,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             let newer_live_epoch = answer
                 .as_ref()
                 .is_some_and(|answer| answer.status == subc_protocol::scope::ScopeStatus::Live);
-            // A live higher epoch is the same agent session even when its
-            // replacement tools route has not reached this module yet.
+            // A higher live epoch may already own the shared bridge alias.
             if !newer_live_epoch && !planes.scopes.is_superseded(&stamp) {
                 if let Some(route) = planes.user_browser.target().end_session(&key) {
                     planes.user_browser.goodbye(route);
@@ -1536,6 +1529,10 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             // A route under the scope whose close has not reached this module
             // yet belongs to the ended session too.
             conversations.extend(planes.routes.conversations_under_scope(&key));
+            // So does a conversation known only to this epoch's history, such
+            // as a runner whose earlier watcher stopped while the scope lived:
+            // forget_ended below clears it, so it must be revoked now.
+            conversations.extend(planes.scopes.epoch_conversations(&key));
             let _ = planes.consent.forget_session(&session);
             revoke_scope(&planes, &conversations).await;
             planes.scopes.forget_ended(&key);
@@ -1552,13 +1549,19 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .contains(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
         #[cfg(any(windows, test))]
-        let process_approved = planes
+        let approval_needs_cleanup = planes
             .management
             .computer_grants()
             .has_live_process_approvals(&key);
         #[cfg(not(any(windows, test)))]
-        let process_approved = false;
-        if !process_approved
+        let approval_needs_cleanup = false;
+        #[cfg(takeover_timed_approval_reviewed)]
+        let approval_needs_cleanup =
+            approval_needs_cleanup || scope_watch::has_live_timed_takeover(&planes, &key);
+        if !approval_needs_cleanup
+            && !planes
+                .image_handles
+                .holds_for_any(&capture_keys, wall_clock_ms())
             && ((!browser_open
                 && !consent_waiting
                 && !held_waiting
@@ -1631,6 +1634,11 @@ async fn watch_run_scope_holds(
     let closed_again = planes.scopes.closed_again(&key);
     while planes.calls.has_pending_scope(&held_scope_identity(&key)) {
         let answer = planes.scopes.describe(&writer, &key).await;
+        if scope_watch::classify(answer.as_ref(), key.scope_epoch)
+            == scope_watch::ScopeVerdict::Ended
+        {
+            planes.scopes.record_watched_end(&key, answer.as_ref());
+        }
         if held_scope_end(answer.as_ref(), &key) {
             settle_scope_holds(&planes, &key);
             break;
@@ -1685,15 +1693,37 @@ async fn scope_epoch_admits_bind(
 ) -> Result<bool, ModuleError> {
     let Ok(ModuleControlRequest::RouteBind {
         identity,
+        principal,
+        target,
         scope: Some(stamp),
         ..
     }) = serde_json::from_slice::<ModuleControlRequest>(&frame.body)
     else {
         return Ok(true);
     };
+    let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
+        && principal
+            .as_ref()
+            .is_some_and(cerebellum_core::principal::is_session_runner)
+    {
+        if !cerebellum_core::identity::runner_head_scope_admitted(&stamp, &principal) {
+            return Ok(true); // Let route.bind refuse it without tracking an epoch.
+        }
+        Some(cerebellum_core::identity::runner_conversation_key(&stamp))
+    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+        cerebellum_core::identity::flow_conversation_key(&stamp)
+    } else if cerebellum_core::principal::admits_session_calls(&principal) {
+        Some(identity.session)
+    } else {
+        // Check the stamped epoch, but an observer or broker route's label
+        // cannot name a conversation to revoke when the scope ends.
+        None
+    };
     // Runs borrow the resolved head route's conversation. A run being replaced
     // must not revoke the head conversation's grants or browser.
     if stamp.attributes.run_id.is_some() {
+        // A higher run epoch retires the run's older screenshots at once.
+        planes.scopes.note_capture_epoch(&stamp);
         if planes.routes.run_head(&stamp).ok().is_some_and(|head| {
             head.scope
                 .as_ref()
@@ -1714,11 +1744,13 @@ async fn scope_epoch_admits_bind(
         }
         return Ok(true);
     }
-    match planes.scopes.note_bind(&stamp, &identity.session) {
+    match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
         scope_watch::BindEpoch::Current => Ok(true),
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
+            #[cfg(takeover_timed_approval_reviewed)]
+            scope_watch::revoke_timed_before_bind(planes, &stamp);
             #[cfg(any(windows, test))]
             {
                 let current = scope_watch::ScopeKey::from_stamp(&stamp);
@@ -1740,6 +1772,7 @@ async fn scope_epoch_admits_bind(
                     .end_browser_conversation(conversation_key)
                     .await;
                 planes.management.end_conversation(conversation_key);
+                planes.image_handles.end_conversation(conversation_key);
                 forget_conversation_cards(planes, conversation_key);
                 if let Some(config) = planes.browser_config.as_ref() {
                     if let Some(finish) = planes.sessions.begin_teardown_route(
@@ -1792,6 +1825,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
         .read()
         .expect("route bindings lock poisoned")
         .values()
+        .filter(|facts| facts.admits_session_calls())
         .filter(|facts| facts.identity.conversation_key == conversation_key)
         .filter_map(|facts| facts.scope.as_ref())
         .map(|stamp| cingulate_client::live_call::SessionKey {
@@ -1951,49 +1985,13 @@ fn consent_context(
     channel: u16,
     epoch: u32,
 ) -> computer_grants::ConsentContext {
-    let carrier: Option<Arc<dyn computer_grants::QuestionCarrier>> = Some(Arc::new(RouteCarrier {
-        desk: Arc::clone(&planes.consent),
-        facts: facts.clone(),
-        route: Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
-            channel,
-            epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
-        }),
-        guard: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
-        call_key: call_context::current_call_key(),
-    }));
-    let mut context = computer_grants::ConsentContext::new(
-        computer_grants::GrantCaller {
-            holder: permission_scope::authorizing_holder(facts),
-            conversation_key: facts.identity.conversation_key.clone(),
-            scope: facts.scope.as_ref().map(scope_watch::ScopeKey::from_stamp),
-            agent_project_id: facts.identity.agent_project_id.clone(),
-            durable_identity_attested: facts.agent_project_id_attested
-                && facts.session_kind_attested
-                && facts.acts_as_agent
-                && !permission_scope::is_worker(facts),
-        },
-        carrier,
-        Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
-            channel,
-            epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
-        }),
-        planes.drain_signal.subscribe(),
-        call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
-    );
-    #[cfg(test)]
-    if let Ok(limit) = COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST.try_with(|limit| *limit) {
-        context.park_limit = limit;
-    }
-    context.unattended = facts.flow_id.is_some();
-    context.agent_run = codemode::legacy_run(facts);
-    if context.unattended {
-        context.caller.conversation_key.clear();
-    }
-    context
+    ability_runtime::plane_consent_context(
+        planes,
+        facts,
+        (channel, epoch),
+        call_context::current_call_key(),
+        None,
+    )
 }
 
 /// The binary entry point: read the registration environment and run the module.
@@ -2253,6 +2251,11 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
+    if enable_user_bridge {
+        planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
+            config, &planes,
+        )));
+    }
     // Captures deposit into the vault over a connection of their own, opened
     // with the same connection file as this one. Set before `prepare`, so a
     // test can put its own vault in its place.
@@ -2270,6 +2273,12 @@ fn prepare_module(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
             ))),
+    );
+    planes.management.set_ability_fleet_identity(
+        ability_grants::card_text::FleetIdentity::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        ),
     );
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
@@ -3204,6 +3213,7 @@ impl Drop for RequestCancellationGuard {
 /// every signature in the chain.
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
+    catalog: Option<Arc<ability_catalog::Consumer>>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
@@ -3251,6 +3261,7 @@ pub struct Planes {
     /// waiting on. Only the waiting call acts on such a card's answer, so the
     /// session drain must not withdraw these cards as abandoned.
     pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
+    approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
     #[cfg(test)]
     pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
     /// The computer plane or the single typed reason it was withheld.
@@ -3513,7 +3524,7 @@ async fn handle_frame(
             planes
                 .browser_resumes
                 .cancel_route(frame.header.channel, frame.header.epoch);
-            if let Some(facts) = removed {
+            if let Some(facts) = removed.filter(AcceptedBindFacts::admits_session_calls) {
                 let conversation_key = &facts.identity.conversation_key;
                 let last_route = !planes.routes.carries_conversation(conversation_key);
                 match facts.scope.as_ref() {
@@ -3533,15 +3544,10 @@ async fn handle_frame(
                             }
                         }
                     }
-                    None => {
-                        // A conversation's computer grants end with its last
-                        // route: another route may still carry the same
-                        // conversation.
-                        if last_route {
-                            planes.management.end_conversation(conversation_key);
-                            end_call_conversation(planes, conversation_key);
-                            planes.image_handles.end_conversation(conversation_key);
-                        }
+                    None if last_route => {
+                        planes.management.end_conversation(conversation_key);
+                        end_call_conversation(planes, conversation_key);
+                        planes.image_handles.end_conversation(conversation_key);
                         if let Some(config) = planes.browser_config.as_ref() {
                             planes.sessions.teardown_route(
                                 conversation_key,
@@ -3550,6 +3556,7 @@ async fn handle_frame(
                             );
                         }
                     }
+                    None => {}
                     // A route under a session scope closing is not the session
                     // ending: a client reconnect or a daemon restart closes it
                     // too, and the agent's browser and grants must survive
@@ -3605,15 +3612,8 @@ async fn handle_frame(
         }
         FrameType::Request if frame.header.channel == 0 => {
             if scope_epoch_admits_bind(&frame, writer, planes).await? {
-                handle_control_request(
-                    frame,
-                    writer,
-                    &planes.health,
-                    &planes.routes,
-                    Some(&planes.call_record_workers),
-                    Some(&planes.private_content),
-                )
-                .await?;
+                handle_control_request(frame, writer, &planes.health, &planes.routes, Some(planes))
+                    .await?;
             }
             Ok(true)
         }
@@ -3784,6 +3784,14 @@ async fn handle_route_request(
         )
         .await;
     };
+    if ability_catalog::handles(&frame, &facts) {
+        return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
+    }
+    if facts.surface == RouteSurface::Management
+        && management_dispatch::refuses_image_resolve(&frame, &facts)
+    {
+        return management_dispatch::deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
     if facts
         .scope
         .as_ref()
@@ -3812,7 +3820,9 @@ async fn handle_route_request(
     if facts.surface == RouteSurface::AgentData {
         return Box::pin(agent_data::handle(&frame, writer, &facts, planes)).await;
     }
-    if facts.surface == RouteSurface::Management {
+    if facts.surface == RouteSurface::Management
+        && !management_dispatch::ability_access::is_phone(facts.principal.as_ref())
+    {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         if body
             .as_ref()
@@ -3870,7 +3880,7 @@ async fn handle_route_request(
         }
         return Box::pin(handle_keyed_tool_request_inner(frame, writer, planes)).await;
     }
-    if private_content::is_broca(&facts.principal) {
+    if private_content::is_broca(&facts.principal) && !facts.is_runner_head_route() {
         // The broker's privacy decision must not queue behind a browser action or
         // consent drain. Its management route has no other authority.
         let request: Option<Value> = serde_json::from_slice(&frame.body).ok();
@@ -3897,6 +3907,17 @@ async fn handle_route_request(
         }
         return handle_management_request_observed(frame, writer, &facts, planes, None).await;
     }
+    if let Some(method) = permissions::refused_method(&frame, &facts) {
+        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
+            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
+            .await;
+    }
+    if management_dispatch::ability_access::dispatch_before_session(&frame, &facts) {
+        return Box::pin(handle_management_request_observed(
+            frame, writer, &facts, planes, None,
+        ))
+        .await;
+    }
     if let Err(refusal) = codemode::live_head(planes, &facts) {
         return send_route_error(
             writer,
@@ -3908,11 +3929,6 @@ async fn handle_route_request(
             refusal.message(),
         )
         .await;
-    }
-    if let Some(method) = permissions::refused_method(&frame, &facts) {
-        return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
-            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
-            .await;
     }
     // A route of a session that a newer epoch has replaced, whose close has
     // not reached this module yet. Serving it could mint a grant under the
@@ -3936,6 +3952,7 @@ async fn handle_route_request(
     }
 
     let mut provider_operation = false;
+    let mut ability_without_agent = false;
     // Draining can apply a permission, so reject an unsupported tool mode before
     // reading or settling any consent answers for that call.
     if facts.surface == RouteSurface::Tools {
@@ -3943,19 +3960,20 @@ async fn handle_route_request(
             if let Some(name) = request.get("name").and_then(Value::as_str) {
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
-                // A run (admitted head) acts in the person's Chrome as its head
-                // does. A codemode route with no admitted head has no head to
-                // act as, so it still cannot.
-                if facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-                    && facts.codemode_head.is_none()
-                    && name == flat_tools::BROWSER_USE
-                    && request["arguments"]["browser"] == "user"
-                {
-                    return tool_provider::send_error(ErrorBody {
-                        code: "call_mode_unsupported".into(),
-                        message: "a codemode route without an admitted head run cannot use the user-browser plane".into(),
-                        detail: Some(json!({"tool":name,"mode":"codemode","action":request["arguments"]["action"]})),
-                    }, (ver, channel, epoch, corr), writer).await;
+                ability_without_agent =
+                    name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
+                if name == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user" {
+                    if let Some(error) = tool_dispatch::user_browser_call_mode_refusal(
+                        &facts,
+                        &request["arguments"]["action"],
+                    ) {
+                        return tool_provider::send_error(
+                            error,
+                            (ver, channel, epoch, corr),
+                            writer,
+                        )
+                        .await;
+                    }
                 }
                 if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
                     return tool_provider::send_error(error, (ver, channel, epoch, corr), writer)
@@ -3967,7 +3985,7 @@ async fn handle_route_request(
     // Provider operations do not read or mint grants. Resolving their head
     // would make role discovery depend on consent authority and could return a
     // tool-call refusal where the caller expects a provider-operation answer.
-    let worker = if facts.admits_session_calls() && !provider_operation {
+    let worker = if facts.admits_session_calls() && !provider_operation && !ability_without_agent {
         match permission_scope::resolve_worker(&facts, &planes.scopes).await {
             Ok(worker) => worker,
             Err(refusal) => {
@@ -4026,7 +4044,8 @@ async fn dispatch_resolved_route(
         frame.header.epoch,
         frame.header.corr,
     );
-    if !browser_held::resuming() {
+    let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
+    if !ability && !browser_held::resuming() {
         if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
             // A failed drain is retried on a later call; it must not replace this
             // call's ordinary reply with a consent refusal.
@@ -4071,6 +4090,9 @@ async fn dispatch_bound_route(
         RouteSurface::AgentData => {
             Box::pin(agent_data::handle(&frame, writer, facts, planes)).await
         }
+        RouteSurface::CatalogConsumer => {
+            Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
+        }
         // Boxed for the same stack-frame reason as the route worker's handler.
         RouteSurface::Tools => Box::pin(handle_keyed_tool_request(frame, writer, planes)).await,
         RouteSurface::Management => {
@@ -4108,26 +4130,9 @@ pub async fn resume_browser_handoff_for_test(planes: &Planes, identity: &RouteId
     resume_browser_handoff(planes, identity).await
 }
 
-/// Refuse a call that would act in a conversation, made by a caller not
-/// admitted to act in one.
-///
-/// Cerebellum's standing permissions (site grants, app grants, the takeover
-/// grant) are keyed on the conversation a person gave them in. A route names
-/// its conversation at bind, and every first-party module may open a route
-/// under any conversation, so the key alone would let other first-party modules
-/// or a `direct` plugin reuse a permission the person gave someone else,
-/// without being asked. Only the supervising module carries sessions to
-/// cerebellum; everyone else is refused here.
-///
-/// Why at dispatch rather than at bind: a bind says who opened the route and
-/// under which conversation, not which call will follow, and the operator's
-/// own operations (see `is_operator_operation`) are legitimately served to
-/// `direct` desk tools on routes that name a conversation. Refusing the bind
-/// would refuse those too. So the bind is kept and every request is checked
-/// against the daemon-stamped principal, at the one point in each surface's
-/// handler where the request's name is known and nothing has yet read a grant,
-/// asked a person or reserved a journal entry. The check reads only the
-/// principal, so no fact a caller supplies can satisfy it.
+/// A bind's conversation string alone cannot authorize use of another chat's
+/// permissions. Session admission reads only daemon-stamped facts, while the
+/// operator's own operations may still run outside a conversation.
 async fn send_session_caller_not_admitted(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
@@ -4136,19 +4141,7 @@ async fn send_session_caller_not_admitted(
     corr: u64,
     facts: &AcceptedBindFacts,
 ) -> Result<(), ModuleError> {
-    let label = principal_label(&facts.principal);
-    let body = serde_json::to_vec(&ErrorBody {
-        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
-        message: format!(
-            "principal '{label}' is not admitted to act in a conversation: {}",
-            SESSION_CALLER_NOT_ADMITTED_REMEDY
-        ),
-        detail: Some(json!({
-            "principal": label,
-            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
-        })),
-    })
-    .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&session_caller_error(facts)).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -4160,6 +4153,21 @@ async fn send_session_caller_not_admitted(
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
+}
+
+fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
+    let label = principal_label(&facts.principal);
+    ErrorBody {
+        code: SESSION_CALLER_NOT_ADMITTED.to_string(),
+        message: format!(
+            "principal '{label}' is not admitted to act in a conversation: {}",
+            SESSION_CALLER_NOT_ADMITTED_REMEDY
+        ),
+        detail: Some(json!({
+            "principal": label,
+            "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
+        })),
+    }
 }
 
 /// The scope union `image.resolve` and `private_content.query` share, for
@@ -4186,20 +4194,6 @@ fn wall_clock_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Value) {
-    let Some(scope_ref) = private_content::capture_scope(facts) else {
-        return;
-    };
-    let capture = image_handles::Capture {
-        scope_ref,
-        conversation_key: facts.identity.conversation_key.clone(),
-        now_ms: wall_clock_ms(),
-    };
-    if let Some(handle) = planes.image_handles.mint(reply, &capture) {
-        reply["image_handle"] = json!(handle);
-    }
-}
-
 /// The line the model reads when its screenshot has no handle: the bytes were
 /// returned, but a resolve has to send them back in one frame and they are
 /// larger than that frame allows. The image itself is never re-encoded for
@@ -4207,7 +4201,7 @@ fn mint_image_handle(planes: &Planes, facts: &AcceptedBindFacts, reply: &mut Val
 const NO_HANDLE_NOTE: &str =
     "This screenshot is too large to be resolved by handle; take a viewport screenshot instead.";
 
-/// Whether `reply` carries a screenshot that `mint_image_handle` left without
+/// Whether `reply` carries a screenshot that minting left without
 /// one only because it is over the size limit. A reply that got a handle, or
 /// that has no image at all, is not this.
 fn should_say_no_handle(reply: &Value) -> bool {
@@ -4223,29 +4217,37 @@ fn should_say_no_handle(reply: &Value) -> bool {
         })
 }
 
-/// `mint_image_handle` with an explicit capture scope, for the wire fixtures:
-/// they mint a handle for a scope they choose instead of a bound route.
+/// Mint through the production path for wire fixtures. Reuse the bind's stamp
+/// when it names the capture scope, so a fixture cannot lose the real epoch.
 pub fn mint_image_handle_for_test(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     scope_ref: &str,
     reply: Value,
 ) -> Value {
-    // Mint through the production path, with the capture scope the fixture
-    // chose, so a fixture cannot testify to a handle production would not mint.
-    let facts = facts.clone().with_scope(Some(
-        subc_protocol::scope::ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "prefrontal".to_owned(),
-            },
-            scope_ref,
-            1,
-            subc_protocol::scope::ScopeKind::Head,
-        )
-        .with_owner_authorized(true),
-    ));
+    let fixture_facts;
+    let facts = if facts
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| stamp.scope_ref == scope_ref)
+    {
+        facts
+    } else {
+        fixture_facts = facts.clone().with_scope(Some(
+            subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".to_owned(),
+                },
+                scope_ref,
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_owner_authorized(true),
+        ));
+        &fixture_facts
+    };
     let mut reply = reply;
-    mint_image_handle(planes, &facts, &mut reply);
+    image_handles::mint_reply(planes, facts, &mut reply);
     reply
 }
 
@@ -4307,7 +4309,7 @@ fn tool_response_frame(
             binding.as_ref().is_some_and(|(tool, bind)| {
                 matches!(
                     tool.as_str(),
-                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE
+                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE | flat_tools::ABILITY_USE
                 ) && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                     bind.consumer_capabilities(),
                 )
@@ -4591,7 +4593,7 @@ pub async fn handle_control_request_for_test(
     health_state: &Arc<HealthState>,
 ) -> Result<(), ModuleError> {
     let route_bindings = Arc::new(RouteBindings::new());
-    handle_control_request(frame, writer, health_state, &route_bindings, None, None).await
+    handle_control_request(frame, writer, health_state, &route_bindings, None).await
 }
 
 pub async fn handle_control_request_for_test_with_bindings(
@@ -4600,7 +4602,7 @@ pub async fn handle_control_request_for_test_with_bindings(
     health_state: &Arc<HealthState>,
     route_bindings: &Arc<RouteBindings>,
 ) -> Result<(), ModuleError> {
-    handle_control_request(frame, writer, health_state, route_bindings, None, None).await
+    handle_control_request(frame, writer, health_state, route_bindings, None).await
 }
 
 /// The principal a test bind carries when it stands for a session's calls:

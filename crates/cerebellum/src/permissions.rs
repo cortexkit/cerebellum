@@ -11,6 +11,24 @@ pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RevokeOutcome {
+    NotFound,
+    Revoked,
+    KeptRegranted,
+}
+
+impl RevokeOutcome {
+    pub(crate) fn for_live_row(granted_at_ms: u64, requested_at_ms: Option<u64>) -> Self {
+        if requested_at_ms.is_some_and(|requested| granted_at_ms > requested) {
+            Self::KeptRegranted
+        } else {
+            Self::Revoked
+        }
+    }
+}
+
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, LIST | REVOKE)
 }
@@ -128,23 +146,27 @@ pub(crate) async fn handle(
     };
     let store = planes.management.agent_grants();
     let result = if method == LIST {
-        store.live_rows(value, store.now_ms()).map(|mut rows| {
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            json!({"grants":rows.iter().map(|row| describe(row, &planes.management)).collect::<Vec<_>>()})
+        store.live_rows(value, store.now_ms()).map(|rows| {
+            #[cfg(takeover_timed_approval_reviewed)]
+            let timed = timed_takeover_rows(planes, value);
+            let mut grants: Vec<_> = rows
+                .iter()
+                .map(|row| describe(row, &planes.management))
+                .collect();
+            #[cfg(takeover_timed_approval_reviewed)]
+            grants.extend(timed);
+            grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            json!({"grants":grants})
         })
     } else {
         let id = value.expect("revoke requires an id");
-        store
-            .revoke_with_stopping(id, store.now_ms())
-            .map(|(revoked, stopping)| {
-                if !revoked {
-                    json!({"outcome":"not_found"})
-                } else if stopping {
-                    json!({"outcome":"revoked","stopping":true})
-                } else {
-                    json!({"outcome":"revoked"})
-                }
-            })
+        revoke(planes, id, None).map(|(outcome, stopping)| {
+            if stopping {
+                json!({"outcome":outcome,"stopping":true})
+            } else {
+                json!({"outcome":outcome})
+            }
+        })
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -165,14 +187,140 @@ pub(crate) async fn handle(
     }
 }
 
-fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value {
-    let holder = match &row.holder {
+pub(crate) fn revoke(
+    planes: &Planes,
+    id: &str,
+    requested_at_ms: Option<u64>,
+) -> Result<(RevokeOutcome, bool), crate::agent_grants::AgentGrantStoreError> {
+    let store = planes.management.agent_grants();
+    let now = store.now_ms();
+    #[cfg(takeover_timed_approval_reviewed)]
+    {
+        use cerebellum_core::clock::MonotonicClock;
+        let grants = planes.management.computer_grants();
+        let timed = grants.revoke_timed_takeover(
+            id,
+            planes.lease_clock.suspend_inclusive_now(),
+            requested_at_ms,
+        );
+        if timed != RevokeOutcome::NotFound {
+            return Ok((timed, false));
+        }
+    }
+    let (outcome, stopping, _whole_computer_agent) =
+        store.revoke_with_stopping(id, now, requested_at_ms)?;
+    #[cfg(takeover_timed_approval_reviewed)]
+    if let Some(agent) = _whole_computer_agent {
+        // Withdrawing whole-computer permission also withdraws older timed
+        // approvals. The reply still describes only the requested row.
+        planes
+            .management
+            .computer_grants()
+            .revoke_timed_takeover_for_agent(&agent, requested_at_ms);
+    }
+    Ok((outcome, stopping))
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
+    use cerebellum_core::clock::MonotonicClock;
+    let management = &planes.management;
+    management
+        .computer_grants()
+        .timed_takeover_rows(
+            agent,
+            planes.lease_clock.suspend_inclusive_now(),
+            |target| timed_target_ended(management, target),
+        )
+        .into_iter()
+        .map(|row| {
+            let app = management.application_name(&row.target);
+            json!({
+                "id": row.id, "agent_id": row.holder.agent_id(),
+                "holder": describe_holder(&row.holder),
+                "module":"cerebellum", "subject_label": format!("Takeover in {app}"),
+                "scope": "app", "scope_label": format!("using your mouse in {app}"),
+                "granted_at_ms": row.granted_at_ms, "expires_at_ms": row.expires_at_ms,
+                "group": "danger"
+            })
+        })
+        .collect()
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+fn timed_target_ended(
+    management: &management::ManagementPlane,
+    target: &cerebellum_computer::platform::ProcessGrant,
+) -> bool {
+    if let Some(current) = management.process_for_pid(target.pid) {
+        return current != *target;
+    }
+    // Unknown applications must remain withdrawable. Only remove the row when
+    // the kernel proves exit or a different process generation.
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            cerebellum_macos::process_start_time(target.pid),
+            cerebellum_macos::ProcessStartTime::NoSuchProcess
+        )
+    }
+
+    #[cfg(windows)]
+    {
+        target
+            .process_generation_evidence
+            .parse()
+            .is_ok_and(|generation| {
+                cerebellum_windows::process::observe_process_generation(target.pid, generation)
+                    == cerebellum_windows::process::ProcessGenerationLiveness::Gone
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use cerebellum_linux::ProcessGenerationReading;
+        match cerebellum_linux::process_generation(target.pid) {
+            ProcessGenerationReading::NoSuchProcess => true,
+            ProcessGenerationReading::Started {
+                boot_id,
+                start_ticks,
+            } => linux_target_generation_changed(
+                &target.process_generation_evidence,
+                boot_id,
+                start_ticks,
+            ),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    false
+}
+
+#[cfg(all(target_os = "linux", takeover_timed_approval_reviewed))]
+fn linux_target_generation_changed(evidence: &str, boot_id: [u8; 16], start_ticks: u64) -> bool {
+    let evidence = cerebellum_computer::platform::linux::kernel_generation(evidence);
+    let mut fields = evidence.split(':');
+    let boot = fields
+        .next()
+        .filter(|field| field.len() == 32)
+        .and_then(|field| u128::from_str_radix(field, 16).ok());
+    let ticks = fields.next().and_then(|field| field.parse::<u64>().ok());
+    matches!((boot, ticks), (Some(boot), Some(ticks)) if boot != u128::from_be_bytes(boot_id) || ticks != start_ticks)
+}
+
+fn describe_holder(holder: &GrantHolder) -> Value {
+    match holder {
         GrantHolder::Head { agent_id } => json!({"kind":"agent","agent_id":agent_id}),
         GrantHolder::Worker {
             agent_id,
             scope_ref,
         } => json!({"kind":"worker","agent_id":agent_id,"scope_ref":scope_ref}),
-    };
+    }
+}
+
+fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value {
+    let holder = describe_holder(&row.holder);
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
     } else {
@@ -214,7 +362,9 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
     if let Some(expires) = row.expires_at_ms {
         described["expires_at_ms"] = json!(expires);
     }
-    if let Some(card) = &row.card_ref {
+    if row.setting_issued() {
+        described["source"] = json!("setting");
+    } else if let Some(card) = row.elicitation_ref() {
         described["card_ref"] = json!(card);
     }
     if matches!(

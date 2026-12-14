@@ -60,6 +60,12 @@ pub fn takeover(conversation_key: &str) -> String {
     encode(json!(["takeover", conversation_key]))
 }
 
+/// A timed takeover card uses the id of its in-memory approval entry.
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn timed_takeover(id: &str) -> String {
+    encode(json!(["timed_takeover", id]))
+}
+
 fn capability_name(capability: LoginCapability) -> &'static str {
     match capability {
         LoginCapability::ImportLogin => "import_login",
@@ -147,4 +153,24 @@ pub(crate) fn secret_use_request_id(subject: &str) -> Option<String> {
 /// `CardKind::UserBrowserSite`: one site in the person's own browser.
 pub fn user_browser_site(origin: &str) -> String {
     encode(json!(["user_browser_site", origin]))
+}
+
+/// `CardKind::AbilityTurnOn`: one agent's requested access to an ability's
+/// reach and authority. The session, call, and current pick listing are not inputs.
+pub fn ability_turn_on(agent_id: &str, ability: &str, reach_digest: &str, acts: bool) -> String {
+    encode(json!([
+        "ability_turn_on",
+        agent_id,
+        ability,
+        reach_digest,
+        acts
+    ]))
+}
+
+/// A call requiring a device check cannot join a card raised without one.
+pub(crate) fn with_device_check(mut subject: String, required: bool) -> String {
+    if required {
+        subject.push_str(":require_presence=true");
+    }
+    subject
 }

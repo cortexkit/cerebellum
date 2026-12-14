@@ -159,6 +159,8 @@ pub struct Zoom<'a> {
     pub target: Option<&'a str>,
 }
 
+pub(crate) mod action_report;
+
 pub struct RenderInput<'a> {
     /// The accessibility tree in document order, each record carrying its
     /// depth.
@@ -195,7 +197,7 @@ impl Filters {
         if kind != crate::snapshot_store::SnapshotKind::Actionable {
             for field in ["text_filter", "role_filter"] {
                 if object.contains_key(field) {
-                    return Err(invalid(field, "unsupported_value"));
+                    return Err(invalid(field, "unsupported_mode"));
                 }
             }
         }
@@ -337,7 +339,7 @@ fn render_with_presentation(
             tree.filtered_lines(0, 0, input.filters, &mut lines);
             lines
         }
-        None if unfolded => {
+        None if unfolded && tree.modal_roots.is_empty() => {
             let mut lines = Vec::new();
             let mut entries = tree.entries(&tree.kids[0]);
             entries.sort_by_key(|entry| tree.class[*entry]);
@@ -371,7 +373,8 @@ fn render_with_presentation(
         header.push_str(&one_line(&notice.name));
     }
     let filter_matched = input.filters.narrows() && !lines.is_empty();
-    let mut rendered = if !unfolded && input.zoom.is_none() && !input.filters.narrows() {
+    let outline = !unfolded || !tree.modal_roots.is_empty();
+    let mut rendered = if outline && input.zoom.is_none() && !input.filters.narrows() {
         fit_outline(header, lines, &tree, input.max_bytes)
     } else {
         fit(header, header_refs, lines, &tree, input.max_bytes)
@@ -442,7 +445,7 @@ fn is_wrapper(role: &str) -> bool {
     )
 }
 
-fn is_actionable(role: &str) -> bool {
+pub(crate) fn is_actionable(role: &str) -> bool {
     matches!(
         role,
         "link"
@@ -469,11 +472,11 @@ fn is_actionable(role: &str) -> bool {
     )
 }
 
-/// Text-entry fields (`textbox`, `searchbox`, `combobox`): their value is
-/// what a person typed, so it prints only for a field known not to hold a
-/// credential or payment detail.
-fn is_text_field(role: &str) -> bool {
-    matches!(role, "textbox" | "searchbox" | "combobox")
+/// Text-entry fields include numeric inputs exposed as a `spinbutton`.
+/// Their values print only for a field known not to hold a credential or
+/// payment detail.
+pub(crate) fn is_text_field(role: &str) -> bool {
+    matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
 }
 
 /// The parts of a table. A filtered match inside a table keeps the existing
@@ -494,13 +497,32 @@ fn is_table_part(role: &str) -> bool {
     )
 }
 
-/// Controls whose value is a number or a position (a slider's level, a
-/// progress bar's percentage); their value always prints.
+/// Controls whose numeric value describes a position or level rather than
+/// text entered into a field.
 fn is_value_control(role: &str) -> bool {
-    matches!(
-        role,
-        "slider" | "spinbutton" | "progressbar" | "meter" | "scrollbar"
-    )
+    matches!(role, "slider" | "progressbar" | "meter" | "scrollbar")
+}
+
+/// Share the value disclosure rules across outlines, action reports and the
+/// flat accessibility view. A numeric role cannot override a sensitive DOM
+/// verdict, and an editable numeric field needs a non-sensitive verdict.
+pub(crate) fn printable_value(
+    role: &str,
+    value: Option<&str>,
+    facts: Option<&NodeFacts>,
+) -> Option<String> {
+    let credential = facts.and_then(|facts| facts.credential);
+    if role == "link" {
+        facts
+            .and_then(|facts| facts.url.as_deref())
+            .and_then(short_url)
+    } else if (is_text_field(role) && credential == Some(false))
+        || (is_value_control(role) && credential != Some(true))
+    {
+        value.map(one_line)
+    } else {
+        None
+    }
 }
 
 pub(super) const CONTENT: u8 = 0;
@@ -665,6 +687,7 @@ struct Tree<'a> {
     parent: Vec<Option<usize>>,
     /// Children after collapsing.
     kids: Vec<Vec<usize>>,
+    modal_roots: Vec<usize>,
     by_ref: HashMap<&'a str, usize>,
     facts: &'a HashMap<String, NodeFacts>,
     class: Vec<u8>,
@@ -727,6 +750,7 @@ impl<'a> Tree<'a> {
             children,
             parent,
             kids: Vec::new(),
+            modal_roots: Vec::new(),
             by_ref,
             facts,
             class: Vec::new(),
@@ -735,6 +759,7 @@ impl<'a> Tree<'a> {
             wrapper_kids: std::cell::OnceCell::new(),
         };
         tree.collapse();
+        tree.promote_modals();
         tree.classify();
         tree
     }
@@ -749,6 +774,33 @@ impl<'a> Tree<'a> {
 
     fn facts(&self, node: usize) -> Option<&'a NodeFacts> {
         self.facts.get(self.reference(node)?)
+    }
+
+    fn is_modal(&self, node: usize) -> bool {
+        matches!(self.role(node), "dialog" | "alertdialog")
+            && self
+                .facts(node)
+                .is_some_and(|facts| facts.states.iter().any(|state| state == "modal"))
+    }
+
+    fn promote_modals(&mut self) {
+        // Use Chrome's accessibility modal state, which also covers a native dialog in
+        // the top layer. Do not unfold a merely non-modal dialog role.
+        let mut stack: Vec<_> = self.kids[0].iter().rev().map(|&node| (0, node)).collect();
+        while let Some((parent, node)) = stack.pop() {
+            if self.is_modal(node) {
+                self.modal_roots.push(node);
+                self.kids[parent].retain(|&kid| kid != node);
+                if let Some(owner) = self.parent[node] {
+                    self.children[owner].retain(|&kid| kid != node);
+                }
+                self.parent[node] = Some(0);
+            } else {
+                stack.extend(self.kids[node].iter().rev().map(|&kid| (node, kid)));
+            }
+        }
+        self.kids[0].splice(..0, self.modal_roots.iter().copied());
+        self.children[0].splice(..0, self.modal_roots.iter().copied());
     }
 
     fn is_landmark(&self, node: usize) -> bool {
@@ -934,25 +986,11 @@ impl<'a> Tree<'a> {
     }
 
     fn shown_value(&self, node: usize) -> Option<String> {
-        let role = self.role(node);
-        let facts = self.facts(node);
-        let value = self.records[node].and_then(|record| record.value.as_deref());
-        if role == "link" {
-            facts
-                .and_then(|facts| facts.url.as_deref())
-                .and_then(short_url)
-        } else if is_text_field(role) {
-            // Reveal a field's value only when its DOM facts establish that it
-            // is neither a credential nor a payment field. Text filtering uses
-            // the same redaction so it cannot confirm a hidden value.
-            value
-                .filter(|_| facts.and_then(|facts| facts.credential) == Some(false))
-                .map(one_line)
-        } else if is_value_control(role) {
-            value.map(one_line)
-        } else {
-            None
-        }
+        printable_value(
+            self.role(node),
+            self.records[node].and_then(|record| record.value.as_deref()),
+            self.facts(node),
+        )
     }
 
     fn name_chars(&self, node: usize) -> usize {
@@ -1480,6 +1518,8 @@ impl<'a> Tree<'a> {
                     .reference(node)
                     .map(|reference| format!("{reference} "))
                     .unwrap_or_default();
+                text.push_str(display_role(self.role(node)));
+                text.push(' ');
                 text.push_str(texts);
                 out.push(self.line(node, depth, text));
                 return true;
@@ -1626,10 +1666,17 @@ impl<'a> Tree<'a> {
     }
 
     fn outline_lines(&self) -> Vec<Line> {
-        let mut entries = self.entries(&self.kids[0]);
+        let mut entries = self.entries(&self.kids[0][self.modal_roots.len()..]);
         // Main content first, chrome last; document order within each.
         entries.sort_by_key(|entry| self.class[*entry]);
         let mut out = Vec::new();
+        for &modal in &self.modal_roots {
+            let start = out.len();
+            self.full_lines(modal, 0, &mut out);
+            for line in &mut out[start..] {
+                line.class = CONTENT;
+            }
+        }
         self.emit_level(&entries, 0, 0, TOP_LOOSE_BYTES, &mut out);
         out
     }
@@ -2654,6 +2701,17 @@ mod tests {
         state.text.split_once('\n').map_or("", |(_, body)| body)
     }
 
+    #[test]
+    fn a_joined_filter_line_prints_the_refs_role_and_both_labels() {
+        let (records, facts) = ignored_wrapper_viewer(false);
+        let result = filtered_with(&records, &facts, "status");
+        assert!(
+            body(&result).contains("e5 text \" status \": \"status_ok\" ,"),
+            "{}",
+            result.text
+        );
+    }
+
     /// A filter on a key prints each matching property line with its value,
     /// element by element, so the key's chip keeps its ref and can be
     /// clicked. Both value shapes are covered, plain and clickable. A plain
@@ -2868,7 +2926,7 @@ mod tests {
         let found = filtered_with(&records, &facts, "status");
         assert_eq!(
             body(&found),
-            "e1 page Page\n  e5 \" status \": \"status_ok\" ,\n"
+            "e1 page Page\n  e5 text \" status \": \"status_ok\" ,\n"
         );
         assert!(found.printed_refs.contains("e5"));
         assert_eq!(
@@ -3001,6 +3059,49 @@ mod tests {
             zoom: None,
             max_bytes: 65_536,
         })
+    }
+
+    #[test]
+    fn modal_outline_precedes_the_page_and_unfolds_repeated_controls() {
+        let mut records = vec![
+            record(0, "RootWebArea", "Settings", Some("e1")),
+            record(1, "main", "Settings", Some("e2")),
+            record(2, "heading", "Background settings", Some("e3")),
+            record(2, "alertdialog", "Confirm", Some("e4")),
+            record(3, "StaticText", "Review every choice", Some("e5")),
+        ];
+        for id in 6..36 {
+            records.push(record(3, "button", "Remove item", Some(&format!("e{id}"))));
+        }
+        let facts = HashMap::from([(
+            "e4".into(),
+            NodeFacts {
+                states: vec!["modal".into()],
+                ..NodeFacts::default()
+            },
+        )]);
+        let rendered = render_plain(&records, &facts);
+        assert!(body(&rendered).starts_with("e4 alertdialog (modal) Confirm\n"));
+        assert!(rendered.text.contains("Review every choice"));
+        assert!(rendered.text.contains("e35 button Remove item"));
+        assert!(rendered.text.contains("Background settings"));
+        assert_eq!(rendered.text.matches("e4 alertdialog").count(), 1);
+
+        let filtered = render(&RenderInput {
+            records: &records,
+            facts: &facts,
+            page_url: "https://example.com/",
+            snapshot_id: "s1",
+            zoom: None,
+            max_bytes: 4096,
+            filters: &Filters {
+                roles: vec!["button".into()],
+                text: None,
+            },
+        });
+        assert!(filtered.text.contains("e35 button Remove item"));
+        assert!(!filtered.text.contains("Review every choice"));
+        assert!(!filtered.text.contains("Background settings"));
     }
 
     #[test]

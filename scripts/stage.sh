@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, sign, and stage ck-cerebellum for placement.
+# Build, sign, and stage ck-cerebellum and its native messaging host for placement.
 #
 # WHAT THIS EXISTS TO PREVENT, and both have happened in this fleet:
 #
@@ -70,6 +70,7 @@ STAGE="$HOME/ck-stage/cerebellum-$(date -u +%Y%m%dT%H%M%SZ)"
 # production's TCC grant row invisibly.
 IDENTITY="Apple Development: ISMET UFUK ALTINOK (7UX762GU88)"
 DEPLOYED_NAME="ck-cerebellum"
+HOST_NAME="ck-cerebellum-native-host"
 
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
@@ -107,7 +108,9 @@ mkdir -p "$STAGE"
 # Copy from the directory release-build.sh just built into. A CARGO_TARGET_DIR
 # set by the caller (attested builds keep their own) moves that output, and a
 # hard-coded target/release would then pick up an older binary instead.
-cp "${CARGO_TARGET_DIR:-target}/release/$DEPLOYED_NAME" "$STAGE/"
+for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+  cp "${CARGO_TARGET_DIR:-target}/release/$binary" "$STAGE/"
+done
 
 # A release binary must carry no debug-map (STABS) entries. Cargo strips them
 # by running rust-objcopy, and when that step fails it only warns and the build
@@ -115,14 +118,16 @@ cp "${CARGO_TARGET_DIR:-target}/release/$DEPLOYED_NAME" "$STAGE/"
 # DYLD_FALLBACK_LIBRARY_PATH made rust-objcopy abort, and two staged builds
 # shipped with 3,528 entries naming this machine's build paths, with nothing
 # failing. nm prints a debug-map entry with "-" in its second column.
-debug_entries="$(nm -a "$STAGE/$DEPLOYED_NAME" 2>/dev/null | awk '$2 == "-"' | wc -l | tr -d ' ')"
-if [ "$debug_entries" != 0 ]; then
-  echo "refused: $DEPLOYED_NAME still carries $debug_entries debug-map entries;" >&2
-  echo "the release build's strip step failed (look for 'rust-objcopy failed' in" >&2
-  echo "the build output) and must be fixed before staging." >&2
-  rm -rf "$STAGE"
-  exit 1
-fi
+for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+  debug_entries="$(nm -a "$STAGE/$binary" 2>/dev/null | awk '$2 == "-"' | wc -l | tr -d ' ')"
+  if [ "$debug_entries" != 0 ]; then
+    echo "refused: $binary still carries $debug_entries debug-map entries;" >&2
+    echo "the release build's strip step failed (look for 'rust-objcopy failed' in" >&2
+    echo "the build output) and must be fixed before staging." >&2
+    rm -rf "$STAGE"
+    exit 1
+  fi
+done
 # What this build reads, beside the binary, so the placer can check it against
 # the floor on the machine it places onto rather than trusting this host's.
 # SUBC's placement tool reads `<staged binary>.format-versions.json`, so the
@@ -159,15 +164,15 @@ EXTENSION_REVISION="$(sed -n 's/^export const EXTENSION_REVISION = \([0-9][0-9]*
 # entitlement is an exemption from the protection. The identity and identifier
 # are unchanged by the flag, and so is the designated requirement TCC grants
 # bind to.
-codesign --force --sign "$IDENTITY" --identifier "$DEPLOYED_NAME" --options runtime "$STAGE/$DEPLOYED_NAME"
-codesign --verify --strict "$STAGE/$DEPLOYED_NAME"
-
-# Read back from the signed bytes rather than trusted from the flag above, so
-# a signing step that silently dropped the option cannot publish.
-refuse_unless_hardened "$STAGE/$DEPLOYED_NAME" || {
-  rm -rf "$STAGE"
-  exit 1
-}
+for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+  codesign --force --sign "$IDENTITY" --identifier "$binary" --options runtime "$STAGE/$binary"
+  codesign --verify --strict "$STAGE/$binary"
+  # Read back from the signed bytes: if signing dropped the flag, do not publish.
+  refuse_unless_hardened "$STAGE/$binary" || {
+    rm -rf "$STAGE"
+    exit 1
+  }
+done
 
 # THE ARTIFACT GATE. Ask the signed bytes what they are, after signing, on the
 # exact file that will be placed. Execute a hard link with a dev name: the
@@ -213,6 +218,17 @@ if [ "$manifest_rev" != "$HEAD_REV" ]; then
   exit 1
 fi
 
+# The host can report the same package version for many different commits.
+# Ask the signed bytes for their revision and exercise the setup commands.
+source scripts/lib/check-staged-native-host.sh
+DEV_HOST_NAME="ckdev-${HOST_NAME#ck-}"
+ln "$STAGE/$HOST_NAME" "$STAGE/$DEV_HOST_NAME"
+check_staged_native_host "$STAGE/$DEV_HOST_NAME" "$HEAD_REV" || {
+  rm -rf "$STAGE"
+  exit 1
+}
+rm "$STAGE/$DEV_HOST_NAME"
+
 # THE SIGNATURE GATE, and it checks the property v2 is about rather than the
 # fact that signing happened. A transitioned binary's designated requirement
 # names its identifier and a certificate; an ad-hoc one names a cdhash, which
@@ -222,40 +238,45 @@ fi
 # wrong yields an EMPTY string, which falls to the refusing branch below and
 # looks like a working gate while actually having read nothing -- a gate that
 # refuses for the wrong reason passes its own test and fails the next one.
-requirement="$(codesign -d -r- "$STAGE/$DEPLOYED_NAME" 2>&1 |
-  sed -n -e 's/^# designated => //p' -e 's/^designated => //p')"
-if [ -z "$requirement" ]; then
-  echo >&2
-  echo "REFUSING TO STAGE: could not read the designated requirement." >&2
-  echo "Not a signature problem: codesign printed something this script does" >&2
-  echo "not parse, so the identity check below would refuse without reading." >&2
-  codesign -d -r- "$STAGE/$DEPLOYED_NAME" 2>&1 | head -5 >&2
+read_identity_requirement() {
+  local binary="$1" requirement
+  if ! requirement="$(codesign -d -r- "$STAGE/$binary" 2>&1 |
+    sed -n -e 's/^# designated => //p' -e 's/^designated => //p')" || [ -z "$requirement" ]; then
+    echo >&2
+    echo "REFUSING TO STAGE: could not read the designated requirement for $binary." >&2
+    codesign -d -r- "$STAGE/$binary" >&2
+    return 1
+  fi
+  case "$requirement" in
+    *"identifier \"$binary\""*"certificate"*) printf '%s\n' "$requirement" ;;
+    *)
+      echo >&2
+      echo "REFUSING TO STAGE: the designated requirement for $binary is not identity-based." >&2
+      echo "  got: $requirement" >&2
+      echo "A cdhash-based requirement means TCC grants die on the next rebuild," >&2
+      echo "which is the failure signing-topology v2 exists to end." >&2
+      return 1
+      ;;
+  esac
+}
+if ! requirement="$(read_identity_requirement "$DEPLOYED_NAME")" ||
+  ! read_identity_requirement "$HOST_NAME" >/dev/null; then
   rm -rf "$STAGE"
   exit 1
 fi
-case "$requirement" in
-  *"identifier \"$DEPLOYED_NAME\""*"certificate"*) ;;
-  *)
-    echo >&2
-    echo "REFUSING TO STAGE: the designated requirement is not identity-based." >&2
-    echo "  got: ${requirement:-<none>}" >&2
-    echo "A cdhash-based requirement means TCC grants die on the next rebuild," >&2
-    echo "which is the failure signing-topology v2 exists to end." >&2
-    rm -rf "$STAGE"
-    exit 1
-    ;;
-esac
 
 # The digest sidecar, in `shasum -c` form, hashed from the bytes AT REST in the
 # staging directory after signing -- never from the build output, which the
 # signature step has since rewritten. Placement refuses a bare binary: the
 # sidecar is what lets the placer prove the bytes it copies are the bytes
 # this gate examined, without trusting this script's own printout.
-(cd "$STAGE" && shasum -a 256 "$DEPLOYED_NAME" > "$DEPLOYED_NAME.sha256" \
-  && shasum -a 256 -c "$DEPLOYED_NAME.sha256" >/dev/null) || {
-  echo "REFUSING: could not write or verify the digest sidecar" >&2
-  exit 1
-}
+for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+  (cd "$STAGE" && shasum -a 256 "$binary" > "$binary.sha256" \
+    && shasum -a 256 -c "$binary.sha256" >/dev/null) || {
+    echo "REFUSING: could not write or verify the digest sidecar for $binary" >&2
+    exit 1
+  }
+done
 
 # The fleet staging card. The placement gate reads `ck-<module>.current` to
 # learn which staged artifact the owner is handing over; without it the gate
@@ -271,8 +292,17 @@ esac
 # two declarations for one binary disagree, so the old `cerebellum.current`
 # spelling is removed.
 FLEET_STAGING="$HOME/.local/share/cortexkit/staging"
-CARD="$DEPLOYED_NAME.$(printf '%s' "$HEAD_REV" | cut -c1-8)"
+SHORT_REV="${HEAD_REV:0:8}"
+CARD="$DEPLOYED_NAME.$SHORT_REV"
+HOST_CARD="$HOST_NAME.$SHORT_REV"
 mkdir -p "$FLEET_STAGING"
+cp "$STAGE/$HOST_NAME" "$FLEET_STAGING/$HOST_CARD"
+(cd "$FLEET_STAGING" && shasum -a 256 "$HOST_CARD" > "$HOST_CARD.sha256" \
+  && shasum -a 256 -c "$HOST_CARD.sha256" >/dev/null \
+  && [ "$(cut -d' ' -f1 "$HOST_CARD.sha256")" = "$(cut -d' ' -f1 "$STAGE/$HOST_NAME.sha256")" ]) || {
+  echo "REFUSING: the fleet native host does not match the staged bytes" >&2
+  exit 1
+}
 cp "$STAGE/$DEPLOYED_NAME" "$FLEET_STAGING/$CARD"
 (cd "$FLEET_STAGING" && shasum -a 256 "$CARD" > "$CARD.sha256" \
   && shasum -a 256 -c "$CARD.sha256" >/dev/null \
@@ -302,6 +332,9 @@ echo "    lc_uuid:     $(dwarfdump --uuid "$STAGE/$DEPLOYED_NAME" | awk '{print 
 echo "    requirement: $requirement"
 echo "    reads:       $(cat "$STAGE/format-versions.json")  ($CARD.format-versions.json beside the card)"
 echo "    extension:   $STAGE/extension  (contract revision ${EXTENSION_REVISION:-unknown})"
+echo "==> staged $FLEET_STAGING/$HOST_CARD"
+echo "    rev:         $HEAD_REV"
+echo "    sha256:      $(cut -d' ' -f1 "$STAGE/$HOST_NAME.sha256")  (sidecar beside both copies)"
 echo
 echo "Placement is a PLAIN COPY -- never re-sign at placement, because a"
 echo "re-sign replaces the pin and invalidates the sha above. After the copy,"

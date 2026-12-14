@@ -790,6 +790,8 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "tabs.[].claim",
     "tabs.[].interaction_epoch",
     "snapshot_id",
+    // Closed enum describing the report's shape, not its page text.
+    "state_report",
     "wait",
     "truncated",
     "refs_truncated",
@@ -916,6 +918,7 @@ fn desktop_reply_is_content_free(reply: &Value) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum ReplyPlane {
     PersonBrowser,
     // Linux does not enable desktop-app access in production, but tests still
@@ -975,16 +978,6 @@ fn retention(stamp: &subc_protocol::scope::ScopeStamp) -> Retention {
     }
 }
 
-/// The scope a screenshot capture on `facts` belongs to, or `None` when the
-/// route carries no scope stamp.
-///
-/// A capture made under a scope is resolvable by that scope's union, and by
-/// nothing else; a route without a stamp names no scope, so its captures get
-/// no handle: one minted there could never be resolved.
-pub(crate) fn capture_scope(facts: &AcceptedBindFacts) -> Option<String> {
-    facts.scope.as_ref().map(|stamp| stamp.scope_ref.clone())
-}
-
 /// The scopes a reply delivered to `facts` marks: the calling scope, and the
 /// parent it names. A run's or flow's output returns to the agent that started
 /// it, so that agent's scope holds the content too, and its other runs inherit
@@ -1010,6 +1003,17 @@ pub(crate) async fn mark_delivered(
     plane: ReplyPlane,
     delivered: &Value,
 ) {
+    if let Some(source) = classify_delivered(planes, &facts.identity, plane, delivered) {
+        write_delivery_marks(planes, facts, &[source]).await;
+    }
+}
+
+pub(crate) fn classify_delivered(
+    planes: &Planes,
+    identity: &cerebellum_core::identity::RouteIdentity,
+    plane: ReplyPlane,
+    delivered: &Value,
+) -> Option<Source> {
     let delivered = delivered.get("result").unwrap_or(delivered);
     let reply = delivered.get("structuredContent").unwrap_or(delivered);
     let content = carries_content(reply)
@@ -1022,7 +1026,7 @@ pub(crate) async fn mark_delivered(
                         && part["data"].as_str().is_some_and(|data| !data.is_empty())
                 })
             });
-    let source = match plane {
+    match plane {
         ReplyPlane::PersonBrowser => content.then_some(Source::PersonBrowser),
         // The production computer plane delivers replies that violate their
         // schema unchanged, and app text appears in many fields (app lists,
@@ -1032,36 +1036,44 @@ pub(crate) async fn mark_delivered(
             (content || !desktop_reply_is_content_free(reply)).then_some(Source::DesktopApp)
         }
         ReplyPlane::OwnBrowser => {
-            let profile = crate::browser_signed_in::SignedInDomains::profile_name(&facts.identity);
+            let profile = crate::browser_signed_in::SignedInDomains::profile_name(identity);
             (content
                 && planes
                     .signed_in
-                    .has_login_evidence(&facts.identity.agent_project_id, &profile))
+                    .has_login_evidence(&identity.agent_project_id, &profile))
             .then_some(Source::SignedInSite)
         }
         ReplyPlane::OwnBrowserReplay => content.then_some(Source::SignedInSite),
-    };
-    if let Some(source) = source {
-        let now = crate::wall_clock_ms();
-        let mut pending = None;
-        for target in mark_targets(facts) {
-            let agent = facts
-                .scope
-                .as_ref()
-                .filter(|stamp| stamp.scope_ref == target.0)
-                .and_then(|stamp| stamp.attributes.agent_id.clone())
-                .or_else(|| agent_marks::bound_agent(planes, &target.0));
-            if let Some(failures) =
-                planes
-                    .private_content
-                    .record_agent(&[target], &[source], now, agent.as_deref())
-            {
-                pending = Some(failures);
-            }
+    }
+}
+
+pub(crate) async fn write_delivery_marks(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    sources: &[Source],
+) {
+    if sources.is_empty() {
+        return;
+    }
+    let now = crate::wall_clock_ms();
+    let mut pending = None;
+    for target in mark_targets(facts) {
+        let agent = facts
+            .scope
+            .as_ref()
+            .filter(|stamp| stamp.scope_ref == target.0)
+            .and_then(|stamp| stamp.attributes.agent_id.clone())
+            .or_else(|| agent_marks::bound_agent(planes, &target.0));
+        if let Some(failures) =
+            planes
+                .private_content
+                .record_agent(&[target], sources, now, agent.as_deref())
+        {
+            pending = Some(failures);
         }
-        if let Some(failures) = pending {
-            planes.private_content.write(failures, now).await;
-        }
+    }
+    if let Some(failures) = pending {
+        planes.private_content.write(failures, now).await;
     }
 }
 
@@ -1168,8 +1180,8 @@ pub(crate) async fn handle(
 ///
 /// Both Broca operations answer from this one union: `private_content.query`
 /// asks whether any of these scopes read private content, and `image.resolve`
-/// lets a handle captured under any of them be fetched. Keeping it in one
-/// place means a handle's reach and a mark's reach cannot drift apart.
+/// lets a handle captured under any of them be fetched if its stamped epoch
+/// is still live. The union describes reach, not a scope's liveness.
 ///
 /// The union is the requested scope; for every route bound with that scope ref
 /// whose linked head still resolves, that head's scope; and the parent Broca

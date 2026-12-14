@@ -3,7 +3,11 @@ param(
     [Parameter(Mandatory)] [string[]] $CargoArgs,
     [switch] $Ignored,
     [switch] $ShowOutput,
-    [ValidateRange(1, 600)] [int] $IdleSeconds = 120
+    [ValidateRange(1, 600)] [int] $IdleSeconds = 120,
+    # Test-binary arguments appended after the runner's own flags, so the
+    # caller can pass derived exact test names plus '--exact' (cargo rejects
+    # '--exact' before its '--' separator, so it cannot ride in $CargoArgs).
+    [string[]] $TestArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +21,7 @@ $start.RedirectStandardError = $true
 
 # Serial libtest prints the case name before it starts, even without a newline.
 # Keep the pretty result lines so CI can still verify which cases passed.
-$arguments = @('test') + $CargoArgs + @('--', '--format=pretty', '--test-threads=1')
+$arguments = @('test') + $CargoArgs + @('--', '--format=pretty', '--test-threads=1') + $TestArgs
 if ($Ignored) { $arguments += '--ignored' }
 if ($ShowOutput) { $arguments += '--show-output' }
 foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }

@@ -1764,3 +1764,111 @@ fn a_late_custody_write_cannot_reopen_ended_consent() {
         .is_err());
     assert!(!calls.has_pending_consents());
 }
+
+/// A closed run with a held call is watched on its own, and that watcher's
+/// definitive answer must reach the screenshot fence. Here the daemon reports
+/// the run ended through epoch 2, a newer run whose screenshot a resolve has
+/// already found live while it waits on the still-live head: the bytes must
+/// not be released.
+#[tokio::test]
+async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
+    let (planes, _consent) = scope_end_fixture(false).await;
+    let owner = session_caller_principal_for_test().unwrap();
+    let mut newer = run_stamp();
+    newer.scope_epoch = 2;
+    let mut bind = run_bind(newer.clone());
+    if let ModuleControlRequest::RouteBind { route_channel, .. } = &mut bind {
+        *route_channel = 10;
+    }
+    assert_eq!(
+        exchange(&planes, 0, 4, serde_json::to_value(bind).unwrap())
+            .await
+            .header
+            .ty,
+        FrameType::Response
+    );
+    let facts = planes.routes.get(10, 3).unwrap();
+    let mut reply = json!({"image": {"mime": "image/png",
+        "data_b64": cerebellum_core::serde_base64::encode(b"newer-run-pixels")}});
+    image_handles::mint_reply(&planes, &facts, &mut reply);
+    let handle = reply["image_handle"].as_str().unwrap().to_owned();
+
+    let (tx, mut rx) = mpsc::channel(16);
+    assert!(planes.scopes.control.connect(&tx));
+    async fn next_describe(rx: &mut mpsc::Receiver<Frame>) -> (u64, Value) {
+        loop {
+            let frame = tokio::time::timeout(HANG_GUARD, rx.recv())
+                .await
+                .expect("a scope.describe")
+                .unwrap();
+            let body: Value = serde_json::from_slice(&frame.body).unwrap_or_default();
+            if frame.header.channel == 0 && body["op"] == "scope.describe" {
+                return (frame.header.corr, body);
+            }
+        }
+    }
+    let live = |stamp: ScopeStamp| {
+        json!({"op":"scope.describe","status":"live","scope_epoch":stamp.scope_epoch,
+            "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true,
+            "scope":stamp})
+    };
+    let resolve = planes
+        .image_handles
+        .resolve_live(&handle, &["run"], &planes.scopes, None);
+    let drive = async {
+        let (corr, body) = next_describe(&mut rx).await;
+        assert_eq!(body["ref"], "run");
+        assert!(planes.scopes.control.deliver(
+            corr,
+            scope_watch::ControlAnswer::Response(live(newer.clone()))
+        ));
+        let (head_corr, body) = next_describe(&mut rx).await;
+        assert_eq!(body["ref"], "head");
+        // The older run's route closes with its call still held, so its own
+        // watcher asks about the run scope.
+        let goodbye = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Goodbye,
+            control_flags(),
+            9,
+            3,
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        handle_frame_for_test(goodbye, &tx, &planes).await.unwrap();
+        let (corr, body) = next_describe(&mut rx).await;
+        assert_eq!(body["ref"], "run");
+        assert!(planes.scopes.control.deliver(
+            corr,
+            scope_watch::ControlAnswer::Response(json!({
+                "op":"scope.describe","status":"ended","scope_epoch":2,
+                "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true,
+            }))
+        ));
+        // Let the watcher read its answer before the head's arrives. Without
+        // a recorded end this gives up quietly; the resolve then decides.
+        let newer_key = scope_watch::ScopeKey::from_stamp(&newer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while planes
+                .scopes
+                .with_current_capture_epochs([&newer_key], || ())
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        let head = ScopeStamp::new(owner.clone(), "head", 7, ScopeKind::Head);
+        assert!(planes
+            .scopes
+            .control
+            .deliver(head_corr, scope_watch::ControlAnswer::Response(live(head))));
+    };
+    let (resolved, ()) = tokio::join!(resolve, drive);
+    assert!(
+        resolved.is_none(),
+        "the newer run's screenshot resolved after the run watcher read its end"
+    );
+    assert_eq!(planes.image_handles.held(), 1);
+}

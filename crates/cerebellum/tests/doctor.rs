@@ -90,7 +90,13 @@ fn doctor_manifest_and_usage_do_not_require_homes() {
     let invalid = command(&["doctor", "check", "--manifest"]);
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stdout.is_empty());
-    assert!(invalid.stderr.is_empty());
+    // `ck doctor` reads exit 2 with empty stdout as an older or refusing
+    // helper; stderr carries one line naming the bad argument for a person.
+    let stderr = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        stderr.contains("--manifest"),
+        "usage error hid the argument: {stderr:?}"
+    );
 }
 
 struct Cerebellum;
@@ -124,6 +130,7 @@ fn production_doctor_passes_read_only_conformance() {
         [
             "check.full",
             "check.read_only",
+            "cli.help",
             "manifest.digest",
             "manifest.valid",
             "output.valid"

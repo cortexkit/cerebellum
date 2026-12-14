@@ -1,6 +1,13 @@
 use super::*;
 
 impl Planes {
+    pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
+        *self
+            .approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn browser_admitted(&self) -> bool {
         if self.runtime_browser.is_some() {
             browser_build_admits()
@@ -76,6 +83,21 @@ impl Planes {
             Some(Self::short_test_browser_config()),
             JournalPersistence::Isolated,
         )
+    }
+
+    /// Build isolated test planes that resolve packaged abilities from `folder`.
+    /// The harness must keep the folder and its entries stable during each load.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_ability_packages(
+        health: Arc<HealthState>,
+        folder: std::path::PathBuf,
+    ) -> Self {
+        let mut planes = Self::new(health);
+        Arc::get_mut(&mut planes.management)
+            .expect("new planes own their management plane")
+            .ability_package_folder = Some(folder);
+        planes
     }
 
     pub(super) fn short_test_browser_config() -> BrowserConfig {
@@ -236,13 +258,18 @@ impl Planes {
                 JournalPersistence::Isolated => browser_signed_in::SignedInDomains::default(),
             })
         });
-        let management = ManagementPlane::with_computer_grants(
+        let mut management = ManagementPlane::with_computer_grants(
             Arc::new(management::PlatformResolver::new()),
             computer_grants,
         )
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
+        if journal == JournalPersistence::Durable {
+            management.ability_grants = crate::ability_grants::AbilityGrants::production()
+                .ok()
+                .map(Arc::new);
+        }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),
             None => management,
@@ -392,6 +419,7 @@ impl Planes {
         );
         let planes = Self {
             health,
+            catalog: None,
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -416,6 +444,7 @@ impl Planes {
             ))),
             consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
             user_browser_cards: Arc::default(),
+            approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             computer: computer_capability::computer_audit(journal).map(|audit| {
                 // One idle estimator for the plane's lifetime: it exists to
@@ -562,6 +591,7 @@ impl Clone for Planes {
             health: Arc::clone(&self.health),
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
+            catalog: self.catalog.clone(),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),
@@ -586,6 +616,7 @@ impl Clone for Planes {
             consent: Arc::clone(&self.consent),
             consent_drain: Arc::clone(&self.consent_drain),
             user_browser_cards: Arc::clone(&self.user_browser_cards),
+            approvals: Arc::clone(&self.approvals),
             #[cfg(test)]
             consent_test: self.consent_test.clone(),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -611,7 +642,7 @@ impl Planes {
     /// The screenshot handle store, exposed so the wire fixtures can inspect it
     /// and resolve against it. Fixtures mint through
     /// `mint_image_handle_for_test`; production mints through
-    /// `mint_image_handle`.
+    /// `image_handles::mint_reply`.
     pub fn image_handle_store(&self) -> &image_handles::ImageHandles {
         &self.image_handles
     }

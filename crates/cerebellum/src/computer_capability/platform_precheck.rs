@@ -12,6 +12,18 @@ use cerebellum_computer::dispatch::{WaitEvidence, WaitOutcome, WaitResult};
 use cerebellum_computer::platform::AccessibilityReadbackAttribute;
 
 impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B, R, T, S, D> {
+    pub(super) async fn unqueued_platform_precheck(
+        &self,
+        capability: Servable,
+        arguments: &Value,
+    ) -> Option<Value> {
+        #[cfg(target_os = "linux")]
+        if serialize::has_arrival() {
+            return None;
+        }
+        self.platform_precheck(capability, arguments).await
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) async fn platform_precheck(
         &self,

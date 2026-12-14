@@ -301,12 +301,16 @@ mod tests {
         let during = Instant::now();
         ledger.end_posting(posting);
         assert_eq!(ledger.latest_person_input(Some(during)), None);
+        // Measure from the end the ledger recorded, not from a later clock
+        // reading: a slow test thread would otherwise push the probe past
+        // the lag window and fail for the wrong reason.
+        let ended = ledger.lock().posts.back().and_then(|post| post.1).unwrap();
         assert_eq!(
-            ledger.latest_person_input(Some(Instant::now() + OWN_INPUT_LAG / 2)),
+            ledger.latest_person_input(Some(ended + OWN_INPUT_LAG / 2)),
             None,
             "input within the platform's lag after a post was taken for the person's"
         );
-        let later = Instant::now() + OWN_INPUT_LAG * 3;
+        let later = ended + OWN_INPUT_LAG * 3;
         assert_eq!(ledger.latest_person_input(Some(later)), Some(later));
     }
 

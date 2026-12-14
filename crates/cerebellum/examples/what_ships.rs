@@ -33,4 +33,8 @@ fn main() {
     for outcome in &evidence.gate_outcomes {
         println!("  {outcome:?}");
     }
+    match cerebellum::ABILITY_PACKAGE_HOST_REVIEW_REVISION {
+        Some(revision) => println!("installed ability host: enabled ({revision})"),
+        None => println!("installed ability host: withheld (no package host review)"),
+    }
 }

@@ -1,0 +1,1 @@
+This extra entry is not allowed in a package.

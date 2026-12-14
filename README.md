@@ -31,8 +31,9 @@ and acts on it: press a button or menu item, write text into a field, type,
 send key shortcuts, open and list applications, and wait for a condition. Most
 actions run in the background without bringing the application to the front.
 Where an action needs the application in front (some shortcuts, a picture of a
-covered window), cerebellum brings it forward briefly and puts your application
-back within a fixed time limit. Pointer actions that take over your mouse
+covered window), cerebellum brings it forward briefly and switches back to your
+application within a fixed time limit. On Linux (X11) it switches back only
+when it can prove that is safe (see Platforms). Pointer actions that take over your mouse
 ("takeover" move, scroll, click and drag) need your approval for each action
 and stop the moment you touch the mouse or keyboard.
 
@@ -56,11 +57,96 @@ screen text.
 | | Agent's browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Linux | Yes | Not yet | Not yet |
+| Linux | Yes | Not yet | Partly (see below) |
 | Windows | Not yet | Not yet | Not yet |
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
+
+On Linux, an agent can list and open apps, read an app's contents, press
+buttons and other controls, write into fields, and wait for a change. On X11 it
+can also take pictures of an app's windows, type and send keys, and, with your
+approval, move, click, drag and scroll the real mouse. On Wayland it
+can't take pictures, type or use the mouse. On both, clicking or scrolling at a
+position on the screen, and pictures of the whole screen, are not available.
+
+### What other programs on your computer can do
+
+Other user accounts on the same computer can't reach the agent's browser, your
+handed-over Chrome tabs, or desktop control, on any system.
+
+Programs running under **your own** account are different:
+
+- **macOS** keeps them out of the agent's browser and of cerebellum itself.
+- **Windows and Linux** can't. A program running as you can read the agent's
+  browser sign-ins, pose as cerebellum's Chrome extension, and interfere with
+  what an agent is doing on screen. Cerebellum makes this harder, but no program
+  running inside your account can fully stop another one.
+
+On Windows, a program running as you can also open some of Chrome's and
+cerebellum's own background threads, the ones Windows and its libraries start,
+and change what they run.
+
+### Mouse takeover on Linux (X11)
+
+When you approve a takeover click, drag or scroll on an X11 desktop, two limits
+come from X11 itself:
+
+- If another program has grabbed the mouse, a click can reach that program
+  instead of the app. Cerebellum usually reports the result as unknown, but it
+  can't detect this every time.
+- Cerebellum tries to place a small window under the pointer so a button
+  release can't land on the wrong window. If it can't, it still tries to send
+  the release, without that window and without holding the display, so another
+  program can redirect it. If cerebellum sees that the mouse it pressed with
+  has changed, it doesn't send the release at all. In these cases a button can
+  stay held, and cerebellum reports the result as unknown.
+
+After an unknown result, the agent is told to read the screen again before it
+retries.
+
+### Typing on Linux (X11)
+
+Before each key, cerebellum checks that the field is not a password or payment
+field, that no other program holds the keyboard, and that the key is headed for
+the app. Once it sees you typing or clicking yourself, it presses no further
+keys; input that arrives in the moment between its last check and a key can
+still miss that check. These limits remain:
+
+- **A field that changes without telling anyone.** If an app turns its focused
+  field into a password or payment field in the few milliseconds before a key,
+  without announcing it, the key goes in.
+- **A change announced too late.** If an app announces such a change after
+  cerebellum's last check and before the key is sent, the key goes in. On test
+  machines this window lasted well under a millisecond.
+- **Another program's hidden keyboard grab.** A program running as you can set
+  up a keyboard grab that a key you press yourself switches on. If that happens
+  in the moment between cerebellum's last check and the agent's key, usually
+  under 2 milliseconds (at most about 46 ms on test machines), that program can
+  take the key.
+- **Programs listening to keys.** X11 lets any program on your desktop ask to
+  receive the keys sent to another app's window. Such a program can receive or
+  take the agent's keystrokes, and cerebellum can't detect it. This is the same
+  reach any X11 program already has over the keys you type yourself.
+- **Switching your window back after a late switch.** If the window manager
+  brings the app forward after cerebellum has given up waiting, cerebellum
+  watches for a short time and asks once to switch your window back, only when
+  its checks show you haven't typed or clicked since and your window is still
+  there. The window manager can refuse, and the watch can end without asking.
+  Its checks can miss a program running as you that moves the keyboard to a
+  third window directly, without going through the window manager. Such a
+  program could type into your apps anyway.
+- **Releasing keys after a stop.** When cerebellum stops partway through
+  typing, it tries to release every key the action may have pressed, even if
+  another window now has the keyboard, because a key left held down would be
+  worse. A key release doesn't type a character, but it may still reach that
+  other window, and cerebellum can't always confirm that every key is up. Keys
+  it knows it never pressed are not released.
+
+This matters because an agent's own shell commands run as you. On Windows and
+Linux, treat anything an agent can run as able to reach the agent's browser
+sign-ins. The real boundary is running agents in a sandbox, which CortexKit is
+building.
 
 ## Installing
 

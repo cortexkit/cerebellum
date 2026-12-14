@@ -214,6 +214,25 @@ macro_rules! delegate_cdp_operations {
                 .screenshot(context_key, document_epoch, deadline_ms, full, max_bytes)
         }
 
+        fn capture_image_frame(
+            &mut self,
+            context: &str,
+            epoch: u64,
+            deadline: u64,
+            options: (bool, usize),
+            region: Option<crate::browser::screenshot_frame::CaptureRegion>,
+        ) -> Result<crate::browser::navigation::BrowserImageFrame, crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut()
+                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .capture_image_frame(context, epoch, deadline, options, region)
+        }
+
+        fn settle_read(&mut self, context: &str, deadline: u64) -> Result<bool, crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut()
+                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .settle_read(context, deadline)
+        }
+
         fn classify_point(
             &mut self,
             context_key: &str,

@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(all(test, target_os = "linux", feature = "desk-probe", debug_assertions))]
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
 use cerebellum_linux::desk_trace as read_state_desk_trace;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 use cerebellum_windows::desk_trace as read_state_desk_trace;
@@ -8,12 +8,10 @@ use cerebellum_windows::desk_trace as read_state_desk_trace;
 fn spawn_read_state_worker<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    // Carry the request trace into the blocking read so it reaches the
-    // Windows UI Automation worker.
+    // Keep platform observations under the request's trace after switching threads.
     #[cfg(all(
-        any(windows, all(test, target_os = "linux")),
-        feature = "desk-probe",
-        debug_assertions
+        any(target_os = "linux", all(windows, debug_assertions)),
+        feature = "desk-probe"
     ))]
     let read = read_state_desk_trace::carry(read);
     tokio::task::spawn_blocking(read)
@@ -159,7 +157,10 @@ where
         };
         let linux_read = self.uses_linux_semantics();
         if !linux_read {
-            parsed.target = match self.resolve_target_name(&parsed.target).await {
+            parsed.target = match self
+                .resolve_expected_target_name(&parsed.target, &context.consent)
+                .await
+            {
                 Ok(bundle_identity) => bundle_identity,
                 Err(refusal) => return refusal,
             };
@@ -284,7 +285,12 @@ where
             let _ax = read_work.bound_ax();
             // Expanding menus presses them, so it is a mutation: a call stopped
             // while it waited for this worker reads nothing further.
-            if expand_menus && !read_work.begin_mutation() {
+            let live = if expand_menus {
+                read_work.gate_for(&read_grant).begin_mutation()
+            } else {
+                read_work.process_live(&read_grant)
+            };
+            if !live {
                 return None;
             }
             let _scope =

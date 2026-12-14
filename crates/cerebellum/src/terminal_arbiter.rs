@@ -61,15 +61,16 @@ impl DispatchGate {
     }
 
     pub fn begin_mutation(&self) -> bool {
-        if self
-            .1
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|grants| !grants.is_live())
-        {
-            self.stop();
-            return false;
+        let grants = self.1.lock().unwrap().clone();
+        if let Some(grants) = grants {
+            if !grants.ordinary_grants_live() {
+                self.stop();
+                return false;
+            }
+            if !grants.invocation_live() {
+                // The caller must still deliver the ability's refusal.
+                return false;
+            }
         }
         use std::sync::atomic::Ordering::SeqCst;
         if self
@@ -179,7 +180,16 @@ pub trait RestoreHost: Send {
         &mut self,
         _confirmed: bool,
         _permit: &mut dyn FnMut() -> bool,
-    ) -> Option<crate::computer::dispatch::RestoreOutcome> {
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_late_x11(
+        &mut self,
+        _bound: Duration,
+        _stopped: &dyn Fn() -> bool,
+    ) -> Option<cerebellum_computer::platform::linux::input::bracket::LateRestore> {
         None
     }
 
@@ -369,6 +379,10 @@ struct RestoreCellInner {
     /// watched for, so the late watch starts with the previous application
     /// restored and only a further landing needs it.
     pending_restored: bool,
+    #[cfg(target_os = "linux")]
+    x11_remedy: Option<String>,
+    #[cfg(target_os = "linux")]
+    x11_late_pending: bool,
     /// Picture reads still running while the target may be in front. The
     /// fronting lock is kept until the last one returns, even when the
     /// decision completed first, so no other front starts under a capture.
@@ -404,6 +418,10 @@ impl RestoreCell {
                 front_confirmed: false,
                 pending_since: None,
                 pending_restored: false,
+                #[cfg(target_os = "linux")]
+                x11_remedy: None,
+                #[cfg(target_os = "linux")]
+                x11_late_pending: false,
                 reads_in_flight: 0,
                 release_wait: None,
             }),
@@ -635,9 +653,7 @@ impl RestoreCell {
         if let Some(outcome) = host.restore_x11(confirmed, &mut || {
             deadline.is_none_or(|end| fronting_now() < end)
         }) {
-            // The window-bound decision has already settled late activation.
-            // Never hand its host to the process-level late watcher.
-            return self.complete_x11(outcome);
+            return self.complete_x11(outcome, Some(host));
         }
         if !timed && deadline.is_some() {
             restore_preparation::record_held_release(native_overrun.is_some());
@@ -888,7 +904,7 @@ impl RestoreCell {
         if let Some(outcome) = host.restore_x11(false, &mut || false) {
             // A release settling after the reply never reopens the X11
             // restore write window.
-            return self.complete_x11(outcome);
+            return self.complete_x11(outcome, None);
         }
         let restored = {
             let mut adapter = RestoreDecisionHost {
@@ -919,9 +935,22 @@ impl RestoreCell {
     }
 
     #[cfg(target_os = "linux")]
-    fn complete_x11(&self, outcome: crate::computer::dispatch::RestoreOutcome) -> RestoreDecided {
+    fn complete_x11(
+        &self,
+        decision: cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision,
+        mut host: Option<Box<dyn RestoreHost>>,
+    ) -> RestoreDecided {
+        let mut inner = self.inner();
+        inner.x11_remedy = decision.remedy;
+        if decision.late && host.is_some() {
+            // The X11 host keeps its own request instant for the watch bound.
+            inner.pending_since = Some(0);
+            inner.x11_late_pending = true;
+            inner.host = host.take();
+        }
+        let outcome = decision.outcome;
         self.complete(
-            self.inner(),
+            inner,
             RestoreDecided {
                 restore: outcome.restore,
                 person_input_during_fronting: outcome.person_input_during_fronting,
@@ -1024,6 +1053,22 @@ impl RestoreCell {
                 )
             } else {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
+            };
+            #[cfg(target_os = "linux")]
+            let remedy = {
+                let inner = self.inner();
+                if inner.x11_late_pending
+                    && inner.front_confirmed
+                    && !decided.input_coverage_unavailable
+                {
+                    // `target_fronted` stays false: the previous window was
+                    // not put back within the bound. `fronting.fronted`
+                    // still reports the confirmed front.
+                    cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY
+                        .to_owned()
+                } else {
+                    inner.x11_remedy.clone().unwrap_or(remedy)
+                }
             };
             // A shortcut that already sent keys keeps saying which.
             let sent = object
@@ -1301,6 +1346,8 @@ pub struct TerminalArbiter {
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
     changed: tokio::sync::Notify,
+    #[cfg(ability_package_host_reviewed)]
+    packaged_invocation: std::sync::atomic::AtomicBool,
     consent_desk: std::sync::Mutex<Option<Arc<crate::cingulate_client::desk::ConsentDesk>>>,
     /// The agent whose cursor badge this call drew, if it drew one. Only
     /// computer calls draw badges, so a cancel that finds one here cancelled a
@@ -1340,6 +1387,8 @@ impl TerminalArbiter {
             }),
             request,
             changed: tokio::sync::Notify::new(),
+            #[cfg(ability_package_host_reviewed)]
+            packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
             cursor_agent: std::sync::Mutex::new(None),
             late_fronting_recorder: std::sync::Mutex::new(None),
@@ -1350,6 +1399,26 @@ impl TerminalArbiter {
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    #[cfg(ability_package_host_reviewed)]
+    pub(crate) fn register_packaged_invocation(&self) {
+        self.packaged_invocation
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn packaged_invocation(&self) -> bool {
+        #[cfg(ability_package_host_reviewed)]
+        return self
+            .packaged_invocation
+            .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(ability_package_host_reviewed))]
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guest_started_for_test(&self) -> bool {
+        self.packaged_invocation()
     }
 
     /// Give a direct plane fixture the restore owner supplied by production
@@ -1842,14 +1911,36 @@ pub(crate) async fn run_arbitrated_route(
     let request = request_id(&terminal.request);
     let mut drain = planes.drain_signal.subscribe();
     let mut finished = false;
+    // The sandbox stops at the admitted deadline. Give it time to settle
+    // in-flight work and journal the refusal before falling back to our reply.
+    #[cfg(ability_package_host_reviewed)]
+    const PACKAGED_DEADLINE_FALLBACK: Duration =
+        Duration::from_millis(crate::ability_runtime::INFLIGHT_GRACE.as_millis() as u64 + 500);
+    #[cfg(ability_package_host_reviewed)]
+    let mut stop_at = envelope_end;
+    #[cfg(not(ability_package_host_reviewed))]
+    let stop_at = envelope_end;
+    let cancel_cause = || {
+        if planes.routes.get(request.0, request.1).is_none() {
+            TerminalCause::RouteClosed
+        } else {
+            TerminalCause::Cancelled
+        }
+    };
     loop {
         if terminal.state.lock().unwrap().chosen.is_some() {
             break;
         }
         tokio::select! {
             biased;
+            _ = cancellation.handle.cancelled(), if terminal.packaged_invocation() => {
+                terminal.stop(cancel_cause());
+            },
             out = outgoing.recv() => if let Some(out) = out {
                 if terminal_frame(&out, request) {
+                    if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                        terminal.stop(cancel_cause());
+                    }
                     if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); }
                 } else {
                     if !matches!(tokio::time::timeout_at(envelope_end.min(connection_end), send(&writer, out)).await, Ok(Ok(()))) {
@@ -1861,6 +1952,9 @@ pub(crate) async fn run_arbitrated_route(
             result = &mut job => {
                 finished = true;
                 let _ = result;
+                if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                    terminal.stop(cancel_cause());
+                }
                 while let Ok(out) = outgoing.try_recv() {
                     if terminal_frame(&out, request) { if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); } }
                     else { let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await; }
@@ -1868,11 +1962,16 @@ pub(crate) async fn run_arbitrated_route(
                 break;
             },
             _ = terminal.changed.notified() => {},
-            _ = tokio::time::sleep_until(envelope_end) => { terminal.stop(TerminalCause::Deadline); },
+            _ = tokio::time::sleep_until(stop_at) => {
+                #[cfg(ability_package_host_reviewed)]
+                if stop_at == envelope_end && terminal.packaged_invocation() {
+                    stop_at = envelope_end + PACKAGED_DEADLINE_FALLBACK;
+                    continue;
+                }
+                terminal.stop(TerminalCause::Deadline);
+            },
             _ = cancellation.handle.cancelled() => {
-                terminal.stop(if planes.routes.get(request.0, request.1).is_none() {
-                    TerminalCause::RouteClosed
-                } else { TerminalCause::Cancelled });
+                terminal.stop(cancel_cause());
             },
             _ = async { while !*drain.borrow_and_update() { if drain.changed().await.is_err() { break; } } } => {
                 terminal.stop(TerminalCause::Draining);
@@ -2985,7 +3084,8 @@ mod terminal_suffix_tests {
             if self
                 .writes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 1
+                == 2
+            // The header and admission are already written.
             {
                 let _ = self.blocked.lock().unwrap().take().unwrap().send(());
                 let _ = self.release.lock().unwrap().recv();

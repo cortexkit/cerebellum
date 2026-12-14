@@ -66,7 +66,7 @@ test("probe diagnostics distinguish epoch mismatch and post-only baseline loss",
   const send = f.chrome.tabs.sendMessage;
   let samples = 0;
   f.chrome.tabs.sendMessage = async (...args) => {
-    if (++samples === 2) throw new Error("The message port closed before a response was received.");
+    if (++samples >= 2) throw new Error("The message port closed before a response was received.");
     return send(...args);
   };
   await f.fresh();

@@ -56,6 +56,22 @@ pub(crate) fn live(
     channel: u16,
     epoch: u32,
 ) -> Result<LiveCall, Ending> {
+    live_for_conversation(
+        facts,
+        planes,
+        channel,
+        epoch,
+        &facts.identity.conversation_key,
+    )
+}
+
+pub(crate) fn live_for_conversation(
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    channel: u16,
+    epoch: u32,
+    conversation_key: &str,
+) -> Result<LiveCall, Ending> {
     let stamp = crate::permission_scope::card_stamp(facts);
     if stamp.is_none() {
         return Err(Ending::NoCard(NoCard::NoAgentSession));
@@ -70,7 +86,7 @@ pub(crate) fn live(
             routes: Arc::clone(&planes.routes),
             channel,
             epoch,
-            conversation_key: facts.identity.conversation_key.clone(),
+            conversation_key: conversation_key.to_owned(),
         }),
     )
     .map(|live| {
@@ -145,7 +161,9 @@ pub(crate) async fn raise(
     kind: CardKind,
     question: &Question,
     detached: bool,
+    device_check: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
+    session.check_device_presence(device_check)?;
     let serialization = desk.settlement_lock(live.session());
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
@@ -160,7 +178,8 @@ pub(crate) async fn raise(
         .unwrap()
         .open
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
-    let subject = question.subject();
+    let subject =
+        crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
     if let Some(card) = desk.open_card_for(live.session(), &subject) {
         let completion = management
             .browser_consent
@@ -196,7 +215,8 @@ pub(crate) async fn raise(
         None,
         None,
     )
-    .map_err(|_| Ending::DeliveryFailed)?;
+    .map_err(|_| Ending::DeliveryFailed)?
+    .with_device_check(device_check);
     let ask_id = if detached {
         session.raise_detached(card, &subject).await?
     } else {
@@ -791,6 +811,29 @@ mod tests {
             assert_eq!(fixture.writes(), writes);
             let store = fixture.planes.management.agent_grants();
             assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), vec![row]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bus_outage_reasks_for_both_site_and_all_sites_grants() {
+        for subject in [
+            GrantSubject::Domain("example.com".into()),
+            GrantSubject::AllSites,
+        ] {
+            let fixture = Fixture::new(false);
+            fixture.grant(subject, None);
+            fixture.raised("el_drain_pending");
+            let bus = crate::grant_revokes::tests::offline(&fixture.planes);
+            let start = tokio::time::Instant::now();
+            let reply = fixture.open().await;
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+            assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+            assert_eq!(reply["ask_id"], "el_drain_pending");
+            assert_eq!(
+                fixture.service.methods(),
+                ["consent.request", "consent.detach"]
+            );
+            bus.abort();
         }
     }
 

@@ -11,16 +11,33 @@ pub(super) fn store_answer(
     intent: &crate::cingulate_client::desk::UserBrowserGrant,
     card_ref: &str,
     choice: crate::management::BrowserGrantChoice,
+    offered: bool,
 ) -> Result<(), Value> {
     use crate::management::BrowserGrantChoice;
+    if choice.all_sites()
+        && (!offered
+            || !crate::management::offered_browser_grant_choices(
+                std::slice::from_ref(&intent.origin),
+                &intent.hazards,
+                intent.severity,
+                true,
+            )
+            .contains(&choice))
+    {
+        return Err(refusal("unrecognized_answer"));
+    }
     let always = match choice {
-        BrowserGrantChoice::SiteThirtyMinutes => false,
-        BrowserGrantChoice::OriginAlways if matches!(intent.holder, GrantHolder::Head { .. }) => {
+        BrowserGrantChoice::SiteThirtyMinutes | BrowserGrantChoice::AllSitesThirtyMinutes => false,
+        BrowserGrantChoice::OriginAlways | BrowserGrantChoice::AllSitesAlways
+            if matches!(intent.holder, GrantHolder::Head { .. }) =>
+        {
             true
         }
         _ => return Err(refusal("unrecognized_answer")),
     };
-    let subject = if always {
+    let subject = if choice.all_sites() {
+        GrantSubject::AllSites
+    } else if always {
         crate::browser_standing_grants::domain_scope(&intent.origin).map_or_else(
             || GrantSubject::Origin(intent.origin.clone()),
             GrantSubject::Domain,
@@ -100,17 +117,23 @@ impl Context<'_> {
             },
             card_ref,
             choice,
+            self.planes
+                .consent
+                .raised(card_ref)
+                .is_some_and(|card| card.grant_ids.iter().any(|id| id == choice.option_id())),
         )?;
-        let used = store
-            .authorize(
-                &holder,
-                GrantDemand::Browser {
-                    target: BrowserTarget::UserBrowser,
-                    origin: grant.origin.clone(),
-                    severity: grant.severity,
-                    hazards: grant.hazards.clone(),
-                },
-            )
+        let used = crate::grant_revokes::IN_CALL_ANSWER
+            .sync_scope(card_ref.to_owned(), || {
+                store.authorize(
+                    &holder,
+                    GrantDemand::Browser {
+                        target: BrowserTarget::UserBrowser,
+                        origin: grant.origin.clone(),
+                        severity: grant.severity,
+                        hazards: grant.hazards.clone(),
+                    },
+                )
+            })
             .ok_or_else(|| refusal("grant_not_recorded"))?;
         crate::grant_enforcement::track(&used);
         grant.authorizing_row = Some(used);

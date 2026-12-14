@@ -149,6 +149,8 @@ mod peer_attestation;
 mod process_table;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+pub use input::{detached_event_source_for_test, DetachedEventSourceGuard};
 // The record-offset selection is pure and compiled for unit tests on every
 // host; the calls into the private framework are macOS-only.
 #[cfg(any(target_os = "macos", test))]

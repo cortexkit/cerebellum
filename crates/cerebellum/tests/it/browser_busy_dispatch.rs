@@ -627,6 +627,26 @@ async fn busy_text_ref_click_activates_element_ancestor_through_dispatch() {
 }
 
 #[tokio::test]
+async fn busy_ref_from_an_older_read_works_with_a_filtered_snapshot_of_that_document() {
+    let (plane, route, _) = fixture(None, 42, None).await;
+    let snapshot = plane
+        .dispatch(&route, BrowserCapability::Snapshot, &json!({"mode":"ax"}))
+        .await;
+    let filtered = plane
+        .dispatch(
+            &route,
+            BrowserCapability::Snapshot,
+            &json!({"text_filter":"no such label"}),
+        )
+        .await;
+    assert_eq!(filtered["outcome"], "ok", "{filtered}");
+    let mut supplied = snapshot;
+    supplied["snapshot_id"] = filtered["snapshot_id"].clone();
+    let clicked = click_text(&plane, &route, &supplied).await;
+    assert_eq!(clicked["outcome"], "ok", "{clicked}");
+}
+
+#[tokio::test]
 async fn busy_text_overlay_refuses_and_journals_exact_outcome_without_page_text() {
     let (plane, route, commands) = fixture(None, 99, None).await;
     let snapshot = plane

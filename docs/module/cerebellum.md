@@ -7,9 +7,13 @@ Browser and Computer Use lets agents use a web browser and the desktop apps on y
 - **Gives each agent a browser of its own.** It starts your installed Chrome with a separate profile for each agent, so a sign-in you set up there stays there and never mixes with your own browsing. The agent can open pages, read them, take screenshots, scroll, click and type.
 - **Works in your own Chrome when you ask it to.** With the CortexKit Chrome extension installed, you hand a tab to an agent and take it back. The agent sees only the tabs you hand over and the tabs it opens itself.
 - **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
-- **Takes over the mouse when you allow it.** For the few things that need the real pointer, an agent can move, click, drag and scroll, and it stops as soon as you touch the mouse or keyboard.
+- **Takes over the mouse when you allow it.** For the few things that need the real pointer, an agent can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and an agent can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
+
+In both the agent's browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
+
+Screenshots fit within 1568 pixels on their longest side and 1.15 megapixels. A pixel click uses the coordinates and dimensions of the image the tool delivered. To see more detail, the agent can capture a smaller region of a prior screenshot and click using that region image's own coordinates.
 
 Other modules it works with:
 
@@ -45,7 +49,7 @@ If you click or type in a tab the agent is working in, the agent has to read the
 
 ### Install the Chrome extension
 
-The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release includes it as `ck-cerebellum-extension-<platform>.zip`.
+The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
 
 1. Unzip the extension into a folder you will keep.
 2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
@@ -72,7 +76,7 @@ An app card asks to **Allow access to** the app, for reading and acting inside i
 
 Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
-A takeover stops the moment you touch the mouse or keyboard, and nothing is sent if you used them in the last second. Any button it was holding is released.
+Once a takeover sees you touch the mouse or keyboard, it sends nothing further, and nothing is sent if you used them in the last second. It then tries to release any button it was holding; on Linux X11 that release can fail (see below), and the result is reported as unknown.
 
 ### Hand a sign-in to the agent
 
@@ -91,7 +95,7 @@ If you set `/computer_use/app_use` to `foreground`, agents bring apps to the fro
 ### Stop an agent
 
 - **Stop the agent's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the agent reads again before retrying.
-- **Touch the mouse or keyboard** to stop a takeover at once.
+- **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
 - **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Agent** group.
 - **Revoke an approval** in the CortexKit apps. Agents can also give up their own site approvals.
 
@@ -103,8 +107,8 @@ Platform availability:
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
 | Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
-| Linux (X11) | Yes | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
-| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Built, reading and pressing only; enabled when its security review key is bound |
+| Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
+| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 
 Where the platforms differ:
 
@@ -112,7 +116,7 @@ Where the platforms differ:
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Desktop apps on Linux (X11)** can read, press, write into fields, type and send shortcuts, and take over the mouse. Typing and shortcuts bring the app forward briefly. Pressing at a screen position isn't supported.
+- **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The agent's cursor and preview**, which show where an agent is working, are shown on macOS only.
 - **Locked screen.** On macOS and Linux, desktop actions are refused while the screen is locked. The agent's own browser keeps working.
@@ -124,6 +128,16 @@ Where the platforms differ:
 - **The agent's own browser profiles**, one per agent, kept apart from your own browsing.
 - **Only the Chrome tabs you hand over**, plus tabs an agent opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open.
 - **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the agent's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the agent's own browser.
+
+On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.
+
+If logind leaves `Display` empty, the user manager may supply a display only if the socket peer is the distribution's package-owned Xorg (`/usr/lib/xorg/Xorg` or `/usr/libexec/Xorg`). This rules out nested servers such as Xephyr and Xvfb, but doesn't distinguish a second real Xorg with a dummy driver if the same user runs it in the same logind session. On kernels before Linux 6.5 that lack `SO_PEERPIDFD`, the peer's process start time is checked instead; a PID could still be reused between the initial socket credential read and opening its process directory.
+
+When X11 typing brings an app forward, no new key down is committed after +950 ms from the front request. A committed down's write uses the 1 s I/O bound and can complete after the commit cutoff. These deadlines do not guarantee delivery or a maximum time holding the X server grab. If a later down is refused, earlier taps or modifiers may already have posted. Cleanup attempts matching releases and a checked ungrab; release or restore can remain unconfirmed, and the previous window may not be restored.
+
+Cleanup releases are the one exception to the focus checks. When typing stops partway, cerebellum still tries to release every key the action may have pressed, even if another window now has the keyboard focus, because a key left held would be worse. A release doesn't type a character but can still reach that window, and it isn't always confirmed. A key whose press is known never to have been written is not released.
+
+The switch back to the previous window is reported as restored only when one consistent reading of the X server, taken while it is briefly frozen, shows the previous window active and holding the keyboard focus. Otherwise cerebellum keeps watching for a short time and switches back later only on the same proof; the reply then says the switch back may still finish after it. The window manager can refuse, and the watch can end without switching. A program running as you that moves the keyboard focus directly, without the window manager, can be missed by these checks.
 
 ### What it stores, and where
 
@@ -178,13 +192,13 @@ This includes an agent's own shell commands, which run as you. On Windows and Li
 **Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
 
 - If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.
-- A small window is placed under the pointer so a button release can't land in the wrong window. If that window can't be placed, the release is still sent so no button stays held, and the result is reported as unknown.
+- Cerebellum tries to place a small window under the pointer so a button release can't land in the wrong window. If it can't, it still tries the release, without that window and without holding the display, so another program can redirect it. If it sees that the mouse it pressed with has changed, it doesn't send the release. In these cases a button can stay held, and the result is reported as unknown.
 
-After an unknown result, the agent reads the screen again before it retries.
+After an unknown result, the agent is told to read the screen again before it retries.
 
 ## Settings
 
-You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. Changes to `/computer_use/app_use` apply right away; every other change applies when the module restarts.
+You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 
@@ -201,6 +215,29 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 ### `/computer_use/app_use`
 
 **How the agent uses apps.** `background` (the default) lets agents work in apps without bringing them to the front. `foreground` lets agents bring apps to the front and type into them, and asks you to confirm on your computer before it takes effect unless you already approved the settings change. Applies right away, at the agent's next app action. Setting it to `foreground` widens what agents can do.
+
+### `/computer_use/app_approval`
+
+**App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended agent can use an app signed by a developer team or the system without asking. The permission is listed for that agent and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and agents still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
+
+### `/computer_use/takeover_approval`
+
+**Takeover approval.** Available only when the build includes support for timed approvals; other builds use `each_action`. With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the agent's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+
+Withdrawing an approval stops every action that hasn't started posting input; an action already posting can finish.
+An action starts posting when the dispatch worker begins its input sequence, after any wait for the fronting or input lock. That sequence may prepare the app before sending its first event.
+
+### `/browser/website_approval`
+
+**Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.
+
+### `/user_browser/website_approval`
+
+**Website approval in your Chrome tabs.** With `each_site` (the default), the card asks per site. With `all_sites`, it offers permission for all eligible public sites in Chrome tabs you hand over. The same exclusions apply as for the agent browser. Applies to the next call.
+
+### `/approvals/device_check`
+
+**Device check for approvals.** When `true`, approving website access, app access, or mouse and keyboard control requires verifying it's you on your device. If the approval service cannot require that check, the card is not sent. Default `false`. Saved sign-in approvals still require a check. Applies to the next call.
 
 ### `/browser/executable_path`
 
@@ -232,15 +269,15 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 ### `/browser/navigation_settle_deadline_ms`
 
-**Page load time limit.** How many milliseconds a page may take to finish loading. It must be longer than the 500-millisecond quiet period a page needs to count as loaded. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
+**Page load time limit.** How many milliseconds navigation, an action report or a read with `wait: "settle"` waits for page settlement. It must be longer than the 500-millisecond quiet period. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what agents can do.
 
 ## Commands
 
 Browser and Computer Use adds no `ck` subcommand. Its programs have a few options of their own:
 
-- `ck-cerebellum --version` prints the program's name and the source revision it was built from.
+- `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
-- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It ships only on platforms where "Your Chrome" is available. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.
 
 ## Troubleshooting
@@ -268,6 +305,8 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 ### `ck health cerebellum`
 
 `ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has gone without progress longer than `/health/dispatch_heartbeat_stale_ms`, when an action has waited in line or run longer than `/health/queue_age_stale_ms`, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
+
+When Cerebellum refuses to stage a catalog ability, the module's health report shows which rule the package failed and its byte position when known, rather than putting those details in the reply.
 
 ### Common refusals
 

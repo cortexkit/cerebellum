@@ -59,7 +59,8 @@ async function framed(cross = true) {
     if (method === "Target.setAutoAttach" && !target.sessionId && cross) {
       f.chrome.debugger.onEvent.emit(target, "Target.attachedToTarget", { sessionId: "ephemeral-child-session", targetInfo: { type: "iframe", targetId: child.id, parentFrameId: root.id, url: crossChild.url } });
     }
-    await base(target, method, params);
+    const reply = await base(target, method, params);
+    if (["Page.createIsolatedWorld", "Runtime.evaluate"].includes(method)) return reply;
     // Real Chrome reports the OOPIF only in its own session, not as a stub
     // in the parent's tree. webNavigation still lists both documents.
     if (method === "Page.getFrameTree") return { frameTree: target.sessionId ? { frame: crossChild } : cross ? { frame: root } : { frame: root, childFrames: [{ frame: crossChild }] } };
@@ -181,6 +182,9 @@ for (const cross of [false, true]) {
     const dom = f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "DOM.getFlattenedDocument");
     assert.deepEqual(dom.map(call => call[1]), [target]);
     assert.deepEqual(dom[0][3], { depth: -1, pierce: true });
+    const paintWorld = f.chrome.calls.find(call => call[0] === "cdp" && call[2] === "Page.createIsolatedWorld");
+    assert.deepEqual(paintWorld[1], target);
+    assert.equal(paintWorld[3].frameId, frame_id);
     const clicks = f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "Input.dispatchMouseEvent");
     assert.deepEqual(clicks.map(call => call[1]), [target, target]);
   });

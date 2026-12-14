@@ -15,5 +15,6 @@
   "DOM.getContentQuads",
   "DOM.getNodeForLocation",
   "DOM.getFrameOwner",
-  "Runtime.enable"
+  "Runtime.enable",
+  "Extension.settle"
 ]

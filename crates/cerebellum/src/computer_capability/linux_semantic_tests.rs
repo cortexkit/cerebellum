@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::tests::{bind_fixture, request};
 use super::*;
+use std::path::PathBuf;
 
 fn fixture_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
     let ProcessGenerationReading::Started {
@@ -34,6 +35,13 @@ fn fixture_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
     })
 }
 
+fn fixture_daemon_image(pid: u32) -> Result<atspi::DaemonImage, IdentityRefusal> {
+    Ok(atspi::DaemonImage {
+        executable: fixture_proof(pid)?,
+        deleted_library: false,
+    })
+}
+
 type SessionControl = Arc<Mutex<Option<DesktopSession>>>;
 
 fn rig(
@@ -49,6 +57,22 @@ fn rig(
         false,
         |_| {},
     )
+}
+
+fn rig_with_write_timing(
+    kind: SessionKind,
+    accessibility: AccessibilityBus,
+    timing: Arc<std::sync::Mutex<WriteTimingForTest>>,
+) -> crate::Planes {
+    rig_with(
+        kind,
+        accessibility,
+        false,
+        Environment::new(),
+        false,
+        |session| session.write_timing_for_test = Some(timing),
+    )
+    .0
 }
 
 fn rig_with(
@@ -102,7 +126,7 @@ fn rig_with(
         session.proof_for_test = Some(fixture_proof);
         // The portable build runner mounts its root nosuid and does not ship
         // the dbus-daemon package record. Native fixtures use the real proof.
-        session.daemon_proof_for_test = Some(Arc::new(fixture_proof));
+        session.daemon_proof_for_test = Some(Arc::new(fixture_daemon_image));
     }
     configure(&mut session);
     let admitted = session.admitted.clone();
@@ -176,7 +200,7 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
                 if pid == unproved_pid {
                     Err(IdentityRefusal::PackageChecksumUnavailable)
                 } else {
-                    fixture_proof(pid)
+                    fixture_daemon_image(pid)
                 }
             }));
         },
@@ -234,7 +258,7 @@ async fn slow_atspi_proof_is_off_the_reader_and_reused_only_for_the_same_daemon(
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(SESSION_READ_LIMIT + Duration::from_millis(100));
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -295,7 +319,7 @@ async fn a_new_atspi_connection_to_the_same_daemon_gets_its_own_proof() {
         |session| {
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -353,7 +377,7 @@ async fn pending_candidate_atspi_proof_makes_no_app_calls_and_cannot_publish_aft
                     started.send(()).unwrap();
                     finish.recv_timeout(HANG_GUARD).unwrap();
                 }
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -438,7 +462,7 @@ async fn assert_candidate_has_no_registry_or_app_traffic(
             session.daemon_readings = Some(Arc::new(readings));
             session.daemon_proof_for_test = Some(Arc::new(move |pid| {
                 count.fetch_add(1, Ordering::SeqCst);
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -447,6 +471,90 @@ async fn assert_candidate_has_no_registry_or_app_traffic(
     assert_eq!(proofs.load(Ordering::SeqCst), expected_proofs);
     assert_eq!(fixture.registry_reads(), 0);
     assert_eq!(editor.effects.root_name_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn atspi_deleted_library_refuses_with_restart_remedy() {
+    use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(PathBuf::from(format!(
+        "/tmp/ck-atspi-lib-{}",
+        std::process::id()
+    )));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch.0)
+        .unwrap();
+    // Reuse a library already loaded by this test process. Only the private
+    // copy is loaded into the fixture bus and replaced below.
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let source = maps
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().last())
+        .map(Path::new)
+        .find(|path| {
+            path.is_absolute()
+                && matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("libgcc_s.so.1" | "libm.so.6")
+                )
+        })
+        .expect("the test process maps a Linux support library");
+    let library = scratch.0.join("fixture.so");
+    fs::copy(source, &library).unwrap();
+
+    let fixture = TestAtspiBus::start_with_library(&library).await;
+    let replacement = scratch.0.join("replacement.so");
+    fs::copy(&library, &replacement).unwrap();
+    fs::rename(replacement, &library).unwrap();
+
+    for (broken, expected) in [
+        (false, "session_restart_required"),
+        (true, "no_supported_session"),
+    ] {
+        let library = library.clone();
+        let (planes, _) = rig_with(
+            SessionKind::Wayland,
+            fixture.selected.clone(),
+            false,
+            Environment::new(),
+            false,
+            |session| {
+                session.daemon_proof_for_test = Some(Arc::new(move |pid| {
+                    // This runner cannot prove package ownership or put the
+                    // fixture library under a protected system mount. Use the
+                    // daemon's real kernel mapping as the injected reading.
+                    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+                    let deleted = format!("{} (deleted)", library.display());
+                    assert!(maps.lines().any(|line| line.ends_with(&deleted)
+                        && line
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .is_some_and(|mode| mode.contains('x'))));
+                    if broken {
+                        return Err(IdentityRefusal::ExecutableMappingUnverifiable);
+                    }
+                    Ok(atspi::DaemonImage {
+                        executable: fixture_proof(pid)?,
+                        deleted_library: true,
+                    })
+                }));
+            },
+        );
+        let result = wire(&planes, "list_apps", json!({})).await;
+        assert_eq!(result["reason"], expected, "{result}");
+        if !broken {
+            assert_eq!(result["remedy"], "A system update changed the desktop's accessibility service. Sign out and back in, then try again.");
+        }
+        validate_capability_result("computer.list_apps", &result).unwrap();
+        assert_eq!(fixture.registry_reads(), 0);
+    }
 }
 
 #[tokio::test]
@@ -526,7 +634,7 @@ async fn atspi_epoch_replacement_during_cold_proof_is_not_admitted() {
                         .recv_timeout(crate::test_support::HANG_GUARD)
                         .unwrap();
                 }
-                fixture_proof(pid)
+                fixture_daemon_image(pid)
             }));
         },
     );
@@ -695,12 +803,66 @@ async fn poll_started(effects: &Effects, baseline: usize) {
 }
 
 #[tokio::test]
+async fn linux_same_process_gtk_theme_peer_does_not_hide_the_qt_editor() {
+    use cerebellum_linux::atspi::fixture::{EditorContainer, KeyboardEditorView};
+
+    let bus = TestAtspiBus::start().await;
+    let gtk = bus.app("Kate Fixture").await;
+    gtk.effects.empty_root.store(true, Ordering::SeqCst);
+    let qt = bus.app("Kate Fixture").await;
+    assert!(qt
+        .effects
+        .keyboard_editor_view
+        .set(KeyboardEditorView {
+            toolkit: "Qt",
+            container: EditorContainer::Panel,
+        })
+        .is_ok());
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+
+    let reply = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Kate Fixture"}),
+        || {},
+    )
+    .await;
+
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert!(state_text(&reply).contains("button Apply"), "{reply}");
+}
+
+#[tokio::test]
+async fn linux_same_process_daemon_pid_without_full_credentials_refuses_the_app() {
+    let bus = TestAtspiBus::start().await;
+    let _editor = bus.app("Kate Fixture").await;
+    let gtk = bus.app("Kate Fixture").await;
+    let root = atspi::Object {
+        peer: gtk.peer().to_owned(),
+        path: atspi::ROOT.into(),
+    };
+    let _failure = bus.fail_credentials_for(&gtk);
+    let reader = atspi::Bus::connect(&bus.selected).await.unwrap();
+    assert_eq!(reader.pid(&root).await, Err(atspi::Error::Unreadable));
+    assert_eq!(reader.unix_pid(&root).await, Ok(std::process::id()));
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+
+    let reply = wire(&planes, "read_state", json!({"target":"Kate Fixture"})).await;
+
+    assert_eq!(reply["outcome"], "targets_unreadable", "{reply}");
+    assert_eq!(reply["reason"], "accessibility_tree_unavailable", "{reply}");
+}
+
+#[tokio::test]
 async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
     for kind in [SessionKind::X11, SessionKind::Wayland] {
         let bus = TestAtspiBus::start().await;
         let editor = bus.app("Semantic Editor").await;
         let other = bus.app("Unrelated Editor").await;
-        let (planes, _) = rig(kind, bus.selected.clone(), false);
+        // The two fixture connections share this test's PID, but only the editor is active.
+        other.effects.window_inactive.store(true, Ordering::SeqCst);
+        let timing = Arc::default();
+        let planes = rig_with_write_timing(kind, bus.selected.clone(), Arc::clone(&timing));
         let listed = wire(&planes, "list_apps", json!({})).await;
         assert_eq!(listed["outcome"], "completed", "{listed}");
         assert!(listed.to_string().contains("Semantic Editor"), "{listed}");
@@ -740,7 +902,12 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
             json!({"element_id": entry, "text":"Hello 🦀", "write_mode":"replace_value"}),
         )
         .await;
-        assert_eq!(written["effect_status"], "effect_observed", "{written}");
+        let WriteTimingForTest { setter_ack, settle } = *timing.lock().unwrap();
+        assert_eq!(
+            written["effect_status"], "effect_observed",
+            "{kind:?} write: {} fixture posts; setter acknowledgement {setter_ack:?}; settle loop {settle:?}; reply {written}",
+            editor.effects.posts.load(Ordering::SeqCst),
+        );
         assert_eq!(*editor.effects.text.lock().unwrap(), "Hello 🦀");
         assert!(other.effects.text.lock().unwrap().is_empty());
         let pressed = wire(&planes, "press_element", json!({"element_id":button})).await;
@@ -797,6 +964,59 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
         assert_eq!(changed["reason"], "secure_field_focused", "{changed}");
         assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn linux_semantic_write_is_indeterminate_when_readback_is_held() {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let timing = Arc::default();
+    let planes = rig_with_write_timing(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        Arc::clone(&timing),
+    );
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let entry = element(&read, "Message");
+    let gate = editor
+        .effects
+        .text_read_gate_after_post
+        .get_or_init(|| tokio::sync::Semaphore::new(0));
+    let written = wire(
+        &planes,
+        "write_text",
+        json!({"element_id":entry,"text":"Hello 🦀","write_mode":"replace_value"}),
+    )
+    .await;
+    // Keep the post-write read blocked until the call gives up confirming it.
+    gate.close();
+    tokio::time::timeout(
+        crate::test_support::HANG_GUARD,
+        editor.effects.text_read_held.notified(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the write never reached the fixture's held readback: {written}"));
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 1, "{written}");
+    assert_eq!(
+        *editor.effects.text.lock().unwrap(),
+        "Hello 🦀",
+        "{written}"
+    );
+    assert_eq!(written["outcome"], "delivery_unconfirmed", "{written}");
+    assert_eq!(
+        written["effect_status"], "effect_indeterminate",
+        "{written}"
+    );
+    assert_eq!(written["reason"], "readback_mismatch", "{written}");
+    let timing = timing.lock().unwrap();
+    assert!(timing.setter_ack.is_some(), "{written}");
+    assert!(timing.settle.is_some(), "{written}");
 }
 
 #[tokio::test]
@@ -1002,7 +1222,7 @@ async fn native_gtk_semantic_actions() {
     let daemon = prove_accessibility_daemon(
         &bus,
         &DaemonReadings::default(),
-        |bus| bus.read_daemon_identity(&identity),
+        |bus| bus.read_daemon_image(&identity),
         |step| {
             println!("GTK {kind:?} independent daemon probe: {step}");
         },
@@ -1013,8 +1233,8 @@ async fn native_gtk_semantic_actions() {
         "GTK {kind:?} AT-SPI SO_PEERCRED: pid={} uid={} executable={} package={}",
         peer.pid,
         peer.uid,
-        daemon.path.display(),
-        daemon.subject,
+        daemon.executable.path.display(),
+        daemon.executable.subject,
     );
     assert_eq!(
         peer.pid,
@@ -1028,7 +1248,8 @@ async fn native_gtk_semantic_actions() {
         bus.read_procfs_thread_group_ids().unwrap(),
         [std::process::id()]
     );
-    assert_eq!(daemon.path.file_name().unwrap(), "dbus-daemon");
+    assert_eq!(daemon.executable.path.file_name().unwrap(), "dbus-daemon");
+    assert!(!daemon.deleted_library);
     println!(
         "GTK {kind:?} independent cold daemon proof: {:?}",
         started.elapsed()
@@ -1037,7 +1258,7 @@ async fn native_gtk_semantic_actions() {
     let warm = prove_accessibility_daemon(
         &bus,
         &DaemonReadings::default(),
-        |bus| bus.read_daemon_identity(&identity),
+        |bus| bus.read_daemon_image(&identity),
         |step| {
             println!("GTK {kind:?} independent warm daemon probe: {step}");
         },

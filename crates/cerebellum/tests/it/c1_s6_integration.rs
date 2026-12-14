@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use cerebellum::{
     build_manifest_with_computer_plane, computer_release_evidence,
-    computer_release_evidence_with_exercised_rows, ComputerAdvertisementScope,
+    computer_release_evidence_with_exercised_rows, flat_tools, ComputerAdvertisementScope,
     ComputerCapabilityAdvertisementContext, ComputerGateOutcome, ComputerReleaseInputs,
 };
 #[cfg(target_os = "linux")]
@@ -263,12 +263,18 @@ fn assert_manifest_routes(manifest: &subc_protocol::manifest::ModuleManifest) {
     // handler registry and flat translation without binding release keys.
     #[cfg(target_os = "linux")]
     {
-        use cerebellum::{computer_capability::servable, flat_tools};
+        use cerebellum::computer_capability::servable;
         let tools = tools(manifest);
         let mut granular = BTreeSet::new();
         let mut flat_routes = BTreeSet::new();
         for tool in tools {
-            if tool.name == flat_tools::COMPUTER_USE {
+            if tool.name == flat_tools::ABILITY_USE {
+                assert_eq!(
+                    cerebellum::dispatchable_tool(&tool.name),
+                    Some(flat_tools::ABILITY_USE),
+                    "ability_use is advertised but dispatch would reject it as an unknown method"
+                );
+            } else if tool.name == flat_tools::COMPUTER_USE {
                 let actions = tool.schema["properties"]["action"]["enum"]
                     .as_array()
                     .expect("computer_use lists its supported actions");
@@ -592,25 +598,34 @@ fn the_advertisement_context_reflects_this_system() {
 /// The check runs against the context the module really ships, and also against
 /// a context with every release identifier supplied, because that is the change
 /// that would create a mismatch. A development build binds no review, so it may
-/// advertise nothing at all; the fully bound context exercises the handler
+/// advertise no computer tools; the fully bound context exercises the handler
 /// routes on macOS and Linux without binding real reviews.
 #[test]
 fn every_shipped_advertisement_can_be_dispatched() {
     let shipped =
         build_manifest_with_computer_plane("cerebellum", &cerebellum::default_computer_context());
     let bound = build_manifest_with_computer_plane("cerebellum", &valid_context());
+    let has_computer_tools = tools(&bound)
+        .iter()
+        .any(|tool| tool.name == flat_tools::COMPUTER_USE || tool.name.starts_with("computer."));
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         assert!(
-            !tools(&bound).is_empty(),
-            "an empty manifest would satisfy this vacuously"
+            has_computer_tools,
+            "the bound manifest must exercise computer tool dispatch"
         );
     } else {
         assert!(
-            tools(&bound).is_empty(),
+            !has_computer_tools,
             "no app identity reader means no production computer tools"
         );
     }
     for manifest in [&shipped, &bound] {
+        assert!(
+            tools(manifest)
+                .iter()
+                .any(|tool| tool.name == flat_tools::ABILITY_USE),
+            "ability_use must be advertised independently of computer tools"
+        );
         assert_manifest_routes(manifest);
     }
 }

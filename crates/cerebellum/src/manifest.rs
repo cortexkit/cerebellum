@@ -41,6 +41,7 @@ use subc_protocol::manifest::{
     ManifestProvenance, SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor,
     SignalCadence,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 
 /// The single application capability this module advertises.
 pub const BROWSER_STATUS: &str = "browser.status";
@@ -126,10 +127,11 @@ fn management_surface() -> ProviderRole {
         concurrency: Concurrency::ModuleManaged,
         operations: [
             (cortexkit_role_tool_display::DISPLAY_READ, "Read recent call-time display arguments by record id. Only the single attested tool-display module may read them."),
-            (crate::ability::DESCRIBE, "Describe declared personal-data abilities, their schemas and current source availability."),
-            (crate::ability::SCOPE_CHOICES, "List the personal-data sources a person may bind on an install card. Prefrontal core's own calls only."),
-            (crate::ability::SETUP, "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
-            (crate::ability::CALL, "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
+            (crate::management_dispatch::ability_access::CHOICES, "List the choices the operator can grant for one agent and ability."),
+            (crate::management_dispatch::ability_access::GRANT, "Grant one agent the selected ability access after the operator confirms."),
+            (crate::management_dispatch::ability_access::REVOKE, "Remove one agent's access to an ability without asking for confirmation."),
+            (crate::management_dispatch::ability_access::GET, "Read whether an agent's grant covers the current version of one ability."),
+            (crate::management_dispatch::ability_access::LIST, "List the installed built-in abilities and their grant states for an agent."),
             (
                 crate::management::WOULD_ASK,
                 "Check standing per-agent grants for flow installation without asking or touching targets. Prefrontal core only.",
@@ -231,8 +233,10 @@ fn management_surface() -> ProviderRole {
                     | crate::management::REVOKE_ACCESS
                     | crate::management::REVOKE_GRANT
                     | crate::permissions::REVOKE
+                    | crate::management_dispatch::ability_access::GRANT
+                    | crate::management_dispatch::ability_access::REVOKE
             ) {
-                // A revoke rewrites a durable grant store.
+                // A grant or revoke can rewrite a durable grant store.
                 ManagementOperationKind::Mutate
             } else {
                 // The remaining operations report state or arrange authority;
@@ -422,6 +426,25 @@ pub(crate) fn build_with_provenance(
     build_with_browser_config_and_provenance(module_id, false, provenance)
 }
 
+fn callosum_declarations() -> ProviderDeclarations {
+    use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
+
+    // This limits what Connected Devices can offer; the dispatcher still checks who may call.
+    let declaration = serde_json::Map::from_iter([
+        ("version".into(), json!(1)),
+        (
+            "phone_operations".into(),
+            json!([
+                {"surface": "management", "name": LIST, "audience": ["phone", "simulator"]},
+                {"surface": "management", "name": CHOICES, "audience": ["phone"]},
+                {"surface": "management", "name": GRANT, "audience": ["phone"]},
+                {"surface": "management", "name": REVOKE, "audience": ["phone"]}
+            ]),
+        ),
+    ]);
+    [("callosum".into(), declaration)].into()
+}
+
 fn build_with_browser_config_and_provenance(
     module_id: &str,
     browser_configured: bool,
@@ -444,16 +467,25 @@ fn build_with_browser_config_and_provenance(
         // control characters), so a rejection here is a bug, not input.
         .display_name(Some("Browser and Computer Use".to_string()))
         .expect("the hardcoded module display name is valid display text")
+        // The project's own name, shown under the plain name in Settings.
+        .module_name(Some("Cerebellum".to_string()))
+        .expect("the hardcoded module name is valid display text")
+        // Sandboxed catalog abilities count as Cerebellum's own code.
+        .hosts_third_party_code(false)
+        .provider_declarations(Some(callosum_declarations()))
         .registration_channel(true)
         .provenance(provenance)
         .self_signals(Some(self_signals()))
         .provides(vec![
             ProviderRole::ToolProvider {
-                tools: if browser_configured {
-                    browser_control_tools()
-                } else {
-                    Vec::new()
-                },
+                tools: std::iter::once(crate::flat_tools::ability_tool())
+                    .chain(
+                        browser_configured
+                            .then(browser_control_tools)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .collect(),
                 identity_scope: vec![IdentityScope::Session, IdentityScope::Project],
                 concurrency: Concurrency::ModuleManaged,
                 emits_push: false,
@@ -468,6 +500,12 @@ fn build_with_browser_config_and_provenance(
                     .into_iter()
                     .map(|op| op.method().into())
                     .collect(),
+            },
+            ProviderRole::InternalService {
+                service_id: crate::ability_catalog::SERVICE.into(),
+                transport: subc_protocol::manifest::InternalTransport::Bulk,
+                agent_facing: false,
+                operations: crate::ability_catalog::OPERATIONS.map(str::to_owned).into(),
             },
         ])
         // No capability is denied to this module as a caller.
@@ -489,12 +527,16 @@ fn build_with_browser_config_and_provenance(
         .capabilities(Some(CapabilityDeclarations {
             provides: vec![
                 crate::permissions::CAPABILITY.to_string(),
+                crate::grant_revokes::CAPABILITY.to_string(),
                 crate::private_content::CAPABILITY.to_string(),
                 cortexkit_role_agent_data::PROVIDES.to_string(),
+                crate::ability_catalog::CAPABILITY.to_string(),
                 SCOPE_ADMISSION_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::call_mode::CALL_MODES_CAPABILITY.to_string(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
+                subc_protocol::peer::PEER_BUILD_CAPABILITY.to_string(),
                 LATE_RESULTS_CAPABILITY.to_string(),
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
@@ -858,6 +900,7 @@ mod tests {
             manifest.display_name.as_deref(),
             Some("Browser and Computer Use")
         );
+        assert_eq!(manifest.module_name.as_deref(), Some("Cerebellum"));
     }
 
     /// A dirty tree names no commit.
@@ -1009,7 +1052,13 @@ mod tests {
         let ProviderRole::ToolProvider { tools, .. } = &absent.provides[0] else {
             panic!("expected a ToolProvider role");
         };
-        assert!(tools.is_empty());
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ability_use"]
+        );
 
         let configured = build_with_browser_config("cerebellum", true);
         let ProviderRole::ToolProvider { tools, .. } = &configured.provides[0] else {
@@ -1020,8 +1069,95 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["browser.launch", "browser.status", "browser.close"]
+            [
+                "ability_use",
+                "browser.launch",
+                "browser.status",
+                "browser.close"
+            ]
         );
+    }
+
+    #[test]
+    fn hello_manifest_always_declares_ability_catalog_consumer() {
+        for configured in [false, true] {
+            let manifest =
+                serde_json::to_value(build_with_browser_config("cerebellum", configured)).unwrap();
+            let capabilities = manifest["capabilities"]["provides"].as_array().unwrap();
+            assert_eq!(
+                capabilities
+                    .iter()
+                    .filter(|tag| *tag == "ck-catalog-consumer-ability/v1")
+                    .count(),
+                1
+            );
+            let roles = manifest["provides"].as_array().unwrap();
+            let catalog: Vec<_> = roles
+                .iter()
+                .filter(|role| role["service_id"] == "catalog-consumer")
+                .collect();
+            assert_eq!(
+                catalog,
+                [&serde_json::json!({
+                    "role": "internal_service",
+                    "service_id": "catalog-consumer",
+                    "transport": "bulk",
+                    "agent_facing": false,
+                    "operations": ["catalog_consumer.check", "catalog_consumer.prefetch"],
+                })]
+            );
+        }
+    }
+
+    #[test]
+    fn hello_manifest_declares_callosum_ability_settings() {
+        let manifest = build("cerebellum");
+        assert_eq!(manifest.hosts_third_party_code, Some(false));
+        let wire = serde_json::to_value(manifest).unwrap();
+        let declarations = &wire["provider_declarations"];
+        let expected = json!({
+            "callosum": {
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator"]},
+                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone"]},
+                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone"]},
+                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone"]}
+                ]
+            }
+        });
+        assert_eq!(
+            canonical_json_bytes(declarations),
+            canonical_json_bytes(&expected)
+        );
+        assert!(declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|operation| operation["name"] != "ability_access.get"));
+    }
+
+    #[test]
+    fn hello_manifest_callosum_operations_are_on_the_management_surface() {
+        let manifest = build("cerebellum");
+        let Some(ProviderRole::ManagementSurface { operations, .. }) = manifest
+            .provides
+            .iter()
+            .find(|role| matches!(role, ProviderRole::ManagementSurface { .. }))
+        else {
+            panic!("expected a ManagementSurface role");
+        };
+        let declarations = manifest.provider_declarations.as_ref().unwrap();
+        let phone_operations = declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap();
+        for operation in phone_operations {
+            let name = operation["name"].as_str().unwrap();
+            assert!(
+                operations.iter().any(|operation| operation.name == name),
+                "Callosum declares {name}, which is not on the management surface"
+            );
+        }
     }
 
     /// The management surface advertises only what the dispatcher will serve.
@@ -1052,10 +1188,11 @@ mod tests {
             advertised,
             vec![
                 cortexkit_role_tool_display::DISPLAY_READ,
-                crate::ability::DESCRIBE,
-                crate::ability::SCOPE_CHOICES,
-                crate::ability::SETUP,
-                crate::ability::CALL,
+                "ability_access.choices",
+                "ability_access.grant",
+                "ability_access.revoke",
+                "ability_access.get",
+                "ability_access.list",
                 crate::management::WOULD_ASK,
                 crate::management::OPEN_TARGET,
                 crate::management::LIST_APP_GRANTS,
@@ -1280,7 +1417,7 @@ mod tests {
         // that structured-data projection: they capture pixels or move the
         // viewport without classifying or activating a form control.
         assert_eq!(
-            tools.len(),
+            tools.iter().filter(|tool| tool.name != "ability_use").count(),
             8,
             "three controls, navigate, the extraction-free capture, the coordinate \
              click whose mapping is verified against a live browser, viewport scroll, and browser_use"
@@ -1297,7 +1434,10 @@ mod tests {
             panic!("expected tool provider");
         };
         assert_eq!(
-            tools.len(),
+            tools
+                .iter()
+                .filter(|tool| tool.name != "ability_use")
+                .count(),
             11,
             "three controls, navigate, screenshot, snapshot, click, type, the coordinate \
              click, and browser_use"

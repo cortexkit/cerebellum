@@ -1020,6 +1020,9 @@ where
                     &self.process_executable,
                     &grant,
                 ) {
+                    consent
+                        .check_process(Some(&grant))
+                        .map_err(AppRefusal::Consent)?;
                     return Ok((grant, GrantAdmission::default()));
                 }
             }

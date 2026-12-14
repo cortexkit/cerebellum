@@ -11,6 +11,66 @@ fn ask(tier: u8, hazards: Value, origin: &str) -> Value {
     json!({"browser":"user","action":"open_grant","origins":[origin],"hazards":hazards,"severity_tier":tier})
 }
 
+#[tokio::test]
+async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclusions() {
+    let fixture = Fixture::new();
+    {
+        let mut settings = fixture.planes.approvals.write().unwrap();
+        settings.user_browser_all_sites = true;
+        settings.device_check = true;
+    }
+    {
+        let mut features = fixture.site.features.lock().unwrap();
+        features.option_group = true;
+        features.card_picks = true;
+    }
+    let (approved, cards) = fixture
+        .call(
+            1,
+            ask(1, json!([]), "https://example.com"),
+            "allow_all_sites_30m",
+        )
+        .await;
+    assert_eq!(approved["outcome"], "ok", "{approved}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["require_presence"], true);
+    assert_eq!(cards[0]["options"][0]["id"], "allow_all_sites_30m");
+    assert_eq!(cards[0]["options"][0]["group"], "danger");
+    assert_eq!(cards[0]["options"][2]["id"], "allow_30m");
+    let row = rows(&fixture).pop().unwrap();
+    assert_eq!(row.subject, GrantSubject::AllSites);
+    assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
+
+    let (second, cards) = fixture
+        .call(1, ask(1, json!([]), "https://example.org"), "deny")
+        .await;
+    assert_eq!(second["outcome"], "ok", "{second}");
+    assert!(
+        cards.is_empty(),
+        "the second public site uses the same grant"
+    );
+
+    for (tier, hazards, origin) in [
+        (3, json!(["credential_form_submit"]), "https://example.org"),
+        (3, json!(["financial_form_submit"]), "https://example.org"),
+        (
+            authorization::MUTATE_DURABLE,
+            json!([]),
+            "https://example.org",
+        ),
+        (1, json!([]), "http://10.0.0.5"),
+    ] {
+        let (reply, cards) = fixture.call(1, ask(tier, hazards, origin), "deny").await;
+        assert_eq!(reply["reason"], "consent_declined", "{origin}: {reply}");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|option| option["group"] != "danger"));
+    }
+}
+
 #[test]
 fn site_card_uses_plain_capability_and_hazard_words() {
     const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
@@ -486,6 +546,17 @@ async fn late_site_answer_with_hazards(
 ) -> (Fixture, Arc<ScriptedCingulate>) {
     let script = ScriptedCingulate::new().accept_execution_reports();
     let fixture = Fixture::scripted(&script);
+    apply_detached_site_answer(&fixture, &script, choice, tier, hazards).await;
+    (fixture, script)
+}
+
+async fn apply_detached_site_answer(
+    fixture: &Fixture,
+    script: &Arc<ScriptedCingulate>,
+    choice: &str,
+    tier: u8,
+    hazards: Value,
+) {
     fixture.state.lock().unwrap().top_level_only = true;
     let args = if tier == 1 {
         let tab = fixture.claim(1).await;
@@ -510,7 +581,7 @@ async fn late_site_answer_with_hazards(
         );
     let reply = fixture.finish(fixture.start_arbitrated(args)).await;
     assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-    assert!(rows(&fixture).is_empty());
+    assert!(rows(fixture).is_empty());
     // The observer may be replaced while consent is detached. The retry's new
     // read, not a pre-card observation, must authorize the following input.
     fixture.state.lock().unwrap().observer_continuity += 1;
@@ -531,7 +602,72 @@ async fn late_site_answer_with_hazards(
             .count(),
         1
     );
-    (fixture, script)
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
+    for (choice, revoke_first) in [
+        ("allow_all_sites_30m", false),
+        ("allow_all_sites_30m", true),
+        ("allow_all_sites_always", false),
+        ("allow_all_sites_always", true),
+    ] {
+        let script = ScriptedCingulate::new().accept_execution_reports();
+        let clock = Arc::new(ManualWallClock::at(crate::wall_clock_ms()));
+        let store =
+            Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+        let fixture =
+            Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
+        fixture
+            .planes
+            .approvals
+            .write()
+            .unwrap()
+            .user_browser_all_sites = true;
+        apply_detached_site_answer(&fixture, &script, choice, 3, json!([])).await;
+        let before = rows(&fixture);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].subject, GrantSubject::AllSites);
+        let requested = store.now_ms() + 1;
+        if revoke_first {
+            assert_eq!(
+                crate::permissions::revoke(&fixture.planes, &before[0].id, Some(requested))
+                    .unwrap()
+                    .0,
+                crate::permissions::RevokeOutcome::Revoked
+            );
+        }
+        clock.advance_ms(11);
+        let bus = crate::grant_revokes::tests::offline(&fixture.planes);
+        script
+            .then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":"el_new_site"})),
+            )
+            .then(
+                wire::CONSENT_AWAIT,
+                Reply::Result(json!({"elicitation_id":"el_new_site","state":"pending"})),
+            )
+            .then(
+                wire::CONSENT_DETACH,
+                Reply::Result(
+                    json!({"elicitation_id":"el_new_site","state":"pending","detached":true}),
+                ),
+            );
+        let reply = fixture
+            .finish(fixture.start_arbitrated(ask(3, json!([]), "https://example.com")))
+            .await;
+        // Inspect the store before the reply: using the cached answer as fresh
+        // either renews the timestamp or recreates the withdrawn grant.
+        assert_eq!(
+            rows(&fixture),
+            if revoke_first { vec![] } else { before },
+            "{choice}: {reply}"
+        );
+        assert_eq!(reply["outcome"], "consent_pending", "{choice}: {reply}");
+        assert_eq!(reply["ask_id"], "el_new_site", "{choice}: {reply}");
+        bus.abort();
+    }
 }
 
 async fn consent_scope_question(replies: &mut mpsc::Receiver<Frame>) -> Frame {
@@ -673,6 +809,8 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         single_use: false,
         no_expiry: true,
         secret_use_approval: true,
+        card_picks: false,
+        card_presence: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")
@@ -947,6 +1085,33 @@ async fn late_read_site_answer_covers_click_without_another_card() {
                 .subject
         )
         .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn user_browser_snapshot_waits_for_drain_or_raises_a_new_site_card() {
+    for recover in [false, true] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().top_level_only = true;
+        let tab = fixture.claim(1).await;
+        let (first, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
+        assert_eq!(first["outcome"], "ok", "{first}");
+        assert_eq!(cards.len(), 1);
+        let reader = if recover {
+            crate::grant_revokes::tests::recovering(&fixture.planes)
+        } else {
+            crate::grant_revokes::tests::offline(&fixture.planes)
+        };
+        let start = tokio::time::Instant::now();
+        let (second, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
+        assert_eq!(second["outcome"], "ok", "{second}");
+        assert_eq!(cards.len(), usize::from(!recover));
+        if recover {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        } else {
+            assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+        }
+        reader.abort();
+    }
 }
 
 #[tokio::test]
@@ -1246,6 +1411,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         crate::permission_scope::WORKER_HOLDER
             .scope(resolved, async {
                 let context = Context {
+                    waited_for_revoke_drain: Default::default(),
                     planes: &fixture.planes,
                     facts: &facts,
                     route: Route {

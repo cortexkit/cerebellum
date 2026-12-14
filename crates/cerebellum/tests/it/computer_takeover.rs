@@ -44,7 +44,7 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticDispatchRequest, SyntheticPoint, SyntheticScrollAxis,
     TargetResolution,
 };
-use cerebellum_core::clock::FakeClock;
+use cerebellum_core::clock::{FakeClock, MonotonicClock};
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
@@ -78,12 +78,25 @@ fn operator() -> ProcessGrant {
 
 /// Running apps resolvable by name and pid: two ordinary apps and iPhone
 /// Mirroring, which agents are forbidden to control.
-struct TwoApplications;
+#[derive(Default)]
+struct TwoApplications {
+    restarted: std::sync::atomic::AtomicBool,
+}
+
+impl TwoApplications {
+    fn primary(&self) -> ProcessGrant {
+        let mut process = grant();
+        if self.restarted.load(std::sync::atomic::Ordering::Relaxed) {
+            process.process_generation_evidence = "1700000000000003".into();
+        }
+        process
+    }
+}
 
 impl TargetResolver for TwoApplications {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         match bundle_identity {
-            TARGET_BUNDLE_ID => TargetResolution::Resolved(grant()),
+            TARGET_BUNDLE_ID => TargetResolution::Resolved(self.primary()),
             OTHER_BUNDLE_ID => TargetResolution::Resolved(other()),
             OPERATOR_BUNDLE_ID => TargetResolution::Resolved(operator()),
             _ => TargetResolution::NotRunning,
@@ -91,7 +104,7 @@ impl TargetResolver for TwoApplications {
     }
 
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
-        [grant(), other(), operator()]
+        [self.primary(), other(), operator()]
             .into_iter()
             .find(|process| process.pid == pid)
     }
@@ -196,6 +209,7 @@ impl PlatformDriver for PointerDriver {
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
+        assert!(request.action_is_admitted());
         let (idle_ms, seize_before_post, pause, heartbeat_missed) = {
             let mut pointer = self.pointer.lock().unwrap();
             pointer.dispatched.push(request.synthetic.clone());
@@ -402,6 +416,8 @@ struct Rig {
     plane: Plane,
     management: Arc<ManagementPlane>,
     image_id: String,
+    #[cfg(takeover_timed_approval_reviewed)]
+    targets: Arc<TwoApplications>,
 }
 
 impl Rig {
@@ -450,7 +466,8 @@ fn rig() -> Rig {
     )
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source());
-    let management = Arc::new(ManagementPlane::new(Arc::new(TwoApplications)));
+    let targets = Arc::new(TwoApplications::default());
+    let management = Arc::new(ManagementPlane::new(targets.clone()));
     let image_id = management.app_state_sessions().register_window_image(
         &identity().conversation_key,
         RegisteredImage {
@@ -475,6 +492,8 @@ fn rig() -> Rig {
         plane,
         management,
         image_id,
+        #[cfg(takeover_timed_approval_reviewed)]
+        targets,
     }
 }
 
@@ -518,7 +537,17 @@ async fn serve_with(
     consent: ConsentContext,
     cancel: cerebellum::CancelHandle,
 ) -> Value {
-    let clock = FakeClock::new();
+    serve_with_clock(rig, name, arguments, consent, cancel, &FakeClock::new()).await
+}
+
+async fn serve_with_clock(
+    rig: &Rig,
+    name: &str,
+    arguments: Value,
+    consent: ConsentContext,
+    cancel: cerebellum::CancelHandle,
+    clock: &(impl MonotonicClock + Clone + Send + 'static),
+) -> Value {
     let reply = rig
         .plane
         .serve(
@@ -530,7 +559,7 @@ async fn serve_with(
                 identity: identity(),
                 management: &rig.management,
                 consent,
-                clock: &clock,
+                clock,
                 now_ms: 10,
             },
             |_| InMemoryCaptureBackend::default(),
@@ -1089,6 +1118,305 @@ async fn a_seize_mid_drag_stops_it_and_releases_the_button() {
     .await;
     assert_eq!(reply["outcome"], "user_seized_control", "{reply}");
     assert_eq!(rig.posts(), vec![(0, false), (2, true)]);
+}
+
+#[cfg(takeover_timed_approval_reviewed)]
+mod timed {
+    use super::*;
+    use cerebellum_core::clock::{MonoInstant, SystemClock};
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+
+    fn consent(carrier: &ScriptedCarrier, scope_epoch: u64) -> ConsentContext {
+        let mut consent = relayed(&carrier.clone().with_scope_epoch(scope_epoch));
+        consent.caller.scope = Some(cerebellum::scope_watch::ScopeKey::from_stamp(
+            &ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "computer-test",
+                scope_epoch,
+                ScopeKind::Head,
+            ),
+        ));
+        consent
+    }
+
+    async fn fixture() -> (Rig, ScriptedCarrier) {
+        let rig = rig();
+        grant_app(&rig.management).await;
+        rig.management.computer_grants().set_takeover_timed(true);
+        (
+            rig,
+            ScriptedCarrier::answering(&["allow_once", "allow_once", "allow_once"]),
+        )
+    }
+
+    async fn move_pointer(rig: &Rig, consent: ConsentContext) -> Value {
+        serve_with(
+            rig,
+            "computer.takeover_move",
+            json!({"image_id": rig.image_id, "to": {"x": 10, "y": 20}}),
+            consent,
+            cerebellum::CancelHandle::pending(),
+        )
+        .await
+    }
+
+    async fn permissions_call(planes: &cerebellum::Planes, channel: u16, body: Value) -> Value {
+        let frame = Frame::build_with_version(
+            subc_protocol::PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            u32::from(channel != 0),
+            1,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        cerebellum::handle_frame_for_test(frame, &tx, planes)
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        body
+    }
+
+    #[derive(Clone)]
+    struct DispatchClock {
+        clock: Arc<SystemClock>,
+        dispatch_setup: Arc<tokio::sync::Notify>,
+    }
+
+    impl MonotonicClock for DispatchClock {
+        fn now(&self) -> MonoInstant {
+            self.dispatch_setup.notify_one();
+            self.clock.now()
+        }
+
+        fn suspend_inclusive_now(&self) -> MonoInstant {
+            self.clock.suspend_inclusive_now()
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawn_timed_takeover_waiting_on_the_input_lock_posts_nothing() {
+        let (rig, carrier) = fixture().await;
+        let mut planes = cerebellum::Planes::with_browser_config_journaling(
+            Arc::new(cerebellum_core::health::HealthState::default()),
+            None,
+            cerebellum::JournalPersistence::Isolated,
+        );
+        planes.management = Arc::clone(&rig.management);
+        let clock = DispatchClock {
+            clock: planes.lease_clock.clone(),
+            dispatch_setup: Arc::new(tokio::sync::Notify::new()),
+        };
+        let first = serve_with_clock(
+            &rig,
+            "computer.takeover_move",
+            json!({"image_id": rig.image_id, "to": {"x": 10, "y": 20}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+            &clock,
+        )
+        .await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        clock.dispatch_setup.notified().await;
+        rig.pointer.lock().unwrap().posts.clear();
+
+        use subc_protocol::session::ModuleControlRequest;
+        let binding = ModuleControlRequest::RouteBind {
+            route_channel: 7,
+            epoch: 1,
+            identity: subc_protocol::BindIdentity::new("test", "permissions"),
+            target: subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "cerebellum".into(),
+            },
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "cingulate".into(),
+            }),
+            role_versions: None,
+            call_mode: None,
+            consumer_capabilities: None,
+            admission_facts: None,
+            scope: None,
+        };
+        permissions_call(&planes, 0, json!(binding)).await;
+        let listed = permissions_call(&planes, 7, json!({"method":"permissions.list"})).await;
+        let approval = listed["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|row| row["id"].as_str().filter(|id| id.starts_with("takeover_")))
+            .expect("the timed approval is withdrawable");
+
+        let holder = granted_rig().await;
+        let posted = Arc::new(tokio::sync::Notify::new());
+        holder.pointer.lock().unwrap().pause_after_first_post = Some(Arc::clone(&posted));
+        let release = cerebellum::CancelHandle::pending();
+        let taking_turn = serve_with(
+            &holder,
+            "computer.takeover_drag",
+            json!({"image_id": holder.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            no_relay(),
+            release.clone(),
+        );
+        let queued_turn = async {
+            posted.notified().await;
+            let serving = serve_with_clock(
+                &rig,
+                "computer.takeover_drag",
+                json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+                consent(&carrier, 1),
+                cerebellum::CancelHandle::pending(),
+                &clock,
+            );
+            let withdraw = async {
+                // Dispatch samples this clock after consent, before it waits
+                // for the input lock held by the other rig's drag.
+                clock.dispatch_setup.notified().await;
+                assert!(rig.posts().is_empty());
+                let reply = permissions_call(
+                    &planes,
+                    7,
+                    json!({"method":"permissions.revoke",
+                    "params":{"id":approval}}),
+                )
+                .await;
+                assert_eq!(reply, json!({"outcome":"revoked"}));
+                release.cancel();
+            };
+            let (reply, ()) = tokio::join!(biased; serving, withdraw);
+            reply
+        };
+        let (holder_reply, reply) =
+            tokio::time::timeout(HANG_GUARD, async { tokio::join!(taking_turn, queued_turn) })
+                .await
+                .unwrap();
+        assert_eq!(holder_reply["outcome"], "cancelled", "{holder_reply}");
+        assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+        assert_eq!(reply["reason"], "attendance_unavailable", "{reply}");
+        assert!(rig.posts().is_empty());
+        assert_eq!(carrier.questions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reuse_raises_no_second_card_and_dispatches_with_a_fresh_action_token() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        let second = serve_with(
+            &rig,
+            "computer.takeover_drag",
+            json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        ).await;
+        assert_eq!(second["outcome"], "completed", "{second}");
+        assert_eq!(carrier.questions().len(), 1);
+        assert_eq!(rig.dispatched().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_target_restarted_while_waiting_does_not_get_the_timed_action() {
+        let rig = rig();
+        rig.management.computer_grants().set_takeover_timed(true);
+        let carrier = ScriptedCarrier::default();
+        let serving = serve_with(
+            &rig,
+            "computer.takeover_scroll",
+            json!({"target": TARGET_BUNDLE_ID, "axis": "vertical", "amount_lines": -3}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        );
+        let approve_restarted = async {
+            let card = carrier.card(1, 1).await;
+            let card: Value = serde_json::from_slice(&card.body).unwrap();
+            rig.targets
+                .restarted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(carrier.answer_id(
+                card["id"].as_str().unwrap(),
+                cerebellum::cingulate_client::ScriptedAnswer::Answered(
+                    json!({"decision":"allow_once"})
+                ),
+            ));
+        };
+        let (reply, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(serving, approve_restarted)
+        })
+        .await
+        .expect("takeover did not settle after the card was answered");
+        assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
+        assert_eq!(reply["reason"], "target_no_longer_current", "{reply}");
+        assert!(rig.dispatched().is_empty());
+        assert!(rig.posts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_scope_can_reuse_a_timed_approval_for_the_same_agent_and_process() {
+        let (rig, carrier) = fixture().await;
+        let grants = rig.management.computer_grants();
+        for epoch in 1..=2 {
+            let reply = move_pointer(&rig, consent(&carrier, epoch)).await;
+            assert_eq!(reply["outcome"], "completed", "{reply}");
+            grants.end_conversation(&identity().conversation_key);
+            assert_eq!(carrier.questions().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tightening_asks_on_the_next_action_and_does_not_restore_old_approval() {
+        let (rig, carrier) = fixture().await;
+        let grants = rig.management.computer_grants();
+        for (index, enabled) in [true, false, true].into_iter().enumerate() {
+            grants.set_takeover_timed(enabled);
+            let reply = move_pointer(&rig, consent(&carrier, 1)).await;
+            assert_eq!(reply["outcome"], "completed", "{reply}");
+            assert_eq!(carrier.questions().len(), index + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_flow_cannot_use_an_existing_timed_approval() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        let mut flow = consent(&carrier, 1);
+        flow.unattended = true;
+        let refused = move_pointer(&rig, flow).await;
+        assert_eq!(refused["reason"], "takeover_not_for_flows", "{refused}");
+        assert_eq!(carrier.questions().len(), 1);
+        assert_eq!(rig.dispatched().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_still_seizes_a_drag_using_timed_approval() {
+        let (rig, carrier) = fixture().await;
+        let first = move_pointer(&rig, consent(&carrier, 1)).await;
+        assert_eq!(first["outcome"], "completed", "{first}");
+        {
+            let mut pointer = rig.pointer.lock().unwrap();
+            pointer.posts.clear();
+            pointer.seize_before_post = Some(1);
+        }
+        let reply = serve_with(
+            &rig,
+            "computer.takeover_drag",
+            json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": {"x": 300, "y": 400}}),
+            consent(&carrier, 1),
+            cerebellum::CancelHandle::pending(),
+        ).await;
+        assert_eq!(reply["outcome"], "user_seized_control", "{reply}");
+        assert_eq!(rig.posts(), vec![(0, false), (2, true)]);
+        assert_eq!(carrier.questions().len(), 1);
+    }
 }
 
 /// A caller's cancel in the middle of a drag stops it at the next post and

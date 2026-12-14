@@ -82,6 +82,14 @@ pub fn is_prefrontal(principal: &Principal) -> bool {
     matches!(principal, Principal::Reserved { module_id } if module_id == SESSION_CALLER_MODULE_ID)
 }
 
+/// Whether the daemon names a module that runs agent sessions for Prefrontal.
+/// The id alone gives no authority to act in a head session; the provider also
+/// requires the owner's scope stamp.
+pub fn is_session_runner(principal: &Principal) -> bool {
+    matches!(principal, Principal::Reserved { module_id }
+        if matches!(module_id.as_str(), "broca" | "thalamus-harness"))
+}
+
 /// Read the retired `prefrontal-core` spelling as `prefrontal` when matching
 /// an existing record to its session. Do not rewrite the record or use this
 /// projection to authorize a live principal or scope stamp.
@@ -101,15 +109,12 @@ fn is_first_party_module_id(module_id: &str) -> bool {
     module_id == SESSION_CALLER_MODULE_ID || FIRST_PARTY_MODULE_IDS.contains(&module_id)
 }
 
-/// The one module admitted to call cerebellum in a conversation's name.
+/// The orchestrator admitted to call cerebellum without a runner's head stamp.
 ///
 /// Cerebellum's standing permissions (site grants, app grants, the takeover
-/// grant) belong to the conversation a person gave them in. Every session's
-/// browser and computer calls reach cerebellum through the supervising module,
-/// so only that module may act under a conversation. Any other first-party
-/// module or `direct` host plugin could otherwise open a route under a
-/// conversation and act on the permissions given there without anyone being
-/// asked.
+/// grant) can belong to the conversation a person gave them in. The principal
+/// alone admits the orchestrator's relay, not another first-party module or a
+/// `direct` host plugin that could supply a conversation key in its bind.
 pub const SESSION_CALLER_MODULE_ID: &str = "prefrontal";
 
 /// The refusal code for a call that needs a conversation, made by a caller

@@ -1,13 +1,13 @@
 //! One epoch's observation, post serialization and window identity records.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerebellum_linux::x11::{
-    ButtonCapture, Connection, Error, InputDevices, InputReading, KeyboardMap, RawInput,
+    self, ButtonCapture, Connection, Error, InputDevices, InputDrainError, InputReading,
+    KeyboardMap, ProvenX11Server, RawInput,
 };
 
 use crate::dispatch::UserIdleEstimator;
@@ -17,6 +17,9 @@ use super::kernel_generation;
 
 pub mod bracket;
 pub mod keyboard;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod restore_fixture;
 
 const MAX_ANCESTORS: usize = 64;
 
@@ -24,17 +27,26 @@ pub const UNAVAILABLE: &str = "observer_unavailable";
 pub const PERSON: &str = "human_or_ambiguous_input";
 pub const FOCUS: &str = "focus_changed";
 
+enum ObservationFailure {
+    Deadline,
+    Unavailable,
+}
+
 pub struct Seat {
     lane: Arc<AtomicBool>,
     pub idle: Arc<Mutex<UserIdleEstimator>>,
     observer: Mutex<Observer>,
+    typing_costs: Mutex<bracket::TypingCosts>,
     live: AtomicBool,
+    #[cfg(feature = "test-support")]
+    restore_probe: restore_fixture::Probe,
     pub connection: Connection,
 }
 
 impl Seat {
-    pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
-        let connection = Connection::open(display, authority)?;
+    pub fn open_proven(server: &ProvenX11Server) -> Result<Self, Error> {
+        let _operation = x11::operation_scope();
+        let connection = Connection::open_proven(server)?;
         let observer = Observer {
             devices: connection.begin_input_observation()?,
             opened: Instant::now(),
@@ -45,6 +57,10 @@ impl Seat {
             group_change: 0,
             last_group: connection.keyboard_state()?.group,
             inputs: 0,
+            focus_watch: None,
+            focus_changes: 0,
+            focus_order: 0,
+            active_changes: ActiveChanges::default(),
         };
         if !observer.devices.has_physical_slave || !connection.xtest_available() {
             return Err(Error::Unreadable);
@@ -52,9 +68,12 @@ impl Seat {
         let seat = Self {
             connection,
             observer: Mutex::new(observer),
+            typing_costs: Mutex::default(),
             lane: Arc::new(AtomicBool::new(false)),
             idle: Arc::new(Mutex::new(UserIdleEstimator::default())),
             live: AtomicBool::new(true),
+            #[cfg(feature = "test-support")]
+            restore_probe: restore_fixture::Probe::default(),
         };
         seat.marker().map_err(|_| Error::Unreadable)?;
         Ok(seat)
@@ -81,15 +100,18 @@ impl Seat {
             if !self.is_live() {
                 return Err(UNAVAILABLE);
             }
-            if self
-                .lane
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Ok(SeatGuard(self.lane.clone()));
+            if let Some(guard) = self.try_take() {
+                return Ok(guard);
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn try_take(&self) -> Option<SeatGuard> {
+        self.lane
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SeatGuard(self.lane.clone()))
     }
 
     fn consume(
@@ -100,6 +122,7 @@ impl Seat {
     ) -> Result<bool, &'static str> {
         self.consume_observation(observer, echo, pivot_map)
             .map(|observation| observation.pivoted)
+            .map_err(|_| UNAVAILABLE)
     }
 
     fn consume_observation(
@@ -107,11 +130,16 @@ impl Seat {
         observer: &mut Observer,
         echo: Option<Echo>,
         pivot_map: Option<&KeyboardMap>,
-    ) -> Result<Observation, &'static str> {
+    ) -> Result<Observation, ObservationFailure> {
         if !self.is_live() {
-            return Err(UNAVAILABLE);
+            return Err(ObservationFailure::Unavailable);
         }
-        let result = self.connection.drain_input().and_then(|readings| {
+        let drained = desk_step!(
+            "keyboard/pointer observer",
+            "drain X input and focus events",
+            self.connection.drain_input_with_deadline()
+        );
+        let result = drained.and_then(|readings| {
             let button_time = echo.and_then(|echo| match echo.raw {
                 RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {
                     InputReading::Raw(source, input, time)
@@ -137,20 +165,74 @@ impl Seat {
                     caught_release,
                     catcher: echo.and_then(|echo| echo.release_catcher),
                 })
+                .map_err(InputDrainError::Wire)
         });
         match result {
             Ok(observation) => Ok(observation),
+            // A stalled sync reply did not drain events. Refuse an unverified
+            // post, but keep the stream; a later drain treats any late echo
+            // as other input rather than crediting it to a different post.
+            Err(InputDrainError::SyncDeadline) => Err(ObservationFailure::Deadline),
             Err(_) => {
                 observer.watches.clear();
                 self.live.store(false, Ordering::Release);
-                Err(UNAVAILABLE)
+                Err(ObservationFailure::Unavailable)
             }
         }
     }
 
     pub fn sample(&self) -> Result<Sample, &'static str> {
+        self.take_sample().map_err(|_| UNAVAILABLE)
+    }
+
+    fn watch_keyboard_focus(&self, window: u32) -> Result<u64, &'static str> {
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
+        observer.focus_watch = Some(window);
+        self.connection
+            .watch_keyboard_focus(window)
+            .map_err(|error| match error {
+                Error::Connection => UNAVAILABLE,
+                _ => FOCUS,
+            })?;
+        // Do not drain after subscribing: those events belong to the history,
+        // even if the first input-focus sample has not yet been taken.
+        Ok(observer.focus_changes)
+    }
+
+    /// A changed count refuses the step, but it is not evidence of person
+    /// input or of a real focus move: it counts every FocusIn/FocusOut and
+    /// `_NET_ACTIVE_WINDOW` notification, including rewrites of the same
+    /// value, and cannot tell who caused them.
+    fn require_unchanged_focus(&self, since: u64) -> Result<(), &'static str> {
+        let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.consume(&mut observer, None, None)?;
+        #[cfg(feature = "desk-probe")]
+        if observer.focus_changes != since {
+            cerebellum_linux::desk_trace::note(
+                "X11 focus watch",
+                "focus generation mismatch",
+                format_args!("expected={since} observed={}", observer.focus_changes),
+            );
+        }
+        (observer.focus_changes == since).then_some(()).ok_or(FOCUS)
+    }
+
+    pub(super) fn sample_before(&self, deadline: Instant) -> Result<Option<Sample>, &'static str> {
+        match self.take_sample() {
+            Ok(sample) => Ok(Some(sample)),
+            Err(ObservationFailure::Deadline) if Instant::now() >= deadline => Ok(None),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    fn take_sample(&self) -> Result<Sample, ObservationFailure> {
+        let _observe = x11::operation_scope();
+        let mut observer = self
+            .observer
+            .lock()
+            .map_err(|_| ObservationFailure::Unavailable)?;
+        self.consume_observation(&mut observer, None, None)?;
         Ok(observer.sample())
     }
 
@@ -165,6 +247,7 @@ impl Seat {
     }
 
     pub fn marker(&self) -> Result<(), &'static str> {
+        let _observe = x11::operation_scope();
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
         self.connection
@@ -179,14 +262,18 @@ impl Seat {
     }
 
     /// Keep the post receipt separate from its evidence so an unverified
-    /// down post still gets a paired release.
+    /// down post still gets a paired release. `last_check` runs while the
+    /// observer is held, immediately before the XTEST request; when it
+    /// refuses, nothing is sent.
     pub(super) fn post_planned_key(
         &self,
         code: u8,
         down: bool,
         map: &KeyboardMap,
         pivot: &mut KeyboardPivot,
-    ) -> Result<Result<(), &'static str>, Error> {
+        last_check: impl FnOnce() -> Result<(), &'static str>,
+        after_post: impl FnOnce(),
+    ) -> Result<KeyPost, Error> {
         #[cfg(feature = "desk-probe")]
         let queue = cerebellum_linux::desk_trace::phase("keyboard", "lock observer for next post");
         let mut observer = self.observer.lock().map_err(|_| Error::Unreadable)?;
@@ -202,27 +289,34 @@ impl Seat {
                 "XTEST key release request"
             },
         );
-        let sequence = self.connection.post_key(code, down)?;
+        let sequence = match self.connection.post_key_after(code, down, last_check)? {
+            Ok(sequence) => sequence,
+            Err(x11::NotSent::Refused(reason)) => return Ok(KeyPost::Withheld(reason)),
+            // The deadline passed before the write: nothing was sent.
+            Err(x11::NotSent::Deadline) => return Ok(KeyPost::Withheld(UNAVAILABLE)),
+        };
         #[cfg(feature = "desk-probe")]
         drop(sending);
+        after_post();
         #[cfg(feature = "desk-probe")]
         let _confirmation =
             cerebellum_linux::desk_trace::phase("keyboard", "confirm XTEST echo and keyboard map");
         let echo = pivot.echo(sequence, RawInput::Key(u32::from(code), down));
-        Ok(self
-            .consume(&mut observer, Some(echo), Some(map))
-            .and_then(|pivoted| {
-                pivot.confirm(before, observer.sample(), pivoted)?;
-                if !pivoted
-                    && self
-                        .connection
-                        .keyboard_device_map_matches(observer.devices.keyboard_master, map)
-                        != Ok(true)
-                {
-                    return Err(keyboard::MAP);
-                }
-                Ok(())
-            }))
+        Ok(KeyPost::Sent(
+            self.consume(&mut observer, Some(echo), Some(map))
+                .and_then(|pivoted| {
+                    pivot.confirm(before, observer.sample(), pivoted)?;
+                    if !pivoted
+                        && self
+                            .connection
+                            .keyboard_device_map_matches(observer.devices.keyboard_master, map)
+                            != Ok(true)
+                    {
+                        return Err(keyboard::MAP);
+                    }
+                    Ok(())
+                }),
+        ))
     }
 
     /// Cleanup may still post a release after observation has failed, but
@@ -238,23 +332,27 @@ impl Seat {
         Ok(())
     }
 
-    pub(super) fn pointer_buttons(&self) -> Result<Vec<u32>, &'static str> {
-        let master = self
+    pub(super) fn pointer_master(&self) -> Result<u16, &'static str> {
+        Ok(self
             .observer
             .lock()
             .map_err(|_| UNAVAILABLE)?
             .devices
-            .pointer_master;
+            .pointer_master)
+    }
+
+    pub(super) fn pointer_buttons(&self) -> Result<Vec<u32>, &'static str> {
         self.connection
-            .pointer_buttons(master)
+            .pointer_buttons(self.pointer_master()?)
             .map_err(|_| super::pointer::UNVERIFIABLE)
     }
 
-    pub(super) fn post_pointer(
-        &self,
+    pub(super) fn post_pointer<'a>(
+        &'a self,
         event: super::pointer::Event,
         inputs: u64,
-        release: Option<&PointerPress>,
+        prepared: Option<x11::PreparedPointerPress<'a>>,
+        debt: &mut Option<x11::PointerRelease<'a>>,
         capture: &mut Option<ButtonCapture<'_>>,
         commit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Result<Observation, &'static str>, &'static str> {
@@ -273,15 +371,22 @@ impl Seat {
                 Echo::exact(RawInput::Motion(point.0.into(), point.1.into()))
             }
             Event::Button(button, true) => {
+                let prepared = prepared
+                    .filter(|press| press.button() == button)
+                    .ok_or(UNVERIFIABLE)?;
                 self.connection
-                    .post_pointer_button(button, true)
+                    .post_pointer_press(prepared, debt)
                     .map_err(|_| UNVERIFIABLE)?;
                 Echo::exact(RawInput::Button(button.into(), true))
             }
             Event::Button(button, false) => {
-                let catcher = release
-                    .ok_or(UNVERIFIABLE)?
-                    .post_release(button, capture)
+                let owed = debt
+                    .as_mut()
+                    .filter(|owed| owed.button() == button)
+                    .ok_or(UNVERIFIABLE)?;
+                let catcher = self
+                    .connection
+                    .release_pointer_button(owed, capture)
                     .map_err(|_| RELEASE_OUTCOME_UNKNOWN)?;
                 Echo {
                     release_catcher: catcher,
@@ -289,22 +394,38 @@ impl Seat {
                 }
             }
         };
-        Ok(self.consume_observation(&mut observer, Some(echo), None))
+        Ok(self
+            .consume_observation(&mut observer, Some(echo), None)
+            .map_err(|_| UNAVAILABLE))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {
+        let _operation = x11::operation_scope();
         let mut observer = self.observer.lock().map_err(|_| UNAVAILABLE)?;
         self.consume(&mut observer, None, None)?;
-        if observer.watches.contains_key(&id) {
-            return Err("stale_reference");
-        }
-        self.connection
-            .watch_destroy(id, true)
-            .map_err(|_| "stale_reference")?;
+        let stamp = if let Some(watch) = observer.watches.get_mut(&id) {
+            // A new front can reuse the destruction subscription while the
+            // earlier request still watches for delayed activation.
+            watch.holders += 1;
+            watch.stamp
+        } else {
+            self.connection
+                .watch_destroy(id, true)
+                .map_err(|_| "stale_reference")?;
+            let stamp = observer.next_window;
+            observer.next_window = observer.next_window.wrapping_add(1);
+            observer.watches.insert(
+                id,
+                WindowWatch {
+                    stamp,
+                    holders: 1,
+                    front_requests: 0,
+                    focus: EndpointFocus::default(),
+                },
+            );
+            stamp
+        };
         let generation = generation_of(&self.connection, id);
-        let stamp = observer.next_window;
-        observer.next_window = observer.next_window.wrapping_add(1);
-        observer.watches.insert(id, stamp);
         drop(observer);
         let mut record = WindowRecord {
             seat: self.clone(),
@@ -394,11 +515,42 @@ struct Observer {
     opened: Instant,
     last_input: Option<Instant>,
     next_window: u64,
-    watches: HashMap<u32, u64>,
+    watches: HashMap<u32, WindowWatch>,
     map_change: u64,
     group_change: u64,
     last_group: u8,
     inputs: u64,
+    focus_watch: Option<u32>,
+    focus_changes: u64,
+    focus_order: u64,
+    active_changes: ActiveChanges,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveChanges {
+    count: u64,
+    last_two: [u64; 2],
+}
+
+struct WindowWatch {
+    stamp: u64,
+    holders: usize,
+    front_requests: u64,
+    focus: EndpointFocus,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EndpointFocus {
+    entered: FocusNotices,
+    left: FocusNotices,
+    ambiguous: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FocusNotices {
+    count: u64,
+    sequence: u64,
+    order: u64,
 }
 
 impl Observer {
@@ -457,6 +609,56 @@ impl Observer {
                 }
                 InputReading::Destroyed(id) => {
                     self.watches.remove(&id);
+                }
+                InputReading::Focus {
+                    window,
+                    entered,
+                    direct,
+                    sequence,
+                } => {
+                    if self.focus_watch == Some(window) {
+                        self.focus_changes = self.focus_changes.wrapping_add(1);
+                        #[cfg(feature = "desk-probe")]
+                        cerebellum_linux::desk_trace::note(
+                            "X11 focus watch",
+                            "advance generation for watched focus event",
+                            format_args!("xid={window:#x} generation={}", self.focus_changes),
+                        );
+                    }
+                    if let Some(window) = self.watches.get_mut(&window) {
+                        self.focus_order = self.focus_order.wrapping_add(1);
+                        let focus = &mut window.focus;
+                        if direct {
+                            let notices = if entered {
+                                &mut focus.entered
+                            } else {
+                                &mut focus.left
+                            };
+                            *notices = FocusNotices {
+                                count: notices.count.wrapping_add(1),
+                                sequence,
+                                order: self.focus_order,
+                            };
+                        } else {
+                            focus.ambiguous = focus.ambiguous.wrapping_add(1);
+                        }
+                    }
+                }
+                InputReading::ActiveWindowChanged(sequence) => {
+                    self.active_changes.count = self.active_changes.count.wrapping_add(1);
+                    self.active_changes.last_two = [self.active_changes.last_two[1], sequence];
+                    self.focus_changes = self.focus_changes.wrapping_add(1);
+                    #[cfg(feature = "desk-probe")]
+                    cerebellum_linux::desk_trace::note(
+                        "X11 focus watch",
+                        "advance generation for active-window property event",
+                        format_args!("generation={}", self.focus_changes),
+                    );
+                }
+                InputReading::ActiveWindowRequested(id) => {
+                    if let Some(watch) = self.watches.get_mut(&id) {
+                        watch.front_requests = watch.front_requests.wrapping_add(1);
+                    }
                 }
                 InputReading::ButtonReleased { .. } => {}
                 InputReading::KeymapChanged => self.map_change = self.map_change.wrapping_add(1),
@@ -528,6 +730,7 @@ pub struct PointerPress {
 
 impl PointerPress {
     pub fn new(target: Arc<WindowRecord>, leaf: Arc<WindowRecord>) -> Result<Self, Error> {
+        let _operation = x11::operation_scope();
         if !Arc::ptr_eq(&target.seat, &leaf.seat) {
             return Err(Error::Unreadable);
         }
@@ -545,50 +748,31 @@ impl PointerPress {
         })
     }
 
-    fn post_release(
-        &self,
-        button: u8,
-        capture: &mut Option<ButtonCapture<'_>>,
-    ) -> Result<Option<u32>, Error> {
-        let x = &self.target.seat.connection;
-        let grab = x.grab_server().ok();
-        let catcher = grab
-            .as_ref()
-            .and_then(|grab| grab.release_window().ok())
-            .filter(|window| {
-                x.root_pointer()
-                    .is_ok_and(|(_, child)| child == window.id())
-            });
-        // Even without a verified catcher, clear the hold: leaving the button
-        // down would turn the person's next pointer movements into drags.
-        x.post_pointer_button(button, false)?;
-        if capture
-            .as_mut()
-            .is_some_and(|capture| capture.stop().is_err())
-        {
-            *capture = None;
-        }
-        Ok(catcher.map(|window| window.id()))
-    }
-
-    pub fn release(&self, button: u8) -> Result<(), Error> {
-        self.release_with_capture(button, &mut None)
+    pub fn release(&self, debt: &mut x11::PointerRelease<'_>) -> Result<(), Error> {
+        self.release_with_capture(debt, &mut None, None)
     }
 
     pub(super) fn release_with_capture(
         &self,
-        button: u8,
+        debt: &mut x11::PointerRelease<'_>,
         capture: &mut Option<ButtonCapture<'_>>,
+        deadline: Option<Instant>,
     ) -> Result<(), Error> {
+        let _operation = deadline.is_none().then(x11::operation_scope);
         let seat = &self.target.seat;
         let mut observer = seat.observer.lock().map_err(|_| Error::Unreadable)?;
         // Pair the press even when its release destination cannot be verified.
-        let _ = seat.consume(&mut observer, None, None);
-        self.post_release(button, capture)?;
-        let _ = seat.consume(
+        let observe = |observer: &mut Observer, echo| {
+            if deadline.is_none_or(|end| Instant::now() < end) {
+                let _observe = deadline.map(x11::bracket_scope);
+                let _ = seat.consume(observer, echo, None);
+            }
+        };
+        observe(&mut observer, None);
+        seat.connection.release_pointer_button(debt, capture)?;
+        observe(
             &mut observer,
-            Some(Echo::exact(RawInput::Button(button.into(), false))),
-            None,
+            Some(Echo::exact(RawInput::Button(debt.button().into(), false))),
         );
         Ok(())
     }
@@ -596,15 +780,34 @@ impl PointerPress {
 
 impl WindowRecord {
     pub fn current(&self) -> bool {
+        self.current_incarnation() == Ok(true)
+    }
+
+    fn current_incarnation(&self) -> Result<bool, &'static str> {
+        let _operation = x11::operation_scope();
+        let binding = generation_of(&self.seat.connection, self.id)?;
+        if self.binding.as_ref() != Some(&binding) {
+            return Ok(false);
+        }
+        let mut observer = self.seat.observer.lock().map_err(|_| UNAVAILABLE)?;
+        self.seat.consume(&mut observer, None, None)?;
+        Ok(self.observed(&observer).is_some())
+    }
+
+    fn observed<'a>(&self, observer: &'a Observer) -> Option<&'a WindowWatch> {
+        observer
+            .watches
+            .get(&self.id)
+            .filter(|watch| watch.stamp == self.stamp)
+    }
+
+    fn viewable_incarnation(&self) -> Result<bool, Error> {
         let x = &self.seat.connection;
-        let binding = generation_of(x, self.id);
-        let Ok(mut observer) = self.seat.observer.lock() else {
-            return false;
-        };
-        binding.as_ref().ok() == self.binding.as_ref()
-            && self.binding.is_some()
-            && self.seat.consume(&mut observer, None, None).is_ok()
-            && observer.watches.get(&self.id) == Some(&self.stamp)
+        if !x.window_viewable(self.id)? {
+            return Ok(false);
+        }
+        let binding = x.window_generation(self.id)?;
+        Ok(self.binding.as_ref() == Some(&binding))
     }
 
     pub fn matches(&self, grant: &ProcessGrant) -> bool {
@@ -619,11 +822,18 @@ impl WindowRecord {
 impl Drop for WindowRecord {
     fn drop(&mut self) {
         if let Ok(mut observer) = self.seat.observer.lock() {
-            if self.seat.consume(&mut observer, None, None).is_ok()
-                && observer.watches.get(&self.id) == Some(&self.stamp)
+            // Releasing this holder does not need an event drain. The stamp
+            // protects newer records, and record() drains before adding one.
+            if let Some(watch) = observer
+                .watches
+                .get_mut(&self.id)
+                .filter(|watch| watch.stamp == self.stamp)
             {
-                observer.watches.remove(&self.id);
-                let _ = self.seat.connection.watch_destroy(self.id, false);
+                watch.holders -= 1;
+                if watch.holders == 0 {
+                    observer.watches.remove(&self.id);
+                    let _ = self.seat.connection.watch_destroy(self.id, false);
+                }
             }
         }
     }
@@ -637,6 +847,7 @@ pub fn target_window(
     x: &Connection,
     grant: &ProcessGrant,
 ) -> Result<(u32, Vec<u32>), &'static str> {
+    let _operation = x11::operation_scope();
     let stack = x.client_stack().map_err(|_| FOCUS)?;
     for &id in stack.iter().rev() {
         match x.owner_pid(id) {
@@ -664,6 +875,14 @@ pub fn target_window(
     Err("window_not_mapped")
 }
 
+/// The outcome of one planned key post.
+pub(super) enum KeyPost {
+    /// The last check before the request refused it: nothing was sent.
+    Withheld(&'static str),
+    /// XTEST accepted the request; the result is its echo and map evidence.
+    Sent(Result<(), &'static str>),
+}
+
 /// Includes the window itself and the root; rejects an unreadable ancestry.
 pub fn ancestors(x: &Connection, window: u32) -> Result<Vec<u32>, &'static str> {
     let mut chain = vec![window];
@@ -683,25 +902,116 @@ pub fn ancestors(x: &Connection, window: u32) -> Result<Vec<u32>, &'static str> 
 }
 
 pub fn active(x: &Connection, window: u32, grant: &ProcessGrant) -> Result<bool, &'static str> {
-    if x.active_window().map_err(|_| FOCUS)? != Some(window) {
+    let _operation = x11::operation_scope();
+    let active = read_active_window(x, None).map_err(|_| FOCUS)?.0;
+    active_from_read(x, window, grant, active)
+}
+
+// The first None must come from the X connection that receives the watcher's notifications.
+fn read_active_window(
+    x: &Connection,
+    none_sequence: Option<&std::sync::OnceLock<u64>>,
+) -> Result<(Option<u32>, u64), Error> {
+    let (active, sequence) = desk_step!(
+        "X11 active target",
+        "read active-window XID",
+        x.active_window_at()
+    )?;
+    if let (None, Some(latch)) = (active, none_sequence) {
+        let _ = latch.set(sequence);
+    }
+    Ok((active, sequence))
+}
+
+fn active_from_read(
+    x: &Connection,
+    window: u32,
+    grant: &ProcessGrant,
+    active: Option<u32>,
+) -> Result<bool, &'static str> {
+    if active != Some(window) {
+        #[cfg(feature = "desk-probe")]
+        cerebellum_linux::desk_trace::note(
+            "X11 active target",
+            "active-window XID mismatch",
+            format_args!("expected={window:#x} observed={active:#x?}"),
+        );
         return Ok(false);
     }
-    let focused = x.input_focus().ok().flatten().ok_or(FOCUS)?;
-    if !ancestors(x, focused)?.contains(&window)
-        || generation_of(x, focused).map_err(|_| FOCUS)?
-            != (
-                grant.pid,
-                kernel_generation(&grant.process_generation_evidence),
-            )
-    {
-        return Err(FOCUS);
-    }
+    let focused = desk_step!(
+        "X11 active target",
+        "read usable input-focus XID",
+        x.input_focus().ok().flatten().ok_or(FOCUS)
+    )?;
+    desk_step!(
+        "X11 active target",
+        "verify input focus is inside target",
+        ancestors(x, focused).and_then(|chain| chain.contains(&window).then_some(()).ok_or(FOCUS))
+    )?;
+    desk_step!(
+        "X11 active target",
+        "verify input-focus owner generation",
+        generation_of(x, focused)
+            .map_err(|_| FOCUS)
+            .and_then(|owner| {
+                let expected = (
+                    grant.pid,
+                    kernel_generation(&grant.process_generation_evidence),
+                );
+                (owner == expected).then_some(()).ok_or(FOCUS)
+            })
+    )?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod pivot_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires two private Xvfb displays"]
+    fn observer_open_refuses_a_second_x_server() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+        };
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Scratch(PathBuf::from(format!(
+            "/tmp/ck-x11-observer-{}",
+            std::process::id()
+        )));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        let first = std::env::var("CK_X11_PROOF_FIRST").unwrap();
+        let second = std::env::var("CK_X11_PROOF_SECOND").unwrap();
+        let name = |display: &str| {
+            format!(
+                "X{}",
+                display.strip_prefix(':').unwrap().parse::<u16>().unwrap()
+            )
+        };
+        let sockets = Path::new("/tmp/.X11-unix");
+        let path = directory.0.join(name(&first));
+        fs::hard_link(sockets.join(name(&first)), &path).unwrap();
+        let server = ProvenX11Server::for_fixture_at(&directory.0, &first, None).unwrap();
+        assert!(Seat::open_proven(&server).unwrap().is_live());
+
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(sockets.join(name(&second)), &path).unwrap();
+        assert!(matches!(
+            Seat::open_proven(&server),
+            Err(Error::SessionUnproven)
+        ));
+    }
 
     const MASTER: u16 = 21;
     const XTEST: u16 = 47;
@@ -728,6 +1038,10 @@ mod pivot_tests {
             group_change: 0,
             last_group: 0,
             inputs: 0,
+            focus_watch: None,
+            focus_changes: 0,
+            focus_order: 0,
+            active_changes: ActiveChanges::default(),
         }
     }
 

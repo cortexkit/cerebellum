@@ -77,6 +77,7 @@ impl Bus for NativeBus {
                     .map(|s| Source {
                         uid: s.uid,
                         label: s.label,
+                        account: s.account,
                         kind: match s.kind {
                             dbus::Kind::Calendar => Kind::Calendar,
                             dbus::Kind::TaskList => Kind::TaskList,
@@ -92,6 +93,7 @@ impl Bus for NativeBus {
             .block_on(self.session.open_client(&dbus::Source {
                 uid: source.uid.clone(),
                 label: source.label.clone(),
+                account: source.account.clone(),
                 kind: kind(source.kind),
             }))
             .map_err(refusal)?;

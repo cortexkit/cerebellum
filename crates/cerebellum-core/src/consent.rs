@@ -43,10 +43,10 @@ impl OnceDispatchToken {
     /// Mint the token for one dispatch the takeover grant has just admitted.
     ///
     /// WHY THIS IS PUBLIC, AND WHAT KEEPS IT SEALED. The token is the proof
-    /// that a person agreed to hand over their pointer, so it may be made in
-    /// exactly one place: the takeover grant check in the serving crate
-    /// (`ComputerGrants::require_takeover_dispatch`), which returns it only
-    /// after the grant is held. The type has to live here, below both the
+    /// that a person agreed to hand over their pointer, so it may be made only
+    /// in the serving crate's takeover grant checks. The check for a live
+    /// timed approval compiles only in builds that enable timed takeover.
+    /// The type has to live here, below both the
     /// dispatch crate that demands it and the serving crate that checks the
     /// grant, and Rust has no visibility that admits one named downstream
     /// crate and no other. So the seal is split in two:
@@ -55,7 +55,7 @@ impl OnceDispatchToken {
     ///   build, so nothing else in the serving crate can obtain one; and
     /// * a structural test (`once_dispatch_token_site.rs` in the serving
     ///   crate) scans every production source of the workspace and fails if
-    ///   this constructor is called anywhere but in that check.
+    ///   this constructor is called outside those checks.
     ///
     /// Tests build tokens of their own; that is outside the production paths
     /// the scan covers. Call this only at the point of admission, immediately

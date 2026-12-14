@@ -588,6 +588,249 @@ pub(crate) async fn bound_run() -> Planes {
     planes
 }
 
+async fn keyed_reply_fixture() -> (Planes, Frame) {
+    let planes = bound_run().await;
+    let first = keyed_reply(&planes, 8, 1, flat_tools::BROWSER_USE, "first caller").await;
+    assert_eq!(first.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.body).unwrap()["detail"]["value"],
+        "first caller"
+    );
+    (planes, first)
+}
+
+async fn keyed_reply(planes: &Planes, channel: u16, corr: u64, tool: &str, marker: &str) -> Frame {
+    exchange(
+        planes,
+        channel,
+        corr,
+        json!({"name":tool, "call_key":"replay-key", "preset":marker, "arguments":{"action":"status"}}),
+    )
+    .await
+}
+
+fn assert_replay_refused(reply: Frame, code: &str) {
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], code, "{body}");
+    assert!(!String::from_utf8_lossy(&reply.body).contains("first caller"));
+}
+
+#[tokio::test]
+async fn keyed_reply_is_refused_to_a_different_agent() {
+    let (planes, _) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.identity.agent_project_id = "other-project".into();
+    facts.scope.as_mut().unwrap().attributes.agent_id = Some("other-project".into());
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "different agent").await,
+        "call_result_not_retained",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_requires_matching_agent_attestation() {
+    for original_attested in [false, true] {
+        let planes = bound_run().await;
+        let mut original = planes.routes.get(8, 3).unwrap();
+        original.agent_project_id_attested = original_attested;
+        let mut retry = original.clone();
+        retry.agent_project_id_attested = !original_attested;
+        planes.routes.insert(8, 3, original);
+        planes.routes.insert(10, 3, retry);
+
+        let first = keyed_reply(&planes, 8, 1, flat_tools::BROWSER_USE, "first caller").await;
+        assert_eq!(first.header.ty, FrameType::Response);
+        assert_replay_refused(
+            keyed_reply(
+                &planes,
+                10,
+                2,
+                flat_tools::BROWSER_USE,
+                "changed attestation",
+            )
+            .await,
+            "call_result_not_retained",
+        );
+    }
+}
+
+#[tokio::test]
+async fn keyed_reply_is_refused_to_a_different_scope() {
+    let (planes, _) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.scope.as_mut().unwrap().scope_epoch += 1;
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "different scope").await,
+        "call_result_not_retained",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_is_refused_to_a_different_conversation() {
+    let (planes, _) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.identity.conversation_key = "other-conversation".into();
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(
+            &planes,
+            10,
+            2,
+            flat_tools::BROWSER_USE,
+            "different conversation",
+        )
+        .await,
+        "call_result_not_retained",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_is_refused_to_a_different_tool() {
+    let (planes, _) = keyed_reply_fixture().await;
+    assert_replay_refused(
+        keyed_reply(
+            &planes,
+            8,
+            2,
+            browser_session::BROWSER_STATUS,
+            "different tool",
+        )
+        .await,
+        "call_result_not_retained",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_for_another_principal_is_a_fresh_call() {
+    let (planes, first) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "broca".into(),
+    });
+    assert!(facts.admits_session_calls());
+    planes.routes.insert(10, 3, facts);
+    let second = keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "second caller").await;
+    assert_eq!(second.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&second.body).unwrap()["detail"]["value"],
+        "second caller"
+    );
+    assert_ne!(second.body, first.body);
+}
+
+#[tokio::test]
+async fn keyed_reply_for_the_same_admitted_caller_replays_across_routes() {
+    let (planes, first) = keyed_reply_fixture().await;
+    planes
+        .routes
+        .insert(10, 3, planes.routes.get(8, 3).unwrap());
+    let second = keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "must not run").await;
+    assert_eq!(second.header.ty, FrameType::Response);
+    assert_eq!(second.header.corr, 2);
+    assert_eq!(second.body, first.body);
+}
+
+#[tokio::test]
+async fn keyed_reply_rechecks_the_current_capability_scope() {
+    let (planes, _) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.effective_capability_scope = Some(Vec::new());
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "denied capability").await,
+        "capability_denied",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_rechecks_current_session_admission() {
+    let planes = bound_run().await;
+    let first = keyed_reply(&planes, 9, 1, flat_tools::BROWSER_USE, "first caller").await;
+    assert_eq!(first.header.ty, FrameType::Response);
+    let mut facts = planes.routes.get(9, 3).unwrap();
+    facts.codemode_head = None;
+    assert!(!facts.admits_session_calls());
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "denied session").await,
+        SESSION_CALLER_NOT_ADMITTED,
+    );
+}
+
+async fn cache_browser_reply_for_action(planes: &Planes, arguments: Value) {
+    let reply = exchange(
+        planes,
+        8,
+        1,
+        json!({"name":"browser_use", "call_key":"replay-key", "preset":"first caller", "arguments":arguments}),
+    )
+    .await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap()["detail"]["value"],
+        "first caller"
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_rechecks_the_original_user_browser_capability() {
+    let planes = bound_run().await;
+    cache_browser_reply_for_action(&planes, json!({"browser":"user", "action":"snapshot"})).await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.effective_capability_scope = Some(vec![flat_tools::BROWSER_USE.into()]);
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "different action").await,
+        "capability_denied",
+    );
+}
+
+#[tokio::test]
+async fn keyed_reply_rechecks_the_original_browser_control_operation() {
+    let (planes, first) = keyed_reply_fixture().await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.control_operations.clear();
+    planes.routes.insert(10, 3, facts);
+    let second = keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "denied control").await;
+    let body: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(body["outcome"], "authorization_denied", "{body}");
+    assert_ne!(second.body, first.body);
+    assert!(!String::from_utf8_lossy(&second.body).contains("first caller"));
+}
+
+#[tokio::test]
+async fn keyed_reply_rechecks_a_management_actions_run_ban() {
+    let planes = bound_run().await;
+    cache_browser_reply_for_action(
+        &planes,
+        json!({"action":"present", "origin":"https://example.com"}),
+    )
+    .await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.call_mode = CallMode::Codemode;
+    planes.routes.insert(10, 3, facts);
+    let reply = keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "different action").await;
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["detail"]["reason"], "agent_run", "{body}");
+    assert!(!String::from_utf8_lossy(&reply.body).contains("first caller"));
+}
+
+#[tokio::test]
+async fn keyed_reply_cannot_bypass_the_original_user_browser_mode_check() {
+    let planes = bound_run().await;
+    cache_browser_reply_for_action(&planes, json!({"browser":"user", "action":"snapshot"})).await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.call_mode = CallMode::Codemode;
+    planes.routes.insert(10, 3, facts);
+    assert_replay_refused(
+        keyed_reply(&planes, 10, 2, flat_tools::BROWSER_USE, "different action").await,
+        "call_mode_unsupported",
+    );
+}
+
 #[tokio::test]
 async fn run_resolves_head_computer_images_and_elements_not_run_bind_handles() {
     use cerebellum_computer::app_state::{

@@ -121,6 +121,8 @@ impl ScriptedCingulate {
             single_use: false,
             no_expiry: false,
             secret_use_approval: true,
+            card_picks: false,
+            card_presence: false,
         }));
         service
     }

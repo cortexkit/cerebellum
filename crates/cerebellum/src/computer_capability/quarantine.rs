@@ -209,6 +209,7 @@ pub(crate) fn stopped_before_dispatch_reply() -> Value {
 pub(crate) struct CallWork {
     pub(crate) terminal: Option<Arc<TerminalArbiter>>,
     gate: Arc<dyn MutationGate>,
+    process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
     started: Instant,
     budget: Duration,
     parked: Arc<Mutex<Duration>>,
@@ -230,6 +231,7 @@ impl CallWork {
     ) -> Self {
         Self {
             gate: Arc::new(ArbiterGate(terminal.clone())),
+            process_check: None,
             terminal,
             started: Instant::now(),
             budget,
@@ -265,11 +267,48 @@ impl CallWork {
     }
 
     pub(crate) fn gate(&self) -> Arc<dyn MutationGate> {
-        Arc::clone(&self.gate)
+        self.ability_gate(None)
+    }
+
+    pub(super) fn gate_for(&self, target: &ProcessGrant) -> Arc<dyn MutationGate> {
+        self.ability_gate(Some(target))
+    }
+
+    fn ability_gate(&self, target: Option<&ProcessGrant>) -> Arc<dyn MutationGate> {
+        let gate = Arc::clone(&self.gate);
+        match &self.process_check {
+            Some(check) => Arc::new(super::ability_reach::ProcessGate(
+                gate,
+                check.clone(),
+                target.cloned(),
+            )),
+            None => gate,
+        }
+    }
+
+    pub(super) fn for_expected_app(
+        mut self,
+        context: &super::ServeContext<'_, impl cerebellum_core::clock::MonotonicClock>,
+    ) -> Self {
+        self.process_check =
+            super::ability_reach::ProcessCheck::new(&context.consent, context.management);
+        self
     }
 
     pub(crate) fn begin_mutation(&self) -> bool {
+        self.gate().begin_mutation()
+    }
+
+    // Fronting calls begin_mutation before starting the blocking worker.
+    // The worker checks the process before it brings the window forward.
+    pub(super) fn begin_fronting_work(&self) -> bool {
         self.gate.begin_mutation()
+    }
+
+    pub(super) fn process_live(&self, process: &ProcessGrant) -> bool {
+        self.process_check
+            .as_ref()
+            .is_none_or(|check| check.check(Some(process)))
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -316,6 +355,15 @@ impl CallWork {
                 if let Some(terminal) = &self.terminal {
                     terminal.stop(crate::terminal_arbiter::TerminalCause::Deadline);
                 }
+                return Some(stopped_before_dispatch_reply());
+            }
+        }
+        if let Some(check) = self.process_check.clone() {
+            let grant = grant.clone();
+            if !tokio::task::spawn_blocking(move || check.check(Some(&grant)))
+                .await
+                .unwrap_or(false)
+            {
                 return Some(stopped_before_dispatch_reply());
             }
         }

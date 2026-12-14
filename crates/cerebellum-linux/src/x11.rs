@@ -3,18 +3,19 @@
 //! The caller owns window selection, pixel attribution, freshness, and the
 //! acquisition fence. This module never falls back to reading the root image.
 
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::{self, IoSlice, Read};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::marker::PhantomData;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection as _;
-use x11rb::errors::{ReplyError, ReplyOrIdError};
+use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::res::{self, ConnectionExt as _};
@@ -29,18 +30,26 @@ use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
 use x11rb::x11_utils::Serialize as _;
 
-use crate::bridge::read_peer_credentials;
-
-pub(crate) const SOCKET_DIRECTORY: &str = "/tmp/.X11-unix";
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
 const IO_LIMIT: Duration = Duration::from_millis(75);
+// x11rb assigns a sequence number before polling for writes. Once a read
+// request starts, give its bytes a short chance to finish without shifting
+// the reply deadline. An unfinished write can corrupt sequence or framing.
+const READ_REQUEST_WRITE_GRACE: Duration = Duration::from_millis(8);
+const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
+mod keyboard;
 mod record;
-pub use button::{ReleaseWindow, ServerGrab};
+pub(crate) mod server;
+#[cfg(feature = "desk-probe")]
+mod write_trace;
+pub use button::{PointerRelease, PreparedPointerPress, ReleaseWindow, ServerGrab};
+pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
+pub use server::ProvenX11Server;
 
 #[cfg(feature = "x11-test-support")]
 pub mod fixture;
@@ -48,8 +57,25 @@ pub mod fixture;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Connection,
+    SessionUnproven,
     WindowGone,
     Unreadable,
+}
+
+/// Why a key post wrote nothing to the X server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotSent<E> {
+    /// The caller's last check refused the post.
+    Refused(E),
+    /// The I/O deadline had passed before the request was written.
+    Deadline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDrainError {
+    /// The input observer's read-only sync expired before draining any events.
+    SyncDeadline,
+    Wire(Error),
 }
 
 // Measure issuance and the reply together unless the caller pipelines requests.
@@ -107,12 +133,235 @@ fn checked_grab_probe(
     result
 }
 
-struct BoundedStream(DefaultStream);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoLimit {
+    Deadline(Instant),
+    Tight,
+    ReadCleanup(Instant),
+    FinishWrite(Instant),
+    PointerRelease(*const BoundedStream),
+    DrainReleaseWrite,
+}
 
-impl Stream for BoundedStream {
-    fn poll(&self, mode: PollMode) -> io::Result<()> {
+thread_local! {
+    // One synchronous operation can touch more than one X connection (for
+    // example, a fronted image read uses separate seat and picture sockets).
+    static IO_LIMITS: RefCell<Vec<IoLimit>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Share one deadline across the X requests of a synchronous operation.
+pub fn operation_scope() -> IoScope {
+    bracket_scope(operation_deadline())
+}
+
+/// Copy the current bound when handing an X11 operation to another thread.
+pub fn operation_deadline() -> Instant {
+    current_deadline().unwrap_or_else(|| Instant::now() + OPERATION_LIMIT)
+}
+
+/// The current absolute X11 deadline, if one is active on this thread.
+pub fn current_deadline() -> Option<Instant> {
+    io_limits().0
+}
+
+/// Bound X requests by the time remaining before the existing deadline.
+pub fn bracket_scope(deadline: Instant) -> IoScope {
+    IoScope::enter(IoLimit::Deadline(deadline))
+}
+
+/// Allow started read requests to complete their writes by the cleanup bound.
+/// This grants no extra time to accept a reply or to send synthetic input.
+pub fn read_cleanup_scope(cleanup_deadline: Instant) -> IoScope {
+    IoScope::enter(IoLimit::ReadCleanup(cleanup_deadline))
+}
+
+/// Keep X I/O at the short limit even when nested in a longer operation.
+pub fn tight_scope() -> IoScope {
+    IoScope::enter(IoLimit::Tight)
+}
+
+/// Keeps the X11 I/O limit in effect on the current thread until dropped.
+#[must_use]
+pub struct IoScope {
+    limit: IoLimit,
+    thread_bound: PhantomData<Rc<()>>,
+}
+
+impl IoScope {
+    fn enter(limit: IoLimit) -> Self {
+        IO_LIMITS.with_borrow_mut(|active| active.push(limit));
+        Self {
+            limit,
+            thread_bound: PhantomData,
+        }
+    }
+}
+
+impl Drop for IoScope {
+    fn drop(&mut self) {
+        IO_LIMITS.with_borrow_mut(|active| {
+            if let Some(index) = active.iter().rposition(|limit| *limit == self.limit) {
+                active.remove(index);
+            }
+        });
+    }
+}
+
+fn active_io_limits(active: &[IoLimit]) -> &[IoLimit] {
+    // An owed up has its own bounds. No enclosing scope can change them
+    // or make it inherit an expired posting deadline.
+    match active
+        .iter()
+        .rposition(|scope| matches!(scope, IoLimit::PointerRelease(_)))
+    {
+        Some(release) => &active[release + 1..],
+        None => active,
+    }
+}
+
+fn io_limits() -> (Option<Instant>, bool) {
+    IO_LIMITS.with_borrow(|active| {
+        let active = active_io_limits(active);
+        let deadline = active
+            .iter()
+            .filter_map(|scope| match scope {
+                IoLimit::Deadline(deadline) => Some(*deadline),
+                _ => None,
+            })
+            .min();
+        (deadline, active.contains(&IoLimit::Tight))
+    })
+}
+
+fn finish_write_deadline() -> Option<Instant> {
+    IO_LIMITS.with_borrow(|active| {
+        active_io_limits(active)
+            .iter()
+            .filter_map(|scope| match scope {
+                IoLimit::FinishWrite(end) => Some(*end),
+                _ => None,
+            })
+            .min()
+    })
+}
+
+fn pointer_release_active() -> bool {
+    pointer_release_wire().is_some()
+}
+
+fn pointer_release_wire() -> Option<*const BoundedStream> {
+    IO_LIMITS.with_borrow(|active| {
+        active.iter().rev().find_map(|scope| match scope {
+            IoLimit::PointerRelease(wire) => Some(*wire),
+            _ => None,
+        })
+    })
+}
+
+fn poll_deadline(
+    mode: PollMode,
+    started: Instant,
+    grabbed: bool,
+    stream: *const BoundedStream,
+) -> Instant {
+    let (deadline, tight) = io_limits();
+    let finish = mode.writable().then(finish_write_deadline).flatten();
+    if let Some(end) = finish.filter(|_| pointer_release_wire() == Some(stream)) {
+        // Closing the wire would leave the button held. Let the owed release
+        // finish writes up to its hard bound rather than cut the grab short.
+        return end;
+    }
+    let deadline = finish.or(deadline);
+    let tight_end = started + IO_LIMIT;
+    match deadline {
+        Some(end) if tight || grabbed => end.min(tight_end),
+        Some(end) => end,
+        None => tight_end,
+    }
+}
+
+// GrabServer belongs to the wire, so callers on another thread must not
+// lengthen its I/O limit while the grab is armed.
+struct GrabScope<'a>(&'a AtomicUsize, usize);
+
+const KEYBOARD_GRAB: usize = 1 << (usize::BITS - 1);
+
+impl Drop for GrabScope<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
+struct BoundedStream(DefaultStream, AtomicUsize, AtomicBool);
+
+impl From<DefaultStream> for BoundedStream {
+    fn from(stream: DefaultStream) -> Self {
+        Self(stream, AtomicUsize::new(0), AtomicBool::new(false))
+    }
+}
+
+#[derive(Debug)]
+struct ReadReplyTimeout;
+
+impl std::fmt::Display for ReadReplyTimeout {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("timed out waiting for an X reply")
+    }
+}
+
+impl std::error::Error for ReadReplyTimeout {}
+
+fn read_reply_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, ReadReplyTimeout)
+}
+
+fn read_reply_timed_out(error: &ReplyError) -> bool {
+    matches!(error,
+        ReplyError::ConnectionError(x11rb::errors::ConnectionError::IoError(io_error))
+            if io_error.get_ref().is_some_and(|cause| cause.is::<ReadReplyTimeout>())
+    )
+}
+
+fn check_deadline() -> io::Result<()> {
+    check_deadline_at(current_deadline())
+}
+
+fn check_deadline_at(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn check_request_deadline() -> Result<(), Error> {
+    // x11rb allocates a sequence number before polling for writes. Refuse an
+    // already-expired input request before it can consume that number.
+    check_deadline().map_err(|_| Error::Connection)
+}
+
+impl BoundedStream {
+    fn check_release_writer(&self) -> io::Result<()> {
+        if pointer_release_wire().is_some_and(|wire| !std::ptr::eq(wire, self)) {
+            // x11rb may have allocated a sequence for the refused request.
+            // Do not write it or let the foreign wire reuse that history.
+            self.shut_down();
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    fn check_write_deadline(&self) -> io::Result<()> {
+        self.check_release_writer()?;
+        match finish_write_deadline() {
+            Some(end) => check_deadline_at(Some(end))
+                .inspect_err(|error| self.shut_down_on_io_failure(error)),
+            None => check_deadline(),
+        }
+    }
+
+    fn wait_ready(&self, mode: PollMode) -> io::Result<()> {
         let started = Instant::now();
-        let deadline = started + IO_LIMIT;
+        let deadline = poll_deadline(mode, started, self.1.load(Ordering::Acquire) != 0, self);
         let mut fd = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: (if mode.readable() { libc::POLLIN } else { 0 })
@@ -121,13 +370,24 @@ impl Stream for BoundedStream {
         };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            // SAFETY: `fd` is a live, initialized one-member poll array. The
-            // stream owns its descriptor for at least the duration of poll.
-            let n = unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int) };
+            if left.is_zero() {
+                #[cfg(feature = "desk-probe")]
+                note_poll_failure(started, mode, io::ErrorKind::TimedOut);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Millisecond rounding can turn a positive remaining budget into
+            // a nonblocking poll and report a timeout before the deadline.
+            let timeout = libc::timespec {
+                tv_sec: left.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            // SAFETY: `fd` and `timeout` are live and initialized. The stream
+            // owns the descriptor, and a null pointer leaves the signal mask alone.
+            let n = unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) };
             if n > 0 {
                 return Ok(());
             }
-            if n == 0 || left.is_zero() {
+            if n == 0 {
                 #[cfg(feature = "desk-probe")]
                 note_poll_failure(started, mode, io::ErrorKind::TimedOut);
                 return Err(io::ErrorKind::TimedOut.into());
@@ -141,12 +401,95 @@ impl Stream for BoundedStream {
         }
     }
 
+    fn shut_down(&self) {
+        self.2.store(true, Ordering::Release);
+        // SAFETY: this stream owns the live descriptor.
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+
+    fn shut_down_on_io_failure(&self, error: &io::Error) {
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            // Callers can report a failed read without its wire error. Retire a
+            // broken stream here so restore never relies on its lost history.
+            self.shut_down();
+        }
+    }
+}
+
+impl Stream for BoundedStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        if mode.writable() {
+            self.check_release_writer()?;
+        }
+        #[cfg(test)]
+        let stalled = mode.writable() && button::tests::stall_expired_setup_write();
+        #[cfg(not(test))]
+        let stalled = false;
+        let result = if stalled {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            self.wait_ready(mode)
+        };
+        result.map_err(|error| {
+            // A stalled reply does not damage the request stream. Let the
+            // grab guard attempt a checked ungrab before closing the socket.
+            if error.kind() == io::ErrorKind::TimedOut && !mode.writable() {
+                return read_reply_timeout();
+            }
+            self.shut_down_on_io_failure(&error);
+            error
+        })
+    }
+
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.0.read(buf, fds)
+        // x11rb only enqueues the packets already read in this batch if its
+        // nonblocking reader stops with WouldBlock. A blocking caller will
+        // still get TimedOut from poll when it waits for an unread reply.
+        // A nonblocking drain can make room for an admitted write. Only a
+        // send or flush on the connection releasing the press can use the
+        // write deadline for that drain.
+        let draining = pointer_release_wire().is_some_and(|wire| std::ptr::eq(wire, self))
+            && IO_LIMITS.with_borrow(|active| {
+                active_io_limits(active).contains(&IoLimit::DrainReleaseWrite)
+            });
+        let deadline = draining
+            .then(finish_write_deadline)
+            .flatten()
+            .or_else(current_deadline);
+        check_deadline_at(deadline).map_err(|_| io::ErrorKind::WouldBlock)?;
+        #[cfg(test)]
+        if button::tests::drain_test_packet(buf) {
+            return Ok(32);
+        }
+        let result = self.0.read(buf, fds);
+        #[cfg(test)]
+        if let Ok(n) = result {
+            button::tests::watch_xid_lookup_reply(&buf[..n]);
+        }
+        match result {
+            Ok(0) if !buf.is_empty() => self.shut_down(),
+            Err(ref error) => self.shut_down_on_io_failure(error),
+            _ => {}
+        }
+        result
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.0.write(buf, fds)
+        self.check_write_deadline()?;
+        #[cfg(test)]
+        button::tests::test_release_write(buf.iter().copied())?;
+        #[cfg(feature = "desk-probe")]
+        let started = write_trace::start(self);
+        let result = self
+            .0
+            .write(buf, fds)
+            .inspect_err(|error| self.shut_down_on_io_failure(error));
+        #[cfg(feature = "desk-probe")]
+        write_trace::finish(started, &result);
+        result
     }
 
     fn write_vectored(
@@ -154,7 +497,18 @@ impl Stream for BoundedStream {
         buf: &[IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
-        self.0.write_vectored(buf, fds)
+        self.check_write_deadline()?;
+        #[cfg(test)]
+        button::tests::test_release_write(buf.iter().flat_map(|slice| slice.iter().copied()))?;
+        #[cfg(feature = "desk-probe")]
+        let started = write_trace::start(self);
+        let result = self
+            .0
+            .write_vectored(buf, fds)
+            .inspect_err(|error| self.shut_down_on_io_failure(error));
+        #[cfg(feature = "desk-probe")]
+        write_trace::finish(started, &result);
+        result
     }
 }
 
@@ -168,63 +522,6 @@ fn note_poll_failure(started: Instant, mode: PollMode, error: io::ErrorKind) {
     crate::desk_trace::Step::at("BoundedStream::poll", direction, started)
         .result(Err::<(), _>(error))
         .ok();
-}
-
-fn local_display(display: &str) -> Result<(u16, usize), Error> {
-    let display = display
-        .strip_prefix(':')
-        .or_else(|| display.strip_prefix("unix/:"))
-        .or_else(|| display.strip_prefix("unix:"))
-        .ok_or(Error::Connection)?;
-    let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
-    Ok((
-        number.parse().map_err(|_| Error::Connection)?,
-        screen.parse().map_err(|_| Error::Connection)?,
-    ))
-}
-
-pub(crate) fn connect_display_socket(directory: &Path, number: u16) -> io::Result<UnixStream> {
-    // Both session discovery and the X11 wire use the filesystem socket.
-    // Any local user can bind the abstract name when Xorg does not listen there.
-    let path = directory.join(format!("X{number}"));
-    let path = path.as_os_str().as_bytes();
-    let mut address = libc::sockaddr_un {
-        sun_family: libc::AF_UNIX as _,
-        sun_path: [0; 108],
-    };
-    if path.len() + 1 > address.sun_path.len() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    for (dest, &byte) in address.sun_path.iter_mut().zip(path) {
-        *dest = byte as _;
-    }
-    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
-    // SAFETY: socket takes only values. A nonnegative result transfers one
-    // fresh descriptor, owned here exactly once, even on connect failure.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: address is initialized and len lies within its storage. A full
-    // backlog returns EAGAIN on the nonblocking socket rather than stalling.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&raw const address).cast(),
-            len as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(UnixStream::from(fd))
 }
 
 fn auth_cookie(
@@ -331,6 +628,7 @@ pub struct Facilities {
 
 struct Atoms {
     clients: u32,
+    client_list: u32,
     active: u32,
     restack: u32,
     compositor: u32,
@@ -338,56 +636,46 @@ struct Atoms {
 
 pub struct Connection {
     wire: RustConnection<BoundedStream>,
-    display: String,
-    authority: Option<PathBuf>,
-    disconnected: AtomicBool,
+    source: WireSource,
     screen: usize,
     atoms: Atoms,
     facilities: Facilities,
     shape: bool,
+    probe_focus: std::sync::Mutex<Vec<(u64, xproto::NotifyMode)>>,
+    /// Set while a grab probe, a pointer down or a pointer up uses
+    /// this client's pointer routing; see `button::PointerRoute`.
+    pointer_route: AtomicBool,
     #[cfg(feature = "x11-test-support")]
     read_count: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "x11-test-support")]
     before_image_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
-    after_key_post: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_key_post: std::sync::Mutex<Option<fixture::keyboard::KeyPostHook>>,
+    #[cfg(feature = "x11-test-support")]
+    after_key_post: std::sync::Mutex<Option<fixture::keyboard::KeyPostHook>>,
     #[cfg(feature = "x11-test-support")]
     after_button_press: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(feature = "x11-test-support")]
     button_probe: std::sync::Mutex<fixture::button::Probe>,
 }
 
+enum WireSource {
+    Proven(ProvenX11Server),
+    #[cfg(test)]
+    InMemoryFixture,
+}
+
 impl Connection {
     fn open_wire(
-        display: &str,
-        authority: Option<&Path>,
+        server: &ProvenX11Server,
     ) -> Result<(RustConnection<BoundedStream>, usize), Error> {
-        let (number, screen) = desk_step!(
-            "Connection::open_wire",
-            "parse local display",
-            local_display(display)
-        )?;
+        check_request_deadline()?;
+        let (number, screen, authority) = server.setup();
         let stream = desk_step!(
             "Connection::open_wire",
-            "connect Unix socket",
-            connect_display_socket(Path::new(SOCKET_DIRECTORY), number)
-        )
-        .map_err(|_| Error::Connection)?;
-        let peer = desk_step!(
-            "Connection::open_wire",
-            "read SO_PEERCRED",
-            read_peer_credentials(stream.as_fd())
-        )
-        .map_err(|_| Error::Connection)?;
-        // SAFETY: getuid has no arguments and returns the caller's real uid.
-        let uid = unsafe { libc::getuid() };
-        if peer.pid <= 0 || (peer.uid != 0 && peer.uid != uid) {
-            return desk_step!(
-                "Connection::open_wire",
-                "validate X server PID/UID",
-                Err(Error::Connection)
-            );
-        }
+            "connect and verify proven Unix socket peer",
+            server.connect().map_err(|_| Error::SessionUnproven)
+        )?;
         let (stream, (family, host)) = desk_step!(
             "Connection::open_wire",
             "prepare X socket stream",
@@ -412,20 +700,22 @@ impl Connection {
             "Connection::open_wire",
             "X11 setup/authentication",
             RustConnection::connect_to_stream_with_auth_info(
-                BoundedStream(stream),
+                BoundedStream::from(stream),
                 screen,
                 name,
                 cookie.unwrap_or_default(),
             )
             .map_err(|_| Error::Connection)
         )?;
+        #[cfg(test)]
+        let wire = button::tests::shrink_initial_xid_range(wire)?;
         Ok((wire, screen))
     }
 
-    /// Use only the local socket and explicitly supplied session authority;
-    /// never take DISPLAY or XAUTHORITY from cerebellum's own environment.
-    pub fn open(display: &str, authority: Option<&Path>) -> Result<Self, Error> {
-        let (wire, screen) = Self::open_wire(display, authority)?;
+    /// Open a wire to the server and filesystem socket proven at session selection.
+    pub fn open_proven(server: &ProvenX11Server) -> Result<Self, Error> {
+        let _operation = operation_scope();
+        let (wire, screen) = Self::open_wire(server)?;
         let atom = |name: &[u8]| -> Result<u32, Error> {
             Ok(wire.intern_atom(false, name)?.reply()?.atom)
         };
@@ -435,6 +725,7 @@ impl Connection {
                 "InternAtom _NET_CLIENT_LIST_STACKING",
                 atom(b"_NET_CLIENT_LIST_STACKING")
             )?,
+            client_list: atom(b"_NET_CLIENT_LIST")?,
             active: desk_step!(
                 "Connection::open",
                 "InternAtom _NET_ACTIVE_WINDOW",
@@ -513,17 +804,19 @@ impl Connection {
         )?;
         Ok(Self {
             wire,
-            display: display.to_owned(),
-            authority: authority.map(Path::to_owned),
-            disconnected: AtomicBool::new(false),
+            source: WireSource::Proven(server.clone()),
             screen,
             atoms,
             facilities,
             shape,
+            probe_focus: Default::default(),
+            pointer_route: AtomicBool::new(false),
             #[cfg(feature = "x11-test-support")]
             read_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "x11-test-support")]
             before_image_read: std::sync::Mutex::new(None),
+            #[cfg(feature = "x11-test-support")]
+            before_key_post: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
             after_key_post: std::sync::Mutex::new(None),
             #[cfg(feature = "x11-test-support")]
@@ -533,15 +826,29 @@ impl Connection {
         })
     }
 
-    /// Whether this connection has been shut down after unconfirmed cleanup.
+    /// Whether this connection has been retired after fatal I/O, or after an
+    /// `UngrabServer` whose confirmation never arrived.
     pub fn is_disconnected(&self) -> bool {
-        self.disconnected.load(Ordering::Acquire)
+        self.wire.stream().2.load(Ordering::Acquire)
+    }
+
+    /// Open another connection to the same proven X server, verifying its peer again.
+    pub fn reopen_proven(&self) -> Result<Self, Error> {
+        match &self.source {
+            WireSource::Proven(server) => Self::open_proven(server),
+            #[cfg(test)]
+            WireSource::InMemoryFixture => Err(Error::SessionUnproven),
+        }
+    }
+
+    fn grab_scope(&self) -> GrabScope<'_> {
+        let grabs = &self.wire.stream().1;
+        grabs.fetch_add(1, Ordering::AcqRel);
+        GrabScope(grabs, 1)
     }
 
     fn disconnect(&self) {
-        self.disconnected.store(true, Ordering::Release);
-        // SAFETY: this connection owns the live stream descriptor.
-        unsafe { libc::shutdown(self.wire.stream().0.as_raw_fd(), libc::SHUT_RDWR) };
+        self.wire.stream().shut_down();
     }
 
     fn probe_grab(
@@ -549,6 +856,13 @@ impl Connection {
         grab: impl FnOnce() -> Result<(), Error>,
         ungrab: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
+        check_request_deadline()?;
+        // Xorg routes this client's core XTEST pointer input through the
+        // master of any core grab the client holds, keyboard grabs included
+        // (PickPointer). Keep every grab probe apart from a pointer down or
+        // up that relies on the client's ClientPointer instead.
+        let _route = button::PointerRoute::try_enter(self).ok_or(Error::Unreadable)?;
+        let _grab = self.grab_scope();
         checked_grab_probe(grab, ungrab, || self.disconnect())
     }
 
@@ -557,10 +871,48 @@ impl Connection {
     }
 
     pub fn sync_sequence(&self) -> Result<u64, Error> {
+        self.sync_sequence_raw().map_err(Error::from)
+    }
+
+    fn send_read<T>(
+        &self,
+        send: impl FnOnce() -> Result<T, ConnectionError>,
+    ) -> Result<T, ConnectionError> {
+        let cleanup_end = IO_LIMITS.with_borrow(|active| {
+            active_io_limits(active)
+                .iter()
+                .filter_map(|scope| match scope {
+                    IoLimit::ReadCleanup(end) => Some(*end),
+                    _ => None,
+                })
+                .min()
+        });
+        let (Some(proof_end), Some(cleanup_end)) = (current_deadline(), cleanup_end) else {
+            return send();
+        };
+        if Instant::now() >= proof_end {
+            return Err(read_reply_timeout().into());
+        }
+        let _finish = IoScope::enter(IoLimit::FinishWrite(
+            (proof_end + READ_REQUEST_WRITE_GRACE).min(cleanup_end),
+        ));
+        // A failed send or flush can leave an incomplete frame or a missing
+        // sequence number. That wire is unsafe even before acquiring the grab.
+        let request = send().inspect_err(|_| self.disconnect())?;
+        // A cookie can be returned with bytes still buffered. Flush before
+        // restoring the original deadline for waiting on its reply.
+        self.wire.flush().inspect_err(|_| self.disconnect())?;
+        if Instant::now() >= proof_end {
+            return Err(read_reply_timeout().into());
+        }
+        Ok(request)
+    }
+
+    fn sync_sequence_raw(&self) -> Result<u64, ReplyError> {
         let request = desk_step!(
             "Connection::sync_sequence",
             "send GetInputFocus",
-            self.wire.get_input_focus()
+            self.send_read(|| self.wire.get_input_focus())
         )?;
         let sequence = request.sequence_number();
         desk_step!(
@@ -654,6 +1006,9 @@ impl Connection {
     }
 
     pub fn post_relative_marker(&self) -> Result<(), Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
         // XTEST FakeInput uses detail=1 for relative core pointer motion.
         self.wire
             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, x11rb::NONE, 0, 0, 0)?
@@ -666,7 +1021,9 @@ impl Connection {
     }
 
     pub fn root_pointer(&self) -> Result<((i16, i16), u32), Error> {
-        let reply = self.wire.query_pointer(self.root())?.reply()?;
+        let reply = self
+            .release_write(|| Ok(self.wire.query_pointer(self.root())?))?
+            .reply()?;
         if !reply.same_screen || reply.root != self.root() {
             return Err(Error::Unreadable);
         }
@@ -729,6 +1086,13 @@ impl Connection {
     }
 
     pub fn post_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
+        self.fake_pointer_motion(point)
+    }
+
+    fn fake_pointer_motion(&self, point: (i16, i16)) -> Result<(), Error> {
         self.wire
             .xtest_fake_input(
                 xproto::MOTION_NOTIFY_EVENT,
@@ -744,6 +1108,14 @@ impl Connection {
     }
 
     pub fn post_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
+        if pointer_release_active() {
+            return Err(Error::Connection);
+        }
+        check_request_deadline()?;
+        self.fake_pointer_button(button, down)
+    }
+
+    fn fake_pointer_button(&self, button: u8, down: bool) -> Result<(), Error> {
         #[cfg(feature = "x11-test-support")]
         if !down {
             let hook = self.button_probe.lock().unwrap().before_release.take();
@@ -751,14 +1123,37 @@ impl Connection {
                 hook(self);
             }
         }
+        #[cfg(feature = "x11-test-support")]
+        let fault = (!down)
+            .then(|| self.button_probe.lock().unwrap().release_fault.take())
+            .flatten();
+        #[cfg(feature = "x11-test-support")]
+        if fault == Some(fixture::button::ReleaseFault::Withhold) {
+            return Err(Error::Connection);
+        }
         let kind = if down {
             xproto::BUTTON_PRESS_EVENT
         } else {
             xproto::BUTTON_RELEASE_EVENT
         };
-        self.wire
-            .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?
-            .check()?;
+        let request = self
+            .wire
+            .xtest_fake_input(kind, button, 0, x11rb::NONE, 0, 0, 0)?;
+        {
+            #[cfg(feature = "x11-test-support")]
+            let _lost_reply = if fault == Some(fixture::button::ReleaseFault::LoseReply) {
+                // Ensure the up is sent and the check has no new write to do.
+                let fence = self.wire.get_input_focus()?;
+                self.wire.flush()?;
+                fence.discard_reply_and_errors();
+                Some(bracket_scope(Instant::now()))
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let _expiry = button::tests::expire_down_check(self, down);
+            request.check()?;
+        }
         #[cfg(feature = "x11-test-support")]
         if down {
             let hook = self.after_button_press.lock().unwrap().take();
@@ -845,10 +1240,43 @@ impl Connection {
     }
 
     pub fn drain_input(&self) -> Result<Vec<InputReading>, Error> {
-        self.check()?;
+        self.drain_input_with_deadline()
+            .map_err(|error| match error {
+                InputDrainError::SyncDeadline => Error::Connection,
+                InputDrainError::Wire(error) => error,
+            })
+    }
+
+    pub fn drain_input_with_deadline(&self) -> Result<Vec<InputReading>, InputDrainError> {
+        check_deadline().map_err(|_| InputDrainError::SyncDeadline)?;
+        #[cfg(feature = "x11-test-support")]
+        {
+            let hook = self
+                .button_probe
+                .lock()
+                .unwrap()
+                .before_observer_sync
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.sync_sequence_raw().map_err(|error| {
+            if read_reply_timed_out(&error) {
+                InputDrainError::SyncDeadline
+            } else {
+                InputDrainError::Wire(error.into())
+            }
+        })?;
+        self.drain_pending_input().map_err(InputDrainError::Wire)
+    }
+
+    fn drain_pending_input(&self) -> Result<Vec<InputReading>, Error> {
         let mut readings = Vec::new();
+        let mut probes = self.probe_focus.lock().map_err(|_| Error::Unreadable)?;
         for _ in 0..4096 {
             let Some((event, sequence)) = self.wire.poll_for_event_with_sequence()? else {
+                probes.clear();
                 return Ok(readings);
             };
             #[cfg(feature = "x11-test-support")]
@@ -900,6 +1328,65 @@ impl Connection {
                 Event::DestroyNotify(e) if e.response_type & 0x80 == 0 => {
                     InputReading::Destroyed(e.window)
                 }
+                Event::FocusIn(e)
+                    if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
+                {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "FocusIn",
+                        format_args!(
+                            "event={:#x} mode={:?} detail={:?} sequence={sequence}",
+                            e.event, e.mode, e.detail
+                        ),
+                    );
+                    InputReading::Focus {
+                        window: e.event,
+                        entered: true,
+                        direct: is_direct_focus(e.mode, e.detail),
+                        sequence,
+                    }
+                }
+                Event::FocusOut(e)
+                    if e.response_type & 0x80 == 0 && !probes.contains(&(sequence, e.mode)) =>
+                {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "FocusOut",
+                        format_args!(
+                            "event={:#x} mode={:?} detail={:?} sequence={sequence}",
+                            e.event, e.mode, e.detail
+                        ),
+                    );
+                    InputReading::Focus {
+                        window: e.event,
+                        entered: false,
+                        direct: is_direct_focus(e.mode, e.detail),
+                        sequence,
+                    }
+                }
+                Event::PropertyNotify(e)
+                    if e.response_type & 0x80 == 0
+                        && e.window == self.root()
+                        && e.atom == self.atoms.active =>
+                {
+                    #[cfg(feature = "desk-probe")]
+                    crate::desk_trace::note(
+                        "X11 focus watch",
+                        "PropertyNotify _NET_ACTIVE_WINDOW",
+                        format_args!(
+                            "root={:#x} state={:?} server_time={} sequence={sequence}",
+                            e.window, e.state, e.time
+                        ),
+                    );
+                    InputReading::ActiveWindowChanged(sequence)
+                }
+                Event::ClientMessage(e)
+                    if e.response_type & 0x80 != 0 && e.type_ == self.atoms.active =>
+                {
+                    InputReading::ActiveWindowRequested(e.window)
+                }
                 Event::XkbNewKeyboardNotify(event) if event.response_type & 0x80 == 0 => {
                     InputReading::NewKeyboard {
                         sequence,
@@ -919,11 +1406,57 @@ impl Connection {
     }
 
     pub fn post_key(&self, code: u8, down: bool) -> Result<u64, Error> {
+        match self.post_key_after(code, down, || Ok::<(), std::convert::Infallible>(()))? {
+            Ok(sequence) => Ok(sequence),
+            Err(NotSent::Deadline) => Err(Error::Connection),
+            Err(NotSent::Refused(never)) => match never {},
+        }
+    }
+
+    /// Post a key once `last_check` passes, running it right before the
+    /// request is written. When nothing was written, the reason is returned
+    /// inside `Ok`; an outer error means the write may have been attempted.
+    pub fn post_key_after<E>(
+        &self,
+        code: u8,
+        down: bool,
+        last_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<u64, NotSent<E>>, Error> {
+        if pointer_release_active() || check_request_deadline().is_err() {
+            return Ok(Err(NotSent::Deadline));
+        }
+        #[cfg(feature = "x11-test-support")]
+        {
+            let before = self.before_key_post.lock().unwrap().take();
+            if let Some(before) = before {
+                before(self);
+            }
+        }
+        if let Err(error) = last_check() {
+            return Ok(Err(NotSent::Refused(error)));
+        }
+        #[cfg(feature = "x11-test-support")]
+        {
+            let before = self.button_probe.lock().unwrap().before_key_write.take();
+            if let Some(before) = before {
+                before();
+            }
+        }
+        // When `last_check` fenced the bus, an accessibility change announced
+        // after that reply and before the XTEST write below is not seen, so the
+        // key still goes in. This is an accepted limit; the gap measured well
+        // under a millisecond on test desks.
+        if check_request_deadline().is_err() {
+            return Ok(Err(NotSent::Deadline));
+        }
         let kind = if down {
             xproto::KEY_PRESS_EVENT
         } else {
             xproto::KEY_RELEASE_EVENT
         };
+        #[cfg(feature = "desk-probe")]
+        let _write_probe = (down && crate::desk_trace::is_recording())
+            .then(|| write_trace::Down::on(self.wire.stream()));
         let request = self
             .wire
             .xtest_fake_input(kind, code, 0, x11rb::NONE, 0, 0, 0)?;
@@ -933,10 +1466,10 @@ impl Connection {
         {
             let after = self.after_key_post.lock().unwrap().take();
             if let Some(after) = after {
-                after();
+                after(self);
             }
         }
-        Ok(sequence)
+        Ok(Ok(sequence))
     }
 
     pub fn keymap_pressed(&self) -> Result<[u8; 32], Error> {
@@ -986,9 +1519,22 @@ impl Connection {
         let s = wire_step!(
             "Connection::keyboard_state",
             "XkbGetState",
-            self.wire
-                .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))?
-                .reply()?
+            self.send_read(|| {
+                #[cfg(feature = "x11-test-support")]
+                {
+                    let before = self
+                        .button_probe
+                        .lock()
+                        .unwrap()
+                        .before_keyboard_state_request
+                        .take();
+                    if let Some(before) = before {
+                        before();
+                    }
+                }
+                self.wire.xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))
+            })?
+            .reply()?
         );
         Ok(KeyboardState {
             group: s.group.into(),
@@ -1006,28 +1552,27 @@ impl Connection {
         Ok(wire_step!(
             "Connection::read_keyboard_map",
             "XkbGetMap",
-            self.wire
-                .xkb_get_map(
-                    device,
-                    keyboard_map_parts(),
-                    xkb::MapPart::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    xkb::VMod::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                )?
-                .reply()?
+            self.send_read(|| self.wire.xkb_get_map(
+                device,
+                keyboard_map_parts(),
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ))?
+            .reply()?
         ))
     }
 
@@ -1087,6 +1632,7 @@ impl Connection {
     }
 
     pub fn pointer_buttons(&self, master: u16) -> Result<Vec<u32>, Error> {
+        check_request_deadline()?;
         let pointer = self
             .wire
             .xinput_xi_query_pointer(self.root(), master)?
@@ -1098,6 +1644,7 @@ impl Connection {
     }
 
     pub fn all_master_pointer_buttons(&self) -> Result<Vec<(u16, Vec<u32>)>, Error> {
+        check_request_deadline()?;
         let devices = self
             .wire
             .xinput_xi_query_device(xinput::Device::ALL_MASTER)?
@@ -1130,7 +1677,20 @@ impl Connection {
     }
 
     pub fn input_focus(&self) -> Result<Option<u32>, Error> {
-        let focus = self.wire.get_input_focus()?.reply()?.focus;
+        check_request_deadline()?;
+        let focus = self
+            .send_read(|| self.wire.get_input_focus())?
+            .reply()?
+            .focus;
+        #[cfg(feature = "desk-probe")]
+        crate::desk_trace::note(
+            "Connection::input_focus",
+            "GetInputFocus reply",
+            format_args!(
+                "xid={focus:#x} client_base={:#x?}",
+                (focus > 1).then(|| focus & !self.resource_id_mask())
+            ),
+        );
         Ok((focus > 1).then_some(focus))
     }
 
@@ -1169,38 +1729,56 @@ impl Connection {
 
     /// A dedicated observer connection has no other subscriptions on a watched window.
     pub fn watch_destroy(&self, window: u32, enable: bool) -> Result<(), Error> {
-        let mask = if enable {
-            xproto::EventMask::STRUCTURE_NOTIFY
-        } else {
-            xproto::EventMask::NO_EVENT
-        };
-        self.wire
-            .change_window_attributes(
+        let select = |mask| {
+            self.wire.change_window_attributes(
                 window,
                 &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
-            )?
-            .check()?;
+            )
+        };
+        if enable {
+            select(xproto::EventMask::STRUCTURE_NOTIFY)?.check()?;
+        } else {
+            // A record can drop after its read deadline. Flush the deselection
+            // with a short write bound, without extending the reply deadline.
+            // BadWindow needs no reply: a destroyed window has no selection.
+            let _finish = IoScope::enter(IoLimit::FinishWrite(Instant::now() + IO_LIMIT));
+            select(xproto::EventMask::NO_EVENT)
+                .inspect_err(|_| self.disconnect())?
+                .ignore_error();
+            self.wire.flush().inspect_err(|_| self.disconnect())?;
+        }
         Ok(())
     }
 
     pub fn probe_active_keyboard(&self) -> Result<(), Error> {
+        self.probe_core_active_keyboard(self.root(), false)
+    }
+
+    fn probe_core_active_keyboard(&self, window: u32, track_focus: bool) -> Result<(), Error> {
         self.probe_grab(
             || {
-                let reply = self
-                    .wire
-                    .grab_keyboard(
-                        false,
-                        self.root(),
-                        x11rb::CURRENT_TIME,
-                        xproto::GrabMode::ASYNC,
-                        xproto::GrabMode::ASYNC,
-                    )?
-                    .reply()?;
+                let grab = self.wire.grab_keyboard(
+                    false,
+                    window,
+                    x11rb::CURRENT_TIME,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )?;
+                if track_focus {
+                    self.note_probe_focus(grab.sequence_number(), xproto::NotifyMode::GRAB)?;
+                }
+                let reply = grab.reply()?;
                 (reply.status == xproto::GrabStatus::SUCCESS)
                     .then_some(())
                     .ok_or(Error::Unreadable)
             },
-            || Ok(self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?.check()?),
+            || {
+                let ungrab = self.wire.ungrab_keyboard(x11rb::CURRENT_TIME)?;
+                if track_focus {
+                    self.note_probe_focus(ungrab.sequence_number(), xproto::NotifyMode::UNGRAB)?;
+                }
+                Ok(ungrab.check()?)
+            },
         )
     }
 
@@ -1297,25 +1875,31 @@ impl Connection {
     }
 
     fn window_property(&self, atom: u32, maximum: u32) -> Result<Vec<u32>, Error> {
-        let p = self
-            .wire
-            .get_property(
+        Ok(self.window_property_at(atom, maximum)?.0)
+    }
+
+    fn window_property_at(&self, atom: u32, maximum: u32) -> Result<(Vec<u32>, u64), Error> {
+        check_request_deadline()?;
+        let request = self.send_read(|| {
+            self.wire.get_property(
                 false,
                 self.root(),
                 atom,
                 xproto::AtomEnum::WINDOW,
                 0,
                 maximum,
-            )?
-            .reply()?;
+            )
+        })?;
+        let sequence = request.sequence_number();
+        let p = request.reply()?;
         if p.type_ == x11rb::NONE {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), sequence));
         }
         if p.bytes_after != 0 || p.type_ != u32::from(xproto::AtomEnum::WINDOW) {
             return Err(Error::Unreadable);
         }
         let windows = p.value32().ok_or(Error::Unreadable)?.collect();
-        Ok(windows)
+        Ok((windows, sequence))
     }
 
     pub fn client_stack(&self) -> Result<Vec<u32>, Error> {
@@ -1326,15 +1910,33 @@ impl Connection {
         )
     }
 
+    pub fn client_windows(&self) -> Result<Vec<u32>, Error> {
+        desk_step!(
+            "Connection::client_windows",
+            "GetProperty _NET_CLIENT_LIST",
+            self.window_property(self.atoms.client_list, MAX_PROPERTY_WINDOWS)
+        )
+    }
+
     pub fn active_window(&self) -> Result<Option<u32>, Error> {
-        Ok(desk_step!(
+        Ok(self.active_window_at()?.0)
+    }
+
+    /// Read the active XID and the sequence number of that read on this connection.
+    pub fn active_window_at(&self) -> Result<(Option<u32>, u64), Error> {
+        let (windows, sequence) = desk_step!(
             "Connection::active_window",
             "GetProperty _NET_ACTIVE_WINDOW",
-            self.window_property(self.atoms.active, 1)
-        )?
-        .first()
-        .copied()
-        .filter(|window| *window != 0))
+            self.window_property_at(self.atoms.active, 1)
+        )?;
+        let active = windows.first().copied().filter(|window| *window != 0);
+        #[cfg(feature = "desk-probe")]
+        crate::desk_trace::note(
+            "Connection::active_window",
+            "_NET_ACTIVE_WINDOW value",
+            format_args!("xid={active:#x?}"),
+        );
+        Ok((active, sequence))
     }
 
     pub fn compositor(&self) -> Result<Option<u32>, Error> {
@@ -1354,15 +1956,15 @@ impl Connection {
                 Err(Error::Unreadable)
             );
         }
+        check_request_deadline()?;
         let ids = wire_step!(
             "Connection::owner_pid",
             "XRes QueryClientIds",
-            self.wire
-                .res_query_client_ids(&[res::ClientIdSpec {
-                    client: window,
-                    mask: res::ClientIdMask::LOCAL_CLIENT_PID,
-                }])?
-                .reply()?
+            self.send_read(|| self.wire.res_query_client_ids(&[res::ClientIdSpec {
+                client: window,
+                mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+            }]))?
+            .reply()?
         )
         .ids;
         Ok(match ids.as_slice() {
@@ -1384,12 +1986,14 @@ impl Connection {
         if !self.facilities.resource || window == 0 || window == self.root() {
             return Err(Error::Unreadable);
         }
+        check_request_deadline()?;
         let ids = self
-            .wire
-            .res_query_client_ids(&[res::ClientIdSpec {
-                client: window,
-                mask: res::ClientIdMask::CLIENT_XID,
-            }])?
+            .send_read(|| {
+                self.wire.res_query_client_ids(&[res::ClientIdSpec {
+                    client: window,
+                    mask: res::ClientIdMask::CLIENT_XID,
+                }])
+            })?
             .reply()?
             .ids;
         match ids.as_slice() {
@@ -1403,6 +2007,22 @@ impl Connection {
     pub fn window_attributes(&self, window: u32) -> Result<(), Error> {
         self.wire.get_window_attributes(window)?.reply()?;
         Ok(())
+    }
+
+    pub fn window_mapped(&self, window: u32) -> Result<bool, Error> {
+        check_request_deadline()?;
+        let attributes = self
+            .send_read(|| self.wire.get_window_attributes(window))?
+            .reply()?;
+        Ok(attributes.map_state != xproto::MapState::UNMAPPED)
+    }
+
+    pub fn window_viewable(&self, window: u32) -> Result<bool, Error> {
+        check_request_deadline()?;
+        let attributes = self
+            .send_read(|| self.wire.get_window_attributes(window))?
+            .reply()?;
+        Ok(attributes.map_state == xproto::MapState::VIEWABLE)
     }
 
     pub fn window_generation(&self, window: u32) -> Result<(u32, String), Error> {
@@ -1420,12 +2040,12 @@ impl Connection {
         let attributes = desk_step!(
             "Connection::facts",
             "send GetWindowAttributes",
-            self.wire.get_window_attributes(window)
+            self.send_read(|| self.wire.get_window_attributes(window))
         )?;
         let geometry = desk_step!(
             "Connection::facts",
             "send GetGeometry",
-            self.wire.get_geometry(window)
+            self.send_read(|| self.wire.get_geometry(window))
         )?;
         let a = desk_step!(
             "Connection::facts",
@@ -1450,7 +2070,8 @@ impl Connection {
     }
 
     pub fn tree(&self, window: u32) -> Result<Tree, Error> {
-        let t = self.wire.query_tree(window)?.reply()?;
+        check_request_deadline()?;
+        let t = self.send_read(|| self.wire.query_tree(window))?.reply()?;
         if t.children.len() > MAX_PROPERTY_WINDOWS as usize {
             return Err(Error::Unreadable);
         }
@@ -1463,8 +2084,7 @@ impl Connection {
 
     pub fn translate(&self, source: u32, destination: u32) -> Result<(i32, i32), Error> {
         let t = self
-            .wire
-            .translate_coordinates(source, destination, 0, 0)?
+            .send_read(|| self.wire.translate_coordinates(source, destination, 0, 0))?
             .reply()?;
         if !t.same_screen {
             return Err(Error::Unreadable);
@@ -1494,16 +2114,17 @@ impl Connection {
             .get_window_attributes(window)?
             .reply()?
             .your_event_mask;
-        self.wire
-            .change_window_attributes(
-                window,
-                &xproto::ChangeWindowAttributesAux::new().event_mask(
-                    previous
-                        | xproto::EventMask::STRUCTURE_NOTIFY
-                        | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                ),
-            )?
-            .check()?;
+        let request = self.wire.change_window_attributes(
+            window,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(
+                previous
+                    | xproto::EventMask::STRUCTURE_NOTIFY
+                    | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            ),
+        )?;
+        #[cfg(test)]
+        let _expiry = tests::expire_watch_check(self, window);
+        self.check_watch_change(request.check())?;
         let mut watch = Watch {
             connection: self,
             window,
@@ -1512,10 +2133,24 @@ impl Connection {
         };
         if self.shape {
             let previous = self.wire.shape_input_selected(window)?.reply()?.enabled;
-            self.wire.shape_select_input(window, true)?.check()?;
+            let request = self.wire.shape_select_input(window, true)?;
+            self.check_watch_change(request.check())?;
             watch.previous_shape = Some(previous);
         }
         Ok(watch)
+    }
+
+    fn check_watch_change(&self, result: Result<(), ReplyError>) -> Result<(), Error> {
+        result
+            .inspect_err(|error| {
+                if matches!(error, ReplyError::ConnectionError(_)) {
+                    // A failed check can follow an installed event mask. The
+                    // capture deadline can also block rollback on this wire.
+                    // Retire it rather than let another capture inherit the mask.
+                    self.disconnect();
+                }
+            })
+            .map_err(Error::from)
     }
 
     pub fn damage(&self, client: u32) -> Result<Damage<'_>, Error> {
@@ -1724,11 +2359,34 @@ pub enum RawInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputReading {
     Raw(u16, RawInput, u32),
-    ButtonReleased { window: u32, detail: u32, time: u32 },
+    ButtonReleased {
+        window: u32,
+        detail: u32,
+        time: u32,
+    },
     Destroyed(u32),
+    Focus {
+        window: u32,
+        entered: bool,
+        direct: bool,
+        sequence: u64,
+    },
+    ActiveWindowChanged(u64),
+    ActiveWindowRequested(u32),
     KeymapChanged,
-    NewKeyboard { sequence: u64, destination: u16 },
+    NewKeyboard {
+        sequence: u64,
+        destination: u16,
+    },
     Group(u8),
+}
+
+fn is_direct_focus(mode: xproto::NotifyMode, detail: xproto::NotifyDetail) -> bool {
+    mode == xproto::NotifyMode::NORMAL
+        && matches!(
+            detail,
+            xproto::NotifyDetail::ANCESTOR | xproto::NotifyDetail::NONLINEAR
+        )
 }
 
 pub enum Reading {
@@ -2021,6 +2679,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_owed_release_writes_can_outlast_the_grab_poll_cap() {
+        let start = Instant::now();
+        let stream = std::ptr::null();
+        let hard = start + IO_LIMIT + READ_REQUEST_WRITE_GRACE + IO_LIMIT;
+        let ordinary_cap = start + IO_LIMIT;
+        let _outer_bound = bracket_scope(hard);
+        let _other_finish = IoScope::enter(IoLimit::FinishWrite(hard));
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, stream),
+            ordinary_cap
+        );
+
+        let _release = IoScope::enter(IoLimit::PointerRelease(stream));
+        let _hard_bound = bracket_scope(hard);
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, stream),
+            ordinary_cap
+        );
+
+        let _finish = IoScope::enter(IoLimit::FinishWrite(hard));
+        assert_eq!(
+            poll_deadline(PollMode::Readable, start, true, stream),
+            ordinary_cap
+        );
+        let setup_cutoff = start + Duration::from_millis(5);
+        let _setup = bracket_scope(setup_cutoff);
+        assert_eq!(
+            poll_deadline(PollMode::Readable, start, true, stream),
+            setup_cutoff
+        );
+        assert_eq!(poll_deadline(PollMode::Writable, start, true, stream), hard);
+        assert_eq!(
+            poll_deadline(PollMode::Writable, start, true, std::ptr::dangling()),
+            ordinary_cap
+        );
+    }
+
+    thread_local! {
+        static WATCH_CHECK: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn expire_watch_check(x: &Connection, window: u32) -> Option<IoScope> {
+        let peer = WATCH_CHECK.with_borrow_mut(Option::take)?;
+        // Send a later reply-producing request so checking the change has
+        // nothing left to write. Do not read its reply on the watched wire.
+        let fence = x.wire.get_input_focus().unwrap();
+        x.wire.flush().unwrap();
+        let needed = xproto::EventMask::STRUCTURE_NOTIFY | xproto::EventMask::SUBSTRUCTURE_NOTIFY;
+        let end = Instant::now() + IO_LIMIT;
+        loop {
+            let mask = peer
+                .wire
+                .get_window_attributes(window)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .all_event_masks;
+            if mask.contains(needed) {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "server never installed the subscription"
+            );
+        }
+        let expiry = bracket_scope(Instant::now());
+        fence.discard_reply_and_errors();
+        Some(expiry)
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb"]
+    fn xvfb_expired_watch_check_does_not_leave_a_subscription_on_a_live_wire() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY");
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
+        let peer = Connection::open_proven(&server).unwrap();
+        let root = x.root();
+        let original = xproto::EventMask::PROPERTY_CHANGE;
+        x.wire
+            .change_window_attributes(
+                root,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(original),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        WATCH_CHECK.with_borrow_mut(|hook| *hook = Some(peer));
+        assert!(matches!(x.watch(root), Err(Error::Connection)));
+
+        if x.is_disconnected() {
+            assert!(x.check().is_err());
+        } else {
+            let mask = x
+                .wire
+                .get_window_attributes(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask;
+            assert_eq!(
+                mask, original,
+                "an expired check leaked the subscription onto the persistent wire"
+            );
+        }
+    }
+
+    #[test]
     fn stalled_grab_reply_checks_ungrab_and_disconnects_if_unconfirmed() {
         use std::cell::Cell;
 
@@ -2118,7 +2886,9 @@ mod tests {
     fn xvfb_without_record_extension_cannot_open_recorder() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let x = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
         assert!(
             !x.wire
                 .query_extension(b"RECORD")
@@ -2137,7 +2907,9 @@ mod tests {
     fn xvfb_passive_key_probe_clears_activated_core_and_xi_grabs() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let open = || Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let open = || Connection::open_proven(&server).unwrap();
         let probe = open();
         let peer = open();
         let key = 38;
@@ -2208,7 +2980,9 @@ mod tests {
     fn xvfb_relative_marker_is_observed_without_moving_pointer() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let x = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
         assert!(x.xtest_available());
         x.select_raw_input().unwrap();
         let pointer = || {
@@ -2226,7 +3000,9 @@ mod tests {
 
         // Also prove the wire event carries the exact source and zero raw
         // delta required by the production filter on a fresh connection.
-        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let observer = Connection::open_proven(&server).unwrap();
         assert!(observer.xtest_available());
         let devices = observer.begin_input_observation().unwrap();
         assert!(devices.has_physical_slave);
@@ -2242,7 +3018,9 @@ mod tests {
     fn xvfb_keyboard_notify_reports_xkb_set_map_after_only_xtest_fake_input() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
-        let observer = Connection::open(&display, authority.as_deref().map(Path::new)).unwrap();
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let observer = Connection::open_proven(&server).unwrap();
         assert!(observer.xtest_available());
         let devices = observer.begin_input_observation().unwrap();
         let state = observer.keyboard_state().unwrap();
@@ -2323,10 +3101,12 @@ mod tests {
 
     #[test]
     fn local_display_and_authority_do_not_accept_a_different_endpoint() {
-        assert_eq!(local_display(":6.2"), Ok((6, 2)));
-        assert_eq!(local_display("unix/:6"), Ok((6, 0)));
+        use super::server::local_display;
+
+        assert_eq!(local_display(":6.2"), Some((6, 2)));
+        assert_eq!(local_display("unix/:6"), Some((6, 0)));
         for remote in ["host:6", "localhost:6.0", "tcp/:6", "::6", ":-1"] {
-            assert_eq!(local_display(remote), Err(Error::Connection));
+            assert_eq!(local_display(remote), None);
         }
         let mut auth = entry(256, b"other-host", b"6", 1);
         auth.extend(entry(256, b"host", b"7", 2));

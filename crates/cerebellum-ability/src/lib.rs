@@ -3,6 +3,7 @@
 //! Source adapters supply data; this crate owns the wire shapes, validation,
 //! ordering and caps. It never opens a store or chooses permissions.
 
+pub mod canonical;
 pub mod caps;
 pub mod contacts;
 pub mod cursor;
@@ -14,6 +15,7 @@ pub mod ids;
 pub mod items;
 pub mod mime;
 pub mod order;
+pub mod package;
 pub mod page;
 pub mod recurrence;
 pub mod schema;
@@ -24,7 +26,7 @@ pub mod typedstream;
 pub mod vcard;
 
 pub use items::{Item, ItemKind};
-pub use schema::{validate_args, ValidatedArgs};
+pub use schema::{validate_args, CheckedSchema, SchemaValidationError, ValidatedArgs};
 pub use scope::{validate_scope, BoundScope};
 pub use tokens::{Operation, Platform, Token, TOKENS};
 

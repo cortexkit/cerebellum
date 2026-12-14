@@ -25,8 +25,16 @@ use serde::{Deserialize, Serialize};
 use crate::authorization::HazardClass;
 use crate::browser_standing_grants::{StandingBrowserGrant, StandingSubject};
 
+mod app_approval_exceptions;
+use app_approval_exceptions::AppApprovalExceptions;
+
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
 pub const AGENT_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("agent-grants", 1);
+
+// Store setting provenance in the existing optional reference so that v1
+// readers using deny_unknown_fields can still read the row after a rollback.
+// This reserved value is not a Cingulate elicitation id.
+pub(crate) const SETTING_APP_APPROVAL: &str = "setting:computer_use.app_approval";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -84,6 +92,15 @@ pub struct AgentGrant {
 }
 
 impl AgentGrant {
+    pub(crate) fn setting_issued(&self) -> bool {
+        matches!(self.subject, GrantSubject::App(_))
+            && self.card_ref.as_deref() == Some(SETTING_APP_APPROVAL)
+    }
+
+    pub(crate) fn elicitation_ref(&self) -> Option<&str> {
+        self.card_ref.as_deref().filter(|_| !self.setting_issued())
+    }
+
     pub fn is_live(&self, now_ms: u64, machine_uuid: Option<&str>) -> bool {
         machine_uuid == Some(self.machine_uuid.as_str()) && self.unexpired(now_ms)
     }
@@ -219,9 +236,13 @@ pub struct AgentGrants {
     storage: Arc<dyn AgentGrantStorage>,
     machine_uuid: Option<String>,
     state: Mutex<Result<AgentGrantStoreState, AgentGrantStoreError>>,
+    // Mutations take the grant-state lock first, including grant issuance,
+    // withdrawal, and clearing an exception after a card answer.
+    app_approval_exceptions: Mutex<AppApprovalExceptions>,
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
+    pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
 }
 
 impl AgentGrants {
@@ -244,16 +265,30 @@ impl AgentGrants {
             storage,
             machine_uuid,
             state: Mutex::new(state),
+            app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
+            revoke_drain: Default::default(),
         }
     }
 
     pub fn open_durable(machine_uuid: Option<String>) -> Result<Self, AgentGrantStoreError> {
-        let storage = FilesystemAgentGrantStorage::production()?;
+        Ok(Self::open_filesystem(
+            FilesystemAgentGrantStorage::production()?,
+            machine_uuid,
+        ))
+    }
+
+    pub(crate) fn open_filesystem(
+        storage: FilesystemAgentGrantStorage,
+        machine_uuid: Option<String>,
+    ) -> Self {
         let legacy = LegacyGrantStores::beside(storage.path());
-        Ok(Self::open(Arc::new(storage), &legacy, machine_uuid))
+        let exceptions = AppApprovalExceptions::beside_grants(storage.path());
+        let mut grants = Self::open(Arc::new(storage), &legacy, machine_uuid);
+        grants.app_approval_exceptions = Mutex::new(exceptions);
+        grants
     }
 
     pub fn store_error(&self) -> Option<AgentGrantStoreError> {
@@ -285,6 +320,57 @@ impl AgentGrants {
         Ok(ids.remove(0))
     }
 
+    pub(crate) fn upsert_app_answer(
+        &self,
+        row: AgentGrant,
+        now_ms: u64,
+    ) -> Result<(), AgentGrantStoreError> {
+        if self.machine_uuid.as_deref() != Some(row.machine_uuid.as_str()) {
+            return Err(AgentGrantStoreError::NoMachineIdentity);
+        }
+        let app = match (&row.subject, &row.holder) {
+            (GrantSubject::App(app), GrantHolder::Head { .. }) => Some(app.clone()),
+            _ => None,
+        };
+        let agent_id = row.holder.agent_id().to_owned();
+        let mut state = lock(&self.state);
+        let mut next = state.as_ref().map_err(Clone::clone)?.clone();
+        upsert_row(&mut next, row)?;
+        self.publish(&mut state, next, now_ms)?;
+        if let Some(app) = app {
+            lock(&self.app_approval_exceptions).clear(&agent_id, &app);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn issue_from_app_setting(
+        &self,
+        row: AgentGrant,
+        now_ms: u64,
+    ) -> Result<bool, AgentGrantStoreError> {
+        let GrantSubject::App(app) = &row.subject else {
+            return Ok(false);
+        };
+        if !row.setting_issued() || self.machine_uuid.as_deref() != Some(row.machine_uuid.as_str())
+        {
+            return Ok(false);
+        }
+        let mut state = lock(&self.state);
+        let current = state.as_ref().map_err(Clone::clone)?;
+        if !lock(&self.app_approval_exceptions).may_grant(row.holder.agent_id(), app)
+            || current
+                .grants
+                .iter()
+                .any(|existing| existing.same_identity(&row) && existing.unexpired(now_ms))
+        {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        upsert_row(&mut next, row)?;
+        self.publish(&mut state, next, now_ms)?;
+        Ok(true)
+    }
+
     /// Upsert every row of one answer in a single durable write: either all of
     /// them are stored and published together, or none is.
     pub fn upsert_all(
@@ -313,18 +399,42 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.mutate(now_ms, |state| {
-            let mut removed = Vec::new();
-            state.grants.retain(|row| {
-                if row.is_live(now_ms, self.machine_uuid.as_deref()) && matches(row) {
-                    removed.push(row.id.clone());
-                    false
-                } else {
-                    true
+        self.revoke_matching_inner(now_ms, true, matches)
+    }
+
+    fn revoke_matching_inner(
+        &self,
+        now_ms: u64,
+        save_if_absent: bool,
+        mut matches: impl FnMut(&AgentGrant) -> bool,
+    ) -> Result<Vec<String>, AgentGrantStoreError> {
+        let mut current = lock(&self.state);
+        let mut next = current.as_ref().map_err(Clone::clone)?.clone();
+        let mut removed = Vec::new();
+        // Write the exception first. A crash between the two files may
+        // leave a grant to revoke again, but can't recreate a deleted grant.
+        let mut retained = Vec::new();
+        for row in std::mem::take(&mut next.grants) {
+            if row.is_live(now_ms, self.machine_uuid.as_deref()) && matches(&row) {
+                if let GrantSubject::App(app) = &row.subject {
+                    if row.setting_issued() {
+                        lock(&self.app_approval_exceptions).withdraw(
+                            row.holder.agent_id(),
+                            app,
+                            now_ms,
+                        )?;
+                    }
                 }
-            });
-            Ok(removed)
-        })
+                removed.push(row.id);
+            } else {
+                retained.push(row);
+            }
+        }
+        if save_if_absent || !removed.is_empty() {
+            next.grants = retained;
+            self.publish(&mut current, next, now_ms)?;
+        }
+        Ok(removed)
     }
 
     fn mutate<T>(
@@ -335,6 +445,16 @@ impl AgentGrants {
         let mut state = lock(&self.state);
         let mut next = state.as_ref().map_err(Clone::clone)?.clone();
         let result = apply(&mut next)?;
+        self.publish(&mut state, next, now_ms)?;
+        Ok(result)
+    }
+
+    fn publish(
+        &self,
+        state: &mut Result<AgentGrantStoreState, AgentGrantStoreError>,
+        mut next: AgentGrantStoreState,
+        now_ms: u64,
+    ) -> Result<(), AgentGrantStoreError> {
         next.grants.retain(|row| row.unexpired(now_ms));
         next.check()?;
         // Publish only after the durable write succeeds, so a failed mutation
@@ -343,7 +463,7 @@ impl AgentGrants {
         *state = Ok(next);
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
-        Ok(result)
+        Ok(())
     }
 }
 

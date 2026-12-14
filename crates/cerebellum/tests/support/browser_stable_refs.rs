@@ -32,6 +32,7 @@ impl Dropdowns {
 
     pub fn observation(&self, epoch: u64, origin: &str) -> BrowserSnapshotObservation {
         let mut observation = BrowserSnapshotObservation {
+            documents: None,
             records: Vec::new(),
             refs: Vec::new(),
             dom_text: None,

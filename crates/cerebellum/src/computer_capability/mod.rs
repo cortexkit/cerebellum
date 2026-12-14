@@ -108,6 +108,7 @@ pub(crate) fn late_fronting_journal_failures() -> u64 {
 mod action_effects;
 mod wait_reply;
 use wait_reply::*;
+pub(crate) mod ability_reach;
 mod app_use;
 mod app_use_approval;
 pub mod cursor;
@@ -533,16 +534,7 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             cancel: self.cancel.clone(),
             identity: self.identity.clone(),
             management: self.management,
-            consent: ConsentContext {
-                caller: self.consent.caller.clone(),
-                unattended: self.consent.unattended,
-                agent_run: self.consent.agent_run,
-                carrier: self.consent.carrier.clone(),
-                route: self.consent.route.clone(),
-                drain: self.consent.drain.clone(),
-                park_guard: self.consent.park_guard.clone(),
-                park_limit: self.consent.park_limit,
-            },
+            consent: self.consent.clone(),
             clock: self.clock,
             now_ms: self.now_ms,
         }
@@ -1047,7 +1039,7 @@ where
     /// withholding mode a violation is returned separately, so the wire can say
     /// that the operation may have happened without misreporting it as an action
     /// failure.
-    pub async fn serve<C: MonotonicClock>(
+    pub async fn serve<C: MonotonicClock + Clone + Send + 'static>(
         &self,
         capability: Servable,
         arguments: &Value,
@@ -1057,10 +1049,11 @@ where
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
     ) -> Result<Value, CapabilityResultValidationError> {
         #[cfg(any(target_os = "linux", windows))]
-        if let Some(reply) = self.platform_precheck(capability, arguments).await {
+        if let Some(reply) = self.unqueued_platform_precheck(capability, arguments).await {
             return self.finish_reply(capability.capability(), reply);
         }
         let settings = self.app_use.settings_for_call();
+        #[cfg(not(target_os = "linux"))]
         let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
         // Before target lookup, consent or any platform work: offering a tool
         // does not imply the startup permission readings allow it to execute.
@@ -1088,6 +1081,8 @@ where
                 );
             }
         };
+        #[cfg(target_os = "linux")]
+        let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
         // Execution-lane acquisition: the call's work budget starts here, and
         // so does its claim on blocking-worker capacity. Both permits are
         // taken now or the call is refused before anything is dispatched; no
@@ -1148,7 +1143,8 @@ where
             std::time::Duration::from_millis(budget),
             Some(lease),
             Some(Arc::new(permits)),
-        );
+        )
+        .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
         // A locked screen hides application interfaces and cannot admit a new
@@ -1473,9 +1469,10 @@ where
             let mut token = AuditToken::new(self.audit.clone(), work.gate());
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
+                if !work.process_live(&grant) { return None; }
                 let _scope =
                     cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
-                token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
+                Some(token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
                     #[cfg(all(test, windows))]
                     if let Some(source) = windows_app_state {
                         let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone());
@@ -1488,16 +1485,16 @@ where
                     wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                         cancel.is_cancelled()
                     })
-                })
+                }))
             })
             .await
             {
-                Ok(Ok(result)) => {
+                Ok(Some(Ok(result))) => {
                     let mut reply = wait_wire_reply(result);
                     admission.decorate(&mut reply);
                     reply
                 }
-                Ok(Err(_)) | Err(_) => {
+                _ => {
                     wait_indeterminate_reply(None, json!({"reason": "polling_task_unavailable"}))
                 }
             }
@@ -1573,7 +1570,10 @@ where
         };
         let view = parse_state_view(arguments.as_object().expect("parsed object"))
             .expect("validated view");
-        parsed.target = match self.resolve_target_name(&parsed.target).await {
+        parsed.target = match self
+            .resolve_expected_target_name(&parsed.target, &context.consent)
+            .await
+        {
             Ok(bundle_identity) => bundle_identity,
             Err(refusal) => return unposted(refusal),
         };
@@ -1799,7 +1799,7 @@ where
         }
         let front_with_app_grant = route == fronting::ChordRoute::FrontWithAppGrant;
         if front_with_app_grant {
-            bracket_bound = Some(crate::budgets::FRONTING_BRACKET_MS);
+            bracket_bound = Some(self.app_grant_keyboard_bound(capability));
         }
         if route == fronting::ChordRoute::TakeoverBracket {
             match management
@@ -2052,7 +2052,7 @@ where
         // blocking worker starts; the worker commits and finalizes it through
         // the token, so no audit lock is held across platform work.
         // Also refuses once the badge was ended after it was scheduled.
-        let badge_gate = element_actions::BadgeGate::new(work.gate(), watch);
+        let badge_gate = element_actions::BadgeGate::new(work.gate_for(&grant), watch);
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
             let selection = replacement.clone();
@@ -2466,7 +2466,7 @@ where
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
         #[cfg(windows)]
         let scheduling_hint = filter.clone();
-        let listed = target_resolution::read_inventory(
+        let mut listed = target_resolution::read_inventory(
             source,
             #[cfg(windows)]
             scheduling_hint,
@@ -2486,6 +2486,12 @@ where
             },
         )
         .await;
+        if let (Some(picks), Ok((running, installed))) =
+            (&context.consent.ability_apps, &mut listed)
+        {
+            self.filter_ability_apps(context.management, picks, running, installed)
+                .await;
+        }
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {
@@ -2992,33 +2998,8 @@ pub(crate) fn served_request_fields(
     }
 }
 
-/// Parse a request for a served capability and keep only the verdict, so a
-/// test can hold every served parser to the fields it declares without
-/// reaching into each parser's result type.
 #[cfg(test)]
-pub(crate) fn parse_served_request(
-    capability: ComputerCapability,
-    arguments: &Value,
-) -> Result<(), Value> {
-    match capability {
-        ComputerCapability::ReadState => parse_read_state_request(arguments).map(|_| ()),
-        ComputerCapability::OpenApp => open_app::parse_request(arguments).map(|_| ()),
-        ComputerCapability::ListApps => parse_list_apps_request(arguments).map(|_| ()),
-        ComputerCapability::Wait => parse_wait_request(arguments).map(|_| ()),
-        ComputerCapability::PressElement => {
-            element_actions::parse_press_element(arguments).map(|_| ())
-        }
-        ComputerCapability::PressPoint => element_actions::parse_press_point(arguments).map(|_| ()),
-        ComputerCapability::WriteText => element_actions::parse_write_text(arguments).map(|_| ()),
-        ComputerCapability::TakeoverMove
-        | ComputerCapability::TakeoverClick
-        | ComputerCapability::TakeoverDrag
-        | ComputerCapability::TakeoverScroll => {
-            takeover::parse_request(capability, arguments).map(|_| ())
-        }
-        _ => parse_synthetic_request(capability, arguments).map(|_| ()),
-    }
-}
+pub(crate) use ability_reach::parse_served_request;
 
 fn parse_wait_request(arguments: &Value) -> Result<ParsedWait, Value> {
     let Some(object) = arguments.as_object() else {
@@ -4978,7 +4959,7 @@ mod cancel_wire_tests {
 #[cfg(test)]
 mod outcome_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod future_size_tests;
 
 #[cfg(all(test, target_os = "macos"))]

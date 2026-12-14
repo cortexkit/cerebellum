@@ -172,8 +172,8 @@ const WINDOW_LIST_READ_TIMEOUT: Duration = Duration::from_millis(1_000);
 ///
 /// Split from `dispatch_per_pid` so a test can drive it against a recording
 /// transport: grant parsing, translation, routing, and mid-sequence recovery
-/// are identical either way, and the transport is the only part that touches
-/// the window server.
+/// are identical either way, except that tests can construct the events
+/// without consulting the hardware event source.
 #[cfg(test)]
 fn dispatch_synthetic_to_pid(
     request: &SyntheticDispatchRequest,
@@ -3909,6 +3909,7 @@ mod cached_element_tests {
             action: SyntheticAction,
             transport: &mut RecordingTransport,
         ) -> Result<DispatchResult, DriverError> {
+            let _source = cerebellum_macos::detached_event_source_for_test();
             dispatch_synthetic_to_pid(
                 &request(action),
                 transport,
@@ -3941,6 +3942,7 @@ mod cached_element_tests {
 
         #[test]
         fn held_pointer_cleanup_still_posts_only_up_after_down_is_admitted() {
+            let _source = cerebellum_macos::detached_event_source_for_test();
             let point = SyntheticPoint { x: 10.0, y: 20.0 };
             for action in [
                 SyntheticAction::ClickPointer { point },

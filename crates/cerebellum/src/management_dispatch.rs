@@ -1,5 +1,35 @@
 use super::*;
 
+pub(crate) mod ability_access;
+pub(crate) mod operator_confirmation;
+
+/// Whether the management dispatcher has an explicit arm for this operation.
+pub fn dispatchable_management_operation(name: &str) -> bool {
+    name == private_content::QUERY
+        || name == cortexkit_role_tool_display::DISPLAY_READ
+        || name == image_handles::RESOLVE
+        || permissions::is_operation(name)
+        || ability_access::is_operation(name)
+        || matches!(
+            name,
+            management::OPEN_TARGET
+                | management::WOULD_ASK
+                | management::LIST_APP_GRANTS
+                | management::REVOKE_APP_GRANT
+                | management::OPEN_GRANT
+                | management::IMPORT_LOGIN
+                | management::REBIND_PROFILE_ROOT
+                | management::CAPTURE_LOGIN
+                | management::CLEAR_LAUNCH_RECOVERY
+                | management::REVOKE_ACCESS
+                | management::REVOKE_GRANT
+                | management::LIST_GRANTS
+                | management::SESSION_TURN_ENDED
+        )
+        || (matches!(name, management::PRESENT | management::RESUME)
+            && browser::has_wire_dispatch_route(name))
+}
+
 /// The request fields of the standing-grant operations, checked in one
 /// place: `Err` names the field and the reason code of the refusal.
 mod standing_grant_params {
@@ -112,6 +142,80 @@ pub(super) async fn send_display_read(
     }
 }
 
+async fn send_unknown_method(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    method: &str,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "unknown_method",
+        &format!("unknown method '{method}'"),
+    )
+    .await
+}
+
+/// Whether `frame` asks for `image.resolve` from a caller other than
+/// `reserved:broca`. Only Broca, which makes the model calls that use
+/// screenshots, may fetch screenshot bytes,
+/// and the refusal must come before anything else the route would do first,
+/// such as a worker route's parent lookup or the request's own validation.
+pub(super) fn refuses_image_resolve(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
+    !private_content::is_broca(&facts.principal)
+        && serde_json::from_slice::<Value>(&frame.body)
+            .is_ok_and(|body| body["method"] == image_handles::RESOLVE)
+}
+
+pub(super) async fn deny_image_resolve(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "principal_denied",
+        "image resolves need reserved:broca",
+    )
+    .await
+}
+
+/// Route restrictions for management actions, including those reached through
+/// a keyed browser tool. A replay must not bypass these restrictions.
+pub(super) fn action_route_refusal(facts: &AcceptedBindFacts, method: &str) -> Option<Value> {
+    let attended_action = matches!(
+        method,
+        management::OPEN_GRANT
+            | management::IMPORT_LOGIN
+            | management::CAPTURE_LOGIN
+            | management::PRESENT
+            | management::CLEAR_LAUNCH_RECOVERY
+            | management::REBIND_PROFILE_ROOT
+    );
+    if attended_action
+        && (codemode::legacy_run(facts)
+            || (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
+                && matches!(
+                    method,
+                    management::CLEAR_LAUNCH_RECOVERY | management::REBIND_PROFILE_ROOT
+                )))
+    {
+        return Some(agent_run_consent_refusal());
+    }
+    // Machine-wide operator operations and attended actions are not available
+    // to flows, even when a flow is acting for its owner.
+    if facts.flow_id.is_some() && (attended_action || is_operator_operation(method)) {
+        return Some(flow_consent_refusal("unattended_flow"));
+    }
+    None
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -140,16 +244,21 @@ pub(super) async fn handle_management_request_observed(
         return send_invalid_request_response(writer, ver, channel, epoch, corr, "$", "wrong_type")
             .await;
     };
+    let method = object.get("method").and_then(Value::as_str);
+    if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
+        return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
+    // Older clients may still send origin with a retired ability request.
+    // Report the retired method rather than rejecting its request fields.
+    if let Some(
+        method @ ("ability.describe" | "ability.scope_choices" | "ability.setup" | "ability.call"),
+    ) = method
+    {
+        return send_unknown_method(writer, (ver, channel, epoch, corr), method).await;
+    }
     if let Some(field) = object
         .keys()
-        .filter(|field| {
-            !matches!(field.as_str(), "method" | "params")
-                && !(field.as_str() == "origin"
-                    && matches!(
-                        object.get("method").and_then(Value::as_str),
-                        Some(ability::SCOPE_CHOICES | ability::SETUP)
-                    ))
-        })
+        .filter(|field| !matches!(field.as_str(), "method" | "params"))
         .min()
     {
         return send_invalid_request_response(
@@ -164,7 +273,7 @@ pub(super) async fn handle_management_request_observed(
         .await;
     }
 
-    let Some(method) = object.get("method").and_then(serde_json::Value::as_str) else {
+    let Some(method) = method else {
         return send_invalid_request_response(
             writer,
             ver,
@@ -177,22 +286,28 @@ pub(super) async fn handle_management_request_observed(
         .await;
     };
     if !dispatchable_management_operation(method) {
+        return send_unknown_method(writer, (ver, channel, epoch, corr), method).await;
+    }
+    if ability_access::is_operation(method) {
+        return Box::pin(ability_access::handle(
+            &frame, writer, facts, planes, method, object,
+        ))
+        .await;
+    }
+    if ability_access::is_phone(facts.principal.as_ref()) {
         return send_route_error(
             writer,
             ver,
             channel,
             epoch,
             corr,
-            "unknown_method",
-            &format!("unknown method '{method}'"),
+            "principal_denied",
+            "a federated phone route may call only ability access operations",
         )
         .await;
     }
     if permissions::is_operation(method) {
         return permissions::handle(&frame, writer, facts, planes, method, object).await;
-    }
-    if ability::is_operation(method) {
-        return ability::handle(&frame, writer, facts, planes, method, object).await;
     }
     if method == private_content::QUERY {
         return private_content::handle(&frame, writer, facts, planes, object).await;
@@ -214,45 +329,8 @@ pub(super) async fn handle_management_request_observed(
         )
         .await;
     }
-    // Operator operations (list or revoke grants, profile-root rebind, and
-    // launch-recovery clear) administer machine-wide grants and browser state.
-    // A flow route never gets them, even when acting for its owner.
-    if (codemode::legacy_run(facts)
-        || (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-            && matches!(
-                method,
-                management::CLEAR_LAUNCH_RECOVERY | management::REBIND_PROFILE_ROOT
-            )))
-        && matches!(
-            method,
-            management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::CAPTURE_LOGIN
-                | management::PRESENT
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REBIND_PROFILE_ROOT
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            agent_run_consent_refusal(),
-        )
-        .await;
-    }
-    if facts.flow_id.is_some() && is_operator_operation(method) {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("unattended_flow"),
-        )
-        .await;
+    if let Some(refusal) = action_route_refusal(facts, method) {
+        return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
     }
     if method == management::WOULD_ASK
         && !cerebellum_core::principal::admits_session_calls(&facts.principal)
@@ -291,27 +369,6 @@ pub(super) async fn handle_management_request_observed(
     };
     if let Some(refusal) = session_flow_refusal(facts) {
         return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
-    }
-    if facts.flow_id.is_some()
-        && matches!(
-            method,
-            management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::CAPTURE_LOGIN
-                | management::PRESENT
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REBIND_PROFILE_ROOT
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("unattended_flow"),
-        )
-        .await;
     }
     #[cfg(windows)]
     if planes.enforce_windows_browser_refusals() {
@@ -1071,7 +1128,11 @@ pub(super) async fn handle_management_request_observed(
     };
 
     if let Some(mut question) = question {
-        if let Err(error) = question.bind_holder(permission_scope::minting_holder(facts)) {
+        let approvals = planes.approval_settings();
+        if let Err(error) = question.bind_holder_for_website_approval(
+            permission_scope::minting_holder(facts),
+            approvals.browser_all_sites,
+        ) {
             error.apply_to_reply(&mut reply);
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
@@ -1090,6 +1151,7 @@ pub(super) async fn handle_management_request_observed(
                 settlement,
                 &question,
                 true,
+                settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,
             )
             .await
         }
@@ -1805,12 +1867,12 @@ async fn handle_session_turn_ended(
 ///
 /// The model-call broker fetches screenshots a codemode program passes by
 /// handle, since the bytes are too large for the program result.
-/// Only `reserved:broca` on a management surface reaches it, checked by the
-/// route dispatcher before this runs.
+/// Only `reserved:broca` reaches it: [`refuses_image_resolve`] turns every other
+/// caller away before any preflight or request validation runs.
 ///
-/// A handle that is unknown, expired, or belongs to a scope outside the
-/// caller's union all get one identical refusal body, and the store does the
-/// same work for each, so the reply never says whether a handle exists.
+/// A handle that is unknown, expired, outside the union of scope refs the
+/// caller may read, or whose
+/// stamped epoch is not confirmed live gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1857,7 +1919,15 @@ async fn handle_image_resolve(
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let resolved = planes
         .image_handles
-        .resolve(handle, &scopes, wall_clock_ms());
+        .resolve_live(
+            handle,
+            &scopes,
+            &planes.scopes,
+            call_context::CALL_DEADLINE
+                .try_with(|deadline| *deadline)
+                .ok(),
+        )
+        .await;
     // Like private_content, refusals use a JSON body in a Response frame.
     // The model-call broker treats a body with `outcome` as a refusal; an
     // Error frame would violate that contract.

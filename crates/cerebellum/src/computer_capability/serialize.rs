@@ -100,6 +100,8 @@ impl Admitted {
 /// Why a call was refused before reaching its execution lane.
 pub(super) enum QueueRefusal {
     Consent(ConsentRefusal),
+    #[cfg(target_os = "linux")]
+    Platform(Value),
     /// A worker still running past its call's answer holds the application.
     Busy(&'static str),
     /// No blocking-worker permit was free for the target-resolution query.
@@ -118,6 +120,13 @@ pub(crate) async fn scope<T>(
     future: impl Future<Output = T>,
 ) -> T {
     ARRIVAL.scope(RefCell::new(arrival), future).await
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn has_arrival() -> bool {
+    ARRIVAL
+        .try_with(|arrival| arrival.borrow().is_some())
+        .unwrap_or(false)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -244,6 +253,8 @@ where
             .try_with(|arrival| arrival.borrow_mut().take())
             .ok()
             .flatten();
+        #[cfg(target_os = "linux")]
+        let precheck_in_turn = ticket.is_some();
         // An indexed inventory call still enters its message window, otherwise
         // its successor would wait for an index we intentionally discarded.
         // Legacy inventory calls retain their existing unserialized behavior.
@@ -262,6 +273,15 @@ where
             context.identity.computer_order = order.positioned();
             #[cfg(test)]
             self.serializer.entered.lock().unwrap().push(order);
+            // A Linux endpoint can require an off-reader proof even if it
+            // was ready at arrival. Resolve the session in the same order as
+            // target resolution, and before either target queries or consent.
+            #[cfg(target_os = "linux")]
+            if precheck_in_turn {
+                if let Some(reply) = self.platform_precheck(capability, arguments).await {
+                    return Err(QueueRefusal::Platform(reply));
+                }
+            }
             // A resolution that may query the platform takes a work permit of
             // its own, held by the query until it really ends. With none free
             // nothing is spawned and the call is refused before dispatch.
@@ -501,6 +521,8 @@ pub(super) fn queued_refusal(
 ) -> Value {
     let refusal = match refusal.into() {
         QueueRefusal::Consent(refusal) => refusal,
+        #[cfg(target_os = "linux")]
+        QueueRefusal::Platform(reply) => return reply,
         QueueRefusal::Busy(stuck) => {
             return refused_in_queue(
                 capability,

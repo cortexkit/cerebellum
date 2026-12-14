@@ -1,0 +1,604 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-mail",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "mailboxes.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title",
+                      "account"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "account",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the person's mailboxes.",
+      "title": "List mailboxes"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mailbox": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          },
+          "since_ms": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mailbox"
+        ],
+        "type": "object"
+      },
+      "name": "messages.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cc": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "address": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      },
+                      "name": {
+                        "anyOf": [
+                          {
+                            "maxLength": 256,
+                            "type": "string",
+                            "x-maxSerializedBytes": 256
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "address"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
+                "date_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "flagged": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "from": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "address": {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        "name": {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "address"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "address": {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        "name": {
+                          "type": "null"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "address"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "mailbox": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "read": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "subject": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "to": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "address": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      },
+                      "name": {
+                        "anyOf": [
+                          {
+                            "maxLength": 256,
+                            "type": "string",
+                            "x-maxSerializedBytes": 256
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "address"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "from",
+                      "to",
+                      "cc",
+                      "subject"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 4,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "mailbox",
+                "date_ms",
+                "from",
+                "to",
+                "cc",
+                "subject",
+                "read",
+                "flagged",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists message summaries in one mailbox.",
+      "title": "List messages"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "messages.get",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "anyOf": [
+                  {
+                    "maxLength": 262144,
+                    "type": "string",
+                    "x-maxSerializedBytes": 262144
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "body_state": {
+                "enum": [
+                  "ok",
+                  "no_plain_text",
+                  "not_downloaded",
+                  "undecodable"
+                ],
+                "type": "string"
+              },
+              "cc": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "address": {
+                      "maxLength": 256,
+                      "type": "string",
+                      "x-maxSerializedBytes": 256
+                    },
+                    "name": {
+                      "anyOf": [
+                        {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "address"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              "date_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "flagged": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "address": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      },
+                      "name": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "address"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "address": {
+                        "maxLength": 256,
+                        "type": "string",
+                        "x-maxSerializedBytes": 256
+                      },
+                      "name": {
+                        "type": "null"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "address"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "mailbox": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "read": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "to": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "address": {
+                      "maxLength": 256,
+                      "type": "string",
+                      "x-maxSerializedBytes": 256
+                    },
+                    "name": {
+                      "anyOf": [
+                        {
+                          "maxLength": 256,
+                          "type": "string",
+                          "x-maxSerializedBytes": 256
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "address"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              "truncated": {
+                "items": {
+                  "enum": [
+                    "from",
+                    "to",
+                    "cc",
+                    "subject",
+                    "body"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "mailbox",
+              "date_ms",
+              "from",
+              "to",
+              "cc",
+              "subject",
+              "read",
+              "flagged",
+              "body",
+              "body_state",
+              "truncated"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "summary": "Returns one mail message by id.",
+      "title": "Get message"
+    }
+  ],
+  "platforms": [
+    "macos",
+    "windows"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/mail.read@1"
+    ]
+  },
+  "title": "Mail",
+  "version": "1.0.0"
+}

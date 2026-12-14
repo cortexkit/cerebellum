@@ -47,6 +47,16 @@ pub const FRONTING_READ_MS: u64 = 300;
 pub const FRONTING_BRACKET_MS: u64 = 200;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
+/// Linux X11 app-grant typing, from the front request to the deadline for
+/// requesting the restore. No new down is committed after +950 ms; its write
+/// uses the 1 s held-input I/O bound. The restore is conditional: it
+/// is declined on person input, on input the front may still hold, or when
+/// the target is no longer the proven active window, and its confirmation is
+/// reported rather than promised within this bound.
+#[cfg(target_os = "linux")]
+pub(crate) const X11_TYPING_FRONTING_BRACKET_MS: u64 = 1_000;
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+pub(crate) const X11_TYPING_FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
 /// How far before `FRONTING_BRACKET_MS` an app-use front's restore reserve
 /// starts, so that the restore request itself, not merely the start of the
 /// work leading to it, is made by the deadline. The work between the start
@@ -940,52 +950,46 @@ budget!(
     cortexkit_role_tool_display::DISPLAY_READ,
     [("catalog", 3_000, 1), ("lookup", GRANT_LOOKUP_MS, 1)]
 );
+use crate::management_dispatch::ability_access;
+
 budget!(
-    MANAGEMENT_ABILITY_DESCRIBE,
-    crate::ability::DESCRIBE,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1)
-    ]
+    MANAGEMENT_ABILITY_ACCESS_CHOICES,
+    ability_access::CHOICES,
+    [("source", 10_000, 1), ("store", STORE_MS, 1)]
+);
+const ABILITY_GRANT_CONFIRM_MS: u64 = 290_000;
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_GRANT,
+    ability_access::GRANT,
+    [(
+        "validation_and_commit",
+        300_000 - ABILITY_GRANT_CONFIRM_MS - CALL_RECORD_BEGIN_MS,
+        1
+    )]
 );
 budget!(
-    MANAGEMENT_ABILITY_SCOPE_CHOICES,
-    crate::ability::SCOPE_CHOICES,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3)
-    ]
+    MANAGEMENT_ABILITY_ACCESS_REVOKE,
+    ability_access::REVOKE,
+    [("store", STORE_MS, 2)]
 );
 budget!(
-    MANAGEMENT_ABILITY_SETUP,
-    crate::ability::SETUP,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3)
-    ]
+    MANAGEMENT_ABILITY_ACCESS_GET,
+    ability_access::GET,
+    [("store", STORE_MS, 1)]
 );
 budget!(
-    MANAGEMENT_ABILITY_CALL,
-    crate::ability::CALL,
-    [
-        ("source", 10_000, 1),
-        ("teardown", EXIT_OBSERVATION_MS, 1),
-        ("slack", BOUNDARY_SLACK_MS, 1),
-        ("journal", STORE_MS, 3),
-        ("binding", 10_000, 1)
-    ]
+    MANAGEMENT_ABILITY_ACCESS_LIST,
+    ability_access::LIST,
+    [("store", STORE_MS, 1)]
 );
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 23] = [
+
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
     MANAGEMENT_DISPLAY_READ,
-    MANAGEMENT_ABILITY_DESCRIBE,
-    MANAGEMENT_ABILITY_SCOPE_CHOICES,
-    MANAGEMENT_ABILITY_SETUP,
-    MANAGEMENT_ABILITY_CALL,
+    MANAGEMENT_ABILITY_ACCESS_CHOICES,
+    MANAGEMENT_ABILITY_ACCESS_GRANT,
+    MANAGEMENT_ABILITY_ACCESS_REVOKE,
+    MANAGEMENT_ABILITY_ACCESS_GET,
+    MANAGEMENT_ABILITY_ACCESS_LIST,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
     MANAGEMENT_LIST_APP_GRANTS,
@@ -1166,12 +1170,17 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 23] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
-    management_limits(MANAGEMENT_ABILITY_DESCRIBE, 10_000, 0),
-    management_limits(MANAGEMENT_ABILITY_SCOPE_CHOICES, 10_000, 0),
-    management_limits(MANAGEMENT_ABILITY_SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
-    management_limits(MANAGEMENT_ABILITY_CALL, 10_000, 0),
+    management_limits(
+        MANAGEMENT_ABILITY_ACCESS_CHOICES,
+        10_000,
+        CONSENT_PARK_LIMIT_MS,
+    ),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_GRANT, 0, ABILITY_GRANT_CONFIRM_MS),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_REVOKE, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_GET, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_LIST, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
@@ -1211,6 +1220,13 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 23] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_keyboard_fronting_stays_at_200_ms() {
+        assert_eq!(FRONTING_BRACKET_MS, 200);
+        #[cfg(target_os = "linux")]
+        assert_eq!(X11_TYPING_FRONTING_BRACKET_MS, 1_000);
+    }
 
     #[test]
     fn paced_text_limit_reserves_posting_overhead_within_45_seconds() {
@@ -1551,22 +1567,14 @@ mod tests {
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
             (MANAGEMENT_DISPLAY_READ, 3_000 + GRANT_LOOKUP_MS),
             (MANAGEMENT_SESSION_TURN_ENDED, GRANT_LOOKUP_MS),
+            (MANAGEMENT_ABILITY_ACCESS_CHOICES, 10_000 + STORE_MS),
             (
-                MANAGEMENT_ABILITY_DESCRIBE,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS,
+                MANAGEMENT_ABILITY_ACCESS_GRANT,
+                10_000 - CALL_RECORD_BEGIN_MS,
             ),
-            (
-                MANAGEMENT_ABILITY_SCOPE_CHOICES,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
-            (
-                MANAGEMENT_ABILITY_SETUP,
-                10_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
-            (
-                MANAGEMENT_ABILITY_CALL,
-                20_000 + EXIT_OBSERVATION_MS + BOUNDARY_SLACK_MS + 3 * STORE_MS,
-            ),
+            (MANAGEMENT_ABILITY_ACCESS_REVOKE, 2 * STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1768,10 +1776,11 @@ mod tests {
             (crate::private_content::QUERY, 0, 0),
             (cortexkit_role_tool_display::DISPLAY_READ, 0, 0),
             (management::SESSION_TURN_ENDED, 0, 0),
-            (crate::ability::DESCRIBE, 10_000, 0),
-            (crate::ability::SCOPE_CHOICES, 10_000, 0),
-            (crate::ability::SETUP, 10_000, CONSENT_PARK_LIMIT_MS),
-            (crate::ability::CALL, 10_000, 0),
+            (ability_access::CHOICES, 10_000, CONSENT_PARK_LIMIT_MS),
+            (ability_access::GRANT, 0, 290_000),
+            (ability_access::REVOKE, 0, 0),
+            (ability_access::GET, 0, 0),
+            (ability_access::LIST, 0, 0),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(expected.len(), MANAGEMENT_LIMITS.len());

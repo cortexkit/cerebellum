@@ -259,6 +259,47 @@ export CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION="app-use-fronting-review/v2@c
 # refusal.
 export CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION="takeover-pointer-fronting-review/v2@c1b894e8"
 
+# Linux desktop control (Wayland: no typing, pictures or mouse takeover). Each
+# key admits its own rows and was minted by SUBC after source review; the v2
+# re-mints are recorded in subconscious
+# .cortexkit/internal-docs/audits/2026-12-11-linux-key-remint-v2.md.
+#   - app identity: which installed program a running process is, from the
+#     package manager's record and the program file;
+#   - semantic: listing, reading, pressing, writing into fields and waiting
+#     through the accessibility bus, bound to the proven session and server;
+#   - X11 capture: pictures of one application's windows;
+#   - X11 takeover: agent mouse gestures and the attempt to release every
+#     pressed button (an attempt can be withheld or end unknown).
+# The README's Platforms section states what other programs on the same
+# account can still do; these keys depend on that text shipping with them.
+export CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION="linux-app-identity-review/v2@91b90fc2"
+export CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION="linux-semantic-review/v2@91b90fc2"
+export CEREBELLUM_LINUX_X11_CAPTURE_REVIEW_REVISION="linux-x11-capture-review/v2@6e416910"
+export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/v2@49e38318"
+#   - launch: opening a packaged app in its own systemd scope, refusing
+#     privilege helpers and terminal commands; minted after a hosted pass of
+#     the launch fixture at the release commit;
+#   - X11 fronting: bringing an app forward for typing and keys, and the
+#     bounded switch back, with the limits the README's "Typing on Linux
+#     (X11)" section states.
+export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@0efd5a84"
+export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/v2@0efd5a84"
+
+# The 30-minute takeover approval, on every platform: a person can approve
+# agent mouse and keyboard control for 30 minutes per agent instead of once
+# per action. Minted by SUBC after two re-reviews and Ufuk's approval of the
+# card wording (recorded in the same audit file as the Linux keys).
+export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approval-review/v1@c9386cc6"
+
+# Installed abilities from the catalog: the package host, the copy store, the
+# catalog consumer and its reconciler (including the strict archive and Wasm
+# checks before the card), and use reports. Minted by SUBC after its reviews
+# and re-reviews (audits/abilities-2-*.md, abil-paths-*.md), with Ufuk's
+# approval of the install and refusal text. The reviewed commit must stay an
+# ancestor of the release commit, and any later change under those paths goes
+# back to SUBC.
+export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
@@ -304,6 +345,9 @@ readonly ATTESTATIONS=(
   CEREBELLUM_APP_STATE_REVIEW_REVISION
   CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION
+  CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
+  # Installed ability execution.
+  CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
   CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION
   CEREBELLUM_RELEASE_SIGNING_TOPOLOGY_REVISION
@@ -417,6 +461,10 @@ target=$(rustc --print host-tuple)
 case "$target" in
   *-linux-*)   [[ -z $linux_review ]] || build_host=true; unset CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
   *-windows-*) [[ -z $windows_review ]] || build_host=true; unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION ;;
+  *-apple-darwin)
+    build_host=true
+    unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
+    unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY ;;
   *) unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
 esac
 if ! $build_host; then
@@ -432,9 +480,37 @@ for name in "${ATTESTATIONS[@]}"; do
   printf '    %-48s %s\n' "$name" "$value"
 done
 
-cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
-if $build_host; then
-  cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
+if [[ "$target" == *-linux-* ]]; then
+  source scripts/release/linux-zigbuild.sh
+  zig_tools=$(mktemp -d)
+  source scripts/lib/fail-closed-exit.sh
+  trap 'fail_closed_exit rm -rf -- "$zig_tools"' EXIT
+  install_release_zigbuild "$zig_tools" "$target"
+
+  cargo_target_dir=${CARGO_TARGET_DIR:-target}
+  packages=(cerebellum)
+  if $build_host; then
+    packages+=(cerebellum-native-host)
+  fi
+  images=()
+  for package in "${packages[@]}"; do
+    # Use Zig's glibc 2.28 sysroot, not the runner's glibc.
+    cargo zigbuild --release --locked --target "$target.2.28" --target-dir "$cargo_target_dir" \
+      -p "$package" --bin "ck-$package" "$@"
+    images+=("$cargo_target_dir/$target/release/ck-$package")
+  done
+  python3 scripts/release/check-glibc.py "${images[@]}"
+
+  # Stage only checked images at the paths used by signing and packaging.
+  mkdir -p "$cargo_target_dir/release"
+  for image in "${images[@]}"; do
+    install -m 755 -- "$image" "$cargo_target_dir/release/"
+  done
+else
+  cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
+  if $build_host; then
+    cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
+  fi
 fi
 
 echo
@@ -442,3 +518,4 @@ echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
 cargo run --release --locked -q -p cerebellum --example what_ships
+finished=1

@@ -28,6 +28,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
         let (pending, abandoned, transport_bytes) = self.transport.retained_metadata();
         let (requests, tracker_bytes) = tracker.map_or((0, 0), Tracker::retained_metadata);
+        let (read_requests, read_tracker_bytes) = self.read_settlement.retained_metadata();
+        let (requests, tracker_bytes) =
+            (requests + read_requests, tracker_bytes + read_tracker_bytes);
         let frames = self.frame_revisions.len().max(self.frame_documents.len());
         let peer_records = self.document_peers.len() + self.private_peer_origins.len();
         let sessions = self

@@ -1,7 +1,34 @@
 use super::*;
 
+pub(super) fn dispatch_acknowledgement(plan: &Value, input: bool) -> bool {
+    // The extension acknowledges the native selection plan before it sends
+    // any CDP commands. Only the extension's final reply can confirm input.
+    input
+        && !plan["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|step| step["method"] == input::NATIVE_SELECT_METHOD)
+}
+
+pub(super) fn configured_cdp_failure(
+    method: &str,
+    failure: &Option<(&'static str, i64, String)>,
+    input: &mut bool,
+) -> Option<Value> {
+    let (failing, code, message) = failure.as_ref()?;
+    if method == input::NATIVE_SELECT_METHOD
+        && matches!(*failing, "Page.createIsolatedWorld" | "DOM.resolveNode")
+    {
+        *input = false;
+    } else if *failing != method {
+        return None;
+    }
+    Some(json!({"code":code,"message":message}))
+}
+
 pub(super) fn runtime_result(inputs: &mut Vec<String>, reverted: bool) -> Value {
-    inputs.push("Runtime.callFunctionOn".into());
+    inputs.push(input::NATIVE_SELECT_METHOD.into());
     let value = if reverted {
         json!({"selectionConfirmed":false,"value":"ios","selectedIndex":0})
     } else {
@@ -46,7 +73,15 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
     assert_eq!(reply["value"], "mac");
     assert_eq!(reply["selectedIndex"], 1);
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, ["Runtime.callFunctionOn"]);
+    assert_eq!(state.inputs, [input::NATIVE_SELECT_METHOD]);
+    let selection = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .find(|step| step["method"] == input::NATIVE_SELECT_METHOD)
+        .unwrap();
+    assert_eq!(selection["frame_id"], "main");
+    assert_eq!(selection["params"], json!({"backendNodeId":4}));
     assert!(!state
         .commands
         .iter()
@@ -67,8 +102,49 @@ async fn reverted_native_option_reports_attempted_input_without_success() {
     assert!(reply.get("selectedIndex").is_none(), "{reply}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["Runtime.callFunctionOn"]
+        [input::NATIVE_SELECT_METHOD]
     );
+}
+
+#[tokio::test]
+async fn native_option_preparation_error_is_refused_without_dispatch() {
+    for method in ["Page.createIsolatedWorld", "DOM.resolveNode"] {
+        let (fixture, reply) = selection_with_cdp_error(method).await;
+        assert_eq!(reply["outcome"], "refused", "{method}: {reply}");
+        assert_eq!(reply["reason"], "cdp_error", "{method}: {reply}");
+        assert_eq!(reply["input_dispatched"], false, "{method}: {reply}");
+        assert_selection_journal(&fixture, "refused", false).await;
+    }
+}
+
+#[tokio::test]
+async fn native_option_error_after_dispatch_keeps_the_result_unknown() {
+    let (fixture, reply) = selection_with_cdp_error(input::NATIVE_SELECT_METHOD).await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_selection_journal(&fixture, "outcome_unknown", true).await;
+}
+
+async fn selection_with_cdp_error(method: &'static str) -> (Fixture, Value) {
+    let fixture = fixture();
+    let (_, _, args) = prepare(&fixture).await;
+    fixture.state.lock().unwrap().fail_method =
+        Some((method, -32000, "Chrome debugger command failed".into()));
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    (fixture, reply)
+}
+
+async fn assert_selection_journal(fixture: &Fixture, outcome: &str, dispatched: bool) {
+    let journal = fixture.planes.browser.journal_export_for_test().await;
+    let settlement = journal
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|row| row["detail"].clone())
+        .find(|detail| detail["browser"] == "user" && detail["action"] == "click")
+        .expect("click settlement was journaled");
+    assert_eq!(settlement["outcome"], outcome, "{settlement}");
+    assert_eq!(settlement["input_dispatched"], dispatched, "{settlement}");
 }
 
 #[tokio::test]
@@ -123,6 +199,18 @@ async fn native_option_still_checks_snapshot_person_and_click_tier() {
 }
 
 #[tokio::test]
+async fn revision_seven_refuses_native_selection_before_dispatch() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().extension_revision = Some(Some(7));
+    let (_, _, args) = prepare(&fixture).await;
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 8);
+    assert!(reply["remedy"].as_str().unwrap().contains("reload"));
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+}
+
+#[tokio::test]
 async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
     for revision in [4, 6] {
         let fixture = fixture();
@@ -130,7 +218,7 @@ async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
         let (_, _, args) = prepare(&fixture).await;
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-        assert_eq!(reply["detail"]["required_revision"], 7);
+        assert_eq!(reply["detail"]["required_revision"], 8);
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
 }

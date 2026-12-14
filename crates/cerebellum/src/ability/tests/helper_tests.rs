@@ -1,4 +1,8 @@
 use super::*;
+use crate::ability_grants::{
+    card_picks::{OfferedPicks, Target},
+    Reach,
+};
 use crate::{ability::helper::Helpers, ability_helper::*, terminal_arbiter::TerminalCause};
 use std::{
     collections::VecDeque,
@@ -12,6 +16,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{advance, Duration, Instant},
 };
+
+#[path = "helper_tests/offers.rs"]
+mod offers;
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -28,8 +35,11 @@ struct Config {
     status: PermissionStatus,
     prompting: bool,
     hang: bool,
+    hang_after_proceed: bool,
+    setup_status: Option<PermissionStatus>,
     fault: Fault,
     result: Value,
+    choice_replies: VecDeque<Option<Value>>,
     stop_at_prompt: Option<Arc<TerminalArbiter>>,
 }
 
@@ -41,8 +51,11 @@ impl Default for Config {
             status: PermissionStatus::Granted,
             prompting: false,
             hang: false,
+            hang_after_proceed: false,
+            setup_status: None,
             fault: Fault::None,
             result: json!({"items":[]}),
+            choice_replies: VecDeque::new(),
             stop_at_prompt: None,
         }
     }
@@ -185,13 +198,19 @@ impl FakeChannel {
             }),
             "proceed" => {
                 self.fake.request_apis.fetch_add(1, Ordering::SeqCst);
-                if !config.hang {
-                    self.reply(Reply::Setup {
-                        status: config.status,
-                    });
+                if !config.hang && !config.hang_after_proceed {
+                    let status = config.setup_status.unwrap_or(config.status);
+                    self.fake.config.lock().unwrap().status = status;
+                    self.reply(Reply::Setup { status });
                 }
             }
-            "call" | "choices" => self.reply(Reply::Result {
+            "choices" => {
+                let result = self.fake.config.lock().unwrap().choice_replies.pop_front();
+                if let Some(value) = result.unwrap_or(Some(config.result)) {
+                    self.reply(Reply::Result { value });
+                }
+            }
+            "call" => self.reply(Reply::Result {
                 value: config.result,
             }),
             _ => {}
@@ -254,18 +273,42 @@ impl AsyncWrite for FakeChannel {
 }
 
 fn fixture_helper(config: Config) -> (Planes, Arc<Fake>) {
+    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
+    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
+    let fake = install_helper(abilities, config);
+    (planes, fake)
+}
+
+fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
     let fake = Arc::new(Fake {
         config: Mutex::new(config),
         ..Default::default()
     });
-    let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
-    abilities.binding = Arc::new(Bound);
     abilities.helpers = Some(Helpers::new(
         "same-commit".into(),
         Arc::new(FakeLauncher(fake.clone())),
     ));
-    (planes, fake)
+    fake
+}
+
+impl AbilityPlane {
+    pub(crate) fn for_access_setup_tests(unavailable: bool) -> Self {
+        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
+        install_helper(
+            &mut abilities,
+            Config {
+                status: if unavailable {
+                    PermissionStatus::SourceMissing
+                } else {
+                    PermissionStatus::Undecided
+                },
+                prompting: true,
+                setup_status: Some(PermissionStatus::Denied),
+                ..Config::default()
+            },
+        );
+        abilities
+    }
 }
 
 fn setup_request(token: Token) -> Value {
@@ -665,6 +708,89 @@ async fn helper_older_os_describe_keeps_os_reason_over_missing_revision_and_hung
         }
         assert!(rows(&planes).await.is_empty());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() {
+    use cerebellum_ability::page::{build_choices_page, ScopeChoice};
+
+    let token = Token::Calendar;
+    let raw_cursor = build_choices_page(
+        token,
+        "calendar",
+        Some(1),
+        None,
+        ["a", "b"].map(|id| ScopeChoice {
+            id: id.into(),
+            label: "Work".into(),
+            kind: None,
+            account: None,
+        }),
+    )
+    .unwrap()
+    .next_cursor
+    .unwrap();
+    let first =
+        json!({"choices":[{"id":"a","label":"Work","account":"iCloud"}],"next_cursor":raw_cursor});
+    let second = json!({"choices":[{"id":"b","label":"Work","account":"Outlook"}]});
+    let (planes, fake) = fixture_helper(Config {
+        choice_replies: [
+            Some(first.clone()),
+            Some(second.clone()),
+            Some(first.clone()),
+            Some(second),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let request = json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar","limit":1}});
+    assert_eq!(
+        body(&reserved(&planes, request.clone()).await),
+        json!({
+            "choices":[{"id":"a","label":"Work (iCloud)"}],"next_cursor":raw_cursor
+        })
+    );
+    let mut continuation = request.clone();
+    continuation["params"]["cursor"] = json!(raw_cursor);
+    assert_eq!(
+        body(&reserved(&planes, continuation).await),
+        json!({
+            "choices":[{"id":"b","label":"Work (Outlook)"}]
+        })
+    );
+    let cursors: Vec<_> = fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "choices")
+        .map(|frame| frame["cursor"].clone())
+        .collect();
+    assert_eq!(
+        cursors,
+        [
+            Value::Null,
+            json!(raw_cursor),
+            Value::Null,
+            json!(raw_cursor)
+        ]
+    );
+
+    for bad in [
+        json!({"choices":[{"id":"b","label":"Work","account":5}]}),
+        json!({"choices":[{"id":"b","label":"Work","provider":"Outlook"}]}),
+        first.clone(),
+    ] {
+        fake.config.lock().unwrap().choice_replies = [Some(first.clone()), Some(bad)].into();
+        let response = body(&reserved(&planes, request.clone()).await);
+        assert_eq!(response["code"], "ability_source_failed");
+        assert!(response.get("choices").is_none());
+    }
+
+    fake.config.lock().unwrap().choice_replies = [Some(first), None].into();
+    let response = body(&reserved(&planes, request).await);
+    assert_eq!(response["code"], "ability_source_timeout");
+    assert!(response.get("choices").is_none());
 }
 
 #[tokio::test]

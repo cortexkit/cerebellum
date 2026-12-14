@@ -8,6 +8,7 @@ use subc_protocol::{Frame, FrameType};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 
+use crate::ability_catalog::marker_watch::Triggers;
 use crate::budgets::EGRESS_SEND_MS;
 use crate::{write_frame, ModuleError, EGRESS_BUFFER};
 
@@ -27,6 +28,7 @@ pub(crate) struct ConnectionDeadlines {
 pub(crate) struct PendingDelivery {
     end: tokio::time::Instant,
     display_read: Option<DisplayReadReply>,
+    ready_prefetch: Option<([u8; 32], Arc<Triggers>)>,
 }
 
 struct DisplayReadReply {
@@ -52,6 +54,7 @@ impl ConnectionDeadlines {
             .or_insert(PendingDelivery {
                 end,
                 display_read: None,
+                ready_prefetch: None,
             });
         self.changed.notify_waiters();
     }
@@ -74,6 +77,24 @@ impl ConnectionDeadlines {
         let read = pending.get(&request_id(frame))?.display_read.as_ref()?;
         let digest: [u8; 32] = Sha256::digest(&frame.body).into();
         (digest == read.body_digest).then(|| read.id.clone())
+    }
+
+    // The request worker only queues a response. Arbitration or a write error
+    // can still prevent it from being sent, so wake reconciliation after flush.
+    pub(crate) fn track_ready_prefetch(&self, reply: &Frame, triggers: Arc<Triggers>) {
+        if let Some(pending) = self.pending.lock().unwrap().get_mut(&request_id(reply)) {
+            pending.ready_prefetch = Some((Sha256::digest(&reply.body).into(), triggers));
+        }
+    }
+
+    fn prepare_ready_prefetch(&self, frame: &Frame) -> Option<Arc<Triggers>> {
+        if frame.header.ty != FrameType::Response {
+            return None;
+        }
+        let pending = self.pending.lock().unwrap();
+        let (expected, triggers) = pending.get(&request_id(frame))?.ready_prefetch.as_ref()?;
+        let digest: [u8; 32] = Sha256::digest(&frame.body).into();
+        (digest == *expected).then(|| triggers.clone())
     }
 
     pub(crate) fn delivered(&self, requests: &[RequestId]) {
@@ -207,8 +228,10 @@ where
     let mut delivered = Vec::new();
     let mut displays = Vec::new();
     let mut display_reads = Vec::new();
+    let mut ready_prefetches = Vec::new();
     if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
         delivered.push(request_id(&frame));
+        ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
         if let Some(display) = deadlines.display.get() {
             displays.extend(display.prepare(&frame));
             display_reads.extend(deadlines.prepare_display_read(&frame));
@@ -226,6 +249,7 @@ where
         };
         if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
             delivered.push(request_id(&frame));
+            ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
             if let Some(display) = deadlines.display.get() {
                 displays.extend(display.prepare(&frame));
                 display_reads.extend(deadlines.prepare_display_read(&frame));
@@ -240,6 +264,9 @@ where
         .await
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     deadlines.delivered(&delivered);
+    for triggers in ready_prefetches {
+        triggers.prefetch_sent();
+    }
     if let Some(records) = deadlines.display.get() {
         for id in display_reads {
             records.confirm_read(id);

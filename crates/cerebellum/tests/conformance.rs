@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use subc_control::{ClientControlRequest, ClientControlResponse};
+use subc_control::{CatalogState, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
     ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -100,8 +100,12 @@ async fn hello_body_matches_wire_v2_contract() {
         .find(|role| role["role"] == "tool_provider")
         .expect("a tool_provider role");
     let tools = tool_role["tools"].as_array().unwrap();
-    assert!(
-        tools.is_empty(),
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["ability_use"],
         "absent browser config advertises no browser tool"
     );
 
@@ -119,7 +123,13 @@ async fn manifest_omits_browser_capabilities_without_browser_configuration() {
     let ProviderRole::ToolProvider { tools, .. } = &manifest.provides[0] else {
         panic!("expected ToolProvider");
     };
-    assert!(tools.is_empty());
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ability_use"]
+    );
 }
 
 /// A first-party route.bind (Direct principal) is acked with a RouteBindAck
@@ -924,6 +934,13 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         .provides
         .iter()
         .any(|name| name == "permissions/v1"));
+    assert!(entry
+        .capabilities
+        .as_ref()
+        .unwrap()
+        .provides
+        .iter()
+        .any(|name| name == "grant-revoke/v1"));
     // The supervising module checks for this before it reports turn endings.
     assert!(entry
         .capabilities
@@ -951,10 +968,11 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             .collect::<Vec<_>>(),
         [
             cortexkit_role_tool_display::DISPLAY_READ,
-            "ability.describe",
-            "ability.scope_choices",
-            "ability.setup",
-            "ability.call",
+            "ability_access.choices",
+            "ability_access.grant",
+            "ability_access.revoke",
+            "ability_access.get",
+            "ability_access.list",
             "grants.would_ask",
             "computer.open_target",
             "computer.list_app_grants",
@@ -990,11 +1008,14 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     let names: std::collections::BTreeSet<_> =
         tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.iter().all(|name| name.starts_with("browser")),
+        names
+            .iter()
+            .all(|name| name.starts_with("browser") || *name == "ability_use"),
         "{names:?}"
     );
     assert!(names.contains("browser.status"), "{names:?}");
     assert!(names.contains("browser_use"), "{names:?}");
+    assert!(names.contains("ability_use"), "{names:?}");
 
     let route = open_live_route(&mut client).await;
 
@@ -1152,6 +1173,7 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         "browser.click_point",
         "browser.scroll",
         "browser_use",
+        "ability_use",
     ] {
         assert!(
             registered.contains(&expected),
@@ -1170,8 +1192,8 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
 
     assert_eq!(
         registered.len(),
-        11,
-        "expected ten browser tools and the flat browser_use adapter: {registered:?}"
+        12,
+        "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
     );
 
     // Close the client before the daemon and module guards are dropped so the
@@ -1539,14 +1561,14 @@ async fn send_control_request(
         .expect("real subc connection remains open")
 }
 
-/// Poll the daemon catalog until cerebellum registers.
+/// Poll until cerebellum registers, not just until its installed entry appears.
 ///
 /// The bound is wall-clock rather than an iteration count.  An iteration count
 /// silently encodes an assumption about how long one poll takes, and this test
 /// spawns a real daemon and a real module process while the rest of the
 /// workspace suite competes for the same cores -- exactly when a poll is
 /// slowest.  A generous wall-clock deadline costs nothing on an idle machine
-/// (the loop returns as soon as the module appears) and still fails a genuinely
+/// (the loop returns as soon as the module registers) and still fails a genuinely
 /// unregistrable module, just later.
 async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlResponse {
     let deadline = std::time::Instant::now() + HANG_GUARD;
@@ -1565,7 +1587,9 @@ async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlRes
         assert_eq!(frame.header.ty, FrameType::Response);
         let response: ClientControlResponse = serde_json::from_slice(&frame.body).unwrap();
         if let ClientControlResponse::CatalogList { modules, .. } = &response {
-            if modules.iter().any(|module| module.module_id == MODULE_ID) {
+            if modules.iter().any(|module| {
+                module.module_id == MODULE_ID && module.state == Some(CatalogState::Running)
+            }) {
                 return response;
             }
         }

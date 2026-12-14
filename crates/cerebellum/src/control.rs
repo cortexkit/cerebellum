@@ -116,22 +116,22 @@ impl RouteBindings {
         }
     }
 
-    /// Whether any bound route carries this conversation. Two routes may carry
-    /// one conversation, so a conversation ends only when its last route does.
+    /// Only a route admitted to act in a conversation can keep it alive.
+    /// Another caller's bind may carry the same string as an attribution label.
     pub(super) fn carries_conversation(&self, conversation_key: &str) -> bool {
         self.inner.read().ok().is_some_and(|routes| {
-            routes
-                .values()
-                .any(|facts| facts.identity.conversation_key == conversation_key)
+            routes.values().any(|facts| {
+                facts.admits_session_calls() && facts.identity.conversation_key == conversation_key
+            })
         })
     }
 
-    /// Whether any bound route was stamped with this session scope.
+    /// Whether any admitted session route was stamped with this scope.
     pub(super) fn carries_scope(&self, key: &scope_watch::ScopeKey) -> bool {
         !self.conversations_under_scope(key).is_empty()
     }
 
-    /// The conversations of the bound routes stamped with this session scope.
+    /// The admitted conversations of the routes stamped with this session scope.
     pub(super) fn conversations_under_scope(
         &self,
         key: &scope_watch::ScopeKey,
@@ -141,6 +141,7 @@ impl RouteBindings {
             .map(|routes| {
                 routes
                     .values()
+                    .filter(|facts| facts.admits_session_calls())
                     .filter(|facts| facts.scope.as_ref().is_some_and(|stamp| key.names(stamp)))
                     .map(|facts| facts.identity.conversation_key.clone())
                     .collect()
@@ -157,6 +158,7 @@ impl RouteBindings {
             .read()
             .expect("route bindings lock poisoned")
             .iter()
+            .filter(|(_, facts)| facts.admits_session_calls())
             .filter(|(_, facts)| {
                 facts.scope.as_ref().is_some_and(|stamp| {
                     stamp.kind == subc_protocol::scope::ScopeKind::Head && key.names(stamp)
@@ -172,8 +174,7 @@ pub(super) async fn handle_control_request(
     writer: &mpsc::Sender<Frame>,
     health_state: &Arc<HealthState>,
     route_bindings: &Arc<RouteBindings>,
-    call_record_workers: Option<&CallRecordWorkers>,
-    private_content: Option<&private_content::PrivateContent>,
+    planes: Option<&Planes>,
 ) -> Result<(), ModuleError> {
     let request = match serde_json::from_slice::<ModuleControlRequest>(&frame.body) {
         Ok(request) => request,
@@ -209,6 +210,56 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
+            let surface = RouteSurface::from_target(&target);
+            let catalog_consumer = surface == RouteSurface::CatalogConsumer;
+            if catalog_consumer && !ability_catalog::caller_admitted(principal.as_ref()) {
+                let error = ability_catalog::caller_forbidden();
+                return send_route_error(
+                    writer,
+                    frame.header.ver,
+                    0,
+                    0,
+                    frame.header.corr,
+                    &error.code,
+                    &error.message,
+                )
+                .await;
+            }
+            let runner_head = if surface == RouteSurface::Tools
+                && principal
+                    .as_ref()
+                    .is_some_and(cerebellum_core::principal::is_session_runner)
+            {
+                if scope
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker)
+                {
+                    return send_route_error(
+                        writer,
+                        frame.header.ver,
+                        0,
+                        0,
+                        frame.header.corr,
+                        SESSION_CALLER_NOT_ADMITTED,
+                        "a runner's worker scope is not served browser, computer or ability tools",
+                    )
+                    .await;
+                }
+                if !scope.as_ref().is_some_and(|stamp| {
+                    cerebellum_core::identity::runner_head_scope_admitted(stamp, &principal)
+                }) {
+                    return send_principal_denied(
+                        writer,
+                        frame.header.ver,
+                        frame.header.corr,
+                        &principal,
+                    )
+                    .await;
+                }
+                true
+            } else {
+                false
+            };
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
@@ -218,6 +269,7 @@ pub(super) async fn handle_control_request(
             // First-party binds are admitted without it, and they are the busiest
             // binders, so they must not drive catalog re-reads.
             let view_reader = !trust.is_first_party()
+                && !runner_head
                 && route_bindings
                     .display
                     .admits_view_reader(principal.as_ref(), &target)
@@ -231,6 +283,7 @@ pub(super) async fn handle_control_request(
             }
             if private_content::is_broca(&principal)
                 && !private_content::bind_admitted(&principal, &target)
+                && !runner_head
             {
                 return send_principal_denied(
                     writer,
@@ -247,6 +300,7 @@ pub(super) async fn handle_control_request(
                 cerebellum_core::identity::codemode_carrier_candidate(stamp, &principal, &mode)
             });
             if !trust.is_first_party()
+                && !runner_head
                 && !run_candidate
                 && !scope.as_ref().is_some_and(|stamp| {
                     cerebellum_core::identity::flow_carrier_admitted(stamp, &principal)
@@ -254,6 +308,8 @@ pub(super) async fn handle_control_request(
                 && !permissions::bind_admitted(&principal, &target)
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)
+                && !catalog_consumer
+                && !management_dispatch::ability_access::bind_admitted(&principal, &target)
                 && !view_reader
             {
                 return send_principal_denied(
@@ -274,6 +330,7 @@ pub(super) async fn handle_control_request(
                         &principal,
                         scope.as_ref(),
                         admission_facts.as_ref(),
+                        surface,
                     )
                 })
             {
@@ -328,6 +385,12 @@ pub(super) async fn handle_control_request(
             // delegation. Retaining it also lets call records name the scope
             // and lets its owner withdraw calls when the scope is revoked.
             .with_scope(scope);
+            if let Ok(peer) =
+                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
+            {
+                accepted_facts.operator_app = peer.operator_app;
+                accepted_facts.peer_build = peer.peer_build;
+            }
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
             if let Some(head) = head {
@@ -337,12 +400,7 @@ pub(super) async fn handle_control_request(
             // Accept the bind — capability scope is checked at dispatch time.
             ModuleControlResponse::RouteBindAck {}
         }
-        ModuleControlRequest::HealthCheck {} => health_report(
-            health_state,
-            route_bindings,
-            call_record_workers,
-            private_content,
-        ),
+        ModuleControlRequest::HealthCheck {} => health_report(health_state, route_bindings, planes),
     };
     send_control_response(&frame, writer, response_body).await
 }
@@ -350,8 +408,7 @@ pub(super) async fn handle_control_request(
 pub(super) fn health_report(
     health_state: &HealthState,
     route_bindings: &RouteBindings,
-    call_record_workers: Option<&CallRecordWorkers>,
-    private_content: Option<&private_content::PrivateContent>,
+    planes: Option<&Planes>,
 ) -> ModuleControlResponse {
     // The health report reads published gauges without waiting on dispatch.
     let mut report = with_process_gauges(health_state.report());
@@ -361,13 +418,25 @@ pub(super) fn health_report(
     } = &mut report
     {
         metrics.insert("toolDisplay".into(), route_bindings.display.metrics());
+        let (invalid_copy, sweep_failed) = crate::ability_catalog::copy_store::health_counts();
+        metrics.insert(
+            crate::ability_catalog::copy_store::CopyInvalid::CODE.into(),
+            json!(invalid_copy),
+        );
+        metrics.insert("ability_copy_sweep_failed".into(), json!(sweep_failed));
+        crate::ability_catalog::reconcile::add_health_metrics(metrics);
+        crate::ability_catalog::marker_watch::add_health_metrics(metrics);
+        if let Some(catalog) = planes.and_then(|planes| planes.catalog.as_deref()) {
+            catalog.add_package_health_metrics(metrics);
+        }
+        crate::ability_runtime::add_health_metrics(metrics);
         metrics.insert(
             "privateContentStore".into(),
-            json!(private_content.map_or("not_opened", |store| store.health())),
+            json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
         );
     }
-    if let Some(workers) = call_record_workers {
-        report = workers.health_report(report);
+    if let Some(planes) = planes {
+        report = planes.call_record_workers.health_report(report);
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
@@ -647,6 +716,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         metrics.insert("turnEndedLastAtMs".into(), last_at_ms);
         USER_BROWSER_CONNECTION_GAUGES.insert_into(metrics);
         event_publish::gauges().insert_into(metrics);
+        crate::grant_revokes::insert_health(metrics);
         #[cfg(any(target_os = "macos", test))]
         crate::turn_hints::HINT_GAUGES.insert_into(metrics);
         metrics.insert(

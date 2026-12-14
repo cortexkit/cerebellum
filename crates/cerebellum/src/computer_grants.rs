@@ -645,6 +645,12 @@ enum Subject {
     Takeover {
         conversation_key: String,
     },
+    #[cfg(takeover_timed_approval_reviewed)]
+    TimedTakeover {
+        id: String,
+        scope: crate::cingulate_client::live_call::SessionKey,
+        conversation_key: String,
+    },
     /// One login consent card: a login capability called with exactly these
     /// parameters in this conversation.
     Login {
@@ -685,6 +691,8 @@ impl Subject {
                 ..
             } => subject::app_control(conversation_key, &process.card_target()),
             Self::Takeover { conversation_key } => subject::takeover(conversation_key),
+            #[cfg(takeover_timed_approval_reviewed)]
+            Self::TimedTakeover { id, .. } => subject::timed_takeover(id),
             Self::Login {
                 conversation_key,
                 capability,
@@ -715,6 +723,10 @@ impl Subject {
         match self {
             #[cfg(any(windows, test))]
             Self::AppProcess {
+                conversation_key, ..
+            } => conversation_key,
+            #[cfg(takeover_timed_approval_reviewed)]
+            Self::TimedTakeover {
                 conversation_key, ..
             } => conversation_key,
             Self::App {
@@ -762,9 +774,35 @@ impl RouteLiveness for AlwaysOpenRoute {
     }
 }
 
+/// Identity resolved before an ability block enters the computer plane.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedApp {
+    Process(cerebellum_computer::platform::ProcessGrant),
+    Installed {
+        path: std::path::PathBuf,
+        bundle_identity: String,
+        signer: InstalledSigner,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InstalledSigner {
+    pub(crate) signed: bool,
+    pub(crate) ad_hoc: bool,
+    pub(crate) team_id: Option<String>,
+    pub(crate) designated_requirement: Option<String>,
+    pub(crate) apple_anchored: bool,
+}
+
 /// Everything a call needs to ask for a grant and wait for the answer.
+#[derive(Clone)]
 pub struct ConsentContext {
     pub caller: GrantCaller,
+    pub(crate) expected_app: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
+    pub(crate) ability_apps: Option<Vec<crate::ability_grants::AppReach>>,
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
+    pub(crate) approvals: crate::settings::ApprovalSettings,
     /// A flow (see `AcceptedBindFacts::flow_id`) has no person to ask: it may use
     /// its owner's persistent app grants, but never raises a consent question.
     pub unattended: bool,
@@ -786,6 +824,38 @@ pub struct ConsentContext {
 }
 
 impl ConsentContext {
+    pub(crate) fn check_expected_app(
+        &self,
+        observed: Option<&ExpectedApp>,
+    ) -> Result<(), ConsentRefusal> {
+        let Some(expected) = &self.expected_app else {
+            return Ok(());
+        };
+        expected.check(observed).map_err(|refusal| {
+            crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+            ConsentRefusal::Unavailable {
+                reason: "app_identity_unreadable",
+                remedy: "the application changed before dispatch; retry",
+            }
+        })
+    }
+
+    pub(crate) fn check_process(
+        &self,
+        observed: Option<&cerebellum_computer::platform::ProcessGrant>,
+    ) -> Result<(), ConsentRefusal> {
+        if self.expected_app.is_none() {
+            return Ok(());
+        }
+        self.check_expected_app(observed.cloned().map(ExpectedApp::Process).as_ref())
+    }
+
+    pub(crate) fn expects_process(&self) -> bool {
+        self.expected_app
+            .as_ref()
+            .is_some_and(|app| matches!(app.expected(), ExpectedApp::Process(_)))
+    }
+
     pub fn new(
         caller: GrantCaller,
         carrier: Option<Arc<dyn QuestionCarrier>>,
@@ -795,6 +865,11 @@ impl ConsentContext {
     ) -> Self {
         Self {
             caller,
+            expected_app: None,
+            ability_apps: None,
+            #[cfg(takeover_timed_approval_reviewed)]
+            timed_worker_scopes: None,
+            approvals: Default::default(),
             carrier,
             route,
             drain,
@@ -873,11 +948,13 @@ impl GrantAdmission {
 ///
 /// Its fields are private so nothing outside this module can build one: the
 /// token inside is the dispatch path's proof that the person agreed, and it
-/// is reachable only through [`ComputerGrants::require_takeover_dispatch`].
+/// is reachable only through ComputerGrants' takeover admission methods.
 #[derive(Debug)]
 pub struct TakeoverDispatch {
     admission: GrantAdmission,
     token: OnceDispatchToken,
+    #[cfg(takeover_timed_approval_reviewed)]
+    timed: Option<Box<timed_takeover::Approval>>,
 }
 
 impl TakeoverDispatch {
@@ -890,6 +967,18 @@ impl TakeoverDispatch {
     /// Hand the token to the one dispatch it was minted for.
     pub fn into_token(self) -> OnceDispatchToken {
         self.token
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn timed(&self) -> bool {
+        self.timed.is_some()
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn into_timed_parts(
+        self,
+    ) -> (OnceDispatchToken, Option<Box<timed_takeover::Approval>>) {
+        (self.token, self.timed)
     }
 }
 
@@ -1092,6 +1181,7 @@ type SettledWatch = watch::Receiver<Settled>;
 
 /// A question put to the person and not yet answered.
 struct OpenQuestion {
+    device_check: bool,
     #[cfg(any(windows, test))]
     process_code: Option<Arc<dyn AppCode>>,
     holder: Option<crate::agent_grants::GrantHolder>,
@@ -1125,6 +1215,8 @@ struct RememberedLoginAnswer {
 
 #[derive(Default)]
 struct GrantState {
+    #[cfg(takeover_timed_approval_reviewed)]
+    timed_takeover: timed_takeover::Approvals,
     conversation_app_denies: HashSet<(String, String)>,
     #[cfg(any(windows, test))]
     process_approvals: HashMap<
@@ -1142,7 +1234,7 @@ struct GrantState {
     /// Removed pending records stay available to joining callers while their
     /// elected caller stores the grant and marks the desk record applied.
     applying: HashMap<String, OpenQuestion>,
-    open_by_subject: HashMap<Subject, String>,
+    open_by_subject: HashMap<(Subject, bool), String>,
     /// Late answers to login cards, by the card's subject.
     login_answers: HashMap<Subject, RememberedLoginAnswer>,
     /// How long a login call waits in place; [`CONSENT_PARK_LIMIT`] unless a
@@ -1168,6 +1260,18 @@ enum Standing {
 }
 
 /// Every computer grant this module holds, and the questions it is waiting on.
+#[cfg_attr(
+    not(takeover_timed_approval_reviewed),
+    doc = r#"
+Without the takeover review key, the timed approval module does not
+compile into the build. Its settings entry point is not available:
+
+```compile_fail,E0599
+use cerebellum::computer_grants::ComputerGrants;
+ComputerGrants::in_memory().set_takeover_timed(true);
+```
+"#
+)]
 pub struct ComputerGrants {
     agent_grants: Arc<crate::agent_grants::AgentGrants>,
     machine_uuid: Option<String>,
@@ -1280,7 +1384,9 @@ impl ComputerGrants {
             .live_rows(Some(agent_project_id), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
-                    matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
+                    !row.setting_issued()
+                        && self.agent_grants.reusable(row)
+                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
                                 == crate::agent_grants::GrantSubject::App(bundle.into())
@@ -1302,7 +1408,9 @@ impl ComputerGrants {
             .live_rows(Some(agent), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
-                    matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
+                    !row.setting_issued()
+                        && self.agent_grants.reusable(row)
+                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
                         && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
                             || (row.subject
                                 == crate::agent_grants::GrantSubject::App(bundle.into())
@@ -1316,7 +1424,7 @@ impl ComputerGrants {
         let _ = (conversation, bundle);
     }
 
-    fn standing(&self, caller: &GrantCaller, need: &GrantNeed) -> Standing {
+    fn standing(&self, caller: &GrantCaller, need: &GrantNeed, unattended: bool) -> Standing {
         if let GrantNeed::App {
             bundle_identity, ..
         } = need
@@ -1340,7 +1448,13 @@ impl ComputerGrants {
             Err(error) => return Standing::IdentityUnreadable(error),
             Ok(None) => {}
         }
-        if let Some(used) = self.authorizing_row(caller, need) {
+        if let Some(used) = caller.holder.as_ref().and_then(|holder| {
+            self.agent_grants.authorize_filtered(
+                holder,
+                crate::agent_grants::GrantDemand::computer(need),
+                |row| !unattended || !row.setting_issued(),
+            )
+        }) {
             return Standing::Granted(used);
         }
         let subject = Subject::of(caller, need);
@@ -1361,6 +1475,7 @@ impl ComputerGrants {
                     .unwrap_or_default();
                 for row in rows.iter().filter(|row| {
                     caller.holder.as_ref() == Some(&row.holder)
+                        && self.agent_grants.reusable(row)
                         && row.subject
                             == crate::agent_grants::GrantSubject::App(bundle_identity.clone())
                 }) {
@@ -1381,7 +1496,11 @@ impl ComputerGrants {
                     return Standing::SignatureChanged;
                 }
                 let state = lock(&self.state);
-                match state.open_by_subject.get(&subject) {
+                match state
+                    .open_by_subject
+                    .get(&(subject.clone(), false))
+                    .or_else(|| state.open_by_subject.get(&(subject, true)))
+                {
                     Some(_) => Standing::Asking,
                     None => Standing::Unasked,
                 }
@@ -1393,7 +1512,11 @@ impl ComputerGrants {
                 if state.takeover_denies.contains(&caller.conversation_key) {
                     return Standing::Denied;
                 }
-                match state.open_by_subject.get(&subject) {
+                match state
+                    .open_by_subject
+                    .get(&(subject.clone(), false))
+                    .or_else(|| state.open_by_subject.get(&(subject, true)))
+                {
                     Some(_) => Standing::Asking,
                     None => Standing::Unasked,
                 }
@@ -1434,7 +1557,7 @@ impl ComputerGrants {
     }
 
     fn holds_for(&self, caller: &GrantCaller, need: &GrantNeed, _track_process: bool) -> bool {
-        match self.standing(caller, need) {
+        match self.standing(caller, need, false) {
             Standing::Granted(_) => true,
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if process.is_live() => {
@@ -1448,11 +1571,39 @@ impl ComputerGrants {
     }
 
     /// Admit one call under an existing grant or a card answered while held.
+    pub(crate) async fn require_process(
+        self: &Arc<Self>,
+        process: &cerebellum_computer::platform::ProcessGrant,
+        need: &GrantNeed,
+        context: &ConsentContext,
+        cancel: &CancelHandle,
+    ) -> Result<GrantAdmission, ConsentRefusal> {
+        context.check_process(Some(process))?;
+        Box::pin(self.require(need, context, cancel)).await
+    }
+
     pub async fn require(
         self: &Arc<Self>,
         need: &GrantNeed,
         context: &ConsentContext,
         cancel: &CancelHandle,
+    ) -> Result<GrantAdmission, ConsentRefusal> {
+        self.require_inner(
+            need,
+            context,
+            cancel,
+            #[cfg(takeover_timed_approval_reviewed)]
+            None,
+        )
+        .await
+    }
+
+    async fn require_inner(
+        self: &Arc<Self>,
+        need: &GrantNeed,
+        context: &ConsentContext,
+        cancel: &CancelHandle,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<GrantAdmission, ConsentRefusal> {
         if context.agent_run && matches!(need, GrantNeed::Takeover) {
             return Err(ConsentRefusal::Unavailable {
@@ -1468,7 +1619,19 @@ impl ComputerGrants {
         }
         let caller = &context.caller;
         let mut signature_changed = false;
-        match self.standing(caller, need) {
+        let mut standing = self.standing(caller, need, context.unattended);
+        if matches!(standing, Standing::Unasked | Standing::Asking)
+            && caller.holder.as_ref().is_some_and(|holder| {
+                self.agent_grants.covered_while_draining(
+                    holder,
+                    &crate::agent_grants::GrantDemand::computer(need),
+                )
+            })
+        {
+            self.agent_grants.revoke_drain.wait().await;
+            standing = self.standing(caller, need, context.unattended);
+        }
+        match standing {
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if !context.unattended => {
                 if let (Some(carrier), Some(terminal)) =
@@ -1487,7 +1650,7 @@ impl ComputerGrants {
             Standing::Granted(used) => {
                 if let (Some(carrier), Some(id), Some(terminal)) = (
                     &context.carrier,
-                    used.row().card_ref.as_deref(),
+                    used.row().elicitation_ref(),
                     crate::TerminalArbiter::current(),
                 ) {
                     terminal.track_consent(carrier.desk(), id);
@@ -1505,6 +1668,17 @@ impl ComputerGrants {
                 })
             }
             Standing::IdentityUnreadable(unreadable) => return Err(unreadable.refusal()),
+            Standing::Unasked
+                if context.approvals.signed_apps && !context.unattended && !context.agent_run =>
+            {
+                if let Some(used) = self.grant_signed_app(caller, need) {
+                    crate::grant_enforcement::track(&used);
+                    return Ok(GrantAdmission {
+                        row: Some(used),
+                        ..GrantAdmission::default()
+                    });
+                }
+            }
             Standing::Asking | Standing::Unasked => {}
             Standing::SignatureChanged => {
                 signature_changed = true;
@@ -1541,6 +1715,9 @@ impl ComputerGrants {
             .session(&live)
             .await
             .map_err(|error| card_refusal(&CardEnding::of_refusal(&error)))?;
+        session
+            .check_device_presence(context.approvals.device_check)
+            .map_err(|ending| card_refusal(&ending))?;
         let identity = match need {
             GrantNeed::App { code, .. } => {
                 Some(code.identity().map_err(|unreadable| unreadable.refusal())?)
@@ -1562,6 +1739,9 @@ impl ComputerGrants {
                 &mut session,
                 identity,
                 signature_changed,
+                context.approvals.device_check,
+                #[cfg(takeover_timed_approval_reviewed)]
+                timed_takeover,
             )
             .await?;
         if crate::codemode::active() {
@@ -1655,7 +1835,9 @@ impl ComputerGrants {
                 if executor != Some(waiter.id) {
                     return Err(ConsentRefusal::GrantedNotExecuted);
                 }
-                let Some(used) = self.authorizing_row(caller, need) else {
+                let used = crate::grant_revokes::IN_CALL_ANSWER
+                    .sync_scope(waiter.ask_id.clone(), || self.authorizing_row(caller, need));
+                let Some(used) = used else {
                     let _ = desk.finish_execution(
                         &waiter.ask_id,
                         Execution::ApprovedNotExecuted,
@@ -1716,18 +1898,46 @@ impl ComputerGrants {
     /// Admit a real-pointer dispatch under a whole-computer row, asking and
     /// waiting for its answer when the caller holds no covering row.
     ///
-    /// This is the only place a [`OnceDispatchToken`] is made: the global
-    /// dispatch path refuses to post without one, so a token is the proof
-    /// that the person agreed to hand over the pointer. Only a takeover
-    /// answer admits it; an app grant never does.
+    /// The global dispatch path refuses to post without a [`OnceDispatchToken`].
+    /// The ordinary takeover check can use a whole-computer permission or an
+    /// answer to this call's card; an app grant alone never admits takeover.
     pub async fn require_takeover_dispatch(
         self: &Arc<Self>,
         action: cerebellum_core::consent::TakeoverAction,
         context: &ConsentContext,
         cancel: &CancelHandle,
     ) -> Result<TakeoverDispatch, ConsentRefusal> {
-        let admission = self.require(&GrantNeed::Takeover, context, cancel).await?;
+        self.require_takeover_dispatch_inner(
+            action,
+            context,
+            cancel,
+            #[cfg(takeover_timed_approval_reviewed)]
+            None,
+        )
+        .await
+    }
+
+    async fn require_takeover_dispatch_inner(
+        self: &Arc<Self>,
+        action: cerebellum_core::consent::TakeoverAction,
+        context: &ConsentContext,
+        cancel: &CancelHandle,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
+    ) -> Result<TakeoverDispatch, ConsentRefusal> {
+        let admission = self
+            .require_inner(
+                &GrantNeed::Takeover,
+                context,
+                cancel,
+                #[cfg(takeover_timed_approval_reviewed)]
+                timed_takeover,
+            )
+            .await?;
         Ok(TakeoverDispatch {
+            #[cfg(takeover_timed_approval_reviewed)]
+            timed: timed_takeover
+                .filter(|_| admission.waited && admission.row.is_none())
+                .map(timed_takeover::Question::approval),
             admission,
             token: OnceDispatchToken::admitted_by_takeover_grant(action),
         })
@@ -1787,7 +1997,7 @@ impl ComputerGrants {
                 if let Some(answer) = state.login_answers.get(&subject) {
                     return LoginConsent::Ended(answer.answer.clone());
                 }
-                join_open(&mut state, &subject)
+                join_open(&mut state, &(subject.clone(), false))
             };
             let (ask_id, id, settled, completion) = match joined {
                 Some(joined) => joined,
@@ -1831,6 +2041,7 @@ impl ComputerGrants {
                     state.questions.insert(
                         ask_id.clone(),
                         OpenQuestion {
+                            device_check: false,
                             #[cfg(any(windows, test))]
                             process_code: None,
                             subject: subject.clone(),
@@ -1846,7 +2057,7 @@ impl ComputerGrants {
                     );
                     state
                         .open_by_subject
-                        .insert(subject.clone(), ask_id.clone());
+                        .insert((subject.clone(), false), ask_id.clone());
                     (ask_id, 0, settled, completion)
                 }
             };
@@ -2019,9 +2230,13 @@ impl ComputerGrants {
         session: &mut DeskSession<'_>,
         identity: Option<AppIdentity>,
         signature_changed: bool,
+        device_check: bool,
+        #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
         let _creation = self.creation.lock().await;
         let subject = Subject::of(caller, need);
+        #[cfg(takeover_timed_approval_reviewed)]
+        let subject = timed_takeover.map_or(subject, |question| question.subject());
         #[cfg(any(windows, test))]
         let (subject, process_code) =
             match process_approval::read(need).map_err(|why| why.refusal())? {
@@ -2045,7 +2260,9 @@ impl ComputerGrants {
                 }
                 None => (subject, None),
             };
-        if let Some((ask_id, id, settled, completion)) = join_open(&mut lock(&self.state), &subject)
+        let subject_key = (subject.clone(), device_check);
+        if let Some((ask_id, id, settled, completion)) =
+            join_open(&mut lock(&self.state), &subject_key)
         {
             return Ok((
                 Waiter {
@@ -2068,7 +2285,14 @@ impl ComputerGrants {
         } else {
             offered
         };
-        let body = question_body(need, &offered, signature_changed, identity.as_ref());
+        let body = question_body_for_scope(
+            need,
+            &offered,
+            signature_changed,
+            identity.as_ref(),
+            #[cfg(takeover_timed_approval_reviewed)]
+            timed_takeover,
+        );
         crate::permission_cards::require_grant_choice(&body, caller.holder.as_ref()).map_err(
             |error| ConsentRefusal::Unavailable {
                 reason: error.reason(),
@@ -2084,7 +2308,10 @@ impl ComputerGrants {
             GrantNeed::Takeover => TAKEOVER_QUESTION_DEADLINE,
         };
         let desk = carrier.desk();
-        let key = subject.desk_subject();
+        let key = crate::cingulate_client::subject::with_device_check(
+            subject.desk_subject(),
+            device_check,
+        );
         {
             let mut state = lock(&self.state);
             state.creating.insert(key.clone());
@@ -2103,6 +2330,8 @@ impl ComputerGrants {
         let reusable = process_code.is_none();
         #[cfg(not(any(windows, test)))]
         let reusable = true;
+        #[cfg(takeover_timed_approval_reviewed)]
+        let reusable = reusable && timed_takeover.is_none();
         let ask_id = if let Some(card) = reusable
             .then(|| desk.open_card_for(live.session(), &key))
             .flatten()
@@ -2117,7 +2346,8 @@ impl ComputerGrants {
                 None,
                 None,
             )
-            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?;
+            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
+            .with_device_check(device_check);
             (if crate::codemode::active() {
                 session.raise_detached(card, &key).await
             } else {
@@ -2140,6 +2370,7 @@ impl ComputerGrants {
         state.questions.insert(
             ask_id.clone(),
             OpenQuestion {
+                device_check,
                 #[cfg(any(windows, test))]
                 process_code,
                 holder: caller.holder.clone(),
@@ -2153,7 +2384,7 @@ impl ComputerGrants {
                 login: None,
             },
         );
-        state.open_by_subject.insert(subject, ask_id.clone());
+        state.open_by_subject.insert(subject_key, ask_id.clone());
         Ok((
             Waiter {
                 grants: self,
@@ -2361,6 +2592,12 @@ impl ComputerGrants {
             Subject::Takeover { conversation_key } => {
                 state.takeover_denies.insert(conversation_key.clone());
             }
+            #[cfg(takeover_timed_approval_reviewed)]
+            Subject::TimedTakeover {
+                conversation_key, ..
+            } => {
+                state.takeover_denies.insert(conversation_key.clone());
+            }
             Subject::Login { .. } => {}
         }
     }
@@ -2426,7 +2663,7 @@ impl ComputerGrants {
             .retain(|_, question| !question.subject.ends_with_conversation(conversation_key));
         state
             .open_by_subject
-            .retain(|subject, _| !subject.ends_with_conversation(conversation_key));
+            .retain(|(subject, _), _| !subject.ends_with_conversation(conversation_key));
     }
 
     /// Process cards and approvals end with the exact scope, not with any
@@ -2475,7 +2712,7 @@ impl ComputerGrants {
 /// Subscribe before awaiting so a competing holder or drain can finish first.
 fn join_open(
     state: &mut GrantState,
-    subject: &Subject,
+    subject: &(Subject, bool),
 ) -> Option<(String, u64, SettledWatch, watch::Receiver<bool>)> {
     let ask_id = state.open_by_subject.get(subject).cloned()?;
     if state
@@ -2503,13 +2740,9 @@ fn join_open(
 }
 
 fn withdraw_question(state: &mut GrantState, ask_id: &str, question: OpenQuestion) {
-    if state
-        .open_by_subject
-        .get(&question.subject)
-        .map(String::as_str)
-        == Some(ask_id)
-    {
-        state.open_by_subject.remove(&question.subject);
+    let subject = (question.subject, question.device_check);
+    if state.open_by_subject.get(&subject).map(String::as_str) == Some(ask_id) {
+        state.open_by_subject.remove(&subject);
     }
 }
 
@@ -2517,11 +2750,29 @@ fn withdraw_question(state: &mut GrantState, ask_id: &str, question: OpenQuestio
 ///
 /// `identity` is the code-signing identity the grant will be recorded
 /// against, read for the process the call resolved.
+#[cfg(test)]
 pub(crate) fn question_body(
     need: &GrantNeed,
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
+) -> Value {
+    question_body_for_scope(
+        need,
+        offered,
+        signature_changed,
+        identity,
+        #[cfg(takeover_timed_approval_reviewed)]
+        None,
+    )
+}
+
+fn question_body_for_scope(
+    need: &GrantNeed,
+    offered: &[&'static str],
+    signature_changed: bool,
+    identity: Option<&AppIdentity>,
+    #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
     let (title, prompt, target, deadline) = match need {
@@ -2544,7 +2795,18 @@ pub(crate) fn question_body(
             TAKEOVER_QUESTION_DEADLINE,
         ),
     };
-    let grants = cards::render_options(need, offered);
+    let scope = grant_scope(need, identity);
+    #[cfg(takeover_timed_approval_reviewed)]
+    let (title, prompt, target, scope) = match timed_takeover {
+        Some(question) => question.card_fields(),
+        None => (title, prompt, target, scope),
+    };
+    let grants = cards::render_options(
+        need,
+        offered,
+        #[cfg(takeover_timed_approval_reviewed)]
+        timed_takeover.map(timed_takeover::Question::app),
+    );
     let mut facts = if signature_changed {
         vec![Fact::new("Application changed", "This application's code signature has changed since it was approved, so it may not be the application you approved")]
     } else {
@@ -2555,7 +2817,14 @@ pub(crate) fn question_body(
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
-            facts.push(Fact::new("Covers", "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."));
+            const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
+            #[cfg(not(takeover_timed_approval_reviewed))]
+            let covers = WHOLE_SCREEN.to_owned();
+            #[cfg(takeover_timed_approval_reviewed)]
+            let covers = timed_takeover
+                .map(timed_takeover::Question::disclosure)
+                .unwrap_or_else(|| WHOLE_SCREEN.to_owned());
+            facts.push(Fact::new("Covers", covers));
             facts.push(Fact::new("To stop", "Touch your mouse or keyboard."));
         }
     }
@@ -2579,7 +2848,7 @@ pub(crate) fn question_body(
         // Both kinds hold the call that needs the grant open while the person
         // decides (up to CONSENT_PARK_LIMIT), so the agent is blocked on it.
         urgency: Urgency::High,
-        scope: grant_scope(need, identity),
+        scope,
     }
     .render()
 }
@@ -2668,6 +2937,19 @@ mod consent_card_tests {
         assert_eq!(body["params"]["expires_in_ms"], 300_000);
         assert_eq!(body["params"]["urgency"], "high");
         assert_eq!(body["params"]["scope"], json!({"takeover": "machine"}));
+        assert_eq!(
+            body.to_string(),
+            concat!(
+                r#"{"params":{"default":"deny","expires_in_ms":300000,"facts":["#,
+                r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
+                r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
+                r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
+                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Let the agent control your mouse and keyboard?","scope":{"takeover":"machine"},"#,
+                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
+            ),
+        );
     }
 }
 
@@ -2852,6 +3134,8 @@ mod agent_enforcement;
 mod cards;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
+#[cfg(takeover_timed_approval_reviewed)]
+mod timed_takeover;
 
 /// While a newly raised card is being added to the in-memory pending map,
 /// a concurrent answer drain must not mistake it for a record lost on restart.

@@ -1,0 +1,39 @@
+//! Run computer and own-browser actions without sending a tool response frame.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod plane;
+mod reply;
+
+#[cfg(ability_package_host_reviewed)]
+mod bridge;
+#[cfg(ability_package_host_reviewed)]
+mod own_browser;
+#[cfg(ability_package_host_reviewed)]
+mod request;
+#[cfg(all(test, ability_package_host_reviewed))]
+pub(crate) mod test_guest;
+
+#[cfg(any(test, ability_package_host_reviewed))]
+mod inner;
+
+pub(crate) use plane::CommitRefusals;
+pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
+pub(super) use reply::{grant_required, refusal, Failure, Progress};
+
+#[cfg(all(test, ability_package_host_reviewed, not(feature = "test-support")))]
+pub(crate) use bridge::AFTER_BLOCK_REPLY;
+#[cfg(ability_package_host_reviewed)]
+pub(super) use bridge::{GuestModule, Invocation, INFLIGHT_GRACE};
+#[cfg(test)]
+pub(super) use reply::guest_failed;
+
+#[cfg(test)]
+mod tests;
+
+const MODULE_INVALID: &str = "ability_module_invalid";
+static MODULE_INVALIDS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn add_health_metrics(metrics: &mut serde_json::Map<String, serde_json::Value>) {
+    metrics.insert(MODULE_INVALID.into(), MODULE_INVALIDS.load(Relaxed).into());
+}

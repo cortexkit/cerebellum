@@ -95,19 +95,35 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         clock: &mut C,
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         let session = Some(attachment.session_id.clone());
-        for method in ["Page.enable", "Network.enable"] {
+        for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
             self.command(method, None, session.clone(), deadline, None, clock)
                 .map_err(ClickDriveError::Navigation)?;
         }
+        // Resolve the node in an isolated world so page scripts cannot replace
+        // the DOM setters, getters or event methods used by the selection helper.
+        let world = self
+            .command(
+                "Page.createIsolatedWorld",
+                serde_json::json!({"frameId":identity.frame_id,"worldName":"cerebellum-native-selection"})
+                    .as_object()
+                    .cloned(),
+                session.clone(),
+                deadline,
+                None,
+                clock,
+            )
+            .map_err(ClickDriveError::Navigation)?;
+        let execution_context = world
+            .get("executionContextId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .ok_or(ClickDriveError::ClassificationChanged)?;
         let resolved = self
             .command_response(
                 "DOM.resolveNode",
-                Some(
-                    serde_json::json!({"backendNodeId":identity.backend_node_id})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
+                serde_json::json!({"backendNodeId":identity.backend_node_id,"executionContextId":execution_context})
+                    .as_object()
+                    .cloned(),
                 session.clone(),
                 deadline,
                 None,
@@ -191,6 +207,8 @@ mod tests {
             dom.clone(),
             json!({}),
             json!({}),
+            json!({}),
+            json!({"executionContextId":42}),
             json!({"object":{"objectId":"option-object"}}),
             json!({}),
             dom,
@@ -230,6 +248,8 @@ mod tests {
                 "DOM.getFlattenedDocument",
                 "Page.enable",
                 "Network.enable",
+                "Runtime.enable",
+                "Page.createIsolatedWorld",
                 "DOM.resolveNode",
                 "DOM.enable",
                 "DOM.getFlattenedDocument",
@@ -240,6 +260,23 @@ mod tests {
             writes.last().unwrap()["params"]["functionDeclaration"],
             crate::user_browser::functions::CHOOSE_OPTION
         );
+    }
+
+    #[test]
+    fn native_option_resolves_in_the_verified_frames_isolated_world() {
+        let (_, writes) =
+            drive_native_option(json!({"selectionConfirmed":true,"value":"mac","selectedIndex":1}));
+        assert!(writes
+            .iter()
+            .any(|command| command["method"] == "Page.createIsolatedWorld"
+                && command["sessionId"] == "session-own"
+                && command["params"]["frameId"] == "main"
+                && command["params"].get("grantUniveralAccess").is_none()));
+        let resolve = writes
+            .iter()
+            .find(|command| command["method"] == "DOM.resolveNode")
+            .unwrap();
+        assert_eq!(resolve["params"]["executionContextId"], 42);
     }
 
     #[test]

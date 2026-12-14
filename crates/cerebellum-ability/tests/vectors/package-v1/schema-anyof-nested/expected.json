@@ -1,0 +1,4 @@
+{
+  "field": "/operations/0/input/properties/value/anyOf/0/properties/inner/anyOf",
+  "reason": "schema_anyof"
+}
