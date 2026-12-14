@@ -376,14 +376,14 @@ def attachment_input_readback(call, download_url):
         call("Target.detachFromTarget", {"sessionId": session})
 
 
-def wait_for_active_paint(call, target):
+def wait_for_active_paint(call, target, sample_expression="window.__ckFixtureState()"):
     def painted(sample):
         return sample["visibility"] == "visible" and any(paint["name"] == "first-paint" for paint in sample["paints"])
 
     def poll(session):
         deadline = time.monotonic() + 5
         while True:
-            sample = evaluate(call, session, "window.__ckFixtureState()", timeout=1)
+            sample = evaluate(call, session, sample_expression, timeout=1)
             remaining = deadline - time.monotonic()
             if painted(sample) or remaining <= 0:
                 return sample
@@ -406,9 +406,24 @@ def wait_for_active_paint(call, target):
         if not painted(sample):
             raise RuntimeError(f"test Chrome never drew the active fixture page after {elapsed:.2f} s "
                                f"(including a fixture resize): {sample}")
-        print(f"Fixture active first paint: {path} after {elapsed:.2f} s; RAF ticks: {sample['rafTicks']}", flush=True)
+        raf = f"; RAF ticks: {sample['rafTicks']}" if "rafTicks" in sample else ""
+        print(f"Fixture active first paint: {path} after {elapsed:.2f} s{raf}", flush=True)
     finally:
         call("Target.detachFromTarget", {"sessionId": session}, timeout=1)
+
+
+POPUP_PAINT_STATE = """({visibility: document.visibilityState,
+    paints: performance.getEntriesByType('paint').map(({name}) => ({name}))})"""
+
+
+def poll_popup_paint(call, root, base):
+    for case in ("direct", "hop"):
+        painted = root / f"popup-{case}-painted"
+        if not (root / f"popup-{case}-presented").is_file() or painted.exists():
+            continue
+        target = fixture_target(call, "page", f"{base}/popup-page-{case}")
+        wait_for_active_paint(call, target, POPUP_PAINT_STATE)
+        painted.touch(exist_ok=False)
 
 
 def x11_input_windows(pid):
@@ -804,13 +819,16 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         def finished():
             if refusal.exists() and refusal.stat().st_size:
                 raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+            poll_popup_paint(call, root, base)
             if trace:
                 trace.poll()
                 trace.poll_present()
             return listener.poll() is not None
 
         try:
-            wait_for("host_accepted and extension status", finished, exited, 45)
+            # Each popup can need a passive paint wait followed by a resize and
+            # a second wait. Leave room for both before the listener deadline.
+            wait_for("signed listener fixture", finished, exited, 75)
             if trace:
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()

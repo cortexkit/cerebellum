@@ -4,10 +4,13 @@
 import runpy
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
 
-DownloadInputTrace = runpy.run_path(str(Path(__file__).with_name("extension-session.py")))["DownloadInputTrace"]
+fixture = runpy.run_path(str(Path(__file__).with_name("extension-session.py")))
+DownloadInputTrace = fixture["DownloadInputTrace"]
+poll_popup_paint = fixture["poll_popup_paint"]
 URL = "http://127.0.0.1:8080/"
 
 
@@ -33,7 +36,9 @@ class Browser:
             return {"sessionId": "page"}
         if method == "Runtime.evaluate" and session_id == "worker":
             return {"result": {"value": {"active": self.case == "active"}}}
-        if method == "Runtime.evaluate" and session_id == "page" and params["expression"] == "window.__ckFixtureState()":
+        if method == "Runtime.evaluate" and session_id == "page" and params["expression"] in (
+            "window.__ckFixtureState()", fixture["POPUP_PAINT_STATE"],
+        ):
             paints = [{"name": "first-paint"}] if self.now >= self.draw_at else []
             return {"result": {"value": {"paints": paints, "rafTicks": 1, "visibility": "visible"}}}
         if method == "Browser.getWindowForTarget" and params["targetId"] == "fixture":
@@ -102,6 +107,37 @@ class ReadinessTests(unittest.TestCase):
 
         marker.touch.assert_called_once_with(exist_ok=False)
         self.assertEqual([method for method, _ in browser.calls], ["Target.getTargets", "Runtime.evaluate"])
+
+    def test_presented_popup_waits_for_first_paint_and_runs_once(self):
+        for case in ("direct", "hop"):
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                root = Path(directory)
+                browser = Browser(f"popup-page-{case}", draw_when_resized=True)
+                painted = root / f"popup-{case}-painted"
+
+                def call(*args, **kwargs):
+                    self.assertFalse(painted.exists(), "released before the paint check detached")
+                    return browser.call(*args, **kwargs)
+
+                with patch.dict(poll_popup_paint.__globals__, time=browser), patch("builtins.print"):
+                    poll_popup_paint(call, root, URL.rstrip("/"))
+                    self.assertEqual(browser.calls, [])
+                    (root / f"popup-{case}-presented").touch()
+                    poll_popup_paint(call, root, URL.rstrip("/"))
+                    self.assertTrue(painted.is_file())
+                    self.assertGreaterEqual(browser.now, browser.draw_at)
+                    self.assertEqual(browser.calls[-1], ("Target.detachFromTarget", {"sessionId": "page"}))
+                    poll_popup_paint(call, root, URL.rstrip("/"))
+
+    def test_unpainted_popup_does_not_release_the_listener(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            browser = Browser("popup-page-hop")
+            (root / "popup-hop-presented").touch()
+            with patch.dict(poll_popup_paint.__globals__, time=browser):
+                with self.assertRaisesRegex(RuntimeError, "test Chrome never drew the active fixture page"):
+                    poll_popup_paint(browser.call, root, URL.rstrip("/"))
+            self.assertFalse((root / "popup-hop-painted").exists())
 
 
 if __name__ == "__main__":

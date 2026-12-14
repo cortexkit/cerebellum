@@ -113,6 +113,17 @@ pub(super) async fn blocks_unapproved_document_requests(
         assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
         let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
         assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+        // A selected tab can still be unpainted. The launcher checks the
+        // actual first paint while the extension debugger is detached.
+        std::fs::write(coord.join(format!("popup-{case}-presented")), []).unwrap();
+        let painted = coord.join(format!("popup-{case}-painted"));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !painted.is_file() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {case} popup trigger did not draw its first frame"));
         let (fresh, _) = read_control(bridge, &tab, "BUTTON").await;
         let clicked = invoke(bridge, json!({
             "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
