@@ -719,21 +719,23 @@ pub(crate) fn require_windows_root_path(
     requested: &str,
     observed: &str,
 ) -> Result<(), windows_fs::OpenError> {
-    let matches_handle =
-        |path: &str| windows_fs::path_order(path, observed) == Some(std::cmp::Ordering::Equal);
-    if matches_handle(requested) {
+    use std::cmp::Ordering;
+
+    if windows_fs::path_order(requested, observed) == Some(Ordering::Equal) {
         return Ok(());
     }
     // The walker has already opened this component without following a reparse point.
     // Expand the spelling of that name, not the destination of an arbitrary path.
-    let long =
-        windows_fs::read_long_path(requested).map_err(|_| windows_fs::OpenError::Unstable)?;
-    let long = cerebellum_windows::identity::checked_path_forms(std::ffi::OsStr::new(&long))
-        .map_err(|_| windows_fs::OpenError::Unstable)?;
-    if !matches_handle(long.stored()) {
-        return Err(windows_fs::OpenError::Unstable);
+    let read = |path| {
+        let long = windows_fs::read_long_path(path)?;
+        let forms = cerebellum_windows::identity::checked_path_forms(std::ffi::OsStr::new(&long))
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok(forms.stored().to_owned())
+    };
+    match cerebellum_windows::read_normalized_path_order(|| read(requested), || read(observed)) {
+        Ok(Ordering::Equal) => Ok(()),
+        _ => Err(windows_fs::OpenError::Unstable),
     }
-    Ok(())
 }
 
 /// A held managed-root directory handle.  The canonical string is only used to

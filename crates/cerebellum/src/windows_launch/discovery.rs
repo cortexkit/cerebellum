@@ -2,13 +2,16 @@
 
 use super::writability::{inspect_install, InstallWritability};
 use cerebellum_windows::identity::{
-    checked_path_forms, native_pe_machine, ordinal_eq_ignore_case, read_process_image,
-    HeldExecutable, OpenExecutableError, ProcessImageReading, SignatureStatus, CERT_E_REVOKED,
-    CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
-    CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED, TRUST_E_BAD_DIGEST,
+    checked_path_forms, native_pe_machine, HeldExecutable, OpenExecutableError,
+    ProcessImageReading, SignatureStatus, CERT_E_REVOKED, CERT_TRUST_IS_OFFLINE_REVOCATION,
+    CERT_TRUST_IS_REVOKED, CERT_TRUST_REVOCATION_STATUS_UNKNOWN, CRYPT_E_REVOCATION_OFFLINE,
+    CRYPT_E_REVOKED, TRUST_E_BAD_DIGEST,
 };
-use cerebellum_windows::{current_process_token_facts, file_identity, FileIdentity};
+use cerebellum_windows::{
+    current_process_token_facts, file_identity, read_normalized_path_order, FileIdentity,
+};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::io::BorrowedHandle;
@@ -150,7 +153,7 @@ impl PreparedExecutable {
         compare_spawn_reading(
             self.image_id,
             self.held.read_native_image_path(),
-            read_process_image(process),
+            self.held.read_spawned_image(process),
         )
     }
 }
@@ -161,9 +164,11 @@ fn compare_spawn_reading(
     actual: io::Result<ProcessImageReading>,
 ) -> Result<FileIdentity, IdentityCheck> {
     let actual = actual.map_err(|_| IdentityCheck::ImageMismatch)?;
-    let expected_path = expected_path.map_err(|_| IdentityCheck::ImageMismatch)?;
     if actual.identity != expected_id
-        || !ordinal_eq_ignore_case(actual.native_path.as_ref(), expected_path.as_ref())
+        || !matches!(
+            read_normalized_path_order(|| expected_path, || Ok(actual.native_path)),
+            Ok(Ordering::Equal)
+        )
     {
         return Err(IdentityCheck::ImageMismatch);
     }
