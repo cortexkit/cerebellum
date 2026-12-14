@@ -1754,7 +1754,7 @@ where
         {
             Ok(front) => front,
             Err(requested) => {
-                let mut reply = element_actions::audit_unavailable_reply(requested);
+                let mut reply = fronting::foreground_audit_unavailable_reply(requested);
                 admission.decorate(&mut reply);
                 return unposted(reply);
             }

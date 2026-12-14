@@ -432,7 +432,7 @@ pub(crate) fn element_disabled_reply(
     })
 }
 
-pub(super) fn audit_unavailable_reply(acted: bool) -> Value {
+fn audit_unavailable_reply(acted: bool) -> Value {
     if acted {
         json!({
             "outcome": "audit_unavailable",
@@ -2671,7 +2671,7 @@ where
         {
             Ok(front) => front,
             Err(requested) => {
-                let mut reply = audit_unavailable_reply(requested);
+                let mut reply = super::fronting::foreground_audit_unavailable_reply(requested);
                 admission.decorate(&mut reply);
                 return reply;
             }
@@ -3166,7 +3166,11 @@ where
             .await
         {
             Ok(front) => front,
-            Err(requested) => return PressDone::alone(audit_unavailable_reply(requested)),
+            Err(requested) => {
+                return PressDone::alone(super::fronting::foreground_audit_unavailable_reply(
+                    requested,
+                ))
+            }
         };
         if let Some(refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))

@@ -3952,9 +3952,122 @@ async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outco
     );
 }
 
-/// A foreground front followed by a refusal before the action wrote any row
-/// of its own: the front is journaled on its own rejected row, with outcome
-/// `fronted`, once.
+#[tokio::test]
+async fn foreground_prelude_refusal_never_sends_a_front() {
+    use crate::test_support::HANG_GUARD;
+    use cerebellum_computer::audit::ComputerAuditError;
+    use cerebellum_core::journal::JournalError;
+
+    let mut unexpected_fronts = Vec::new();
+    let mut missing_evidence = Vec::new();
+    for action in ["read_state", "write_text", "press_element"] {
+        for writer_failed in [true, false] {
+            let desk = if action == "write_text" {
+                support::focused_text_desk()
+            } else {
+                mail_desk()
+            };
+            let rig = rig(AppUse::Background, desk).await;
+            let args = match action {
+                "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
+                "press_element" => json!({"element_id": rig.send_id().await}),
+                "write_text" => {
+                    let shown = rig.read().await;
+                    let id = shown["state_text"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .nth(2)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
+                }
+                _ => unreachable!(),
+            };
+            let rig = rig.with_mode(AppUse::Foreground);
+            let audit = &rig.plane.audit;
+            let stalled = if writer_failed {
+                let failed = audit
+                    .transaction::<()>(None, |_| Err(JournalError::StorageUnavailable.into()))
+                    .receive()
+                    .await;
+                assert!(matches!(
+                    failed,
+                    Err(ComputerAuditError::Journal(
+                        JournalError::StorageUnavailable
+                    ))
+                ));
+                None
+            } else {
+                // The blocked job and the 127 jobs behind it take all slots.
+                let (enter, entered) = tokio::sync::oneshot::channel();
+                let (resume, paused) = std::sync::mpsc::channel::<()>();
+                let blocked = audit.request(move |_| {
+                    enter.send(()).unwrap();
+                    let _ = paused.recv_timeout(HANG_GUARD);
+                    Ok(())
+                });
+                tokio::time::timeout(HANG_GUARD, entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let queued: Vec<_> = (0..127).map(|_| audit.request(|_| Ok(()))).collect();
+                assert!(matches!(
+                    audit.request(|_| Ok(())).receive().await,
+                    Err(ComputerAuditError::BindingUnavailable)
+                ));
+                Some((resume, blocked, queued))
+            };
+            let reply = rig.call(&format!("computer.{action}"), args).await;
+            let log = rig.screen.log();
+            if !log.is_empty() {
+                unexpected_fronts.push((action, writer_failed, log));
+            }
+            if reply["outcome"] != "audit_unavailable" || reply["detail"]["dispatched"] != false {
+                missing_evidence.push((action, writer_failed, reply));
+            }
+            if let Some((resume, blocked, queued)) = stalled {
+                resume.send(()).unwrap();
+                blocked.receive().await.unwrap();
+                for reply in queued {
+                    reply.receive().await.unwrap();
+                }
+            }
+        }
+    }
+    assert!(
+        unexpected_fronts.is_empty(),
+        "fronts sent without audit admission: {unexpected_fronts:?}"
+    );
+    assert!(
+        missing_evidence.is_empty(),
+        "expected audit_unavailable with dispatched:false: {missing_evidence:?}"
+    );
+}
+
+#[tokio::test]
+async fn foreground_prelude_records_a_sent_but_unlanded_front_as_unknown() {
+    let rig = rig(AppUse::Foreground, mail_desk()).await;
+    let previous = rig.screen.frontmost();
+    // The fake acknowledges the request but leaves the previous app active.
+    rig.screen.state().comes_forward = false;
+
+    let reply = rig.read().await;
+    assert_eq!(rig.screen.log(), ["front:4242"], "{reply}");
+    assert_eq!(rig.screen.frontmost(), previous);
+    assert_eq!(
+        reply["fronting"]["not_fronted_reason"], "front_failed",
+        "{reply}"
+    );
+    let rows = journal_results(&rig);
+    assert_eq!(rows[0]["outcome"], "dispatch_outcome_unknown", "{rows:?}");
+    assert_eq!(rows[0]["detail"]["dispatched"], true, "{rows:?}");
+}
+
+/// A foreground front followed by an early refusal still leaves exactly one
+/// journal entry with outcome `fronted`, even without a row for the keystrokes.
 #[tokio::test]
 async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
     use cerebellum_computer::audit::FrontingRecordRestore;

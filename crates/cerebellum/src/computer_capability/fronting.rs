@@ -433,6 +433,24 @@ pub(crate) fn not_fronted_reply(fronting: Fronting) -> Value {
     reply
 }
 
+/// Report whether the focus request, not the action that would follow it, may
+/// have reached the platform.
+pub(super) fn foreground_audit_unavailable_reply(requested: bool) -> Value {
+    let mut reply = json!({
+        "outcome": "audit_unavailable",
+        "detail": {"dispatched": requested},
+    });
+    if requested {
+        reply["reason"] = json!("outcome_not_recorded");
+        reply["remedy"] = json!("the module asked to bring the application forward but could not journal its outcome; read state before retrying");
+    } else {
+        reply["remedy"] = json!(
+            "the module could not journal the foreground request, so it was not sent; retry later"
+        );
+    }
+    reply
+}
+
 /// Whether a stop ends the call rather than leaving it to go on unfronted:
 /// a cancel, a closed dispatch gate or a terminal reply already chosen. Such
 /// a call starts no fallback read, capture or seen-mark update.

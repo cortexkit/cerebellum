@@ -215,8 +215,8 @@ where
                 .await
             {
                 Ok(front) => front,
-                Err(_) => {
-                    let mut reply = read_audit_unavailable_reply();
+                Err(requested) => {
+                    let mut reply = fronting::foreground_audit_unavailable_reply(requested);
                     admission.decorate(&mut reply);
                     return reply;
                 }
