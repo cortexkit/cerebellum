@@ -295,8 +295,9 @@ pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 pub use network_sandbox::{apply_helper_sandbox, helper_sandbox_profile, HelperSandbox};
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
-    local_socket_peer_audit_token, local_socket_peer_pid, parent_satisfies_chrome_requirement,
-    peer_satisfies_requirement, ProcessRequirementError, CHROME_PARENT_REQUIREMENT,
+    local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,
+    parent_satisfies_chrome_requirement, peer_satisfies_requirement, ParentPeerError,
+    ProcessRequirementError, CHROME_PARENT_REQUIREMENT,
 };
 #[cfg(all(target_os = "macos", feature = "chrome-for-testing-parent-probe"))]
 pub use peer_attestation::{

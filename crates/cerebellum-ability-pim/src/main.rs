@@ -41,7 +41,8 @@ fn serve() -> ExitCode {
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
     use cerebellum_ability_pim::open_store;
     use cerebellum_macos::{
-        current_process_leaf_sha1, inherited_socket::open_helper_socket, peer_satisfies_requirement,
+        current_process_leaf_sha1, inherited_socket::open_helper_socket,
+        parent_peer_satisfies_requirement,
     };
     use std::{fmt::Write, time::Duration};
 
@@ -65,7 +66,10 @@ fn serve() -> ExitCode {
                 write!(requirement, "{byte:02x}").expect("writing to String cannot fail");
             }
             requirement.push('"');
-            peer_satisfies_requirement(transport.stream(), &requirement, SIGNING_LIMIT).is_ok()
+            // The module is this helper's parent and the peer on fd 3; see
+            // parent_peer_satisfies_requirement for why a pid check is not enough.
+            parent_peer_satisfies_requirement(transport.stream(), &requirement, SIGNING_LIMIT)
+                .is_ok()
         },
     )
     .serve();

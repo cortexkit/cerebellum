@@ -1655,6 +1655,177 @@ mod tests {
         socket.write_all(report.as_bytes()).unwrap();
     }
 
+    fn fixture_args(name: &str) -> Vec<OsString> {
+        ["--ignored", "--exact", name, "--test-threads=1"]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn send_requirement(socket: &mut std::os::unix::net::UnixStream, requirement: &str) {
+        use std::io::Write;
+        socket
+            .write_all(&(requirement.len() as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(requirement.as_bytes()).unwrap();
+    }
+
+    fn read_report(socket: &mut std::os::unix::net::UnixStream) -> String {
+        use std::io::Read;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut report = String::new();
+        socket.read_to_string(&mut report).expect("read report");
+        report
+    }
+
+    fn own_requirement() -> String {
+        crate::code_signing_identity(std::process::id(), Duration::from_secs(5))
+            .unwrap()
+            .designated_requirement
+            .expect("the ad-hoc test image has a cdhash requirement")
+    }
+
+    /// The helper-side module check against real processes. The helper is a
+    /// copy of this test image, and so is every parent, so the signature part
+    /// would match: each refusal below comes from the process checks, which
+    /// run before the signature is read.
+    #[test]
+    fn a_helper_accepts_only_its_unchanged_parent_on_the_peer_end() {
+        use std::io::Write;
+        let _serial = serialize_launch_fixtures();
+        let executable = relocated_test_executable();
+        let requirement = own_requirement();
+        let helper_args = fixture_args("launch::tests::parent_peer_check_fixture");
+
+        // This process spawned the helper and is the peer on its socket.
+        let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
+        let child = child.release().unwrap();
+        send_requirement(&mut socket, &requirement);
+        socket.write_all(&[1]).unwrap();
+        // The process checks pass and the signature check runs. macOS refuses
+        // signature reads of this linker-signed image from a disclaimed child
+        // (EPERM, 100001); the hardened fd-3 test in the cerebellum crate
+        // shows the full pass against a re-signed parent.
+        let report = read_report(&mut socket);
+        assert!(
+            matches!(
+                report.as_str(),
+                "passed" | "CodeSigning(NoSuchCode(100001))"
+            ),
+            "{report}"
+        );
+        child.wait().unwrap();
+
+        // A child of this process does the last I/O on this process's end.
+        let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
+        let child = child.release().unwrap();
+        send_requirement(&mut socket, &requirement);
+        let (_unused_read, unused_write) = create_pipe().unwrap();
+        let writer = spawn_barred(
+            &executable,
+            &fixture_args("launch::tests::last_io_child_fixture"),
+            &[],
+            socket.as_raw_fd(),
+            unused_write.as_raw_fd(),
+        )
+        .unwrap()
+        .release()
+        .unwrap();
+        assert_eq!(read_report(&mut socket), "not-the-parent");
+        writer.terminate_and_reap().unwrap();
+        child.wait().unwrap();
+
+        // The helper's parent execs into the same image after spawning it.
+        let (parent, mut channel) = spawn_barred_socket(
+            &executable,
+            &fixture_args("launch::tests::exec_parent_fixture"),
+        )
+        .unwrap();
+        let parent = parent.release().unwrap();
+        assert_eq!(read_report(&mut channel), "parent-executed");
+        parent.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "launched by the parent peer check test"]
+    fn parent_peer_check_fixture() {
+        use std::io::{Read, Write};
+        // SAFETY: the socket launch contract gives this child ownership of fd 3.
+        let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+        let mut length = [0; 4];
+        socket.read_exact(&mut length).unwrap();
+        let mut requirement = vec![0; u32::from_be_bytes(length) as usize];
+        socket.read_exact(&mut requirement).unwrap();
+        // Check only once whoever is meant to do the last I/O has done it.
+        socket.read_exact(&mut [0]).unwrap();
+        let result = crate::parent_peer_satisfies_requirement(
+            &socket,
+            std::str::from_utf8(&requirement).unwrap(),
+            Duration::from_secs(5),
+        );
+        let report = match result {
+            Ok(()) => "passed".to_owned(),
+            Err(crate::ParentPeerError::NotTheParent) => "not-the-parent".to_owned(),
+            Err(crate::ParentPeerError::ParentExecuted) => "parent-executed".to_owned(),
+            Err(other) => format!("{other:?}"),
+        };
+        socket.write_all(report.as_bytes()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "launched by the parent peer check test"]
+    fn last_io_child_fixture() {
+        use std::io::Write;
+        // SAFETY: fd 3 is the launching test's end of the helper's socket.
+        let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+        socket.write_all(&[1]).unwrap();
+        // Stay alive so the helper's token lookup finds this process.
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "launched by the parent peer check test"]
+    fn exec_parent_fixture() {
+        use std::os::unix::process::CommandExt;
+        let executable = std::env::current_exe().unwrap();
+        let (helper, link) = spawn_barred_socket(
+            &executable,
+            &fixture_args("launch::tests::parent_peer_check_fixture"),
+        )
+        .unwrap();
+        let helper = helper.release().unwrap();
+        // The new image keeps the helper link and fd 3, the test's channel.
+        assert_eq!(unsafe { fcntl(link.as_raw_fd(), F_SETFD, 0) }, 0);
+        let error = Command::new(&executable)
+            .args(fixture_args(
+                "launch::tests::exec_parent_after_exec_fixture",
+            ))
+            .env("CK_EXEC_PARENT_LINK", link.as_raw_fd().to_string())
+            .exec();
+        drop(helper);
+        panic!("exec failed: {error}");
+    }
+
+    #[test]
+    #[ignore = "launched by the parent peer check test"]
+    fn exec_parent_after_exec_fixture() {
+        use std::io::Write;
+        let Ok(link) = std::env::var("CK_EXEC_PARENT_LINK") else {
+            return;
+        };
+        // SAFETY: the pre-exec image passed its helper link's descriptor
+        // number, and fd 3 is the launching test's channel.
+        let mut link =
+            unsafe { std::os::unix::net::UnixStream::from_raw_fd(link.parse().unwrap()) };
+        let mut channel = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+        send_requirement(&mut link, &own_requirement());
+        link.write_all(&[1]).unwrap();
+        let report = read_report(&mut link);
+        channel.write_all(report.as_bytes()).unwrap();
+    }
+
     #[test]
     fn socket_helper_with_unexpected_mapped_identity_is_killed_without_release_or_request() {
         use std::io::Read;

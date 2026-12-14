@@ -6,10 +6,10 @@ use cerebellum_ability::{
     Token,
 };
 use cerebellum_macos::{
-    apply_network_sandbox, audit_token_satisfies_requirement, bundle_code_signing_identity,
-    code_signing_identity, current_process_leaf_sha1, inherited_socket::open_helper_socket,
-    local_socket_peer_audit_token, local_socket_peer_pid, process_start_time, BarredChild,
-    CodeSigningError, ProcessGeneration, ProcessStartTime, RequirementCheck,
+    apply_helper_sandbox, bundle_code_signing_identity, code_signing_identity,
+    current_process_leaf_sha1, inherited_socket::open_helper_socket, local_socket_peer_pid,
+    parent_peer_satisfies_requirement, process_start_time, BarredChild, CodeSigningError,
+    HelperSandbox, ParentPeerError, ProcessGeneration, ProcessStartTime,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -135,6 +135,7 @@ fn fixture(child_test: &str) -> Fixture {
 }
 
 const PEER_OK: &str = concat!(module_path!(), "::peer_ok_child");
+const PEER_OK_PIM: &str = concat!(module_path!(), "::peer_ok_pim_child");
 const PEER_AD_HOC: &str = concat!(module_path!(), "::ad_hoc_child");
 const PEER_WRONG_ID: &str = concat!(module_path!(), "::wrong_identifier_child");
 const PEER_WRONG_LEAF: &str = concat!(module_path!(), "::wrong_leaf_child");
@@ -193,11 +194,11 @@ enum PeerCase {
     Reject(&'static str),
 }
 
-fn serve_child(case: PeerCase) {
+fn serve_child(case: PeerCase, profile: HelperSandbox) {
     let socket = open_helper_socket().unwrap();
     assert!(open_helper_socket().is_err());
     let marker = (!matches!(case, PeerCase::Accept)).then(|| socket.try_clone().unwrap());
-    apply_network_sandbox().unwrap();
+    apply_helper_sandbox(profile).unwrap();
     Server::new(
         UnixTransport::new(socket).unwrap(),
         SystemClock,
@@ -226,18 +227,17 @@ fn serve_child(case: PeerCase) {
                 PeerCase::Reject(requirement) => requirement,
                 PeerCase::AdHocSelf => panic!("ad-hoc self check must not reach peer verification"),
             };
-            let checked = local_socket_peer_audit_token(transport.stream())
-                .map_err(|error| format!("LOCAL_PEERTOKEN: {error}"))
-                .and_then(|token| {
-                    audit_token_satisfies_requirement(token, requirement, BOUND)
-                        .map_err(|error| format!("audit token signing check: {error:?}"))
-                });
-            let accepted = matches!(checked, Ok(RequirementCheck::Satisfied));
+            // The production helper check: this child's parent is the
+            // launcher, which is also the peer on fd 3.
+            let checked = parent_peer_satisfies_requirement(transport.stream(), requirement, BOUND);
+            let accepted = checked.is_ok();
             if matches!(case, PeerCase::Accept) && !accepted {
-                fs::write(fixture.join("peer-check-error"), format!("{checked:?}")).unwrap();
+                // The helper sandbox refuses file writes; the parent then sees
+                // only the refusal.
+                let _ = fs::write(fixture.join("peer-check-error"), format!("{checked:?}"));
             }
             if matches!(case, PeerCase::Reject(_)) {
-                assert!(matches!(checked, Ok(RequirementCheck::NotSatisfied(_))));
+                assert!(matches!(checked, Err(ParentPeerError::NotSatisfied(_))));
             }
             accepted
         },
@@ -248,25 +248,31 @@ fn serve_child(case: PeerCase) {
 #[test]
 #[ignore = "started by the ability launcher fixture"]
 fn peer_ok_child() {
-    serve_child(PeerCase::Accept);
+    serve_child(PeerCase::Accept, HelperSandbox::Fda);
+}
+
+#[test]
+#[ignore = "started by the ability launcher fixture"]
+fn peer_ok_pim_child() {
+    serve_child(PeerCase::Accept, HelperSandbox::Pim);
 }
 
 #[test]
 #[ignore = "started by the ability launcher fixture"]
 fn ad_hoc_child() {
-    serve_child(PeerCase::AdHocSelf);
+    serve_child(PeerCase::AdHocSelf, HelperSandbox::Fda);
 }
 
 #[test]
 #[ignore = "started by the ability launcher fixture"]
 fn wrong_identifier_child() {
-    serve_child(PeerCase::Reject(WRONG_ID));
+    serve_child(PeerCase::Reject(WRONG_ID), HelperSandbox::Fda);
 }
 
 #[test]
 #[ignore = "started by the ability launcher fixture"]
 fn wrong_leaf_child() {
-    serve_child(PeerCase::Reject(WRONG_LEAF));
+    serve_child(PeerCase::Reject(WRONG_LEAF), HelperSandbox::Fda);
 }
 
 fn status() -> Request {
@@ -385,6 +391,8 @@ async fn hardened_launcher_fixture() {
         .unwrap();
     for (child, accepted) in [
         (PEER_OK, true),
+        // The same module check passes under the PIM helper's profile.
+        (PEER_OK_PIM, true),
         (PEER_WRONG_ID, false),
         (PEER_WRONG_LEAF, false),
     ] {
