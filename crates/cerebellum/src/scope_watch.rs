@@ -483,7 +483,7 @@ pub(crate) fn end_timed_takeover(
         scope_epoch: answer
             .filter(|answer| answer.status == ScopeStatus::Ended)
             .and_then(|answer| answer.scope_epoch)
-            .unwrap_or(key.scope_epoch),
+            .map_or(key.scope_epoch, |reported| reported.max(key.scope_epoch)),
         ..key.clone()
     };
     planes.scopes.note_timed_scope_end(&ended);
