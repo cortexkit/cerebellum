@@ -19,7 +19,7 @@ tokio::task_local! {
     pub(in crate::ability_runtime::bridge) static FAKE_WINDOWS_LAUNCH: FakeBlock;
 }
 
-async fn run_two_blocks(first: &'static str, second: &'static str) {
+async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: usize) {
     let request = (7, 1, 25);
     let planes = crate::tests::management_bound_planes(request.0, request.1);
     let (writer, mut outgoing) = mpsc::channel(8);
@@ -45,6 +45,8 @@ async fn run_two_blocks(first: &'static str, second: &'static str) {
         ("Stuck", "Stalled Player"),
     ]);
     let worker_desk = Arc::clone(&desk);
+    let started = Arc::new(AtomicUsize::new(0));
+    let worker_started = Arc::clone(&started);
     let observed = Arc::new(AtomicUsize::new(0));
     let worker_observed = Arc::clone(&observed);
     let acted = Arc::new(AtomicBool::new(false));
@@ -55,6 +57,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str) {
         facts.identity.witness = task_terminal.witness.clone();
         let invocation_cancel = cancel.clone();
         let fake: FakeBlock = Arc::new(move |args, identity| {
+            worker_started.fetch_add(1, Ordering::SeqCst);
             let desk = Arc::clone(&worker_desk);
             let cancel = cancel.clone();
             Box::pin(async move {
@@ -137,9 +140,8 @@ async fn run_two_blocks(first: &'static str, second: &'static str) {
                     Box::new({
                         let terminal = Arc::clone(&task_terminal);
                         move || {
-                            if worker_observed.fetch_add(1, Ordering::SeqCst) == 1 {
-                                // The stop reply must account for both launches,
-                                // not just the guest's last launch result.
+                            if worker_observed.fetch_add(1, Ordering::SeqCst) + 1 == stop_after {
+                                // This hook runs before the bridge can start the next block.
                                 assert!(terminal.stop(TerminalCause::Cancelled));
                             }
                         }
@@ -180,39 +182,55 @@ async fn run_two_blocks(first: &'static str, second: &'static str) {
     )
     .await;
     let reply: Value = serde_json::from_slice(&outgoing.recv().await.unwrap().body).unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), stop_after);
     assert_eq!(
         observed.load(Ordering::SeqCst),
-        if second == "Stuck" { 1 } else { 2 }
+        stop_after - usize::from(stop_after == 2 && second == "Stuck")
     );
+    let ran = &[first, second][..stop_after];
     for (app, execution) in [
         ("Resume", Execution::Executed),
         ("Refuse", Execution::ApprovedNotExecuted),
         ("Stuck", Execution::ApprovedNotExecuted),
     ] {
-        if [first, second].contains(&app) {
-            let report = desk.raised(app).unwrap().lifecycle.final_report.unwrap();
-            assert_eq!(report.execution, execution, "consent result for {app}");
-        }
+        let report = desk.raised(app).unwrap().lifecycle.final_report;
+        assert_eq!(
+            report.map(|report| report.execution),
+            ran.contains(&app).then_some(execution),
+            "consent result for {app}"
+        );
     }
-    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
-    assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
-    assert!(
+    let may_have_acted = ran.iter().any(|app| matches!(*app, "Resume" | "Keys"));
+    if may_have_acted {
+        assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+    } else {
+        assert_eq!(reply, json!({"outcome":"cancelled"}));
+    }
+    assert_eq!(
         acted.load(Ordering::SeqCst),
-        "the invocation did not record an application effect"
+        may_have_acted,
+        "guest progress disagrees with which block acted"
     );
 }
 
 #[tokio::test]
 async fn ability_windows_launch_resumed_then_refused_settles_separate_cards() {
-    run_two_blocks("Resume", "Refuse").await;
+    run_two_blocks("Resume", "Refuse", 2).await;
 }
 
 #[tokio::test]
 async fn ability_windows_launch_refused_then_resumed_settles_separate_cards() {
-    run_two_blocks("Refuse", "Resume").await;
+    run_two_blocks("Refuse", "Resume", 2).await;
 }
 
 #[tokio::test]
 async fn ability_windows_launch_stuck_cleanup_does_not_hide_an_earlier_effect() {
-    run_two_blocks("Keys", "Stuck").await;
+    run_two_blocks("Keys", "Stuck", 2).await;
+}
+
+#[tokio::test]
+async fn ability_windows_launch_stop_between_blocks_only_counts_the_first() {
+    run_two_blocks("Resume", "Refuse", 1).await;
+    run_two_blocks("Refuse", "Resume", 1).await;
 }

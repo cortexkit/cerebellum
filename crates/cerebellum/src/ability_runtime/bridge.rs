@@ -439,14 +439,18 @@ impl Pending {
         progress: &mut Progress,
         result: &BlockReply,
     ) {
-        let dispatched = if self.slot.is_some() {
+        // After the guest loses its slot, only the final mutation marker
+        // counts toward guest progress. A later stop also needs the plane's
+        // evidence of possible dispatch, even if the guest got no reply.
+        let progress_dispatched = if self.slot.is_some() {
             result.dispatched
         } else {
             self.commit.mutation_committed()
         };
-        let (dispatched, guarded_launch) = terminal.map_or((dispatched, false), |terminal| {
-            terminal.finish_ability_block(result.body(), dispatched)
-        });
+        let (dispatched, guarded_launch) =
+            terminal.map_or((progress_dispatched, false), |terminal| {
+                terminal.finish_ability_block(result.body(), progress_dispatched, result.dispatched)
+            });
         self.record_progress(progress, dispatched, guarded_launch);
     }
 
@@ -458,8 +462,6 @@ impl Pending {
         if let Some(slot) = self.slot.take() {
             slot.abort("ability_suppressed");
         }
-        // The journal can commit before the final target and lifetime checks.
-        // Only a mutation that crossed its last guard counts for a still-held slot.
         match tokio::time::timeout(INFLIGHT_GRACE, &mut self.task).await {
             Ok(Ok(reply)) => self.record_result(terminal, progress, &reply),
             Ok(Err(_)) => self.record_result(

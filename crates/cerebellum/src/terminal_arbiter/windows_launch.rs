@@ -193,7 +193,7 @@ mod tests {
     use crate::{control_flags, CancelHandle, Frame, FrameType, PROTOCOL_VERSION};
     use std::sync::Arc;
 
-    fn prepared() -> (Arc<TerminalArbiter>, CancelHandle, LaunchPermit) {
+    fn open_app_terminal() -> Arc<TerminalArbiter> {
         let frame = Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Request,
@@ -206,7 +206,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let terminal = Arc::new(TerminalArbiter::new(frame));
+        Arc::new(TerminalArbiter::new(frame))
+    }
+
+    fn prepared() -> (Arc<TerminalArbiter>, CancelHandle, LaunchPermit) {
+        let terminal = open_app_terminal();
         let cancel = CancelHandle::pending();
         *cancel.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
         let permit = terminal.prepare_windows_launch();
@@ -219,6 +223,44 @@ mod tests {
     fn reply(terminal: &TerminalArbiter) -> Value {
         serde_json::from_slice(&terminal.state.lock().unwrap().chosen.as_ref().unwrap().body)
             .unwrap()
+    }
+
+    #[cfg(ability_package_host_reviewed)]
+    #[test]
+    fn windows_launch_rejects_a_retired_permit_in_the_next_ability_block() {
+        let terminal = open_app_terminal();
+        terminal.register_packaged_invocation();
+        assert!(terminal.begin_ability_block(terminal.witness.linked()));
+        let retired = terminal.prepare_windows_launch();
+        assert!(terminal.begin_windows_creation(retired));
+        terminal.release_windows_creation(retired);
+        assert_eq!(
+            terminal.finish_ability_block(None, false, false),
+            (false, true)
+        );
+
+        assert!(terminal.begin_ability_block(terminal.witness.linked()));
+        let current = terminal.prepare_windows_launch();
+        assert!(!terminal.begin_windows_creation(retired));
+        assert!(terminal.begin_windows_creation(current));
+        terminal.refuse_windows_launch_image(retired);
+        terminal.release_windows_creation(retired);
+        assert!(terminal.state.lock().unwrap().creation_cleanup == CreationCleanup::Pending);
+        terminal.note_unconfirmed_windows_exit(retired);
+        assert!(terminal.state.lock().unwrap().creation_cleanup == CreationCleanup::Pending);
+        assert_eq!(
+            terminal.resume_windows_launch(retired, || panic!("a retired permit reached resume")),
+            None
+        );
+        assert_eq!(
+            terminal.resume_windows_launch(current, || Ok(())),
+            Some(Ok(()))
+        );
+        terminal.release_windows_creation(current);
+        assert_eq!(
+            terminal.finish_ability_block(None, false, false),
+            (true, true)
+        );
     }
 
     #[test]

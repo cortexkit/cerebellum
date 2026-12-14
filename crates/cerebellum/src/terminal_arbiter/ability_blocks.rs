@@ -50,17 +50,26 @@ impl TerminalArbiter {
     pub(crate) fn finish_ability_block(
         &self,
         body: Option<&Value>,
-        fallback_dispatched: bool,
+        progress_dispatched: bool,
+        plane_dispatched: bool,
     ) -> (bool, bool) {
         let (cards, launch, dispatched, guarded_launch) = {
             let mut state = self.state.lock().unwrap();
             let launch_dispatch = state.block_launch_dispatch();
-            let dispatched = launch_dispatch.unwrap_or(fallback_dispatched);
+            let dispatched = launch_dispatch.unwrap_or(progress_dispatched);
             let guarded_launch = launch_dispatch.is_some();
             if state.chosen.is_some() {
                 // The stop owns this block's card and cleanup evidence now.
                 return (dispatched, guarded_launch);
             }
+            let blocks = state.ability_blocks.as_ref().expect("host block started");
+            // A guarded launch can prove its child did not run. Otherwise,
+            // keep any positive dispatch evidence before resetting the block.
+            let may_have_acted = launch_dispatch.unwrap_or_else(|| {
+                progress_dispatched
+                    || plane_dispatched
+                    || blocks.active_may_have_acted(&state, &self.gate)
+            });
             let launch = state.launch_execution();
             #[cfg(any(windows, test))]
             {
@@ -71,7 +80,7 @@ impl TerminalArbiter {
             }
             let blocks = state.ability_blocks.as_mut().expect("host block started");
             blocks.active = None;
-            blocks.completed_may_have_acted |= dispatched;
+            blocks.completed_may_have_acted |= may_have_acted;
             let cards = std::mem::take(&mut *self.gate.2.lock().unwrap());
             (cards, launch, dispatched, guarded_launch)
         };

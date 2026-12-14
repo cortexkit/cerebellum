@@ -424,13 +424,20 @@ mod tests {
 
         // Trace completion panics inside the process-wide spawn lock. Only
         // the child test process may poison that lock.
-        let scratch = std::path::Path::new("/tmp").join(format!(
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!(
             "cerebellum-launch-trace-panic-{}",
             std::process::id()
         ));
-        std::fs::create_dir_all("/tmp").unwrap();
         std::fs::create_dir(&scratch).unwrap();
-        let executable = scratch.join("trace-panic-test.exe");
+        let scratch = Scratch(scratch);
+        let executable = scratch.0.join("trace-panic-test.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let mut command = std::process::Command::new(&executable);
         command
@@ -449,9 +456,8 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let output = cerebellum_windows::spawn::spawn_command(&mut command)
-            .and_then(std::process::Child::wait_with_output);
-        std::fs::remove_dir_all(scratch).unwrap();
-        let output = output.unwrap();
+            .and_then(std::process::Child::wait_with_output)
+            .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
