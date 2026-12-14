@@ -87,7 +87,16 @@ export class NavigationGuard {
       }).finally(() => this.pending.delete(task));
       this.pending.add(task);
     };
+    this.navigationError = ({ tabId: failedTabId, url, error }) => {
+      if (failedTabId !== tabId || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
+      // Session rules can block a redirect before Fetch sees that hop. Keep
+      // the denied origin so an unobservable Chrome error page does not hide
+      // the block. Chrome's error does not identify which rule blocked it.
+      const destination = webOrigin(url);
+      if (destination && !this.covered(destination)) this.blocked ??= destination.origin;
+    };
     chrome.debugger.onEvent.addListener(this.listener);
+    chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
   }
 
   send(target, method, params = {}) {
@@ -143,6 +152,6 @@ export class NavigationGuard {
   close() {
     this.stopping = true;
     this.chrome.debugger.onEvent.removeListener(this.listener);
-    return this.popups.close();
+    return this.popups.close().finally(() => this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError));
   }
 }

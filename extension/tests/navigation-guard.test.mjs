@@ -178,6 +178,37 @@ for (const child of [false, true]) {
   });
 }
 
+test("a client-blocked frame redirect wins over observer loss after input", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const { interaction_epoch } = await f.fresh();
+  const navigationErrors = f.chrome.webNavigation.onErrorOccurred;
+  const send = f.chrome.debugger.sendCommand;
+  const sendMessage = f.chrome.tabs.sendMessage;
+  let observerLost = false;
+  f.chrome.tabs.sendMessage = (...args) => observerLost && args[1].operation === "sample"
+    ? Promise.reject(new Error("Could not establish connection. Receiving end does not exist.")) : sendMessage(...args);
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "DOM.focus") {
+      observerLost = true;
+      navigationErrors.emit({ tabId: 1, frameId: 17, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://unrelated.example/" });
+      navigationErrors.emit({ tabId: 2, frameId: 17, error: "net::ERR_ABORTED", url: "https://aborted.example/" });
+      navigationErrors.emit({ tabId: 2, frameId: 17, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://example.com/" });
+      // The session rule stops the denied hop before Fetch can pause it.
+      // Chrome reports a navigation error for the child with no observer.
+      navigationErrors.emit({ tabId: 2, frameId: 17, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://denied.example/secret" });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({
+    ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]),
+    interaction_epoch, navigation_guard: policy,
+  }), error => error.reason === "navigation_blocked" && error.detail.origin === "https://denied.example"
+    && error.detail.input_dispatched === true);
+  assert.equal(navigationErrors.listeners.size, 0);
+  assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
+});
+
 test("cancel fails a document paused in cleanup instead of releasing it to the network", async () => {
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;
