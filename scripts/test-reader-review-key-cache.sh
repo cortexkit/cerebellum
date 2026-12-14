@@ -39,12 +39,13 @@ git commit -qm 'Reviewed reader fixture'
 key="fixture@$(git rev-parse HEAD)"
 reader_build() {
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
-    cargo check --target-dir "$PWD/build-output" --lib --offline --locked --verbose
+    cargo check --target-dir "$PWD/build-output" --lib --offline --locked --verbose "$@"
 }
 reject_stale_reader_build() {
-  local output
-  if output=$(reader_build 2>&1) || [[ $output != *'the key is stale'* ]]; then
-    printf 'Expected the warmed reader build to reject %s as stale:\n%s\n' "$1" "$output" >&2
+  local description=$1 output
+  shift
+  if output=$(reader_build "$@" 2>&1) || [[ $output != *'the key is stale'* ]]; then
+    printf 'Expected the warmed reader build to reject %s as stale:\n%s\n' "$description" "$output" >&2
     exit 1
   fi
 }
@@ -72,5 +73,15 @@ ignored=crates/cerebellum-ability/src/ignored_reader.rs
 printf '/%s\n' "$ignored" > .git/info/exclude
 printf '// ignored reader source\n' > "$ignored"
 reject_stale_reader_build 'the ignored file in the reviewed source directory'
-echo 'Reader build review key cache: unstaged, staged, committed, untracked and ignored changes refused'
+rm -- "$ignored"
+reader_build
+identity=crates/cerebellum-core/src/identity.rs
+printf '\n// unstaged shared identity edit\n' >> "$identity"
+reject_stale_reader_build 'the unstaged shared identity edit'
+git restore -- "$identity"
+
+reader_build --release
+printf 'new workspace toolchain input\n' > rust-toolchain.fixture
+reject_stale_reader_build 'the untracked workspace toolchain input' --release
+echo 'Reader build review key cache: unstaged, staged, committed, untracked and ignored changes refused; shared identity and new release toolchain inputs covered'
 finished=1

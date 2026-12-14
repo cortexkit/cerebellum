@@ -11,6 +11,7 @@
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+mod readers_review_paths;
 
 fn main() {
     bind_windows_agent_browser_review();
@@ -27,16 +28,34 @@ fn bind_macos_ability_readers_review() {
     println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
     let revision = std::env::var(KEY).unwrap_or_default();
     let revision = revision.trim();
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
     assert!(
-        !revision.starts_with("desk-check-only/")
-            || std::env::var("PROFILE").as_deref() != Ok("release"),
+        !revision.starts_with("desk-check-only/") || !release,
         "{KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
         // Cargo runs in crates/cerebellum, while the review paths below are
         // relative to the workspace root, just as they are for Git.
-        for path in READERS_REVIEWED_PATHS {
+        for path in readers_review_paths::reviewed_paths() {
             println!("cargo:rerun-if-changed=../../{path}");
+        }
+        if release {
+            // Cargo cannot watch a glob. An untracked toolchain file can
+            // appear at the root, so releases watch the directory as well.
+            println!("cargo:rerun-if-changed=../..");
+        } else {
+            // Keep incremental development builds cacheable. Git's index and
+            // HEAD watches below catch newly staged/committed toolchain files.
+            for entry in std::fs::read_dir("../..").expect("read workspace root") {
+                let entry = entry.expect("read workspace entry");
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX))
+                {
+                    println!("cargo:rerun-if-changed={}", entry.path().display());
+                }
+            }
         }
         if let Err(message) = check_reviewed_readers_commit(revision) {
             panic!("{KEY} ({revision}): {message}");
@@ -46,56 +65,6 @@ fn bind_macos_ability_readers_review() {
         println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
     }
 }
-
-/// The paths the macOS readers review covers. A change to any of them after
-/// the reviewed commit makes the key stale: the build refuses it until the
-/// changed code is reviewed and a new key is minted. The cerebellum
-/// integration test `readers_review_inventory` derives the files that can
-/// change the readers from the code and fails unless each is listed here or
-/// exempted there with a reason.
-const READERS_REVIEWED_PATHS: &[&str] = &[
-    ".github/workflows/release.yml",
-    "Cargo.toml",
-    "Cargo.lock",
-    "crates/build-provenance.rs",
-    "crates/cerebellum-ability-fda",
-    "crates/cerebellum-ability-pim",
-    "crates/cerebellum-ability",
-    "crates/cerebellum-ability-host/Cargo.toml",
-    "crates/cerebellum-bridge-protocol/Cargo.toml",
-    "crates/cerebellum-computer/Cargo.toml",
-    "crates/cerebellum-core/Cargo.toml",
-    "crates/cerebellum-linux/Cargo.toml",
-    "crates/cerebellum-macos/Cargo.toml",
-    "crates/cerebellum-macos/src",
-    "crates/cerebellum-native-host/Cargo.toml",
-    "crates/cerebellum-windows/Cargo.toml",
-    "crates/cerebellum/Cargo.toml",
-    "crates/cerebellum/build.rs",
-    "crates/cerebellum/src/ability.rs",
-    "crates/cerebellum/src/ability",
-    "crates/cerebellum/src/ability_grants",
-    "crates/cerebellum/src/ability_helper.rs",
-    "crates/cerebellum/src/ability_helper",
-    "crates/cerebellum/src/ability_source.rs",
-    "crates/cerebellum/src/ability_use.rs",
-    "crates/cerebellum/src/ability_use",
-    "crates/cerebellum/src/grant_enforcement.rs",
-    "crates/cerebellum/src/management_dispatch/ability_access.rs",
-    "crates/cerebellum/src/management_dispatch/ability_access",
-    "crates/cerebellum/src/planes.rs",
-    "crates/cerebellum/src/terminal_arbiter.rs",
-    "crates/cerebellum/src/terminal_arbiter",
-    "scripts/check-placed-hardening.sh",
-    "scripts/desk-build-abilities.sh",
-    "scripts/release-build.sh",
-    "scripts/release/check-helper-image.sh",
-    "scripts/release/helper-cargo-tree-fda.txt",
-    "scripts/release/helper-cargo-tree-pim.txt",
-    "scripts/release/macos-sign-notarize.sh",
-    "scripts/release/verify-assets.sh",
-    "scripts/stage.sh",
-];
 
 /// A reviewed readers key names the reviewed commit as `<name>@<sha>`. That
 /// commit must be an ancestor of the commit being built, and none of the
@@ -128,6 +97,16 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
             "{commit} is not an ancestor of the commit being built"
         ));
     }
+    let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
+    let exclusions: Vec<_> = readers_review_paths::EXCLUDED
+        .iter()
+        .map(|(path, _)| format!(":(top,exclude,literal){path}"))
+        .collect();
+    let mut paths = vec![toolchain.as_str()];
+    paths.extend(exclusions.iter().map(String::as_str));
+    for path in readers_review_paths::reviewed_paths() {
+        paths.push(path);
+    }
     let mut diff = vec![
         "diff",
         "--quiet",
@@ -136,7 +115,7 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         "HEAD",
         "--",
     ];
-    diff.extend_from_slice(READERS_REVIEWED_PATHS);
+    diff.extend_from_slice(&paths);
     // A diff of two commits does not see staged, unstaged or new files. Even
     // ignored additions under these source paths can be inputs to the build.
     let mut status = vec![
@@ -147,7 +126,7 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         "--ignore-submodules=none",
         "--",
     ];
-    status.extend_from_slice(READERS_REVIEWED_PATHS);
+    status.extend_from_slice(&paths);
     let clean = git_capture(&status).is_ok_and(|out| out.status.success() && out.stdout.is_empty());
     if !clean || !git_succeeds(&diff) {
         return Err(format!(
