@@ -191,25 +191,35 @@ async fn call(fixture: &mut BrowserFixture, pin: &str, action: &str, mut args: V
         .unwrap(),
     )
     .unwrap();
+    // Each call opens its own writer. Keep the fixture's browser and route
+    // state, but don't reuse the egress state closed by the previous writer.
+    let mut planes = fixture.planes.clone();
+    planes.egress_deadlines = Arc::default();
+    planes
+        .egress_deadlines
+        .install_display(Arc::clone(&planes.routes.display));
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    assert!(Box::pin(crate::handle_frame(frame, &tx, &fixture.planes))
+    let mut bytes = Vec::new();
+    let write = crate::egress::drain_writer(&mut bytes, rx, Arc::clone(&planes.egress_deadlines));
+    assert!(Box::pin(crate::handle_frame(frame, &tx, &planes))
         .await
         .unwrap());
     drop(tx);
-    let mut bytes = Vec::new();
-    tokio::time::timeout(
-        Duration::from_secs(45),
-        crate::egress::drain_writer(&mut bytes, rx, Arc::clone(&fixture.planes.egress_deadlines)),
-    )
-    .await
-    .expect("fixture call and reply flush finish")
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(45), write)
+        .await
+        .expect("fixture call and reply flush finish")
+        .unwrap();
     assert_private(&bytes, action);
     let mut wire = bytes.as_slice();
     let reply = subc_transport::read_frame(&mut wire)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal reply for {action} (corr {})",
+                fixture.corr
+            )
+        });
     assert!(wire.is_empty(), "one terminal reply for {action}");
     assert_eq!(reply.header.corr, fixture.corr);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -218,6 +228,21 @@ async fn call(fixture: &mut BrowserFixture, pin: &str, action: &str, mut args: V
         .filter(|value| value.is_object())
         .cloned()
         .unwrap_or(body)
+}
+
+#[tokio::test]
+async fn windows_browser_bound_fill_fixture_replies_to_two_calls() {
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        crate::Planes::short_test_browser_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    let pin = schema_pin();
+    for _ in 0..2 {
+        let reply = call(&mut fixture, &pin, "status", json!({})).await;
+        assert_eq!(reply["outcome"], "no_session", "{reply}");
+    }
 }
 
 fn arguments(snapshot: &Value, username: &str, secret: &str) -> Value {
