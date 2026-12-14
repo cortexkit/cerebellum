@@ -290,9 +290,9 @@ during cancellation, and optionally
 pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
 The extension enables request-stage CDP `Fetch` for `Document` on that tab
 and its iframe targets before dispatch. Each redirect hop is checked
-independently. On cancellation the guard keeps checking paused requests until
-the debugger detaches, without waiting for settle. The reply reports
-`navigation_settled`; a confirmed block instead refuses with
+independently. On cancellation the guard fails paused requests it has not
+already approved until the debugger detaches, without waiting for settle.
+The reply reports `navigation_settled`; a confirmed block instead refuses with
 `navigation_blocked` and the target's HTTP(S) `origin`, never its URL path.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the

@@ -356,6 +356,7 @@ export class Agent {
   async detach(state) {
     state.cancelWait?.();
     if (!state.attached) return;
+    if (state.cancelled) state.navigationGuard?.cancel();
     if (state.detaching) return state.detaching;
     state.detaching = Promise.resolve().then(async () => {
       try {

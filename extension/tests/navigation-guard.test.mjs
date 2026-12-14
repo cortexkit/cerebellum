@@ -81,6 +81,9 @@ test("cancel fails a document paused in cleanup instead of releasing it to the n
     f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
       requestId: "cancelled-document", request: { url: "https://denied.example/" }, resourceType: "Document",
     });
+    f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+      requestId: "unchecked-document", request: { url: "https://example.com/" }, resourceType: "Document",
+    });
   };
   f.chrome.debugger.sendCommand = (target, method, params) => {
     if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
@@ -88,7 +91,7 @@ test("cancel fails a document paused in cleanup instead of releasing it to the n
       return pendingPress.promise;
     }
     if (method === "Fetch.disable") pause(target);
-    if (params?.requestId === "cancelled-document") answers.push(method);
+    if (params?.requestId) answers.push([params.requestId, method]);
     return send(target, method, params);
   };
   f.chrome.debugger.detach = target => {
@@ -101,7 +104,10 @@ test("cancel fails a document paused in cleanup instead of releasing it to the n
   await f.agent.cancel(state);
   pendingPress.resolve({});
   await execution;
-  assert.deepEqual(answers, ["Fetch.failRequest"]);
+  assert.deepEqual(answers, [
+    ["cancelled-document", "Fetch.failRequest"],
+    ["unchecked-document", "Fetch.failRequest"],
+  ]);
 });
 
 test("Fetch setup failure refuses before input", async () => {

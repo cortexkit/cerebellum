@@ -64,7 +64,7 @@ export class NavigationGuard {
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
-      const allow = this.covered(url);
+      const allow = !this.cancelled && this.covered(url);
       // Fetch sees each redirect hop as a new request. As with the first
       // request, a denied hop is never continued, even on a CDP error.
       const task = this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
@@ -108,6 +108,8 @@ export class NavigationGuard {
   async drain() {
     await Promise.allSettled([...this.pending]);
   }
+
+  cancel() { this.cancelled = true; }
 
   async finish() {
     if (this.finishing) return this.finishing;
