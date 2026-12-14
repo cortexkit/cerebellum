@@ -23,12 +23,12 @@ async fn open(bridge: &UserBrowserBridge) -> Value {
     reply.result.unwrap()["tab"].clone()
 }
 
-fn assert_blocked(reply: ActionOutcome, denied_origin: &str, input: bool) {
-    assert_eq!(reply.terminal, Terminal::Refused, "{reply:?}");
-    assert_eq!(reply.input_dispatched, Some(input), "{reply:?}");
+fn assert_blocked(case: &str, reply: ActionOutcome, denied_origin: &str, input: bool) {
+    assert_eq!(reply.terminal, Terminal::Refused, "{case}: {reply:?}");
+    assert_eq!(reply.input_dispatched, Some(input), "{case}: {reply:?}");
     let refusal: Value = serde_json::from_str(reply.extension_reason.as_deref().unwrap()).unwrap();
-    assert_eq!(refusal["reason"], "navigation_blocked", "{refusal}");
-    assert_eq!(refusal["origin"], denied_origin, "{refusal}");
+    assert_eq!(refusal["reason"], "navigation_blocked", "{case}: {refusal}");
+    assert_eq!(refusal["origin"], denied_origin, "{case}: {refusal}");
 }
 
 pub(super) async fn blocks_unapproved_document_requests(
@@ -49,7 +49,7 @@ pub(super) async fn blocks_unapproved_document_requests(
         }),
     )
     .await;
-    assert_blocked(hop, &denied, false);
+    assert_blocked("main frame redirect", hop, &denied, false);
 
     // Rust handles an explicit _blank link as an openerless background tab,
     // then a guarded Page.navigate. The adapter test checks that routing;
@@ -63,7 +63,7 @@ pub(super) async fn blocks_unapproved_document_requests(
         }),
     )
     .await;
-    assert_blocked(hop, &denied, false);
+    assert_blocked("new tab redirect", hop, &denied, false);
 
     let tab = open(bridge).await;
     let loaded = invoke(
@@ -88,7 +88,7 @@ pub(super) async fn blocks_unapproved_document_requests(
         "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
         "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
     })).await;
-    assert_blocked(focus, &denied, true);
+    assert_blocked("out-of-process frame redirect", focus, &denied, true);
     println!(
         "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
     );
@@ -123,8 +123,16 @@ pub(super) async fn blocks_unapproved_document_requests(
                 {"method":"Extension.wait","params":{"ms":2000}}
             ]
         })).await;
-        assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
-        assert_eq!(clicked.input_dispatched, Some(true), "{clicked:?}");
+        assert_eq!(
+            clicked.terminal,
+            Terminal::Completed,
+            "{case} popup: {clicked:?}"
+        );
+        assert_eq!(
+            clicked.input_dispatched,
+            Some(true),
+            "{case} popup: {clicked:?}"
+        );
         assert!(
             coord.join(format!("opened-popup-{case}")).exists(),
             "the click did not open the {case} popup"
