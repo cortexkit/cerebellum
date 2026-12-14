@@ -206,6 +206,27 @@ async fn windows_launch_identity_mismatch_survives_wire_validation() {
     assert!(reply.get("pid").is_none(), "{reply}");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_launch_worker_cancel_and_unknown_resume_survive_wire_validation() {
+    for (error, outcome, dispatched) in [
+        (OpenAppError::StoppedBeforeResume, "cancelled", false),
+        (
+            OpenAppError::ResumeOutcomeUnknown,
+            "dispatch_outcome_unknown",
+            true,
+        ),
+    ] {
+        let (planes, desk, _) = rig();
+        desk.state().open_error = Some(error);
+        let (reply, questions) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
+        assert_eq!(questions, 1);
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], dispatched, "{reply}");
+        assert!(reply.get("pid").is_none(), "{reply}");
+    }
+}
+
 #[tokio::test]
 async fn open_app_refuses_unregistered_and_forbidden_schemes_by_name() {
     let (planes, desk, _) = rig();

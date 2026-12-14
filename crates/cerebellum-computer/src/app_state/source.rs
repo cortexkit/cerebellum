@@ -897,6 +897,10 @@ pub trait AppStateSource: Send + Sync {
 /// thread runnable. The call serializes these decisions with its stop.
 #[cfg(any(windows, test))]
 pub trait WindowsLaunchGate {
+    /// Reserve the right to create a suspended child before making the native call.
+    fn begin_creation(&self) -> bool {
+        true
+    }
     fn refuse_image(&self);
     /// Run only the non-blocking native resume and return its result, or None
     /// if a stop already won. Do not do cleanup or tracing inside `native`.
@@ -904,6 +908,9 @@ pub trait WindowsLaunchGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>>;
+    /// Creation failed, the child exited, or resume transferred ownership.
+    fn creation_released(&self) {}
+    /// The child's exit is unconfirmed but its creation handle is queued for reaping.
     fn unconfirmed_exit(&self) {}
 }
 
@@ -1035,6 +1042,8 @@ pub enum OpenAppError {
     StoppedBeforeResume,
     #[cfg(any(windows, test))]
     ResumeFailed,
+    #[cfg(any(windows, test))]
+    ResumeOutcomeUnknown,
     #[cfg(windows)]
     PendingReap,
 }

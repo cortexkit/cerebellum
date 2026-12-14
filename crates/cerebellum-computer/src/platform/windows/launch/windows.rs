@@ -9,7 +9,7 @@ use super::reap::ReapQueue;
 use crate::app_state::source::{
     InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
 };
-use crate::app_state::suspended_launch::{finish_suspended, verify_child, SuspendedChild};
+use crate::app_state::suspended_launch::{verify_child, SuspendedChild, SuspendedLaunch};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
     current_process_in_job, desk_note, desk_step, desktop_window_numbers, file_identity,
@@ -100,19 +100,18 @@ fn start_shortcut(
         return Err(OpenAppError::Failed);
     }
     let reap = reap.reserve().ok_or(OpenAppError::PendingReap)?;
-    let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
-    let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
-    #[cfg(all(feature = "desk-probe", debug_assertions))]
-    let matches_image = matches_image & !super::desk_probe::observe(child.process());
-    desk_step!(
-        "launch.finish_suspended",
-        finish_suspended(
-            child,
-            matches_image,
-            gate,
-            |child| verify_suspended(child, end),
-            |child| reap.retain(child)
-        )
+    let mut launch = SuspendedLaunch::begin(gate, |child| reap.retain(child))?;
+    suspended_process(&fresh.final_path, &mut launch.child).map_err(launch_error)?;
+    // Trace individual checks instead of nesting a trace around the owner:
+    // a failing trace must be able to unwind to the child's cleanup.
+    launch.finish(
+        |child| {
+            let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            let matches_image = matches_image & !super::desk_probe::observe(child.process());
+            matches_image
+        },
+        |child| verify_suspended(child, end),
     )
 }
 
@@ -144,14 +143,12 @@ impl SuspendedChild for SuspendedProcess {
     }
 
     fn terminate(&self) -> std::io::Result<()> {
-        desk_step!("launch.suspended.terminate", self.process().terminate())
+        // Cleanup can run during unwind, so it must not enter the trace or probe.
+        self.process().terminate()
     }
 
     fn wait_for_exit(&mut self, timeout_ms: u32) -> std::io::Result<bool> {
-        desk_step!(
-            "launch.suspended.wait_for_exit",
-            self.wait_for_exit(timeout_ms)
-        )
+        self.wait_for_exit(timeout_ms)
     }
 }
 
@@ -358,6 +355,40 @@ pub(in crate::platform::windows) fn observe_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    #[test]
+    fn windows_launch_owns_cleanup_when_desk_callback_panics() {
+        use super::super::desk_probe;
+
+        let queue = ReapQueue::default();
+        let slot = queue.reserve().unwrap();
+        let image = cerebellum_windows::windows_system_directory()
+            .unwrap()
+            .join("where.exe");
+        let image = cerebellum_windows::lock_image_file(&image).unwrap();
+        desk_probe::arm(false, || panic!("desk callback after create"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut launch =
+                SuspendedLaunch::begin(&crate::dispatch::OpenGate, |child| slot.retain(child))
+                    .unwrap();
+            suspended_process(&image.final_path().unwrap(), &mut launch.child).unwrap();
+            launch.finish(
+                |child| !desk_probe::observe(child.process()),
+                |_| panic!("a panicking desk callback must not reach verification or resume"),
+            )
+        }));
+        let panic = result.expect_err("desk callback must unwind");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"desk callback after create")
+        );
+        let child = desk_probe::take_child().expect("desk observed the suspended child");
+        assert!(
+            child.process.wait_for_exit_signal(0).unwrap()
+                || queue.contains_child(child.process.pid())
+        );
+    }
 
     #[test]
     fn windows_launch_dispatch_refuses_packaged_principal_before_start() {

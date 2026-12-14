@@ -87,7 +87,8 @@ pub fn current_process_in_job() -> io::Result<bool> {
     process_in_job(unsafe { GetCurrentProcess() })
 }
 
-pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
+pub fn suspended_process(image: &Path, child: &mut Option<SuspendedProcess>) -> io::Result<()> {
+    assert!(child.is_none(), "creation handle slot must be empty");
     if !image.is_absolute() {
         crate::desk_note!("launch.pre_create", "image path is not absolute");
         return Err(io::ErrorKind::InvalidInput.into());
@@ -113,35 +114,33 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
     let mut result = PROCESS_INFORMATION::default();
     // A null command line passes only argv[0]. The child inherits the user's
     // environment and the creating process's job, but not its handles.
-    crate::desk_step!(
-        "launch.with_spawn_lock",
-        crate::spawn::with_spawn_lock(|| {
-            crate::desk_step!("launch.CreateProcessW", {
-                let created = unsafe {
-                    CreateProcessW(
-                        path.as_ptr(),
-                        null_mut(),
-                        null(),
-                        null(),
-                        0,
-                        APP_CREATION_FLAGS,
-                        null(),
-                        directory.as_ptr(),
-                        &startup,
-                        &mut result,
-                    )
-                };
-                // Capture GetLastError before a trace or another native call can replace it.
-                crate::spawn::bool_result(created)
-            })
+    crate::spawn::with_spawn_lock(|| {
+        crate::desk_step!("launch.CreateProcessW", {
+            let created = unsafe {
+                CreateProcessW(
+                    path.as_ptr(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    0,
+                    APP_CREATION_FLAGS,
+                    null(),
+                    directory.as_ptr(),
+                    &startup,
+                    &mut result,
+                )
+            };
+            // Capture GetLastError on failure. On success, put both handles in
+            // the caller's cleanup owner before completing the trace.
+            crate::spawn::bool_result(created)?;
+            *child = Some(SuspendedProcess {
+                process: Some(RetainedProcessHandle::from_owned(unsafe {
+                    OwnedHandle::from_raw_handle(result.hProcess)
+                })),
+                thread: unsafe { OwnedHandle::from_raw_handle(result.hThread) },
+            });
+            Ok(())
         })
-    )?;
-    // Successful CreateProcessW transfers both handles to this caller.
-    Ok(SuspendedProcess {
-        process: Some(RetainedProcessHandle::from_owned(unsafe {
-            OwnedHandle::from_raw_handle(result.hProcess)
-        })),
-        thread: unsafe { OwnedHandle::from_raw_handle(result.hThread) },
     })
 }
 

@@ -240,7 +240,7 @@ where
             return json!({"outcome":"consent_unavailable", "remedy":"the application changed after approval; retry to approve its current signer"});
         }
         if context.cancel.is_cancelled() {
-            return json!({"outcome":"cancelled"});
+            return cancelled_before_dispatch();
         }
         let work = super::quarantine::CallWork::current();
         #[cfg(windows)]
@@ -436,6 +436,7 @@ where
             Err(
                 OpenAppError::StoppedBeforeResume
                 | OpenAppError::ResumeFailed
+                | OpenAppError::ResumeOutcomeUnknown
                 | OpenAppError::PendingReap,
             ) => {}
         }
@@ -444,6 +445,23 @@ where
                 "outcome": if opened.already_running { "already_running" } else if opened.has_window { "launched" } else { "launched_no_window" },
                 "pid": opened.pid, "has_window": opened.has_window, "frontmost": opened.frontmost,
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::TimedOut) if guarded_windows_launch => json!({
+                "outcome":"launch_failed", "detail":{"dispatched":false},
+                "remedy":"The launch deadline expired before the application could run. This launch did not run the application."
+            }),
+            #[cfg(windows)]
+            Err(OpenAppError::Failed)
+                if guarded_windows_launch
+                    && !resume_gate
+                        .as_deref()
+                        .is_some_and(windows::ResumeGate::resume_may_have_run) =>
+            {
+                json!({
+                    "outcome":"launch_failed", "detail":{"dispatched":false},
+                    "remedy":"The application could not be opened safely. This launch did not run the application."
+                })
+            }
             Err(OpenAppError::TimedOut) => {
                 let wait_ms = bounds.process_timeout.as_millis();
                 #[cfg(target_os = "windows")]
@@ -479,14 +497,18 @@ where
                 "remedy":"The launched application identity could not be confirmed. A process may have started; use list_apps before retrying."
             }),
             #[cfg(windows)]
-            Err(OpenAppError::StoppedBeforeResume) => json!({"outcome":"cancelled", "attempts":0}),
+            Err(OpenAppError::StoppedBeforeResume) => cancelled_before_dispatch(),
             #[cfg(windows)]
             Err(OpenAppError::ResumeFailed) => {
                 crate::terminal_arbiter::windows_launch::resume_failure_reply()
             }
             #[cfg(windows)]
+            Err(OpenAppError::ResumeOutcomeUnknown) => {
+                crate::terminal_arbiter::unknown_open_app_dispatch_reply()
+            }
+            #[cfg(windows)]
             Err(OpenAppError::PendingReap) => json!({
-                "outcome":"launch_failed", "detail":{"reason":"pending_reap"},
+                "outcome":"launch_failed", "detail":{"reason":"pending_reap", "dispatched":false},
                 "remedy":"The launcher is still waiting for rejected children to exit. No new application was started."
             }),
         };
@@ -604,6 +626,10 @@ where
         admission.decorate(&mut reply);
         reply
     }
+}
+
+fn cancelled_before_dispatch() -> Value {
+    json!({"outcome":"cancelled", "detail":{"dispatched":false}})
 }
 
 fn native_windows_app(_app: &InstalledApp) -> bool {

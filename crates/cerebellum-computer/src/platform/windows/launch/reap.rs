@@ -1,7 +1,7 @@
 use crate::app_state::suspended_launch::{terminate_and_wait, EXIT_WAIT_MS};
 use cerebellum_windows::SuspendedProcess;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PENDING: usize = 16;
@@ -22,8 +22,20 @@ struct State {
 }
 
 impl ReapQueue {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(all(test, feature = "desk-probe", debug_assertions))]
+    pub(super) fn contains_child(&self, pid: u32) -> bool {
+        self.state()
+            .pending
+            .iter()
+            .any(|child| child.process().pid() == pid)
+    }
+
     pub(super) fn reserve(&self) -> Option<ReapSlot<'_>> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         // Check for exits on launch, not on a background poller. Do not spend
         // the next launch's deadline waiting for unrelated children to exit.
         state.pending.retain_mut(|child| {
@@ -59,9 +71,10 @@ pub(super) struct ReapSlot<'a>(Option<&'a ReapQueue>);
 
 impl ReapSlot<'_> {
     pub(super) fn retain(mut self, child: SuspendedProcess) {
-        let mut state = self.0.take().unwrap().0.lock().unwrap();
-        state.reserved -= 1;
+        let mut state = self.0.unwrap().state();
         state.pending.push(child);
+        state.reserved -= 1;
+        self.0 = None;
         PENDING.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -69,7 +82,7 @@ impl ReapSlot<'_> {
 impl Drop for ReapSlot<'_> {
     fn drop(&mut self) {
         if let Some(queue) = self.0 {
-            queue.0.lock().unwrap().reserved -= 1;
+            queue.state().reserved -= 1;
         }
     }
 }

@@ -158,8 +158,10 @@ fn suspended_child_keeps_the_loaded_image_and_inherits_job_membership() {
     );
     let path = crate::windows_system_directory().unwrap().join("where.exe");
     let image = lock_image_file(&path).expect("lock read-only system image");
-    let suspended =
-        suspended_process(&image.final_path().unwrap()).expect("start a suspended child");
+    let mut suspended = None;
+    suspended_process(&image.final_path().unwrap(), &mut suspended)
+        .expect("start a suspended child");
+    let suspended = suspended.unwrap();
     let child = suspended.process();
     let mut duplicated = null_mut();
     let copied = unsafe {

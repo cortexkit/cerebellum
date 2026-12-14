@@ -1007,7 +1007,7 @@ where
             .collect()
     }
 
-    fn finish_reply(
+    pub(crate) fn finish_reply(
         &self,
         capability: ComputerCapability,
         reply: Value,

@@ -45,6 +45,14 @@ impl ResumeGate {
 }
 
 impl WindowsLaunchGate for ResumeGate {
+    fn begin_creation(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self
+                .terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.begin_windows_creation())
+    }
+
     fn refuse_image(&self) {
         if let Some(terminal) = &self.terminal {
             terminal.refuse_windows_launch_image();
@@ -73,6 +81,12 @@ impl WindowsLaunchGate for ResumeGate {
         self.exit_unconfirmed.store(true, Ordering::Release);
         if let Some(terminal) = &self.terminal {
             terminal.note_unconfirmed_windows_exit();
+        }
+    }
+
+    fn creation_released(&self) {
+        if let Some(terminal) = &self.terminal {
+            terminal.release_windows_creation();
         }
     }
 }

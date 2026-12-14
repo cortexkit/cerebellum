@@ -18,35 +18,69 @@ pub(crate) fn terminate_and_wait(child: &mut impl SuspendedChild, timeout_ms: u3
     matches!(child.wait_for_exit(timeout_ms), Ok(true))
 }
 
-/// Keep the owned child suspended until the image, the platform's other
-/// checks and the call's final permission to resume all agree.
-pub(crate) fn finish_suspended<T: SuspendedChild>(
-    mut child: T,
-    matches_image: bool,
-    gate: &dyn WindowsLaunchGate,
-    verify: impl FnOnce(&T) -> Result<(), OpenAppError>,
-    retain_for_reap: impl FnOnce(T),
-) -> Result<T::Process, OpenAppError> {
-    let ready = if matches_image {
-        verify(&child)
-    } else {
-        gate.refuse_image();
-        Err(OpenAppError::IdentityMismatch)
-    };
-    let result = ready.and_then(|()| {
+/// Couples the creation handles to their reserved queue slot before any
+/// post-create trace or check can unwind.
+pub(crate) struct SuspendedLaunch<'a, T: SuspendedChild, R: FnOnce(T)> {
+    pub(crate) child: Option<T>,
+    gate: &'a dyn WindowsLaunchGate,
+    retain_for_reap: Option<R>,
+}
+
+impl<'a, T: SuspendedChild, R: FnOnce(T)> SuspendedLaunch<'a, T, R> {
+    pub(crate) fn begin(
+        gate: &'a dyn WindowsLaunchGate,
+        retain_for_reap: R,
+    ) -> Result<Self, OpenAppError> {
+        if !gate.begin_creation() {
+            return Err(OpenAppError::StoppedBeforeResume);
+        }
+        Ok(Self {
+            child: None,
+            gate,
+            retain_for_reap: Some(retain_for_reap),
+        })
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        matches_image: impl FnOnce(&T) -> bool,
+        verify: impl FnOnce(&T) -> Result<(), OpenAppError>,
+    ) -> Result<T::Process, OpenAppError> {
+        let child = self.child.as_mut().expect("created suspended child");
+        if !matches_image(child) {
+            self.gate.refuse_image();
+            return Err(OpenAppError::IdentityMismatch);
+        }
+        verify(child)?;
         let mut process = None;
-        match gate.resume(&mut || child.resume().map(|resumed| process = Some(resumed))) {
-            Some(Ok(())) => Ok(process.expect("successful resume transfers the process")),
+        match self
+            .gate
+            .resume(&mut || child.resume().map(|resumed| process = Some(resumed)))
+        {
+            Some(Ok(())) => {
+                self.child.take();
+                Ok(process.expect("successful resume transfers the process"))
+            }
             Some(Err(WindowsResumeFailure::NotResumed)) => Err(OpenAppError::ResumeFailed),
-            Some(Err(WindowsResumeFailure::AlreadyRunnable)) => Err(OpenAppError::Failed),
+            Some(Err(WindowsResumeFailure::AlreadyRunnable)) => {
+                Err(OpenAppError::ResumeOutcomeUnknown)
+            }
             None => Err(OpenAppError::StoppedBeforeResume),
         }
-    });
-    if result.is_err() && !terminate_and_wait(&mut child, EXIT_WAIT_MS) {
-        retain_for_reap(child);
-        gate.unconfirmed_exit();
     }
-    result
+}
+
+impl<T: SuspendedChild, R: FnOnce(T)> Drop for SuspendedLaunch<'_, T, R> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if !terminate_and_wait(&mut child, EXIT_WAIT_MS) {
+                self.retain_for_reap.take().expect("reserved reap slot")(child);
+                self.gate.unconfirmed_exit();
+                return;
+            }
+        }
+        self.gate.creation_released();
+    }
 }
 
 pub(crate) fn verify_child<E>(
@@ -67,6 +101,18 @@ pub(crate) fn verify_child<E>(
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    fn finish_suspended<T: SuspendedChild>(
+        child: T,
+        matches_image: bool,
+        gate: &dyn WindowsLaunchGate,
+        verify: impl FnOnce(&T) -> Result<(), OpenAppError>,
+        retain_for_reap: impl FnOnce(T),
+    ) -> Result<T::Process, OpenAppError> {
+        let mut launch = SuspendedLaunch::begin(gate, retain_for_reap)?;
+        launch.child = Some(child);
+        launch.finish(|_| matches_image, verify)
+    }
 
     #[derive(Default)]
     struct Gate {
@@ -149,6 +195,7 @@ mod tests {
         creation_handle: Box<[u8]>,
         wait: Wait,
         resume_fails: bool,
+        already_runnable: bool,
     }
 
     impl<'a> FakeChild<'a> {
@@ -158,6 +205,7 @@ mod tests {
                 creation_handle: Box::new([42]),
                 wait: Wait::Signaled,
                 resume_fails: false,
+                already_runnable: false,
             }
         }
     }
@@ -166,7 +214,9 @@ mod tests {
         type Process = ();
 
         fn resume(&mut self) -> Result<(), WindowsResumeFailure> {
-            if self.resume_fails {
+            if self.already_runnable {
+                Err(WindowsResumeFailure::AlreadyRunnable)
+            } else if self.resume_fails {
                 self.gate.calls.borrow_mut().push("resume failed");
                 Err(WindowsResumeFailure::NotResumed)
             } else {
@@ -273,5 +323,49 @@ mod tests {
     #[test]
     fn suspended_launch_discards_when_native_resume_fails() {
         assert_rejection(Refusal::ResumeFailed, Wait::Signaled);
+    }
+
+    #[test]
+    fn suspended_launch_panic_in_post_create_callback_keeps_the_creation_handle() {
+        let gate = Gate::default();
+        let child = FakeChild {
+            wait: Wait::TimedOut,
+            ..FakeChild::new(&gate)
+        };
+        let creation_handle = child.creation_handle.as_ptr();
+        let retained = RefCell::new(None);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut launch = SuspendedLaunch::begin(&gate, |child| {
+                retained.replace(Some(child));
+            })
+            .unwrap();
+            launch.child = Some(child);
+            launch.finish(|_| panic!("desk callback after create"), |_| unreachable!())
+        }));
+        assert!(panic.is_err());
+        assert_eq!(
+            *gate.calls.borrow(),
+            ["terminate", "wait", "unconfirmed exit"]
+        );
+        assert_eq!(
+            retained.borrow().as_ref().unwrap().creation_handle.as_ptr(),
+            creation_handle
+        );
+    }
+
+    #[test]
+    fn suspended_launch_zero_previous_suspend_count_is_indeterminate() {
+        let gate = Gate::default();
+        let child = FakeChild {
+            already_runnable: true,
+            ..FakeChild::new(&gate)
+        };
+        let error = finish_suspended(child, true, &gate, |_| Ok(()), |_| panic!("exit confirmed"))
+            .unwrap_err();
+        assert_eq!(error, OpenAppError::ResumeOutcomeUnknown);
+        assert_eq!(
+            *gate.calls.borrow(),
+            ["asked to resume", "terminate", "wait"]
+        );
     }
 }
