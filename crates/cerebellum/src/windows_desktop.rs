@@ -14,6 +14,23 @@ pub(crate) fn is_row(name: &str) -> bool {
     STATE_ROWS.contains(&name) || ELEMENT_ROWS.contains(&name) || name == LAUNCH_ROW
 }
 
+/// Whether this build can authorize Windows app grants: it needs the reviewed
+/// app identity reader.
+pub(crate) fn has_app_reader(context: &ComputerCapabilityAdvertisementContext) -> bool {
+    context
+        .inputs
+        .windows_app_identity_review_revision
+        .is_some()
+}
+
+/// The dispatch answer for a Windows row: the row's name unless a review key
+/// or runtime floor withholds it.
+pub(crate) fn dispatchable_row(name: &str) -> Option<&str> {
+    blocked(&crate::default_computer_context(), name)
+        .is_none()
+        .then_some(name)
+}
+
 pub(crate) fn with_current_integrity(
     mut context: ComputerCapabilityAdvertisementContext,
 ) -> ComputerCapabilityAdvertisementContext {

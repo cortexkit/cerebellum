@@ -817,10 +817,7 @@ fn canonical_computer_declarations(
     #[cfg(target_os = "macos")]
     let has_app_reader = management::PlatformResolver::HAS_APP_IDENTITY_READER;
     #[cfg(windows)]
-    let has_app_reader = context
-        .inputs
-        .windows_app_identity_review_revision
-        .is_some();
+    let has_app_reader = windows_desktop::has_app_reader(context);
     #[cfg(any(target_os = "macos", windows))]
     if !has_app_reader {
         for declaration in &mut declarations {
@@ -1283,9 +1280,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
                 && browser::has_wire_dispatch_route(name)));
     #[cfg(windows)]
     if windows_desktop::is_row(name) {
-        return windows_desktop::blocked(&default_computer_context(), name)
-            .is_none()
-            .then_some(name);
+        return windows_desktop::dispatchable_row(name);
     }
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
