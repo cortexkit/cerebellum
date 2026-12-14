@@ -487,8 +487,7 @@ mod dep_info {
                 && runs.iter().all(|out_dir| {
                     recorded_rerun_paths(out_dir, package_root).is_ok_and(|paths| {
                         paths.into_iter().all(|path| {
-                            path.canonicalize()
-                                .is_ok_and(|path| !path.starts_with(root))
+                            resolve_watch(&path).is_ok_and(|path| !path.starts_with(root))
                         })
                     })
                 })
@@ -654,10 +653,13 @@ mod dep_info {
             .parent()
             .ok_or_else(|| format!("build-script OUT_DIR has no parent: {}", out_dir.display()))?;
         for output in ["output", "stdout", "run/stdout"].map(|name| run_dir.join(name)) {
-            match fs::read_to_string(&output) {
+            match fs::read(&output) {
                 Ok(stdout) => {
+                    // Cargo skips a non-UTF-8 line rather than losing all
+                    // directives from the build-script run.
                     return Ok(stdout
-                        .lines()
+                        .split(|byte| *byte == b'\n')
+                        .filter_map(|line| std::str::from_utf8(line).ok())
                         .map(str::trim)
                         .filter_map(|line| {
                             line.strip_prefix("cargo:rerun-if-changed=")
@@ -676,16 +678,56 @@ mod dep_info {
         ))
     }
 
+    /// Resolve existing symlinks even when the watched file is absent. Cargo
+    /// permits missing watches, but an absent repository path still needs a
+    /// binding so adding the file later invalidates the release review.
+    fn resolve_watch(path: &Path) -> std::io::Result<PathBuf> {
+        let mut ancestor = path;
+        loop {
+            match ancestor.canonicalize() {
+                Ok(mut resolved) => {
+                    for part in path.strip_prefix(ancestor).unwrap().components() {
+                        match part {
+                            std::path::Component::ParentDir => {
+                                resolved.pop();
+                            }
+                            std::path::Component::Normal(name) => resolved.push(name),
+                            _ => {}
+                        }
+                    }
+                    return Ok(resolved);
+                }
+                Err(error) if missing_watch(&error) => {
+                    ancestor = ancestor.parent().ok_or(error)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn missing_watch(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }
+
     /// Directory watches invalidate the cache but do not name a file input.
     fn rerun_inputs(out_dir: &Path, package_root: &Path) -> Vec<PathBuf> {
         recorded_rerun_paths(out_dir, package_root)
             .unwrap_or_else(|error| panic!("{error}"))
             .into_iter()
-            .filter(|path| {
-                let kind = fs::metadata(path)
-                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-                    .file_type();
-                kind.is_file()
+            .filter_map(|path| {
+                match fs::metadata(&path) {
+                    Ok(metadata) if !metadata.is_file() => return None,
+                    Ok(_) => {}
+                    Err(error) if missing_watch(&error) => {}
+                    Err(error) => panic!("{}: {error}", path.display()),
+                }
+                Some(
+                    resolve_watch(&path)
+                        .unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+                )
             })
             .collect()
     }
@@ -866,7 +908,8 @@ mod dep_info {
             .unwrap();
             assert_eq!(
                 rerun_inputs(&run_dir.join("out"), &package),
-                vec![package.join("probe-bs.txt"), package.join("absolute.txt")]
+                ["probe-bs.txt", "absolute.txt"]
+                    .map(|name| package.join(name).canonicalize().unwrap())
             );
             fs::remove_file(output).unwrap();
         }
@@ -915,10 +958,54 @@ mod dep_info {
             release
                 .build_script
                 .iter()
-                .filter_map(|path| repository_input(&root, &target, path))
+                .filter_map(|path| resolved_repository_input(&root, &target, path))
                 .collect::<Vec<_>>(),
             vec![PathBuf::from("policy.txt")]
         );
+    }
+
+    #[test]
+    fn missing_watches_still_require_repository_binding() {
+        let fixture = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-optional-watch");
+        let repo = fixture.join("repo");
+        let external = fixture.join("registry/probe");
+        let target = fixture.join("target");
+        let run_dir = target.join("build/probe-run");
+        for dir in [&repo, &external, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let manifest = external.join("Cargo.toml");
+        fs::write(&manifest, "").unwrap();
+        let mut stdout = format!(
+            "cargo:rerun-if-changed=optional/missing.txt\n\
+             cargo::rerun-if-changed={}/unbound/missing.txt\n",
+            repo.display()
+        )
+        .into_bytes();
+        stdout.extend_from_slice(b"cargo:rerun-if-changed=\xff\n");
+        fs::write(run_dir.join("stdout"), stdout).unwrap();
+        let id = "registry+https://github.com/rust-lang/crates.io-index#probe@1.0.0";
+        let run = Message {
+            reason: "build-script-executed".to_owned(),
+            out_dir: Some(run_dir.join("out")),
+            ..artifact_message(id, "custom-build", true, PathBuf::new())
+        };
+        let root = repo.canonicalize().unwrap();
+        let target = target.canonicalize().unwrap();
+        let release = collect_release_inputs(
+            &root,
+            &target,
+            None,
+            &BTreeMap::from([(id.to_owned(), manifest)]),
+            [run],
+        );
+        let inputs = release
+            .build_script
+            .iter()
+            .filter_map(|path| resolved_repository_input(&root, &target, path))
+            .collect::<Vec<_>>();
+        assert_eq!(inputs, [PathBuf::from("unbound/missing.txt")]);
+        assert!(!covered(&inputs[0]));
     }
 
     fn repository_input(root: &Path, target_dir: &Path, input: &Path) -> Option<PathBuf> {
@@ -928,6 +1015,10 @@ mod dep_info {
             .join(input)
             .canonicalize()
             .unwrap_or_else(|error| panic!("{}: {error}", input.display()));
+        resolved_repository_input(root, target_dir, &input)
+    }
+
+    fn resolved_repository_input(root: &Path, target_dir: &Path, input: &Path) -> Option<PathBuf> {
         // Build-script output generated under the target directory is derived
         // from the compiler and runtime inputs checked here.
         if input.starts_with(target_dir) {
@@ -967,7 +1058,7 @@ mod dep_info {
                 darwin_target(),
             );
             for input in release.build_script {
-                if let Some(input) = repository_input(&root, &target_dir, &input) {
+                if let Some(input) = resolved_repository_input(&root, &target_dir, &input) {
                     // Provenance watches Git's HEAD and index for freshness;
                     // Git metadata is not source content bound by the review.
                     if !input.starts_with(".git") {
