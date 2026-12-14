@@ -2298,6 +2298,7 @@ impl ProfileRegistry {
         self.append_rebind_record(&record, File::sync_all)
     }
 
+    #[cfg(not(windows))]
     fn append_rebind_record(
         &self,
         record: &impl Serialize,
@@ -2417,6 +2418,11 @@ impl ProfileRegistry {
                 UntrustworthyRegistryReason::IntegrityMismatch,
             ));
         }
+        Self::validate_document_records(&document)?;
+        Ok(Some(document))
+    }
+
+    fn validate_document_records(document: &RegistryDocument) -> Result<(), RegistryError> {
         let mut durable_projects = BTreeSet::new();
         let mut targets = BTreeSet::new();
         for record in document.records.values() {
@@ -2456,7 +2462,7 @@ impl ProfileRegistry {
                 ));
             }
         }
-        Ok(Some(document))
+        Ok(())
     }
 
     /// A registry for a root that has none yet. Fails when the root cannot be
@@ -2475,28 +2481,7 @@ impl ProfileRegistry {
     }
 
     fn write_document(&self, document: RegistryDocument) -> Result<(), RegistryError> {
-        let (temporary, path) = self.stage_document_write(document)?;
-        fs::rename(&temporary, &path)?;
-        Ok(())
-    }
-
-    fn stage_document_write(
-        &self,
-        mut document: RegistryDocument,
-    ) -> Result<(PathBuf, PathBuf), RegistryError> {
-        self.root.revalidate()?;
-        // Before anything is written: a registry in this format on disk with
-        // no floor naming it would let staging pass a build that cannot read
-        // it. Reported as storage I/O, the outcome a failed write already has.
-        self.format_floor
-            .raise(REGISTRY_FORMAT)
-            .map_err(|error| RegistryError::Io(io::Error::other(error)))?;
-        document.integrity = hex(&Sha256::digest(canonical_json(&document_payload(
-            &document,
-        ))));
-        let bytes = serde_json::to_vec(&document).map_err(|_| {
-            RegistryError::Untrustworthy(UntrustworthyRegistryReason::IntegrityMismatch)
-        })?;
+        let bytes = self.document_write_bytes(document)?;
         let path = self.root.target_path(Path::new(REGISTRY_FILE), true)?;
         let temporary = self
             .root
@@ -2510,7 +2495,27 @@ impl ProfileRegistry {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        Ok((temporary, path))
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
+    fn document_write_bytes(
+        &self,
+        mut document: RegistryDocument,
+    ) -> Result<Vec<u8>, RegistryError> {
+        self.root.revalidate()?;
+        // Before anything is written: a registry in this format on disk with
+        // no floor naming it would let staging pass a build that cannot read
+        // it. Reported as storage I/O, the outcome a failed write already has.
+        self.format_floor
+            .raise(REGISTRY_FORMAT)
+            .map_err(|error| RegistryError::Io(io::Error::other(error)))?;
+        document.integrity = hex(&Sha256::digest(canonical_json(&document_payload(
+            &document,
+        ))));
+        serde_json::to_vec(&document).map_err(|_| {
+            RegistryError::Untrustworthy(UntrustworthyRegistryReason::IntegrityMismatch)
+        })
     }
 
     #[cfg(not(windows))]

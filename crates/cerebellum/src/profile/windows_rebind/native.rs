@@ -3,11 +3,12 @@ use crate::profile::{
     rebind_registry_error, rebind_root_refusal, record_integrity, require_windows_root_path,
     windows_fs, DocumentRootIdentity, DurableRebindElicitation, ProfileRegistry, RebindProvenance,
     RebindRefusal, RebindReport, RegistryDocument, RootError, WindowsDirectoryPin,
-    PROFILE_ROOT_REBIND_RECORD_SCHEMA,
+    PROFILE_ROOT_REBINDS_FILE, PROFILE_ROOT_REBIND_RECORD_SCHEMA, REGISTRY_FILE,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Write};
 use std::ops::Deref;
 use std::path::{Component, Path};
 
@@ -76,6 +77,7 @@ impl PrivateDirectories {
         path: &Path,
         owner: io::Result<String>,
         dacl: impl FnOnce() -> io::Result<String>,
+        expected: &str,
     ) -> Result<(), RebindRefusal> {
         if owner.map_err(RebindRefusal::Io)? != self.user {
             let basename = path.file_name().unwrap_or(path.as_os_str());
@@ -87,20 +89,55 @@ impl PrivateDirectories {
                 ),
             )));
         }
-        if descriptor_parts(&dacl().map_err(RebindRefusal::Io)?)
-            != descriptor_parts(&self.descriptor)
-        {
+        if descriptor_parts(&dacl().map_err(RebindRefusal::Io)?) != descriptor_parts(expected) {
             return Err(RebindRefusal::Io(io::ErrorKind::PermissionDenied.into()));
         }
         Ok(())
     }
 
     fn check_profile(&self, held: &windows_fs::HeldProfile) -> Result<(), RebindRefusal> {
-        self.check(held.path(), held.owner_sid(), || held.owner_and_dacl())
+        self.check(
+            held.path(),
+            held.owner_sid(),
+            || held.owner_and_dacl(),
+            &self.descriptor,
+        )
     }
 
     fn check_root(&self, held: &windows_fs::HeldRoot) -> Result<(), RebindRefusal> {
-        self.check(held.path(), held.owner_sid(), || held.owner_and_dacl())
+        self.check(
+            held.path(),
+            held.owner_sid(),
+            || held.owner_and_dacl(),
+            &self.descriptor,
+        )
+    }
+
+    fn append_record(
+        &self,
+        root: &windows_fs::HeldRoot,
+        record: &WindowsRebindRecord<'_>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), RebindRefusal> {
+        let mut bytes = serde_json::to_vec(record).map_err(|error| {
+            RebindRefusal::Io(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        bytes.push(b'\n');
+        let log = root
+            .append_file_no_follow(OsStr::new(PROFILE_ROOT_REBINDS_FILE))
+            .map_err(RebindRefusal::Io)?;
+        if log.link_count().map_err(RebindRefusal::Io)? != 1 {
+            return Err(RebindRefusal::Io(io::ErrorKind::InvalidData.into()));
+        }
+        let expected = windows_fs::private_file_security().map_err(RebindRefusal::Io)?;
+        self.check(
+            Path::new(PROFILE_ROOT_REBINDS_FILE),
+            log.owner_sid(),
+            || log.owner_and_dacl(),
+            &expected,
+        )?;
+        log.file().write_all(&bytes).map_err(RebindRefusal::Io)?;
+        sync(log.file()).map_err(RebindRefusal::Io)
     }
 }
 
@@ -204,6 +241,7 @@ impl ProfileRegistry {
         if old_identity.verify(&new_identity).is_ok() {
             return Err(RebindRefusal::AlreadyBound);
         }
+        Self::validate_document_records(&document).map_err(rebind_registry_error)?;
         private.check_root(root)?;
         let parent = root
             .inspect_profile_for_security_read(Path::new("profiles"))
@@ -303,7 +341,8 @@ impl ProfileRegistry {
             profile_holds,
             profiles_parent,
         } = self.inspect_windows_rebind_locked(&root, &private, Some(expected))?;
-        self.append_rebind_record(
+        private.append_record(
+            &root,
             &WindowsRebindRecord {
                 schema: PROFILE_ROOT_REBIND_RECORD_SCHEMA,
                 old_identity: &report.old_identity,
@@ -330,25 +369,25 @@ impl ProfileRegistry {
             record.windows_pin = Some(profile.new_pin.clone());
             record.integrity = record_integrity(record);
         }
-        let (temporary, path) = self
-            .stage_document_write(document)
+        let bytes = self
+            .document_write_bytes(document)
             .map_err(rebind_registry_error)?;
-        let published = (|| {
-            // Holding directory handles prevents ordinary replacement by name,
-            // not security changes on the same objects. Read them at commit.
-            private.check_root(&root)?;
-            if let Some(parent) = &profiles_parent {
-                private.check_profile(parent)?;
-            }
-            for profile in &profile_holds {
-                private.check_profile(profile)?;
-            }
-            fs::rename(&temporary, &path).map_err(RebindRefusal::Io)
-        })();
-        if published.is_err() {
-            let _ = fs::remove_file(temporary);
+        self.root
+            .target_path(Path::new(REGISTRY_FILE), true)
+            .map_err(rebind_root_refusal)?;
+        let staged = root
+            .stage_private_file(OsStr::new(REGISTRY_FILE), &bytes)
+            .map_err(RebindRefusal::Io)?;
+        // Holding directory handles prevents ordinary replacement by name,
+        // not security changes on the same objects. Read them at commit.
+        private.check_root(&root)?;
+        if let Some(parent) = &profiles_parent {
+            private.check_profile(parent)?;
         }
-        published?;
+        for profile in &profile_holds {
+            private.check_profile(profile)?;
+        }
+        staged.publish().map_err(RebindRefusal::Io)?;
         drop((profile_holds, profiles_parent));
         Ok(report)
     }

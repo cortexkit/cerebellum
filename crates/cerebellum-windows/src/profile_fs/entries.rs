@@ -5,11 +5,119 @@ use super::*;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+    FileRenameInformation, NtSetInformationFile, FILE_OPEN_IF, FILE_RENAME_INFORMATION,
 };
 
 const ENTRY_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+fn private_file_descriptor() -> io::Result<Descriptor> {
+    let user = current_process_token_user_sid()?;
+    Descriptor::new(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)"))
+}
+
+/// Render the private file creation descriptor as a Windows security reading.
+pub fn private_file_security() -> io::Result<String> {
+    private_file_descriptor()?.owner_and_dacl()
+}
+
+/// An append handle with security and link-count readings for that same file.
+pub struct AppendHandle(File);
+
+impl AppendHandle {
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+
+    pub fn link_count(&self) -> io::Result<u32> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The output pointer is to a live, correctly sized structure.
+        if unsafe { GetFileInformationByHandle(self.0.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks)
+    }
+
+    pub fn owner_sid(&self) -> io::Result<String> {
+        owner_sid(&self.0)
+    }
+
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        owner_and_dacl(&self.0)
+    }
+}
+
+/// A synced file held open in its destination directory until publication.
+pub struct StagedFile<'a> {
+    file: File,
+    directory: &'a File,
+    name: &'a OsStr,
+    published: bool,
+}
+
+impl StagedFile<'_> {
+    pub fn publish(mut self) -> io::Result<()> {
+        rename_into(&self.file, self.directory, self.name)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = dispose(&self.file);
+        }
+    }
+}
+
+impl HeldRoot {
+    /// Open an ordinary file for appending without following links. An absent
+    /// file is created private; opening an existing file does not change it.
+    pub fn append_file_no_follow(&self, name: &OsStr) -> io::Result<AppendHandle> {
+        let file = open_relative(
+            self.file(),
+            name,
+            (FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE,
+            Some(&private_file_descriptor()?),
+        )?;
+        if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(AppendHandle(file))
+    }
+
+    /// Exclusively create and sync a private file for later handle-relative
+    /// publication. A stale temporary name cannot supply the file or its DACL.
+    pub fn stage_private_file<'a>(
+        &'a self,
+        name: &'a OsStr,
+        bytes: &[u8],
+    ) -> io::Result<StagedFile<'a>> {
+        let directory = self.file();
+        let file = open_relative(
+            directory,
+            &temporary_name(name),
+            FILE_GENERIC_WRITE | DELETE,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            Some(&private_file_descriptor()?),
+        )?;
+        let mut staged = StagedFile {
+            file,
+            directory,
+            name,
+            published: false,
+        };
+        staged.file.write_all(bytes)?;
+        staged.file.sync_all()?;
+        Ok(staged)
+    }
+}
 
 /// One entry directly inside a directory, with the attributes of the entry
 /// itself rather than any target of a symbolic link or junction.

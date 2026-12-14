@@ -1150,6 +1150,7 @@ fn move_write_through(source: &[u16], target: &[u16], replace: bool) -> io::Resu
 mod tests;
 
 mod entries;
+pub use entries::{private_file_security, AppendHandle, StagedFile};
 pub use entries::{read_directory_entries, replace_file_no_follow, DirectoryEntryReading};
 
 #[cfg(feature = "spawn-test-fixtures")]
