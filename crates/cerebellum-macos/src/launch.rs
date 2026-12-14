@@ -1833,7 +1833,7 @@ mod tests {
     #[ignore = "launched by the parent peer check test"]
     fn exec_parent_fixture() {
         use std::os::unix::process::CommandExt;
-        let executable = std::env::current_exe().unwrap();
+        let executable = relocated_test_executable();
         let (helper, link) = spawn_barred_socket(
             &executable,
             &fixture_args("launch::tests::parent_peer_check_fixture"),
