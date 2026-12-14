@@ -727,6 +727,11 @@ pub fn spawn_barred_socket(
     executable: &Path,
     arguments: &[OsString],
 ) -> Result<(BarredChild, std::os::unix::net::UnixStream), SpawnError> {
+    // macOS has no SOCK_CLOEXEC (socketpair refuses the flag with
+    // EPROTONOSUPPORT), so std marks both ends close-on-exec just after
+    // creating them. A program another thread starts in that instant can keep
+    // a copy; the costs are a missed EOF, which the request deadlines and the
+    // generation-checked kill bound, never data.
     let (launcher, helper) =
         std::os::unix::net::UnixStream::pair().map_err(|error| SpawnError::Pipe(error.kind()))?;
     let child = spawn_barred_impl(
@@ -1306,8 +1311,46 @@ fn c_string(value: &OsStr) -> Option<CString> {
     CString::new(value.as_bytes()).ok()
 }
 
+/// Darwin's `O_CLOEXEC`, which `pipe2` accepts as its flag.
+const O_CLOEXEC: c_int = 0x0100_0000;
+
+type Pipe2 = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+
+/// libSystem's `pipe2`, when this macOS has it. macOS 27 exports it from
+/// libsystem_kernel, but the SDK headers do not declare it and older releases
+/// lack it, so it is looked up at run time rather than linked.
+fn pipe2_function() -> Option<Pipe2> {
+    static PIPE2: std::sync::OnceLock<Option<Pipe2>> = std::sync::OnceLock::new();
+    *PIPE2.get_or_init(|| {
+        // SAFETY: RTLD_DEFAULT (-2) searches every loaded image; the name is a
+        // NUL-terminated literal.
+        let symbol = unsafe { dlsym((-2isize) as *mut c_void, c"pipe2".as_ptr()) };
+        // SAFETY: libSystem's symbol is `int pipe2(int fildes[2], int flags)`,
+        // which matches `Pipe2` on Darwin.
+        (!symbol.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Pipe2>(symbol) })
+    })
+}
+
+/// Both ends are close-on-exec. With `pipe2` they are created that way, so a
+/// program another thread starts at the same moment cannot inherit them.
+/// Without it they are marked straight after creation, which leaves that
+/// short window open on older macOS.
 fn create_pipe() -> Result<(OwnedFd, OwnedFd), SpawnError> {
     let mut descriptors = [-1; 2];
+    if let Some(pipe2) = pipe2_function() {
+        // SAFETY: the array has room for the two descriptors pipe2 writes.
+        if unsafe { pipe2(descriptors.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(SpawnError::Pipe(io::Error::last_os_error().kind()));
+        }
+        // SAFETY: both descriptors were freshly returned by pipe2 and
+        // ownership is transferred exactly once into these values.
+        return Ok(unsafe {
+            (
+                OwnedFd::from_raw_fd(descriptors[0]),
+                OwnedFd::from_raw_fd(descriptors[1]),
+            )
+        });
+    }
     if unsafe { pipe(descriptors.as_mut_ptr()) } != 0 {
         return Err(SpawnError::Pipe(io::Error::last_os_error().kind()));
     }
@@ -2155,6 +2198,22 @@ mod tests {
         };
         assert_eq!(lock_result, 0);
         child.terminate_and_reap().expect("reap descriptor fixture");
+    }
+
+    /// The pipe ends are close-on-exec from creation where macOS offers
+    /// `pipe2`, so no concurrent spawn can inherit them in between. macOS 27
+    /// exports `pipe2`; older systems fall back to marking each end at once.
+    #[test]
+    fn pipe_ends_are_close_on_exec_and_use_pipe2_where_macos_has_it() {
+        const F_GETFD: c_int = 1;
+        let (read_end, write_end) = create_pipe().expect("pipe");
+        for end in [&read_end, &write_end] {
+            let flags = unsafe { fcntl(end.as_raw_fd(), F_GETFD) };
+            assert_eq!(flags & FD_CLOEXEC, FD_CLOEXEC);
+        }
+        if crate::macos_major_version().is_ok_and(|major| major >= 27) {
+            assert!(pipe2_function().is_some(), "macOS 27 exports pipe2");
+        }
     }
 
     /// The subc daemon hands this module its launch nonce on a pipe that is
