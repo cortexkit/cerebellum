@@ -94,9 +94,9 @@ come from X11 itself:
 
 - If another program has grabbed the mouse, a click can reach that program
   instead of the app. Cerebellum usually reports the result as unknown, but it
-  can't detect this every time. While cerebellum waits for a delayed release,
+  can't detect this every time. While Cerebellum waits for a delayed release,
   another program running as you could send a release that looks like
-  cerebellum's.
+  Cerebellum's.
 - Cerebellum tries to place a small window under the pointer so a button
   release can't land on the wrong window. If it can't, it still tries to send
   the release, without that window and without holding the display, so another
