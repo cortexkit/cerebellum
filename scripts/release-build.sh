@@ -513,6 +513,11 @@ else
   if $build_host; then
     cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
   fi
+  if [[ "$target" == *-apple-darwin ]]; then
+    # Build separately so each helper gets only its own macOS features.
+    cargo build --release --locked -p cerebellum-ability-pim --bin ck-cerebellum-pim "$@"
+    cargo build --release --locked -p cerebellum-ability-fda --bin ck-cerebellum-fda "$@"
+  fi
 fi
 
 echo

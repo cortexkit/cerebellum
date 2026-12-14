@@ -292,7 +292,7 @@ jobs:
           fi
 
       # No private checkout credential belongs in the public release build.
-      - name: Build attested module and native messaging host
+      - name: Build attested release binaries
         shell: bash
         run: |
           if [[ -n "$BRIDGE_REVIEW" ]]; then
@@ -388,9 +388,11 @@ jobs:
         shell: bash
         run: |
           mkdir assets
-          for binary in ck-cerebellum ck-cerebellum-native-host; do
+          for binary in ck-cerebellum ck-cerebellum-native-host ck-cerebellum-fda; do
             bash scripts/release/macos-sign-notarize.sh "target/release/$binary" "assets/$binary-$PLATFORM.zip"
           done
+          bash scripts/release/macos-sign-notarize.sh target/release/ck-cerebellum-pim \
+            "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
 
       - name: Remove temporary macOS signing credentials
         if: ${{ always() && runner.os == 'macOS' && github.event_name == 'push' }}
@@ -410,6 +412,9 @@ jobs:
           binaries=(ck-cerebellum)
           if [[ "$RUNNER_OS" == macOS || -n "$BRIDGE_REVIEW" ]]; then
             binaries+=(ck-cerebellum-native-host)
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
           fi
           for binary in "${binaries[@]}"; do
             archive="assets/$binary-$PLATFORM.zip"
@@ -456,6 +461,9 @@ jobs:
               case "$binary" in
                 ck-cerebellum) role=cerebellum; expected="ck-cerebellum $RELEASE_VERSION ($RELEASE_COMMIT) tree=clean" ;;
                 ck-cerebellum-native-host) role=host; expected="ck-cerebellum-native-host $HOST_VERSION ($RELEASE_COMMIT)" ;;
+                ck-cerebellum-pim|ck-cerebellum-fda)
+                  [[ "$RUNNER_OS" == macOS ]] || { echo "::error::Unexpected archive: $archive"; exit 1; }
+                  role=helper ;;
                 *) echo "::error::Unexpected archive: $archive"; exit 1 ;;
               esac
               image="$wrapper/$binary$suffix"
@@ -472,10 +480,20 @@ jobs:
               else
                 ../target/release/peer-trailer"$suffix" assert-unsigned "$image"
               fi
-              reported=$("$image" --version)
-              if [[ "$reported" != "$expected" ]]; then
-                echo "::error::$archive reports '$reported', expected '$expected'"
-                exit 1
+              if [[ "$role" == helper ]]; then
+                if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                  bash ../scripts/release/check-helper-image.sh --unsigned "$image" "${binary##*-}"
+                else
+                  bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
+                fi
+                cargo run --locked --quiet --manifest-path ../Cargo.toml -p cerebellum \
+                  --example ability_helper_hello -- "$image" "$RELEASE_COMMIT"
+              else
+                reported=$("$image" --version)
+                if [[ "$reported" != "$expected" ]]; then
+                  echo "::error::$archive reports '$reported', expected '$expected'"
+                  exit 1
+                fi
               fi
             fi
             if [[ "$RUNNER_OS" == Windows ]]; then

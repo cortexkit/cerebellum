@@ -131,7 +131,8 @@ cd "$assets"
 
 expected=$(jq -r --argjson open "$open" '.include[] | .platform as $platform |
   ("ck-cerebellum", (if .os == "darwin" or (.os as $os | $open | has($os))
-    then "ck-cerebellum-native-host", "ck-cerebellum-extension" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
+    then "ck-cerebellum-native-host", "ck-cerebellum-extension" else empty end),
+    (if .os == "darwin" then "ck-cerebellum-pim", "ck-cerebellum-fda" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
 archives=()
 while IFS= read -r archive; do archives+=("$archive"); done <<< "$expected"
 # The module page is checked like an archive: it must be present with its sidecar.
