@@ -1,29 +1,49 @@
-//! Raw EventKit and Contacts access. Construct and use the store handles on
+//! Raw macOS store access. Construct and use the store handles on
 //! the helper's store worker; only owned Rust readings leave that thread.
 //! The caller owns authorization, scope, and time/record interpretation.
 
+#[cfg(feature = "ability-fda")]
+mod fda;
+#[cfg(feature = "ability-fda")]
+pub use fda::{
+    SqliteError, SqliteErrorCode, SqlitePreflight, SqlitePreflightError, SqliteReader,
+    SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
+};
+#[cfg(all(feature = "ability-fda", any(test, feature = "test-support")))]
+pub use fda::{SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};
+
+#[cfg(feature = "ability-pim")]
 mod contacts;
+#[cfg(feature = "ability-pim")]
 mod event_kit;
 
+#[cfg(feature = "ability-pim")]
 pub use contacts::{ContactReading, ContactsStore, ContainerReading, GroupReading, LabeledValue};
+#[cfg(feature = "ability-pim")]
 pub use event_kit::{
     event_date_bounds, CalendarReading, DueDateComponents, EventCalendar, EventReading, EventStore,
     ReminderList, ReminderReading,
 };
 
+#[cfg(feature = "ability-pim")]
 use std::sync::mpsc;
 
+#[cfg(feature = "ability-pim")]
 use block2::RcBlock;
+#[cfg(feature = "ability-pim")]
 use objc2::{rc::autoreleasepool, runtime::Bool};
+#[cfg(feature = "ability-pim")]
 use objc2_foundation::NSError;
 
 /// The domain and code returned by a framework, without an interpretation.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(feature = "ability-pim")]
 pub struct FrameworkError {
     pub domain: String,
     pub code: isize,
 }
 
+#[cfg(feature = "ability-pim")]
 impl FrameworkError {
     fn read(error: &NSError) -> Self {
         Self {
@@ -34,6 +54,7 @@ impl FrameworkError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(feature = "ability-pim")]
 pub struct AccessCompletion {
     /// The BOOL from the completion callback, not a fresh authorization status.
     pub access: bool,
@@ -41,13 +62,16 @@ pub struct AccessCompletion {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(feature = "ability-pim")]
 pub enum AccessRequestError {
     SelectorUnavailable,
     CompletionDropped,
 }
 
+#[cfg(feature = "ability-pim")]
 type AccessBlock = RcBlock<dyn Fn(Bool, *mut NSError)>;
 
+#[cfg(feature = "ability-pim")]
 fn wait_for_access_request(
     invoke: impl FnOnce(&AccessBlock),
 ) -> Result<AccessCompletion, AccessRequestError> {
@@ -71,7 +95,7 @@ fn wait_for_access_request(
         .map_err(|_| AccessRequestError::CompletionDropped)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ability-pim"))]
 mod tests {
     use super::*;
 
