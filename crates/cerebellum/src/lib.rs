@@ -3539,11 +3539,13 @@ async fn handle_frame(
                         end_call_conversation(planes, conversation_key);
                         planes.image_handles.end_conversation(conversation_key);
                         if let Some(config) = planes.browser_config.as_ref() {
-                            planes.sessions.teardown_route(
+                            if let Some(finish) = planes.sessions.begin_teardown_route(
                                 conversation_key,
                                 browser_session::BrowserSessionTerminalOutcome::RouteUnbound,
                                 config,
-                            );
+                            ) {
+                                tokio::task::spawn_blocking(finish);
+                            }
                         }
                     }
                     None => {}

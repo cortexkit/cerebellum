@@ -2590,11 +2590,7 @@ impl BrowserPlane {
             match sessions.accept_dispatch(&identity.conversation_key, clock.as_ref()) {
                 crate::browser_session::DispatchAdmission::Accepted(guard) => Some(guard),
                 crate::browser_session::DispatchAdmission::LaunchPending => {
-                    return if capability == BrowserCapability::Navigate {
-                        Err(BrowserError::NoSession)
-                    } else {
-                        Err(BrowserError::BrowserLaunchPending)
-                    }
+                    return Err(BrowserError::BrowserLaunchPending);
                 }
                 crate::browser_session::DispatchAdmission::NoSession => {
                     return Err(BrowserError::NoSession)
