@@ -589,9 +589,7 @@ where
     serializer: serialize::Serializer,
     /// Whether input this plane posted may still be held down.
     held_input: Arc<held_input::HeldInput>,
-    /// Startup-only readings, retained so a grant made while running cannot
-    /// silently enable dispatch before the module has restarted.
-    permissions: cerebellum_computer::platform::PermissionLivenessReport,
+    permissions: permissions::CallPermissions,
     #[cfg(target_os = "linux")]
     linux_session: Option<Arc<linux::LinuxSession>>,
     /// The capture backend type a pixel-returning row will capture with. No
@@ -730,7 +728,7 @@ where
             audit: Arc::new(StdMutex::new(audit)),
             serializer: serialize::Serializer::default(),
             held_input: Arc::default(),
-            permissions: crate::default_computer_context().startup.permissions,
+            permissions: permissions::CallPermissions::at_startup(),
             #[cfg(target_os = "linux")]
             linux_session: None,
             capture_backend: std::marker::PhantomData,
@@ -770,13 +768,12 @@ where
         }
     }
 
-    /// Supply the immutable startup readings used for call-time admission.
-    /// Tests inject readings here instead of depending on the host's TCC state.
+    /// Supply fixed readings instead of using the host's permission probes.
     pub fn with_permission_liveness(
         mut self,
         permissions: cerebellum_computer::platform::PermissionLivenessReport,
     ) -> Self {
-        self.permissions = permissions;
+        self.permissions = permissions::CallPermissions::fixed(permissions);
         self
     }
 
@@ -1051,15 +1048,17 @@ where
         let settings = self.app_use.settings_for_call();
         #[cfg(not(target_os = "linux"))]
         let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
-        // Before target lookup, consent or any platform work: offering a tool
-        // does not imply the startup permission readings allow it to execute.
-        let startup_refusal = if self.uses_linux_semantics() {
+        // Offering a tool does not imply OS permission to execute it. Check
+        // before target lookup or consent for the action.
+        let permission_refusal = if self.uses_linux_semantics() {
             // Linux already checked permissions against the current session.
             None
         } else {
-            permissions::refusal(capability.capability(), &self.permissions)
+            self.permissions
+                .refusal(capability.capability(), &self.serializer.permits)
+                .await
         };
-        if let Some(reply) = startup_refusal {
+        if let Some(reply) = permission_refusal {
             let reply = match capability.0 {
                 Served::Type | Served::Keys => {
                     synthetic_wire_envelope(keystrokes::refused_before_posting(reply))

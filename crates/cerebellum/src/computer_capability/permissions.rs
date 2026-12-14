@@ -1,20 +1,180 @@
-//! Call-time permission admission from the startup readings or Linux session epoch.
+//! OS permission checks for serving computer calls. These readings do not
+//! change which tools the module offers in its manifest.
+
+#[cfg(any(test, target_os = "macos"))]
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 
 use cerebellum_computer::audit::ComputerCapability;
 use cerebellum_computer::platform::{
     vocabulary::required_permission_services, PermissionLiveness, PermissionLivenessReport,
     PermissionService,
 };
+#[cfg(any(test, target_os = "macos"))]
+use cerebellum_computer::platform::{PermissionLivenessProbe, PermissionProbeResult};
 use serde_json::{json, Value};
 
+use crate::blocking_permits::PermitPool;
+
+pub(super) struct CallPermissions {
+    startup: PermissionLivenessReport,
+    #[cfg(any(test, target_os = "macos"))]
+    refresh: Option<Refresh>,
+}
+
+impl CallPermissions {
+    pub(super) fn at_startup() -> Self {
+        let (context, _responsible_process) = crate::default_computer_startup();
+        let permissions = Self::fixed(context.startup.permissions.clone());
+        #[cfg(target_os = "macos")]
+        if let Some(process) = _responsible_process {
+            return permissions.with_refresh(
+                process.clone(),
+                cerebellum_computer::platform::native::probe_permission_services,
+            );
+        }
+        permissions
+    }
+
+    pub(super) fn fixed(startup: PermissionLivenessReport) -> Self {
+        Self {
+            startup,
+            #[cfg(any(test, target_os = "macos"))]
+            refresh: None,
+        }
+    }
+
+    pub(super) fn startup_report(&self) -> &PermissionLivenessReport {
+        &self.startup
+    }
+
+    pub(super) async fn refusal(
+        &self,
+        capability: ComputerCapability,
+        _permits: &PermitPool,
+    ) -> Option<Value> {
+        let services = match required_services(capability) {
+            Ok(services) => services,
+            Err(reply) => return Some(reply),
+        };
+        #[cfg(any(test, target_os = "macos"))]
+        if let Some(refresh) = &self.refresh {
+            refresh.recheck(&self.startup, &services, _permits).await;
+            let recovered = refresh.recovered.lock().unwrap();
+            return refuse_missing(services, |service| {
+                if recovered.contains(&service) {
+                    PermissionLiveness::Live
+                } else {
+                    self.startup.state(service)
+                }
+            });
+        }
+        refuse_missing(services, |service| self.startup.state(service))
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn with_refresh(
+        mut self,
+        responsible_process: String,
+        probe: impl Fn(&[PermissionService]) -> Vec<PermissionProbeResult> + Send + Sync + 'static,
+    ) -> Self {
+        self.refresh = Some(Refresh {
+            attribution: PermissionLivenessProbe {
+                responsible_process,
+            },
+            probe: Arc::new(probe),
+            recovered: Mutex::default(),
+        });
+        self
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+type Probe = dyn Fn(&[PermissionService]) -> Vec<PermissionProbeResult> + Send + Sync;
+
+#[cfg(any(test, target_os = "macos"))]
+struct Refresh {
+    attribution: PermissionLivenessProbe,
+    probe: Arc<Probe>,
+    recovered: Mutex<BTreeSet<PermissionService>>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Refresh {
+    async fn recheck(
+        &self,
+        startup: &PermissionLivenessReport,
+        services: &[PermissionService],
+        permits: &PermitPool,
+    ) {
+        let needed: Vec<_> = {
+            let recovered = self.recovered.lock().unwrap();
+            services
+                .iter()
+                .copied()
+                .filter(|&service| {
+                    refreshable(service)
+                        && startup.state(service) != PermissionLiveness::Live
+                        && !recovered.contains(&service)
+                })
+                .collect()
+        };
+        if needed.is_empty() {
+            return;
+        }
+        // A system query that stalls must keep its permit even if the request
+        // is cancelled. If no permit is free, the existing refusal still holds.
+        let Some(permit) = permits.try_resolution() else {
+            return;
+        };
+        let probe = self.probe.clone();
+        let Ok((needed, readings)) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let readings = probe(&needed);
+            (needed, readings)
+        })
+        .await
+        else {
+            return;
+        };
+        let report = self.attribution.run(&readings);
+        // A negative reading never replaces a positive one or prevents retry.
+        self.recovered.lock().unwrap().extend(
+            needed
+                .into_iter()
+                .filter(|&service| report.state(service) == PermissionLiveness::Live),
+        );
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn refreshable(service: PermissionService) -> bool {
+    matches!(
+        service,
+        PermissionService::Accessibility
+            | PermissionService::PostEvent
+            | PermissionService::InputMonitoring
+    )
+}
+
+#[cfg(any(test, target_os = "linux", windows))]
 pub(super) fn refusal(
     capability: ComputerCapability,
     report: &PermissionLivenessReport,
 ) -> Option<Value> {
+    match required_services(capability) {
+        Ok(services) => refuse_missing(services, |service| report.state(service)),
+        Err(reply) => Some(reply),
+    }
+}
+
+fn required_services(capability: ComputerCapability) -> Result<Vec<PermissionService>, Value> {
     let mut services = match required_permission_services(capability.capability_id()) {
         Ok(services) => services,
         Err(_) => {
-            return Some(json!({
+            return Err(json!({
                 "outcome": "not_servable",
                 "remedy": "this capability's permission requirements cannot be read; report it",
             }))
@@ -31,8 +191,15 @@ pub(super) fn refusal(
     ) {
         services.push(PermissionService::Accessibility);
     }
+    Ok(services)
+}
+
+fn refuse_missing(
+    services: Vec<PermissionService>,
+    state: impl Fn(PermissionService) -> PermissionLiveness,
+) -> Option<Value> {
     services.into_iter().find_map(|service| {
-        let state = report.state(service);
+        let state = state(service);
         if state == PermissionLiveness::Live {
             return None;
         }
@@ -49,7 +216,7 @@ pub(super) fn refusal(
         let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
             "restart cerebellum to use the permission already granted to ck-cerebellum".to_string()
         } else {
-            missing_permission_remedy(_label)
+            missing_permission_remedy(service, _label)
         };
         #[cfg(target_os = "linux")]
         let remedy = missing_permission_remedy(service);
@@ -62,12 +229,19 @@ pub(super) fn refusal(
 }
 
 #[cfg(target_os = "windows")]
-fn missing_permission_remedy(_label: &str) -> String {
+fn missing_permission_remedy(_service: PermissionService, _label: &str) -> String {
     "On Windows, run cerebellum and the target app without administrator privileges in the same interactive desktop session, then restart cerebellum; if the permission is still unavailable, report it".to_string()
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn missing_permission_remedy(label: &str) -> String {
+fn missing_permission_remedy(_service: PermissionService, label: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if refreshable(_service) {
+        return format!(
+            "On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, \
+             then retry; restart cerebellum if the permission is still unavailable"
+        );
+    }
     format!(
         "On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then \
          restart cerebellum; permission readings are taken only at startup"

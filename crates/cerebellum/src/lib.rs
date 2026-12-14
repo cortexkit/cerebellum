@@ -1398,12 +1398,16 @@ fn preview_capture_admitted(inputs: &ComputerReleaseInputs) -> bool {
 /// advertisement. On Linux the startup report is empty; call admission reads
 /// the desktop session instead. Neither check requests a grant.
 pub fn default_computer_context() -> ComputerCapabilityAdvertisementContext {
-    static CONTEXT: std::sync::OnceLock<ComputerCapabilityAdvertisementContext> =
-        std::sync::OnceLock::new();
-    CONTEXT.get_or_init(probe_computer_context).clone()
+    default_computer_startup().0.clone()
 }
 
-fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
+fn default_computer_startup() -> &'static (ComputerCapabilityAdvertisementContext, Option<String>) {
+    static STARTUP: std::sync::OnceLock<(ComputerCapabilityAdvertisementContext, Option<String>)> =
+        std::sync::OnceLock::new();
+    STARTUP.get_or_init(probe_computer_context)
+}
+
+fn probe_computer_context() -> (ComputerCapabilityAdvertisementContext, Option<String>) {
     let inputs = compiled_release_inputs();
     let readings = computer_permission_readings();
     let probe_panicked = readings.is_err();
@@ -1411,15 +1415,13 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
     // replaced wholesale so every service names the crash rather than an
     // absent grant.
     let (permission_results, responsible_process) = readings.unwrap_or((Vec::new(), None));
-    #[cfg(not(target_os = "macos"))]
-    let _ = responsible_process;
     #[cfg(target_os = "macos")]
     let mut startup = StartupCapabilityProbe::run(&StartupProbeInput {
         os_major: computer::platform::MACOS_MAJOR_VERSION,
         private_envelope_revision: None,
         resolved_private_symbols: BTreeSet::new(),
         permission_results,
-        responsible_process,
+        responsible_process: responsible_process.clone(),
     });
     #[cfg(not(target_os = "macos"))]
     let mut startup = StartupCapabilityProbe {
@@ -1437,11 +1439,14 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
     if probe_panicked {
         startup.permissions = PermissionLivenessReport::probe_failed();
     }
-    ComputerCapabilityAdvertisementContext {
-        inputs,
-        permissions: startup.permissions.clone(),
-        startup,
-    }
+    (
+        ComputerCapabilityAdvertisementContext {
+            inputs,
+            permissions: startup.permissions.clone(),
+            startup,
+        },
+        responsible_process,
+    )
 }
 
 /// Watch one session scope whose route closed until the daemon says, one way

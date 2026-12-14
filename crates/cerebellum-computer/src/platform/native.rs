@@ -50,48 +50,40 @@ pub fn probe_permissions() -> Vec<PermissionProbeResult> {
     // failing. Cheap and idempotent, so it is done here rather than at a call
     // site someone has to remember.
     cerebellum_macos::establish_window_server_connection();
+    probe_permission_services(&[
+        PermissionService::ScreenRecording,
+        PermissionService::Accessibility,
+        PermissionService::PostEvent,
+        PermissionService::InputMonitoring,
+    ])
+}
 
+/// Read only the requested services, without requesting access. The caller
+/// must compare the reported responsible process with the one seen at startup.
+pub fn probe_permission_services(services: &[PermissionService]) -> Vec<PermissionProbeResult> {
     let Some(attributed_to) = responsible_process() else {
         return Vec::new();
     };
-
     let off_main = cerebellum_macos::is_off_main_thread();
+    services
+        .iter()
+        .filter_map(|&service| {
+            Some(PermissionProbeResult {
+                service,
+                liveness: read_permission(service)?,
+                responsible_process: attributed_to.clone(),
+                off_main,
+            })
+        })
+        .collect()
+}
 
-    // All three services the vocabulary names are read, because it requires
-    // different ones per capability: capture needs screen recording, everything
-    // acting on an application needs accessibility, and the synthetic input rows
-    // additionally name input monitoring. Leaving one unread is not neutral --
-    // an unresolvable requirement suppresses its capability, so a service nobody
-    // probes silently withholds every row that depends on it.
-    vec![
-        PermissionProbeResult {
-            service: PermissionService::ScreenRecording,
-            liveness: if cerebellum_macos::screen_capture_is_permitted() {
-                PermissionLiveness::Live
-            } else {
-                // A denied permission is a state the plane handles, not a
-                // failure of the probe.
-                PermissionLiveness::Unavailable
-            },
-            responsible_process: attributed_to.clone(),
-            off_main,
-        },
-        PermissionProbeResult {
-            service: PermissionService::Accessibility,
-            // Non-prompting: this asks whether the grant exists rather than
-            // requesting it. A probe that raised a system dialog would put a
-            // permission prompt in front of the user at module startup, for a
-            // capability nobody asked for yet.
-            liveness: if cerebellum_macos::accessibility_is_permitted() {
-                PermissionLiveness::Live
-            } else {
-                PermissionLiveness::Unavailable
-            },
-            responsible_process: attributed_to.clone(),
-            off_main,
-        },
-        PermissionProbeResult {
-            service: PermissionService::PostEvent,
+fn read_permission(service: PermissionService) -> Option<PermissionLiveness> {
+    use cerebellum_macos::InputMonitoringAccess;
+    let granted = match service {
+        PermissionService::ScreenRecording => cerebellum_macos::screen_capture_is_permitted(),
+        PermissionService::Accessibility => cerebellum_macos::accessibility_is_permitted(),
+        PermissionService::PostEvent => {
             // The posting half of the same IOKit TCC pair, read separately
             // because the vocabulary requires them separately:
             // computer.takeover_move names only monitoring while typing names
@@ -130,39 +122,20 @@ pub fn probe_permissions() -> Vec<PermissionProbeResult> {
             // whether the event lands. It needs a machine where that grant can
             // be revoked and restored, which on this desk would disturb the TCC
             // binding the signed daemon depends on.
-            liveness: match cerebellum_macos::event_post_access() {
-                cerebellum_macos::InputMonitoringAccess::Granted => PermissionLiveness::Live,
-                cerebellum_macos::InputMonitoringAccess::Denied
-                | cerebellum_macos::InputMonitoringAccess::Undetermined
-                | cerebellum_macos::InputMonitoringAccess::Unrecognised(_) => {
-                    PermissionLiveness::Unavailable
-                }
-            },
-            responsible_process: attributed_to.clone(),
-            off_main,
-        },
-        PermissionProbeResult {
-            service: PermissionService::InputMonitoring,
-            // Non-prompting, like the accessibility read beside it:
-            // IOHIDCheckAccess asks, IOHIDRequestAccess prompts, and only the
-            // asking one belongs at startup.
-            //
-            // Undetermined maps to Unavailable rather than to Live. It means no
-            // decision has been recorded, which is not a grant -- and treating
-            // an absent decision as permission is how a capability starts
-            // claiming an authority nobody gave it.
-            liveness: match cerebellum_macos::input_monitoring_access() {
-                cerebellum_macos::InputMonitoringAccess::Granted => PermissionLiveness::Live,
-                cerebellum_macos::InputMonitoringAccess::Denied
-                | cerebellum_macos::InputMonitoringAccess::Undetermined
-                | cerebellum_macos::InputMonitoringAccess::Unrecognised(_) => {
-                    PermissionLiveness::Unavailable
-                }
-            },
-            responsible_process: attributed_to,
-            off_main,
-        },
-    ]
+            cerebellum_macos::event_post_access() == InputMonitoringAccess::Granted
+        }
+        // IOHIDCheckAccess is check-only. Only a recorded grant counts, not
+        // an undetermined or unrecognized access status.
+        PermissionService::InputMonitoring => {
+            cerebellum_macos::input_monitoring_access() == InputMonitoringAccess::Granted
+        }
+        PermissionService::RawHidObservation => return None,
+    };
+    Some(if granted {
+        PermissionLiveness::Live
+    } else {
+        PermissionLiveness::Unavailable
+    })
 }
 
 /// Capture the identity of a running process, for later comparison.

@@ -531,6 +531,7 @@ where
         // live: a later grant still requires restarting cerebellum.
         let image_permission_live = self
             .permissions
+            .startup_report()
             .state(cerebellum_computer::platform::PermissionService::ScreenRecording)
             == PermissionLiveness::Live;
         // Foreground mode uses its ordinary one-way front. Only background
