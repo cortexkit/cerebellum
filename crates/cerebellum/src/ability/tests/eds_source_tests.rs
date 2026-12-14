@@ -497,8 +497,7 @@ async fn eds_source_calendar_object_keeps_master_and_moved_overrides_together() 
         .all(|c| c == "object:bound:series"));
 }
 
-#[tokio::test]
-async fn eds_source_malformed_card_refuses_list_but_not_good_sibling_get_or_other_book() {
+fn address_book_with_malformed_card() -> FakeData {
     let mut fake = data(
         Token::Contacts,
         vec![
@@ -515,11 +514,34 @@ async fn eds_source_malformed_card_refuses_list_but_not_good_sibling_get_or_othe
         "other".into(),
         vec![("fine".into(), text(Token::Contacts, "fine"))],
     );
-    let (planes, calls) = eds_fixture(fake);
-    assert_refusal(
-        &reserved(&planes, call(Token::Contacts, "contacts.list", json!({}))).await,
-        "ability_source_failed",
-    );
+    fake
+}
+
+#[tokio::test]
+async fn eds_source_contacts_list_omits_only_malformed_cards_in_scope() {
+    let (planes, _) = eds_fixture(address_book_with_malformed_card());
+    let reply = body(&reserved(&planes, call(Token::Contacts, "contacts.list", json!({}))).await);
+    let names: Vec<_> = reply["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["family_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["good", "good2"]);
+    assert_eq!(reply["omitted"], 1);
+
+    let mut request = call(Token::Contacts, "contacts.list", json!({}));
+    request["params"]["scope"]["group"] = json!(["other"]);
+    let reply = body(&reserved(&planes, request).await);
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["family_name"], "fine");
+    assert!(reply.get("omitted").is_none());
+}
+
+#[tokio::test]
+async fn eds_source_contacts_get_refuses_malformed_card_but_reads_good_siblings() {
+    let (planes, calls) = eds_fixture(address_book_with_malformed_card());
     for id in ["good", "good2"] {
         assert_eq!(
             body(
@@ -547,15 +569,6 @@ async fn eds_source_malformed_card_refuses_list_but_not_good_sibling_get_or_othe
         )
         .await,
         "ability_source_failed",
-    );
-    let mut request = call(Token::Contacts, "contacts.list", json!({}));
-    request["params"]["scope"]["group"] = json!(["other"]);
-    assert_eq!(
-        body(&reserved(&planes, request).await)["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
     );
     assert!(calls
         .lock()

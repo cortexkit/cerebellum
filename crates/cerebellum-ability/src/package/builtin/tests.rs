@@ -184,7 +184,7 @@ fn included_manifests_parse_with_pinned_package_digests() {
                 "sha256:c65360ef916d5a77e0564adde1d10c47bb6810bc347f559f4ae875429a5f22d4"
             }
             Token::Contacts => {
-                "sha256:80e3783ff0adc00a5ad8e574512885943c7b3fce0714f87e949697ec0dc80052"
+                "sha256:fabe079a16baba5c8b4cf39aa29fede754f2f1ae7355e42c99f9af032b17b73f"
             }
             Token::Messages => {
                 "sha256:c9f8c303d333c9076830845aad4da5bd70099edd0df06ef3a7a8f25863d271a0"
@@ -199,6 +199,22 @@ fn included_manifests_parse_with_pinned_package_digests() {
         assert_eq!(package.module_bytes(), None, "{token:?}");
         let name = package.manifest()["name"].as_str().unwrap();
         assert!(BUILTIN_NAMES.contains(&name), "{name} must be reserved");
+    }
+}
+
+#[test]
+fn contacts_list_output_allows_only_positive_integer_omission_counts() {
+    let package = parse_builtin(builtin_manifest(Token::Contacts)).unwrap();
+    let schema = package.operation_schemas("contacts.list").unwrap().output();
+    for (result, accepted) in [
+        (json!({"items": []}), true),
+        (json!({"items": [], "omitted": 1}), true),
+        (json!({"items": [], "omitted": 0}), false),
+        (json!({"items": [], "omitted": -1}), false),
+        (json!({"items": [], "omitted": 1.5}), false),
+        (json!({"items": [], "omitted": "1"}), false),
+    ] {
+        assert_eq!(schema.validate(&result, None).is_ok(), accepted, "{result}");
     }
 }
 

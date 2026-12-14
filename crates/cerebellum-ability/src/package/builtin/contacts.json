@@ -265,6 +265,10 @@
           },
           "next_cursor": {
             "type": "string"
+          },
+          "omitted": {
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
