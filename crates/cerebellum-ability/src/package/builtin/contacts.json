@@ -1,6 +1,7 @@
 {
   "format": "ck-ability/1",
   "name": "@cortexkit/ability-contacts",
+  "namespace": "contacts",
   "operations": [
     {
       "acts": false,

@@ -7,11 +7,14 @@ use serde_json::{Map, Value};
 
 use crate::{canonical::canonical_grant_origin, Token};
 
-use super::{invalid, pointer, schema, OperationSchemas, PackageError, PackageReason::*};
+use super::{
+    invalid, pointer, schema, valid_namespace, OperationSchemas, PackageError, PackageReason::*,
+};
 
-pub(super) fn check(
-    manifest: &Value,
-) -> Result<(&str, BTreeMap<String, OperationSchemas>), PackageError> {
+/// The package name, the namespace a built-in declares, and the operation schemas.
+type Checked<'a> = (&'a str, Option<&'a str>, BTreeMap<String, OperationSchemas>);
+
+pub(super) fn check(manifest: &Value, builtin: bool) -> Result<Checked<'_>, PackageError> {
     let root = object(
         manifest,
         "",
@@ -24,7 +27,7 @@ pub(super) fn check(
             "reach",
             "platforms",
         ],
-        &[],
+        if builtin { &["namespace"][..] } else { &[] },
     )?;
     if string(&root["format"], "/format")? != "ck-ability/1" {
         return Err(invalid("/format", ValueUnknown));
@@ -37,6 +40,17 @@ pub(super) fn check(
         return Err(invalid("/version", VersionInvalid));
     }
     title(&root["title"], "/title")?;
+    let namespace = root
+        .get("namespace")
+        .map(|value| {
+            let namespace = string(value, "/namespace")?;
+            if valid_namespace(namespace) {
+                Ok(namespace)
+            } else {
+                Err(invalid("/namespace", PatternMismatch))
+            }
+        })
+        .transpose()?;
     let operations = operations(&root["operations"])?;
     reach(&root["reach"])?;
     let platforms = unique_strings(&root["platforms"], "/platforms", |value, field| {
@@ -49,7 +63,7 @@ pub(super) fn check(
     if platforms.is_empty() {
         return Err(invalid("/platforms", CountOutOfRange));
     }
-    Ok((name, operations))
+    Ok((name, namespace, operations))
 }
 
 fn package_name(value: &str) -> bool {

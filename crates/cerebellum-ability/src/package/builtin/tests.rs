@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 
-use super::builtin_manifest;
+use super::{builtin_guide, builtin_manifest};
 use crate::{
-    package::{parse_builtin, BUILTIN_NAMES},
+    package::{check_guide, codemode_operation_name, parse_builtin, BUILTIN_NAMES},
     schema::{args_schema, result_schema, validate_shape},
     Operation, Platform, Token, TOKENS,
 };
@@ -92,6 +92,7 @@ fn generate_manifest(token: Token) -> String {
     let manifest = json!({
         "format": "ck-ability/1",
         "name": format!("@cortexkit/ability-{stem}"),
+        "namespace": stem,
         "version": "1.0.0",
         "title": title,
         "operations": operations,
@@ -178,19 +179,19 @@ fn included_manifests_parse_with_pinned_package_digests() {
     for token in TOKENS.map(|info| info.token) {
         let expected = match token {
             Token::Calendar => {
-                "sha256:7a05a55cee1820f3b9941f88e16203a4574677c72d27bae7640a024ac022b224"
+                "sha256:d3c79b8d32b4f09a0e9afe941340960204deed11188e2cad002afc7e2d6a3232"
             }
             Token::Reminders => {
-                "sha256:c65360ef916d5a77e0564adde1d10c47bb6810bc347f559f4ae875429a5f22d4"
+                "sha256:5272329e27854747fe4386a312a8a46af5d6333b69be2e50bad42015441a03b1"
             }
             Token::Contacts => {
-                "sha256:fabe079a16baba5c8b4cf39aa29fede754f2f1ae7355e42c99f9af032b17b73f"
+                "sha256:32e083b224439a372b29393ffe19e733c47b58adef9314daeb14de430aeb7379"
             }
             Token::Messages => {
-                "sha256:c9f8c303d333c9076830845aad4da5bd70099edd0df06ef3a7a8f25863d271a0"
+                "sha256:5a041263c715b74eab54aa1742ba8e92a7e3b7d4eb93a9180b23fb411a742c83"
             }
             Token::Mail => {
-                "sha256:fb19739a967274ffaf24c2f0568a6b83ab53a91782dc2b3405efacde8bfb9e76"
+                "sha256:1b1086b4f541658563e58f21ab7b62d8f087fb9ae0fee348009c1fe5c9751ede"
             }
         };
         let package = parse_builtin(builtin_manifest(token))
@@ -241,5 +242,66 @@ fn flattened_mail_sender_schema_accepts_the_same_values_as_the_live_schema() {
             assert_eq!(live.is_ok(), *accepted, "{name}: {value}");
             assert_eq!(manifest, live, "{name}: {value}");
         }
+    }
+}
+
+#[test]
+fn every_builtin_declares_its_short_name_as_namespace() {
+    for token in TOKENS.map(|info| info.token) {
+        let package = parse_builtin(builtin_manifest(token)).unwrap();
+        assert_eq!(package.namespace(), Some(identity(token).0), "{token:?}");
+    }
+}
+
+#[test]
+fn only_a_builtin_manifest_may_name_a_namespace() {
+    let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Calendar)).unwrap();
+    manifest["name"] = json!("@acme/ability-calendar");
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let error = crate::package::load_bytes(&bytes, b"\0asm\x01\0\0\0".to_vec()).unwrap_err();
+    assert_eq!(error.field, "/namespace");
+    assert_eq!(error.reason, crate::package::PackageReason::MemberUnknown);
+
+    for bad in [json!("Calendar"), json!("then"), json!(7)] {
+        let mut manifest: Value =
+            serde_json::from_slice(builtin_manifest(Token::Calendar)).unwrap();
+        manifest["namespace"] = bad.clone();
+        let error = parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap_err();
+        assert_eq!(error.field, "/namespace", "{bad}");
+    }
+}
+
+#[test]
+fn every_builtin_guide_passes_the_staging_guide_check() {
+    for token in TOKENS.map(|info| info.token) {
+        let package = parse_builtin(builtin_manifest(token)).unwrap();
+        let operations = package.manifest()["operations"].as_array().unwrap();
+        let guide = builtin_guide(token);
+        assert_eq!(
+            check_guide(
+                guide.as_bytes(),
+                package.namespace(),
+                operations.iter().map(|op| op["name"].as_str().unwrap()),
+            ),
+            Ok(()),
+            "{token:?}"
+        );
+        assert!(guide.len() <= 4096, "{token:?} guide is {} bytes", guide.len());
+    }
+}
+
+#[test]
+fn builtin_operation_names_stay_distinct_in_codemode() {
+    // Codemode names `events.list` as `events_list`. Two operations in one
+    // ability must not collapse to the same name, or codemode refuses both.
+    for token in TOKENS.map(|info| info.token) {
+        let package = parse_builtin(builtin_manifest(token)).unwrap();
+        let operations = package.manifest()["operations"].as_array().unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for operation in operations {
+            let name = codemode_operation_name(operation["name"].as_str().unwrap());
+            assert!(names.insert(name.clone()), "{token:?}: {name} collides");
+        }
+        assert_eq!(names.len(), operations.len(), "{token:?}");
     }
 }
