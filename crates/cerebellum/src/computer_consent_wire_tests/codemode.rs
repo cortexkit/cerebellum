@@ -132,7 +132,7 @@ async fn interrupted_keys(goodbye: bool) {
         )
         .unwrap();
         assert_eq!(withdrawal["answer"], "already_started", "{withdrawal}");
-        let result: Value = serde_json::from_slice(
+        let reply: Value = serde_json::from_slice(
             &replies
                 .iter()
                 .find(|reply| reply.header.corr == 50)
@@ -140,8 +140,10 @@ async fn interrupted_keys(goodbye: bool) {
                 .body,
         )
         .unwrap();
-        assert_eq!(result["outcome"], "dispatch_outcome_unknown", "{result}");
-        assert_eq!(result["detail"]["held_state"], "released", "{result}");
+        // Unlike GOODBYE, withdrawal leaves the run bound with tool-result/v1.
+        let result = &reply["structuredContent"];
+        assert_eq!(result["outcome"], "dispatch_outcome_unknown", "{reply}");
+        assert_eq!(result["detail"]["held_state"], "released", "{reply}");
         settle_to(&planes, (0, 0)).await;
     }
     assert_eq!(
