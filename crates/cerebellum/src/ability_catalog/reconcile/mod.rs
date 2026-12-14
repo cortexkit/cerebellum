@@ -295,18 +295,18 @@ impl Reconciler {
         deadline: Instant,
     ) -> Result<(), Failure> {
         remaining(deadline).map_err(|error| Failure::new(None, error.code))?;
-        let reply = timeout_at(deadline, async {
-            let reply = route.call("catalog.install_generation", json!({}));
-            // Opening a route is not a read. Consume the deferred request here.
-            // If staging finds the copy slot occupied, it requests another refresh.
-            self.copy_retry_at
-                .send_if_modified(|requested| requested.take().is_some());
-            reply.await
-        })
+        let reply = timeout_at(
+            deadline,
+            route.call("catalog.install_generation", json!({})),
+        )
         .await
         .map_err(|_| Failure::new(None, DEADLINE))?
         .map_err(|error| Failure::new(None, call_code(error)))?;
         let read = GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED))?;
+        // A failed read leaves the retry pending. If staging finds the copy
+        // slot occupied after a successful read, it requests another refresh.
+        self.copy_retry_at
+            .send_if_modified(|requested| requested.take().is_some());
         let mut applied = self.applied.get();
         let reset = read.revision < state.last_revision
             && !applied

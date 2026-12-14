@@ -35,7 +35,7 @@ struct Script {
     live: Arc<Mutex<Read>>,
     started: mpsc::UnboundedSender<()>,
     stale_ack: Arc<Mutex<Option<StaleAck>>>,
-    fail_next_open: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    fail_next: Arc<Mutex<Option<CatalogFault>>>,
     route: Route,
 }
 
@@ -44,10 +44,31 @@ struct StaleAck {
     reply_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailurePoint {
+    Open,
+    Read,
+}
+
+struct CatalogFault {
+    point: FailurePoint,
+    observed: oneshot::Sender<()>,
+}
+
+impl Script {
+    fn fail_once(&self, point: FailurePoint) -> bool {
+        let mut fault = self.fail_next.lock().unwrap();
+        if fault.as_ref().is_some_and(|fault| fault.point == point) {
+            let _ = fault.take().unwrap().observed.send(());
+            return true;
+        }
+        false
+    }
+}
+
 impl CatalogOpener for Script {
     fn open(&self) -> OpenedRoute<'_> {
-        if let Some(failed) = self.fail_next_open.lock().unwrap().take() {
-            let _ = failed.send(());
+        if self.fail_once(FailurePoint::Open) {
             return Box::pin(async { Err(CallError::Transport) });
         }
         Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
@@ -81,6 +102,9 @@ impl CatalogReadRoute for Script {
         }
         assert_eq!(params, json!({}));
         self.route.calls.lock().unwrap().push((method, params));
+        if self.fail_once(FailurePoint::Read) {
+            return Box::pin(async { Err(CallError::Transport) });
+        }
         let read = self.live.lock().unwrap().clone();
         let _ = self.started.send(());
         Box::pin(async move {
@@ -118,7 +142,7 @@ impl Rig {
             live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
             started,
             stale_ack: Default::default(),
-            fail_next_open: Default::default(),
+            fail_next: Default::default(),
             route: next(1, std::slice::from_ref(&pin), vec![bytes]),
         };
         let consumer = Arc::new(Consumer {
@@ -548,15 +572,20 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
 
 #[tokio::test(start_paused = true)]
 async fn recovered_watch_retries_a_busy_replayed_marker_when_the_copy_worker_exits() {
-    recovered_watch_retry(false).await;
+    recovered_watch_retry(None).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn recovered_watch_keeps_the_busy_refresh_pending_after_a_route_open_failure() {
-    recovered_watch_retry(true).await;
+    recovered_watch_retry(Some(FailurePoint::Open)).await;
 }
 
-async fn recovered_watch_retry(fail_first_open: bool) {
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_keeps_the_busy_refresh_pending_after_a_read_failure() {
+    recovered_watch_retry(Some(FailurePoint::Read)).await;
+}
+
+async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
     async fn next_open(driver: &mut Driver) -> Option<Delivery> {
         // A running blocking worker prevents automatic clock advancement.
         for _ in 0..60 {
@@ -601,19 +630,24 @@ async fn recovered_watch_retry(fail_first_open: bool) {
         assert_eq!(rig.methods(ACK), 0);
         let reads = rig.methods(INSTALL);
 
-        let failed_open = fail_first_open.then(|| {
-            let (failed, observed) = oneshot::channel();
-            *rig.script.fail_next_open.lock().unwrap() = Some(failed);
-            observed
+        let failure = fail_first.map(|point| {
+            let (observed, failed) = oneshot::channel();
+            *rig.script.fail_next.lock().unwrap() = Some(CatalogFault { point, observed });
+            failed
         });
+        let reads_before_retry = reads + usize::from(fail_first == Some(FailurePoint::Read));
         release.send(()).unwrap();
-        let wait_for_install = if let Some(failed_open) = failed_open {
-            tokio::time::timeout(WAIT, failed_open)
+        let wait_for_install = if let Some(failure) = failure {
+            tokio::time::timeout(WAIT, failure)
                 .await
-                .expect("the deferred route was not opened after release")
+                .expect("the deferred refresh did not run after release")
                 .unwrap();
             tokio::time::sleep(Duration::from_secs(29)).await;
-            assert_eq!(rig.methods(INSTALL), reads, "the failed open must back off");
+            assert_eq!(
+                rig.methods(INSTALL),
+                reads_before_retry,
+                "the failed refresh must back off"
+            );
             Duration::from_secs(60)
         } else {
             WAIT
@@ -626,11 +660,15 @@ async fn recovered_watch_retry(fail_first_open: bool) {
         .await
         .expect("the busy install was stranded once the watch recovered");
         rig.assert_applied();
-        assert_eq!(rig.methods(INSTALL), reads + 1, "busy skips coalesce");
+        assert_eq!(
+            rig.methods(INSTALL),
+            reads_before_retry + 1,
+            "busy skips coalesce"
+        );
         tokio::time::sleep(Duration::from_secs(90)).await;
         assert_eq!(
             rig.methods(INSTALL),
-            reads + 1,
+            reads_before_retry + 1,
             "a healthy watch must not poll"
         );
     };
